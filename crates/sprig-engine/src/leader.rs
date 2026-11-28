@@ -116,6 +116,9 @@ impl Engine {
         // leadership of this node left pending are gone (each is applied
         // already, or was replaced in the log).
         self.forget_unit_state(unit, "took");
+        // A split's fence was this node's, for a cutover it proposed as an
+        // earlier leader: that entry is applied by now or was replaced.
+        self.shards().lift(unit);
         let replicated = self.is_replicated_unit(unit);
         if replicated {
             // Commits across units prepared here under earlier leaders, or
@@ -144,6 +147,7 @@ impl Engine {
     pub fn step_down(&self, unit: UnitId) {
         self.leaders().set(unit, 0);
         self.forget_unit_state(unit, "lost");
+        self.shards().lift(unit);
         // Commits across units this node was finishing for the unit are
         // its next leader's: the resolver drops what is kept of them here.
     }
@@ -153,7 +157,7 @@ impl Engine {
         if unit == crate::NODE_UNIT || unit.0 == crate::keys::META_TENANT || !self.is_replicated() {
             return;
         }
-        let range = crate::keys::tenant_range(unit.0);
+        let range = crate::shards::unit_data_range(unit);
         let shared = self.txn_shared();
         // Prepared XA transactions of the unit are listed again from its
         // store by whichever node leads it.

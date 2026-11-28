@@ -880,6 +880,55 @@ async fn a_gap_is_accepted_after_the_version_wait() {
     assert_eq!(cache.get(T, Freshness::Latest).await.unwrap().version, v3);
 }
 
+/// A follower's applied catalog write (`TenantCache::applied`): the
+/// tenant reloads from this node's records while its cached snapshot keeps
+/// serving, so a reload that fails (or is slow) refuses nothing; evicting
+/// it instead left nothing to serve.
+#[tokio::test]
+async fn an_applied_write_reloads_while_the_snapshot_keeps_serving() {
+    let env = Env::new().await;
+    let cache = env.cache(fast(), None);
+    let v1 = env
+        .commit(T, |tx, v| tx.put_database(db(1, "a", v, DbState::Active)))
+        .await;
+    assert_eq!(cache.get(T, Freshness::Latest).await.unwrap().version, v1);
+    // The reload fails: the snapshot still serves.
+    env.mem().set_failing(true);
+    cache.applied(T);
+    assert_eq!(cache.get(T, Freshness::Latest).await.unwrap().version, v1);
+    assert_eq!(cache.cached(T).unwrap().version, v1);
+    // What an eviction did: with a failing load, nothing to serve.
+    let other = TenantId(80);
+    env.tenant(other).await;
+    env.mem().set_failing(false);
+    cache.get(other, Freshness::Latest).await.unwrap();
+    env.mem().set_failing(true);
+    assert!(cache.evict(other));
+    assert!(cache.get(other, Freshness::Latest).await.is_err());
+    env.mem().set_failing(false);
+    // A write that moves no version (a failure count, a temporary lock)
+    // still reloads: from this node's records, whatever the directory says.
+    let (_, writer_before) = env.mem().loads();
+    cache.applied(T);
+    eventually("a reload after the write", Duration::from_secs(2), || {
+        env.mem().loads().1 > writer_before
+    })
+    .await;
+    // A write with a new version: the snapshot follows it.
+    let v2 = env
+        .commit(T, |tx, v| tx.put_database(db(2, "b", v, DbState::Active)))
+        .await;
+    env.seen(T, v2).await;
+    cache.applied(T);
+    eventually("the applied version", Duration::from_secs(2), || {
+        cache.cached(T).is_some_and(|c| c.version == v2)
+    })
+    .await;
+    // A tenant not cached here stays uncached.
+    cache.applied(TenantId(81));
+    assert!(cache.cached(TenantId(81)).is_none());
+}
+
 #[tokio::test]
 async fn failed_loads_keep_serving_the_cached_snapshot() {
     let env = Env::new().await;

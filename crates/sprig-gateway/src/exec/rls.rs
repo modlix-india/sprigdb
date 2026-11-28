@@ -1236,19 +1236,26 @@ impl PassSession {
             values.context(&rls)
         };
         // The contexts of wrapped definer routines' definers, which
-        // those routines switch to while they run.
-        let accounts = match crate::tenant::rls::definers_of(
-            &Arc::clone(ts.services()),
-            ts.tenant.0,
-            cat.version,
-            &self.target.cluster,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(error = %e, "definer routines' definers not read");
-                std::collections::BTreeSet::new()
+        // those routines switch to while they run. A tenant without
+        // MariaDB has its routines in the engine catalog.
+        let engine_only =
+            ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER;
+        let accounts = if engine_only {
+            crate::tenant::rls::engine_definers(&cat)
+        } else {
+            match crate::tenant::rls::definers_of(
+                &Arc::clone(ts.services()),
+                ts.tenant.0,
+                cat.version,
+                &self.target.cluster,
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!(error = %e, "definer routines' definers not read");
+                    std::collections::BTreeSet::new()
+                }
             }
         };
         // Their subtree sets, when a policy of the tenant names the

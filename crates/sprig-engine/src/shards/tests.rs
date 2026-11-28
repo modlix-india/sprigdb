@@ -1,0 +1,444 @@
+#![allow(clippy::unwrap_used, clippy::many_single_char_names)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::*;
+use crate::Engine;
+use crate::config::{EngineConfig, StoreKind};
+use crate::keys::{KeyPrefix, kind, memcmp};
+use crate::log::{Durability, SyncMode};
+use crate::testutil::TempDir;
+use crate::txn::{ReadMode, TxnOptions};
+
+const T: u64 = 42;
+
+fn cfg(dir: &std::path::Path) -> EngineConfig {
+    let mut c = EngineConfig::new(dir);
+    c.store = StoreKind::Rocks;
+    c.checkpoint_interval = Duration::ZERO;
+    c.log.sync = SyncMode::Off;
+    c.budget.engine_mb = 64;
+    c
+}
+
+fn key(shard: u32, object: u32, id: i32) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: T,
+        shard,
+        object,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    memcmp::put_i32(&mut k, id);
+    k
+}
+
+fn put(e: &Engine, k: Vec<u8>, v: &str) -> Result<()> {
+    let mut t = e.begin(TxnOptions {
+        durability: Some(Durability::Local),
+        ..TxnOptions::default()
+    })?;
+    t.put(k, v.as_bytes().to_vec())?;
+    let c = t.commit()?;
+    c.wait()?;
+    // Mirrored writes appear at apply.
+    match c.log_ticket() {
+        Some(l) => l.wait_applied(),
+        None => Ok(()),
+    }
+}
+
+fn del(e: &Engine, k: Vec<u8>) {
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.delete(k).unwrap();
+    t.commit().unwrap().wait().unwrap();
+}
+
+fn get(e: &Engine, k: &[u8]) -> Option<String> {
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    t.get(k, ReadMode::Snapshot)
+        .unwrap()
+        .expect_ready()
+        .unwrap()
+        .map(|b| String::from_utf8(b.to_vec()).unwrap())
+}
+
+/// Waits until `unit` applied everything proposed so far.
+fn settle(e: &Engine, t: &crate::log::Ticket) {
+    t.wait().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while e.consensus().applied_index(t.unit()) < t.index() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "apply didn't catch up"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn step(e: &Engine, unit: UnitId, cmd: &SplitCmd) {
+    let t = e.propose_split(unit, cmd, Durability::Local).unwrap();
+    settle(e, &t);
+}
+
+fn copy_all(e: &Engine, unit: UnitId, job: u64, max: usize) -> usize {
+    let mut after = Vec::new();
+    let mut n = 0;
+    while let Some((from, to)) = e.next_split_chunk(unit, &after, max).unwrap() {
+        step(
+            e,
+            unit,
+            &SplitCmd::Chunk {
+                job,
+                from,
+                to: to.clone(),
+            },
+        );
+        after = to;
+        n += 1;
+    }
+    n
+}
+
+fn cutover(e: &Engine, unit: UnitId, job: u64) {
+    let t = e
+        .propose_cutover(unit, job, vec![1], 0, Durability::Local)
+        .unwrap();
+    settle(e, &t);
+}
+
+fn target_of(spec: &SplitSpec, k: &[u8]) -> u32 {
+    spec.route(entry_hash(k).unwrap())
+}
+
+#[test]
+fn ids_and_hash_are_frozen() {
+    let u = shard_unit(T, 7).unwrap();
+    assert_eq!(shard_of_unit(u), Some((T, 7)));
+    assert_eq!(unit_tenant(u), T);
+    assert_eq!(unit_tenant(UnitId(T)), T);
+    assert_eq!(shard_unit(T, 0), None);
+    assert_eq!(shard_unit(T, 1), None);
+    assert_eq!(shard_unit(MAX_SHARDED_TENANT, 2), None);
+    assert_eq!(shard_of_unit(UnitId(T)), None);
+    assert_eq!(shard_of_unit(UnitId((1 << 62) | (T << 8) | 3)), None);
+    assert_eq!(crate::unit_of_key(&key(0, 1, 1)), UnitId(T));
+    assert_eq!(crate::unit_of_key(&key(1, 1, 1)), UnitId(T));
+    assert_eq!(crate::unit_of_key(&key(9, 1, 1)), shard_unit(T, 9).unwrap());
+    assert!(unit_data_range(UnitId(T)).contains(&key(1, 5, 5)));
+    assert!(!unit_data_range(UnitId(T)).contains(&key(2, 5, 5)));
+    assert!(unit_data_range(u).contains(&key(7, 5, 5)));
+    assert_eq!(route_hash(b""), 0xf52a_15e9_a9b5_e89b);
+    assert_eq!(route_hash(b"a"), 0x02c0_bdbf_4814_20f8);
+    assert_eq!(route_hash(&42u32.to_be_bytes()), 0x8c04_0587_435b_2f1b);
+    assert_eq!(route_hash(b"sprigdb"), 0xc041_6340_4c3b_1411);
+    // The version suffix doesn't change a key's hash.
+    let k = key(0, 1, 5);
+    let v = keys::versioned(&k, keys::Ts(77));
+    assert_eq!(entry_hash(&k), entry_hash(&v));
+}
+
+#[test]
+fn commands_round_trip() {
+    let spec = SplitSpec {
+        job: 9,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1, 3],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+    };
+    for c in [
+        SplitCmd::Build(spec.clone()),
+        SplitCmd::Chunk {
+            job: 9,
+            from: vec![1, 2],
+            to: vec![3],
+        },
+        SplitCmd::Cutover {
+            job: 9,
+            voters: vec![1, 2, 3],
+            init_index: 5,
+            cut_ts: 77,
+        },
+        SplitCmd::Abort { job: 9 },
+    ] {
+        assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+        assert_eq!(
+            command_of(UnitId(T), &c.payload(UnitId(T))),
+            Some(c.clone())
+        );
+        assert_eq!(command_of(UnitId(T + 1), &c.payload(UnitId(T))), None);
+    }
+    assert!(spec.validate().is_ok());
+    let mut bad = spec.clone();
+    bad.targets[1].shard = 0;
+    assert!(bad.validate().is_err());
+    let mut bad = spec;
+    bad.targets[1].lo = 0;
+    assert!(bad.validate().is_err());
+}
+
+/// The first split of a table out of the tenant's unit, under writes
+/// before, during and after the build; then a split of one of its shards,
+/// and a merge back.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_table_splits_out_of_its_tenant_and_merges_back() {
+    let dir = TempDir::new("shards");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let born: Arc<Mutex<Vec<Born>>> = Arc::default();
+    let b = Arc::clone(&born);
+    let listen: BornListener = Arc::new(move |x: &Born| b.lock().unwrap().push(x.clone()));
+    e.on_unit_born(&listen);
+    let tu = UnitId(T);
+    // Object 1 moves; object 2 stays in shard 0.
+    for i in 0..400 {
+        put(&e, key(0, 1, i), &format!("a{i}")).unwrap();
+        put(&e, key(0, 2, i), &format!("b{i}")).unwrap();
+    }
+    let spec = SplitSpec {
+        job: 1,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+    };
+    step(&e, tu, &SplitCmd::Build(spec.clone()));
+    assert_eq!(e.split_state(tu).unwrap().phase, Phase::Building);
+    // Writes during the build are mirrored: updates, deletes, new rows.
+    for i in 0..100 {
+        put(&e, key(0, 1, i), &format!("u{i}")).unwrap();
+    }
+    for i in 100..150 {
+        del(&e, key(0, 1, i));
+    }
+    let chunks = copy_all(&e, tu, 1, 2_000);
+    assert!(chunks > 3, "{chunks} chunks");
+    for i in 400..450 {
+        put(&e, key(0, 1, i), &format!("n{i}")).unwrap();
+    }
+    // The source's snapshot carries the targets' keys while it builds.
+    let (ranges, _) = e.unit_ranges(tu).unwrap();
+    assert_eq!(ranges.len(), 3);
+    cutover(&e, tu, 1);
+    assert_eq!(e.split_state(tu).unwrap().phase, Phase::Retired);
+    assert_eq!(e.unit_ranges(tu).unwrap().0.len(), 1);
+    // Born once, both targets.
+    let units: Vec<UnitId> = born.lock().unwrap().iter().map(|b| b.unit).collect();
+    assert_eq!(
+        units,
+        vec![shard_unit(T, 2).unwrap(), shard_unit(T, 3).unwrap()]
+    );
+    // Every row is in the target its hash routes to, with its latest value,
+    // and in no other.
+    let (mut n2, mut n3) = (0, 0);
+    for i in 0..450 {
+        let src = key(0, 1, i);
+        let want = get(&e, &src);
+        let to = target_of(&spec, &src);
+        let other = if to == 2 { 3 } else { 2 };
+        assert_eq!(get(&e, &key(to, 1, i)), want, "row {i}");
+        assert_eq!(get(&e, &key(other, 1, i)), None, "row {i} in both");
+        if want.is_some() {
+            if to == 2 { n2 += 1 } else { n3 += 1 }
+        }
+        assert_eq!(want.is_some(), !(100..150).contains(&i));
+    }
+    assert!(n2 > 100 && n3 > 100, "{n2} {n3}");
+    // Object 2 stayed; nothing of it was copied.
+    assert_eq!(get(&e, &key(0, 2, 7)).as_deref(), Some("b7"));
+    assert_eq!(get(&e, &key(2, 2, 7)), None);
+    assert_eq!(get(&e, &key(3, 2, 7)), None);
+    // Writes into the retired span are refused (retryable, naming the
+    // targets); writes to the targets and to object 2 go on.
+    // A transaction writes the table's logical keys: they go to the new
+    // shards now.
+    put(&e, key(0, 1, 5), "late").unwrap();
+    assert_eq!(get(&e, &key(0, 1, 5)).as_deref(), Some("late"));
+    assert_eq!(
+        get(&e, &key(target_of(&spec, &key(0, 1, 5)), 1, 5)).as_deref(),
+        Some("late")
+    );
+    // A proposal that still writes the retired span itself is refused.
+    let mut p = crate::log::payload::Payload::new();
+    p.put(
+        Cf::Data,
+        &keys::versioned(&key(0, 1, 5), keys::Ts(u64::MAX >> 1)),
+        b"\0stale",
+    );
+    let err = e
+        .consensus()
+        .propose(tu, p.into_bytes(), Durability::Local)
+        .unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved));
+    assert!(err.to_string().contains("was split"), "{err}");
+    put(&e, key(target_of(&spec, &key(0, 1, 5)), 1, 5), "after").unwrap();
+    put(&e, key(0, 2, 5), "stays").unwrap();
+
+    // Split shard 2 (its own unit now) in two.
+    let s2 = shard_unit(T, 2).unwrap();
+    let spec2 = SplitSpec {
+        job: 2,
+        tenant: T,
+        sources: vec![2],
+        objects: vec![],
+        targets: vec![
+            Target { lo: 0, shard: 4 },
+            Target {
+                lo: 1 << 62,
+                shard: 5,
+            },
+        ],
+    };
+    step(&e, s2, &SplitCmd::Build(spec2.clone()));
+    copy_all(&e, s2, 2, 1 << 20);
+    cutover(&e, s2, 2);
+    for i in 0..450 {
+        let src = key(0, 1, i);
+        if target_of(&spec, &src) != 2 {
+            continue;
+        }
+        let want = get(&e, &key(2, 1, i));
+        assert_eq!(
+            get(&e, &key(target_of(&spec2, &src), 1, i)),
+            want,
+            "row {i}"
+        );
+    }
+
+    // Merge 4 and 5 back into 6: both sources build, then cut over; 6 is
+    // born at the second cutover.
+    let (s4, s5) = (shard_unit(T, 4).unwrap(), shard_unit(T, 5).unwrap());
+    let spec3 = SplitSpec {
+        job: 3,
+        tenant: T,
+        sources: vec![4, 5],
+        objects: vec![],
+        targets: vec![Target { lo: 0, shard: 6 }],
+    };
+    for u in [s4, s5] {
+        step(&e, u, &SplitCmd::Build(spec3.clone()));
+        copy_all(&e, u, 3, 4_000);
+    }
+    let before = born.lock().unwrap().len();
+    cutover(&e, s4, 3);
+    assert_eq!(
+        born.lock().unwrap().len(),
+        before,
+        "born before both cut over"
+    );
+    cutover(&e, s5, 3);
+    assert_eq!(
+        born.lock().unwrap().last().unwrap().unit,
+        shard_unit(T, 6).unwrap()
+    );
+    for i in 0..450 {
+        let src = key(0, 1, i);
+        if target_of(&spec, &src) != 2 {
+            continue;
+        }
+        assert_eq!(get(&e, &key(6, 1, i)), get(&e, &key(2, 1, i)), "row {i}");
+    }
+}
+
+#[test]
+fn an_aborted_split_leaves_nothing_and_a_reopen_keeps_building() {
+    let dir = TempDir::new("shards-abort");
+    let tu = UnitId(T);
+    let spec = SplitSpec {
+        job: 7,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+    };
+    {
+        let e = Engine::open(cfg(dir.path())).unwrap();
+        for i in 0..50 {
+            put(&e, key(0, 1, i), "x").unwrap();
+        }
+        step(&e, tu, &SplitCmd::Build(spec.clone()));
+        copy_all(&e, tu, 7, 300);
+    }
+    // Reopened: the build is known again, and writes are still mirrored.
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    assert_eq!(e.split_state(tu).unwrap().phase, Phase::Building);
+    put(&e, key(0, 1, 3), "y").unwrap();
+    let k = key(0, 1, 3);
+    assert_eq!(
+        get(&e, &key(target_of(&spec, &k), 1, 3)).as_deref(),
+        Some("y")
+    );
+    step(&e, tu, &SplitCmd::Abort { job: 7 });
+    assert!(e.split_state(tu).is_none());
+    for i in 0..50 {
+        assert_eq!(get(&e, &key(2, 1, i)), None);
+        assert_eq!(get(&e, &key(3, 1, i)), None);
+        assert!(get(&e, &key(0, 1, i)).is_some());
+    }
+    // The source takes writes again.
+    put(&e, key(0, 1, 3), "z").unwrap();
+    assert_eq!(get(&e, &key(0, 1, 3)).as_deref(), Some("z"));
+}
+
+/// A write into the span that arrives while the cutover is on its way
+/// waits for it, then is refused.
+#[test]
+fn a_write_during_the_cutover_waits_then_is_refused() {
+    let dir = TempDir::new("shards-fence");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    put(&e, key(0, 1, 1), "x").unwrap();
+    let spec = SplitSpec {
+        job: 4,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![Target { lo: 0, shard: 2 }],
+    };
+    step(&e, tu, &SplitCmd::Build(spec));
+    copy_all(&e, tu, 4, 1 << 20);
+    // Hold the fence closed (as if the cutover's commit were slow): a
+    // writer blocks until the fence lifts.
+    let r = e.shards().fenced_propose(tu, 4, || Ok(()));
+    assert!(r.is_ok());
+    assert!(e.cutover_pending(tu));
+    let e2 = e.clone();
+    let h = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let r = put(&e2, key(0, 1, 2), "w");
+        (r.is_ok(), t0.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!h.is_finished(), "the write didn't wait for the fence");
+    // Writes outside the span aren't held, in another unit or the same
+    // one: the held write waits before it takes its unit's latch or a
+    // commit timestamp.
+    put(&e, key(5, 1, 1), "elsewhere").unwrap();
+    put(&e, key(0, 2, 1), "other").unwrap();
+    assert!(!h.is_finished());
+    e.lift_cutover_fence(tu);
+    let (ok, waited) = h.join().unwrap();
+    assert!(ok, "the write after a lifted fence goes through");
+    assert!(waited >= Duration::from_millis(100));
+}

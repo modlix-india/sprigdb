@@ -148,6 +148,8 @@ pub(crate) struct Router {
     /// reads made for the write would be stale).
     leaders: Arc<crate::leader::Leaders>,
     repl: OnceLock<Arc<dyn ReplicatedLog>>,
+    /// Splits in progress: proposals into a source's span pass its gate.
+    shards: Arc<crate::shards::Shards>,
 }
 
 enum Route<'a> {
@@ -168,12 +170,14 @@ impl Router {
         local: Arc<LocalLog>,
         replicated: bool,
         leaders: Arc<crate::leader::Leaders>,
+        shards: Arc<crate::shards::Shards>,
     ) -> Self {
         Self {
             local,
             replicated,
             leaders,
             repl: OnceLock::new(),
+            shards,
         }
     }
 
@@ -281,6 +285,7 @@ impl Router {
                 "the unit's leader changed since the write was decided; retry",
             ));
         }
+        let _admitted = self.shards.admit(unit, &payload)?;
         match self.route_write(unit)? {
             Route::Local(l) => l.propose(unit, payload, durability),
             Route::Repl(r) => r.propose_in_term(unit, epoch, payload, durability),
@@ -291,6 +296,7 @@ impl Router {
 
 impl Consensus for Router {
     fn propose(&self, unit: UnitId, payload: Vec<u8>, durability: Durability) -> Result<Ticket> {
+        let _admitted = self.shards.admit(unit, &payload)?;
         match self.route_write(unit)? {
             Route::Local(l) => l.propose(unit, payload, durability),
             // In the term this node's engine leads the unit under: its
@@ -308,6 +314,10 @@ impl Consensus for Router {
         durability: Durability,
     ) -> Result<Vec<Ticket>> {
         if parts.iter().all(|(u, _)| !self.is_replicated_unit(*u)) {
+            let _admitted = parts
+                .iter()
+                .map(|(u, p)| self.shards.admit(*u, p))
+                .collect::<Result<Vec<_>>>()?;
             return self.local.propose_many(parts, durability);
         }
         if parts.len() > 1 {

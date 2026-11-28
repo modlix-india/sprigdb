@@ -40,7 +40,17 @@ tools/live/run.sh mongo            # + the stack and a reference MongoDB 8.0.34
 
 `run.sh` starts what the suite needs, sets its `SPRIG_TEST_*` variables,
 runs its ignored tests one at a time, and removes its containers (`--keep`
-leaves them). CI's "S1 live suites (engine)" job runs `redis-engine` and,
+leaves them). Its containers and the stack's etcd are named from
+`LIVE_PREFIX` (`<prefix>-redis-ref`, `<prefix>-mongo-ref`, `<prefix>-etcd`;
+default `<agent>-live` on the build VM, else `sprig-live-$USER`), so two
+agents' runs on one machine don't remove each other's; give each run its
+own `SPRIG_LIVE_PORT` and `SPRIG_LIVE_REF_PORT` too.
+
+The engine-only stack also runs `sprig-gateway`'s `engine_only_live` and
+`engine_live` with the stack's variables (`stack.sh env live`, plus
+`SPRIG_TEST_ENGINE_PORTS=<mysql port>,<mariadb port>`,
+`SPRIG_TEST_ENGINE_USER`, `SPRIG_TEST_ENGINE_PASSWORD`, and `SPRIG_LIVE_STATE`
+for the log checks); `engine_only_live`'s follower-login test needs `up 3`. CI's "S1 live suites (engine)" job runs `redis-engine` and,
 on demand, the others.
 
 ## Tests that still need an environment of their own

@@ -77,6 +77,8 @@ struct StoreMachine {
     prepared: Mutex<std::collections::HashMap<UnitId, std::collections::BTreeSet<Vec<u8>>>>,
     /// How many units have one (read without the latch).
     prepared_units: std::sync::atomic::AtomicUsize,
+    /// Splits and merges in progress (sources' states, their gates).
+    shards: Arc<crate::shards::Shards>,
 }
 
 /// What an applied batch did to prepare records: per record, its unit, its
@@ -191,6 +193,40 @@ impl StoreMachine {
         self.prepared_units.store(p.len(), Ordering::Release);
     }
 
+    /// Notes what one entry's ops do to `unit`'s prepare records, and the
+    /// highest version they write.
+    fn scan_ops(
+        unit: UnitId,
+        tp: &[u8],
+        ops: &[BatchOp],
+        prepares: &mut PrepareOps,
+        part_max: &mut Option<keys::Ts>,
+    ) {
+        for o in ops {
+            match o {
+                BatchOp::Put {
+                    cf: Cf::Data, key, ..
+                } => {
+                    if key.starts_with(tp) {
+                        prepares.records.push((unit, key.clone(), true));
+                    }
+                    if let Some(v) = version_of(key) {
+                        *part_max = Some(part_max.map_or(v, |m| m.max(v)));
+                    }
+                }
+                BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(tp) => {
+                    prepares.records.push((unit, key.clone(), false));
+                }
+                BatchOp::DeleteRange {
+                    cf: Cf::Data,
+                    start,
+                    end,
+                } => prepares.ranges.push((start.clone(), end.clone())),
+                _ => {}
+            }
+        }
+    }
+
     /// `unit`'s last applied index.
     fn last_applied(&self, unit: UnitId) -> u64 {
         if let Some(i) = self
@@ -227,40 +263,48 @@ impl StateMachine for StoreMachine {
         let mut lasts = Vec::with_capacity(parts.len());
         let mut maxes = Vec::with_capacity(parts.len());
         let mut prepares = PrepareOps::default();
+        let mut born = Vec::new();
         for (unit, entries) in parts {
             let Some(last) = entries.last() else {
                 continue;
             };
-            let from = batch.ops().len();
-            for e in *entries {
-                log::payload::decode_into(&e.data, &mut batch)?;
-            }
             let tp = keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE);
-            for o in &batch.ops()[from..] {
-                match o {
-                    BatchOp::Put {
-                        cf: Cf::Data, key, ..
-                    } if key.starts_with(&tp) => prepares.records.push((*unit, key.clone(), true)),
-                    BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(&tp) => {
-                        prepares.records.push((*unit, key.clone(), false));
+            let mut part_max: Option<keys::Ts> = None;
+            for e in *entries {
+                if let Some(cmd) = crate::shards::command_of(*unit, &e.data) {
+                    // A split step reads the store as of the entry before
+                    // it: what the batch holds so far goes in first.
+                    if !batch.is_empty() {
+                        self.store.write(&batch, WalMode::Off)?;
+                        batch = StoreBatch::new();
                     }
-                    BatchOp::DeleteRange {
-                        cf: Cf::Data,
-                        start,
-                        end,
-                    } => prepares.ranges.push((start.clone(), end.clone())),
-                    _ => {}
+                    // Versions of this group's earlier entries count: a
+                    // replay applies a whole history in one call.
+                    let earlier = part_max.map_or(0, |m| m.0);
+                    let top = self
+                        .max_ts
+                        .fetch_max(earlier, Ordering::AcqRel)
+                        .max(earlier);
+                    born.extend(self.shards.apply(
+                        self.store.as_ref(),
+                        *unit,
+                        &cmd,
+                        &mut batch,
+                        top,
+                    )?);
+                    continue;
                 }
+                let from = batch.ops().len();
+                log::payload::decode_into(&e.data, &mut batch)?;
+                Self::scan_ops(
+                    *unit,
+                    &tp,
+                    &batch.ops()[from..],
+                    &mut prepares,
+                    &mut part_max,
+                );
+                self.shards.mirror(*unit, &mut batch, from);
             }
-            let part_max = batch.ops()[from..]
-                .iter()
-                .filter_map(|o| match o {
-                    BatchOp::Put {
-                        cf: Cf::Data, key, ..
-                    } => version_of(key),
-                    _ => None,
-                })
-                .max();
             batch.put(
                 Cf::Data,
                 keys::unit_meta_key(unit.0, APPLIED),
@@ -281,6 +325,7 @@ impl StateMachine for StoreMachine {
             return Ok(());
         }
         self.store.write(&batch, WalMode::Off)?;
+        self.shards.tell_born(born);
         if !prepares.records.is_empty()
             || (!prepares.ranges.is_empty() && self.prepared_units.load(Ordering::Acquire) > 0)
         {
@@ -535,6 +580,7 @@ impl Engine {
     ///
     /// # Errors
     /// The store or the log failed to open, or replay failed.
+    #[allow(clippy::too_many_lines)]
     pub fn open(cfg: EngineConfig) -> Result<Engine> {
         let budgets = Budgets::new(&cfg.budget);
         let gc = Arc::new(GcSlot::default());
@@ -558,6 +604,11 @@ impl Engine {
         };
         let max_ts = max_ts_of_units(store.as_ref())?;
         let prepared = scan_prepared(store.as_ref(), None)?;
+        // Splits in progress are known before the log replays: their
+        // sources' writes are mirrored as they apply.
+        let shards = Arc::new(crate::shards::Shards::default());
+        shards.set_no_wait(cfg.log.manual);
+        shards.load(store.as_ref(), None)?;
         let sm = Arc::new(StoreMachine {
             store: Arc::clone(&store),
             observers: RwLock::new(Vec::new()),
@@ -566,6 +617,7 @@ impl Engine {
             unit_ts: RwLock::new(std::collections::HashMap::new()),
             prepared_units: std::sync::atomic::AtomicUsize::new(prepared.len()),
             prepared: Mutex::new(prepared),
+            shards: Arc::clone(&shards),
         });
         let leaders = Arc::new(crate::leader::Leaders::new(1, cfg.replicated));
         let log = Arc::new(LocalLog::open(
@@ -603,6 +655,7 @@ impl Engine {
                     Arc::clone(&log),
                     cfg.replicated,
                     Arc::clone(&leaders),
+                    Arc::clone(&shards),
                 ),
                 log,
                 budgets,
@@ -623,6 +676,17 @@ impl Engine {
             inner: Arc::downgrade(&engine.inner),
         }));
         engine.set_version_gc(txn_gc);
+        // A shard born at a split's cutover holds its source's versions:
+        // this node's later commits to it must be above every one of them,
+        // whichever node led the source.
+        let weak_txn = Arc::downgrade(&engine.inner.txn);
+        let observe: Arc<dyn Fn(&crate::shards::Born) + Send + Sync> =
+            Arc::new(move |b: &crate::shards::Born| {
+                if let Some(t) = weak_txn.upgrade() {
+                    t.observe(keys::Ts(b.ts));
+                }
+            });
+        engine.shards().on_born(&observe);
         // Prepared transactions come back, and commits across units a crash
         // left unfinished are resolved, before anything reads.
         engine.inner.txn.recover_once(&engine);
@@ -954,6 +1018,11 @@ impl Engine {
         let mut u = self.inner.router.applied();
         u.sort_unstable();
         u
+    }
+
+    /// Splits and merges known here.
+    pub(crate) fn shards(&self) -> &crate::shards::Shards {
+        &self.inner.sm.shards
     }
 
     pub(crate) fn leaders(&self) -> &crate::leader::Leaders {
@@ -1393,7 +1462,7 @@ pub fn unit_of_key(key: &[u8]) -> UnitId {
     };
     let tenant = u64::from_be_bytes(head.try_into().unwrap_or([0; 8]));
     if tenant != keys::META_TENANT {
-        return UnitId(tenant);
+        return crate::shards::unit_of_tenant_key(tenant, key);
     }
     let meta = keys::unit_meta_key(0, b"");
     let head = &meta[..meta.len() - 8];

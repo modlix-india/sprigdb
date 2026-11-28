@@ -23,7 +23,9 @@
 #                       gateway n (1..5): bolt B+100n, http +1, kafka +2, peer +3,
 #                       mongo +4, amqp +5, mysql +6, mariadb +7, redis +9;
 #                       Raft B+70+n; readyz B+90+n
-#   SPRIG_LIVE_NAME   name of the etcd container (default sprig-live-etcd)
+#   SPRIG_LIVE_NAME   name of the etcd container (default $LIVE_PREFIX-etcd)
+#   LIVE_PREFIX       prefix of this stack's container names (default sprig-live-$USER),
+#                     so two agents' stacks on one machine don't share or remove one etcd
 #   SPRIG_LIVE_RAFT_SYNC_PIPELINE  passed to the gateways as SPRIGDB_ENGINE_RAFT_SYNC_PIPELINE
 #   SPRIG_LIVE_PLACEMENT  `on`: each tenant's unit only on the nodes its descriptor
 #                     names (SPRIGDB_ENGINE_PLACEMENT); default: every node holds every unit
@@ -36,7 +38,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 B=${SPRIG_LIVE_PORT:-45000}
 S=${SPRIG_LIVE_STATE:-$ROOT/target/live-stack}
 BIN=${SPRIG_LIVE_BIN:-$ROOT/target/debug}
-NAME=${SPRIG_LIVE_NAME:-sprig-live-etcd}
+NAME=${SPRIG_LIVE_NAME:-${LIVE_PREFIX:-sprig-live-${USER:-$(id -un)}}-etcd}
 ETCD_PORT=$((B + 79))
 ETCD=http://127.0.0.1:$ETCD_PORT
 ADMIN=http://127.0.0.1:$((B + 80))

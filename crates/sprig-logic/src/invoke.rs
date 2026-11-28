@@ -581,6 +581,25 @@ fn const_value(e: &sqlparser::ast::Expr) -> Option<Value> {
     use sqlparser::ast::{Expr, UnaryOperator, Value as V};
     match e {
         Expr::Nested(x) => const_value(x),
+        // A string with a character set introducer (`_utf8mb4'2'`, or
+        // `_utf8mb4 X'32'` as the logic layer writes text arguments,
+        // Redis's `FCALL` ones among them): its text.
+        Expr::Prefixed { prefix, value } if prefix.value.starts_with('_') => match &**value {
+            Expr::Value(v) => match &v.value {
+                V::HexStringLiteral(h) => {
+                    let bytes = (0..h.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+                        .collect::<Option<Vec<u8>>>()?;
+                    String::from_utf8(bytes).ok().map(Value::String)
+                }
+                _ => match const_value(value)? {
+                    Value::String(s) => Some(Value::String(s)),
+                    _ => None,
+                },
+            },
+            _ => None,
+        },
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
@@ -985,6 +1004,15 @@ mod tests {
         assert_eq!(c[0].args, vec![json!(7), json!(-3)]);
         assert_eq!(c[3].args, vec![json!("it's"), Value::Null, json!(true)]);
         assert!(select_calls("SELECT f(1) FROM t").is_none());
+        // Text with a character set introducer (Redis FCALL's arguments).
+        let c = select_calls(
+            "SELECT `db`.`add2`(_utf8mb4'2', _utf8mb4'it''s', _utf8mb4 X'33', _utf8mb4 X'C3A9')",
+        )
+        .unwrap();
+        assert_eq!(
+            c[0].args,
+            vec![json!("2"), json!("it's"), json!("3"), json!("é")]
+        );
         let s = splice(
             "SELECT\n  é(1), f(2)",
             vec![(9..14, "7 AS `é(1)`".into()), (16..20, "8".into())],

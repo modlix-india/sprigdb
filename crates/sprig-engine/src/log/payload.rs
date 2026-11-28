@@ -190,6 +190,20 @@ pub fn decode_into(data: &[u8], batch: &mut StoreBatch) -> Result<()> {
     Ok(())
 }
 
+/// The payload's only operation when it is exactly one put: its column
+/// family, key and value.
+#[must_use]
+pub(crate) fn single_put(data: &[u8]) -> Option<(Cf, &[u8], &[u8])> {
+    let mut r = Reader(data);
+    if r.byte().ok()? != FORMAT || r.byte().ok()? != PUT {
+        return None;
+    }
+    let cf = r.cf().ok()?;
+    let k = r.slice().ok()?;
+    let v = r.slice().ok()?;
+    r.0.is_empty().then_some((cf, k, v))
+}
+
 /// One operation of a payload as stored: its code, all its bytes, and for a
 /// note or a blob reference the bytes it carries.
 pub(crate) type RawOp<'a> = (u8, &'a [u8], &'a [u8]);

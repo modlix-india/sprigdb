@@ -602,8 +602,13 @@ async fn know_unit(tenant: u64) -> Option<bool> {
     }
 }
 
-/// The tenant a unit belongs to: its own, or a partition group's tenant.
+/// The tenant a unit belongs to: its own, a partition group's tenant, or
+/// a shard's (a table split into units of its own; such a unit follows its
+/// tenant's descriptor, as partition groups do, and is led on its home).
 pub(crate) fn tenant_of_unit(unit: u64) -> u64 {
+    if let Some((t, _)) = sprig_engine::shards::shard_of_unit(sprig_engine::UnitId(unit)) {
+        return t;
+    }
     sprig_streams::seg::group_of_unit(unit).map_or(unit, |(t, _)| t)
 }
 
@@ -1514,8 +1519,10 @@ impl sprig_engine::ApplyObserver for FollowCatalogs {
         let Some(e) = self.engine.upgrade() else {
             return;
         };
+        // A follower: its cached catalog reloads from what was applied,
+        // and keeps serving until the reload is in.
         if e.leader_epoch(unit) == 0 && writes_catalog(unit.0, entries) {
-            let _ = self.cache.evict(sprig_common::ids::TenantId(unit.0));
+            self.cache.applied(sprig_common::ids::TenantId(unit.0));
         }
     }
 }

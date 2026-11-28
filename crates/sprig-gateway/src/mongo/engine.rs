@@ -263,6 +263,19 @@ pub(super) async fn route(
         Ok(true) => {}
         Err(e) => return Some(Err(e)),
     }
+    // A logic function: the command path runs it as SQL's `CALL` on the
+    // connection's session, whose statements run on the engine. A store
+    // transaction can't take that call into it, so inside one it is
+    // refused as MongoDB refuses a command a transaction can't run.
+    if name == "sprigCall" {
+        if body.get_bool("autocommit") == Ok(false) {
+            return Some(Err(MongoError::new(
+                code::OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
+                "sprigCall can't run inside a transaction on a database stored on the SprigDB engine yet; call it outside the transaction",
+            )));
+        }
+        return None;
+    }
     // A rename stays on the engine (moving a collection to a database on
     // the old path would hide it).
     if name == "renameCollection"

@@ -1027,7 +1027,17 @@ impl PassSession {
     /// (`crate::engine::infoschema`).
     async fn engine_infoschema(&self, sql: &[u8]) -> Option<Result<Answer>> {
         let text = std::str::from_utf8(sql).ok()?;
-        if !crate::engine::infoschema::reads_tables(text) {
+        // A tenant without MariaDB: the tables that name no schema too.
+        let engine_only = self.tenant.as_deref().is_some_and(|ts| {
+            ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER
+        });
+        // A tenant with MariaDB keeps its backend's answer for a query that
+        // reads one of them too.
+        let extra = crate::engine::infoschema::reads_extra(text);
+        if extra && !engine_only {
+            return None;
+        }
+        if !crate::engine::infoschema::reads_tables(text) && !extra {
             if text.to_ascii_lowercase().contains("information_schema") {
                 tracing::info!(
                     sql = text,

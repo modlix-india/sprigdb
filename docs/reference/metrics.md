@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-502 metrics in 56 groups.
+504 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -656,6 +656,13 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_settings_clamped_values` | gauge | `scope` | sprig-controller | Setting values clamped to a wider scope's bounds; `scope` is the scope of the clamped value. Unit: count. |
 | `sprig_settings_tree_lag_seconds` | gauge | - | sprig-controller | Time the last copy of inherited settings down a tenant tree took. Unit: seconds. |
 | `sprig_settings_tree_syncs_total` | counter | `outcome` | sprig-controller | Syncs of inherited settings down tenant trees; `outcome` is `current`, `copied`, `blocked` or `error`. Unit: count. |
+
+## `sprig_shard_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_shard_cutover_seconds` | histogram | - | sprig-gateway | Time a table split's or merge's cutover held writes into its source shard on this node: from the cutover's proposal under the source's fence until it applied. Unit: seconds. |
+| `sprig_shard_jobs_total` | counter | `outcome` | sprig-gateway | Passes of shard split and merge jobs this node carried out as the sources' leader; `outcome` is `done` (every source cut over) or `retry` (a pass failed and runs again). Unit: count. |
 
 ## `sprig_sink_*`
 

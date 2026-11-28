@@ -1,0 +1,550 @@
+//! Shard splits and merges, carried out by the node that leads the sources.
+//!
+//! A job starts with its `Build` entry in each source's log
+//! (`POST /admin/v1/engine/shards:split` or `:merge`, on the node leading
+//! the tenant's units); from then on the job's state is the sources'
+//! replicated split state (`sprig_engine::shards`), so whichever node leads
+//! the sources next carries on from it:
+//!
+//! ```text
+//! every half second, for each source led here with a job building:
+//!   copy the source's span in slices (Chunk entries, paced)
+//!   once every source of the job is copied (a merge: both, led here):
+//!     cutover on each source, under its fence (writes into the span
+//!     wait for the cutover's commit, then go to the new shards)
+//!   start the new shards' Raft groups here (they follow the tenant's
+//!   descriptor, as partition groups do, and are led on its home)
+//! ```
+//!
+//! A copy cut short by a leadership change starts over on the next leader
+//! (copying a slice twice writes the same versions again). A table's rows
+//! move as the engine routes them: by the hash of each entry's key.
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sprig_common::{Result, SprigCode, SprigError};
+use sprig_engine::keys;
+use sprig_engine::shards::{self, Phase, SplitCmd, SplitSpec, Target};
+use sprig_engine::{Durability, Engine, UnitId};
+
+use crate::node_engine;
+
+/// The admin path prefix: `POST /admin/v1/engine/shards:<action>`.
+pub const SHARDS_PATH: &str = "/admin/v1/engine/shards:";
+/// Bytes of stored entries per copied slice.
+const CHUNK_BYTES: usize = 1 << 20;
+/// The copy's pace, per source (keeps the Raft driver's apply stalls short
+/// and leaves the disk to the writers).
+const COPY_BYTES_PER_SECOND: u64 = 96 << 20;
+/// Most children one split makes.
+const MAX_WAYS: u64 = 4;
+
+/// Jobs being carried out here.
+static RUNNING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn bad(m: impl Into<String>) -> SprigError {
+    SprigError::new(SprigCode::AdminRequestInvalid, m.into())
+}
+
+/// Starts the loop that carries out jobs whose sources are led here.
+pub fn start(stop: sprig_common::CancellationToken) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            tick();
+        }
+    });
+}
+
+fn tick() {
+    let Ok(e) = node_engine::engine() else {
+        return;
+    };
+    for (unit, st) in e.split_sources() {
+        if st.phase != Phase::Building || e.leader_epoch(unit) == 0 {
+            continue;
+        }
+        let job = st.spec.job;
+        if !running().get_or_insert_with(HashSet::new).insert(job) {
+            continue;
+        }
+        let e = e.clone();
+        let spec = st.spec.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("sprig-split-{job}"))
+            .spawn(move || {
+                match drive(&e, &spec) {
+                    Ok(true) => {
+                        metrics::counter!("sprig_shard_jobs_total", "outcome" => "done").increment(1);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        metrics::counter!("sprig_shard_jobs_total", "outcome" => "retry").increment(1);
+                        tracing::warn!(job, error = %err, "split: a pass of the job failed; it is tried again");
+                    }
+                }
+                if let Some(r) = running().as_mut() {
+                    r.remove(&job);
+                }
+            });
+        if spawned.is_err()
+            && let Some(r) = running().as_mut()
+        {
+            r.remove(&job);
+        }
+    }
+}
+
+/// One pass of a job: copies, then cutovers once every source is copied.
+/// `Ok(true)` once every source cut over here.
+#[allow(clippy::too_many_lines)]
+fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
+    let sources = spec.source_units();
+    // Every source of the job must be led here (a tenant's units are led
+    // on its home); else the node that leads them carries it out.
+    if sources.iter().any(|u| e.leader_epoch(*u) == 0) {
+        return Ok(false);
+    }
+    let started = Instant::now();
+    let mut copied = 0u64;
+    for &u in &sources {
+        if e.split_state(u)
+            .is_some_and(|s| s.spec.job == spec.job && s.phase == Phase::Retired)
+        {
+            continue;
+        }
+        let mut after = Vec::new();
+        let t0 = Instant::now();
+        let mut bytes = 0u64;
+        while let Some((from, to)) = e.next_split_chunk(u, &after, CHUNK_BYTES)? {
+            if e.leader_epoch(u) == 0 {
+                return Ok(false);
+            }
+            let cmd = SplitCmd::Chunk {
+                job: spec.job,
+                from,
+                to: to.clone(),
+            };
+            e.propose_split(u, &cmd, Durability::Strict)?
+                .wait_applied()?;
+            after = to;
+            bytes += CHUNK_BYTES as u64;
+            copied += 1;
+            // Pace: no faster than the copy rate.
+            let due = Duration::from_millis(bytes.saturating_mul(1000) / COPY_BYTES_PER_SECOND);
+            if let Some(wait) = due.checked_sub(t0.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+    }
+    let copy_s = started.elapsed().as_secs_f64();
+    let raft = node_engine::engine_raft()
+        .ok_or_else(|| SprigError::internal("split: this node's engine doesn't replicate"))?;
+    // The new shards' groups start here before the cutover, with the
+    // sources' voters, and elect this node: they take no writes until they
+    // are born, and then take them at once (no election in the pause).
+    let voters = raft
+        .node()
+        .status(sources[0].0)
+        .map(|s| {
+            let mut v = s.voters;
+            v.sort_unstable();
+            v
+        })
+        .unwrap_or_default();
+    let t0 = Instant::now();
+    for t in spec.target_units() {
+        if let Err(err) = raft.start_unit(t, &voters) {
+            tracing::warn!(unit = t.0, error = %err, "split: a new shard's group didn't start here");
+        }
+    }
+    for t in spec.target_units() {
+        while e.leader_epoch(t) == 0 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if e.leader_epoch(t) == 0 {
+            // Another replica won; the preferred-leader thread brings it
+            // home. Cut over anyway: the pause then includes the transfer.
+            tracing::info!(unit = t.0, "split: a new shard isn't led here yet");
+        }
+    }
+    let led_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Cut every source over, back to back (a merge's second source closes
+    // the gap where the first is retired and its target not yet born).
+    let mut fence_ms = Vec::new();
+    for &u in &sources {
+        if e.split_state(u)
+            .is_some_and(|s| s.spec.job == spec.job && s.phase == Phase::Retired)
+        {
+            continue;
+        }
+        let st = raft
+            .node()
+            .status(u.0)
+            .ok_or_else(|| SprigError::internal("split: the source's group isn't here"))?;
+        if !st.is_leader || !st.voters_outgoing.is_empty() || !st.learners.is_empty() {
+            // A membership change is under way: wait for it.
+            return Ok(false);
+        }
+        let mut voters = st.voters.clone();
+        voters.sort_unstable();
+        let t0 = Instant::now();
+        let ticket = e.propose_cutover(
+            u,
+            spec.job,
+            voters,
+            sprig_raft::INIT_INDEX,
+            Durability::Strict,
+        )?;
+        if let Err(err) = ticket.wait_applied() {
+            e.lift_cutover_fence(u);
+            return Err(err);
+        }
+        let held = t0.elapsed();
+        metrics::histogram!("sprig_shard_cutover_seconds").record(held.as_secs_f64());
+        fence_ms.push(held.as_secs_f64() * 1000.0);
+    }
+
+    tracing::info!(
+        job = spec.job,
+        tenant = spec.tenant,
+        sources = ?spec.sources,
+        targets = ?spec.targets.iter().map(|t| t.shard).collect::<Vec<_>>(),
+        chunks = copied,
+        copy_seconds = copy_s,
+        cutover_fence_ms = ?fence_ms,
+        new_shards_led_ms = led_ms,
+        "split: the job cut over"
+    );
+    Ok(true)
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
+
+/// Every shard id `tenant`'s jobs known here use.
+fn used_shards(e: &Engine, tenant: u64) -> BTreeSet<u32> {
+    let mut used = BTreeSet::new();
+    for (_, st) in e.split_sources() {
+        if st.spec.tenant == tenant {
+            used.extend(st.spec.sources.iter().copied());
+            used.extend(st.spec.targets.iter().map(|t| t.shard));
+        }
+    }
+    used
+}
+
+fn fresh_shards(e: &Engine, tenant: u64, n: u64) -> Vec<u32> {
+    let next = used_shards(e, tenant)
+        .last()
+        .map_or(shards::FIRST_UNIT_SHARD, |m| {
+            (*m + 1).max(shards::FIRST_UNIT_SHARD)
+        });
+    (0..n)
+        .filter_map(|i| u32::try_from(u64::from(next) + i).ok())
+        .collect()
+}
+
+/// The objects of `tenant`'s shard 0 with their approximate sizes.
+fn shard0_objects(e: &Engine, tenant: u64) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    let mut object = 1u32;
+    loop {
+        let start = keys::object_range(tenant, 0, object).start;
+        let end = keys::shard_range(tenant, 0).end.unwrap_or_default();
+        let mut it = e.store().iter(
+            sprig_engine::Cf::Data,
+            sprig_engine::store::IterOpts {
+                lower: Some(start.clone()),
+                upper: Some(end),
+                ..sprig_engine::store::IterOpts::default()
+            },
+        );
+        it.seek(&start);
+        if !it.valid() || it.key().len() < 16 {
+            return out;
+        }
+        let o = u32::from_be_bytes(it.key()[12..16].try_into().unwrap_or([0; 4]));
+        if o >= keys::UNVERSIONED_OBJECT_MIN {
+            return out;
+        }
+        let size = e
+            .store()
+            .approx_size(sprig_engine::Cf::Data, &keys::object_range(tenant, 0, o));
+        out.push((o, size));
+        object = match o.checked_add(1) {
+            Some(n) => n,
+            None => return out,
+        };
+    }
+}
+
+/// `n` equal hash ranges of `[lo, hi)` (`hi` = `None`: 2^64): their starts.
+fn points(lo: u64, hi: Option<u64>, n: u64) -> Vec<u64> {
+    let hi = hi.map_or(1u128 << 64, u128::from);
+    let lo128 = u128::from(lo);
+    (0..n)
+        .map(|i| {
+            u64::try_from(lo128 + (hi - lo128) * u128::from(i) / u128::from(n)).unwrap_or(u64::MAX)
+        })
+        .collect()
+}
+
+fn leads_tenant(e: &Engine, tenant: u64) -> Result<()> {
+    if e.leader_epoch(UnitId(tenant)) == 0 {
+        return Err(SprigError::new(
+            SprigCode::ShardMoved,
+            "this node doesn't lead the tenant's unit; send the request to the tenant's home",
+        ));
+    }
+    Ok(())
+}
+
+/// Handles `POST /admin/v1/engine/shards:<action>` (`split`, `merge`,
+/// `list`, `abort`).
+///
+/// # Errors
+/// A bad request, the node doesn't lead the units, or the engine refused.
+pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
+    let action = path.strip_prefix(SHARDS_PATH).unwrap_or("");
+    let body: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|e| bad(format!("the body isn't JSON: {e}")))?
+    };
+    let e = node_engine::engine()?;
+    let tenant = body
+        .get("tenant")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad("'tenant' (a tenant id) is required"))?;
+    match action {
+        "list" => Ok(list(&e, tenant)),
+        "split" => split(&e, tenant, &body),
+        "merge" => merge(&e, tenant, &body),
+        "abort" => {
+            let shard = body.get("shard").and_then(Value::as_u64).unwrap_or(0);
+            let unit = shards::shard_unit(tenant, u32::try_from(shard).unwrap_or(0))
+                .unwrap_or(UnitId(tenant));
+            let st = e
+                .split_state(unit)
+                .filter(|s| s.phase == Phase::Building)
+                .ok_or_else(|| bad("that shard has no split building"))?;
+            e.propose_split(
+                unit,
+                &SplitCmd::Abort { job: st.spec.job },
+                Durability::Strict,
+            )?
+            .wait_applied()?;
+            Ok(json!({"aborted": st.spec.job}))
+        }
+        _ => Err(bad(format!("unknown shards action '{action}'"))),
+    }
+}
+
+fn list(e: &Engine, tenant: u64) -> Value {
+    let jobs: Vec<Value> = e
+        .split_sources()
+        .into_iter()
+        .filter(|(_, s)| s.spec.tenant == tenant)
+        .map(|(u, s)| {
+            json!({
+                "unit": u.0,
+                "source_shard": s.shard,
+                "job": s.spec.job,
+                "phase": match s.phase { Phase::Building => "building", Phase::Retired => "retired" },
+                "objects": s.spec.objects,
+                "targets": s.spec.targets.iter().map(|t| json!({"shard": t.shard, "lo": format!("{:#018x}", t.lo)})).collect::<Vec<_>>(),
+                "cut_ts": s.cut_ts,
+            })
+        })
+        .collect();
+    let mut maps = Vec::new();
+    for (o, size) in shard0_objects(e, tenant) {
+        let map = e.object_map(tenant, o);
+        maps.push(json!({
+            "object": o,
+            "shard0_bytes": size,
+            "map": map.map(|m| m.ranges.iter().map(|(lo, s)| json!({
+                "lo": format!("{lo:#018x}"),
+                "shard": s,
+                "unit": shards::shard_unit(tenant, *s).map(|u| u.0),
+                "bytes": e.store().approx_size(sprig_engine::Cf::Data, &keys::shard_range(tenant, *s)),
+            })).collect::<Vec<_>>()),
+        }));
+    }
+    json!({"tenant": tenant, "jobs": jobs, "objects": maps})
+}
+
+fn split(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
+    leads_tenant(e, tenant)?;
+    let ways = body.get("ways").and_then(Value::as_u64).unwrap_or(2);
+    if !(2..=MAX_WAYS).contains(&ways) {
+        return Err(bad(format!("'ways' must be 2 to {MAX_WAYS}")));
+    }
+    let job = now_ms();
+    let spec = if let Some(shard) = body.get("shard").and_then(Value::as_u64) {
+        // A shard of a sharded table splits again.
+        let shard = u32::try_from(shard).map_err(|_| bad("'shard' is too large"))?;
+        let (lo, hi) = shard0_objects(e, tenant)
+            .into_iter()
+            .filter_map(|(o, _)| e.object_map(tenant, o))
+            .find_map(|m| {
+                let i = m.ranges.iter().position(|(_, s)| *s == shard)?;
+                Some((m.ranges[i].0, m.ranges.get(i + 1).map(|r| r.0)))
+            })
+            .ok_or_else(|| bad(format!("shard {shard} serves no table here")))?;
+        let ids = fresh_shards(e, tenant, ways);
+        SplitSpec {
+            job,
+            tenant,
+            sources: vec![shard],
+            objects: Vec::new(),
+            targets: points(lo, hi, ways)
+                .into_iter()
+                .zip(ids)
+                .map(|(lo, shard)| Target { lo, shard })
+                .collect(),
+        }
+    } else {
+        // A table leaves the tenant's unit.
+        let object = match body.get("object") {
+            Some(Value::String(s)) if s == "largest" => shard0_objects(e, tenant)
+                .into_iter()
+                .filter(|(o, _)| e.object_map(tenant, *o).is_none())
+                .max_by_key(|(_, size)| *size)
+                .map(|(o, _)| o)
+                .ok_or_else(|| bad("the tenant has no table to split"))?,
+            Some(v) => v
+                .as_u64()
+                .and_then(|o| u32::try_from(o).ok())
+                .ok_or_else(|| bad("'object' is a table's object id, or \"largest\""))?,
+            None => return Err(bad("'object' or 'shard' is required")),
+        };
+        if object == 0 || object >= keys::UNVERSIONED_OBJECT_MIN {
+            return Err(SprigError::new(
+                SprigCode::SplitNotAllowed,
+                "only tables split into shards",
+            ));
+        }
+        if e.object_map(tenant, object).is_some() {
+            return Err(SprigError::new(
+                SprigCode::SplitNotAllowed,
+                "that table is sharded already: split one of its shards",
+            ));
+        }
+        let ids = fresh_shards(e, tenant, ways);
+        SplitSpec {
+            job,
+            tenant,
+            sources: vec![0],
+            objects: vec![object],
+            targets: points(0, None, ways)
+                .into_iter()
+                .zip(ids)
+                .map(|(lo, shard)| Target { lo, shard })
+                .collect(),
+        }
+    };
+    start_job(e, &spec)
+}
+
+fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
+    leads_tenant(e, tenant)?;
+    let want: Vec<u32> = body
+        .get("shards")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().and_then(|x| u32::try_from(x).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let [a, b] = want.as_slice() else {
+        return Err(bad("'shards' must name two neighbouring shards"));
+    };
+    let (lo, ok) = shard0_objects(e, tenant)
+        .into_iter()
+        .filter_map(|(o, _)| e.object_map(tenant, o))
+        .find_map(|m| {
+            let i = m.ranges.iter().position(|(_, s)| s == a || s == b)?;
+            let next = m.ranges.get(i + 1)?;
+            let pair =
+                (m.ranges[i].1 == *a && next.1 == *b) || (m.ranges[i].1 == *b && next.1 == *a);
+            Some((m.ranges[i].0, pair))
+        })
+        .ok_or_else(|| bad("those shards serve no table here"))?;
+    if !ok {
+        return Err(SprigError::new(
+            SprigCode::SplitNotAllowed,
+            "only neighbouring shards of one table merge",
+        ));
+    }
+    let id = fresh_shards(e, tenant, 1)[0];
+    let spec = SplitSpec {
+        job: now_ms(),
+        tenant,
+        sources: vec![*a, *b],
+        objects: Vec::new(),
+        targets: vec![Target { lo, shard: id }],
+    };
+    start_job(e, &spec)
+}
+
+fn start_job(e: &Engine, spec: &SplitSpec) -> Result<Value> {
+    spec.validate()?;
+    for u in spec.source_units() {
+        if e.leader_epoch(u) == 0 {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "this node doesn't lead every source shard; retry on the tenant's home",
+            ));
+        }
+        if e.split_state(u).is_some_and(|s| s.phase == Phase::Building) {
+            return Err(SprigError::new(
+                SprigCode::ShardBusy,
+                "a split or merge already holds that shard",
+            ));
+        }
+    }
+    for u in spec.source_units() {
+        e.propose_split(u, &SplitCmd::Build(spec.clone()), Durability::Strict)?
+            .wait_applied()?;
+    }
+    tracing::info!(job = spec.job, tenant = spec.tenant, sources = ?spec.sources, targets = ?spec.targets, "split: a job started");
+    Ok(json!({
+        "job": spec.job,
+        "sources": spec.sources,
+        "objects": spec.objects,
+        "targets": spec.targets.iter().map(|t| json!({"shard": t.shard, "lo": format!("{:#018x}", t.lo)})).collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_points_cover_the_range() {
+        assert_eq!(points(0, None, 2), vec![0, 1 << 63]);
+        assert_eq!(points(0, None, 4), vec![0, 1 << 62, 1 << 63, 3 << 62]);
+        assert_eq!(points(1 << 63, None, 2), vec![1 << 63, 3 << 62]);
+        assert_eq!(points(0, Some(1 << 62), 2), vec![0, 1 << 61]);
+    }
+}

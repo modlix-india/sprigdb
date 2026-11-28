@@ -1956,6 +1956,48 @@ pub async fn definers_of(
     Ok(e.1.clone())
 }
 
+/// The accounts defining `SQL SECURITY DEFINER` routines of a tenant
+/// without MariaDB, read from the engine catalog in `cat` (cached per
+/// catalog version, as [`definers_of`] caches MariaDB's answer). Those
+/// routines aren't wrapped: the engine runs them under their definer's
+/// account, so its policies apply; the accounts are listed so the session's
+/// context carries the same `"d"` entries as on MariaDB. A definer that is
+/// no user of the tenant (its administrator) is left out.
+#[must_use]
+pub fn engine_definers(cat: &TenantCatalog) -> std::collections::BTreeSet<String> {
+    let tenant = cat.tenant.0;
+    if let Some((v, set)) = definers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&tenant)
+        && *v == cat.version
+    {
+        return set.clone();
+    }
+    let mut found = std::collections::BTreeSet::new();
+    if let (Some(eng), Some(auth)) = (crate::engine::catalog::of(cat), TenantAuth::of(cat)) {
+        for r in eng.routines.values() {
+            let Ok((c, _)) = &r.def else { continue };
+            if c.chars.invoker == Some(true) {
+                continue;
+            }
+            let (u, h) = &r.cx.definer;
+            if let Some(a) = auth
+                .accounts(u)
+                .iter()
+                .find(|a| a.row.host.eq_ignore_ascii_case(h))
+            {
+                found.insert(format!("t{tenant}_u{}", a.row.user_id.0));
+            }
+        }
+    }
+    definers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(tenant, (cat.version, found.clone()));
+    found
+}
+
 /// The `@sprig_rls` contexts of `accounts`, as the session's `"d"`: each
 /// definer's policies at the catalog's auth version, compiled with its
 /// default roles (a `SECURITY DEFINER` function runs with its definer's

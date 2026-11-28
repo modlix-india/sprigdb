@@ -35,6 +35,12 @@ impl UnitSnapshots for EngineSnapshots {
     }
 
     fn ingest(&self, unit: UnitId, index: u64, data: &[u8]) -> Result<(), RaftError> {
+        if data.is_empty() && index > 0 && self.engine.unit_born_here(unit) {
+            // A new group's starting point (a drop is index 0) for a unit
+            // a split's cutover gave birth to here (or is giving birth to):
+            // its keys are already in the store, copied by its source.
+            return Ok(());
+        }
         if data.is_empty() {
             let mut empty = Vec::new();
             // An empty unit: an export of nothing.

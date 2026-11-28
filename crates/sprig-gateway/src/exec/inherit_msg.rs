@@ -1913,13 +1913,6 @@ impl PassSession {
                     inherited::mq::resolve_target(&svc, me, &t, &db, kind, &name).await?;
                 let stamped = inherited::mq::stamp(m, &key, &tname, &my_name)
                     .map_err(|e| SprigError::standard(3140, *b"22032", e.text))?;
-                if !self.offsets_in_transaction() {
-                    return Box::pin(inherited::mq::publish_into(
-                        &svc, &tchain, &db, stamped, mandatory,
-                    ))
-                    .await
-                    .map(Some);
-                }
                 let strict = svc.settings.get(
                     &sprig_inherit::msg::settings::CROSS_TENANT_MESSAGING_STRICT,
                     &cat.setting_ctx(&svc.dc),
@@ -1927,9 +1920,17 @@ impl PassSession {
                 ) == "on";
                 // The message is the publisher's data, stored in the
                 // target's home data center: the publisher's residency
-                // decides (as for broadcasts and stream publishes).
+                // decides (as for broadcasts and stream publishes), inside
+                // a transaction or not.
                 if strict {
                     inherited::check_residency(&svc, me, tid, SprigCode::InheritResidency).await?;
+                }
+                if !self.offsets_in_transaction() {
+                    return Box::pin(inherited::mq::publish_into(
+                        &svc, &tchain, &db, stamped, mandatory,
+                    ))
+                    .await
+                    .map(Some);
                 }
                 if crate::amqp::queues::messages_on_engine(tid.0) {
                     // Inside a transaction, on the engine: the member's

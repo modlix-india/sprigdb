@@ -2202,6 +2202,9 @@ impl Session {
             Ok(x) => x,
             Err(m) => return Ok(vec![Frame::error(m)]),
         };
+        if name.ends_with("_ro") && flags.refused_read_only() {
+            return Ok(vec![Frame::err(lua::RO_WRITE_FLAG)]);
+        }
         let read_only = name.ends_with("_ro") || flags.no_writes;
         let out = self
             .run_script(

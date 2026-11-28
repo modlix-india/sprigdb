@@ -562,6 +562,34 @@ impl TenantCache {
         waited.unwrap_or_else(|_| Err(load_timeout(tenant, limit)))
     }
 
+    /// Replication applied a write to `tenant`'s catalog records on this
+    /// node: reloads it from them in the background, while the cached
+    /// snapshot keeps serving until the new one is in (an eviction here
+    /// left logins and statements with nothing to serve during the
+    /// reload, and a failed reload became a refused login). A version
+    /// reached by accepting a gap no longer counts: the reload reads what
+    /// was applied. A tenant not cached here is left alone.
+    pub fn applied(&self, tenant: TenantId) {
+        let Some(slot) = self
+            .inner
+            .slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tenant)
+            .cloned()
+        else {
+            return;
+        };
+        let mut st = slot.lock();
+        if let Some(c) = &st.current {
+            st.reached = Want::of(c);
+        }
+        // A load already running may have read before the write: one more
+        // follows it (`finish`), from this node's records.
+        st.writer_requested = true;
+        self.inner.start_load(&slot, &mut st);
+    }
+
     /// Drops `tenant` from the cache; `true` if it was cached.
     #[must_use = "whether the tenant was cached"]
     pub fn evict(&self, tenant: TenantId) -> bool {

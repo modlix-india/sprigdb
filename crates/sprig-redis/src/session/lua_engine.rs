@@ -509,6 +509,9 @@ impl Session {
         let text = String::from_utf8_lossy(&source).into_owned();
         let sha = lua::sha1_hex(&source);
         let (flags, body) = lua::shebang(&text).map_err(Frame::error)?;
+        if name.ends_with("_ro") && flags.refused_read_only() {
+            return Err(Frame::err(lua::RO_WRITE_FLAG));
+        }
         Ok(Prepared {
             body: lua::Body::Script {
                 source: body,

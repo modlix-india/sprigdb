@@ -14,6 +14,7 @@
 //! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout = n` | the gateway's own (backend connections keep theirs) |
 //! | `SET group_concat_max_len = n`, `max_execution_time = n` (3306), `max_statement_time = x` (3307) | as is |
 //! | `SET max_recursive_iterations = n \| DEFAULT` (3307; 3306's `cte_max_recursion_depth` arrives under this name) | as is (`WITH RECURSIVE`'s limit) |
+//! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
 //! | `SET NAMES cs [COLLATE c]` (a character set the engine knows) | `character_set_client`, `_connection`, `_results`, `collation_connection` (without `COLLATE`: the session's `character_set_collations` entry, else the default) |
 //!
 //! Switches: `autocommit`, `foreign_key_checks`, `unique_checks`,
@@ -190,6 +191,9 @@ pub(super) enum Assign {
         /// The MySQL persona's (else MariaDB's).
         mysql: bool,
     },
+    /// `default_storage_engine`: the engine as written (`DEFAULT`:
+    /// `InnoDB`); each persona checks it against its own engines.
+    Engine(String),
     /// `SET NAMES cs [COLLATE c]`: the character set as the server names
     /// it, and the collation (checked to belong to it) when one is given.
     Names {
@@ -439,6 +443,24 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
             mysql: false,
         });
     }
+    if name == "default_storage_engine" {
+        let v = match value.kind {
+            TokenKind::Word | TokenKind::QuotedIdent => {
+                String::from_utf8_lossy(&lex::ident_value(value.bytes(sql))).into_owned()
+            }
+            TokenKind::String => String::from_utf8(lex::string_value(
+                value.bytes(sql),
+                opts.no_backslash_escapes,
+            )?)
+            .ok()?,
+            _ => return None,
+        };
+        return Some(Assign::Engine(if v.eq_ignore_ascii_case("default") {
+            "InnoDB".to_owned()
+        } else {
+            v
+        }));
+    }
     if name == "innodb_lock_wait_timeout" {
         if word(value, sql).as_deref() == Some("default") {
             return Some(Assign::LockWait(None));
@@ -561,6 +583,34 @@ fn all_engine(cat: &TenantCatalog) -> bool {
         .all(|d| engine.is_some_and(|e| e.dbs.contains(&d.db_id)))
 }
 
+/// The engine `SET default_storage_engine = <written>` names, as the
+/// port's server names it; `None` for one it doesn't have (1286). Observed
+/// on MariaDB 11.8 (`InnoDB`, `MyISAM`, `MEMORY` (`HEAP`), `Aria`, `CSV`)
+/// and MySQL 8.4 (`InnoDB`, `MyISAM`, `MEMORY`, `CSV`, `ARCHIVE`,
+/// `BLACKHOLE`, `MRG_MYISAM`). A table created under one is still made as
+/// the engine substitution rules say.
+fn storage_engine(written: &str, mysql: bool) -> Option<&'static str> {
+    let both: &[(&str, &'static str)] = &[
+        ("innodb", "InnoDB"),
+        ("myisam", "MyISAM"),
+        ("memory", "MEMORY"),
+        ("heap", "MEMORY"),
+        ("csv", "CSV"),
+    ];
+    let maria: &[(&str, &'static str)] = &[("aria", "Aria")];
+    let my: &[(&str, &'static str)] = &[
+        ("archive", "ARCHIVE"),
+        ("blackhole", "BLACKHOLE"),
+        ("mrg_myisam", "MRG_MYISAM"),
+        ("merge", "MRG_MYISAM"),
+    ];
+    let w = written.to_ascii_lowercase();
+    both.iter()
+        .chain(if mysql { my } else { maria })
+        .find(|(n, _)| *n == w)
+        .map(|(_, e)| *e)
+}
+
 impl PassSession {
     /// A `SET` the gateway keeps (see the module docs): `Some` once
     /// answered, `None` when MariaDB still answers it.
@@ -608,8 +658,20 @@ impl PassSession {
             return Ok(None);
         }
         let mut new_sql_mode: Option<(Option<String>, String)> = None;
+        let mut engine: Option<&'static str> = None;
         for a in &assigns {
             match a {
+                Assign::Engine(written) => {
+                    let Some(e) = storage_engine(written, on_mysql) else {
+                        let e = sprig_common::SprigError::standard(
+                            1286,
+                            *b"42000",
+                            format!("Unknown storage engine '{written}'"),
+                        );
+                        return self.fail(out, &e).await.map(Some);
+                    };
+                    engine = Some(e);
+                }
                 Assign::PersonaVar { mysql, .. } if *mysql != on_mysql => return Ok(None),
                 Assign::SqlMode(text) => {
                     new_sql_mode = Some(if on_mysql {
@@ -679,6 +741,16 @@ impl PassSession {
                     }
                     Assign::PersonaVar { name, value, .. } => {
                         bs.vars_mut().vars.insert((*name).to_owned(), value.clone());
+                    }
+                    Assign::Engine(_) => {
+                        let v = engine.unwrap_or("InnoDB");
+                        bs.vars_mut()
+                            .vars
+                            .insert("default_storage_engine".to_owned(), v.to_owned());
+                        changes.push(SessionChange::SystemVariable {
+                            name: Bytes::from_static(b"default_storage_engine"),
+                            value: Bytes::from_static(v.as_bytes()),
+                        });
                     }
                     Assign::SqlMode(_) | Assign::LockWait(_) => {}
                 }
@@ -751,6 +823,28 @@ mod tests {
             p("SET LOCAL sql_notes = TRUE"),
             Some(vec![var(&["sql_notes"], "ON")])
         );
+    }
+
+    #[test]
+    fn default_storage_engine_as_each_server_names_it() {
+        assert_eq!(
+            p("SET default_storage_engine = MyISAM"),
+            Some(vec![Assign::Engine("MyISAM".into())])
+        );
+        assert_eq!(
+            p("SET SESSION default_storage_engine = 'heap'"),
+            Some(vec![Assign::Engine("heap".into())])
+        );
+        assert_eq!(
+            p("SET default_storage_engine = DEFAULT"),
+            Some(vec![Assign::Engine("InnoDB".into())])
+        );
+        assert_eq!(storage_engine("heap", false), Some("MEMORY"));
+        assert_eq!(storage_engine("aria", false), Some("Aria"));
+        assert_eq!(storage_engine("aria", true), None);
+        assert_eq!(storage_engine("archive", true), Some("ARCHIVE"));
+        assert_eq!(storage_engine("archive", false), None);
+        assert_eq!(storage_engine("foo", true), None);
     }
 
     #[test]

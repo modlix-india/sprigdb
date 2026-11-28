@@ -475,6 +475,7 @@ impl TxnShared {
     ) -> Result<Committed> {
         use super::transaction::Extra;
         self.drive_cross(path);
+        path.wait_split_fences(&mut writes.iter().map(|(k, _)| k.as_ref()));
         let notes_unit = path.notes_unit();
         let mut parts: BTreeMap<u64, UnitPart<'_>> = BTreeMap::new();
         for (k, v) in writes {

@@ -80,6 +80,7 @@ pub mod net;
 pub mod raft;
 pub mod repl;
 pub mod rng;
+pub mod shards;
 pub mod split;
 pub mod trace;
 

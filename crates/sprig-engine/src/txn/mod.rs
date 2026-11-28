@@ -367,6 +367,19 @@ pub trait CommitPath: Send + Sync {
     }
     /// Tells the store side the oldest timestamp readers may still need.
     fn set_gc_watermark(&self, _ts: Ts) {}
+    /// Before a commit takes its latches: waits while a shard split's
+    /// cutover is on its way for a span one of `keys` is in.
+    fn wait_split_fences(&self, _keys: &mut dyn Iterator<Item = &[u8]>) {}
+    /// The physical key of a sharded object's logical key (see
+    /// `crate::shards`); `None` for any other key.
+    fn place_key(&self, _key: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    /// The physical ranges, one per shard, of a logical range inside one
+    /// sharded object; `None` otherwise.
+    fn place_range(&self, _range: &crate::keys::KeyRange) -> Option<Vec<crate::keys::KeyRange>> {
+        None
+    }
     /// The highest commit timestamp recovered from the log, if this path
     /// leaves raising the clock to the transaction layer.
     fn recovered_max_ts(&self) -> Option<Ts> {
@@ -377,6 +390,18 @@ pub trait CommitPath: Send + Sync {
 impl CommitPath for Engine {
     fn store(&self) -> &dyn SortedStore {
         Engine::store(self).as_ref()
+    }
+
+    fn wait_split_fences(&self, keys: &mut dyn Iterator<Item = &[u8]>) {
+        self.shards().wait_unfenced(keys);
+    }
+
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.shards().place(key)
+    }
+
+    fn place_range(&self, range: &crate::keys::KeyRange) -> Option<Vec<crate::keys::KeyRange>> {
+        self.shards().place_range(range)
     }
 
     fn shared(&self) -> &TxnShared {

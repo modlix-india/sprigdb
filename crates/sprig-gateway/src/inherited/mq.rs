@@ -851,6 +851,33 @@ pub async fn resolve_target(
     Ok((tid, tname, tchain))
 }
 
+/// Under the publisher's `residency.cross_tenant_messaging_strict = on`:
+/// 39243 when `publisher`'s residency doesn't allow `target`'s home data
+/// center (a targeted message is the publisher's data, stored there), as
+/// for SQL's targeted publishes, broadcasts and stream publishes.
+///
+/// # Errors
+/// 39243; the catalog's and the directory's.
+pub async fn target_residency(
+    svc: &Arc<TenantServices>,
+    publisher: TenantId,
+    target: TenantId,
+) -> Result<()> {
+    if target == publisher {
+        return Ok(());
+    }
+    let pcat = catalog(svc, publisher).await?;
+    let strict = svc.settings.get(
+        &sprig_inherit::msg::settings::CROSS_TENANT_MESSAGING_STRICT,
+        &pcat.setting_ctx(&svc.dc),
+        Some(&pcat.settings),
+    ) == "on";
+    if strict {
+        super::check_residency(svc, publisher, target, SprigCode::InheritResidency).await?;
+    }
+    Ok(())
+}
+
 /// Which definition a publish to `exchange` with `key` names in `chain`'s
 /// database `db`: an exchange definition of that name, or (the default
 /// exchange) a queue definition named by the key.
@@ -1347,6 +1374,7 @@ impl InheritVhost {
             let r = async {
                 let (tid, tname, tchain) =
                     resolve_target(&svc, me, &target, &db, kind, &name).await?;
+                target_residency(&svc, me, tid).await?;
                 let m = stamp(&m, &key, &tname, &origin).map_err(|e| sql_mq(&e))?;
                 Box::pin(ensure_vhost(&svc, &tchain, &db, Cause::Publish)).await?;
                 let engine = svc.mq.get().cloned().ok_or_else(|| {

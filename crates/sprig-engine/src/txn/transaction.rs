@@ -502,6 +502,24 @@ impl Txn {
         self.path.store()
     }
 
+    /// The physical key of `key`: under the shard its sharded object's map
+    /// routes it to (a table split into shard units), else `key` itself.
+    /// Locks, reads and writes all use physical keys; scans of a sharded
+    /// object read every shard and merge.
+    fn phys<'k>(&self, key: &'k [u8]) -> std::borrow::Cow<'k, [u8]> {
+        match self.path.place_key(key) {
+            Some(k) => std::borrow::Cow::Owned(k),
+            None => std::borrow::Cow::Borrowed(key),
+        }
+    }
+
+    /// [`Txn::phys`] for a key held as `Bytes`.
+    fn phys_bytes(&self, key: &Bytes) -> Bytes {
+        self.path
+            .place_key(key)
+            .map_or_else(|| key.clone(), Bytes::from)
+    }
+
     /// This transaction's id (higher is younger).
     #[must_use]
     pub fn id(&self) -> TxnId {
@@ -732,6 +750,7 @@ impl Txn {
     /// # Errors
     /// The transaction is not active, or the store failed.
     pub fn get_snapshot(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        let key = &*self.phys(key);
         self.ensure_active()?;
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
@@ -755,6 +774,9 @@ impl Txn {
     /// # Errors
     /// The transaction is not active, or the store failed.
     pub fn get_snapshot_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let placed: Vec<std::borrow::Cow<'_, [u8]>> = keys.iter().map(|k| self.phys(k)).collect();
+        let placed_refs: Vec<&[u8]> = placed.iter().map(AsRef::as_ref).collect();
+        let keys = placed_refs.as_slice();
         self.ensure_active()?;
         let mut out: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut rest: Vec<usize> = Vec::with_capacity(keys.len());
@@ -808,6 +830,7 @@ impl Txn {
     /// # Errors
     /// The transaction is not active, or the store failed.
     pub fn read_current(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        let key = &*self.phys(key);
         self.ensure_active()?;
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
@@ -854,6 +877,14 @@ impl Txn {
         limit: usize,
     ) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
         self.ensure_active()?;
+        if self.path.place_range(outer).is_some() {
+            let rts = self.read_ts();
+            let mut out = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                out.push(self.scan_at(r, Dir::Forward, limit, rts)?);
+            }
+            return Ok(out);
+        }
         for r in ranges {
             self.follow(&r.start)?;
         }
@@ -898,6 +929,14 @@ impl Txn {
         limit: usize,
         at: Ts,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        if let Some(parts) = self.path.place_range(range) {
+            let mut all = Vec::new();
+            for r in &parts {
+                let (rows, _) = self.scan_rows(r, dir, limit, at, false)?;
+                all.extend(rows.into_iter().filter_map(|r| r.value.map(|v| (r.key, v))));
+            }
+            return Ok(merge_placed(all, dir, limit));
+        }
         let (rows, _) = self.scan_rows(range, dir, limit, at, false)?;
         Ok(rows
             .into_iter()
@@ -1311,6 +1350,8 @@ impl Txn {
         req: &LockRequest,
         how: How,
     ) -> Result<Option<Grant>> {
+        let placed = self.phys_bytes(key);
+        let key = &placed;
         self.ensure_active()?;
         self.check_interrupt()?;
         // A writer that already committed past the view fails at once,
@@ -1344,6 +1385,8 @@ impl Txn {
     }
 
     async fn lock_get_core(&mut self, key: &Bytes, req: &LockRequest, how: How) -> Result<Locked> {
+        let placed = self.phys_bytes(key);
+        let key = &placed;
         let Some(grant) = self.lock_core(key, req, how).await? else {
             return Ok(Locked::Skipped);
         };
@@ -1402,6 +1445,8 @@ impl Txn {
     /// it and the transaction hasn't written the row. At other isolation
     /// levels, and for locks from earlier statements, it does nothing.
     pub fn unlock(&mut self, key: &Bytes) {
+        let placed = self.phys_bytes(key);
+        let key = &placed;
         if self.opts.isolation != Isolation::ReadCommitted || self.writes.get(key).is_some() {
             return;
         }
@@ -1423,6 +1468,12 @@ impl Txn {
     pub fn lock_gap(&mut self, range: &KeyRange) -> Result<()> {
         self.ensure_active()?;
         if !self.gap_locks() {
+            return Ok(());
+        }
+        if let Some(parts) = self.path.place_range(range) {
+            for r in &parts {
+                self.lock_gap(r)?;
+            }
             return Ok(());
         }
         let lo = Pos::at(Bytes::copy_from_slice(&range.start));
@@ -1462,7 +1513,7 @@ impl Txn {
         limit: usize,
         req: LockRequest,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.scan_lock_core(range, dir, limit, req, None, false, How::Async)
+        self.scan_lock_placed(range, dir, limit, req, None, false, How::Async)
             .await
     }
 
@@ -1477,7 +1528,7 @@ impl Txn {
         limit: usize,
         req: LockRequest,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        run_now(self.scan_lock_core(range, dir, limit, req, None, false, How::Blocking))
+        run_now(self.scan_lock_placed(range, dir, limit, req, None, false, How::Blocking))
     }
 
     /// [`Txn::scan_lock`] with the statement's `WHERE` as `keep(key,
@@ -1512,7 +1563,7 @@ impl Txn {
         F: FnMut(&[u8], &[u8]) -> bool + Send,
     {
         let keep: RowPred<'_> = &mut keep;
-        self.scan_lock_core(
+        self.scan_lock_placed(
             range,
             dir,
             limit,
@@ -1541,7 +1592,7 @@ impl Txn {
         F: FnMut(&[u8], &[u8]) -> bool + Send,
     {
         let keep: RowPred<'_> = &mut keep;
-        run_now(self.scan_lock_core(
+        run_now(self.scan_lock_placed(
             range,
             dir,
             limit,
@@ -1557,6 +1608,38 @@ impl Txn {
     fn semi_consistent_allowed(&self) -> bool {
         self.opts.isolation == Isolation::ReadCommitted
             && !(self.opts.persona == Persona::MariaDb && self.opts.snapshot_isolation)
+    }
+
+    /// [`Txn::scan_lock_core`] over each shard of a sharded object's range,
+    /// merged; over the range itself otherwise.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_lock_placed(
+        &mut self,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        req: LockRequest,
+        mut keep: Option<RowPred<'_>>,
+        semi_consistent: bool,
+        how: How,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let Some(parts) = self.path.place_range(range) else {
+            return self
+                .scan_lock_core(range, dir, limit, req, keep, semi_consistent, how)
+                .await;
+        };
+        let mut all = Vec::new();
+        for r in &parts {
+            let k: Option<RowPred<'_>> = match keep.as_mut() {
+                Some(f) => Some(&mut **f),
+                None => None,
+            };
+            all.extend(
+                self.scan_lock_core(r, dir, limit, req, k, semi_consistent, how)
+                    .await?,
+            );
+        }
+        Ok(merge_placed(all, dir, limit))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1805,6 +1888,8 @@ impl Txn {
         il: InsertLock,
         how: How,
     ) -> Result<InsertProbe> {
+        let placed = self.phys_bytes(key);
+        let key = &placed;
         self.ensure_active()?;
         let wait = if il.wait == Wait::SkipLocked {
             Wait::NoWait
@@ -1944,6 +2029,7 @@ impl Txn {
     // ----- writes ---------------------------------------------------------
 
     fn write_entry(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
+        let key = self.path.place_key(&key).map_or(key, Bytes::from);
         self.ensure_active()?;
         let (passed, took) = if let Some(passed) = self.xlocked.get(&key) {
             (*passed == self.stmt_seq, false)
@@ -2185,6 +2271,23 @@ impl Txn {
 /// ([`Txn::scan_many`]) are used alike.
 trait Visible {
     fn next_visible(&mut self) -> Result<Option<(Bytes, super::mvcc::Version)>>;
+}
+
+/// Rows of a sharded object read shard by shard, as one scan would give
+/// them: keys back under shard 0 (the object's logical keys), in `dir`
+/// order, the first `limit`.
+fn merge_placed(mut rows: Vec<(Bytes, Bytes)>, dir: Dir, limit: usize) -> Vec<(Bytes, Bytes)> {
+    for (k, _) in &mut rows {
+        if k.len() >= 12 {
+            *k = Bytes::from(crate::shards::with_shard(k, 0));
+        }
+    }
+    match dir {
+        Dir::Forward => rows.sort_by(|a, b| a.0.cmp(&b.0)),
+        Dir::Reverse => rows.sort_by(|a, b| b.0.cmp(&a.0)),
+    }
+    rows.truncate(limit);
+    rows
 }
 
 impl Visible for VersionScan<'_> {

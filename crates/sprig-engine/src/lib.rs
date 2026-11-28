@@ -31,6 +31,7 @@ pub mod observe;
 pub mod reads;
 pub mod repl;
 pub mod row;
+pub mod shards;
 pub mod snapshot;
 pub mod store;
 pub mod txn;

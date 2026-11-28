@@ -75,6 +75,11 @@ pub enum Outcome {
     Abort(Frame),
 }
 
+/// Redis 7's refusal of a script that may write (a shebang without
+/// `no-writes`) or a function without `no-writes`, under `EVAL_RO`,
+/// `EVALSHA_RO` or `FCALL_RO`, before it runs.
+pub const RO_WRITE_FLAG: &str = "Can not execute a script with write flag using *_ro command.";
+
 /// A script's shebang flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -83,6 +88,16 @@ pub struct Flags {
     pub shebang: bool,
     /// `no-writes`.
     pub no_writes: bool,
+}
+
+impl Flags {
+    /// Whether a `*_RO` command refuses the script before running it: it
+    /// has a shebang without `no-writes` (a script without a shebang runs,
+    /// read-only).
+    #[must_use]
+    pub fn refused_read_only(&self) -> bool {
+        self.shebang && !self.no_writes
+    }
 }
 
 /// Splits a shebang line off `body`: the flags and the body with the line
@@ -106,7 +121,9 @@ pub fn shebang(body: &str) -> Result<(Flags, String), String> {
     };
     for p in parts {
         if let Some(list) = p.strip_prefix("flags=") {
-            for fl in list.split(',').filter(|s| !s.is_empty()) {
+            // `flags=` is no flag; an empty one inside a list (`a,` or
+            // `a,,b`) is refused, as Redis 7 refuses it.
+            for fl in list.split(',').filter(|_| !list.is_empty()) {
                 match fl {
                     "no-writes" => f.no_writes = true,
                     "allow-oom" | "allow-stale" | "no-cluster" | "allow-cross-slot-keys" => {}
@@ -723,10 +740,21 @@ fn install_redis(
                         let cb: mlua::Function = t.get("callback").map_err(|_| {
                             mlua::Error::RuntimeError("ERR callback argument given to redis.register_function must be a function".into())
                         })?;
+                        // Redis 7 takes the flags in any case and
+                        // lists them in lower case; anything but a
+                        // table is refused.
                         let mut flags = Vec::new();
-                        if let Ok(ft) = t.get::<Table>("flags") {
-                            for f in ft.sequence_values::<String>().flatten() {
-                                flags.push(f);
+                        match t.get::<LuaValue>("flags") {
+                            Ok(LuaValue::Nil) | Err(_) => {}
+                            Ok(LuaValue::Table(ft)) => {
+                                for f in ft.sequence_values::<String>().flatten() {
+                                    flags.push(f.to_ascii_lowercase());
+                                }
+                            }
+                            Ok(_) => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "ERR flags argument to redis.register_function must be a table representing function flags".into(),
+                                ));
                             }
                         }
                         (name, cb, flags)

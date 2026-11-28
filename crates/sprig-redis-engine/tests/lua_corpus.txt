@@ -227,6 +227,54 @@ FUNCTION | FLUSH
 FUNCTION | LIST
 FUNCTION | STATS
 
+# function and script flags with FCALL / FCALL_RO and EVAL / EVAL_RO
+FUNCTION | LOAD | #!lua name=fl\nredis.register_function{function_name='nw_get', callback=function(keys, args) return redis.call('GET', keys[1]) end, flags={'no-writes'}}\nredis.register_function{function_name='nw_set', callback=function(keys, args) return redis.call('SET', keys[1], 'x') end, flags={'no-writes'}}\nredis.register_function{function_name='nw_pset', callback=function(keys, args) local r = redis.pcall('SET', keys[1], 'x'); return type(r) end, flags={'no-writes'}}\nredis.register_function{function_name='oom_set', callback=function(keys, args) return redis.call('SET', keys[1], 'y') end, flags={'allow-oom'}}\nredis.register_function{function_name='oom_get', callback=function(keys, args) return redis.call('GET', keys[1]) end, flags={'allow-oom'}}\nredis.register_function{function_name='all_get', callback=function(keys, args) return redis.call('GET', keys[1]) end, flags={'no-writes', 'allow-oom', 'allow-stale', 'no-cluster', 'allow-cross-slot-keys'}}\nredis.register_function{function_name='plain', callback=function(keys, args) return redis.call('SET', keys[1], 'z') end, flags={}}
+FCALL | nw_get | 1 | fl1
+FCALL_RO | nw_get | 1 | fl1
+FCALL | nw_set | 1 | fl1
+FCALL_RO | nw_set | 1 | fl1
+FCALL | nw_pset | 1 | fl1
+GET | fl1
+FCALL | oom_set | 1 | fl1
+FCALL_RO | oom_set | 1 | fl1
+FCALL_RO | oom_get | 1 | fl1
+GET | fl1
+FCALL | all_get | 1 | fl1
+FCALL_RO | all_get | 1 | fl1
+FCALL | plain | 1 | fl2
+FCALL_RO | plain | 1 | fl2
+GET | fl2
+FUNCTION | LIST | LIBRARYNAME | fl
+FUNCTION | LOAD | #!lua name=fla\nredis.register_function{function_name='g', callback=function() return 1 end, flags='no-writes'}
+FUNCTION | LOAD | #!lua name=flb\nredis.register_function{function_name='g', callback=function() return 1 end, flags={1}}
+FUNCTION | LOAD | #!lua name=flc\nredis.register_function{function_name='g', callback=function() return 1 end, flags={'NO-WRITES'}}
+FUNCTION | LOAD | #!lua name=fld\nredis.register_function{function_name='g', callback=function() return 1 end, flags={'no-writes', 'no-writes'}}
+FCALL_RO | g | 0
+FUNCTION | LIST | LIBRARYNAME | fld
+EVAL | #!lua flags=allow-oom\nreturn redis.call('SET', KEYS[1], 'o') | 1 | fl3
+EVAL_RO | #!lua flags=allow-oom\nreturn redis.call('SET', KEYS[1], 'o') | 1 | fl3
+EVAL_RO | #!lua flags=no-writes,allow-oom\nreturn redis.call('GET', KEYS[1]) | 1 | fl3
+EVAL | #!lua flags=no-writes,allow-stale,no-cluster,allow-cross-slot-keys\nreturn 1 | 0
+EVAL | #!lua flags=\nreturn redis.call('SET', KEYS[1], 'e') | 1 | fl4
+EVAL_RO | #!lua flags=\nreturn redis.call('GET', KEYS[1]) | 1 | fl4
+EVAL | #!lua flags=no-writes,bogus\nreturn 1 | 0
+EVAL | #!lua flags=no-writes\nreturn redis.pcall('SET', KEYS[1], 'x') | 1 | fl4
+EVAL | #!lua\nreturn redis.call('SET', KEYS[1], 'n') | 1 | fl5
+EVAL_RO | #!lua\nreturn redis.call('GET', KEYS[1]) | 1 | fl5
+EVAL | #!lua name=x\nreturn 1 | 0
+EVAL | #!lua flags=NO-WRITES\nreturn 1 | 0
+EVAL | #!lua flags=no-writes, allow-oom\nreturn 1 | 0
+SCRIPT | LOAD | #!lua flags=allow-oom\nreturn 1
+EVALSHA_RO | 859a81c149196d031d328cf91bcb497765bec8d4 | 0
+SCRIPT | LOAD | return 1
+EVALSHA_RO | e0e1f9fabfc9d4800c877a703b823ac0578ff8db | 0
+FUNCTION | LOAD | #!lua name=fle\nredis.register_function{function_name='h', callback=function() return 1 end, flags={'No-Writes'}}
+FUNCTION | LIST | LIBRARYNAME | fle
+FCALL_RO | h | 0
+FUNCTION | LOAD | #!lua name=flf\nredis.register_function{function_name='h2', callback=function() return 1 end, flags={}}
+FCALL_RO | h2 | 0
+FUNCTION | FLUSH
+
 # cmsgpack (BullMQ packs job options with it)
 EVAL | return type(cmsgpack) | 0
 EVAL | return cmsgpack.pack(1, -1, 127, 128, -32, -33, 255, 256, 65535, 65536, -129, -32769, 4294967296, -2147483649) | 0

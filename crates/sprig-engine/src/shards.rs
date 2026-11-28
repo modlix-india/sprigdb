@@ -1,0 +1,1829 @@
+//! Shards as units: a table group's shards on Raft groups of their own,
+//! and the splits and merges that make them.
+//!
+//! **Units of shards.** Shard `s >= 2` of tenant `t` is always unit
+//! `2^61 | t << 20 | s` ([`shard_unit`]); shards 0 (the catalog and
+//! unsharded objects) and 1 (graph data) stay in the tenant's own unit `t`.
+//! So the unit of a key is still read off the key itself, with no table:
+//! a shard exists once some group's map names it, and only then does
+//! anything write under it.
+//!
+//! **Splits and merges happen at apply, in the source's log.** A job turns
+//! one source (a split) or two (a merge) into new shards (targets), each
+//! covering a range of the routing hash. Every step is an entry in each
+//! source's own log, so every replica does the same thing at the same
+//! index, from its own copy, and nothing travels between nodes:
+//!
+//! ```text
+//! Build{spec}        the source starts building: from now on each write
+//!                    the apply step makes under the source's span is also
+//!                    made under the target its hash routes to (same
+//!                    version, same value), in the same store batch
+//! Chunk{from, to}    the apply step copies every stored version of that
+//!                    slice of the source's span into the targets (small
+//!                    slices, so the apply stalls for a few milliseconds)
+//! Cutover{voters}    the source's span retires (read-only); each target
+//!                    is born once every source of the job has cut over:
+//!                    its bookkeeping starts at the given index, and the
+//!                    node creates its Raft group with these voters
+//! Abort              the targets' keys go; the source serves as before
+//! ```
+//!
+//! Until the cutover the targets' keys belong to the source: its snapshot
+//! carries them and its removal drops them, so a replica restored from a
+//! snapshot in the middle of a build is whole.
+//!
+//! **Routing.** An entry of a source's span goes to the target whose range
+//! holds [`entry_hash`] of its key: the hash of the key after the
+//! `tenant | shard | object | kind | index` prefix, without the version.
+//! A row's primary key and each index entry route on their own bytes.
+//!
+//! **The fence.** The cutover is proposed under the source's gate: a
+//! proposal that writes into the source's span waits from the cutover's
+//! proposal until its apply, then fails as retryable naming the targets
+//! ([`Engine::successors`]), so no write can land in a retired span and
+//! the pause is one commit of a small entry.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use sprig_common::{Result, SprigCode, SprigError};
+
+use crate::keys::{self, KeyRange};
+use crate::log::UnitId;
+use crate::store::{BatchOp, Cf, IterOpts, SortedStore, StoreBatch};
+
+/// Marks a shard's unit (bit 61). Partition groups use bit 62.
+pub const SHARD_UNIT: u64 = 1 << 61;
+/// The first shard that is a unit of its own: shard 0 holds the catalog
+/// and unsharded objects, shard 1 graph data, both in the tenant's unit.
+pub const FIRST_UNIT_SHARD: u32 = 2;
+/// Bits of the shard in a shard's unit id.
+pub const SHARD_BITS: u32 = 20;
+/// Tenants from this id up can't have shard units (their id doesn't fit).
+pub const MAX_SHARDED_TENANT: u64 = 1 << 40;
+/// The bookkeeping field prefix of a source's split states (then the job
+/// id).
+const SPLIT: &[u8] = b"split/";
+/// The bookkeeping field of a target's birth record.
+const BORN: &[u8] = b"born";
+/// The bookkeeping field a split command is written under (the apply step
+/// reads it instead of storing it).
+const SPLIT_CMD: &[u8] = b"split-cmd";
+/// How long a proposal waits on a fenced span before it gives up.
+const FENCE_WAIT: Duration = Duration::from_secs(10);
+
+/// The unit of shard `shard` of `tenant`: `None` for the shards that stay
+/// in the tenant's unit, and for tenants or shards too large to number.
+#[must_use]
+pub fn shard_unit(tenant: u64, shard: u32) -> Option<UnitId> {
+    ((FIRST_UNIT_SHARD..1 << SHARD_BITS).contains(&shard) && tenant < MAX_SHARDED_TENANT)
+        .then(|| UnitId(SHARD_UNIT | (tenant << SHARD_BITS) | u64::from(shard)))
+}
+
+/// The tenant and shard of a shard's unit; `None` for any other unit.
+#[must_use]
+pub fn shard_of_unit(unit: UnitId) -> Option<(u64, u32)> {
+    let u = unit.0;
+    (u >> 61 == 1).then(|| {
+        (
+            (u & !SHARD_UNIT) >> SHARD_BITS,
+            u32::try_from(u & ((1 << SHARD_BITS) - 1)).unwrap_or(0),
+        )
+    })
+}
+
+/// The tenant a tenant's or shard's unit belongs to (a unit that is neither
+/// is returned as it is).
+#[must_use]
+pub fn unit_tenant(unit: UnitId) -> u64 {
+    shard_of_unit(unit).map_or(unit.0, |(t, _)| t)
+}
+
+/// The unit of a key of `tenant` (not the reserved tenant): its shard's
+/// unit when the shard is one, else the tenant's.
+#[must_use]
+pub(crate) fn unit_of_tenant_key(tenant: u64, key: &[u8]) -> UnitId {
+    if let Some(s) = key.get(8..12) {
+        let shard = u32::from_be_bytes(s.try_into().unwrap_or([0; 4]));
+        if let Some(u) = shard_unit(tenant, shard) {
+            return u;
+        }
+    }
+    UnitId(tenant)
+}
+
+/// The key range a unit owns by its id: a shard unit its shard; a tenant's
+/// unit its shards below [`FIRST_UNIT_SHARD`] (the whole tenant when the
+/// tenant can't have shard units).
+#[must_use]
+pub fn unit_data_range(unit: UnitId) -> KeyRange {
+    if let Some((t, s)) = shard_of_unit(unit) {
+        return keys::shard_range(t, s);
+    }
+    if unit.0 >= MAX_SHARDED_TENANT {
+        return keys::tenant_range(unit.0);
+    }
+    let mut start = unit.0.to_be_bytes().to_vec();
+    start.extend_from_slice(&0u32.to_be_bytes());
+    let mut end = unit.0.to_be_bytes().to_vec();
+    end.extend_from_slice(&FIRST_UNIT_SHARD.to_be_bytes());
+    KeyRange::new(start, end)
+}
+
+/// The routing hash of a key's bytes after its prefix: FNV-1a over the
+/// bytes, then the splitmix64 finalizer. Frozen: stored rows are placed by
+/// it (golden values in the tests).
+#[must_use]
+pub fn route_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// The logical key of a stored key: without its version suffix when it
+/// has one.
+#[must_use]
+pub fn logical_of(stored: &[u8]) -> &[u8] {
+    if stored.len() >= keys::PREFIX_LEN + keys::VERSION_LEN && !keys::is_unversioned(stored) {
+        &stored[..stored.len() - keys::VERSION_LEN]
+    } else {
+        stored
+    }
+}
+
+/// The routing hash of a stored (or logical) key of a sharded object: of
+/// its bytes after the prefix, without the version. `None` for a key
+/// shorter than the prefix.
+#[must_use]
+pub fn entry_hash(stored: &[u8]) -> Option<u64> {
+    let l = logical_of(stored);
+    l.get(keys::PREFIX_LEN..).map(route_hash)
+}
+
+/// The same key under another shard.
+#[must_use]
+pub fn with_shard(key: &[u8], shard: u32) -> Vec<u8> {
+    let mut k = key.to_vec();
+    if k.len() >= 12 {
+        k[8..12].copy_from_slice(&shard.to_be_bytes());
+    }
+    k
+}
+
+/// One target of a job: the shard it creates and the first hash it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    /// The first routing hash of its range (its range ends at the next
+    /// target's).
+    pub lo: u64,
+    /// The new shard.
+    pub shard: u32,
+}
+
+/// A split or merge job, as every source's log carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitSpec {
+    /// The job's id (unique per tenant).
+    pub job: u64,
+    /// The tenant.
+    pub tenant: u64,
+    /// Every source's shard (0: the tenant's unit), one for a split, more
+    /// for a merge.
+    pub sources: Vec<u32>,
+    /// The objects that move, for a source in shard 0; empty for a shard
+    /// unit's source (all of it moves).
+    pub objects: Vec<u32>,
+    /// The targets, by `lo` ascending.
+    pub targets: Vec<Target>,
+}
+
+impl SplitSpec {
+    /// The target an entry with routing hash `h` goes to.
+    #[must_use]
+    pub fn route(&self, h: u64) -> u32 {
+        let i = self
+            .targets
+            .partition_point(|t| t.lo <= h)
+            .saturating_sub(1);
+        self.targets.get(i).map_or(0, |t| t.shard)
+    }
+
+    /// Whether `key` lies in the span `source` (a shard) gives up.
+    #[must_use]
+    pub fn in_span(&self, source: u32, key: &[u8]) -> bool {
+        if key.len() < keys::PREFIX_LEN || key[..8] != self.tenant.to_be_bytes() {
+            return false;
+        }
+        if key[8..12] != source.to_be_bytes() {
+            return false;
+        }
+        if self.objects.is_empty() || source != 0 {
+            return true;
+        }
+        let object = u32::from_be_bytes(key[12..16].try_into().unwrap_or([0; 4]));
+        self.objects.contains(&object)
+    }
+
+    /// The key ranges `source`'s span covers.
+    #[must_use]
+    pub fn span_ranges(&self, source: u32) -> Vec<KeyRange> {
+        if self.objects.is_empty() || source != 0 {
+            return vec![keys::shard_range(self.tenant, source)];
+        }
+        self.objects
+            .iter()
+            .map(|o| keys::object_range(self.tenant, source, *o))
+            .collect()
+    }
+
+    /// The units of the targets.
+    #[must_use]
+    pub fn target_units(&self) -> Vec<UnitId> {
+        self.targets
+            .iter()
+            .filter_map(|t| shard_unit(self.tenant, t.shard))
+            .collect()
+    }
+
+    /// The units of the sources.
+    #[must_use]
+    pub fn source_units(&self) -> Vec<UnitId> {
+        self.sources
+            .iter()
+            .map(|s| shard_unit(self.tenant, *s).unwrap_or(UnitId(self.tenant)))
+            .collect()
+    }
+
+    /// Checks the shape: one or more sources, targets that are shard units
+    /// and distinct from the sources, `lo` strictly rising.
+    ///
+    /// # Errors
+    /// 39471 when the job doesn't fit.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: &str| SprigError::new(SprigCode::SplitNotAllowed, m.to_owned());
+        if self.sources.is_empty() || self.targets.is_empty() {
+            return Err(bad("a split or merge needs a source and a target"));
+        }
+        if self.tenant >= MAX_SHARDED_TENANT {
+            return Err(bad("this tenant's id is too large for shard units"));
+        }
+        for w in self.targets.windows(2) {
+            if w[0].lo >= w[1].lo {
+                return Err(bad("the targets' ranges must rise"));
+            }
+        }
+        for t in &self.targets {
+            if shard_unit(self.tenant, t.shard).is_none() || self.sources.contains(&t.shard) {
+                return Err(bad("a target must be a new shard of its own unit"));
+            }
+        }
+        if self.sources.len() > 1 && self.targets.len() != 1 {
+            return Err(bad("a merge makes one shard"));
+        }
+        if self.sources.contains(&1) || (self.sources.len() > 1 && self.sources.contains(&0)) {
+            return Err(bad("this shard can't be a source"));
+        }
+        Ok(())
+    }
+}
+
+/// One step of a job in a source's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitCmd {
+    /// The source starts building the targets.
+    Build(SplitSpec),
+    /// Copy the source's entries in `[from, to)` into the targets.
+    Chunk {
+        /// The job.
+        job: u64,
+        /// First key (inclusive).
+        from: Vec<u8>,
+        /// Last key (exclusive).
+        to: Vec<u8>,
+    },
+    /// The source's span retires; the targets are born with `voters` at
+    /// `init_index` once every source cut over.
+    Cutover {
+        /// The job.
+        job: u64,
+        /// The targets' first voters (the source's).
+        voters: Vec<u64>,
+        /// The index the targets' logs start after.
+        init_index: u64,
+        /// A timestamp at or above every version the span holds, taken by the
+        /// leader once the fence closed: the same on every replica, however
+        /// it replays.
+        cut_ts: u64,
+    },
+    /// The job is given up: the targets' keys go.
+    Abort {
+        /// The job.
+        job: u64,
+    },
+}
+
+/// Where a source stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Copying, and mirroring writes.
+    Building,
+    /// Cut over: the span is retired.
+    Retired,
+}
+
+/// A source's split state (its bookkeeping, and in memory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceState {
+    /// The job.
+    pub spec: SplitSpec,
+    /// This source's shard.
+    pub shard: u32,
+    /// Where it stands.
+    pub phase: Phase,
+    /// Once retired: every write the span ever took has a timestamp at or
+    /// below this (the highest version applied here at the cutover).
+    pub cut_ts: u64,
+}
+
+/// A unit born at a cutover here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Born {
+    /// The new unit.
+    pub unit: UnitId,
+    /// Its first voters.
+    pub voters: Vec<u64>,
+    /// The job.
+    pub job: u64,
+    /// The source whose cutover completed it.
+    pub source: UnitId,
+    /// Every version it holds is at or below this: writes to it must take
+    /// later timestamps (the node's clock moves above it at the birth).
+    pub ts: u64,
+}
+
+// ----- encoding -------------------------------------------------------------
+
+struct Enc(Vec<u8>);
+
+impl Enc {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(u32::try_from(b.len()).unwrap_or(u32::MAX));
+        self.0.extend_from_slice(b);
+    }
+    fn spec(&mut self, s: &SplitSpec) {
+        self.u64(s.job);
+        self.u64(s.tenant);
+        self.u32(len32(s.sources.len()));
+        for x in &s.sources {
+            self.u32(*x);
+        }
+        self.u32(len32(s.objects.len()));
+        for x in &s.objects {
+            self.u32(*x);
+        }
+        self.u32(len32(s.targets.len()));
+        for t in &s.targets {
+            self.u64(t.lo);
+            self.u32(t.shard);
+        }
+    }
+}
+
+fn len32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+struct Dec<'a>(&'a [u8]);
+
+fn corrupt() -> SprigError {
+    SprigError::internal("shards: a split record is corrupt")
+}
+
+impl<'a> Dec<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.0.len() < n {
+            return Err(corrupt());
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(
+            self.take(4)?.try_into().map_err(|_| corrupt())?,
+        ))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().map_err(|_| corrupt())?,
+        ))
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn count(&mut self) -> Result<usize> {
+        let n = self.u32()? as usize;
+        if n > self.0.len() {
+            return Err(corrupt());
+        }
+        Ok(n)
+    }
+    fn spec(&mut self) -> Result<SplitSpec> {
+        let job = self.u64()?;
+        let tenant = self.u64()?;
+        let n = self.count()?;
+        let sources = (0..n).map(|_| self.u32()).collect::<Result<_>>()?;
+        let n = self.count()?;
+        let objects = (0..n).map(|_| self.u32()).collect::<Result<_>>()?;
+        let n = self.count()?;
+        let targets = (0..n)
+            .map(|_| {
+                Ok(Target {
+                    lo: self.u64()?,
+                    shard: self.u32()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(SplitSpec {
+            job,
+            tenant,
+            sources,
+            objects,
+            targets,
+        })
+    }
+}
+
+impl SplitCmd {
+    /// The command's bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc(Vec::with_capacity(64));
+        match self {
+            SplitCmd::Build(s) => {
+                e.u8(1);
+                e.spec(s);
+            }
+            SplitCmd::Chunk { job, from, to } => {
+                e.u8(2);
+                e.u64(*job);
+                e.bytes(from);
+                e.bytes(to);
+            }
+            SplitCmd::Cutover {
+                job,
+                voters,
+                init_index,
+                cut_ts,
+            } => {
+                e.u8(3);
+                e.u64(*job);
+                e.u64(*init_index);
+                e.u64(*cut_ts);
+                e.u32(len32(voters.len()));
+                for v in voters {
+                    e.u64(*v);
+                }
+            }
+            SplitCmd::Abort { job } => {
+                e.u8(4);
+                e.u64(*job);
+            }
+        }
+        e.0
+    }
+
+    /// Parses a command.
+    ///
+    /// # Errors
+    /// The bytes aren't a command.
+    pub fn decode(b: &[u8]) -> Result<SplitCmd> {
+        let mut d = Dec(b);
+        let c = match d.u8()? {
+            1 => SplitCmd::Build(d.spec()?),
+            2 => SplitCmd::Chunk {
+                job: d.u64()?,
+                from: d.bytes()?,
+                to: d.bytes()?,
+            },
+            3 => {
+                let job = d.u64()?;
+                let init_index = d.u64()?;
+                let cut_ts = d.u64()?;
+                let n = d.count()?;
+                let voters = (0..n).map(|_| d.u64()).collect::<Result<_>>()?;
+                SplitCmd::Cutover {
+                    job,
+                    voters,
+                    init_index,
+                    cut_ts,
+                }
+            }
+            4 => SplitCmd::Abort { job: d.u64()? },
+            _ => return Err(corrupt()),
+        };
+        Ok(c)
+    }
+
+    /// The command as a log payload for `unit` (one put the apply step
+    /// recognizes).
+    #[must_use]
+    pub fn payload(&self, unit: UnitId) -> Vec<u8> {
+        let mut p = crate::log::payload::Payload::new();
+        p.put(
+            Cf::Data,
+            &keys::unit_meta_key(unit.0, SPLIT_CMD),
+            &self.encode(),
+        );
+        p.into_bytes()
+    }
+
+    /// The job the command belongs to.
+    #[must_use]
+    pub fn job(&self) -> u64 {
+        match self {
+            SplitCmd::Build(s) => s.job,
+            SplitCmd::Chunk { job, .. }
+            | SplitCmd::Cutover { job, .. }
+            | SplitCmd::Abort { job } => *job,
+        }
+    }
+}
+
+impl SourceState {
+    fn encode(&self) -> Vec<u8> {
+        let mut e = Enc(Vec::with_capacity(64));
+        e.u8(1);
+        e.spec(&self.spec);
+        e.u32(self.shard);
+        e.u8(match self.phase {
+            Phase::Building => 1,
+            Phase::Retired => 2,
+        });
+        e.u64(self.cut_ts);
+        e.0
+    }
+
+    fn decode(b: &[u8]) -> Result<SourceState> {
+        let mut d = Dec(b);
+        if d.u8()? != 1 {
+            return Err(corrupt());
+        }
+        let spec = d.spec()?;
+        let shard = d.u32()?;
+        let phase = match d.u8()? {
+            1 => Phase::Building,
+            2 => Phase::Retired,
+            _ => return Err(corrupt()),
+        };
+        let cut_ts = d.u64()?;
+        Ok(SourceState {
+            spec,
+            shard,
+            phase,
+            cut_ts,
+        })
+    }
+}
+
+/// A target's birth record: which sources have cut over, and the voters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BornRecord {
+    job: u64,
+    cut: Vec<u32>,
+    voters: Vec<u64>,
+    init_index: u64,
+}
+
+impl BornRecord {
+    fn encode(&self) -> Vec<u8> {
+        let mut e = Enc(Vec::with_capacity(48));
+        e.u8(1);
+        e.u64(self.job);
+        e.u64(self.init_index);
+        e.u32(len32(self.cut.len()));
+        for c in &self.cut {
+            e.u32(*c);
+        }
+        e.u32(len32(self.voters.len()));
+        for v in &self.voters {
+            e.u64(*v);
+        }
+        e.0
+    }
+
+    fn decode(b: &[u8]) -> Result<BornRecord> {
+        let mut d = Dec(b);
+        if d.u8()? != 1 {
+            return Err(corrupt());
+        }
+        let job = d.u64()?;
+        let init_index = d.u64()?;
+        let n = d.count()?;
+        let cut = (0..n).map(|_| d.u32()).collect::<Result<_>>()?;
+        let n = d.count()?;
+        let voters = (0..n).map(|_| d.u64()).collect::<Result<_>>()?;
+        Ok(BornRecord {
+            job,
+            cut,
+            voters,
+            init_index,
+        })
+    }
+}
+
+/// The bookkeeping key of `unit`'s state of `job`.
+fn split_key(unit: UnitId, job: u64) -> Vec<u8> {
+    let mut f = SPLIT.to_vec();
+    f.extend_from_slice(&job.to_be_bytes());
+    keys::unit_meta_key(unit.0, &f)
+}
+
+/// A sharded object's map: which shard each range of the routing hash is
+/// in, derived from the jobs that cut over on this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMap {
+    /// `(lo, shard)` by `lo`; the first `lo` is 0.
+    pub ranges: Vec<(u64, u32)>,
+    /// One per job that shaped it.
+    pub epoch: u64,
+}
+
+impl ObjectMap {
+    /// The shard holding routing hash `h`.
+    #[must_use]
+    pub fn route(&self, h: u64) -> u32 {
+        let i = self
+            .ranges
+            .partition_point(|(lo, _)| *lo <= h)
+            .saturating_sub(1);
+        self.ranges.get(i).map_or(0, |r| r.1)
+    }
+
+    /// Its shards, by `lo`.
+    #[must_use]
+    pub fn shards(&self) -> Vec<u32> {
+        self.ranges.iter().map(|r| r.1).collect()
+    }
+}
+
+fn read_u64(store: &dyn SortedStore, key: &[u8]) -> Result<u64> {
+    Ok(
+        match store
+            .get(Cf::Data, key, crate::store::ReadTier::All)?
+            .expect_ready()?
+        {
+            Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_ref().try_into().unwrap_or([0; 8])),
+            _ => 0,
+        },
+    )
+}
+
+/// The split command `data` (a log payload of `unit`) carries, if it is one.
+#[must_use]
+pub(crate) fn command_of(unit: UnitId, data: &[u8]) -> Option<SplitCmd> {
+    // A command is one put under the unit's bookkeeping: a cheap look at
+    // the first key's leading bytes rules out every data write.
+    if data.len() < 12 || data[1] != 1 || data[4..12] != [0xFF; 8] {
+        return None;
+    }
+    let (_, k, v) = crate::log::payload::single_put(data)?;
+    if k != keys::unit_meta_key(unit.0, SPLIT_CMD).as_slice() {
+        return None;
+    }
+    SplitCmd::decode(v).ok()
+}
+
+// ----- the registry ------------------------------------------------------------
+
+/// A source's gate: proposals into its span count themselves in while
+/// they are queued; a cutover sets `fenced`, waits for the count to drop to
+/// zero, and is proposed before anything else gets in.
+#[derive(Default)]
+struct Gate {
+    st: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    inflight: usize,
+    fenced: bool,
+}
+
+/// What a proposal holds while it is queued (counted in its source's gate).
+pub(crate) struct Admitted(Option<Arc<Gate>>);
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(g) = self.0.take() {
+            let mut st = lock(&g.st);
+            st.inflight = st.inflight.saturating_sub(1);
+            if st.inflight == 0 {
+                g.cv.notify_all();
+            }
+        }
+    }
+}
+
+/// Sharded objects' maps by (tenant, object); `None`: not sharded.
+type MapsCache = HashMap<(u64, u32), Option<Arc<ObjectMap>>>;
+
+/// Each source unit's job states, by job.
+type SourcesMap = HashMap<UnitId, Vec<Arc<SourceState>>>;
+
+/// What is told about each unit born here.
+pub type BornListener = Arc<dyn Fn(&Born) + Send + Sync>;
+
+/// The splits this node knows: each source's state, its gate, and who to
+/// tell about born units.
+#[derive(Default)]
+pub(crate) struct Shards {
+    /// Per source unit, its jobs' states by job id (at most one building;
+    /// a tenant's unit keeps one retired state per table split out of it).
+    sources: RwLock<SourcesMap>,
+    /// Sharded objects' maps, derived from the retired states (cleared on
+    /// every change): `None` for an object that isn't sharded.
+    maps: RwLock<MapsCache>,
+    /// How many sources (read without the lock on every apply and
+    /// proposal).
+    n: AtomicUsize,
+    /// Per source with a job: its gate.
+    gates: RwLock<HashMap<UnitId, Arc<Gate>>>,
+    /// Called (after the batch is in the store) with each unit born here.
+    born: RwLock<Vec<BornListener>>,
+    /// Born units waiting for a listener (born before one registered).
+    unclaimed: Mutex<Vec<Born>>,
+    /// Targets of building sources: not born yet, so they take no writes.
+    targets: RwLock<HashMap<UnitId, UnitId>>,
+    /// Never block a thread on a fence (a stepped engine, the simulator):
+    /// refuse as retryable instead.
+    no_wait: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for Shards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shards")
+            .field("sources", &self.n.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shards {
+    /// Whether any source has a job here.
+    pub(crate) fn any(&self) -> bool {
+        self.n.load(Ordering::Acquire) > 0
+    }
+
+    /// `unit`'s building job, else its latest retired one.
+    pub(crate) fn source(&self, unit: UnitId) -> Option<Arc<SourceState>> {
+        if !self.any() {
+            return None;
+        }
+        let m = read(&self.sources);
+        let v = m.get(&unit)?;
+        v.iter()
+            .find(|s| s.phase == Phase::Building)
+            .or_else(|| v.last())
+            .cloned()
+    }
+
+    /// `unit`'s building job.
+    pub(crate) fn building(&self, unit: UnitId) -> Option<Arc<SourceState>> {
+        self.source(unit).filter(|s| s.phase == Phase::Building)
+    }
+
+    /// Every job state of `unit`, by job.
+    pub(crate) fn states(&self, unit: UnitId) -> Vec<Arc<SourceState>> {
+        if !self.any() {
+            return Vec::new();
+        }
+        read(&self.sources).get(&unit).cloned().unwrap_or_default()
+    }
+
+    /// Refuses, instead of waiting, while a fence is closed (for engines
+    /// whose threads the caller steps).
+    pub(crate) fn set_no_wait(&self, on: bool) {
+        self.no_wait.store(on, Ordering::Release);
+    }
+
+    /// Records `st` as `unit`'s state of its job (replacing an older one of
+    /// the same job).
+    fn set_source(&self, unit: UnitId, st: SourceState) {
+        let mut m = write(&self.sources);
+        let v = m.entry(unit).or_default();
+        v.retain(|x| x.spec.job != st.spec.job);
+        v.push(Arc::new(st));
+        v.sort_by_key(|x| x.spec.job);
+        write(&self.gates).entry(unit).or_default();
+        self.changed(&m);
+    }
+
+    /// Forgets `unit`'s state of `job` (every job when `None`).
+    fn drop_source(&self, unit: UnitId, job: Option<u64>) {
+        let mut m = write(&self.sources);
+        if let Some(v) = m.get_mut(&unit) {
+            v.retain(|x| job.is_some_and(|j| x.spec.job != j));
+            if v.is_empty() {
+                m.remove(&unit);
+                write(&self.gates).remove(&unit);
+            }
+        }
+        self.changed(&m);
+    }
+
+    /// After any change of the sources: counts, unborn targets, maps.
+    fn changed(&self, m: &SourcesMap) {
+        let mut t = write(&self.targets);
+        t.clear();
+        for (u, v) in m {
+            for st in v.iter().filter(|x| x.phase == Phase::Building) {
+                for target in st.spec.target_units() {
+                    t.insert(target, *u);
+                }
+            }
+        }
+        write(&self.maps).clear();
+        self.n.store(m.len(), Ordering::Release);
+    }
+
+    /// Every source's state, read back from the store (at open, and after
+    /// a snapshot of `only` was ingested).
+    pub(crate) fn load(&self, store: &dyn SortedStore, only: Option<UnitId>) -> Result<()> {
+        let all = keys::unit_meta_key(0, b"");
+        let head = all[..all.len() - 8].to_vec();
+        let mut found: Vec<(UnitId, SourceState)> = Vec::new();
+        let range = match only {
+            Some(u) => KeyRange::prefix(&keys::unit_meta_key(u.0, SPLIT)),
+            None => KeyRange::prefix(&head),
+        };
+        let mut it = store.iter(Cf::Data, IterOpts::range(&range));
+        it.seek(&range.start);
+        while it.valid() {
+            let rest = &it.key()[head.len()..];
+            if rest.len() == 8 + SPLIT.len() + 8 && rest[8..].starts_with(SPLIT) {
+                let unit = UnitId(u64::from_be_bytes(rest[..8].try_into().unwrap_or([0; 8])));
+                found.push((unit, SourceState::decode(it.value())?));
+            }
+            it.next();
+        }
+        it.status()?.expect_ready()?;
+        if let Some(u) = only {
+            self.drop_source(u, None);
+        }
+        for (u, s) in found {
+            self.set_source(u, s);
+        }
+        Ok(())
+    }
+
+    /// The sharded object `(tenant, object)`'s map: `None` when it isn't
+    /// sharded here (no table split out of shard 0 has cut over).
+    pub(crate) fn object_map(&self, tenant: u64, object: u32) -> Option<Arc<ObjectMap>> {
+        if !self.any() {
+            return None;
+        }
+        if let Some(m) = read(&self.maps).get(&(tenant, object)) {
+            return m.clone();
+        }
+        let m = self.derive_map(tenant, object).map(Arc::new);
+        write(&self.maps).insert((tenant, object), m.clone());
+        m
+    }
+
+    fn derive_map(&self, tenant: u64, object: u32) -> Option<ObjectMap> {
+        let m = read(&self.sources);
+        let retired = |unit: UnitId, job: u64| {
+            m.get(&unit).is_some_and(|v| {
+                v.iter()
+                    .any(|x| x.spec.job == job && x.phase == Phase::Retired)
+            })
+        };
+        let first = m.get(&UnitId(tenant))?.iter().find(|x| {
+            x.phase == Phase::Retired && x.spec.tenant == tenant && x.spec.objects.contains(&object)
+        })?;
+        let mut map = ObjectMap {
+            ranges: first.spec.targets.iter().map(|t| (t.lo, t.shard)).collect(),
+            epoch: 1,
+        };
+        // Follow later jobs on its shards, each once all its sources cut
+        // over.
+        loop {
+            let mut next = None;
+            'find: for (u, v) in m.iter() {
+                let Some((t, s)) = shard_of_unit(*u) else {
+                    continue;
+                };
+                if t != tenant || !map.ranges.iter().any(|(_, x)| *x == s) {
+                    continue;
+                }
+                for st in v.iter().filter(|x| x.phase == Phase::Retired) {
+                    let whole = st
+                        .spec
+                        .source_units()
+                        .iter()
+                        .all(|su| retired(*su, st.spec.job));
+                    let mine = st
+                        .spec
+                        .sources
+                        .iter()
+                        .all(|x| map.ranges.iter().any(|(_, y)| y == x));
+                    if whole && mine {
+                        next = Some(st.spec.clone());
+                        break 'find;
+                    }
+                }
+            }
+            let Some(spec) = next else {
+                return Some(map);
+            };
+            map.ranges.retain(|(_, x)| !spec.sources.contains(x));
+            map.ranges
+                .extend(spec.targets.iter().map(|t| (t.lo, t.shard)));
+            map.ranges.sort_unstable();
+            map.epoch += 1;
+        }
+    }
+
+    /// The physical key of `key` (a logical key of a sharded object, under
+    /// shard 0): the same key under the shard its map routes it to. `None`
+    /// for any other key (it is its own physical key).
+    pub(crate) fn place(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if !self.any() || key.len() < keys::PREFIX_LEN || key[8..12] != [0; 4] {
+            return None;
+        }
+        let tenant = u64::from_be_bytes(key[..8].try_into().ok()?);
+        let object = u32::from_be_bytes(key[12..16].try_into().ok()?);
+        let map = self.object_map(tenant, object)?;
+        Some(with_shard(
+            key,
+            map.route(route_hash(&key[keys::PREFIX_LEN..])),
+        ))
+    }
+
+    /// The physical ranges of `range` (a logical range inside one sharded
+    /// object): one per shard of its map. `None` when the range isn't inside
+    /// a sharded object.
+    pub(crate) fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        if !self.any() || range.start.len() < 16 || range.start[8..12] != [0; 4] {
+            return None;
+        }
+        let head = &range.start[..16];
+        let end = range.end.as_deref()?;
+        // The end must stay inside the object (or be the object's own end).
+        let obj_end = keys::prefix_end(head)?;
+        let inside = end.len() >= 16 && end[..16] == *head;
+        if !inside && end != obj_end.as_slice() {
+            return None;
+        }
+        let tenant = u64::from_be_bytes(head[..8].try_into().ok()?);
+        let object = u32::from_be_bytes(head[12..16].try_into().ok()?);
+        let map = self.object_map(tenant, object)?;
+        Some(
+            map.shards()
+                .into_iter()
+                .map(|s| {
+                    let end = if inside {
+                        with_shard(end, s)
+                    } else {
+                        keys::prefix_end(&with_shard(head, s)).unwrap_or_default()
+                    };
+                    KeyRange::new(with_shard(&range.start, s), end)
+                })
+                .collect(),
+        )
+    }
+
+    /// The extra data ranges `unit` owns while it builds: its targets'
+    /// shards, except a target whose own replica already runs here (it
+    /// heard from the target's leader first; its keys are its own).
+    pub(crate) fn building_ranges(&self, store: &dyn SortedStore, unit: UnitId) -> Vec<KeyRange> {
+        match self.building(unit) {
+            Some(s) => s
+                .spec
+                .targets
+                .iter()
+                .filter(|t| {
+                    shard_unit(s.spec.tenant, t.shard).is_some_and(|u| {
+                        read_u64(store, &keys::unit_meta_key(u.0, b"applied")).unwrap_or(0) == 0
+                    })
+                })
+                .map(|t| keys::shard_range(s.spec.tenant, t.shard))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    // ----- apply ---------------------------------------------------------
+
+    /// Adds, for every write `batch.ops()[from..]` makes under a building
+    /// source's span, the same write under its target.
+    pub(crate) fn mirror(&self, unit: UnitId, batch: &mut StoreBatch, from: usize) {
+        let Some(s) = self.building(unit) else {
+            return;
+        };
+        if s.phase != Phase::Building {
+            return;
+        }
+        let mut extra: Vec<BatchOp> = Vec::new();
+        for o in &batch.ops()[from..] {
+            match o {
+                BatchOp::Put {
+                    cf: Cf::Data,
+                    key,
+                    value,
+                } if s.spec.in_span(s.shard, key) => {
+                    if let Some(h) = entry_hash(key) {
+                        extra.push(BatchOp::Put {
+                            cf: Cf::Data,
+                            key: with_shard(key, s.spec.route(h)),
+                            value: value.clone(),
+                        });
+                    }
+                }
+                BatchOp::Delete { cf: Cf::Data, key } if s.spec.in_span(s.shard, key) => {
+                    if let Some(h) = entry_hash(key) {
+                        extra.push(BatchOp::Delete {
+                            cf: Cf::Data,
+                            key: with_shard(key, s.spec.route(h)),
+                        });
+                    }
+                }
+                BatchOp::DeleteRange {
+                    cf: Cf::Data,
+                    start,
+                    end,
+                } => {
+                    // A range inside the span is deleted under every target
+                    // too; a range around the whole tenant already covers
+                    // the targets.
+                    let inside = s.spec.in_span(s.shard, start)
+                        && end.len() >= 12
+                        && end[..12] == start[..12];
+                    if inside {
+                        for t in &s.spec.targets {
+                            extra.push(BatchOp::DeleteRange {
+                                cf: Cf::Data,
+                                start: with_shard(start, t.shard),
+                                end: with_shard(end, t.shard),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let extra = self.propagate(extra);
+        for o in extra {
+            match o {
+                BatchOp::Put { cf, key, value } => batch.put(cf, key, value),
+                BatchOp::Delete { cf, key } => batch.delete(cf, key),
+                BatchOp::DeleteRange { cf, start, end } => batch.delete_range(cf, start, end),
+            }
+        }
+    }
+
+    /// `ops` (writes a source makes into its targets' shards), plus the same
+    /// writes carried on through any job those targets already have here.
+    /// On the first run a target has no job of its own before it is born,
+    /// so this adds nothing; it matters when a node replays its logs and a
+    /// target's own log (its later split or merge) is applied before its
+    /// source's: the keys its source copies in later must still reach the
+    /// target's own targets, as they did the first time.
+    fn propagate(&self, ops: Vec<BatchOp>) -> Vec<BatchOp> {
+        let mut out = ops;
+        let mut from = 0;
+        for _ in 0..8 {
+            let mut next = Vec::new();
+            for o in &out[from..] {
+                let key = match o {
+                    BatchOp::Put { key, .. } | BatchOp::Delete { key, .. } => key,
+                    BatchOp::DeleteRange { start, .. } => start,
+                };
+                let unit = crate::engine::unit_of_key(key);
+                if shard_of_unit(unit).is_none() {
+                    continue;
+                }
+                for st in self.states(unit) {
+                    if !st.spec.in_span(st.shard, key) {
+                        continue;
+                    }
+                    match o {
+                        BatchOp::Put { cf, key, value } => {
+                            if let Some(h) = entry_hash(key) {
+                                next.push(BatchOp::Put {
+                                    cf: *cf,
+                                    key: with_shard(key, st.spec.route(h)),
+                                    value: value.clone(),
+                                });
+                            }
+                        }
+                        BatchOp::Delete { cf, key } => {
+                            if let Some(h) = entry_hash(key) {
+                                next.push(BatchOp::Delete {
+                                    cf: *cf,
+                                    key: with_shard(key, st.spec.route(h)),
+                                });
+                            }
+                        }
+                        BatchOp::DeleteRange { cf, start, end } => {
+                            for t in &st.spec.targets {
+                                next.push(BatchOp::DeleteRange {
+                                    cf: *cf,
+                                    start: with_shard(start, t.shard),
+                                    end: with_shard(end, t.shard),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            from = out.len();
+            out.extend(next);
+        }
+        out
+    }
+
+    /// Applies one command of `unit`'s log. The store holds everything
+    /// applied before it; what it writes goes into `batch`. Returns the
+    /// units it gives birth to (told once the batch is in the store).
+    ///
+    /// # Errors
+    /// The store failed.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn apply(
+        &self,
+        store: &dyn SortedStore,
+        unit: UnitId,
+        cmd: &SplitCmd,
+        batch: &mut StoreBatch,
+        max_ts: u64,
+    ) -> Result<Vec<Born>> {
+        let shard = shard_of_unit(unit).map_or(0, |(_, s)| s);
+        match cmd {
+            SplitCmd::Build(spec) => {
+                let fits = spec.validate().is_ok()
+                    && spec.tenant == unit_tenant(unit)
+                    && spec.sources.contains(&shard);
+                if !fits {
+                    tracing::warn!(
+                        unit = unit.0,
+                        job = spec.job,
+                        "shards: a split's build doesn't fit this unit; skipped"
+                    );
+                    return Ok(Vec::new());
+                }
+                if let Some(cur) = self.building(unit) {
+                    if cur.spec.job != spec.job {
+                        tracing::warn!(
+                            unit = unit.0,
+                            job = spec.job,
+                            running = cur.spec.job,
+                            "shards: the unit already has a split; build skipped"
+                        );
+                    }
+                    return Ok(Vec::new());
+                }
+                if self.states(unit).iter().any(|x| x.spec.job == spec.job) {
+                    return Ok(Vec::new());
+                }
+                if shard != 0 && !self.states(unit).is_empty() {
+                    tracing::warn!(
+                        unit = unit.0,
+                        job = spec.job,
+                        "shards: a shard's unit splits or merges once; build skipped"
+                    );
+                    return Ok(Vec::new());
+                }
+                let st = SourceState {
+                    spec: spec.clone(),
+                    shard,
+                    phase: Phase::Building,
+                    cut_ts: 0,
+                };
+                batch.put(Cf::Data, split_key(unit, spec.job), st.encode());
+                self.set_source(unit, st);
+                Ok(Vec::new())
+            }
+            SplitCmd::Chunk { job, from, to } => {
+                let Some(s) = self.building(unit) else {
+                    return Ok(Vec::new());
+                };
+                if s.spec.job != *job || s.phase != Phase::Building {
+                    return Ok(Vec::new());
+                }
+                let mut copied: Vec<BatchOp> = Vec::new();
+                for r in s.spec.span_ranges(s.shard) {
+                    let lo = if from.as_slice() > r.start.as_slice() {
+                        from.clone()
+                    } else {
+                        r.start.clone()
+                    };
+                    let hi = match &r.end {
+                        Some(e) if e.as_slice() < to.as_slice() => e.clone(),
+                        _ => to.clone(),
+                    };
+                    if lo >= hi {
+                        continue;
+                    }
+                    let mut it = store.iter(
+                        Cf::Data,
+                        IterOpts {
+                            lower: Some(lo.clone()),
+                            upper: Some(hi.clone()),
+                            ..IterOpts::default()
+                        },
+                    );
+                    it.seek(&lo);
+                    while it.valid() {
+                        let k = it.key();
+                        if s.spec.in_span(s.shard, k)
+                            && let Some(h) = entry_hash(k)
+                        {
+                            copied.push(BatchOp::Put {
+                                cf: Cf::Data,
+                                key: with_shard(k, s.spec.route(h)),
+                                value: it.value().to_vec(),
+                            });
+                        }
+                        it.next();
+                    }
+                    it.status()?.expect_ready()?;
+                }
+                for o in self.propagate(copied) {
+                    if let BatchOp::Put { cf, key, value } = o {
+                        batch.put(cf, key, value);
+                    }
+                }
+                Ok(Vec::new())
+            }
+            SplitCmd::Cutover {
+                job,
+                voters,
+                init_index,
+                cut_ts,
+            } => {
+                let max_ts = max_ts.max(*cut_ts);
+                let Some(s) = self.building(unit) else {
+                    return Ok(Vec::new());
+                };
+                if s.spec.job != *job || s.phase != Phase::Building {
+                    return Ok(Vec::new());
+                }
+                let mut st = (*s).clone();
+                st.phase = Phase::Retired;
+                st.cut_ts = max_ts;
+                batch.put(Cf::Data, split_key(unit, *job), st.encode());
+                let mut born = Vec::new();
+                for t in st.spec.target_units() {
+                    let key = keys::unit_meta_key(t.0, BORN);
+                    let mut rec = match store
+                        .get(Cf::Data, &key, crate::store::ReadTier::All)?
+                        .expect_ready()?
+                    {
+                        Some(b) => BornRecord::decode(&b)?,
+                        None => BornRecord {
+                            job: *job,
+                            cut: Vec::new(),
+                            voters: voters.clone(),
+                            init_index: *init_index,
+                        },
+                    };
+                    if rec.job != *job {
+                        continue;
+                    }
+                    if !rec.cut.contains(&shard) {
+                        rec.cut.push(shard);
+                    }
+                    let whole = st.spec.sources.iter().all(|x| rec.cut.contains(x));
+                    batch.put(Cf::Data, key, rec.encode());
+                    if whole {
+                        // A replica whose copy of the target already runs
+                        // (it heard from the target's leader before its own
+                        // source caught up) keeps its own bookkeeping.
+                        let applied_key = keys::unit_meta_key(t.0, b"applied");
+                        if read_u64(store, &applied_key)? == 0 {
+                            batch.put(Cf::Data, applied_key, rec.init_index.to_be_bytes());
+                        }
+                        let ts_key = keys::unit_meta_key(t.0, b"max_ts");
+                        let top = read_u64(store, &ts_key)?.max(max_ts);
+                        batch.put(Cf::Data, ts_key, top.to_be_bytes());
+                        born.push(Born {
+                            unit: t,
+                            voters: rec.voters.clone(),
+                            job: *job,
+                            source: unit,
+                            ts: top,
+                        });
+                    }
+                }
+                self.set_source(unit, st);
+                self.unfence(unit);
+                Ok(born)
+            }
+            SplitCmd::Abort { job } => {
+                let Some(s) = self.building(unit) else {
+                    return Ok(Vec::new());
+                };
+                if s.spec.job != *job || s.phase != Phase::Building {
+                    return Ok(Vec::new());
+                }
+                for t in &s.spec.targets {
+                    let r = keys::shard_range(s.spec.tenant, t.shard);
+                    batch.delete_range(Cf::Data, r.start, r.end.unwrap_or_default());
+                    if let Some(u) = shard_unit(s.spec.tenant, t.shard) {
+                        batch.delete(Cf::Data, keys::unit_meta_key(u.0, BORN));
+                    }
+                }
+                batch.delete(Cf::Data, split_key(unit, *job));
+                self.unfence(unit);
+                self.drop_source(unit, Some(*job));
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Tells the listeners about born units (after their batch is in the
+    /// store).
+    pub(crate) fn tell_born(&self, born: Vec<Born>) {
+        if born.is_empty() {
+            return;
+        }
+        let ls = read(&self.born).clone();
+        if ls.is_empty() {
+            lock(&self.unclaimed).extend(born);
+            return;
+        }
+        for b in &born {
+            tracing::info!(
+                unit = b.unit.0,
+                job = b.job,
+                source = b.source.0,
+                "shards: a unit was born at a cutover"
+            );
+            for l in &ls {
+                l(b);
+            }
+        }
+    }
+
+    pub(crate) fn on_born(&self, l: &BornListener) {
+        write(&self.born).push(Arc::clone(l));
+        let waiting = std::mem::take(&mut *lock(&self.unclaimed));
+        for b in &waiting {
+            l(b);
+        }
+    }
+
+    // ----- the fence -----------------------------------------------------
+
+    fn gate(&self, unit: UnitId) -> Option<Arc<Gate>> {
+        read(&self.gates).get(&unit).cloned()
+    }
+
+    fn unfence(&self, unit: UnitId) {
+        if let Some(g) = self.gate(unit) {
+            lock(&g.st).fenced = false;
+            g.cv.notify_all();
+        }
+    }
+
+    /// Admits a proposal to `unit`: refused (retryable, naming the
+    /// targets) when it writes into a retired span, or while the span's
+    /// cutover is on its way. It never waits: the caller holds its units'
+    /// commit latches and an unpublished commit timestamp, which every
+    /// later commit on the node waits behind ([`Shards::wait_unfenced`]
+    /// waits before any of that). The returned hold keeps a cutover from
+    /// being proposed until this proposal is queued.
+    ///
+    /// # Errors
+    /// 39110 when the payload writes into a retired or fenced span.
+    pub(crate) fn admit(&self, unit: UnitId, payload: &[u8]) -> Result<Admitted> {
+        if !self.any() {
+            return Ok(Admitted(None));
+        }
+        if read(&self.targets).contains_key(&unit) && command_of(unit, payload).is_none() {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "the shard is still being built; retry",
+            ));
+        }
+        let states = self.states(unit);
+        if states.is_empty() || command_of(unit, payload).is_some() {
+            return Ok(Admitted(None));
+        }
+        let mut building = false;
+        for s in &states {
+            if !writes_span(s, payload) {
+                continue;
+            }
+            if s.phase == Phase::Retired {
+                return Err(moved(s));
+            }
+            building = true;
+        }
+        if !building {
+            return Ok(Admitted(None));
+        }
+        let Some(g) = self.gate(unit) else {
+            return Ok(Admitted(None));
+        };
+        let mut st = lock(&g.st);
+        if st.fenced {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "the shard is being split; retry",
+            ));
+        }
+        st.inflight += 1;
+        drop(st);
+        Ok(Admitted(Some(g)))
+    }
+
+    /// Before a commit takes its latches and timestamp: waits while a
+    /// cutover is on its way for a source whose span one of `keys` is in
+    /// (up to a bound; never on a stepped engine).
+    pub(crate) fn wait_unfenced(&self, keys: &mut dyn Iterator<Item = &[u8]>) {
+        if !self.any() || self.no_wait.load(Ordering::Acquire) {
+            return;
+        }
+        let mut gates: Vec<Arc<Gate>> = Vec::new();
+        for k in keys {
+            let unit = crate::engine::unit_of_key(k);
+            if let Some(s) = self.building(unit)
+                && s.phase == Phase::Building
+                && s.spec.in_span(s.shard, k)
+                && let Some(g) = self.gate(unit)
+                && !gates.iter().any(|x| Arc::ptr_eq(x, &g))
+            {
+                gates.push(g);
+            }
+        }
+        let deadline = Instant::now() + FENCE_WAIT;
+        for g in gates {
+            let mut st = lock(&g.st);
+            while st.fenced {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                st =
+                    g.cv.wait_timeout(st, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+            }
+        }
+    }
+
+    /// Fences `unit` and runs `propose` (the cutover) once every proposal
+    /// already admitted into the span is queued; nothing else gets in
+    /// between. The fence lifts when the cutover applies, or at once when
+    /// `propose` fails.
+    ///
+    /// # Errors
+    /// `unit` isn't building `job`, or `propose` failed.
+    pub(crate) fn fenced_propose<T>(
+        &self,
+        unit: UnitId,
+        job: u64,
+        propose: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let s = self.building(unit).ok_or_else(|| not_building(unit))?;
+        if s.spec.job != job || s.phase != Phase::Building {
+            return Err(not_building(unit));
+        }
+        let g = self.gate(unit).ok_or_else(|| not_building(unit))?;
+        let mut st = lock(&g.st);
+        st.fenced = true;
+        let deadline = Instant::now() + FENCE_WAIT;
+        while st.inflight > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.no_wait.load(Ordering::Acquire) {
+                st.fenced = false;
+                g.cv.notify_all();
+                return Err(SprigError::new(
+                    SprigCode::ShardBusy,
+                    "writes into the shard kept coming; the cutover will be tried again",
+                ));
+            }
+            st =
+                g.cv.wait_timeout(st, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+        }
+        let r = propose();
+        if r.is_err() {
+            st.fenced = false;
+            g.cv.notify_all();
+        }
+        r
+    }
+
+    /// Whether `unit`'s cutover was proposed here and isn't applied yet.
+    pub(crate) fn is_fenced(&self, unit: UnitId) -> bool {
+        self.gate(unit).is_some_and(|g| lock(&g.st).fenced)
+    }
+
+    /// Lifts a fence whose cutover was lost (a leadership change dropped
+    /// the entry).
+    pub(crate) fn lift(&self, unit: UnitId) {
+        self.unfence(unit);
+    }
+}
+
+impl crate::Engine {
+    /// `unit`'s split state, when it is the source of a job: its building
+    /// job, else its latest retired one.
+    #[must_use]
+    pub fn split_state(&self, unit: UnitId) -> Option<SourceState> {
+        self.shards().source(unit).map(|s| (*s).clone())
+    }
+
+    /// Every source of a job known here, with its state.
+    #[must_use]
+    pub fn split_sources(&self) -> Vec<(UnitId, SourceState)> {
+        if !self.shards().any() {
+            return Vec::new();
+        }
+        let mut v: Vec<(UnitId, SourceState)> = read(&self.shards().sources)
+            .iter()
+            .flat_map(|(u, s)| s.iter().map(|x| (*u, (**x).clone())))
+            .collect();
+        v.sort_by_key(|(u, s)| (*u, s.spec.job));
+        v
+    }
+
+    /// Every job state of `unit` (a tenant's unit keeps one per table split
+    /// out of it), by job.
+    #[must_use]
+    pub fn split_states(&self, unit: UnitId) -> Vec<SourceState> {
+        self.shards()
+            .states(unit)
+            .iter()
+            .map(|s| (**s).clone())
+            .collect()
+    }
+
+    /// The map of a sharded object of `tenant` (a table split out of its
+    /// unit), as the jobs applied here shaped it.
+    #[must_use]
+    pub fn object_map(&self, tenant: u64, object: u32) -> Option<ObjectMap> {
+        self.shards()
+            .object_map(tenant, object)
+            .map(|m| (*m).clone())
+    }
+
+    /// Proposes a split step (`Build`, `Chunk` or `Abort`) to `unit`'s
+    /// log; the unit must be led here. `Cutover` goes through
+    /// [`crate::Engine::propose_cutover`].
+    ///
+    /// # Errors
+    /// Not led here (retryable), the log refused, or a cutover passed here.
+    pub fn propose_split(
+        &self,
+        unit: UnitId,
+        cmd: &SplitCmd,
+        durability: crate::Durability,
+    ) -> Result<crate::log::Ticket> {
+        if matches!(cmd, SplitCmd::Cutover { .. }) {
+            return Err(SprigError::internal(
+                "shards: a cutover is proposed under its fence",
+            ));
+        }
+        if let SplitCmd::Build(spec) = cmd {
+            spec.validate()?;
+        }
+        self.consensus()
+            .propose(unit, cmd.payload(unit), durability)
+    }
+
+    /// Proposes `job`'s cutover to `unit` under the source's fence: writes
+    /// into the source's span wait from now until the cutover applies
+    /// (then fail as retryable, naming the targets).
+    ///
+    /// # Errors
+    /// `unit` isn't building `job` here, writes kept the fence from closing
+    /// (39470, retry later), or the log refused (the fence lifts).
+    pub fn propose_cutover(
+        &self,
+        unit: UnitId,
+        job: u64,
+        voters: Vec<u64>,
+        init_index: u64,
+        durability: crate::Durability,
+    ) -> Result<crate::log::Ticket> {
+        self.shards().fenced_propose(unit, job, || {
+            // Every write into the span was given its timestamp before the
+            // fence closed: a timestamp from the clock now is above them all.
+            let cmd = SplitCmd::Cutover {
+                job,
+                voters,
+                init_index,
+                cut_ts: self.txn_shared().now().0,
+            };
+            self.consensus()
+                .propose(unit, cmd.payload(unit), durability)
+        })
+    }
+
+    /// Whether this replica holds all of `unit`'s keys: true for any unit
+    /// but a shard's unit, which is whole here once it was born here (its
+    /// sources cut over here) or restored from a snapshot. A replica of a
+    /// target that started before its own source caught up has the
+    /// target's later writes but not yet all its copied keys: reads that
+    /// don't go to the leader must not be served from it.
+    #[must_use]
+    pub fn unit_whole(&self, unit: UnitId) -> bool {
+        if shard_of_unit(unit).is_none() {
+            return true;
+        }
+        !self
+            .split_sources()
+            .iter()
+            .any(|(_, s)| s.phase == Phase::Building && s.spec.target_units().contains(&unit))
+    }
+
+    /// Whether `unit` is a shard's unit a split gives birth to here: born
+    /// at a cutover applied here, or the target of a source building here.
+    /// Its keys are in the store already, so a new Raft group of it starts
+    /// on them instead of emptying it.
+    #[must_use]
+    pub fn unit_born_here(&self, unit: UnitId) -> bool {
+        if shard_of_unit(unit).is_none() {
+            return false;
+        }
+        if read(&self.shards().targets).contains_key(&unit) {
+            return true;
+        }
+        matches!(
+            self.store()
+                .get(
+                    Cf::Data,
+                    &keys::unit_meta_key(unit.0, BORN),
+                    crate::store::ReadTier::All
+                )
+                .ok()
+                .and_then(|r| r.expect_ready().ok()),
+            Some(Some(_))
+        )
+    }
+
+    /// Whether `unit`'s cutover was proposed here and hasn't applied.
+    #[must_use]
+    pub fn cutover_pending(&self, unit: UnitId) -> bool {
+        self.shards().is_fenced(unit)
+    }
+
+    /// Lifts the fence of a cutover whose entry was lost (its ticket
+    /// failed): writes into the span flow again.
+    pub fn lift_cutover_fence(&self, unit: UnitId) {
+        self.shards().lift(unit);
+    }
+
+    /// Calls `f` with every unit born here at a cutover (after its keys and
+    /// bookkeeping are in the store), including those born before the
+    /// call.
+    pub fn on_unit_born(&self, f: &BornListener) {
+        self.shards().on_born(f);
+    }
+
+    /// The next slice of `unit`'s split span to copy, starting at `after`
+    /// (inclusive; empty for the start), holding about `max_bytes` of
+    /// stored entries: `(from, to)`, or `None` once the span is done.
+    ///
+    /// # Errors
+    /// `unit` isn't building a split, or the store failed.
+    pub fn next_split_chunk(
+        &self,
+        unit: UnitId,
+        after: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let s = self
+            .shards()
+            .source(unit)
+            .ok_or_else(|| not_building(unit))?;
+        for r in s.spec.span_ranges(s.shard) {
+            let end = r.end.clone().unwrap_or_default();
+            if !after.is_empty() && after >= end.as_slice() {
+                continue;
+            }
+            let from = if after > r.start.as_slice() {
+                after.to_vec()
+            } else {
+                r.start.clone()
+            };
+            let mut it = self.store().iter(
+                Cf::Data,
+                IterOpts {
+                    lower: Some(from.clone()),
+                    upper: r.end.clone(),
+                    ..IterOpts::default()
+                },
+            );
+            it.seek(&from);
+            let mut bytes = 0usize;
+            while it.valid() {
+                if bytes >= max_bytes {
+                    let to = it.key().to_vec();
+                    return Ok(Some((from, to)));
+                }
+                bytes += it.key().len() + it.value().len();
+                it.next();
+            }
+            it.status()?.expect_ready()?;
+            return Ok(Some((from, end)));
+        }
+        Ok(None)
+    }
+}
+
+fn not_building(unit: UnitId) -> SprigError {
+    SprigError::new(
+        SprigCode::SplitNotAllowed,
+        format!("unit {} has no split building here", unit.0),
+    )
+}
+
+/// The refusal for a write into a retired span: retryable, naming where
+/// the span's keys went.
+fn moved(s: &SourceState) -> SprigError {
+    let targets: Vec<String> = s
+        .spec
+        .targets
+        .iter()
+        .map(|t| format!("{}@{:#018x}", t.shard, t.lo))
+        .collect();
+    SprigError::new(
+        SprigCode::ShardMoved,
+        format!(
+            "shard {} of tenant {} was split (job {}) into shards {}; retry",
+            s.shard,
+            s.spec.tenant,
+            s.spec.job,
+            targets.join(",")
+        ),
+    )
+}
+
+/// Whether a payload writes into `s`'s span.
+fn writes_span(s: &SourceState, payload: &[u8]) -> bool {
+    let mut b = StoreBatch::new();
+    if crate::log::payload::decode_into(payload, &mut b).is_err() {
+        return false;
+    }
+    b.ops().iter().any(|o| match o {
+        BatchOp::Put {
+            cf: Cf::Data, key, ..
+        }
+        | BatchOp::Delete { cf: Cf::Data, key } => s.spec.in_span(s.shard, key),
+        BatchOp::DeleteRange {
+            cf: Cf::Data,
+            start,
+            end,
+        } => s.spec.span_ranges(s.shard).iter().any(|r| {
+            r.end.as_deref().is_none_or(|e| start.as_slice() < e)
+                && end.as_slice() > r.start.as_slice()
+        }),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -20,14 +20,27 @@
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release), and
-# stack.sh's SPRIG_LIVE_* variables. Containers are named sprig-live-*-ref and
-# removed at the end unless --keep.
+# stack.sh's SPRIG_LIVE_* variables. LIVE_PREFIX names this run's containers
+# (<prefix>-redis-ref, <prefix>-mongo-ref, and stack.sh's <prefix>-etcd), so two
+# agents' runs on one machine don't remove each other's; it defaults to
+# <agent>-live when SPRIG_LIVE_NAME is the build VM's <agent>-live-etcd, else
+# sprig-live-$USER. Containers are removed at the end unless --keep. Two runs
+# at once also need their own SPRIG_LIVE_PORT and SPRIG_LIVE_REF_PORT.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 HERE=$ROOT/tools/live
 STACK=$HERE/stack.sh
 REF=${SPRIG_LIVE_REF_PORT:-45500}
+if [[ -z ${LIVE_PREFIX:-} ]]; then
+    case ${SPRIG_LIVE_NAME:-} in
+    *-live-etcd) LIVE_PREFIX=${SPRIG_LIVE_NAME%-etcd} ;;
+    *) LIVE_PREFIX=sprig-live-${USER:-$(id -un)} ;;
+    esac
+fi
+export LIVE_PREFIX
+REDIS_REF=$LIVE_PREFIX-redis-ref
+MONGO_REF=$LIVE_PREFIX-mongo-ref
 KEEP=0
 read -r -a CARGO_X <<<"${CARGO_TEST_ARGS:-}"
 say() { echo "live: $*"; }
@@ -37,21 +50,21 @@ die() {
 }
 
 ref_redis() { # a reference Redis on 127.0.0.1:$REF
-    docker rm -f sprig-live-redis-ref >/dev/null 2>&1 || true
-    docker run -d --name sprig-live-redis-ref --memory 512m -p "127.0.0.1:$REF:6379" redis:7.4.11 \
+    docker rm -f "$REDIS_REF" >/dev/null 2>&1 || true
+    docker run -d --name "$REDIS_REF" --memory 512m -p "127.0.0.1:$REF:6379" redis:7.4.11 \
         redis-server --save "" --appendonly no >/dev/null
     for _ in $(seq 1 60); do
-        docker exec sprig-live-redis-ref redis-cli ping 2>/dev/null | grep -q PONG && return
+        docker exec "$REDIS_REF" redis-cli ping 2>/dev/null | grep -q PONG && return
         sleep 0.5
     done
     die "the reference Redis didn't start"
 }
 ref_mongo() { # a reference MongoDB on 127.0.0.1:$REF+1
-    docker rm -f sprig-live-mongo-ref >/dev/null 2>&1 || true
-    docker run -d --name sprig-live-mongo-ref --memory 768m -p "127.0.0.1:$((REF + 1)):27017" mongo:8.0.34 \
+    docker rm -f "$MONGO_REF" >/dev/null 2>&1 || true
+    docker run -d --name "$MONGO_REF" --memory 768m -p "127.0.0.1:$((REF + 1)):27017" mongo:8.0.34 \
         --wiredTigerCacheSizeGB 0.25 >/dev/null
     for _ in $(seq 1 120); do
-        docker exec sprig-live-mongo-ref mongosh --quiet --eval 'db.runCommand({ping: 1}).ok' 2>/dev/null | grep -q 1 && return
+        docker exec "$MONGO_REF" mongosh --quiet --eval 'db.runCommand({ping: 1}).ok' 2>/dev/null | grep -q 1 && return
         sleep 0.5
     done
     die "the reference MongoDB didn't start"
@@ -62,7 +75,7 @@ stack_up() { # the stack with one gateway and tenant "live"
 }
 cleanup() {
     [[ $KEEP == 1 ]] && return
-    docker rm -f sprig-live-redis-ref sprig-live-mongo-ref >/dev/null 2>&1 || true
+    docker rm -f "$REDIS_REF" "$MONGO_REF" >/dev/null 2>&1 || true
     [[ ${STACK_STARTED:-0} == 1 ]] && "$STACK" down || true
 }
 

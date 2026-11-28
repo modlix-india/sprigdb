@@ -4,12 +4,14 @@
 //! - 3306: `CREATE TABLE ... ENGINE=MyISAM` makes an `InnoDB` table with
 //!   MySQL's warnings 3161 and 1266; `ALTER TABLE ... ENGINE=MEMORY` keeps
 //!   the engine with 1286 and `Warnings: 1` in the info line; the session's
-//!   `default_storage_engine` counts; a temporary table keeps its engine;
+//!   `default_storage_engine` counts; a temporary table keeps its engine
+//!   (a test of its own: on a tenant without MariaDB, temporary tables are
+//!   the engine's, `InnoDB` only, SE606);
 //!   `BLACKHOLE` fails with 3161; a failed statement leaves no gateway
 //!   warning behind;
 //! - 3307: MariaDB's note 1266 for `CREATE` and `ALTER`, which becomes
 //!   `ENGINE=InnoDB`;
-//! - `reject` at tenant scope: 3161 on 3306 and 1290 on 3307, temporary
+//! - `reject` at tenant scope: 3161 on 3306 and 1290 on 3307 (temporary
 //!   tables still allowed.
 //!
 //! ```sh
@@ -17,8 +19,16 @@
 //! cargo test -p sprig-gateway --test engine_live -- --nocapture
 //! ```
 //!
-//! Logs in as `acme.app` (gateway-dev.sh's tenant), over TLS. Skipped
-//! without `SPRIG_TEST_ENGINE_PORTS`.
+//! Logs in as `acme.app` (gateway-dev.sh's tenant), over TLS, or as
+//! `SPRIG_TEST_ENGINE_USER` / `SPRIG_TEST_ENGINE_PASSWORD` when set. The
+//! tenant may be engine-only (no MariaDB cluster, `tools/live/stack.sh`):
+//!
+//! ```sh
+//! export SPRIG_TEST_ENGINE_PORTS=${SPRIG_LIVE_GW1_MYSQL#*:},${SPRIG_LIVE_GW1_MARIADB#*:}
+//! export SPRIG_TEST_ENGINE_USER=$SPRIG_LIVE_USER SPRIG_TEST_ENGINE_PASSWORD=$SPRIG_LIVE_PASSWORD
+//! ```
+//!
+//! Fails without `SPRIG_TEST_ENGINE_PORTS`.
 
 #![allow(
     clippy::unwrap_used,
@@ -38,8 +48,12 @@ async fn login(port: u16) -> Conn {
     let o = OptsBuilder::default()
         .ip_or_hostname(H)
         .tcp_port(port)
-        .user(Some("acme.app"))
-        .pass(Some("sprig-dev-app"))
+        .user(Some(
+            std::env::var("SPRIG_TEST_ENGINE_USER").unwrap_or_else(|_| "acme.app".into()),
+        ))
+        .pass(Some(
+            std::env::var("SPRIG_TEST_ENGINE_PASSWORD").unwrap_or_else(|_| "sprig-dev-app".into()),
+        ))
         .ssl_opts(Some(
             SslOpts::default().with_danger_accept_invalid_certs(true),
         ))
@@ -145,13 +159,7 @@ async fn engines_become_innodb_live() {
         .await
         .unwrap();
 
-    // A temporary table keeps its engine, without a warning.
-    my.query_drop("CREATE TEMPORARY TABLE t1 (a int) ENGINE=MEMORY")
-        .await
-        .unwrap();
-    assert_eq!(my.get_warnings(), 0);
-    assert_eq!(engine_of(&mut my, "t1").await.as_deref(), Some("MEMORY"));
-    my.query_drop("DROP TEMPORARY TABLE t1").await.unwrap();
+    // A temporary table keeps its engine: `temporary_tables_keep_their_engine_live`.
 
     // Refused engines.
     let r = my
@@ -196,9 +204,6 @@ async fn engines_become_innodb_live() {
     assert_eq!(r.as_ref().map_err(code), Err(3161), "{r:?}");
     let r = ma.query_drop("CREATE TABLE r1 (a int) ENGINE=MyISAM").await;
     assert_eq!(r.as_ref().map_err(code), Err(1290), "{r:?}");
-    my.query_drop("CREATE TEMPORARY TABLE t2 (a int) ENGINE=MyISAM")
-        .await
-        .unwrap();
     my.query_drop("CREATE TABLE i1 (a int) ENGINE=InnoDB")
         .await
         .unwrap();
@@ -210,4 +215,38 @@ async fn engines_become_innodb_live() {
     my.query_drop(format!("DROP DATABASE {DB}")).await.unwrap();
     drop(ma.disconnect().await);
     drop(my.disconnect().await);
+}
+
+/// A temporary table keeps the engine it names, with no warning, even
+/// under `reject`. Only on a tenant with MariaDB: the engine's temporary
+/// tables are `InnoDB` (1286 for another engine; SE606).
+#[ignore = "live: needs SPRIG_TEST_ENGINE_PORTS of a tenant with MariaDB (engine temporary tables are InnoDB only, SE606); tools/live/README.md"]
+#[tokio::test]
+async fn temporary_tables_keep_their_engine_live() {
+    let Some(ports) = std::env::var("SPRIG_TEST_ENGINE_PORTS").ok() else {
+        panic!("live test run without its environment: see tools/live/README.md");
+    };
+    let mysql: u16 = ports.split(',').next().unwrap().trim().parse().unwrap();
+    let mut my = login(mysql).await;
+    my.query_drop(format!("CREATE DATABASE IF NOT EXISTS {DB}_t"))
+        .await
+        .unwrap();
+    my.query_drop(format!("USE {DB}_t")).await.unwrap();
+    my.query_drop("CREATE TEMPORARY TABLE t1 (a int) ENGINE=MEMORY")
+        .await
+        .unwrap();
+    assert_eq!(my.get_warnings(), 0);
+    my.query_drop("DROP TEMPORARY TABLE t1").await.unwrap();
+    my.query_drop("SPRIG SET compat.engine_substitution = 'reject'")
+        .await
+        .unwrap();
+    my.query_drop("CREATE TEMPORARY TABLE t2 (a int) ENGINE=MyISAM")
+        .await
+        .unwrap();
+    my.query_drop("SPRIG RESET compat.engine_substitution")
+        .await
+        .unwrap();
+    my.query_drop(format!("DROP DATABASE {DB}_t"))
+        .await
+        .unwrap();
 }

@@ -551,6 +551,193 @@ const COLS: &[(&str, &str, u16, u32, u8, u16)] = &[
     ("PARTITIONS", "PARTITION_COMMENT", 224, 320, 0xfd, 0x1001),
     ("PARTITIONS", "NODEGROUP", 224, 48, 0xfd, 0x1001),
     ("PARTITIONS", "TABLESPACE_NAME", 224, 256, 0xfd, 0x1000),
+    // The tables that name no schema, and SEQUENCES, built for tenants
+    // without MariaDB (`EXTRA_TABLES`), with MariaDB 11.8's metadata.
+    (
+        "CHARACTER_SETS",
+        "CHARACTER_SET_NAME",
+        224,
+        128,
+        0xfd,
+        0x1001,
+    ),
+    (
+        "CHARACTER_SETS",
+        "DEFAULT_COLLATE_NAME",
+        224,
+        256,
+        0xfd,
+        0x1001,
+    ),
+    ("CHARACTER_SETS", "DESCRIPTION", 224, 240, 0xfd, 0x1001),
+    ("CHARACTER_SETS", "MAXLEN", 63, 3, 0x08, 0x1001),
+    ("COLLATIONS", "COLLATION_NAME", 224, 256, 0xfd, 0x1001),
+    ("COLLATIONS", "CHARACTER_SET_NAME", 224, 128, 0xfd, 0x1000),
+    ("COLLATIONS", "ID", 63, 11, 0x08, 0x1000),
+    ("COLLATIONS", "IS_DEFAULT", 224, 12, 0xfd, 0x1000),
+    ("COLLATIONS", "IS_COMPILED", 224, 12, 0xfd, 0x1001),
+    ("COLLATIONS", "SORTLEN", 63, 3, 0x08, 0x1001),
+    ("COLLATIONS", "COMMENT", 224, 320, 0xfd, 0x1001),
+    (
+        "COLLATION_CHARACTER_SET_APPLICABILITY",
+        "COLLATION_NAME",
+        224,
+        256,
+        0xfd,
+        0x1001,
+    ),
+    (
+        "COLLATION_CHARACTER_SET_APPLICABILITY",
+        "CHARACTER_SET_NAME",
+        224,
+        128,
+        0xfd,
+        0x1001,
+    ),
+    (
+        "COLLATION_CHARACTER_SET_APPLICABILITY",
+        "FULL_COLLATION_NAME",
+        224,
+        256,
+        0xfd,
+        0x1001,
+    ),
+    (
+        "COLLATION_CHARACTER_SET_APPLICABILITY",
+        "ID",
+        63,
+        11,
+        0x08,
+        0x1001,
+    ),
+    (
+        "COLLATION_CHARACTER_SET_APPLICABILITY",
+        "IS_DEFAULT",
+        224,
+        12,
+        0xfd,
+        0x1001,
+    ),
+    ("ENGINES", "ENGINE", 224, 256, 0xfd, 0x1001),
+    ("ENGINES", "SUPPORT", 224, 32, 0xfd, 0x1001),
+    ("ENGINES", "COMMENT", 224, 640, 0xfd, 0x1001),
+    ("ENGINES", "TRANSACTIONS", 224, 12, 0xfd, 0x1000),
+    ("ENGINES", "XA", 224, 12, 0xfd, 0x1000),
+    ("ENGINES", "SAVEPOINTS", 224, 12, 0xfd, 0x1000),
+    ("KEYWORDS", "WORD", 224, 256, 0xfd, 0x1000),
+    ("SQL_FUNCTIONS", "FUNCTION", 224, 256, 0xfd, 0x1000),
+    ("PLUGINS", "PLUGIN_NAME", 224, 256, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_VERSION", 224, 80, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_STATUS", 224, 64, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_TYPE", 224, 320, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_TYPE_VERSION", 224, 80, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_LIBRARY", 224, 256, 0xfd, 0x1000),
+    ("PLUGINS", "PLUGIN_LIBRARY_VERSION", 224, 80, 0xfd, 0x1000),
+    ("PLUGINS", "PLUGIN_AUTHOR", 224, 256, 0xfd, 0x1000),
+    ("PLUGINS", "PLUGIN_DESCRIPTION", 224, 786_420, 0xfc, 0x1010),
+    ("PLUGINS", "PLUGIN_LICENSE", 224, 320, 0xfd, 0x1001),
+    ("PLUGINS", "LOAD_OPTION", 224, 256, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_MATURITY", 224, 48, 0xfd, 0x1001),
+    ("PLUGINS", "PLUGIN_AUTH_VERSION", 224, 320, 0xfd, 0x1000),
+    ("ALL_PLUGINS", "PLUGIN_NAME", 224, 256, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_VERSION", 224, 80, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_STATUS", 224, 64, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_TYPE", 224, 320, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_TYPE_VERSION", 224, 80, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_LIBRARY", 224, 256, 0xfd, 0x1000),
+    (
+        "ALL_PLUGINS",
+        "PLUGIN_LIBRARY_VERSION",
+        224,
+        80,
+        0xfd,
+        0x1000,
+    ),
+    ("ALL_PLUGINS", "PLUGIN_AUTHOR", 224, 256, 0xfd, 0x1000),
+    (
+        "ALL_PLUGINS",
+        "PLUGIN_DESCRIPTION",
+        224,
+        786_420,
+        0xfc,
+        0x1010,
+    ),
+    ("ALL_PLUGINS", "PLUGIN_LICENSE", 224, 320, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "LOAD_OPTION", 224, 256, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_MATURITY", 224, 48, 0xfd, 0x1001),
+    ("ALL_PLUGINS", "PLUGIN_AUTH_VERSION", 224, 320, 0xfd, 0x1000),
+    ("FILES", "FILE_ID", 63, 4, 0x08, 0x1001),
+    ("FILES", "FILE_NAME", 224, 2048, 0xfd, 0x1000),
+    ("FILES", "FILE_TYPE", 224, 80, 0xfd, 0x1001),
+    ("FILES", "TABLESPACE_NAME", 224, 256, 0xfd, 0x1000),
+    ("FILES", "TABLE_CATALOG", 224, 256, 0xfd, 0x1001),
+    ("FILES", "TABLE_SCHEMA", 224, 256, 0xfd, 0x1000),
+    ("FILES", "TABLE_NAME", 224, 256, 0xfd, 0x1000),
+    ("FILES", "LOGFILE_GROUP_NAME", 224, 256, 0xfd, 0x1000),
+    ("FILES", "LOGFILE_GROUP_NUMBER", 63, 4, 0x08, 0x1000),
+    ("FILES", "ENGINE", 224, 256, 0xfd, 0x1001),
+    ("FILES", "FULLTEXT_KEYS", 224, 256, 0xfd, 0x1000),
+    ("FILES", "DELETED_ROWS", 63, 4, 0x08, 0x1000),
+    ("FILES", "UPDATE_COUNT", 63, 4, 0x08, 0x1000),
+    ("FILES", "FREE_EXTENTS", 63, 4, 0x08, 0x1000),
+    ("FILES", "TOTAL_EXTENTS", 63, 4, 0x08, 0x1000),
+    ("FILES", "EXTENT_SIZE", 63, 4, 0x08, 0x1001),
+    ("FILES", "INITIAL_SIZE", 63, 21, 0x08, 0x1020),
+    ("FILES", "MAXIMUM_SIZE", 63, 21, 0x08, 0x1020),
+    ("FILES", "AUTOEXTEND_SIZE", 63, 21, 0x08, 0x1020),
+    ("FILES", "CREATION_TIME", 63, 19, 0x0c, 0x1080),
+    ("FILES", "LAST_UPDATE_TIME", 63, 19, 0x0c, 0x1080),
+    ("FILES", "LAST_ACCESS_TIME", 63, 19, 0x0c, 0x1080),
+    ("FILES", "RECOVER_TIME", 63, 4, 0x08, 0x1000),
+    ("FILES", "TRANSACTION_COUNTER", 63, 4, 0x08, 0x1000),
+    ("FILES", "VERSION", 63, 21, 0x08, 0x1020),
+    ("FILES", "ROW_FORMAT", 224, 40, 0xfd, 0x1000),
+    ("FILES", "TABLE_ROWS", 63, 21, 0x08, 0x1020),
+    ("FILES", "AVG_ROW_LENGTH", 63, 21, 0x08, 0x1020),
+    ("FILES", "DATA_LENGTH", 63, 21, 0x08, 0x1020),
+    ("FILES", "MAX_DATA_LENGTH", 63, 21, 0x08, 0x1020),
+    ("FILES", "INDEX_LENGTH", 63, 21, 0x08, 0x1020),
+    ("FILES", "DATA_FREE", 63, 21, 0x08, 0x1020),
+    ("FILES", "CREATE_TIME", 63, 19, 0x0c, 0x1080),
+    ("FILES", "UPDATE_TIME", 63, 19, 0x0c, 0x1080),
+    ("FILES", "CHECK_TIME", 63, 19, 0x0c, 0x1080),
+    ("FILES", "CHECKSUM", 63, 21, 0x08, 0x1020),
+    ("FILES", "STATUS", 224, 80, 0xfd, 0x1001),
+    ("FILES", "EXTRA", 224, 1020, 0xfd, 0x1000),
+    ("PROFILING", "QUERY_ID", 63, 20, 0x03, 0x1001),
+    ("PROFILING", "SEQ", 63, 20, 0x03, 0x1001),
+    ("PROFILING", "STATE", 224, 120, 0xfd, 0x1001),
+    ("PROFILING", "DURATION", 63, 11, 0xf6, 0x1001),
+    ("PROFILING", "CPU_USER", 63, 11, 0xf6, 0x1000),
+    ("PROFILING", "CPU_SYSTEM", 63, 11, 0xf6, 0x1000),
+    ("PROFILING", "CONTEXT_VOLUNTARY", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "CONTEXT_INVOLUNTARY", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "BLOCK_OPS_IN", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "BLOCK_OPS_OUT", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "MESSAGES_SENT", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "MESSAGES_RECEIVED", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "PAGE_FAULTS_MAJOR", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "PAGE_FAULTS_MINOR", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "SWAPS", 63, 20, 0x03, 0x1000),
+    ("PROFILING", "SOURCE_FUNCTION", 224, 120, 0xfd, 0x1000),
+    ("PROFILING", "SOURCE_FILE", 224, 80, 0xfd, 0x1000),
+    ("PROFILING", "SOURCE_LINE", 63, 20, 0x03, 0x1000),
+    ("SPATIAL_REF_SYS", "SRID", 63, 5, 0x02, 0x1001),
+    ("SPATIAL_REF_SYS", "AUTH_NAME", 224, 2048, 0xfd, 0x1001),
+    ("SPATIAL_REF_SYS", "AUTH_SRID", 63, 5, 0x03, 0x1001),
+    ("SPATIAL_REF_SYS", "SRTEXT", 224, 8192, 0xfd, 0x1001),
+    ("SEQUENCES", "SEQUENCE_CATALOG", 224, 2048, 0xfd, 0x1001),
+    ("SEQUENCES", "SEQUENCE_SCHEMA", 224, 256, 0xfd, 0x1001),
+    ("SEQUENCES", "SEQUENCE_NAME", 224, 256, 0xfd, 0x1001),
+    ("SEQUENCES", "DATA_TYPE", 224, 256, 0xfd, 0x1001),
+    ("SEQUENCES", "NUMERIC_PRECISION", 63, 21, 0x03, 0x1001),
+    ("SEQUENCES", "NUMERIC_PRECISION_RADIX", 63, 21, 0x03, 0x1000),
+    ("SEQUENCES", "NUMERIC_SCALE", 63, 21, 0x03, 0x1000),
+    ("SEQUENCES", "START_VALUE", 63, 22, 0xf6, 0x1001),
+    ("SEQUENCES", "MINIMUM_VALUE", 63, 22, 0xf6, 0x1001),
+    ("SEQUENCES", "MAXIMUM_VALUE", 63, 22, 0xf6, 0x1001),
+    ("SEQUENCES", "INCREMENT", 63, 21, 0x08, 0x1001),
+    ("SEQUENCES", "CYCLE_OPTION", 224, 12, 0xfd, 0x1001),
 ];
 
 /// The tables built here.
@@ -569,6 +756,34 @@ pub(crate) const TABLES: [&str; 14] = [
     "KEY_COLUMN_USAGE",
     "CHECK_CONSTRAINTS",
     "REFERENTIAL_CONSTRAINTS",
+];
+
+/// Tables built only for a tenant without MariaDB (another tenant's
+/// backend answers them as before): those that name no schema, from the
+/// engine's own facts (`super::infoschema_static`), and `SEQUENCES`.
+pub(crate) const EXTRA_TABLES: [&str; 12] = [
+    "CHARACTER_SETS",
+    "COLLATIONS",
+    "COLLATION_CHARACTER_SET_APPLICABILITY",
+    "ENGINES",
+    "KEYWORDS",
+    "SQL_FUNCTIONS",
+    "PLUGINS",
+    "ALL_PLUGINS",
+    "FILES",
+    "PROFILING",
+    "SPATIAL_REF_SYS",
+    "SEQUENCES",
+];
+
+/// MariaDB's tables that MySQL 8.4 doesn't have: the MySQL port answers
+/// 1109 for them, as MySQL does (`SYSTEM_VARIABLES` is refused by the
+/// name layer already).
+const MARIADB_ONLY: [&str; 4] = [
+    "SQL_FUNCTIONS",
+    "ALL_PLUGINS",
+    "SPATIAL_REF_SYS",
+    "SEQUENCES",
 ];
 
 fn cols_of(
@@ -622,6 +837,16 @@ fn plan_def(t: &str) -> TableDef {
                     bytes: 4,
                     unsigned: flags & 0x20 != 0,
                 },
+                // `SMALLINT`, and `DECIMAL(n, 0)` (whole numbers: a
+                // sequence's values, `PROFILING`'s times are never filled).
+                0x02 => ColType::Int {
+                    bytes: 2,
+                    unsigned: flags & 0x20 != 0,
+                },
+                0xf6 => ColType::Int {
+                    bytes: 8,
+                    unsigned: false,
+                },
                 0x0c => ColType::DateTime { fsp: 0 },
                 _ => match ci {
                     Some(collation) => ColType::VarChar {
@@ -652,6 +877,7 @@ fn plan_def(t: &str) -> TableDef {
 enum V {
     S(String),
     U(u64),
+    I(i64),
     N,
 }
 
@@ -670,6 +896,7 @@ fn row_of(t: &str, vals: &HashMap<&str, V>) -> Vec<Datum> {
             // A signed column (no UNSIGNED flag) takes a signed value.
             Some(V::U(n)) if c.5 & 0x20 == 0 => Datum::Int(i64::try_from(*n).unwrap_or(i64::MAX)),
             Some(V::U(n)) => Datum::UInt(*n),
+            Some(V::I(n)) => Datum::Int(*n),
             Some(V::N) | None => Datum::Null,
         })
         .collect()
@@ -1297,6 +1524,116 @@ fn add_table(
     }
 }
 
+/// Inserts row `t` of table `table`, logging a row that doesn't fit.
+fn put(db: &mut MemDb, table: &str, t: &HashMap<&str, V>) {
+    if let Err(e) = db.insert(table, row_of(table, t)) {
+        tracing::warn!(table, error = %e.message, "information_schema: a row doesn't fit its table");
+    }
+}
+
+/// The rows of the tables that name no schema: the character sets and
+/// collations the engine compares (`binary` and every collation it
+/// resolves), the one storage engine, MariaDB's keywords and SQL
+/// functions, and its spatial reference systems. `PLUGINS`, `ALL_PLUGINS`,
+/// `FILES` and `PROFILING` stay empty: the engine loads no plugins, keeps
+/// no tablespace files and profiles no statements.
+fn add_static(db: &mut MemDb) {
+    use super::infoschema_static as st;
+    let usable = |full: &str| full == "binary" || collation_named(full).is_some();
+    let mut charsets = HashSet::new();
+    let mut collations = HashSet::new();
+    for &(coll, cs, full, id, def) in st::CCSA {
+        if !usable(full) {
+            continue;
+        }
+        charsets.insert(cs);
+        collations.insert(coll);
+        let mut t = HashMap::new();
+        t.insert("COLLATION_NAME", s(coll));
+        t.insert("CHARACTER_SET_NAME", s(cs));
+        t.insert("FULL_COLLATION_NAME", s(full));
+        t.insert("ID", V::U(id));
+        t.insert("IS_DEFAULT", s(def));
+        put(db, "COLLATION_CHARACTER_SET_APPLICABILITY", &t);
+    }
+    for &(name, cs, id, def, compiled, sortlen, comment) in st::COLLATIONS {
+        if !collations.contains(name) {
+            continue;
+        }
+        let mut t = HashMap::new();
+        t.insert("COLLATION_NAME", s(name));
+        t.insert("CHARACTER_SET_NAME", cs.map_or(V::N, s));
+        t.insert("ID", id.map_or(V::N, V::U));
+        t.insert("IS_DEFAULT", def.map_or(V::N, s));
+        t.insert("IS_COMPILED", s(compiled));
+        t.insert("SORTLEN", V::U(sortlen));
+        t.insert("COMMENT", s(comment));
+        put(db, "COLLATIONS", &t);
+    }
+    for &(name, def, desc, maxlen) in st::CHARACTER_SETS {
+        if !charsets.contains(name) {
+            continue;
+        }
+        let mut t = HashMap::new();
+        t.insert("CHARACTER_SET_NAME", s(name));
+        t.insert("DEFAULT_COLLATE_NAME", s(def));
+        t.insert("DESCRIPTION", s(desc));
+        t.insert("MAXLEN", V::U(maxlen));
+        put(db, "CHARACTER_SETS", &t);
+    }
+    let (e, support, comment, txn, xa, sp) = st::ENGINE;
+    let mut t = HashMap::new();
+    t.insert("ENGINE", s(e));
+    t.insert("SUPPORT", s(support));
+    t.insert("COMMENT", s(comment));
+    t.insert("TRANSACTIONS", s(txn));
+    t.insert("XA", s(xa));
+    t.insert("SAVEPOINTS", s(sp));
+    put(db, "ENGINES", &t);
+    for w in st::KEYWORDS {
+        put(db, "KEYWORDS", &HashMap::from([("WORD", s(*w))]));
+    }
+    for f in st::SQL_FUNCTIONS {
+        put(db, "SQL_FUNCTIONS", &HashMap::from([("FUNCTION", s(*f))]));
+    }
+    for &(srid, auth, auth_srid, text) in st::SPATIAL_REF_SYS {
+        let mut t = HashMap::new();
+        t.insert("SRID", V::I(srid));
+        t.insert("AUTH_NAME", s(auth));
+        t.insert("AUTH_SRID", V::I(auth_srid));
+        t.insert("SRTEXT", s(text));
+        put(db, "SPATIAL_REF_SYS", &t);
+    }
+}
+
+/// A sequence's row in `SEQUENCES`, with MariaDB's values: the type's
+/// name, its precision in bits, radix 2, scale 0, and `CYCLE_OPTION` 1 or 0.
+fn add_sequence_row(db: &mut MemDb, schema: &str, d: &super::sequence::SeqDef) {
+    let ty = d.as_type.clone().unwrap_or_else(|| "bigint".to_owned());
+    let bits = match ty.split_whitespace().next().unwrap_or("bigint") {
+        "tinyint" => 8,
+        "smallint" => 16,
+        "mediumint" => 24,
+        "int" | "integer" => 32,
+        _ => 64,
+    };
+    let increment = if d.increment == 0 { 1 } else { d.increment };
+    let mut t = HashMap::new();
+    t.insert("SEQUENCE_CATALOG", s("def"));
+    t.insert("SEQUENCE_SCHEMA", s(schema));
+    t.insert("SEQUENCE_NAME", s(d.name.clone()));
+    t.insert("DATA_TYPE", s(ty));
+    t.insert("NUMERIC_PRECISION", V::U(bits));
+    t.insert("NUMERIC_PRECISION_RADIX", V::U(2));
+    t.insert("NUMERIC_SCALE", V::U(0));
+    t.insert("START_VALUE", V::I(d.start));
+    t.insert("MINIMUM_VALUE", V::I(d.min));
+    t.insert("MAXIMUM_VALUE", V::I(d.max));
+    t.insert("INCREMENT", V::I(increment));
+    t.insert("CYCLE_OPTION", s(if d.cycle { "1" } else { "0" }));
+    put(db, "SEQUENCES", &t);
+}
+
 /// A database's row in `SCHEMATA`, under its physical name (the name
 /// layer's query reads it so, naming it with its logical name).
 fn add_schema(db: &mut MemDb, schema: &str, cs: &str, coll: &str) {
@@ -1832,13 +2169,34 @@ fn simplify(sql: &str) -> String {
 
 /// Whether `sql` reads one of the tables built here.
 pub(crate) fn reads_tables(sql: &str) -> bool {
+    reads_any(sql, &TABLES)
+}
+
+/// Whether `sql` reads one of the tables built only for a tenant without
+/// MariaDB ([`EXTRA_TABLES`]).
+pub(crate) fn reads_extra(sql: &str) -> bool {
+    reads_any(sql, &EXTRA_TABLES)
+}
+
+fn reads_any(sql: &str, tables: &[&str]) -> bool {
     let l = sql.to_ascii_lowercase();
     l.contains("information_schema")
-        && TABLES.iter().any(|t| {
+        && tables.iter().any(|t| {
             let t = t.to_ascii_lowercase();
-            l.contains(&format!("information_schema.{t}"))
+            ends_word(&l, &format!("information_schema.{t}"))
                 || l.contains(&format!("information_schema`.`{t}`"))
         })
+}
+
+/// Whether `pat` occurs in `l` not followed by a name character (so
+/// `information_schema.tables` doesn't match `..._extensions`).
+fn ends_word(l: &str, pat: &str) -> bool {
+    l.match_indices(pat).any(|(i, _)| {
+        l[i + pat.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+    })
 }
 
 /// The name of a column definition payload made by [`coldef`].
@@ -2273,6 +2631,15 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
     for t in TABLES {
         db.create_table(plan_def(t));
     }
+    // The tables that name no schema (a tenant without MariaDB): built
+    // when the query reads one.
+    let extra = reads_extra(sql);
+    if extra {
+        for t in EXTRA_TABLES {
+            db.create_table(plan_def(t));
+        }
+        add_static(&mut db);
+    }
     for (schema, dbid) in schemas_named(sql, src.tenant) {
         if !src.eng.dbs.contains(&dbid) {
             continue;
@@ -2372,6 +2739,16 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
         seqs.sort();
         for n in seqs {
             add_sequence(&mut db, &schema, n);
+            if extra
+                && let Some(e) = src
+                    .eng
+                    .seq_names
+                    .get(&(dbid, n.clone()))
+                    .and_then(|o| src.eng.seq_by_object.get(o))
+                && let Ok(d) = &e.def
+            {
+                add_sequence_row(&mut db, &schema, d);
+            }
         }
     }
     // The name layer wrote the statement for MariaDB, whichever port the
@@ -2395,13 +2772,16 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
     let l = sql.to_ascii_lowercase();
     // The table the outer query reads: the name layer names its derived
     // table after it.
-    let table = TABLES
-        .iter()
+    let all = || TABLES.iter().chain(EXTRA_TABLES.iter().filter(|_| extra));
+    let table = all()
         .find(|t| l.contains(&format!(") as `{}`", t.to_ascii_lowercase())))
         .or_else(|| {
-            TABLES
-                .iter()
-                .find(|t| l.contains(&format!("information_schema.{}", t.to_ascii_lowercase())))
+            all().find(|t| {
+                ends_word(
+                    &l,
+                    &format!("information_schema.{}", t.to_ascii_lowercase()),
+                )
+            })
         })
         .ok_or("no table")?;
     // The table as the query writes it: the servers name it so.
@@ -2416,6 +2796,17 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
         sql.get(from..from + table.len()).map(str::to_owned)
     })
     .unwrap_or_else(|| (*table).to_owned());
+    // MariaDB's own tables on the MySQL port: MySQL has no such table.
+    if mysql && MARIADB_ONLY.contains(table) {
+        return Err(Unanswered {
+            why: format!("{table}: not a MySQL table"),
+            error: Some(sprig_exec::SqlError::new(
+                1109,
+                "42S02",
+                format!("Unknown table '{written}' in information_schema"),
+            )),
+        });
+    }
     let shape = outer_shape(stmt);
     let mut defs = Vec::new();
     for c in &plan.columns {
@@ -2542,6 +2933,65 @@ mod tests {
         let sql = "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM (SELECT `CONSTRAINT_CATALOG`, 'cc_ddl' AS `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, 'cc_ddl' AS `TABLE_SCHEMA`, `TABLE_NAME`, `CONSTRAINT_TYPE` FROM information_schema.TABLE_CONSTRAINTS WHERE `TABLE_SCHEMA` = 't7_d3_g1_s1' AND `TABLE_NAME` = 'k2' AND LEFT(`TABLE_NAME`, 8) <> '__sprig_') AS `TABLE_CONSTRAINTS` WHERE table_schema = 'cc_ddl' AND table_name = 'k2' ORDER BY CONSTRAINT_NAME";
         let a = answer(sql, &src, false).expect("answered");
         assert_eq!(a.rows.len(), 2);
+    }
+
+    #[test]
+    fn the_tables_that_name_no_schema_answer_from_the_engine() {
+        let eng = EngineCatalog::default();
+        let counters = HashMap::new();
+        let src = Source {
+            eng: &eng,
+            tenant: 7,
+            counters: &counters,
+            rows: &counters,
+            part_rows: &HashMap::new(),
+            logic: &[],
+            show_auto_indexes: false,
+        };
+        let rows = |sql: &str, mysql: bool| answer(sql, &src, mysql).map(|a| a.rows.len());
+        assert_eq!(
+            rows(
+                "SELECT ENGINE, SUPPORT FROM information_schema.ENGINES",
+                false
+            ),
+            Some(1)
+        );
+        // Collations the engine compares, and their character sets.
+        let n = rows(
+            "SELECT * FROM information_schema.COLLATIONS WHERE COLLATION_NAME = 'utf8mb4_bin'",
+            false,
+        );
+        assert_eq!(n, Some(1));
+        let n = rows(
+            "SELECT * FROM information_schema.CHARACTER_SETS WHERE CHARACTER_SET_NAME = 'utf8mb4'",
+            false,
+        );
+        assert_eq!(n, Some(1));
+        assert!(rows("SELECT * FROM information_schema.KEYWORDS", false).unwrap_or(0) > 600);
+        for t in ["PLUGINS", "FILES", "PROFILING"] {
+            assert_eq!(
+                rows(&format!("SELECT * FROM information_schema.{t}"), false),
+                Some(0),
+                "{t}"
+            );
+        }
+        // MariaDB's own tables on the MySQL port: MySQL's 1109.
+        let Some(Err(e)) =
+            super::answer_or_error("SELECT * FROM information_schema.SQL_FUNCTIONS", &src, true)
+        else {
+            panic!("SQL_FUNCTIONS on the MySQL port: not 1109");
+        };
+        assert!(
+            e.to_string().contains("Unknown table 'SQL_FUNCTIONS'"),
+            "{e}"
+        );
+        // A word `TABLES` begins is another table.
+        assert!(!super::reads_tables(
+            "SELECT * FROM information_schema.TABLES_EXTENSIONS"
+        ));
+        assert!(super::reads_extra(
+            "select * from information_schema.engines"
+        ));
     }
 
     #[test]

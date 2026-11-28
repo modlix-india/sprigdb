@@ -16,6 +16,8 @@
 //!   graceful stop);
 //! - [`clock`]: the clock offset to the other nodes, and stepping down
 //!   from leadership when it is out of bounds;
+//! - [`splits`]: on the node leading a table's shards, its splits and
+//!   merges are carried out (`POST /admin/v1/engine/shards:<action>`);
 //! - [`report`]: the node's unit and replication gauges.
 //!
 //! All of it runs only on a node whose engine replicates with units placed
@@ -28,6 +30,7 @@ pub mod nodes;
 pub mod peers;
 pub mod replicate;
 pub mod report;
+pub mod splits;
 pub mod version;
 
 use std::sync::{Arc, OnceLock};
@@ -86,5 +89,6 @@ pub fn start(id: u64, dc: &Arc<dyn sprig_meta::MetaStore>, stop: sprig_common::C
     peers::start(stop.clone());
     drain::start(stop.clone());
     clock::start(Arc::clone(dc), stop.clone());
+    splits::start(stop.clone());
     report::start(stop);
 }

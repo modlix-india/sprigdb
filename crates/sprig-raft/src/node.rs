@@ -820,7 +820,12 @@ impl Node {
         let mut sm = self.inner.machines.create(group);
         sm.restore(INIT_INDEX, &[])?;
         let mut snap = Snapshot::default();
-        snap.data = sm.snapshot()?.into();
+        // A durable state machine keeps its own state: the starting record
+        // carries none (exporting it here would read a unit that already
+        // holds keys, such as a shard a split gave birth to, on the driver).
+        if !sm.durable() {
+            snap.data = sm.snapshot()?.into();
+        }
         let mut meta = SnapshotMetadata::default();
         meta.index = INIT_INDEX;
         meta.term = INIT_TERM;

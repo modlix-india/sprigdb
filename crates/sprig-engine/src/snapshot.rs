@@ -180,19 +180,40 @@ fn bad(what: &str) -> SprigError {
     SprigError::internal(format!("unit snapshot: {what}"))
 }
 
-/// The key range of a unit's data, and of its bookkeeping.
-fn ranges(unit: UnitId) -> Result<(keys::KeyRange, keys::KeyRange)> {
+/// The key range of a unit's bookkeeping.
+fn meta_range(unit: UnitId) -> Result<keys::KeyRange> {
     if unit == crate::engine::NODE_UNIT || unit.0 == keys::META_TENANT {
         return Err(bad("the node unit has no snapshot"));
     }
     let meta = keys::unit_meta_key(unit.0, b"");
-    Ok((keys::tenant_range(unit.0), keys::KeyRange::prefix(&meta)))
+    Ok(keys::KeyRange::prefix(&meta))
+}
+
+/// Deletes every range of `rs` in `b`.
+fn clear_ranges(b: &mut StoreBatch, rs: &[keys::KeyRange]) {
+    for r in rs {
+        b.delete_range(Cf::Data, r.start.clone(), r.end.clone().unwrap_or_default());
+    }
 }
 
 /// Called for each entry of a unit walk: (bookkeeping entry, key, value).
 type Visit<'a> = dyn FnMut(bool, &[u8], &[u8]) -> Result<()> + 'a;
 
 impl Engine {
+    /// The key ranges of a unit's data (its own, and while it builds a
+    /// split, its targets'), in key order, and the range of its
+    /// bookkeeping.
+    ///
+    /// # Errors
+    /// `unit` is the node unit.
+    pub fn unit_ranges(&self, unit: UnitId) -> Result<(Vec<keys::KeyRange>, keys::KeyRange)> {
+        let meta = meta_range(unit)?;
+        let mut data = vec![crate::shards::unit_data_range(unit)];
+        data.extend(self.shards().building_ranges(self.store().as_ref(), unit));
+        data.sort_by(|a, b| a.start.cmp(&b.start));
+        Ok((data, meta))
+    }
+
     /// Walks the unit's entries (data, then bookkeeping) from one point in
     /// time. Returns the applied index read at that point.
     fn walk_unit(&self, unit: UnitId, f: &mut Visit<'_>) -> Result<u64> {
@@ -207,20 +228,22 @@ impl Engine {
         fixed: &mut dyn FnMut(),
         f: &mut Visit<'_>,
     ) -> Result<u64> {
-        let (data, meta) = ranges(unit)?;
+        let (datas, meta) = self.unit_ranges(unit)?;
         let store = self.store();
         let mut it = store.iter(
             Cf::Data,
             IterOpts {
-                lower: Some(data.start.clone()),
+                lower: datas.first().map(|d| d.start.clone()),
                 ..IterOpts::default()
             },
         );
         fixed();
-        it.seek(&data.start);
-        while it.valid() && data.contains(it.key()) {
-            f(true, it.key(), it.value())?;
-            it.next();
+        for data in &datas {
+            it.seek(&data.start);
+            while it.valid() && data.contains(it.key()) {
+                f(true, it.key(), it.value())?;
+                it.next();
+            }
         }
         let applied_key = keys::unit_meta_key(unit.0, b"applied");
         let mut applied = 0;
@@ -334,18 +357,10 @@ impl Engine {
     /// # Errors
     /// The stream is malformed or for another unit, or the store failed.
     pub fn replace_unit_from(&self, unit: UnitId, input: &mut dyn Read) -> Result<u64> {
-        let (data, meta) = ranges(unit)?;
+        let (mut rs, meta) = self.unit_ranges(unit)?;
+        rs.push(meta);
         let mut clear = StoreBatch::new();
-        clear.delete_range(
-            Cf::Data,
-            data.start.clone(),
-            data.end.clone().unwrap_or_default(),
-        );
-        clear.delete_range(
-            Cf::Data,
-            meta.start.clone(),
-            meta.end.clone().unwrap_or_default(),
-        );
+        clear_ranges(&mut clear, &rs);
         self.store().write(&clear, WalMode::Off)?;
         self.load_stream(unit, input)
     }
@@ -363,7 +378,10 @@ impl Engine {
     }
 
     fn load_stream(&self, unit: UnitId, input: &mut dyn Read) -> Result<u64> {
-        let (data, meta) = ranges(unit)?;
+        let (mut rs, meta) = self.unit_ranges(unit)?;
+        // A source in the middle of a split carries its targets' keys too:
+        // every key of the unit's tenant is accepted.
+        let tenant = keys::tenant_range(crate::shards::unit_tenant(unit));
         let mut magic = [0u8; 8];
         input.read_exact(&mut magic).map_err(|e| io("read", e))?;
         if &magic != MAGIC {
@@ -384,7 +402,7 @@ impl Engine {
             input.read_exact(&mut u32b).map_err(|e| io("read", e))?;
             let mut v = vec![0; u32::from_be_bytes(u32b) as usize];
             input.read_exact(&mut v).map_err(|e| io("read", e))?;
-            if !data.contains(&k) && !meta.contains(&k) {
+            if !tenant.contains(&k) && !meta.contains(&k) {
                 return Err(bad("an entry outside the unit"));
             }
             all.add(&mut crc, &k, &v);
@@ -400,20 +418,14 @@ impl Engine {
         if u64::from_be_bytes(n) != all.entries || u32::from_be_bytes(u32b) != crc.sum() {
             // Undo what was written: the unit was empty.
             let mut undo = StoreBatch::new();
-            undo.delete_range(
-                Cf::Data,
-                data.start.clone(),
-                data.end.clone().unwrap_or_default(),
-            );
-            undo.delete_range(
-                Cf::Data,
-                meta.start.clone(),
-                meta.end.clone().unwrap_or_default(),
-            );
+            rs.extend(self.shards().building_ranges(self.store().as_ref(), unit));
+            rs.push(meta);
+            clear_ranges(&mut undo, &rs);
             self.store().write(&undo, WalMode::Off)?;
             return Err(bad("the snapshot's checksum doesn't match"));
         }
         self.store().write(&batch, WalMode::Off)?;
+        self.shards().load(self.store().as_ref(), Some(unit))?;
         let index = self.finish_ingest(unit)?;
         self.ingest_parts(unit, index, input)?;
         Ok(index)
@@ -636,6 +648,7 @@ impl Engine {
         if !ssts.is_empty() {
             rocks.ingest_sst(Cf::Data, &ssts)?;
         }
+        self.shards().load(self.store().as_ref(), Some(unit))?;
         let index = self.finish_ingest(unit)?;
         if let Some(p) = parts.first() {
             let f = std::fs::File::open(p).map_err(|e| io("open", e))?;
@@ -646,8 +659,9 @@ impl Engine {
 
     /// Refuses a unit that already holds keys or log entries here.
     fn check_empty(&self, unit: UnitId) -> Result<()> {
-        let (data, meta) = ranges(unit)?;
-        for r in [&data, &meta] {
+        let (mut rs, meta) = self.unit_ranges(unit)?;
+        rs.push(meta);
+        for r in &rs {
             let mut it = self.store().iter(Cf::Data, IterOpts::range(r));
             it.seek(&r.start);
             if it.valid() {
