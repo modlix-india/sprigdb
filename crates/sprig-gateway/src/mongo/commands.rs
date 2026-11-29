@@ -364,9 +364,18 @@ async fn run_inner(c: &mut Conn, name: &str, body: &Document) -> Result<Document
             return Ok(doc! {"ok": 1.0});
         }
         "mapReduce" | "eval" | "$eval" | "geoNear" | "shardCollection" | "enableSharding" => {
-            if matches!(name, "shardCollection" | "enableSharding") {
+            // Acknowledged so setup scripts carry on, and said plainly: on
+            // the storage engine a collection stays in its tenant's unit
+            // (one replicated group); only SQL tables split into shards
+            // (SE585), so nothing is recorded (SE769).
+            if name == "shardCollection" {
                 return Ok(
-                    doc! {"ok": 1.0, "note": "recorded as a hint only: SprigDB shards collections itself"},
+                    doc! {"ok": 1.0, "note": "nothing recorded: SprigDB keeps a MongoDB collection in its tenant's unit (one replicated group) and doesn't split collections into shards yet; the shard key isn't used"},
+                );
+            }
+            if name == "enableSharding" {
+                return Ok(
+                    doc! {"ok": 1.0, "note": "nothing to enable: SprigDB places each database itself and doesn't split MongoDB collections into shards yet"},
                 );
             }
             return Err(MongoError::new(

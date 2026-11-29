@@ -33,6 +33,8 @@ pub(crate) fn store() -> Option<Arc<DocStore>> {
             // The node's vector graphs over collections (searches are
             // exact where there are none).
             s.set_vector_host(Arc::new(crate::engine::vector::docs::DocGraphs));
+            // Graphs whose index another node dropped or redefined go.
+            crate::engine::vector::docs::spawn_sweep(&s);
             drop(s.spawn_ttl(Duration::from_secs(60)));
             let r = Arc::clone(&s);
             drop(tokio::spawn(async move {

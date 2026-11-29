@@ -4,6 +4,18 @@
 //! node-local Admin API routes under [`ROUTE`] serve `sprigctl tenant
 //! backup|backups|restore|backup-check`.
 //!
+//! - A tenant's `backup.*` keys come from its catalog (cached, else loaded;
+//!   SE760): a tenant whose catalog can't be read now is skipped this pass,
+//!   its log held, never backed up under the gateway's own values.
+//! - On a replicated engine (SE762) only the node leading a tenant's unit
+//!   archives it and takes its daily backup; set `SPRIGDB_BACKUP_LOCATION`
+//!   (or `backup.location`) to storage every node reaches and give every
+//!   node the same key file. A restore runs on the node leading the target
+//!   tenant (the route forwards it there).
+//! - `sprig_backup_last_success_timestamp_seconds{cluster="engine-<node>",
+//!   kind="full"}`: the oldest newest-backup among the tenants this node
+//!   leads, for the `BackupMissed` alert.
+//!
 //! - `SPRIGDB_BACKUP=off` leaves the service closed.
 //! - `SPRIGDB_BACKUP_KEY_FILE`: the per-installation key (default
 //!   `<engine dir>/backup.key`, created on first use). Keep a copy off the
@@ -18,7 +30,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sprig_backup::service::{Policy, ServiceConfig};
@@ -42,6 +54,14 @@ pub const ROUTE: &str = "/admin/v1/engine/backups";
 
 static SERVICE: OnceLock<Option<BackupService>> = OnceLock::new();
 static LIVE: OnceLock<LiveSettings> = OnceLock::new();
+static TENANTS: OnceLock<Tenants> = OnceLock::new();
+
+/// The tenant catalogs the policies come from, and the runtime their loads
+/// run on (the service's threads aren't the runtime's).
+struct Tenants {
+    svc: std::sync::Weak<crate::tenant::TenantServices>,
+    rt: tokio::runtime::Handle,
+}
 
 /// Gives the service the settings it reads tenants' `backup.*` keys from
 /// (the tenant registry's start calls it).
@@ -49,18 +69,126 @@ pub(crate) fn set_settings(live: &LiveSettings) {
     let _ = LIVE.set(live.clone());
 }
 
-fn policy(tenant: u64) -> Policy {
-    let Some(live) = LIVE.get() else {
-        return Policy::default();
-    };
-    let dc = live.stores().dc_id().clone();
-    let ctx = SettingCtx::process(&dc).for_tenant(TenantId(tenant), &[]);
-    Policy {
-        enabled: live.get(&ENABLED, &ctx),
-        pitr_days: live.get(&PITR_DAYS, &ctx),
-        daily_keep_days: live.get(&DAILY_KEEP_DAYS, &ctx),
-        location: live.get(&LOCATION, &ctx).into_owned(),
+/// Gives the service the tenant catalogs (the gateway's start calls it,
+/// inside the runtime).
+pub(crate) fn set_tenants(svc: &Arc<crate::tenant::TenantServices>) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let _ = TENANTS.set(Tenants {
+            svc: Arc::downgrade(svc),
+            rt,
+        });
     }
+}
+
+/// How long a load of a tenant's catalog may hold a backup thread.
+const LOAD_WAIT: Duration = Duration::from_secs(10);
+/// How long a policy read from a tenant's catalog is reused.
+const POLICY_TTL: Duration = Duration::from_secs(30);
+/// How long the last policy read stands in while the catalog can't be read
+/// (it is the tenant's own; after this the tenant waits, its log held).
+const POLICY_STALE_MAX: Duration = Duration::from_secs(600);
+
+/// `tenant`'s policy from its catalog: its `backup.*` values, its
+/// ancestors', then the DC's and global ones (SE760). A tenant whose
+/// catalog isn't cached is loaded; one that can't be read gets its policy
+/// last read (up to [`POLICY_STALE_MAX`]), else an error, so its archive
+/// and backups wait with its log held.
+fn policy(tenant: u64) -> Result<Policy> {
+    static MEMO: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (Instant, Policy)>>> =
+        OnceLock::new();
+    let Some(live) = LIVE.get() else {
+        // No tenant catalogs in this process (tools, tests).
+        return Ok(Policy::default());
+    };
+    if tenant == 0 {
+        // Data no tenant owns (unit 0 on a replicated engine): only the
+        // node's own scopes apply.
+        let dc = live.stores().dc_id().clone();
+        let ctx = SettingCtx::process(&dc);
+        return Ok(Policy {
+            enabled: live.get(&ENABLED, &ctx),
+            pitr_days: live.get(&PITR_DAYS, &ctx),
+            daily_keep_days: live.get(&DAILY_KEEP_DAYS, &ctx),
+            location: live.get(&LOCATION, &ctx).into_owned(),
+        });
+    }
+    let Some(t) = TENANTS.get() else {
+        // The tenant catalogs aren't wired yet (the gateway is starting).
+        return Err(crate::tenant::settings_unavailable(
+            &"the gateway is starting",
+        ));
+    };
+    let memo = MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let last = memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&tenant)
+        .cloned();
+    if let Some((at, p)) = &last
+        && at.elapsed() < POLICY_TTL
+    {
+        return Ok(p.clone());
+    }
+    let read = t
+        .svc
+        .upgrade()
+        .ok_or_else(|| crate::tenant::settings_unavailable(&"the tenant services stopped"))
+        .and_then(|svc| {
+            let cat = catalog_blocking(&svc.cache, &t.rt, TenantId(tenant))?;
+            Ok(policy_in(&svc, &cat))
+        });
+    match read {
+        Ok(p) => {
+            let mut m = memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if m.len() > 100_000 {
+                m.clear();
+            }
+            m.insert(tenant, (Instant::now(), p.clone()));
+            Ok(p)
+        }
+        Err(e) => match last {
+            Some((at, p)) if at.elapsed() < POLICY_STALE_MAX => Ok(p),
+            _ => Err(e),
+        },
+    }
+}
+
+/// `cat`'s tenant's `backup.*` policy.
+fn policy_in(svc: &crate::tenant::TenantServices, cat: &sprig_catalog::TenantCatalog) -> Policy {
+    let ctx = cat.setting_ctx(&svc.dc);
+    let get_u =
+        |k: &'static sprig_settings::Setting<u64>| svc.settings.get(k, &ctx, Some(&cat.settings));
+    Policy {
+        enabled: svc.settings.get(&ENABLED, &ctx, Some(&cat.settings)),
+        pitr_days: get_u(&PITR_DAYS),
+        daily_keep_days: get_u(&DAILY_KEEP_DAYS),
+        location: svc
+            .settings
+            .get(&LOCATION, &ctx, Some(&cat.settings))
+            .into_owned(),
+    }
+}
+
+/// `tenant`'s catalog, cached or loaded on `rt`, waited for here (a
+/// backup thread or a blocking task, never a runtime worker).
+fn catalog_blocking(
+    cache: &sprig_catalog::TenantCache,
+    rt: &tokio::runtime::Handle,
+    tenant: TenantId,
+) -> Result<Arc<sprig_catalog::TenantCatalog>> {
+    if let Some(cat) = cache.cached(tenant) {
+        return Ok(cat);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = cache.clone();
+    rt.spawn(async move {
+        let _ = tx.send(crate::tenant::settings_catalog_in(&c, tenant).await);
+    });
+    rx.recv_timeout(LOAD_WAIT).map_err(|_| {
+        crate::tenant::settings_unavailable(&"the tenant's catalog didn't load in time")
+    })?
 }
 
 fn rate_mb_per_sec() -> u64 {
@@ -112,14 +240,26 @@ pub(crate) fn open_on(e: &Engine) {
             policy: Arc::new(policy),
             daily_hour: Arc::new(daily_hour),
             rate_mb_per_sec: Arc::new(rate_mb_per_sec),
+            leads: None,
         };
+        let shared_location = std::env::var(LOCATION_VAR).is_ok_and(|v| !v.trim().is_empty());
         match BackupService::open(e.clone(), cfg, Arc::new(keys)) {
             Ok(s) => {
-                if e.is_replicated() {
-                    tracing::info!("backups: the archive runs on one-node engines only; on demand backups still work");
+                // One voter leads every unit: only a cluster of several
+                // nodes hands units from one to another.
+                let peers = std::env::var(crate::node_engine::RAFT_PEERS_VAR)
+                    .map_or(0, |p| p.split(',').filter(|x| !x.trim().is_empty()).count());
+                if e.is_replicated() && peers > 1 && !shared_location {
+                    tracing::warn!(
+                        "backups: this engine replicates, and {LOCATION_VAR} isn't set: a tenant \
+                         without backup.location archives to this node's own directory, which \
+                         another leader can't continue. Set {LOCATION_VAR} to storage every node \
+                         reaches and give every node the same {KEY_VAR}"
+                    );
                 }
                 drop(s.spawn());
-                tracing::info!(key = %key_path.display(), "backups open");
+                spawn_gauge(&s, e);
+                tracing::info!(key = %key_path.display(), replicated = e.is_replicated(), "backups open");
                 Some(s)
             }
             Err(err) => {
@@ -128,6 +268,92 @@ pub(crate) fn open_on(e: &Engine) {
             }
         }
     });
+}
+
+/// Exports `sprig_backup_last_success_timestamp_seconds{cluster, kind="full"}`
+/// every 30 s: the oldest newest-backup among the tenants this node leads
+/// (now when it leads none), under `cluster="engine-<node>"`.
+fn spawn_gauge(s: &BackupService, e: &Engine) {
+    let label = crate::node_engine::raft_node().map_or_else(
+        || format!("engine-{}", e.data_dir().display()),
+        |n| format!("engine-n{}", n.id()),
+    );
+    let svc = s.clone();
+    let r = std::thread::Builder::new()
+        .name("sprig-backup-gauge".into())
+        .spawn(move || {
+            loop {
+                let ms = svc.oldest_backup_ms().unwrap_or_else(sprig_backup::now_ms);
+                #[allow(clippy::cast_precision_loss)]
+                metrics::gauge!("sprig_backup_last_success_timestamp_seconds", "cluster" => label.clone(), "kind" => "full")
+                    .set(ms as f64 / 1000.0);
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+    if let Err(err) = r {
+        tracing::warn!(error = %err, "backups: the BackupMissed gauge isn't exported");
+    }
+}
+
+/// On a replicated engine, the gateway of the node leading `tenant`'s
+/// unit when another node leads it: a restore into it runs there (its
+/// writes go through the unit's log, which only the leader proposes to).
+#[must_use]
+pub fn leader_elsewhere(tenant: u64) -> Option<u64> {
+    let e = crate::node_engine::engine().ok()?;
+    let unit = Engine::unit_of_tenant(tenant);
+    if !e.is_replicated_unit(unit) || e.leader_epoch(unit) != 0 {
+        return None;
+    }
+    match crate::node_engine::tenant_leader(tenant) {
+        crate::node_engine::UnitLeader::Node(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// After a restore into `tenant`: its catalog and auth versions move on,
+/// so every gateway reloads the tenant's catalog and sees the restored
+/// databases, tables and users (the restore wrote them under the unit's
+/// own log, which no version change announces). A failure is logged: the
+/// next change of the tenant reloads it anyway.
+fn announce_restore(tenant: u64) {
+    let Some(t) = TENANTS.get() else {
+        return;
+    };
+    let Some(svc) = t.svc.upgrade() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    t.rt.spawn(async move {
+        let id = TenantId(tenant);
+        let r: Result<()> = async {
+            svc.catalog
+                .change(id, sprig_catalog::VersionKind::Catalog)
+                .await?
+                .commit()
+                .await?;
+            svc.auth
+                .change(id, sprig_catalog::VersionKind::Auth)
+                .await?
+                .commit()
+                .await?;
+            Ok(())
+        }
+        .await;
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(tenant, error = %e, "restore: the tenant's versions didn't move; gateways see the restore at its next change");
+        }
+        Err(_) => {
+            tracing::warn!(
+                tenant,
+                "restore: moving the tenant's versions didn't finish in time"
+            );
+        }
+    }
 }
 
 /// The node's backup service, once the engine and the service are open.
@@ -181,7 +407,9 @@ pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
                 .get("replace")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            to_json(&svc.restore(tenant()?, num("to_ms"), into, replace)?)
+            let r = svc.restore(tenant()?, num("to_ms"), into, replace)?;
+            announce_restore(into);
+            to_json(&r)
         }
         ":verify" => to_json(&svc.verify(tenant()?, num("to_ms"))?),
         ":archive" => {
@@ -191,4 +419,32 @@ pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
         ":retention" => to_json(&svc.retention_now(tenant()?, sprig_backup::now_ms())?),
         _ => return Err(bad(format!("no route {path}"))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SE760 (M2): a backup thread asking for a tenant whose cache slot is
+    /// empty loads the catalog, and is refused with 39301 when it can't be
+    /// loaded; the backup then waits (its log held), never runs under the
+    /// gateway's own `backup.*` values.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backup_thread_loads_or_refuses_an_emptied_slot() {
+        let t = TenantId(43);
+        let c = crate::tenant::testcache::TestCache::start(t).await;
+        let rt = tokio::runtime::Handle::current();
+        let cache = c.cache.clone();
+        let mem = Arc::clone(&c.mem);
+        tokio::task::spawn_blocking(move || {
+            assert!(cache.cached(t).is_none());
+            assert_eq!(catalog_blocking(&cache, &rt, t).unwrap().tenant, t);
+            let _ = cache.evict(t);
+            mem.set_failing(true);
+            let e = catalog_blocking(&cache, &rt, t).unwrap_err();
+            assert_eq!(e.code(), Some(SprigCode::AuthUnavailable), "{e}");
+        })
+        .await
+        .unwrap();
+    }
 }

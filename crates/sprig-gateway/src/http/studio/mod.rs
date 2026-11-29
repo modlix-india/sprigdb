@@ -1676,7 +1676,8 @@ fn settings_unavailable(e: &impl std::fmt::Display) -> SprigError {
 
 /// `setting` as `cat`'s tenant sees it in `dc` (and in its database `db`,
 /// when the catalog knows it): the tenant's and its ancestors' values over
-/// `settings`' dc and global ones.
+/// `settings`' dc and global ones. `db` is looked up by the catalog's key
+/// rule (`lower_case_table_names`): under 0, `CRM` is never `crm`.
 fn setting_in<T: sprig_settings::SettingValue>(
     settings: &sprig_settings::Settings,
     dc: &DcId,
@@ -1685,10 +1686,9 @@ fn setting_in<T: sprig_settings::SettingValue>(
     db: Option<&str>,
 ) -> T {
     let mut ctx = cat.setting_ctx(dc);
-    if let Some(d) = db
-        .filter(|d| !d.is_empty() && *d != "-")
-        .and_then(|d| cat.database(&d.to_lowercase()).or_else(|| cat.database(d)))
-    {
+    if let Some(d) = db.filter(|d| !d.is_empty() && *d != "-").and_then(|d| {
+        ai::reads::database_named(cat, d, ai::reads::lctn_of(settings, dc, cat)).scope()
+    }) {
         ctx = ctx.with_db(d.db_id);
     }
     settings.get(setting, &ctx, Some(&cat.settings))

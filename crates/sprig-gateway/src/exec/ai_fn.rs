@@ -50,6 +50,7 @@ use sprig_sql::ai_fn::{self, Plan};
 use super::PassSession;
 use super::tenant::Step;
 use crate::http::studio::SettingsCatalogs;
+use crate::http::studio::ai::reads::{DbName, database_named, lctn_of};
 use crate::pipeline::{EndOfRows, ExecCtx, ResultSink, RowFormat, RowValues};
 use crate::tenant::TenantServices;
 use crate::tenant::session::LocalWarning;
@@ -84,20 +85,12 @@ impl ExecLookup<'_> {
         if let Some(d) = self
             .db
             .filter(|d| !d.is_empty())
-            .and_then(|d| known_db(cat, d))
+            .and_then(|d| database_named(cat, d, lctn_of(self.settings, self.dc, cat)).scope())
         {
             ctx = ctx.with_db(d.db_id);
         }
         self.settings.get(s, &ctx, Some(&cat.settings))
     }
-}
-
-fn known_db<'c>(
-    cat: &'c TenantCatalog,
-    name: &str,
-) -> Option<&'c Arc<sprig_catalog::store::DatabaseRow>> {
-    cat.database(&name.to_lowercase())
-        .or_else(|| cat.database(name))
 }
 
 /// The tenant's catalog for its `ai.*` settings: the snapshot this gateway
@@ -134,22 +127,32 @@ fn statement_dbs(
     current: Option<&str>,
     text: &[u8],
     cat: &TenantCatalog,
+    lctn: bool,
     version: u32,
 ) -> Option<Vec<String>> {
     if let Some(h) = hint {
         return Some(vec![h.to_owned()]);
     }
-    crate::http::studio::ai::reads::databases_read(cat, current, text, &[version])
+    crate::http::studio::ai::reads::databases_read(cat, lctn, current, text, &[version])
 }
 
 /// `ai.share_data` for a statement reading `dbs`: on only when it is on
-/// for every one of them (the tenant's value when it names none).
+/// for every one of them (the tenant's value when it names none). Off for
+/// a name that two databases differing only in case match
+/// (`lower_case_table_names = 0`): which one is read isn't sure.
 fn share_data_for(
     settings: &sprig_settings::Settings,
     dc: &sprig_common::ids::DcId,
     cat: &TenantCatalog,
     dbs: &[String],
 ) -> bool {
+    let lctn = lctn_of(settings, dc, cat);
+    if dbs
+        .iter()
+        .any(|d| matches!(database_named(cat, d, lctn), DbName::Twins { .. }))
+    {
+        return false;
+    }
     let at = |db: Option<&str>| {
         ExecLookup {
             settings,
@@ -381,6 +384,7 @@ impl PassSession {
             self.current_logical().as_deref(),
             text,
             &cat,
+            lctn_of(&svc.settings, &svc.dc, &cat),
             lex.version,
         );
         let share_data = dbs
@@ -579,6 +583,7 @@ mod tests {
             Some("shop"),
             b"SELECT AI_SUMMARIZE(o.notes) FROM CRM.notes o JOIN shop.orders USING (id)",
             &cat,
+            false,
             80408,
         )
         .unwrap();
@@ -586,18 +591,19 @@ mod tests {
         assert!(!share_data_for(&settings, &dc, &cat, &dbs));
         assert!(share_data_for(&settings, &dc, &cat, &q(&["shop"])));
         assert!(share_data_for(&settings, &dc, &cat, &[]));
-        let dbs = statement_dbs(Some("crm"), Some("shop"), b"SELECT 1", &cat, 80408).unwrap();
+        let dbs =
+            statement_dbs(Some("crm"), Some("shop"), b"SELECT 1", &cat, false, 80408).unwrap();
         assert_eq!(dbs, q(&["crm"]));
         assert!(!share_data_for(&settings, &dc, &cat, &dbs));
         // Databases the engine doesn't hold (here: a catalog without the
         // engine's module) can't have their views followed: unresolved.
         let plain = catalog_with(&[]);
         assert_eq!(
-            statement_dbs(None, Some("shop"), b"SELECT * FROM v", &plain, 80408),
+            statement_dbs(None, Some("shop"), b"SELECT * FROM v", &plain, false, 80408),
             None
         );
         assert_eq!(
-            statement_dbs(None, None, b"SELECT 1", &plain, 80408),
+            statement_dbs(None, None, b"SELECT 1", &plain, false, 80408),
             Some(vec![])
         );
     }
@@ -656,7 +662,7 @@ mod tests {
                 ),
             ],
         );
-        let read = |sql: &str| databases_read(&cat, Some("shop"), sql.as_bytes(), &[80408]);
+        let read = |sql: &str| databases_read(&cat, false, Some("shop"), sql.as_bytes(), &[80408]);
         assert_eq!(
             read("SELECT AI_SUMMARIZE(notes) FROM v"),
             Some(q(&["shop", "crm"]))
@@ -672,9 +678,172 @@ mod tests {
         assert_eq!(read("CALL p()"), None);
         // From another current database, `v` is crm's name, not shop's view.
         assert_eq!(
-            databases_read(&cat, Some("crm"), b"SELECT * FROM v", &[80408]),
+            databases_read(&cat, false, Some("crm"), b"SELECT * FROM v", &[80408]),
             Some(q(&["crm"]))
         );
+    }
+
+    /// A tenant catalog with databases `dbs` (id, name, name key), the
+    /// engine's (none of them has views), and `rows` settings.
+    fn catalog_of_dbs(
+        dbs: &[(u32, &str, &str)],
+        rows: &[(Option<u32>, &str, serde_json::Value)],
+    ) -> Arc<TenantCatalog> {
+        use crate::engine::catalog::{EngineCatalog, MODULE};
+        use sprig_catalog::cache::Loaded;
+        use sprig_catalog::store::{DatabaseRow, DbState, SettingRow, SettingScope};
+        use sprig_common::ids::{DbId, GroupId};
+        let mut eng = EngineCatalog::default();
+        eng.dbs.extend(dbs.iter().map(|d| DbId(d.0)));
+        let databases = dbs
+            .iter()
+            .map(|(id, name, key)| DatabaseRow {
+                db_id: DbId(*id),
+                name: (*name).into(),
+                name_key: (*key).into(),
+                default_charset: "utf8mb4".into(),
+                default_collation: "utf8mb4_uca1400_ai_ci".into(),
+                default_group_id: GroupId(0),
+                state: DbState::Active,
+                options: json!({}),
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                created_by: None,
+                changed_version: 1,
+            })
+            .collect();
+        let settings = rows
+            .iter()
+            .map(|(d, k, v)| SettingRow {
+                scope: d.map_or(SettingScope::Tenant, |d| SettingScope::Database(DbId(d))),
+                key: (*k).to_owned(),
+                value: Some(v.clone()),
+                bounds: None,
+                set_by: "user:1".into(),
+                set_at: std::time::SystemTime::UNIX_EPOCH,
+                version: 1,
+            })
+            .collect();
+        Arc::new(TenantCatalog::build(
+            sprig_settings::Registry::global().unwrap(),
+            TenantId(7),
+            Loaded {
+                snapshot: sprig_catalog::Snapshot {
+                    versions: sprig_catalog::Versions {
+                        catalog: 1,
+                        auth: 1,
+                        purged: 0,
+                    },
+                    since: None,
+                    databases,
+                    objects: Vec::new(),
+                    settings,
+                },
+                ext: vec![(MODULE, Arc::new(eng) as Arc<dyn sprig_catalog::ExtState>)],
+            },
+        ))
+    }
+
+    /// ai-review13 M1: under `lower_case_table_names = 0`, `CRM` and `crm`
+    /// are two databases (exact keys). `CRM.t` is never decided by `crm`'s
+    /// `ai.share_data`: with both there the name is ambiguous and sharing
+    /// is off (fail closed); with only `CRM` its own value counts, on or
+    /// off. Under `lower_case_table_names = 1` (lower-case keys) `CRM.t` is
+    /// `crm`'s.
+    #[tokio::test]
+    async fn names_that_differ_only_in_case_resolve_by_the_key_rule() {
+        use crate::http::studio::ai::reads::{DbName, database_named, databases_read};
+        let (settings, dc) = settings_with(&[("ai.share_data", json!(true))]).await;
+        let q = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let read = |cat: &TenantCatalog, lctn: bool, sql: &str| {
+            databases_read(cat, lctn, Some("shop"), sql.as_bytes(), &[80408])
+        };
+        let share = |cat: &TenantCatalog, sql: &str| {
+            let lctn = lctn_of(&settings, &dc, cat);
+            statement_dbs(None, Some("shop"), sql.as_bytes(), cat, lctn, 80408)
+                .is_some_and(|d| share_data_for(&settings, &dc, cat, &d))
+        };
+        let sql = "SELECT AI_SUMMARIZE(notes) FROM CRM.t";
+
+        // lctn 0, both: CRM off, crm on. Before the fix CRM.t read crm's on.
+        let twins = catalog_of_dbs(
+            &[(1, "shop", "shop"), (2, "crm", "crm"), (3, "CRM", "CRM")],
+            &[
+                (Some(3), "ai.share_data", json!(false)),
+                (Some(2), "ai.share_data", json!(true)),
+            ],
+        );
+        assert!(!lctn_of(&settings, &dc, &twins));
+        assert!(matches!(
+            database_named(&twins, "CRM", false),
+            DbName::Twins { exact: Some(d) } if d.name == "CRM"
+        ));
+        assert!(matches!(
+            database_named(&twins, "Crm", false),
+            DbName::Twins { exact: None }
+        ));
+        assert_eq!(read(&twins, false, sql), None, "ambiguous: unresolved");
+        assert_eq!(read(&twins, false, "SELECT * FROM crm.t"), None);
+        assert!(!share(&twins, sql));
+        assert!(
+            !share_data_for(&settings, &dc, &twins, &q(&["crm"])),
+            "a name with a twin fails closed in the setting check too"
+        );
+        // The setting scope of an exact name is its own database.
+        let scope = |db: &str| {
+            ExecLookup {
+                settings: &settings,
+                dc: &dc,
+                cat: &twins,
+                db: Some(db),
+            }
+            .flag(&sprig_ai::settings::SHARE_DATA)
+        };
+        assert!(!scope("CRM"), "CRM's own off, not crm's on");
+        assert!(scope("crm"));
+        // Even with crm off and CRM on, the twins stay closed.
+        let flipped = catalog_of_dbs(
+            &[(1, "shop", "shop"), (2, "crm", "crm"), (3, "CRM", "CRM")],
+            &[(Some(2), "ai.share_data", json!(false))],
+        );
+        assert!(!share(&flipped, sql));
+
+        // lctn 0, only CRM: its own value decides; `crm.t` (no such
+        // database under exact keys) still counts the one database that
+        // differs only in case.
+        let only = |on: bool| {
+            catalog_of_dbs(
+                &[(1, "shop", "shop"), (3, "CRM", "CRM")],
+                &[(Some(3), "ai.share_data", json!(on))],
+            )
+        };
+        assert_eq!(read(&only(false), false, sql), Some(q(&["shop", "CRM"])));
+        assert!(!share(&only(false), sql));
+        assert!(share(&only(true), sql));
+        assert_eq!(
+            read(&only(false), false, "SELECT * FROM crm.t"),
+            Some(q(&["shop", "CRM"]))
+        );
+
+        // lctn 1: keys are lower case, so `CRM.t` is crm (one database).
+        let lower = catalog_of_dbs(
+            &[(1, "shop", "shop"), (2, "CRM", "crm")],
+            &[
+                (None, "names.lower_case_table_names", json!(1)),
+                (Some(2), "ai.share_data", json!(false)),
+            ],
+        );
+        assert!(lctn_of(&settings, &dc, &lower));
+        assert!(matches!(
+            database_named(&lower, "Crm", true),
+            DbName::One(d) if d.name == "CRM"
+        ));
+        assert_eq!(read(&lower, true, sql), Some(q(&["shop", "CRM"])));
+        assert!(!share(&lower, sql));
+        let lower_on = catalog_of_dbs(
+            &[(1, "shop", "shop"), (2, "CRM", "crm")],
+            &[(None, "names.lower_case_table_names", json!(1))],
+        );
+        assert!(share(&lower_on, "SELECT AI_SUMMARIZE(notes) FROM crm.t"));
     }
 
     /// With no cache slot the tenant's catalog is the session's, else a

@@ -152,11 +152,20 @@ impl GatewayQueues {
     #[must_use]
     pub fn new(tenants: Option<Arc<TenantServices>>, live: LiveSettings, dc: DcId) -> Self {
         let (l, d) = (live.clone(), dc.clone());
-        let map = Arc::new(move |_: &Principal, v: &str| {
-            Ok(default_database(
+        let t = tenants.clone();
+        // `/`'s database is the tenant's `amqp.default_vhost_database`, from
+        // its catalog (`open_vhost` loads it just before): never this
+        // gateway's value in place of the tenant's (SE760).
+        let map = Arc::new(move |p: &Principal, v: &str| match &t {
+            Some(svc) => svc
+                .cache
+                .cached(TenantId(p.tenant_id))
+                .map(|cat| vhost_database(svc, &cat, v))
+                .ok_or_else(|| settings_unreadable(&"the tenant's catalog isn't loaded here")),
+            None => Ok(default_database(
                 v,
                 &l.get(&DEFAULT_VHOST_DATABASE, &SettingCtx::process(&d)),
-            ))
+            )),
         });
         Self {
             // Per-object privileges come with the
@@ -211,7 +220,7 @@ impl GatewayQueues {
             None => (Arc::new(sprig_queues::engine::NoTemps), None, None),
         };
         let engine = Arc::new(QueueEngine::new(EngineDeps {
-            catalog: Arc::new(queues::GatewayMq::new(Arc::clone(&tenants), live.clone())),
+            catalog: Arc::new(queues::GatewayMq::new(Arc::clone(&tenants))),
             leases: Arc::clone(&leases) as Arc<dyn sprig_queues::engine::Leases>,
             temps,
             clock: Arc::new(sprig_queues::owner::SystemClock),
@@ -245,14 +254,55 @@ impl GatewayQueues {
         self.engine.as_ref()
     }
 
-    fn database(&self, vhost: &str) -> String {
-        default_database(
-            vhost,
-            &self
-                .live
-                .get(&DEFAULT_VHOST_DATABASE, &SettingCtx::process(&self.dc)),
-        )
+    /// The database vhost `vhost` of `principal`'s tenant maps to: `/` is
+    /// the tenant's `amqp.default_vhost_database` (from its catalog, loaded
+    /// on a miss), this gateway's own value only without tenant catalogs.
+    ///
+    /// # Errors
+    /// The tenant's catalog can't be loaded.
+    async fn database(&self, principal: &Principal, vhost: &str) -> Result<String, MqError> {
+        let Some(t) = &self.tenants else {
+            return Ok(default_database(
+                vhost,
+                &self
+                    .live
+                    .get(&DEFAULT_VHOST_DATABASE, &SettingCtx::process(&self.dc)),
+            ));
+        };
+        let cat = t
+            .settings_catalog(TenantId(principal.tenant_id))
+            .await
+            .map_err(|e| settings_unreadable(&e))?;
+        Ok(vhost_database(t, &cat, vhost))
     }
+}
+
+/// A tenant's settings can't be read on this gateway now: the AMQP
+/// refusal (a retryable "catalog unavailable", as the queue catalog's).
+pub(crate) fn settings_unreadable(e: &dyn std::fmt::Display) -> MqError {
+    MqError::new(
+        sprig_proto_amqp::error::MqCode::OwnerMoved,
+        format!("catalog unavailable: the tenant's settings can't be read here; retry ({e})"),
+    )
+}
+
+/// The database vhost `vhost` maps to for `cat`'s tenant: `/` is its
+/// `amqp.default_vhost_database` (its value, its ancestors', the DC's,
+/// the global one), any other vhost the database of that name.
+#[must_use]
+pub fn vhost_database(
+    svc: &TenantServices,
+    cat: &sprig_catalog::TenantCatalog,
+    vhost: &str,
+) -> String {
+    default_database(
+        vhost,
+        &svc.settings.get(
+            &DEFAULT_VHOST_DATABASE,
+            &cat.setting_ctx(&svc.dc),
+            Some(&cat.settings),
+        ),
+    )
 }
 
 impl GatewayQueues {
@@ -323,7 +373,7 @@ impl QueueBackend for GatewayQueues {
             // A member's inherited exchanges, queues and
             // bindings are made on its first use of the vhost, and
             // publishes into them are stamped (or targeted, from above).
-            let db = self.database(vhost);
+            let db = self.database(principal, vhost).await?;
             if let Some(t) = &self.tenants {
                 Box::pin(crate::inherited::mq::before_open(
                     t,
@@ -345,7 +395,7 @@ impl QueueBackend for GatewayQueues {
             }
             return Ok(v);
         }
-        let db = self.database(vhost);
+        let db = self.database(principal, vhost).await?;
         if let Some(t) = &self.tenants {
             let cat = t
                 .cache
@@ -361,14 +411,22 @@ impl QueueBackend for GatewayQueues {
         self.mem.open_vhost(principal, vhost, conn, events).await
     }
 
-    async fn max_message_bytes(&self, principal: &Principal, vhost: &str) -> Option<u64> {
-        let t = self.tenants.as_ref()?;
-        let tenant = TenantId(principal.tenant_id);
-        let cat = match t.cache.cached(tenant) {
-            Some(c) => c,
-            None => t.cache.get(tenant, Freshness::Latest).await.ok()?,
+    /// The vhost database's `amqp.max_message_bytes`, from the tenant's
+    /// catalog (loaded on a miss). A catalog that can't be loaded refuses
+    /// the connection: the listener's limit is not the tenant's (SE760).
+    async fn max_message_bytes(
+        &self,
+        principal: &Principal,
+        vhost: &str,
+    ) -> std::result::Result<Option<u64>, MqError> {
+        let Some(t) = self.tenants.as_ref() else {
+            return Ok(None);
         };
-        Some(max_message_bytes(t, Some(&cat), vhost))
+        let cat = t
+            .settings_catalog(TenantId(principal.tenant_id))
+            .await
+            .map_err(|e| settings_unreadable(&e))?;
+        Ok(Some(max_message_bytes(t, Some(&cat), vhost)))
     }
 }
 
@@ -388,14 +446,7 @@ pub fn max_message_bytes(
             .settings
             .get(&MAX_MESSAGE_BYTES, &SettingCtx::process(&svc.dc), None);
     };
-    let db = default_database(
-        vhost,
-        &svc.settings.get(
-            &DEFAULT_VHOST_DATABASE,
-            &cat.setting_ctx(&svc.dc),
-            Some(&cat.settings),
-        ),
-    );
+    let db = vhost_database(svc, cat, vhost);
     let mut ctx = cat.setting_ctx(&svc.dc);
     if let Some(d) = cat
         .databases

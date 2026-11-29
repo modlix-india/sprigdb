@@ -333,13 +333,18 @@ impl PassSession {
                 let body = vals.get(2).cloned().flatten().unwrap_or_default();
                 // `amqp.max_message_bytes` at the scope of the vhost's
                 // database, as the AMQP listeners refuse a larger body.
-                let max = self.tenant.as_deref().map_or(u64::MAX, |ts| {
-                    crate::amqp::max_message_bytes(
-                        ts.services(),
-                        ts.catalog().map(|c| &**c),
-                        &vhost(5),
-                    )
-                });
+                // From the tenant's catalog (loaded when the session has
+                // none): never this gateway's value in its place (SE760).
+                let max = match self.tenant.as_deref() {
+                    None => u64::MAX,
+                    Some(ts) => {
+                        let cat = match ts.catalog() {
+                            Some(c) => Arc::clone(c),
+                            None => ts.services().settings_catalog(ts.tenant).await?,
+                        };
+                        crate::amqp::max_message_bytes(ts.services(), Some(&cat), &vhost(5))
+                    }
+                };
                 if body.len() as u64 > max {
                     return Err(sql_error(&MqError::new(
                         MqCode::MessageTooLarge,

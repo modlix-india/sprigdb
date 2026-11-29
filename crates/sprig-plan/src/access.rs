@@ -211,6 +211,13 @@ pub trait Storage: Send + Sync {
         false
     }
 
+    /// The statement locks the rows of `table` it reads (`FOR UPDATE`,
+    /// `LOCK IN SHARE MODE`): every row read through this storage is
+    /// locked, returned or not.
+    fn locks_rows(&self, _table: &TableDef) -> bool {
+        false
+    }
+
     /// The row with this complete primary key.
     fn get(&self, table: &TableDef, key: &[Value], counters: &Counters) -> Result<Option<Row>>;
 

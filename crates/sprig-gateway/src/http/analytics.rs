@@ -197,7 +197,7 @@ async fn answer(
     .await?;
     // Live `analytics.*` settings, at the tenant's and the
     // database's scopes.
-    let limits = super::model_settings::analytics_for(engine, caller, database);
+    let limits = super::model_settings::analytics_for(engine, caller, database).await?;
     let _admitted =
         super::model_settings::admit(caller.principal.tenant.map_or(0, |t| t.0), limits).await?;
     let t = std::time::Instant::now();

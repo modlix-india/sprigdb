@@ -73,6 +73,20 @@ pub(super) struct Step {
 }
 
 /// 1820: the password expired and must be changed first (sandbox mode).
+/// `sql.local_infile` in `cat` at database `logical` (the tenant's value
+/// when the database isn't known).
+fn local_infile_in(
+    svc: &crate::tenant::TenantServices,
+    cat: &sprig_catalog::TenantCatalog,
+    logical: Option<&str>,
+) -> bool {
+    let mut ctx = cat.setting_ctx(&svc.dc);
+    if let Some(db) = logical.and_then(|d| cat.database(d).map(|r| r.db_id)) {
+        ctx = ctx.with_db(db);
+    }
+    svc.settings.get(&LOCAL_INFILE, &ctx, Some(&cat.settings))
+}
+
 fn must_reset() -> SprigError {
     SprigError::standard(
         1820,
@@ -432,22 +446,25 @@ impl PassSession {
     }
 
     /// `sql.local_infile` for the session's tenant and current database.
-    pub(super) fn tenant_local_infile(&self) -> bool {
+    /// A tenant session without a catalog snapshot loads one; it never
+    /// falls back to this gateway's own scopes (SE760).
+    ///
+    /// # Errors
+    /// 39301 when the tenant's catalog can't be loaded.
+    pub(super) async fn tenant_local_infile(&self) -> Result<bool> {
         let Some(ts) = self.tenant.as_deref() else {
-            return self.settings.current().local_infile;
-        };
-        let Some(cat) = ts.catalog() else {
-            return self.settings.current().local_infile;
+            return Ok(self.settings.current().local_infile);
         };
         let svc = ts.services();
-        let mut ctx = cat.setting_ctx(&svc.dc);
-        if let Some(db) = self
-            .current_logical()
-            .and_then(|d| cat.database(&d).map(|r| r.db_id))
-        {
-            ctx = ctx.with_db(db);
-        }
-        svc.settings.get(&LOCAL_INFILE, &ctx, Some(&cat.settings))
+        let cat = match ts.catalog() {
+            Some(c) => Arc::clone(c),
+            None => svc.settings_catalog(ts.tenant).await?,
+        };
+        Ok(local_infile_in(
+            svc,
+            &cat,
+            self.current_logical().as_deref(),
+        ))
     }
 
     /// `COM_QUERY` for a tenant session.
@@ -937,6 +954,12 @@ impl PassSession {
                 Ok(s) => s,
                 Err(e) => return self.fail(out, &e.into()).await,
             };
+            // Pins and the sharding advisor's designs are rows of a MariaDB
+            // cluster's catalog tables; an engine-only tenant has none (its
+            // tables split as engine shards): 39960 (SE765).
+            if self.engine_only() {
+                return self.fail(out, &pins_sql::not_on_engine()).await;
+            }
             let current = self.current_logical();
             let Some(ts) = self.tenant.as_deref_mut() else {
                 return Err(SprigError::internal("no tenant"));
@@ -2403,8 +2426,8 @@ impl PassSession {
         let infile_name = split::local_infile_name(&piece);
         let mut allowed = false;
         if infile_name.is_some() {
-            allowed =
-                cx.proto.has(sprig_proto_mysql::Caps::LOCAL_FILES) && self.tenant_local_infile();
+            allowed = cx.proto.has(sprig_proto_mysql::Caps::LOCAL_FILES)
+                && self.tenant_local_infile().await?;
             if !allowed {
                 return Err(local_infile_disabled(self.persona));
             }

@@ -500,6 +500,7 @@ impl PassSession {
         }
         // A text no layer reads: the servers' syntax error, near its start.
         let reading = self.engine_reading(text)?;
+        self.refuse_hidden_columns(text)?;
         if let super::Bound::Elsewhere { .. } = self.engine_bind(cat, current, &reading)?
             && !statement_word(text, opts)
         {

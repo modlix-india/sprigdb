@@ -527,9 +527,47 @@ impl WriteExt for LogIo {
         Ok(())
     }
 
-    fn allocate(&mut self, _offset: usize, _size: usize) -> IoResult<()> {
+    /// raft-engine asks for room ahead of its appends (up to 2 MiB at a
+    /// time). On a real disk the room is written as zeros, so the appends
+    /// that follow overwrite blocks already in the file: their syncs don't
+    /// change the file's size, which on ext4 costs a journal commit per
+    /// sync of a growing file (about 1 ms beside 0.3 ms in place, SE281).
+    /// raft-engine's own file system does the same with `fallocate`; a
+    /// zero tail after a crash reads as a broken last batch and
+    /// `TolerateTailCorruption` cuts it, and a file it closes is cut to
+    /// what it holds. Not under the crash simulation (it counts a file's
+    /// whole length as synced) or without syncs, and `SPRIG_LOG_PREFILL=off`
+    /// turns it off (SE931).
+    fn allocate(&mut self, offset: usize, size: usize) -> IoResult<()> {
+        let core = &self.h.core;
+        if core.sim.is_some() || core.mode != SyncMode::Full || simulated_sync() || !prefill() {
+            return Ok(());
+        }
+        let end = (offset + size) as u64;
+        let mut at = core.file.metadata()?.len().max(offset as u64);
+        if at >= end {
+            return Ok(());
+        }
+        while at < end {
+            let n = usize::try_from(end - at).map_or(ZEROS.len(), |left| left.min(ZEROS.len()));
+            core.file.write_all_at(&ZEROS[..n], at)?;
+            at += n as u64;
+        }
+        core.gate.note_write();
         Ok(())
     }
+}
+
+/// What [`LogIo::allocate`] writes ahead, a piece at a time.
+static ZEROS: [u8; 64 << 10] = [0u8; 64 << 10];
+
+/// Whether log files are written ahead with zeros ([`LogIo::allocate`];
+/// `SPRIG_LOG_PREFILL=off` turns it off).
+fn prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("SPRIG_LOG_PREFILL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    })
 }
 
 /// raft-engine's append files end so (its rewrite files, `.rewrite`, are

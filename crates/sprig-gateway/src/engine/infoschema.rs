@@ -1392,6 +1392,29 @@ pub(crate) fn utc_datetime(secs: u64) -> String {
     )
 }
 
+/// InnoDB's page.
+const PAGE: u64 = 16_384;
+
+/// `DATA_LENGTH` and `INDEX_LENGTH` from the store's estimate `bytes`
+/// (rows, the rest) of a table with `secondary` secondary indexes: whole
+/// pages, at least one for the rows and one per secondary index (none
+/// without one); one page each without an estimate.
+fn innodb_lengths(bytes: Option<(u64, u64)>, secondary: u64) -> (u64, u64) {
+    let pages = |b: u64| b.div_ceil(PAGE).max(1).saturating_mul(PAGE);
+    let index_floor = PAGE.saturating_mul(secondary);
+    match bytes {
+        Some((data, index)) => (
+            pages(data),
+            if secondary == 0 {
+                0
+            } else {
+                pages(index).max(index_floor)
+            },
+        ),
+        None => (PAGE, index_floor),
+    }
+}
+
 /// Adds every row one table contributes to the in-memory tables.
 #[allow(clippy::too_many_lines)] // one block per table built
 #[allow(clippy::too_many_arguments)] // a table's facts
@@ -1402,6 +1425,7 @@ fn add_table(
     next: Option<u64>,
     created: Option<String>,
     rows: Option<u64>,
+    bytes: Option<(u64, u64)>,
     part_rows: Option<&Vec<u64>>,
     temporary: Option<&str>,
 ) {
@@ -1430,27 +1454,25 @@ fn add_table(
     v.insert("ENGINE", s(temporary.unwrap_or("InnoDB")));
     v.insert("VERSION", V::U(10));
     v.insert("ROW_FORMAT", s("Dynamic"));
-    // InnoDB's figures for a table in one page: the average row is the
-    // page shared by the rows.
+    // InnoDB's way of showing sizes: whole 16 KiB pages, at least one for
+    // the rows and one per secondary index; the average row is the rows'
+    // pages shared by the rows. The bytes are the store's estimate of the
+    // table's rows and of its indexes (SE768); without them, one page each.
     let rows = rows.unwrap_or(0);
+    let secondary = def
+        .keys
+        .iter()
+        .filter(|k| k.kind != KeyKind::Primary)
+        .count() as u64;
+    let (data_length, index_length) = innodb_lengths(bytes, secondary);
     v.insert("TABLE_ROWS", V::U(rows));
     v.insert(
         "AVG_ROW_LENGTH",
-        V::U(16384_u64.checked_div(rows).unwrap_or(0)),
+        V::U(data_length.checked_div(rows).unwrap_or(0)),
     );
-    v.insert("DATA_LENGTH", V::U(16384));
+    v.insert("DATA_LENGTH", V::U(data_length));
     v.insert("MAX_DATA_LENGTH", V::U(0));
-    v.insert(
-        "INDEX_LENGTH",
-        V::U(
-            16384
-                * def
-                    .keys
-                    .iter()
-                    .filter(|k| k.kind != KeyKind::Primary)
-                    .count() as u64,
-        ),
-    );
+    v.insert("INDEX_LENGTH", V::U(index_length));
     v.insert("DATA_FREE", V::U(0));
     v.insert("CREATE_TIME", created.map_or(V::N, s));
     v.insert("AUTO_INCREMENT", next.map_or(V::N, V::U));
@@ -2775,6 +2797,9 @@ pub(crate) struct Source<'a> {
     pub counters: &'a HashMap<u64, u64>,
     /// Each table's row count (`TABLE_ROWS`), when the query asks for it.
     pub rows: &'a HashMap<u64, u64>,
+    /// Each table's stored bytes as the store estimates them, (rows,
+    /// indexes and the rest), when the query asks for sizes (SE768).
+    pub bytes: &'a HashMap<u64, (u64, u64)>,
     /// A partitioned table's rows per partition (`PARTITIONS.TABLE_ROWS`),
     /// when the query asks for them.
     pub part_rows: &'a HashMap<u64, Vec<u64>>,
@@ -3159,6 +3184,7 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
                 src.counters.get(&o.0).copied(),
                 created,
                 src.rows.get(&o.0).copied(),
+                src.bytes.get(&o.0).copied(),
                 src.part_rows.get(&o.0),
                 src.temps.get(&o.0).copied(),
             );
@@ -3394,8 +3420,21 @@ mod tests {
 
     use sprig_common::ids::{DbId, ObjectId};
 
-    use super::{Source, answer};
+    use super::{Source, answer, innodb_lengths};
     use crate::engine::catalog::EngineCatalog;
+
+    /// SE768: sizes in whole InnoDB pages from the store's estimate.
+    #[test]
+    fn lengths_are_whole_pages_from_the_estimate() {
+        assert_eq!(innodb_lengths(None, 0), (16_384, 0));
+        assert_eq!(innodb_lengths(None, 2), (16_384, 32_768));
+        assert_eq!(innodb_lengths(Some((0, 900)), 0), (16_384, 0));
+        assert_eq!(innodb_lengths(Some((40_000, 900)), 1), (49_152, 16_384));
+        assert_eq!(
+            innodb_lengths(Some((5_000_000, 3_000_000)), 2),
+            (5_013_504, 3_014_656)
+        );
+    }
 
     #[test]
     fn a_rewritten_query_runs_over_the_tables() {
@@ -3412,6 +3451,7 @@ mod tests {
             tenant: 7,
             counters: &counters,
             rows: &counters,
+            bytes: &HashMap::new(),
             part_rows: &HashMap::new(),
             logic: &[],
             show_auto_indexes: false,
@@ -3432,6 +3472,7 @@ mod tests {
             tenant: 7,
             counters: &counters,
             rows: &counters,
+            bytes: &HashMap::new(),
             part_rows: &HashMap::new(),
             logic: &[],
             show_auto_indexes: false,
@@ -3500,6 +3541,7 @@ mod tests {
             tenant: 7,
             counters: &counters,
             rows: &counters,
+            bytes: &HashMap::new(),
             part_rows: &HashMap::new(),
             logic: &[],
             show_auto_indexes: false,
@@ -3539,6 +3581,7 @@ mod tests {
             tenant: 61_306_000_000,
             counters: &counters,
             rows: &counters,
+            bytes: &HashMap::new(),
             part_rows: &HashMap::new(),
             logic: &[],
             show_auto_indexes: false,
@@ -3573,6 +3616,7 @@ mod tests {
                 tenant: 7,
                 counters: &counters,
                 rows: &counters,
+                bytes: &HashMap::new(),
                 part_rows: &HashMap::new(),
                 logic: &[],
                 show_auto_indexes: shown,

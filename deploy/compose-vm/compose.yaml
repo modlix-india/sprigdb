@@ -227,6 +227,21 @@ services:
       # pub/sub relays) and sprigctl reach this gateway at.
       SPRIGDB_GATEWAY_ADVERTISE_ADDR: ${SPRIG_PRIVATE_HOST:-${SPRIG_PUBLIC_HOST:-127.0.0.1}}
       SPRIGDB_GATEWAY_LISTEN_OVERRIDE: '{ peer = "0.0.0.0:${SPRIG_PEER_PORT:-7403}" }'
+      # The storage engine, in gateway-data. Empty: the engine's default
+      # (one node, the default memory budget). Replicated VMs: a
+      # Raft id per VM, every VM's Raft address and this one's listener;
+      # backups then need one location and key file for all of them
+      # (deploy/packaging/engine.env explains each).
+      SPRIGDB_ENGINE_DIR: /var/lib/sprigdb/engine
+      SPRIGDB_ENGINE_MB: ${SPRIG_ENGINE_MB:-}
+      SPRIGDB_ENGINE_RAFT_ID: ${SPRIG_ENGINE_RAFT_ID:-}
+      SPRIGDB_ENGINE_RAFT_PEERS: ${SPRIG_ENGINE_RAFT_PEERS:-}
+      SPRIGDB_ENGINE_RAFT_LISTEN: ${SPRIG_ENGINE_RAFT_LISTEN:-}
+      SPRIGDB_ENGINE_RAFT_TLS_DIR: ${SPRIG_ENGINE_RAFT_TLS_DIR:-}
+      SPRIGDB_ENGINE_PLACEMENT: ${SPRIG_ENGINE_PLACEMENT:-}
+      SPRIGDB_ENGINE_CHANGELOG_MB: ${SPRIG_ENGINE_CHANGELOG_MB:-}
+      SPRIGDB_BACKUP_LOCATION: ${SPRIG_BACKUP_LOCATION:-}
+      SPRIGDB_BACKUP_KEY_FILE: ${SPRIG_BACKUP_KEY_FILE:-}
     volumes:
       - gateway-data:/var/lib/sprigdb
       - ./config/gateway.toml:/etc/sprigdb/gateway.toml:ro

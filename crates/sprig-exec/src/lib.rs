@@ -75,11 +75,13 @@ pub use func::fulltext::{FtMode, FtSpec, FullText};
 /// serves).
 pub mod hybrid {
     pub use crate::func::hybrid::{
-        DEFAULT_CANDIDATES, DEFAULT_RRF_K, Fusion, HybridOptions, MAX_CANDIDATES, Place, fuse,
-        limit_invalid, text_score, unserved, vector_score,
+        DEFAULT_CANDIDATES, DEFAULT_RRF_K, Fusion, HybridOptions, MAX_CANDIDATES, MAX_WEIGHT,
+        Place, encode_scores, fuse, key_text, limit_invalid, text_score, unserved, vector_score,
     };
     /// The function's name.
     pub const FUNCTION: &str = crate::func::hybrid::NAME;
+    /// The served call's replacement: the row's fused score by its key.
+    pub const SCORE_FUNCTION: &str = crate::func::hybrid::SCORE_NAME;
 }
 pub use func::json::json_order;
 pub use func::jsontable::{JsonTable, JtColumn, JtOnMiss};

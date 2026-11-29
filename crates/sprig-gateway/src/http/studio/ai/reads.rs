@@ -14,9 +14,74 @@ use sprig_common::ids::DbId;
 use crate::engine::catalog::EngineCatalog;
 use crate::engine::routine::Kind;
 
-fn known_db<'c>(cat: &'c TenantCatalog, name: &str) -> Option<&'c Arc<DatabaseRow>> {
-    cat.database(&name.to_lowercase())
-        .or_else(|| cat.database(name))
+/// How a database name a statement or a tool spells resolves in the
+/// tenant's catalog, for `ai.share_data`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DbName<'c> {
+    /// No database has that name, even without case: not a database.
+    Missing,
+    /// The database: the one of that key (`database_key(name, lctn)`), or
+    /// under `lower_case_table_names = 0` with no exact match, the one
+    /// database whose name differs only in case (its views and settings
+    /// are counted too: extra databases only make sharing stricter).
+    One(&'c Arc<DatabaseRow>),
+    /// Under `lower_case_table_names = 0`, two or more databases whose
+    /// names differ only in case match it (`CRM` and `crm`): `exact` is the
+    /// one of exactly that name, if any. The share decision fails closed:
+    /// which one a statement's text reaches isn't told for sure by every
+    /// layer that reads it.
+    Twins {
+        /// The database of exactly that name.
+        exact: Option<&'c Arc<DatabaseRow>>,
+    },
+}
+
+impl<'c> DbName<'c> {
+    /// The database a setting's database scope reads: the exact one of
+    /// twins; `None` when there is none.
+    #[must_use]
+    pub(crate) fn scope(self) -> Option<&'c Arc<DatabaseRow>> {
+        match self {
+            Self::One(d) | Self::Twins { exact: Some(d) } => Some(d),
+            Self::Missing | Self::Twins { exact: None } => None,
+        }
+    }
+}
+
+/// Database `name` in `cat` under `lower_case_table_names` `lctn`, by the
+/// catalog's key rule ([`sprig_catalog::ddl::database_key`], as the name
+/// layer and `CatalogNames::db_by_name` look it up).
+pub(crate) fn database_named<'c>(cat: &'c TenantCatalog, name: &str, lctn: bool) -> DbName<'c> {
+    let exact = cat.database(&sprig_catalog::ddl::database_key(name, lctn));
+    if lctn {
+        // Keys are lower case: no two databases differ only in case.
+        return exact.map_or(DbName::Missing, DbName::One);
+    }
+    // Every database whose name is `name` without case (the exact one
+    // among them).
+    let folded = name.to_lowercase();
+    let mut alike = cat
+        .databases
+        .iter()
+        .filter(|d| d.name.to_lowercase() == folded);
+    match (alike.next(), alike.next()) {
+        (None, _) => exact.map_or(DbName::Missing, DbName::One),
+        (Some(d), None) => DbName::One(exact.unwrap_or(d)),
+        (Some(_), Some(_)) => DbName::Twins { exact },
+    }
+}
+
+/// `names.lower_case_table_names` of the tenant whose catalog is `cat`.
+pub(crate) fn lctn_of(
+    settings: &sprig_settings::Settings,
+    dc: &sprig_common::ids::DcId,
+    cat: &TenantCatalog,
+) -> bool {
+    settings.get(
+        &sprig_catalog::ddl::LOWER_CASE_TABLE_NAMES,
+        &cat.setting_ctx(dc),
+        Some(&cat.settings),
+    ) == 1
 }
 
 /// How deep [`databases_read`] follows views and routines into others.
@@ -34,8 +99,12 @@ const MAX_DEPTH: usize = 16;
 /// report (which executable comments they run, see
 /// [`sprig_sql::ai_fn::references`]).
 ///
+/// Database names resolve by the catalog's key rule under the tenant's
+/// `lower_case_table_names` `lctn` ([`database_named`]).
+///
 /// `None`, for the caller to take data sharing as off, when that can't be
-/// told: a text that doesn't lex, or whose executable comments could split
+/// told: a name that two databases differing only in case match (under
+/// `lower_case_table_names = 0`), a text that doesn't lex, or whose executable comments could split
 /// it differently than every version checked, a database whose views and routines the
 /// engine doesn't hold (not one of its databases), a view or routine the
 /// engine can't read,
@@ -44,6 +113,7 @@ const MAX_DEPTH: usize = 16;
 /// (a column named like a view) only add databases.
 pub(crate) fn databases_read(
     cat: &TenantCatalog,
+    lctn: bool,
     current: Option<&str>,
     text: &[u8],
     session_versions: &[u32],
@@ -51,6 +121,7 @@ pub(crate) fn databases_read(
     let mut w = Walk {
         cat,
         eng: crate::engine::catalog::of(cat),
+        lctn,
         versions: session_versions,
         out: Vec::new(),
         seen: HashSet::new(),
@@ -62,6 +133,8 @@ pub(crate) fn databases_read(
 struct Walk<'a> {
     cat: &'a TenantCatalog,
     eng: Option<&'a EngineCatalog>,
+    /// `names.lower_case_table_names`.
+    lctn: bool,
     /// The versions the sessions report (executable comments).
     versions: &'a [u32],
     out: Vec<String>,
@@ -90,20 +163,27 @@ impl Walk<'_> {
         // has any engine databases, or one that isn't the engine's) can't
         // be followed: unresolved.
         let followed = |d: &DatabaseRow| eng.is_some_and(|e| e.dbs.contains(&d.db_id));
-        if let Some(c) = current.filter(|c| !c.is_empty())
-            && let Some(d) = known_db(cat, c)
+        let lctn = self.lctn;
+        // A database by name: `Err` for twins (fail closed).
+        let named = |n: &str| match database_named(cat, n, lctn) {
+            DbName::Missing => Ok(None),
+            DbName::One(d) => Ok(Some(d)),
+            DbName::Twins { .. } => Err(()),
+        };
+        for name in current
+            .filter(|c| !c.is_empty())
+            .into_iter()
+            .chain(r.qualifiers.iter().map(String::as_str))
         {
-            if !followed(d) {
-                return false;
-            }
-            self.add_db(&d.name);
-        }
-        for q in &r.qualifiers {
-            if let Some(d) = known_db(cat, q) {
-                if !followed(d) {
-                    return false;
+            match named(name) {
+                Err(()) => return false,
+                Ok(None) => {}
+                Ok(Some(d)) => {
+                    if !followed(d) {
+                        return false;
+                    }
+                    self.add_db(&d.name);
                 }
-                self.add_db(&d.name);
             }
         }
         let Some(eng) = eng else {
@@ -111,13 +191,13 @@ impl Walk<'_> {
             return true;
         };
         for n in &r.names {
-            let Some(db) =
-                n.db.as_deref()
-                    .or(current)
-                    .filter(|d| !d.is_empty())
-                    .and_then(|d| known_db(cat, d))
-            else {
+            let Some(name) = n.db.as_deref().or(current).filter(|d| !d.is_empty()) else {
                 continue;
+            };
+            let db = match named(name) {
+                Err(()) => return false,
+                Ok(None) => continue,
+                Ok(Some(d)) => d,
             };
             if let Some(v) = eng
                 .view(db.db_id, &n.name, false)

@@ -98,6 +98,19 @@
     group: sprigdb
     mode: "0640"
 
+# The gateway's storage engine (sprigdb-gateway.service reads it): the
+# engine's memory, Raft id and peers on replicated nodes, and the shared
+# backup location and key file (defaults/main.yml).
+- name: engine.env
+  when: "'gateway' in sprigdb_roles"
+  ansible.builtin.template:
+    src: engine.env.j2
+    dest: /etc/sprigdb/engine.env
+    owner: root
+    group: sprigdb
+    mode: "0640"
+  notify: Restart sprigdb
+
 - name: Enable and start this host's SprigDB units
   ansible.builtin.systemd_service:
     name: "sprigdb-{{ item }}.service"

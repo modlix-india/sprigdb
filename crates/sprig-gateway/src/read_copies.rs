@@ -70,10 +70,17 @@ pub async fn follow(dir: Arc<UnitDirectory>, store: Arc<dyn MetaStore>, stop: Ca
     }
 }
 
-/// `tenant`'s `placement.read_copies`, from its latest catalog.
-async fn wanted(tenant: u64) -> usize {
-    let n = crate::reader::tenant_value_latest(&READ_COPIES, tenant).await;
-    usize::try_from(n.min(MAX_READ_COPIES)).unwrap_or(0)
+/// `tenant`'s `placement.read_copies`, from its latest catalog; `None`
+/// when it can't be loaded now (the descriptor stays as it is: never the
+/// DC's or global value in place of the tenant's, SE760).
+async fn wanted(tenant: u64) -> Option<usize> {
+    match crate::reader::tenant_value_latest(&READ_COPIES, tenant).await {
+        Ok(n) => Some(usize::try_from(n.min(MAX_READ_COPIES)).unwrap_or(0)),
+        Err(e) => {
+            tracing::debug!(tenant, error = %e, "read copies: the tenant's settings aren't readable now");
+            None
+        }
+    }
 }
 
 /// The units this node leads whose descriptor lists a different number of
@@ -104,7 +111,9 @@ async fn apply_settings(dir: &UnitDirectory, store: &dyn MetaStore) {
         if d.moving.is_some() {
             continue;
         }
-        let want = wanted(d.tenant).await;
+        let Some(want) = wanted(d.tenant).await else {
+            continue;
+        };
         if d.learners.len() == want {
             continue;
         }

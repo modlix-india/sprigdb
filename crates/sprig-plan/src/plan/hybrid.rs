@@ -9,17 +9,21 @@
 //!                statement's view; the table's own conditions checked on
 //!                each; the first C with a score above 0 by (score desc,
 //!                primary key); every row read when the index can't list
-//!   vector list: the vector index's nearest rows (asked for C, then x4 up
-//!                to 10,000 while too few pass), read at the statement's
-//!                view, conditions checked, exact distance from the stored
-//!                bytes; the first C by (distance, primary key); every row
-//!                read when there is no index, the transaction has writes
-//!                of its own, `exact` is set or 10,000 aren't enough
+//!   vector list: the vector index's nearest rows (asked for C, then what
+//!                the pass rate needs, up to 10,000), read at the
+//!                statement's view, conditions checked, exact distance from
+//!                the stored bytes; the first C by (distance, primary key);
+//!                every row read when there is no index, the index answers
+//!                short or fails, the transaction has writes of its own,
+//!                `exact` is set, under 1% pass or 10,000 aren't enough
 //!   fuse:        each row of either list scored (rrf or score fusion)
-//!   rewrite:     the first LIMIT + OFFSET fused rows by (score desc,
-//!                key): the call becomes their scores (a CASE over the
-//!                primary key, 0 elsewhere); the block keeps only those
-//!                rows (primary key IN (...)) and orders ties by the key
+//!   rewrite:     the first LIMIT + OFFSET fused rows by (score desc, key)
+//!                become the table's only access path (point reads, the
+//!                conditions checked again); the call becomes
+//!                SPRIG_HYBRID_SCORE(<scores>, key), a lookup of the row's
+//!                key; ties go by the key
+//! refused (1235): another shape, other ORDER BY keys, a locking read,
+//!                a WHERE with effects of its own
 //! ```
 //!
 //! Both lists see exactly the rows the statement sees, so a row a
@@ -32,9 +36,9 @@ use std::sync::Arc;
 
 use sprig_engine::row::Value;
 use sprig_exec::hybrid::{self as hy, HybridOptions, Place};
-use sprig_exec::{Compiled, Ctx, Expr, ExprType, Result, VecMetric, VecSpec, compile};
+use sprig_exec::{Compiled, Ctx, Expr, ExprType, Result, SqlError, VecMetric, VecSpec, compile};
 
-use super::Cx;
+use super::{Cx, Path, ROW};
 use crate::access::{Counters, Fetch, KeyRange};
 use crate::catalog::{KeyId, TableDef};
 use crate::exprs;
@@ -218,9 +222,10 @@ impl Cx<'_> {
     pub(super) fn hybrid(
         &self,
         block: &mut Block,
-        filters: &mut Vec<Expr>,
+        filters: &[Expr],
         late: &[Expr],
-    ) -> Result<()> {
+        impossible: bool,
+    ) -> Result<Option<Rows>> {
         let anywhere = filters
             .iter()
             .chain(late)
@@ -231,7 +236,7 @@ impl Cx<'_> {
             .chain(block.aggs.iter().filter_map(|a| a.arg.as_ref()))
             .any(calls);
         if !anywhere {
-            return Ok(());
+            return Ok(None);
         }
         let refuse = || Err(hy::unserved());
         let Some((call, true)) = block.order_by.first().cloned() else {
@@ -240,8 +245,17 @@ impl Cx<'_> {
         let Expr::Func(name, args) = &call else {
             return refuse();
         };
-        if name.as_str() != hy::FUNCTION
-            || block.rels.len() != 1
+        if name.as_str() != hy::FUNCTION {
+            return refuse();
+        }
+        // Another sort key would order ties otherwise than the lists cut
+        // them (by key), so rows at the LIMIT edge could be wrong.
+        if block.order_by.len() != 1 {
+            return Err(SqlError::unsupported(
+                "SPRIG_HYBRID with other ORDER BY keys",
+            ));
+        }
+        if block.rels.len() != 1
             || block.grouped
             || block.distinct
             || block.having.is_some()
@@ -287,6 +301,11 @@ impl Cx<'_> {
             return refuse();
         };
         let pk: Vec<usize> = primary.parts.iter().map(|p| p.column).collect();
+        // A locking read would lock every candidate both lists read, not
+        // just the rows returned.
+        if self.storage.locks_rows(&table) {
+            return Err(SqlError::unsupported("SPRIG_HYBRID with a locking read"));
+        }
         let Some(need) = block
             .limit
             .and_then(|l| usize::try_from(l.saturating_add(block.offset)).ok())
@@ -352,10 +371,28 @@ impl Cx<'_> {
             }
         };
         let c = options.candidates.max(need);
+        let cols: Vec<Expr> = pk
+            .iter()
+            .map(|c| {
+                let def = &table.columns[*c];
+                Expr::Column(sprig_exec::ColumnRef {
+                    slot: base + c,
+                    ty: def.ty,
+                    nullable: def.nullable,
+                    name: def.name.clone(),
+                    mb3: def.mb3,
+                })
+            })
+            .collect();
+        // A condition that is always false (a policy that hides every row,
+        // say): no list is made, no row is read.
+        if impossible {
+            return Ok(Some(finish(block, &call, &cols, Vec::new())));
+        }
 
         // The table's own conditions, checked on every row of both lists.
         let mut checks = Vec::with_capacity(filters.len());
-        for e in filters.iter() {
+        for e in filters {
             if exprs::slots(e)
                 .iter()
                 .any(|s| *s < base || *s >= base + width)
@@ -452,13 +489,16 @@ impl Cx<'_> {
                 };
                 let fresh = seen.fresh(&hits.keys);
                 got.extend(lists.read(self, &fresh, &dist_value)?);
-                if got.len() >= c || !hits.more {
+                if got.len() >= c {
                     vector = Some(lists.first(std::mem::take(&mut got), c, false));
                     break;
                 }
-                // Under 1% of the nearest rows pass (`vector.exact_below_sel`),
-                // or 10,000 aren't enough: every row is cheaper.
-                if want >= hy::MAX_CANDIDATES || got.len() * 100 < seen.count {
+                // A graph that has no more to give, under 1% of the nearest
+                // rows passing (`vector.exact_below_sel`), or 10,000 not
+                // being enough: every row is read. A short graph (a failing
+                // or shedding index, rows deleted since the view) is never
+                // taken for the whole list.
+                if !hits.more || want >= hy::MAX_CANDIDATES || got.len() * 100 < seen.count {
                     break;
                 }
                 want = grow(want, c, got.len(), seen.count).min(hy::MAX_CANDIDATES);
@@ -516,78 +556,62 @@ impl Cx<'_> {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| lists.key_cmp(&a.0, &b.0)));
         scored.truncate(need);
 
-        // The rewrite.
-        let mut cols = Vec::with_capacity(pk.len());
-        let mut tys: Vec<ExprType> = Vec::with_capacity(pk.len());
-        for c in &pk {
-            let def = &table.columns[*c];
-            let e = Expr::Column(sprig_exec::ColumnRef {
-                slot: base + c,
-                ty: def.ty,
-                nullable: def.nullable,
-                name: def.name.clone(),
-                mb3: def.mb3,
-            });
-            tys.push(*compile(&e, &self.session)?.ty());
-            cols.push(e);
+        Ok(Some(finish(block, &call, &cols, scored)))
+    }
+}
+
+/// The rows a served block reads: the fused rows to return, best first.
+pub(super) struct Rows {
+    keys: Vec<Vec<Value>>,
+}
+
+impl Rows {
+    /// The table's only access path: point reads of the rows, in their
+    /// order; the block's `local` conditions are checked again on them.
+    pub(super) fn path(&self, local: usize) -> Path {
+        let rows = self.keys.len() as f64;
+        Path {
+            key: KeyId::Primary,
+            ranges: self.keys.iter().cloned().map(KeyRange::point).collect(),
+            full: false,
+            set: None,
+            rows,
+            cost: rows * ROW,
+            covering: false,
+            kept: (0..local).collect(),
+            ft: None,
+            vec: None,
         }
-        let lit = |v: &Value, ty: &ExprType| Expr::Typed(Box::new((v.clone(), *ty)));
-        let score_lit = |s: f64| Expr::Typed(Box::new((Value::Double(s), ExprType::double())));
-        let key_eq = |k: &[Value]| {
-            exprs::and_all(
-                cols.iter()
-                    .zip(k)
-                    .zip(&tys)
-                    .map(|((c, v), ty)| Expr::binary(sprig_exec::BinOp::Eq, c.clone(), lit(v, ty))),
-            )
-            .unwrap_or(Expr::Bool(false))
-        };
-        let scores = if cols.len() == 1 {
-            Expr::Case {
-                operand: Some(Box::new(cols[0].clone())),
-                whens: scored
-                    .iter()
-                    .map(|(k, s)| (lit(&k[0], &tys[0]), score_lit(*s)))
-                    .collect(),
-                otherwise: Some(Box::new(score_lit(0.0))),
-            }
-        } else {
-            Expr::Case {
-                operand: None,
-                whens: scored
-                    .iter()
-                    .map(|(k, s)| (key_eq(k), score_lit(*s)))
-                    .collect(),
-                otherwise: Some(Box::new(score_lit(0.0))),
-            }
-        };
-        let keep = if scored.is_empty() {
-            Expr::Bool(false)
-        } else if cols.len() == 1 {
-            Expr::In(
-                Box::new(cols[0].clone()),
-                scored.iter().map(|(k, _)| lit(&k[0], &tys[0])).collect(),
-                false,
-            )
-        } else {
-            scored
-                .iter()
-                .map(|(k, _)| key_eq(k))
-                .reduce(|a, b| Expr::binary(sprig_exec::BinOp::Or, a, b))
-                .unwrap_or(Expr::Bool(false))
-        };
-        let swap = |e: &Expr| exprs::rewrite(e, &mut |x| (*x == call).then(|| scores.clone()));
-        for item in &mut block.items {
-            item.expr = swap(&item.expr);
-        }
-        for (e, _) in &mut block.order_by {
-            *e = swap(e);
-        }
-        // Ties by the primary key, as the lists break them.
-        for c in &cols {
-            block.order_by.push((c.clone(), false));
-        }
-        filters.push(keep);
-        Ok(())
+    }
+}
+
+/// Puts the fused scores into the block: the call becomes
+/// `SPRIG_HYBRID_SCORE(<scores>, pk...)`, a lookup of the row's key, ties
+/// go by the key, and the rows are those of `scored` only.
+fn finish(block: &mut Block, call: &Expr, cols: &[Expr], scored: Vec<(Vec<Value>, f64)>) -> Rows {
+    let blob = Expr::Typed(Box::new((
+        Value::Bytes(hy::encode_scores(&scored).into()),
+        ExprType::string(
+            0,
+            sprig_engine::keys::collation::Collation::Binary,
+            sprig_exec::types::Derivation::Implicit,
+        ),
+    )));
+    let mut args = Vec::with_capacity(cols.len() + 1);
+    args.push(blob);
+    args.extend(cols.iter().cloned());
+    let scores = Expr::Func(hy::SCORE_FUNCTION.to_owned(), args);
+    let swap = |e: &Expr| exprs::rewrite(e, &mut |x| (x == call).then(|| scores.clone()));
+    for item in &mut block.items {
+        item.expr = swap(&item.expr);
+    }
+    for (e, _) in &mut block.order_by {
+        *e = swap(e);
+    }
+    for c in cols {
+        block.order_by.push((c.clone(), false));
+    }
+    Rows {
+        keys: scored.into_iter().map(|(k, _)| k).collect(),
     }
 }

@@ -290,9 +290,27 @@ where
     write(&mut wr, &mut out).await?;
     // The vhost's own limit (its tenant's or database's), else the
     // listener's: links advertise it and transfers are held to it.
+    // A limit the backend can't read now closes the connection rather than
+    // giving it the listener's.
     let mut cfg = cfg.clone();
-    if let Some(max) = svc.backend.max_message_bytes(&principal, &vhost_name).await {
-        cfg.max_message_bytes = max;
+    match svc.backend.max_message_bytes(&principal, &vhost_name).await {
+        Ok(Some(max)) => cfg.max_message_bytes = max,
+        Ok(None) => {}
+        Err(e) => {
+            put_frame(
+                &mut out,
+                FRAME_AMQP,
+                0,
+                &Performative::Close {
+                    error: Some(amqp_error(&e)),
+                }
+                .to_value(),
+                &[],
+            );
+            let _ = write(&mut wr, &mut out).await;
+            let _ = wr.shutdown().await;
+            return Err(e);
+        }
     }
     let mut conn = Conn {
         svc,

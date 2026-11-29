@@ -286,11 +286,76 @@ async fn backups(
     core.admin
         .authorized(auth.as_deref(), relay_client(info, &req))
         .await?;
+    let forwarded = header(&req, "x-sprig-forwarded").is_some();
     let body = read_body(req, 64 << 10).await?;
+    // A restore into a replicated tenant writes through the target unit's
+    // log: it runs on the node leading that unit (SE762).
+    if !forwarded
+        && path.ends_with(":restore")
+        && let Some(into) = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("into").and_then(Value::as_u64))
+        && let Some(node) = crate::backup::leader_elsewhere(into)
+    {
+        return restore_on_leader(core, node, &path, auth.as_deref(), body).await;
+    }
     let v = tokio::task::spawn_blocking(move || crate::backup::handle(&path, &body))
         .await
         .map_err(|e| SprigError::internal(format!("backups: {e}")))??;
     Ok(json_response(200, &v))
+}
+
+/// Sends a backups route to the gateway of Raft node `node` (its plain
+/// HTTP listener) with the caller's credential, and returns its answer.
+async fn restore_on_leader(
+    core: &Arc<Core>,
+    node: u64,
+    path: &str,
+    auth: Option<&str>,
+    body: Bytes,
+) -> Result<Response<Body>, SprigError> {
+    let unknown = || {
+        SprigError::new(
+            SprigCode::NotLeader,
+            format!(
+                "the restore's target tenant is led by engine node {node}, whose gateway isn't \
+                 known here; run it on that node's gateway"
+            ),
+        )
+    };
+    let peers = core.engine.peers.as_ref().ok_or_else(unknown)?;
+    let gw = peers
+        .gateways()
+        .await?
+        .into_iter()
+        .find(|g| g.raft_node == Some(node))
+        .ok_or_else(unknown)?;
+    let port = gw.listeners.get("http").copied().ok_or_else(unknown)?;
+    let req = super::admin::relay_request(
+        &format!("http://{}:{port}{path}", gw.addr),
+        &Method::POST,
+        auth,
+        None,
+        None,
+        body,
+    )?;
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<Full<Bytes>>();
+    tracing::info!(node, gateway = %gw.gateway_id, "backups: the restore runs on the target tenant's leader");
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(3600), client.request(req))
+        .await
+        .map_err(|_| {
+            SprigError::internal("the leader's gateway didn't finish the restore in an hour")
+        })?
+        .map_err(|e| SprigError::internal(format!("the leader's gateway is unreachable: {e}")))?;
+    let status = resp.status().as_u16();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| SprigError::internal(format!("the leader's reply broke off: {e}")))?
+        .to_bytes();
+    Ok(bytes_response(status, bytes))
 }
 
 /// `POST /admin/v1/engine/shards:<action>` (this gateway's own engine, not

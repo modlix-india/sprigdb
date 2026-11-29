@@ -79,6 +79,9 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
     if name == hybrid::NAME {
         return hybrid::build(&nodes, env);
     }
+    if name == hybrid::SCORE_NAME {
+        return hybrid::build_scores(args, nodes, env);
+    }
     match name {
         "IF" => {
             let [c, a, b] = take(name, nodes)?;

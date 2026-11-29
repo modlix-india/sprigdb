@@ -29,6 +29,8 @@
 #   SPRIG_LIVE_RAFT_SYNC_PIPELINE  passed to the gateways as SPRIGDB_ENGINE_RAFT_SYNC_PIPELINE
 #   SPRIG_LIVE_PLACEMENT  `on`: each tenant's unit only on the nodes its descriptor
 #                     names (SPRIGDB_ENGINE_PLACEMENT); default: every node holds every unit
+#   SPRIG_LIVE_BACKUP_DIR  one backup location (<dir>/store) and key file (<dir>/backup.key)
+#                     for every gateway; default: each engine's own directory and key
 #
 # Tenant ids come from B * 1,000,000 up (45,000,000,000 by default), below
 # 2^38. Nothing here touches the default ports of other servers.
@@ -158,6 +160,15 @@ start() {
         [[ -n ${SPRIG_LIVE_PLACEMENT:-} ]] && extra+=("SPRIGDB_ENGINE_PLACEMENT=$SPRIG_LIVE_PLACEMENT")
         [[ -n ${SPRIG_LIVE_RAFT_SYNC_PIPELINE:-} ]] &&
             extra+=("SPRIGDB_ENGINE_RAFT_SYNC_PIPELINE=$SPRIG_LIVE_RAFT_SYNC_PIPELINE")
+        if [[ -n ${SPRIG_LIVE_BACKUP_DIR:-} ]]; then
+            # One backup location and key for every gateway, as a replicated
+            # engine needs (SE762).
+            mkdir -p "$SPRIG_LIVE_BACKUP_DIR/store"
+            [[ -f $SPRIG_LIVE_BACKUP_DIR/backup.key ]] || (umask 077 &&
+                od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$SPRIG_LIVE_BACKUP_DIR/backup.key")
+            extra+=("SPRIGDB_BACKUP_LOCATION=$SPRIG_LIVE_BACKUP_DIR/store"
+                "SPRIGDB_BACKUP_KEY_FILE=$SPRIG_LIVE_BACKUP_DIR/backup.key")
+        fi
         ;;
     *) die "unknown process $name" ;;
     esac

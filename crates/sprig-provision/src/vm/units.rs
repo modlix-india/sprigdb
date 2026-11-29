@@ -50,6 +50,9 @@ impl Unit {
 pub const CONFIG: &str = "/etc/sprigdb/sprigdb.toml";
 /// The binary.
 pub const BINARY: &str = "/usr/bin/sprigdb";
+/// The gateway's storage-engine variables (`SPRIGDB_ENGINE_*`,
+/// `SPRIGDB_BACKUP_*`), read when present.
+pub const ENGINE_ENV: &str = "/etc/sprigdb/engine.env";
 
 fn sprig_role(out: &mut String, desc: &str, role: &str, watchdog: &str, extra: &[&str]) {
     let _ = write!(
@@ -129,6 +132,9 @@ pub fn unit(u: Unit) -> String {
                 "TimeoutStopSec=90s",
                 "LimitNOFILE=1048576",
                 "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+                // The storage engine's variables (Raft ids and peers,
+                // memory, backups): optional; one node needs none (SE770).
+                "EnvironmentFile=-/etc/sprigdb/engine.env",
             ],
         ),
         Unit::Controller => sprig_role(

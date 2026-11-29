@@ -8,10 +8,12 @@
 //!     placeable clusters (the balancer's fleet view); cpu counts busy time
 //!     and probe pressure; a dimension no cluster declares is 1 (unknown:
 //!     no preference)
-//!   clusters = placeable clusters; stable_since_ms = when the DC last
+//!   clusters = placeable clusters; engine_nodes = active storage-engine
+//!   nodes (the DC's node registry); stable_since_ms = when the DC last
 //!   became active under its current lease epoch
 //! least_busy(A):          # A = allowed, active DCs
-//!   drop DCs without a placeable cluster
+//!   drop DCs with neither a placeable cluster nor an active engine node
+//!   (an engine-only DC is eligible, SE764)
 //!   score(d) = ws*storage_spare + wc*cpu_spare + wn*conn_spare
 //!              (placement.least_busy_weights, normalized; a record older
 //!              than 5 minutes scores 0, fully busy)
@@ -81,6 +83,10 @@ pub struct DcLoad {
     pub conn_spare: f64,
     /// Placeable clusters.
     pub clusters: u32,
+    /// Active storage-engine nodes (an engine-only DC has no cluster but
+    /// takes tenants on these; 0 in records written before SE764).
+    #[serde(default)]
+    pub engine_nodes: u32,
     /// The DC lease epoch the record was written under.
     pub dc_epoch: u64,
     /// When the DC became active under that epoch, Unix ms.
@@ -158,9 +164,16 @@ pub fn score(load: Option<&DcLoad>, w: &LeastBusyWeights, now_ms: u64) -> f64 {
     (w.storage * l.storage_spare + w.cpu * l.cpu_spare + w.connections * l.conn_spare) / sum
 }
 
+/// Whether a DC's record says it can take a tenant: a placeable cluster or
+/// an active engine node (SE764).
+#[must_use]
+pub fn can_place(l: &DcLoad) -> bool {
+    l.clusters > 0 || l.engine_nodes > 0
+}
+
 /// `least_busy(A)` (module docs): the DC of `allowed` with the highest
-/// score among those with a placeable cluster (a missing or stale record
-/// counts as none), ties to the lower id.
+/// score among those with a placeable cluster or an active engine node (a
+/// missing or stale record counts as neither), ties to the lower id.
 #[must_use]
 pub fn least_busy(
     allowed: &[DcId],
@@ -173,7 +186,7 @@ pub fn least_busy(
     sorted.sort();
     for d in sorted {
         let l = loads.get(d);
-        if l.is_none_or(|l| l.clusters == 0 || now_ms.saturating_sub(l.at_ms) > STALE_MS) {
+        if l.is_none_or(|l| !can_place(l) || now_ms.saturating_sub(l.at_ms) > STALE_MS) {
             continue;
         }
         let s = score(l, w, now_ms);
@@ -208,6 +221,7 @@ pub fn due(old: Option<&DcLoad>, new: &DcLoad) -> bool {
     };
     o.dc_epoch != new.dc_epoch
         || o.clusters != new.clusters
+        || o.engine_nodes != new.engine_nodes
         || o.stable_since_ms != new.stable_since_ms
         || (o.storage_spare - new.storage_spare).abs() >= PUBLISH_STEP
         || (o.cpu_spare - new.cpu_spare).abs() >= PUBLISH_STEP
@@ -215,7 +229,8 @@ pub fn due(old: Option<&DcLoad>, new: &DcLoad) -> bool {
         || new.at_ms.saturating_sub(o.at_ms) >= REFRESH_MS
 }
 
-/// Writes `dc`'s record from the balancer's `view` when due; returns it.
+/// Writes `dc`'s record from the balancer's `view` and its count of active
+/// engine nodes when due; returns it.
 ///
 /// # Errors
 /// The store's errors.
@@ -223,6 +238,7 @@ pub async fn publish(
     global: &Arc<dyn MetaStore>,
     dc: &DcId,
     view: &FleetView,
+    engine_nodes: u32,
     now_ms: u64,
 ) -> Result<Option<DcLoad>> {
     let rec = crate::dc::list(&**global)
@@ -259,6 +275,7 @@ pub async fn publish(
         cpu_spare,
         conn_spare,
         clusters,
+        engine_nodes,
         dc_epoch: rec.dc_epoch,
         stable_since_ms,
         at_ms: now_ms,
@@ -330,7 +347,7 @@ pub async fn place_new_tenant(
             SprigCode::NoDcCapacity,
             format!(
                 "no data center can take a new tenant: allowed and active {}, none with a fresh \
-                 dc-load record and a placeable cluster",
+                 dc-load record and a placeable cluster or an active engine node",
                 if active.is_empty() {
                     "none".to_owned()
                 } else {
@@ -364,10 +381,46 @@ mod tests {
             cpu_spare: c,
             conn_spare: n,
             clusters: 1,
+            engine_nodes: 0,
             dc_epoch: 1,
             stable_since_ms: 1,
             at_ms: at,
         }
+    }
+
+    /// SE764: a DC with no MariaDB cluster but active engine nodes takes
+    /// new tenants; one with neither doesn't.
+    #[test]
+    fn an_engine_only_dc_is_eligible() {
+        let w = LeastBusyWeights::default();
+        let now = 1_000_000;
+        let mut engine = rec("eng1", 0.9, 0.9, 0.9, now);
+        engine.clusters = 0;
+        engine.engine_nodes = 3;
+        let mut empty = rec("zzz1", 1.0, 1.0, 1.0, now);
+        empty.clusters = 0;
+        let maria = rec("fra1", 0.3, 0.3, 0.3, now);
+        let loads: BTreeMap<DcId, DcLoad> = [engine, empty, maria]
+            .into_iter()
+            .map(|l| (l.dc_id.clone(), l))
+            .collect();
+        let all = [d("eng1"), d("zzz1"), d("fra1")];
+        assert_eq!(least_busy(&all, &loads, &w, now).unwrap().0, d("eng1"));
+        assert_eq!(
+            least_busy(&[d("eng1")], &loads, &w, now).unwrap().0,
+            d("eng1")
+        );
+        assert!(least_busy(&[d("zzz1")], &loads, &w, now).is_none());
+        // Before SE764 an engine-only record (no field) reads as 0 nodes.
+        let old = r#"{"dc_id":"eng1","storage_spare":1.0,"cpu_spare":1.0,"conn_spare":1.0,"clusters":0,"dc_epoch":1,"stable_since_ms":1,"at_ms":1}"#;
+        let l: DcLoad = serde_json::from_str(old).unwrap();
+        assert_eq!(l.engine_nodes, 0);
+        // A node count change is published at once.
+        let mut more = rec("eng1", 0.9, 0.9, 0.9, now);
+        more.engine_nodes = 3;
+        let mut fewer = more.clone();
+        fewer.engine_nodes = 2;
+        assert!(due(Some(&more), &fewer));
     }
 
     #[test]

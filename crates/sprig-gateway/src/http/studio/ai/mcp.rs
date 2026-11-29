@@ -975,6 +975,21 @@ pub(crate) fn share_data_in(
     db: Option<&str>,
 ) -> bool {
     cat.is_some_and(|cat| {
+        // A name that two databases differing only in case match
+        // (`lower_case_table_names = 0`): off, which one is read isn't sure.
+        if let Some(d) = db.filter(|d| !d.is_empty() && *d != "-") {
+            let lctn = st.tenant_get_in(
+                &sprig_catalog::ddl::LOWER_CASE_TABLE_NAMES,
+                Some(&**cat),
+                None,
+            ) == 1;
+            if matches!(
+                super::reads::database_named(cat, d, lctn),
+                super::reads::DbName::Twins { .. }
+            ) {
+                return false;
+            }
+        }
         GatewayLookup {
             st,
             db,

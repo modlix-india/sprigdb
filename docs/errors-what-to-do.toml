@@ -36,8 +36,8 @@ meaning = "MariaDB sent a packet the protocol doesn't allow at that point, or re
 what_to_do = "Retry the statement once; if it repeats, note the trace id and statement, and check the MariaDB server's error log and version on the cluster named in the gateway log. Report it if the backend is a supported MariaDB version."
 
 [ER_SPRIG_BACKEND_UNAVAILABLE]
-meaning = "No MariaDB node of the cluster that holds the data could be reached before the connect or acquire deadline (`backend.connect_timeout_ms`)."
-what_to_do = "Retry with backoff; failover or a restart may be under way. If it lasts, check the cluster with `sprigctl cluster show <id>` and `sprigctl cluster probe <id>`, and the network between the gateway and MariaDB."
+meaning = "The storage a request needed couldn't be reached in time. On a tenant whose data is on the storage engine this is a background reader (the AI embedding runner, the docs index, a logic job) that couldn't read the tenant's engine data or a store it uses; on a tenant that still has a MariaDB cluster it is no node of that cluster answering before `backend.connect_timeout_ms`."
+what_to_do = "Retry with backoff: a node restart or a leader election may be under way. If it lasts, check the nodes with `sprigctl node list` and the tenant's unit with `sprigctl unit list --endpoint <gateway>` (a unit with no leader can't serve), and the gateway's log for the store it names. For a MariaDB cluster tenant, `sprigctl cluster show <id>` and `sprigctl cluster probe <id>`."
 
 [ER_SPRIG_BACKEND_POOL_TIMEOUT]
 meaning = "Every pooled connection to the MariaDB node was busy, and none became free within `backend.acquire_timeout_ms`."
@@ -132,8 +132,8 @@ meaning = "The cluster's admin state doesn't allow the request: only an active c
 what_to_do = "Check the state with `sprigctl cluster show <id>`. To retire a cluster, run `sprigctl cluster drain <id>`, wait until it reports `drained`, then `sprigctl cluster retire <id>`."
 
 [ER_SPRIG_SHARD_MOVED]
-meaning = "A split, merge or shard move replaced a shard of the table while a schema change was being planned against the old layout, so the change didn't run. SQLSTATE 40001, as after a deadlock."
-what_to_do = "Retry the statement: it is planned again against the new shard map. If it repeats, a move is retrying on that table; `sprigctl job list --tenant <tenant>` shows it."
+meaning = "The write reached a node that doesn't lead the data's unit now: the unit's leader changed (an election, a planned leadership move, a node restart), or a shard split or merge moved the keys to another unit, before the write committed. Nothing was written. SQLSTATE 40001, as after a deadlock."
+what_to_do = "Retry the statement or transaction: it runs where the unit is led now (drivers that retry on 40001 do this already). If it repeats for more than a few seconds, the unit may have no leader: check `sprigctl unit list --endpoint <gateway>` and `sprigctl node list`, and `sprigctl unit balance` for moves in progress."
 
 [ER_SPRIG_MOVE_TARGET_INCOMPATIBLE]
 meaning = "The move's target cluster can't take the shard: it already has a schema with the same name, or lacks a capability the shard uses."
@@ -484,8 +484,8 @@ meaning = "The controller that answered no longer leads, or never did: its sessi
 what_to_do = "Retry against the current leader; `sprigctl` finds it on the next call. For the Studio case, set `[gateway] controller_token_file` (and `operator_token_file` for operator mode) to the controller's tokens as the message says."
 
 [ER_SPRIG_SESSION_MOVED]
-meaning = "The tenant moved to another data centre while the session held state that can't follow it: temporary tables, `GET_LOCK` locks, `LOCK TABLES` or an XA transaction."
-what_to_do = "Reconnect and rebuild that state; other sessions move transparently. Avoid long-lived session state in applications that run during moves."
+meaning = "This node stopped leading the tenant's unit (an election, a planned leadership move, or this node was cut off from the others), so the tenant is served by another node now and the session was closed at its next safe point. A session that held state (temporary tables, `GET_LOCK` locks, `LOCK TABLES`, an open transaction) loses it."
+what_to_do = "Reconnect through any gateway: the connection is handed to the node that leads the tenant now. Rebuild any session state and repeat an open transaction from its start. If sessions keep moving, look for leadership changes in `sprigctl unit list --endpoint <gateway>` and for an unstable node in `sprigctl node list`."
 
 [ER_SPRIG_UNKNOWN_DC]
 meaning = "The data centre id isn't registered. As a warning on a statement's data-centre hint, the hint is ignored."
@@ -548,8 +548,8 @@ meaning = "The write would make a second cluster without XA (a Galera cluster, f
 what_to_do = "Commit before writing to the other cluster, keep data written together in one table group, or, accepting the trade-off, set `txn.non_xa_policy` to `best_effort` or `sprig_2pc` for the tenant."
 
 [ER_SPRIG_COMMIT_OUTCOME_UNKNOWN]
-meaning = "The connection to a cluster was lost during the `COMMIT` of a distributed transaction, so its outcome is unknown; the gateway then closes the connection."
-what_to_do = "Reconnect, read back whether the transaction's changes are present, and repeat only what is missing. The resolver finishes the transaction one way or the other; `sprigctl txn list` shows it while it is in doubt."
+meaning = "The unit's leader lost contact with a majority of its replicas (or stepped down) after the commit was sent and before a majority confirmed it, so the transaction may or may not have committed: a new leader keeps it if a majority had it. The gateway then closes the connection."
+what_to_do = "Reconnect, read back whether the transaction's changes are present, and repeat only what is missing; never assume it rolled back. A commit across several units is finished one way or the other by the units' next leaders. If it repeats, check `sprigctl node list` and the network between the nodes."
 
 [ER_SPRIG_PARTIAL_COMMIT]
 meaning = "Under `txn.non_xa_policy = best_effort`, the commit succeeded on some clusters and failed on another; the message lists which committed and the error."

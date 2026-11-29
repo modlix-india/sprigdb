@@ -6,6 +6,13 @@
 //! Operations that read or change a tenant's backups run one at a time
 //! (retention must not remove the chunks of a backup still being written);
 //! the archive runs beside them.
+//!
+//! On a replicated engine (SE762) only the replica leading a tenant's unit
+//! archives it and takes its daily backup; the others keep their logs from
+//! the archive's head on. The location must then be one every node reaches
+//! (object storage, or a directory they share) and every node must have the
+//! same key file: a leader change hands the archive and the daily backup to
+//! another node, which continues where the last leader stopped.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,8 +57,13 @@ impl Default for Policy {
     }
 }
 
-/// Reads a tenant's policy (the settings chain, in the gateway).
-pub type PolicyFn = Arc<dyn Fn(u64) -> Policy + Send + Sync>;
+/// Reads a tenant's policy (the settings chain, in the gateway). An error:
+/// the tenant's settings can't be read now (SE760); the tenant's archive
+/// and backups wait, its log held, rather than run under other settings.
+pub type PolicyFn = Arc<dyn Fn(u64) -> Result<Policy> + Send + Sync>;
+
+/// Whether this node archives and backs up a unit (it leads it).
+pub type LeadsFn = Arc<dyn Fn(UnitId) -> bool + Send + Sync>;
 
 /// How the service runs.
 #[derive(Clone)]
@@ -71,6 +83,9 @@ pub struct ServiceConfig {
     /// `backup.rate_mb_per_sec`: how fast a backup may read the store
     /// (0: no limit).
     pub rate_mb_per_sec: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Whether this node leads a unit; `None`: the engine's own view (a
+    /// unit it doesn't replicate, or one it leads).
+    pub leads: Option<LeadsFn>,
 }
 
 impl std::fmt::Debug for ServiceConfig {
@@ -93,7 +108,21 @@ struct Inner {
     ops: Mutex<()>,
     /// The UTC day each tenant's daily backup was last seen taken.
     daily: Mutex<HashMap<u64, u64>>,
+    /// Per tenant this node leads: its newest backup's time (ms) as known
+    /// here, else when this node started leading it (for the
+    /// `BackupMissed` alert's gauge, [`BackupService::oldest_backup_ms`]).
+    newest: Mutex<HashMap<u64, Newest>>,
     stop: AtomicBool,
+}
+
+/// What this node knows of a tenant's newest backup.
+#[derive(Debug, Clone, Copy)]
+struct Newest {
+    /// The newest backup's time, or when this node started leading the
+    /// tenant when it has none.
+    ms: u64,
+    /// Whether `ms` was read from the storage (else it's a first sight).
+    listed: bool,
 }
 
 /// The backup service of one node's engine. Cheap to clone.
@@ -141,6 +170,7 @@ impl BackupService {
                 targets: Mutex::new(HashMap::new()),
                 ops: Mutex::new(()),
                 daily: Mutex::new(HashMap::new()),
+                newest: Mutex::new(HashMap::new()),
                 stop: AtomicBool::new(false),
             }),
         })
@@ -153,9 +183,22 @@ impl BackupService {
     }
 
     /// A tenant's policy.
-    #[must_use]
-    pub fn policy(&self, tenant: u64) -> Policy {
+    ///
+    /// # Errors
+    /// The tenant's settings can't be read now.
+    pub fn policy(&self, tenant: u64) -> Result<Policy> {
         (self.inner.cfg.policy)(tenant)
+    }
+
+    /// Whether this node archives and backs up `unit`: it leads it, or the
+    /// engine doesn't replicate it.
+    #[must_use]
+    pub fn leads(&self, unit: UnitId) -> bool {
+        let i = &self.inner;
+        match &i.cfg.leads {
+            Some(f) => f(unit),
+            None => !i.engine.is_replicated_unit(unit) || i.engine.leader_epoch(unit) != 0,
+        }
     }
 
     /// The storage `tenant`'s backups go to (whether or not they're on).
@@ -163,7 +206,7 @@ impl BackupService {
     /// # Errors
     /// Its location can't be opened.
     pub fn target(&self, tenant: u64) -> Result<Arc<dyn BackupTarget>> {
-        let p = self.policy(tenant);
+        let p = self.policy(tenant)?;
         let loc = if p.location.trim().is_empty() {
             self.inner.cfg.default_location.clone()
         } else {
@@ -179,7 +222,7 @@ impl BackupService {
     }
 
     fn enabled_target(&self, tenant: u64) -> Result<Option<Arc<dyn BackupTarget>>> {
-        if self.policy(tenant).enabled {
+        if self.policy(tenant)?.enabled {
             self.target(tenant).map(Some)
         } else {
             Ok(None)
@@ -196,6 +239,7 @@ impl BackupService {
             &i.engine,
             &|t| self.enabled_target(t),
             i.keys.as_ref(),
+            &|u| self.leads(u),
             force,
         )
     }
@@ -213,21 +257,100 @@ impl BackupService {
         let i = &self.inner;
         let target = self.target(tenant)?;
         // Hold the log from here on before the export, so the archive
-        // continues from the backup's index without a gap.
-        if self.policy(tenant).enabled && !i.engine.is_replicated() {
+        // continues from the backup's index without a gap (any replica
+        // holds its log until the archive's head passes it).
+        if self.policy(tenant)?.enabled {
             let unit = Engine::unit_of_tenant(tenant);
             i.archiver.hold(&i.engine, &|u| u == unit, &|_| false)?;
         }
         let key = i.keys.key_for(tenant)?;
         let rate = (i.cfg.rate_mb_per_sec)().saturating_mul(1 << 20);
-        backup::take(
+        let r = backup::take(
             &i.engine,
             target.as_ref(),
             &key,
             tenant,
             &i.cfg.work_dir,
             rate,
-        )
+        )?;
+        self.saw_backup(tenant, r.manifest.taken_ms);
+        Ok(r)
+    }
+
+    fn saw_backup(&self, tenant: u64, ms: u64) {
+        let mut n = lock(&self.inner.newest);
+        let e = n.entry(tenant).or_insert(Newest { ms, listed: true });
+        if !e.listed || e.ms < ms {
+            *e = Newest { ms, listed: true };
+        }
+    }
+
+    /// For the `BackupMissed` alert: the oldest "newest backup" (ms) among
+    /// the enabled tenants this node leads, a tenant without one counting
+    /// from when this node started leading it; `None` when it leads none.
+    /// Tenants it no longer leads drop out.
+    #[must_use]
+    pub fn oldest_backup_ms(&self) -> Option<u64> {
+        let led: std::collections::HashSet<u64> = self
+            .inner
+            .engine
+            .units()
+            .into_iter()
+            .map(|(u, _)| u)
+            .filter(|u| is_tenant_unit(*u) && self.leads(*u))
+            .map(|UnitId(t)| t)
+            .collect();
+        let mut n = lock(&self.inner.newest);
+        n.retain(|t, _| led.contains(t));
+        n.values().map(|x| x.ms).min()
+    }
+
+    /// Notes when this node starts leading each enabled tenant, and reads
+    /// the newest backup of up to `budget` tenants not listed yet (spread
+    /// over passes, so a node with many tenants lists a few at a time).
+    fn track(&self, now: u64, budget: usize) {
+        let led: Vec<u64> = self
+            .inner
+            .engine
+            .units()
+            .into_iter()
+            .map(|(u, _)| u)
+            .filter(|u| is_tenant_unit(*u) && self.leads(*u))
+            .map(|UnitId(t)| t)
+            .collect();
+        let mut listed = 0usize;
+        for t in led {
+            if self.inner.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let known = lock(&self.inner.newest).get(&t).copied();
+            if known.is_some_and(|k| k.listed) {
+                continue;
+            }
+            if !matches!(self.policy(t), Ok(p) if p.enabled) || !has_keys(&self.inner.engine, t) {
+                lock(&self.inner.newest).remove(&t);
+                continue;
+            }
+            if known.is_none() {
+                lock(&self.inner.newest).insert(
+                    t,
+                    Newest {
+                        ms: now,
+                        listed: false,
+                    },
+                );
+            }
+            if listed >= budget {
+                continue;
+            }
+            listed += 1;
+            if let Ok(Some(m)) = self.list(t).map(|l| l.last().cloned()) {
+                self.saw_backup(t, m.taken_ms);
+            } else if let Some(k) = lock(&self.inner.newest).get_mut(&t) {
+                // None stored yet: counted from the first sight.
+                k.listed = true;
+            }
+        }
     }
 
     /// The backups of `tenant`, oldest first.
@@ -272,7 +395,7 @@ impl BackupService {
             replace,
             &i.cfg.work_dir,
         )?;
-        if self.policy(into).enabled
+        if self.policy(into).is_ok_and(|p| p.enabled)
             && let Err(e) = self.backup_locked(into)
         {
             tracing::warn!(tenant = into, error = %e, "the restored tenant's first backup failed; the daily run retries");
@@ -315,7 +438,7 @@ impl BackupService {
     }
 
     fn retention_locked(&self, tenant: u64, now: u64) -> Result<RetentionReport> {
-        let p = self.policy(tenant);
+        let p = self.policy(tenant)?;
         let target = self.target(tenant)?;
         let key = self.inner.keys.key_for(tenant)?;
         retention::apply(
@@ -329,30 +452,60 @@ impl BackupService {
     }
 
     /// The daily run at `now`: after the daily hour, each enabled tenant
-    /// without a backup taken today gets one, then its retention. Returns
-    /// the tenants backed up.
+    /// this node leads without a backup taken today gets one, then its
+    /// retention; at any hour, a tenant whose archive got a gap here gets a
+    /// new backup at once. Returns the tenants backed up.
     pub fn daily(&self, now: u64) -> Vec<u64> {
         let day = now / DAY_MS;
         let hour = (now % DAY_MS) / 3_600_000;
-        if hour < (self.inner.cfg.daily_hour)() {
-            return Vec::new();
-        }
         let mut done = Vec::new();
+        // A gap in the archive: later moments need a new base.
+        for t in self.inner.archiver.take_rebase() {
+            if !self.leads(Engine::unit_of_tenant(t))
+                || !matches!(self.policy(t), Ok(p) if p.enabled)
+            {
+                continue;
+            }
+            let _g = lock(&self.inner.ops);
+            match self.backup_locked(t) {
+                Ok(_) => {
+                    tracing::info!(tenant = t, "backup taken after a gap in the archive");
+                    done.push(t);
+                }
+                Err(e) => {
+                    tracing::warn!(tenant = t, error = %e, "the backup after an archive gap failed; the daily run takes one");
+                }
+            }
+        }
+        self.track(now, 16);
+        if hour < (self.inner.cfg.daily_hour)() {
+            return done;
+        }
+        // Only the unit's leader: a leader change hands it over, and the
+        // new leader sees the day's backup in the shared location.
         let tenants: Vec<u64> = self
             .inner
             .engine
             .units()
             .into_iter()
             .map(|(u, _)| u)
-            .filter(|u| is_tenant_unit(*u))
+            .filter(|u| is_tenant_unit(*u) && self.leads(*u))
             .map(|UnitId(t)| t)
             .collect();
         for t in tenants {
             if self.inner.stop.load(Ordering::Relaxed) {
                 break;
             }
-            if lock(&self.inner.daily).get(&t) == Some(&day) || !self.policy(t).enabled {
+            if lock(&self.inner.daily).get(&t) == Some(&day) {
                 continue;
+            }
+            match self.policy(t) {
+                Ok(p) if p.enabled => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::debug!(tenant = t, error = %e, "daily backup: the tenant's settings aren't readable now; retrying next pass");
+                    continue;
+                }
             }
             // A tenant whose keys are all gone (deleted) needs no more
             // backups; the ones it has stay until removed.
@@ -361,9 +514,11 @@ impl BackupService {
                 continue;
             }
             let _g = lock(&self.inner.ops);
-            let taken_today = self
-                .list(t)
-                .map(|l| l.last().is_some_and(|m| m.taken_ms / DAY_MS == day));
+            let newest = self.list(t).map(|l| l.last().map(|m| m.taken_ms));
+            if let Ok(Some(ms)) = newest {
+                self.saw_backup(t, ms);
+            }
+            let taken_today = newest.map(|n| n.is_some_and(|ms| ms / DAY_MS == day));
             match taken_today {
                 Ok(true) => {}
                 Ok(false) => match self.backup_locked(t) {

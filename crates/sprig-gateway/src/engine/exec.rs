@@ -1095,15 +1095,22 @@ impl Engine {
                     continue;
                 }
                 let stored = match v {
-                    Some(Datum::Null) if !c.nullable && !a.env.strict && rows.len() > 1 => {
-                        // A multi-row INSERT outside strict mode stores the
-                        // type's own default for NULL in a NOT NULL column.
+                    Some(Datum::Null)
+                        if !c.nullable
+                            && (matches!(on_dup, OnDup::Ignore)
+                                || (!a.env.strict && rows.len() > 1)) =>
+                    {
+                        // NULL in a NOT NULL column: `INSERT IGNORE` (one
+                        // row or many), and a multi-row INSERT outside
+                        // strict mode, warn (1048) and store the type's own
+                        // default, as both servers do (SE772); a one-row
+                        // INSERT fails with 1048.
                         cx.conds.push(Condition {
                             level: Level::Warning,
                             code: 1048,
                             message: format!("Column '{}' cannot be null", c.name),
                         });
-                        c.implicit_default()
+                        null_default(c, a.env.mysql)
                     }
                     Some(v) => assign::store(&mut cx, c, v)?,
                     None => match &c.default {
@@ -2011,4 +2018,14 @@ async fn visit(
         }
     }
     Ok(())
+}
+
+/// What a NULL in a NOT NULL column stores where the servers accept it
+/// with a warning (1048): the type's own default, except that MySQL leaves
+/// an `ENUM` empty (its error value) where MariaDB takes the first member.
+fn null_default(c: &Column, mysql: bool) -> Datum {
+    if mysql && matches!(c.ty, ColType::Enum { .. }) {
+        return Datum::Enum(0);
+    }
+    c.implicit_default()
 }

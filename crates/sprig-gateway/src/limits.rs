@@ -33,10 +33,14 @@
 //!   charge succeeds only if all three have room; otherwise 39003.
 //!
 //! **As built.** The `limits.*` keys resolve for the session's tenant
-//! (tenant, its ancestors, dc, global) from the tenant's cached catalog
-//! settings, memoized per tenant until either the etcd snapshot or the
-//! tenant's settings snapshot changes; a tenant whose catalog isn't cached
-//! (and the limiter in tests) gets the dc and global values. The gateway
+//! (tenant, its ancestors, dc, global) from the tenant's catalog settings,
+//! memoized per tenant until either the etcd snapshot or the tenant's
+//! settings snapshot changes. A tenant whose catalog isn't cached here is
+//! loaded before its login attaches and before its statements are admitted
+//! (SE760); the last snapshot seen serves the synchronous checks in between,
+//! and a tenant never seen and not loadable is refused with 39301. Never
+//! the dc and global values in place of the tenant's: that would lift a
+//! tenant held below them. The gateway
 //! keys (`gateway.max_connections`, `gateway.memory_limit_mb`) stay at dc
 //! and global. There is no deficit round robin across tenants: with a
 //! separate cap per tenant there is no shared pool to divide, so each
@@ -213,6 +217,23 @@ impl Default for Limits {
 /// loading (`None`: not cached here).
 pub type TenantSettingsLookup = Arc<dyn Fn(TenantId) -> Option<Arc<TenantSettings>> + Send + Sync>;
 
+/// Loads a tenant's catalog into the cache and returns its settings
+/// snapshot (39301 when it can't be loaded).
+pub type TenantSettingsLoad = Arc<
+    dyn Fn(TenantId) -> futures::future::BoxFuture<'static, Result<Arc<TenantSettings>>>
+        + Send
+        + Sync,
+>;
+
+/// The tenants' settings for the tenant-scoped `limits.*` keys.
+#[derive(Clone)]
+pub struct TenantLimitSource {
+    /// What the cache holds now.
+    pub cached: TenantSettingsLookup,
+    /// A load on a miss.
+    pub load: TenantSettingsLoad,
+}
+
 /// Where the limits come from.
 #[derive(Clone)]
 pub enum LimitSource {
@@ -225,8 +246,8 @@ pub enum LimitSource {
         /// The DC.
         dc: DcId,
         /// The tenants' settings, for the tenant-scoped `limits.*` keys
-        /// (`None`: dc and global only).
-        tenants: Option<TenantSettingsLookup>,
+        /// (`None`: a gateway without tenant catalogs, dc and global only).
+        tenants: Option<TenantLimitSource>,
     },
 }
 
@@ -303,6 +324,10 @@ type TenantMemo = (sprig_settings::watch::Snapshot, Arc<TenantSettings>, Limits)
 
 /// Tenants whose limits are memoized at most; past it the memo starts over.
 const TENANT_MEMO_MAX: usize = 4096;
+
+/// Tenants whose last settings snapshot is kept at most; past it the oldest
+/// half goes (a tenant dropped is loaded again before its next admission).
+const KNOWN_MAX: usize = 16_384;
 
 struct Waiter {
     id: u64,
@@ -411,6 +436,10 @@ pub struct Limiter {
     memo: Mutex<Option<(sprig_settings::watch::Snapshot, Limits)>>,
     /// The same per tenant, for the tenant-scoped keys.
     tenant_memo: Mutex<HashMap<TenantId, TenantMemo>>,
+    /// Each tenant's settings snapshot last seen (from the cache or a
+    /// load), with when, for the synchronous checks while its catalog is
+    /// out of the cache (SE760).
+    known: Mutex<HashMap<TenantId, (Instant, Arc<TenantSettings>)>>,
     connections: AtomicUsize,
     memory: AtomicUsize,
     state: Mutex<State>,
@@ -558,12 +587,14 @@ impl SessionGate {
         let Some((gate, user)) = self.held.as_ref() else {
             return Err(SprigError::internal("admission: no counters"));
         };
-        self.limiter.refresh_limits(
-            self.tenant,
-            gate,
-            sprig_common::time::poll::now(),
-            LIMITS_RECHECK,
-        );
+        self.limiter
+            .refresh_limits(
+                self.tenant,
+                gate,
+                sprig_common::time::poll::now(),
+                LIMITS_RECHECK,
+            )
+            .await?;
         self.limiter.admit_on(self.tenant, gate, user, high).await?;
         Ok(Admitted {
             limiter: &self.limiter,
@@ -645,6 +676,7 @@ impl Limiter {
             source,
             memo: Mutex::new(None),
             tenant_memo: Mutex::new(HashMap::new()),
+            known: Mutex::new(HashMap::new()),
             connections: AtomicUsize::new(0),
             memory: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
@@ -680,23 +712,73 @@ impl Limiter {
         l
     }
 
-    /// The limits in force now for `tenant`: its tenant-scoped values when
-    /// its catalog is cached here, else [`limits`](Self::limits).
-    #[must_use]
-    pub fn limits_for(&self, tenant: Key) -> Limits {
+    /// `t`'s settings snapshot: the cache's now, else the last one seen.
+    fn tenant_settings(&self, src: &TenantLimitSource, t: TenantId) -> Option<Arc<TenantSettings>> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ts) = (src.cached)(t) {
+            remember(&mut known, t, &ts);
+            return Some(ts);
+        }
+        known.get(&t).map(|(_, ts)| Arc::clone(ts))
+    }
+
+    /// Loads `tenant`'s catalog when this gateway doesn't cache it, so its
+    /// tenant-scoped limits are its own (SE760). Nothing to do without a
+    /// tenant or on a gateway without tenant catalogs.
+    ///
+    /// # Errors
+    /// 39301 when the catalog isn't cached and can't be loaded.
+    pub async fn ensure(&self, tenant: Key) -> Result<()> {
+        let (
+            LimitSource::Live {
+                tenants: Some(src), ..
+            },
+            Some(t),
+        ) = (&self.source, tenant)
+        else {
+            return Ok(());
+        };
+        if let Some(ts) = (src.cached)(t) {
+            remember(
+                &mut self.known.lock().unwrap_or_else(PoisonError::into_inner),
+                t,
+                &ts,
+            );
+            return Ok(());
+        }
+        let ts = (src.load)(t).await?;
+        remember(
+            &mut self.known.lock().unwrap_or_else(PoisonError::into_inner),
+            t,
+            &ts,
+        );
+        Ok(())
+    }
+
+    /// The limits in force now for `tenant`: its tenant-scoped values from
+    /// its catalog settings ([`Self::ensure`] loads them), else
+    /// [`limits`](Self::limits) without a tenant or tenant catalogs.
+    ///
+    /// # Errors
+    /// 39301 for a tenant whose settings this gateway has never seen (not
+    /// cached, and not loaded by [`Self::ensure`]).
+    pub fn limits_for(&self, tenant: Key) -> Result<Limits> {
         let (
             LimitSource::Live {
                 live,
-                tenants: Some(lookup),
+                tenants: Some(src),
                 ..
             },
             Some(t),
         ) = (&self.source, tenant)
         else {
-            return self.limits();
+            return Ok(self.limits());
         };
-        let Some(ts) = lookup(t) else {
-            return self.limits();
+        let Some(ts) = self.tenant_settings(src, t) else {
+            return Err(crate::tenant::settings_unavailable(&format!(
+                "tenant {} isn't loaded here",
+                t.0
+            )));
         };
         let snap = live.snapshot();
         let mut memo = self
@@ -707,14 +789,14 @@ impl Limiter {
             && Arc::ptr_eq(s, &snap)
             && Arc::ptr_eq(m, &ts)
         {
-            return *l;
+            return Ok(*l);
         }
         let l = self.source.current_for(&snap, &ts);
         if memo.len() >= TENANT_MEMO_MAX && !memo.contains_key(&t) {
             memo.clear();
         }
         memo.insert(t, (snap, ts, l));
-        l
+        Ok(l)
     }
 
     /// Client connections now.
@@ -735,12 +817,15 @@ impl Limiter {
         Some(ConnPermit(Arc::clone(self)))
     }
 
-    /// Attaches a logged-in session to its tenant.
+    /// Attaches a logged-in session to its tenant, loading the tenant's
+    /// catalog first when it isn't cached here.
     ///
     /// # Errors
-    /// 39001 at `limits.tenant_connections`.
-    pub fn attach(self: &Arc<Self>, tenant: Key) -> Result<Attached> {
-        let max = self.limits_for(tenant).tenant_connections;
+    /// 39001 at `limits.tenant_connections`; 39301 when the tenant's
+    /// catalog can't be loaded.
+    pub async fn attach(self: &Arc<Self>, tenant: Key) -> Result<Attached> {
+        self.ensure(tenant).await?;
+        let max = self.limits_for(tenant)?.tenant_connections;
         let mut st = self.lock();
         let t = st.tenants.entry(tenant).or_default();
         if t.conns >= max {
@@ -789,7 +874,8 @@ impl Limiter {
             let t = st.tenants.entry(tenant).or_default();
             (Arc::clone(&t.gate), t.user(user))
         };
-        self.refresh_limits(tenant, &gate, Instant::now(), Duration::ZERO);
+        self.refresh_limits(tenant, &gate, Instant::now(), Duration::ZERO)
+            .await?;
         self.admit_on(tenant, &gate, &user, high).await?;
         Ok(ActivePermit {
             limiter: Arc::clone(self),
@@ -811,17 +897,28 @@ impl Limiter {
     }
 
     /// Resolves `tenant`'s statement limits into `gate` when they are
-    /// older than `max_age` at `now`.
-    fn refresh_limits(&self, tenant: Key, gate: &Gate, now: Instant, max_age: Duration) {
+    /// older than `max_age` at `now`, loading the tenant's catalog when it
+    /// isn't cached here.
+    ///
+    /// # Errors
+    /// 39301 when the tenant's catalog can't be loaded.
+    async fn refresh_limits(
+        &self,
+        tenant: Key,
+        gate: &Gate,
+        now: Instant,
+        max_age: Duration,
+    ) -> Result<()> {
         let now_us = u64::try_from(now.saturating_duration_since(self.epoch).as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
         let at = gate.resolved_us.load(Ordering::Relaxed);
         let max_us = u64::try_from(max_age.as_micros()).unwrap_or(u64::MAX);
         if at != 0 && max_us > 0 && now_us.saturating_sub(at) < max_us {
-            return;
+            return Ok(());
         }
-        let l = self.limits_for(tenant);
+        self.ensure(tenant).await?;
+        let l = self.limits_for(tenant)?;
         gate.tenant_limit.store(l.tenant_active, Ordering::Relaxed);
         gate.user_limit.store(l.user_active, Ordering::Relaxed);
         gate.queue_timeout_ms.store(
@@ -829,6 +926,7 @@ impl Limiter {
             Ordering::Relaxed,
         );
         gate.resolved_us.store(now_us, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Counts one statement in on `gate` and `user`, queueing when a limit
@@ -953,7 +1051,7 @@ impl Limiter {
     }
 
     fn take(&self, tenant: Key, user: &str, bytes: usize) -> Result<()> {
-        let l = self.limits_for(tenant);
+        let l = self.limits_for(tenant)?;
         let full = |what: &str| {
             SprigError::new(
                 SprigCode::MemoryLimit,
@@ -989,6 +1087,22 @@ impl Limiter {
     pub fn memory(&self) -> usize {
         self.memory.load(Ordering::SeqCst)
     }
+}
+
+/// Records `ts` as `t`'s settings last seen, dropping the oldest half when
+/// [`KNOWN_MAX`] tenants are kept.
+fn remember(
+    known: &mut HashMap<TenantId, (Instant, Arc<TenantSettings>)>,
+    t: TenantId,
+    ts: &Arc<TenantSettings>,
+) {
+    if known.len() >= KNOWN_MAX && !known.contains_key(&t) {
+        let mut ages: Vec<Instant> = known.values().map(|(at, _)| *at).collect();
+        ages.sort_unstable();
+        let cut = ages[ages.len() / 2];
+        known.retain(|_, (at, _)| *at > cut);
+    }
+    known.insert(t, (Instant::now(), Arc::clone(ts)));
 }
 
 /// Whether a request skips admission: it ends a transaction or answers

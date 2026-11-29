@@ -102,6 +102,7 @@ struct Text {
     searches: Mutex<usize>,
     pages: Mutex<Vec<usize>>,
     composite: bool,
+    n: i64,
 }
 
 /// Row `i`'s primary key: `(id)`, or `(cat, id)` for the composite table.
@@ -148,7 +149,7 @@ impl FullText for Text {
     fn hits(&self, _spec: &FtSpec, query: &[u8]) -> Result<Option<(String, Vec<Vec<Value>>)>> {
         *self.searches.lock().unwrap() += 1;
         let q = std::str::from_utf8(query).unwrap();
-        let mut all: Vec<(f64, i64)> = (0..N)
+        let mut all: Vec<(f64, i64)> = (0..self.n)
             .map(|i| (tscore(i, q), i))
             .filter(|x| x.0 > 0.0)
             .collect();
@@ -165,12 +166,15 @@ impl FullText for Text {
 }
 
 /// The vector stand-in: exact nearest over every row (or nothing, when
-/// `none`), counting each call's `want`.
+/// `none`; half of what was asked and "no more", when `short`), counting
+/// each call's `want`.
 #[derive(Debug, Default)]
 struct Vecs {
     asked: Mutex<Vec<usize>>,
     none: bool,
+    short: bool,
     composite: bool,
+    n: i64,
 }
 
 impl VectorIndexes for Vecs {
@@ -185,13 +189,18 @@ impl VectorIndexes for Vecs {
             return Ok(None);
         }
         self.asked.lock().unwrap().push(want);
-        let mut all: Vec<(f64, i64)> = (0..N)
+        let mut all: Vec<(f64, i64)> = (0..self.n)
             .map(|i| (dist(spec.metric, q, &vec_of(i)), i))
             .collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (want, more) = if self.short {
+            (want / 2, false)
+        } else {
+            (want, want < all.len())
+        };
         Ok(Some(VecHits {
             index: "vi".into(),
-            more: want < all.len(),
+            more,
             keys: all
                 .into_iter()
                 .take(want)
@@ -205,11 +214,15 @@ struct Store {
     mem: MemDb,
     def: TableDef,
     pending: bool,
+    locks: bool,
 }
 
 impl Storage for Store {
     fn pending_writes(&self) -> bool {
         self.pending
+    }
+    fn locks_rows(&self, _t: &TableDef) -> bool {
+        self.locks
     }
     fn table_rows(&self, _t: &TableDef) -> u64 {
         self.mem.table_rows(&self.def)
@@ -237,7 +250,7 @@ impl Storage for Store {
     }
 }
 
-fn table(composite: bool) -> (MemDb, TableDef) {
+fn table(composite: bool, n: i64) -> (MemDb, TableDef) {
     let def = TableDef {
         schema: "d".into(),
         name: "t".into(),
@@ -271,7 +284,7 @@ fn table(composite: bool) -> (MemDb, TableDef) {
     };
     let mut db = MemDb::new("d");
     db.create_table(def.clone());
-    for i in 0..N {
+    for i in 0..n {
         db.insert(
             "t",
             vec![
@@ -294,30 +307,61 @@ struct Run {
     pages: Vec<usize>,
 }
 
-fn try_run(sql: &str, pending: bool, none: bool) -> std::result::Result<Run, SqlError> {
-    try_run_with(sql, pending, none, false)
-}
-
-fn try_run_with(
-    sql: &str,
+/// How a run's storage and indexes behave.
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent switches of the stand-ins
+struct Cfg {
     pending: bool,
     none: bool,
+    short: bool,
     composite: bool,
-) -> std::result::Result<Run, SqlError> {
-    let (mem, def) = table(composite);
-    let (cat, _) = table(composite);
-    let store: Arc<dyn Storage> = Arc::new(Store { mem, def, pending });
+    locks: bool,
+    n: i64,
+}
+
+const CFG: Cfg = Cfg {
+    pending: false,
+    none: false,
+    short: false,
+    composite: false,
+    locks: false,
+    n: N,
+};
+
+fn try_run(sql: &str, pending: bool, none: bool) -> std::result::Result<Run, SqlError> {
+    try_run_with(
+        sql,
+        Cfg {
+            pending,
+            none,
+            ..CFG
+        },
+    )
+}
+
+fn try_run_with(sql: &str, cfg: Cfg) -> std::result::Result<Run, SqlError> {
+    let (mem, def) = table(cfg.composite, cfg.n);
+    let (cat, _) = table(cfg.composite, cfg.n);
+    let store: Arc<dyn Storage> = Arc::new(Store {
+        mem,
+        def,
+        pending: cfg.pending,
+        locks: cfg.locks,
+    });
     let vecs = Arc::new(Vecs {
         asked: Mutex::new(Vec::new()),
-        none,
-        composite,
+        none: cfg.none,
+        short: cfg.short,
+        composite: cfg.composite,
+        n: cfg.n,
     });
     let mut session = Session::new(Persona::MariaDb);
     session.info.vectors = Some(Arc::clone(&vecs) as Arc<dyn VectorIndexes>);
     let text = Arc::new(Text {
         searches: Mutex::new(0),
         pages: Mutex::new(Vec::new()),
-        composite,
+        composite: cfg.composite,
+        n: cfg.n,
     });
     session.info.fulltext = Some(Arc::clone(&text) as Arc<dyn FullText>);
     let stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
@@ -386,7 +430,7 @@ fn reference(
     keep: impl Fn(i64) -> bool,
     o: Opts,
 ) -> Vec<(i64, f64)> {
-    reference_k(q, qv, metric, keep, o, false)
+    reference_k(q, qv, metric, keep, o, false, N)
 }
 
 fn reference_k(
@@ -396,16 +440,17 @@ fn reference_k(
     keep: impl Fn(i64) -> bool,
     o: Opts,
     composite: bool,
+    n: i64,
 ) -> Vec<(i64, f64)> {
     let ko = |i: i64| kord(i, composite);
-    let mut text: Vec<(f64, i64)> = (0..N)
+    let mut text: Vec<(f64, i64)> = (0..n)
         .filter(|i| keep(*i))
         .map(|i| (tscore(i, q), i))
         .filter(|x| x.0 > 0.0)
         .collect();
     text.sort_by(|a, b| b.0.total_cmp(&a.0).then(ko(a.1).cmp(&ko(b.1))));
     text.truncate(o.c);
-    let mut vecs: Vec<(f64, i64)> = (0..N)
+    let mut vecs: Vec<(f64, i64)> = (0..n)
         .filter(|i| keep(*i))
         .map(|i| (dist(metric, qv, &vec_of(i)), i))
         .collect();
@@ -479,8 +524,8 @@ fn rrf_matches_the_reference() {
             "{f}: {:?}",
             r.pages
         );
-        // Only the first LIMIT fused rows are read.
-        assert_eq!(r.explain[0], "range:PRIMARY:10", "{:?}", r.explain);
+        // Only the first LIMIT fused rows are read, by their keys.
+        assert_eq!(r.explain[0], "index:PRIMARY:10", "{:?}", r.explain);
     }
     // The call itself in ORDER BY, OFFSET counted, and a larger LIMIT
     // raises the candidates.
@@ -611,6 +656,9 @@ fn other_shapes_are_refused() {
         format!("SELECT id, {h} FROM t LIMIT 5"),
         format!("SELECT id FROM t WHERE {h} > 0 ORDER BY {h} DESC LIMIT 5"),
         format!("SELECT id FROM t WHERE RAND() < 2 ORDER BY {h} DESC LIMIT 5"),
+        // Other sort keys would break ties otherwise than the lists cut them.
+        format!("SELECT id FROM t ORDER BY {h} DESC, cat LIMIT 5"),
+        format!("SELECT id FROM t ORDER BY {h} DESC, id DESC LIMIT 5"),
         format!("SELECT cat, MAX({h}) FROM t GROUP BY cat ORDER BY 2 DESC LIMIT 5"),
         format!(
             "SELECT t.id FROM t JOIN t AS u ON u.id = t.id ORDER BY SPRIG_HYBRID(MATCH(t.body) \
@@ -672,12 +720,95 @@ fn a_composite_key_orders_ties_and_reads_its_rows() {
                 "SELECT id, SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, \
                  {lit}){opt}) AS s FROM t WHERE cat < 6 ORDER BY s DESC LIMIT 25"
             ),
-            false,
-            false,
-            true,
+            Cfg {
+                composite: true,
+                ..CFG
+            },
         )
         .unwrap();
-        let want = reference_k(Q, &q, VecMetric::Euclidean, |i| i % 10 < 6, o, true);
+        let want = reference_k(Q, &q, VecMetric::Euclidean, |i| i % 10 < 6, o, true, N);
         same(&r.rows, &want[..25], opt);
     }
+}
+
+#[test]
+fn a_locking_read_is_refused() {
+    let (_, lit) = qv();
+    let e = try_run_with(
+        &format!(
+            "SELECT id FROM t ORDER BY SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), \
+             VEC_DISTANCE_EUCLIDEAN(v, {lit})) DESC LIMIT 5"
+        ),
+        Cfg { locks: true, ..CFG },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e.code, 1235, "{e:?}");
+}
+
+#[test]
+fn a_short_graph_answer_reads_every_row() {
+    let (q, lit) = qv();
+    let r = try_run_with(
+        &format!(
+            "SELECT id, SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, \
+             {lit})) AS s FROM t ORDER BY s DESC LIMIT 10"
+        ),
+        Cfg { short: true, ..CFG },
+    )
+    .unwrap();
+    // The graph gave 50 of 100 and "no more": never the whole list.
+    assert_eq!(r.asked, vec![100]);
+    let want = reference(Q, &q, VecMetric::Euclidean, |_| true, RRF);
+    same(&r.rows, &want[..10], "short graph");
+}
+
+#[test]
+fn an_impossible_where_ranks_nothing() {
+    let (_, lit) = qv();
+    let r = run(&format!(
+        "SELECT id, SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, {lit})) \
+         AS s FROM t WHERE 1 = 0 ORDER BY s DESC LIMIT 10"
+    ));
+    assert!(r.rows.is_empty());
+    assert!(
+        r.asked.is_empty() && r.pages.is_empty(),
+        "{:?} {:?}",
+        r.asked,
+        r.pages
+    );
+}
+
+/// LIMIT 10,000 on a two-column key: the fused rows are read by their keys
+/// and scored by a lookup (no 10,000-deep condition or CASE).
+#[test]
+fn ten_thousand_rows_on_a_composite_key() {
+    let n = 12_000;
+    let (q, lit) = qv();
+    let t0 = std::time::Instant::now();
+    let r = try_run_with(
+        &format!(
+            "SELECT id, SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, \
+             {lit})) AS s FROM t ORDER BY s DESC LIMIT 10000"
+        ),
+        Cfg {
+            composite: true,
+            n,
+            ..CFG
+        },
+    )
+    .unwrap();
+    let took = t0.elapsed();
+    let want = reference_k(
+        Q,
+        &q,
+        VecMetric::Euclidean,
+        |_| true,
+        Opts { c: 10_000, ..RRF },
+        true,
+        n,
+    );
+    same(&r.rows, &want[..10_000], "LIMIT 10000");
+    assert_eq!(r.explain[0], "index:PRIMARY:10000", "{:?}", r.explain);
+    eprintln!("LIMIT 10000 on 12,000 rows, composite key: {took:?}");
 }

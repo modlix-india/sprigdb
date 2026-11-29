@@ -686,15 +686,27 @@ impl BalancerLoop {
         Some(total)
     }
 
-    /// Writes this DC's `dc-load` record from the last fleet view, when
-    /// due (for least-busy placement).
+    /// Writes this DC's `dc-load` record from the last fleet view and its
+    /// active engine nodes, when due (for least-busy placement). An
+    /// engine-only DC (no fleet view, no cluster) publishes too, so it
+    /// takes new tenants (SE764).
     async fn publish_dc_load(&self, global: &Arc<dyn sprig_meta::MetaStore>) {
         let view = self.inner.lock().await.last_view.clone();
-        let Some(view) = view else {
+        let engine_nodes = match sprig_catalog::units::nodes(&*self.dc_store).await {
+            Ok(ns) => {
+                u32::try_from(ns.iter().filter(|n| n.state == "active").count()).unwrap_or(u32::MAX)
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "dc-load: engine nodes not listed");
+                0
+            }
+        };
+        let Some(view) = view.or_else(|| (engine_nodes > 0).then(FleetView::default)) else {
             return;
         };
         let now = secs(&*self.clock).saturating_mul(1000);
-        if let Err(e) = crate::least_busy::publish(global, &self.dc, &view, now).await {
+        if let Err(e) = crate::least_busy::publish(global, &self.dc, &view, engine_nodes, now).await
+        {
             tracing::warn!(error = %e, "dc-load not written");
         }
     }

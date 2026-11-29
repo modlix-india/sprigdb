@@ -298,8 +298,16 @@ pub trait QueueBackend: Send + Sync + 'static {
     /// database's scope); `None` keeps the listener's
     /// [`Config::max_message_bytes`](crate::server::Config). Read once,
     /// after [`open_vhost`](Self::open_vhost).
-    async fn max_message_bytes(&self, _principal: &Principal, _vhost: &str) -> Option<u64> {
-        None
+    ///
+    /// # Errors
+    /// The backend's own limit applies but can't be read now (the
+    /// connection is refused rather than given the listener's limit).
+    async fn max_message_bytes(
+        &self,
+        _principal: &Principal,
+        _vhost: &str,
+    ) -> Result<Option<u64>, MqError> {
+        Ok(None)
     }
 
     /// The 0-9-1 listener (`host:port`) of the gateway that serves

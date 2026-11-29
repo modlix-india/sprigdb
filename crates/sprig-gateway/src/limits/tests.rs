@@ -70,8 +70,8 @@ async fn users_have_their_own_limit_and_transactions_go_first() {
     );
 }
 
-#[test]
-fn connections_are_capped_per_gateway_and_tenant() {
+#[tokio::test]
+async fn connections_are_capped_per_gateway_and_tenant() {
     let l = limiter(|l| {
         l.max_connections = 2;
         l.tenant_connections = 1;
@@ -81,13 +81,13 @@ fn connections_are_capped_per_gateway_and_tenant() {
     assert!(l.try_connection().is_none());
     drop(a);
     assert!(l.try_connection().is_some());
-    let s = l.attach(T).unwrap();
+    let s = l.attach(T).await.unwrap();
     assert_eq!(
-        l.attach(T).unwrap_err().code(),
+        l.attach(T).await.unwrap_err().code(),
         Some(SprigCode::TenantConnectionLimit)
     );
     drop(s);
-    let _s = l.attach(T).unwrap();
+    let _s = l.attach(T).await.unwrap();
 }
 
 #[test]
@@ -180,31 +180,134 @@ async fn tenant_scoped_limits_apply_per_tenant() {
         let current = Arc::clone(&current);
         Arc::new(move |t| (t == TenantId(7)).then(|| Arc::clone(&current.lock().unwrap())))
     };
+    // Tenant 8 isn't cached: its load gives its own (empty) settings.
+    let load: TenantSettingsLoad = Arc::new(move |t| {
+        futures::FutureExt::boxed(async move {
+            Ok(Arc::new(TenantSettings::builder(registry, t, 1).build()))
+        })
+    });
     let l = Limiter::new(LimitSource::Live {
         live,
         dc,
-        tenants: Some(lookup),
+        tenants: Some(TenantLimitSource {
+            cached: lookup,
+            load,
+        }),
     });
-    let mine = l.limits_for(T);
+    let mine = l.limits_for(T).unwrap();
     assert_eq!(mine.tenant_connections, 1);
     assert_eq!(mine.queue_timeout, Duration::from_millis(10));
     assert_eq!(mine.max_connections, us(MAX_CONNECTIONS.default));
-    let other = l.limits_for(Some(TenantId(8)));
-    assert_eq!(other.tenant_connections, us(TENANT_CONNECTIONS.default));
-    assert_eq!(l.limits_for(None), l.limits());
-    // Admission uses the tenant's value.
-    let s = l.attach(T).unwrap();
+    // Never seen and not loaded yet: refused, not the dc/global values.
     assert_eq!(
-        l.attach(T).unwrap_err().code(),
+        l.limits_for(Some(TenantId(8))).unwrap_err().code(),
+        Some(SprigCode::AuthUnavailable)
+    );
+    l.ensure(Some(TenantId(8))).await.unwrap();
+    let other = l.limits_for(Some(TenantId(8))).unwrap();
+    assert_eq!(other.tenant_connections, us(TENANT_CONNECTIONS.default));
+    assert_eq!(l.limits_for(None).unwrap(), l.limits());
+    // Admission uses the tenant's value.
+    let s = l.attach(T).await.unwrap();
+    assert_eq!(
+        l.attach(T).await.unwrap_err().code(),
         Some(SprigCode::TenantConnectionLimit)
     );
-    let _o = l.attach(Some(TenantId(8))).unwrap();
-    let _o2 = l.attach(Some(TenantId(8))).unwrap();
+    let _o = l.attach(Some(TenantId(8))).await.unwrap();
+    let _o2 = l.attach(Some(TenantId(8))).await.unwrap();
     // A changed tenant snapshot applies at once (the memo follows it).
     *current.lock().unwrap() = with(2, 2);
-    assert_eq!(l.limits_for(T).tenant_connections, 2);
-    let _s2 = l.attach(T).unwrap();
+    assert_eq!(l.limits_for(T).unwrap().tenant_connections, 2);
+    let _s2 = l.attach(T).await.unwrap();
     drop(s);
+}
+
+/// SE760: a tenant whose catalog drops out of this gateway's cache keeps
+/// its own `limits.*`: its login loads the catalog (or is refused with
+/// 39301), never the dc/global values that would lift its caps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emptied_cache_slot_never_lifts_a_tenants_limits() {
+    use std::sync::atomic::AtomicBool;
+
+    use sprig_meta::MemStore;
+    use sprig_meta::conformance::unique_tier;
+    use sprig_settings::{Entry, Registry, SettingsStores, TenantScope, Value};
+
+    let registry: &'static Registry = Registry::global().unwrap();
+    let dc_store = MemStore::new(unique_tier());
+    let global = dc_store.with_tier(unique_tier());
+    let stores = SettingsStores::new(Arc::new(global), Arc::new(dc_store)).unwrap();
+    let dc = stores.dc_id().clone();
+    let live = LiveSettings::start(registry, stores).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), live.ready())
+        .await
+        .unwrap();
+    // The tenant holds itself to one connection (the global default is far
+    // higher).
+    let mine = {
+        let mut b = TenantSettings::builder(registry, TenantId(7), 1);
+        b.put(
+            TenantScope::Tenant,
+            TENANT_CONNECTIONS.key,
+            Entry {
+                value: Some(Value::Int(1)),
+                bounds: None,
+            },
+        );
+        Arc::new(b.build())
+    };
+    let cached = Arc::new(AtomicBool::new(false));
+    let loadable = Arc::new(AtomicBool::new(false));
+    let lookup: TenantSettingsLookup = {
+        let (cached, mine) = (Arc::clone(&cached), Arc::clone(&mine));
+        Arc::new(move |_| cached.load(Ordering::SeqCst).then(|| Arc::clone(&mine)))
+    };
+    let load: TenantSettingsLoad = {
+        let (loadable, mine) = (Arc::clone(&loadable), Arc::clone(&mine));
+        Arc::new(move |_| {
+            let ok = loadable.load(Ordering::SeqCst).then(|| Arc::clone(&mine));
+            futures::FutureExt::boxed(async move {
+                ok.ok_or_else(|| crate::tenant::settings_unavailable(&"directory down"))
+            })
+        })
+    };
+    let l = Limiter::new(LimitSource::Live {
+        live,
+        dc,
+        tenants: Some(TenantLimitSource {
+            cached: lookup,
+            load,
+        }),
+    });
+    // The slot is empty and the catalog can't be loaded: refused (before,
+    // the global 1000 applied).
+    let e = l.attach(T).await.unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::AuthUnavailable), "{e}");
+    let e = l.admit(T, "u1", false).await.unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::AuthUnavailable), "{e}");
+    assert_eq!(
+        l.charge(T, "u1").grow(1).unwrap_err().code(),
+        Some(SprigCode::AuthUnavailable)
+    );
+    // Loadable: the login loads it and gets the tenant's own cap.
+    loadable.store(true, Ordering::SeqCst);
+    let first = l.attach(T).await.unwrap();
+    assert_eq!(
+        l.attach(T).await.unwrap_err().code(),
+        Some(SprigCode::TenantConnectionLimit)
+    );
+    // Cached, then emptied again while the directory is down: the last
+    // snapshot seen still holds the tenant to its cap.
+    cached.store(true, Ordering::SeqCst);
+    assert_eq!(l.limits_for(T).unwrap().tenant_connections, 1);
+    cached.store(false, Ordering::SeqCst);
+    loadable.store(false, Ordering::SeqCst);
+    assert_eq!(l.limits_for(T).unwrap().tenant_connections, 1);
+    assert_eq!(
+        l.attach(T).await.unwrap_err().code(),
+        Some(SprigCode::AuthUnavailable)
+    );
+    drop(first);
 }
 
 /// Sessions count their statements in and out without the limiter's lock;
@@ -322,10 +425,14 @@ async fn a_session_follows_a_changed_limit_within_the_recheck() {
     assert_eq!(gate.tenant_limit.load(Ordering::Relaxed), 2);
     // Within the recheck the session keeps what it resolved.
     let fresh = Instant::now();
-    l.refresh_limits(T, &gate, fresh, LIMITS_RECHECK);
+    l.refresh_limits(T, &gate, fresh, LIMITS_RECHECK)
+        .await
+        .unwrap();
     assert_eq!(gate.tenant_limit.load(Ordering::Relaxed), 2);
     // Past it, the limits in force are read again.
     gate.tenant_limit.store(99, Ordering::Relaxed);
-    l.refresh_limits(T, &gate, fresh + LIMITS_RECHECK, LIMITS_RECHECK);
+    l.refresh_limits(T, &gate, fresh + LIMITS_RECHECK, LIMITS_RECHECK)
+        .await
+        .unwrap();
     assert_eq!(gate.tenant_limit.load(Ordering::Relaxed), 2);
 }

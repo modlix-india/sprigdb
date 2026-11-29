@@ -90,6 +90,7 @@ fn twenty_random_moments_equal_the_history() {
         close_after: std::time::Duration::from_millis(1),
         segment_bytes: 64 << 10,
         segment_entries: 97,
+        ..ArchiveConfig::default()
     };
     let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -190,9 +191,11 @@ fn a_disabled_tenant_is_not_archived_or_held() {
     let d = Dir::new("off");
     let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
     let mut cfg = backup_cfg(&d);
-    cfg.policy = Arc::new(|t| Policy {
-        enabled: t != 8,
-        ..Policy::default()
+    cfg.policy = Arc::new(|t| {
+        Ok(Policy {
+            enabled: t != 8,
+            ..Policy::default()
+        })
     });
     let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
     commit(
@@ -324,9 +327,11 @@ fn a_storage_error_keeps_the_floor() {
     let d = Dir::new("floor");
     let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
     let mut cfg = backup_cfg(&d);
-    cfg.policy = Arc::new(|_| Policy {
-        location: "relative/not-allowed".into(),
-        ..Policy::default()
+    cfg.policy = Arc::new(|_| {
+        Ok(Policy {
+            location: "relative/not-allowed".into(),
+            ..Policy::default()
+        })
     });
     let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
     commit(&e, &[(key(7, 1), Some("a".into()))]);

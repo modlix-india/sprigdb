@@ -1189,16 +1189,42 @@ impl PassSession {
                 counters.insert(td.object.0, n);
             }
         }
-        // Row counts when the query reads them (`TABLE_ROWS`, `SHOW TABLE
-        // STATUS`): each table counted up to a bound, as an estimate.
+        // Rows and sizes when the query reads them (`TABLE_ROWS`,
+        // `DATA_LENGTH`, `SHOW TABLE STATUS`): the store's estimates and the
+        // planner statistics, as the servers' own figures are estimates;
+        // no table is counted (SE768).
         let lower = text.to_ascii_lowercase();
         let mut rows = std::collections::HashMap::new();
-        if lower.contains("table_rows") || lower.contains("avg_row_length") {
-            for p in eng.tables.values() {
-                if let Ok(td) = p.as_ref().as_ref()
-                    && let Ok(n) = e.row_count(ts.tenant.0, td, ROW_COUNT_BOUND).await
-                {
-                    rows.insert(td.object.0, n);
+        let mut bytes = std::collections::HashMap::new();
+        if [
+            "table_rows",
+            "avg_row_length",
+            "data_length",
+            "index_length",
+        ]
+        .iter()
+        .any(|c| lower.contains(c))
+        {
+            let objects: Vec<u32> = eng
+                .tables
+                .values()
+                .filter_map(|p| {
+                    p.as_ref()
+                        .as_ref()
+                        .ok()
+                        .and_then(|td| u32::try_from(td.object.0).ok())
+                })
+                .collect();
+            let tenant = ts.tenant.0;
+            if let Ok(node) = crate::node_engine::engine()
+                && let Ok(sizes) = tokio::task::spawn_blocking(move || {
+                    crate::engine::sizes::table_sizes(&node, tenant, &objects)
+                })
+                .await
+            {
+                for t in sizes {
+                    rows.insert(u64::from(t.object), t.rows);
+                    bytes.insert(u64::from(t.object), (t.data_bytes, t.index_bytes));
                 }
             }
         }
@@ -1228,6 +1254,7 @@ impl PassSession {
             tenant: ts.tenant.0,
             counters: &counters,
             rows: &rows,
+            bytes: &bytes,
             part_rows: &part_rows,
             logic: &logic,
             show_auto_indexes: show_auto_indexes(ts, self.persona),
@@ -1241,9 +1268,9 @@ impl PassSession {
     }
 }
 
-/// The most rows `information_schema.TABLES` counts in one table for
-/// `TABLE_ROWS`; a larger table shows about this many (an estimate, as the
-/// servers' own figure is).
+/// The most rows `information_schema.PARTITIONS` counts in one partition
+/// for `TABLE_ROWS`; a larger one shows about this many (an estimate, as
+/// the servers' own figure is).
 const ROW_COUNT_BOUND: u64 = 100_000;
 
 /// `secs` since the Unix epoch as `YYYY-MM-DD hh:mm:ss` (UTC).

@@ -60,8 +60,12 @@ impl QueueBackend for Limited {
         self.0.open_vhost(principal, vhost, conn, events).await
     }
 
-    async fn max_message_bytes(&self, _principal: &Principal, vhost: &str) -> Option<u64> {
-        (vhost == "other").then_some(100)
+    async fn max_message_bytes(
+        &self,
+        _principal: &Principal,
+        vhost: &str,
+    ) -> Result<Option<u64>, sprig_proto_amqp::error::MqError> {
+        Ok((vhost == "other").then_some(100))
     }
 }
 

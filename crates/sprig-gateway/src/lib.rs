@@ -382,6 +382,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     )?;
     if let Some(t) = &tenants {
         let _ = t.peers.set(Arc::clone(&peers));
+        // Tenants' `backup.*` keys come from their catalogs (SE760).
+        backup::set_tenants(t);
     }
     let mut executor = exec::PassThrough::new(
         Arc::clone(&backends),
@@ -423,7 +425,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     // executor.
     // Admission in front of everything, so a statement waiting for a slot
     // holds no backend connection.
-    // The `limits.*` keys per tenant, from its cached catalog.
+    // The `limits.*` keys per tenant, from its catalog: cached, else
+    // loaded (SE760).
     let limiter = limits::Limiter::new(limits::LimitSource::Live {
         live: live.clone(),
         dc: dc.clone(),
@@ -431,11 +434,23 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
             let cache = t.cache.clone();
             let lookup: limits::TenantSettingsLookup =
                 Arc::new(move |id| cache.cached(id).map(|c| Arc::clone(&c.settings)));
+            let svc = Arc::clone(t);
+            let load: limits::TenantSettingsLoad = Arc::new(move |id| {
+                let svc = Arc::clone(&svc);
+                futures::FutureExt::boxed(async move {
+                    svc.settings_catalog(id)
+                        .await
+                        .map(|c| Arc::clone(&c.settings))
+                })
+            });
             // Reads from copies read tenants' `reads.*` and
             // `placement.read_copies` the same way.
             reader::set_tenant_settings(Arc::clone(&lookup));
             reader::set_tenant_cache(t.cache.clone());
-            lookup
+            limits::TenantLimitSource {
+                cached: lookup,
+                load,
+            }
         }),
     });
     // The SLIs and root trace span outermost, so admission waits

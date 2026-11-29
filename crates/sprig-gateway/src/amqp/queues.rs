@@ -46,7 +46,6 @@ use sprig_queues::settings::{self as qs, QueueSettings};
 use sprig_queues::store::MsgStore;
 use sprig_queues::token::TokenKey;
 use sprig_queues::topology::Topology;
-use sprig_settings::{LiveSettings, SettingCtx};
 
 use crate::tenant::TenantServices;
 
@@ -63,7 +62,6 @@ type GrantKey = (u64, u64, u64, u64);
 /// `sprig-queues`' catalog side over the tenant services.
 pub struct GatewayMq {
     svc: Arc<TenantServices>,
-    live: LiveSettings,
     migrated: Mutex<HashSet<u64>>,
     keys: Mutex<HashMap<u64, Arc<TokenKey>>>,
     stores: tokio::sync::Mutex<HashMap<(u64, u32), Arc<dyn MsgStore>>>,
@@ -74,11 +72,59 @@ pub struct GatewayMq {
     grants: Mutex<HashMap<GrantKey, Arc<dyn SessionGrants>>>,
     /// Each cluster's feed-forwarder beat as last read.
     beats: Mutex<HashMap<String, (std::time::Instant, bool)>>,
+    /// Each vhost's `queue.*` settings as last read from its tenant's
+    /// catalog (at its open, refresh and store opening): the synchronous
+    /// [`MqCatalog::settings`] answers from it while the cache doesn't hold
+    /// the tenant, never with built-in defaults (SE760).
+    qsettings: Mutex<HashMap<(u64, u32), QueueSettings>>,
 }
 
 impl std::fmt::Debug for GatewayMq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayMq").finish_non_exhaustive()
+    }
+}
+
+/// The `queue.*` settings of database `db_id` in `cat`'s tenant (its
+/// database's, the tenant's and its ancestors', the DC's, the global ones).
+fn queue_settings(svc: &TenantServices, cat: &TenantCatalog, db_id: u32) -> QueueSettings {
+    let ctx = cat.setting_ctx(&svc.dc).with_db(DbId(db_id));
+    let n =
+        |k: &'static sprig_settings::Setting<u64>| svc.settings.get(k, &ctx, Some(&cat.settings));
+    let t = |k: &'static sprig_settings::Setting<std::borrow::Cow<'static, str>>| {
+        svc.settings.get(k, &ctx, Some(&cat.settings))
+    };
+    QueueSettings {
+        batch_rows: usize::try_from(n(&qs::WRITE_BATCH_MAX_ROWS)).unwrap_or(4000),
+        cache_bytes: n(&qs::OWNER_CACHE_MB) << 20,
+        confirm_replica: t(&qs::CONFIRM_MODE) == "replica",
+        delivery_limit_default: i64::try_from(n(&qs::DELIVERY_LIMIT_DEFAULT)).unwrap_or(20),
+        delay_max_ms: n(&qs::DELAY_MAX_MS),
+        default_quorum: t(&qs::DEFAULT_TYPE) == "quorum",
+        consumer_timeout_ms: n(&qs::CONSUMER_TIMEOUT_MS),
+        publish_timeout_ms: n(&qs::PUBLISH_TIMEOUT_MS),
+        quota_bytes_per_sec: n(&qs::QUOTA_PUBLISH_BYTES_PER_SEC),
+        max_unacked: u32::try_from(n(&super::MAX_UNACKED_PER_CONSUMER)).unwrap_or(65_535),
+        takeover_grace_ms: n(&qs::TAKEOVER_GRACE_MS),
+        owner_move_after_ms: n(&qs::OWNER_MOVE_AFTER_SECONDS).saturating_mul(1000),
+        owner_move_cooldown_ms: n(&qs::OWNER_MOVE_COOLDOWN_SECONDS).saturating_mul(1000),
+        forward_feed: t(&qs::FORWARDER) == "feed",
+        forward_fallback_ms: n(&qs::FORWARD_FALLBACK_MS),
+        vhost_idle_close_ms: n(&qs::VHOST_IDLE_CLOSE_SECONDS).saturating_mul(1000),
+    }
+}
+
+/// [`MqCatalog::settings`] on a cache miss: the settings last read from the
+/// tenant's catalog; a vhost never read (it can't be used before its open
+/// reads them) gets the strictest durability, logged.
+fn settings_or_strict(last: Option<&QueueSettings>, v: &VhostRef) -> QueueSettings {
+    if let Some(q) = last {
+        return q.clone();
+    }
+    tracing::warn!(tenant = v.tenant, vhost = %v.name, "queue settings asked before the vhost's were read; replica confirms until they are");
+    QueueSettings {
+        confirm_replica: true,
+        ..QueueSettings::default()
     }
 }
 
@@ -135,12 +181,12 @@ impl GatewayMq {
         crate::engine::catalog::of(&cat).is_some_and(|eng| eng.dbs.contains(&DbId(v.db_id)))
     }
 
-    /// The catalog side over `svc`.
+    /// The catalog side over `svc` (every setting it reads is the
+    /// tenant's, from its catalog).
     #[must_use]
-    pub fn new(svc: Arc<TenantServices>, live: LiveSettings) -> Self {
+    pub fn new(svc: Arc<TenantServices>) -> Self {
         Self {
             svc,
-            live,
             migrated: Mutex::new(HashSet::new()),
             keys: Mutex::new(HashMap::new()),
             stores: tokio::sync::Mutex::new(HashMap::new()),
@@ -148,6 +194,7 @@ impl GatewayMq {
             refreshed: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
             beats: Mutex::new(HashMap::new()),
+            qsettings: Mutex::new(HashMap::new()),
         }
     }
 
@@ -198,12 +245,12 @@ impl GatewayMq {
         Ok(())
     }
 
-    fn database(&self, vhost: &str) -> String {
-        let def = self.live.get(
-            &super::DEFAULT_VHOST_DATABASE,
-            &SettingCtx::process(&self.svc.dc),
-        );
-        sprig_proto_amqp::mem::default_database(vhost, &def)
+    /// `vhost`'s `queue.*` settings in `cat`, remembered for
+    /// [`MqCatalog::settings`].
+    fn read_settings(&self, cat: &TenantCatalog, tenant: u64, db_id: u32) -> QueueSettings {
+        let q = queue_settings(&self.svc, cat, db_id);
+        lock(&self.qsettings).insert((tenant, db_id), q.clone());
+        q
     }
 
     fn grants(&self, p: &Principal, cat: &TenantCatalog) -> Option<Arc<dyn SessionGrants>> {
@@ -267,8 +314,9 @@ impl GatewayMq {
 #[async_trait]
 impl MqCatalog for GatewayMq {
     async fn open(&self, p: &Principal, vhost: &str) -> Result<VhostRef, MqError> {
-        let db = self.database(vhost);
         let mut cat = self.catalog(p.tenant_id, Freshness::Latest).await?;
+        // `/` is the tenant's `amqp.default_vhost_database` (SE760).
+        let db = super::vhost_database(&self.svc, &cat, vhost);
         let lctn = self.lctn(&cat);
         // Vhost `/`'s database (`amqp.default_vhost_database`, `mq`) is
         // made on first use, as RabbitMQ has `/` from the start; any other
@@ -336,6 +384,7 @@ impl MqCatalog for GatewayMq {
             }
         }
         self.prepare(p.tenant_id).await?;
+        self.read_settings(&cat, r.tenant, r.db_id);
         Ok(r)
     }
 
@@ -369,6 +418,7 @@ impl MqCatalog for GatewayMq {
 
     async fn refresh(&self, v: &VhostRef) -> Result<Arc<Topology>, MqError> {
         let cat = self.catalog(v.tenant, Freshness::Latest).await?;
+        self.read_settings(&cat, v.tenant, v.db_id);
         Ok(Self::state(&cat).topology(v.db_id, cat.version))
     }
 
@@ -553,35 +603,24 @@ impl MqCatalog for GatewayMq {
         }
     }
 
+    /// The vhost's `queue.*` settings: from its tenant's catalog when cached
+    /// here, else as last read from it (every vhost is opened, which reads
+    /// them, before anything asks), while a load runs in the background.
+    /// Never the built-in defaults in place of the tenant's: a vhost with
+    /// `queue.confirm_mode = replica` must not drop to commit confirms
+    /// (SE760).
     fn settings(&self, v: &VhostRef) -> QueueSettings {
-        let Some(cat) = self.svc.cache.cached(TenantId(v.tenant)) else {
-            return QueueSettings::default();
-        };
-        let ctx = cat.setting_ctx(&self.svc.dc).with_db(DbId(v.db_id));
-        let n = |k: &'static sprig_settings::Setting<u64>| {
-            self.svc.settings.get(k, &ctx, Some(&cat.settings))
-        };
-        let t = |k: &'static sprig_settings::Setting<std::borrow::Cow<'static, str>>| {
-            self.svc.settings.get(k, &ctx, Some(&cat.settings))
-        };
-        QueueSettings {
-            batch_rows: usize::try_from(n(&qs::WRITE_BATCH_MAX_ROWS)).unwrap_or(4000),
-            cache_bytes: n(&qs::OWNER_CACHE_MB) << 20,
-            confirm_replica: t(&qs::CONFIRM_MODE) == "replica",
-            delivery_limit_default: i64::try_from(n(&qs::DELIVERY_LIMIT_DEFAULT)).unwrap_or(20),
-            delay_max_ms: n(&qs::DELAY_MAX_MS),
-            default_quorum: t(&qs::DEFAULT_TYPE) == "quorum",
-            consumer_timeout_ms: n(&qs::CONSUMER_TIMEOUT_MS),
-            publish_timeout_ms: n(&qs::PUBLISH_TIMEOUT_MS),
-            quota_bytes_per_sec: n(&qs::QUOTA_PUBLISH_BYTES_PER_SEC),
-            max_unacked: u32::try_from(n(&super::MAX_UNACKED_PER_CONSUMER)).unwrap_or(65_535),
-            takeover_grace_ms: n(&qs::TAKEOVER_GRACE_MS),
-            owner_move_after_ms: n(&qs::OWNER_MOVE_AFTER_SECONDS).saturating_mul(1000),
-            owner_move_cooldown_ms: n(&qs::OWNER_MOVE_COOLDOWN_SECONDS).saturating_mul(1000),
-            forward_feed: t(&qs::FORWARDER) == "feed",
-            forward_fallback_ms: n(&qs::FORWARD_FALLBACK_MS),
-            vhost_idle_close_ms: n(&qs::VHOST_IDLE_CLOSE_SECONDS).saturating_mul(1000),
+        if let Some(cat) = self.svc.cache.cached(TenantId(v.tenant)) {
+            return self.read_settings(&cat, v.tenant, v.db_id);
         }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let svc = Arc::clone(&self.svc);
+            let t = TenantId(v.tenant);
+            rt.spawn(async move {
+                let _ = svc.cache.get(t, Freshness::Latest).await;
+            });
+        }
+        settings_or_strict(lock(&self.qsettings).get(&(v.tenant, v.db_id)), v)
     }
 
     /// The vhost's store handle (and its replica pools) goes; the next use
@@ -916,5 +955,35 @@ impl Leases for EtcdLeases {
                 otherwise: vec![],
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vhost() -> VhostRef {
+        VhostRef {
+            tenant: 7,
+            db_id: 3,
+            db: "mq".into(),
+            name: "/".into(),
+        }
+    }
+
+    /// SE760 (M4): with the tenant's catalog out of the cache, a vhost
+    /// keeps the settings last read from it (`confirm_mode = replica`
+    /// stays replica), and one never read gets replica confirms, never the
+    /// built-in commit confirms.
+    #[test]
+    fn an_emptied_slot_keeps_the_vhosts_confirm_mode() {
+        let replica = QueueSettings {
+            confirm_replica: true,
+            max_unacked: 5,
+            ..QueueSettings::default()
+        };
+        assert!(!QueueSettings::default().confirm_replica);
+        assert_eq!(settings_or_strict(Some(&replica), &vhost()), replica);
+        assert!(settings_or_strict(None, &vhost()).confirm_replica);
     }
 }

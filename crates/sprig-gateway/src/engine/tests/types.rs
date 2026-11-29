@@ -2003,7 +2003,6 @@ async fn the_current_date_and_time_are_values() {
     // What the servers answer differently, or as numbers, is refused.
     for sql in [
         "INSERT INTO nw (id, y) VALUES (30, NOW())",
-        "INSERT INTO nw (id, b) VALUES (30, NOW())",
         "INSERT INTO nw (id, t) VALUES (30, NOW())",
         "INSERT INTO nw (id, t) VALUES (30, CURDATE())",
         "INSERT INTO nw (id, d) VALUES (30, CURTIME())",
@@ -2022,4 +2021,12 @@ async fn the_current_date_and_time_are_values() {
     ] {
         assert_eq!(err(&e, &f, sql).await.0, 39960, "{sql}");
     }
+    // An integer column takes the digits (SE767), as both servers store
+    // them.
+    ok(&e, &f, "INSERT INTO nw (id, b) VALUES (31, NOW())").await;
+    let b = flat(&e, &f, "SELECT b FROM nw WHERE id = 31").await;
+    assert!(
+        b.len() == 14 && b.bytes().all(|c| c.is_ascii_digit()),
+        "{b}"
+    );
 }

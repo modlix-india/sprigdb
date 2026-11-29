@@ -27,3 +27,19 @@ etcd_compaction:
 etcd_defrag_on_calendar: "*-*-* 03:17:00"
 etcd_defrag_cert: /etc/sprigdb/tls/cert.pem
 etcd_defrag_key: /etc/sprigdb/tls/key.pem
+# The gateway's storage engine, written into /etc/sprigdb/engine.env
+# (empty: the engine's default). Replicated nodes: a Raft id per host
+# (1..N, from the inventory), every node's Raft address, and the address
+# this one binds. Backups on replicated nodes need a location every node
+# reaches and the same key file on each (copy it to every gateway host).
+sprigdb_engine_mb: ""
+sprigdb_engine_raft_id: ""
+sprigdb_engine_raft_peers: ""
+sprigdb_engine_raft_listen: ""
+sprigdb_engine_raft_tls_dir: ""
+sprigdb_engine_raft_tls_issued: ""
+sprigdb_engine_placement: ""
+sprigdb_engine_failure_domain: ""
+sprigdb_engine_changelog_mb: ""
+sprigdb_backup_location: ""
+sprigdb_backup_key_file: ""

@@ -611,6 +611,10 @@ impl Storage for TxStorage {
             .is_some_and(|tx| tx.engine_txn().state().has_writes)
     }
 
+    fn locks_rows(&self, table: &PlanTable) -> bool {
+        self.inner.bound(table).is_ok_and(|b| b.lock.is_some())
+    }
+
     fn table_rows(&self, table: &PlanTable) -> u64 {
         self.inner
             .bound(table)

@@ -89,6 +89,20 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
+/// The stamp to keep after reading a pack whose file had stamp `before`
+/// and has `after` once the read is done: `before` when the read produced
+/// a pack (served or refused) and the file kept that stamp throughout;
+/// else none, so the next recheck reads the file again (a read that caught
+/// a rewrite halfway fails its checksum, and an in-place rewrite of the
+/// same length may leave the stamp as it was before the rewrite began).
+fn kept_stamp(
+    before: Option<(u64, SystemTime)>,
+    read: bool,
+    after: Option<(u64, SystemTime)>,
+) -> Option<(u64, SystemTime)> {
+    before.filter(|_| read && after == before)
+}
+
 /// How a pack that may be served compares with the one this binary was
 /// built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,9 +339,12 @@ impl DocsService {
                             return current;
                         }
                     }
-                    *stamp = now;
+                    // The stamp is kept only after a good read
+                    // (`read_pack`).
+                    *stamp = None;
                 }
-                _ => *f = Some((path.clone(), file_stamp(&path), Instant::now())),
+                // Nothing read yet: the stamp comes with the first read.
+                _ => *f = Some((path.clone(), None, Instant::now())),
             }
         }
         // A pack already served: the new one is read in the background, and
@@ -345,12 +362,34 @@ impl DocsService {
     }
 
     /// Reads the pack at `path` into memory and serves it; on failure the
-    /// one served now (`current`) stays.
+    /// one served now (`current`) stays. The file's stamp is kept for the
+    /// rechecks only after the read ([`kept_stamp`]).
     fn read_pack(
         &self,
         path: &std::path::Path,
         current: Option<Arc<DocsIndex>>,
     ) -> Option<Arc<DocsIndex>> {
+        let before = file_stamp(path);
+        let (served, read) = self.read_pack_once(path, current);
+        let after = file_stamp(path);
+        if let Some((p, stamp, _)) = &mut *self
+            .local_file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            && p.as_path() == path
+        {
+            *stamp = kept_stamp(before, read, after);
+        }
+        served
+    }
+
+    /// [`Self::read_pack`]'s read: the pack served after it, and whether
+    /// the file read as a whole pack (served or refused).
+    fn read_pack_once(
+        &self,
+        path: &std::path::Path,
+        current: Option<Arc<DocsIndex>>,
+    ) -> (Option<Arc<DocsIndex>>, bool) {
         let current = current.or_else(|| {
             self.local
                 .read()
@@ -389,7 +428,7 @@ impl DocsService {
                                 "{why}");
                         }
                         *last = Some(why);
-                        return current;
+                        return (current, true);
                     }
                 };
                 *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -411,7 +450,7 @@ impl DocsService {
                 metrics::histogram!("sprig_docs_load_seconds")
                     .record(started.elapsed().as_secs_f64());
                 *self.local.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&ix));
-                Some(ix)
+                (Some(ix), true)
             }
             Err(why) => {
                 if current.is_none() {
@@ -421,7 +460,7 @@ impl DocsService {
                     tracing::warn!(event = "docs.pack.unavailable", error = %why,
                         "the docs pack changed and doesn't read; the one read before is kept");
                 }
-                current
+                (current, false)
             }
         }
     }
@@ -826,5 +865,25 @@ mod tests {
             keys::refuses_mismatch(&keys::PACK_MISMATCH.default, release),
             release
         );
+    }
+
+    /// ai-review13 L2: the stamp is kept only after a whole read with the
+    /// file unchanged throughout. A read that caught an in-place rewrite of
+    /// the same length (its checksum failed) keeps none, so the next
+    /// recheck reads the new pack instead of seeing an unchanged stamp
+    /// forever; so does a good read during which the file changed.
+    #[test]
+    fn the_pack_stamp_is_kept_only_after_a_good_read() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t1 = t0 + Duration::from_secs(1);
+        let a = Some((4096, t0));
+        assert_eq!(kept_stamp(a, true, a), a);
+        // Torn read (same length, same mtime): read again next time.
+        assert_eq!(kept_stamp(a, false, a), None);
+        // Changed during a good read.
+        assert_eq!(kept_stamp(a, true, Some((4096, t1))), None);
+        // No file: nothing to keep, and nothing to read again either (the
+        // recheck compares its missing stamp with this none).
+        assert_eq!(kept_stamp(None, false, None), None);
     }
 }

@@ -20,6 +20,7 @@
 //! t<t>/backups/<taken ms, 20 digits>.json     manifest (sealed JSON)
 //! t<t>/chunks/<keyed hash>                    chunk (sealed)
 //! t<t>/log/u<unit, 20 digits>/<first>-<last>.seg   archived entries (sealed)
+//! t<t>/log/u<unit, 20 digits>/head            the last index archived (sealed)
 //! ```
 
 pub mod archive;
@@ -63,4 +64,10 @@ pub fn chunk_name(tenant: u64, name: &str) -> String {
 #[must_use]
 pub fn segment_name(tenant: u64, unit: u64, first: u64, last: u64) -> String {
     format!("t{tenant}/log/u{unit:020}/{first:020}-{last:020}.seg")
+}
+
+/// The object of a unit's archive head (the last log index archived).
+#[must_use]
+pub fn head_name(tenant: u64, unit: u64) -> String {
+    format!("t{tenant}/log/u{unit:020}/head")
 }

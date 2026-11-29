@@ -295,6 +295,7 @@ fn fixed(cx: &mut Store<'_>, c: &Column, f: sprig_engine::row::Fbt, d: &Datum) -
                 Datum::Float(_) | Datum::Double(_) => "double",
                 Datum::Date(_) => "date",
                 Datum::Time(_) => "time",
+                Datum::Timestamp(_) => "timestamp",
                 _ => "datetime",
             };
             return Err(cast_error(cx, c, f, from));

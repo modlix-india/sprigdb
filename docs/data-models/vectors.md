@@ -11,7 +11,7 @@ This page covers embeddings: storing them, computing distances, and finding the 
 
 > **On SprigDB's own storage engine** (every database created since the engine replaced MariaDB), the `VECTOR(n)` column type and `VECTOR INDEX` aren't available yet. What works there: [embedded columns](#embedded-columns), `AI_EMBED`, and the functions `VEC_DISTANCE_COSINE(a, b)`, `VEC_DISTANCE_EUCLIDEAN(a, b)`, `VEC_FromText('[...]')` and `VEC_ToText(v)` over binary strings of little-endian 32-bit floats (a `VARBINARY` column holds them). Two vectors of different lengths give `NULL`, and so does the cosine distance of a zero vector; a binary string that isn't a whole number of floats is error 4206, and text that isn't a JSON array of numbers error 4205. Searches over them are exact.
 
-The rest of this page describes vectors as they work on MariaDB tables of SprigDB's earlier MariaDB-based layout: `VECTOR` columns with MariaDB's vector index (an HNSW graph), fields of MongoDB documents searched with `$vectorSearch`, and standalone vector indexes managed through the Vectors API over REST and gRPC. Those three aren't available on the storage engine yet; on an engine collection, `$vectorSearch` fails with 39662.
+The rest of this page describes vectors as they work on MariaDB tables of SprigDB's earlier MariaDB-based layout: `VECTOR` columns with MariaDB's vector index (an HNSW graph), fields of MongoDB documents searched with `$vectorSearch`, and standalone vector indexes managed through the Vectors API over REST and gRPC. Sections marked "on the storage engine" say what differs there; `$vectorSearch` on engine collections is described [below](#on-the-storage-engine).
 
 Your application can create embeddings with the model of its choice and store them as arrays of 32-bit floats. Or a SQL table can declare an [embedded column](#embedded-columns), which SprigDB fills itself with its bundled embedding model.
 
@@ -138,7 +138,7 @@ How it ranks:
 - By default the lists are fused by reciprocal rank: a row scores `1 / (60 + rank)` for each list it's in. With `"fusion": "score"` the score is the average of the vector score (cosine `(1 + cos) / 2`, Euclidean `1 / (1 + d)`) and the sigmoid of the text score.
 - Only rows from at least one list come back. Ties in the fused score go by primary key.
 
-The settings string can hold `fusion` (`"rrf"` or `"score"`), `vector_weight` and `text_weight` (default 1 each), `candidates` (1 to 10,000, default 100), `rrf_k` (default 60) and `exact` (`true` reads every row for the vector list instead of the vector index):
+The settings string can hold `fusion` (`"rrf"` or `"score"`), `vector_weight` and `text_weight` (0 to 1,000,000, default 1 each), `candidates` (1 to 10,000, default 100), `rrf_k` (default 60) and `exact` (`true` reads every row for the vector list instead of the vector index):
 
 ```sql
 ORDER BY SPRIG_HYBRID(MATCH (body) AGAINST ('late delivery'),
@@ -147,7 +147,9 @@ ORDER BY SPRIG_HYBRID(MATCH (body) AGAINST ('late delivery'),
 LIMIT 10
 ```
 
-The vector list comes from the table's `VECTOR INDEX` when its graph is ready; otherwise, inside a transaction that has changed rows, or when the `WHERE` keeps too few of the nearest rows, every row is read. `SPRIG_HYBRID` works only as the first `ORDER BY` key, descending, with a `LIMIT`, on one table (it may also appear in the select list); anywhere else, with a join, or with a `WHERE` that calls `RAND()` or assigns a variable, the statement fails with error 1235. A `LIMIT` + `OFFSET` or `candidates` above 10,000 fails with 39738, and malformed settings with 1210.
+The vector list comes from the table's `VECTOR INDEX` when its graph is ready. Every row is read instead when the graph isn't ready or gives fewer rows than asked, inside a transaction that has changed rows, or when the `WHERE` keeps too few of the nearest rows. Only the rows returned are read again for the result, by primary key. `SPRIG_HYBRID` must be the only `ORDER BY` key, descending, with a `LIMIT`, on one table (it may also appear in the select list). Ties are broken by primary key, so another sort key after it isn't accepted. Anywhere else, with a join, with another `ORDER BY` key, with `FOR UPDATE` or `LOCK IN SHARE MODE` (the searches would lock every candidate they read, not just the rows returned), or with a `WHERE` that calls `RAND()` or assigns a variable, the statement fails with error 39960 ("This statement can't run on the storage engine yet", naming the reason). A `LIMIT` + `OFFSET` or `candidates` above 10,000 fails with 39738, and malformed settings with 1210.
+
+Both indexes follow the latest commits. Under `REPEATABLE READ`, a row deleted or changed after your transaction's snapshot was taken can be missing from both lists, though your snapshot still sees its old version. The search may then miss it, but it never returns a row your snapshot doesn't hold.
 
 ### Automatic vector indexes
 
@@ -304,7 +306,7 @@ One row per generation of each embedded column of the tables you may `SELECT`:
 | `Generation` | 1 at the declaration; each new model or source raises it |
 | `Current` | `YES` for the generation readers see, `NO` for a new one being filled |
 | `Model`, `Source` | The declaration |
-| `State` | `declaring` (its `ALTER TABLE` is still adding the column), `backfilling` (rows are being filled), `ready` (every row filled; changes are followed) or `failed` |
+| `State` | `declaring` (its `ALTER TABLE` is still adding the column; declaring the column again meanwhile is refused with 39997 until that statement has ended), `backfilling` (rows are being filled), `ready` (every row filled; changes are followed) or `failed` |
 | `Rows_embedded`, `Rows_failed` | Rows filled, and rows passed over because filling them failed (tried again later) |
 | `Error` | Why the generation failed, or why a row was last passed over |
 
@@ -361,6 +363,17 @@ The same search is `POST /v1/databases/{database}/retrieval/{index}:search` over
 ## MongoDB collections
 
 MongoDB clients search vectors the way MongoDB Atlas does: create a search index of type `vectorSearch`, then use the `$vectorSearch` aggregation stage. See [MongoDB](../connect/mongodb.md) for connecting, and [Documents](documents.md) for how documents are stored.
+
+### On the storage engine
+
+Collections stored on SprigDB's storage engine take the same commands and stage, with these differences from the rest of this section, which describes the earlier MariaDB layout:
+
+- **Definitions.** An index may have up to 16 `vector` fields and any number of `filter` fields, and a collection up to 4 `vectorSearch` indexes (39740 past that). `indexingMethod: "flat"` makes a field exact-only. `hnswOptions` (`maxEdges` 16 to 64, `numEdgeCandidates` 100 to 3200) shape the graph. `quantization` is checked and kept, but the graph holds 32-bit floats and results are ranked exactly. `nestedRoot`, automated-embedding fields and full-text `search` indexes fail with 39662. The definition is kept with the collection, together with its checked form, so a later SprigDB version reads an existing index the way it was accepted.
+- **Index commands.** `updateSearchIndex` and `dropSearchIndex` take `name`, `id`, or both. Given both, they must name the same index: otherwise `updateSearchIndex` fails with 27 `IndexNotFound` and `dropSearchIndex` drops nothing. `updateSearchIndex` keeps the index's `id` and builds its graph again from the documents.
+- **Exact and approximate search.** A search is exact (every document the filter and your row policies pass, ranked by exact distance) with `exact: true`, for a `flat` field or a `dotProduct` field under `sprigDotProduct: "raw"`, inside a transaction or a `snapshot` read, and while the index has no graph ready on the node. Otherwise the graph gives `numCandidates` candidates (20 x `limit` when you leave it out, at most 10,000). They are read back in the query's own snapshot, checked against the filter and your row policies, and ranked by the exact distance of their stored vectors. When too few pass, it asks for four times as many, up to 10,000, then finishes exactly. A graph that is behind your writes can cost recall, never a wrong document or score.
+- **Where graphs live.** A collection's graphs are kept on the node that leads its tenant's data. Another node answers the same searches exactly. After the lead moves, the new node answers exactly at once and from its own graph once that is built. A graph the node had to drop to save memory comes back from its file when memory frees up; searches are exact until then. Each node checks its graphs against the collections once a minute and drops those whose index was dropped or changed, wherever that command ran.
+- **Listings.** `$listSearchIndexes` reports `BUILDING` while a graph is built (searches still answer, exactly) and `READY` after. When this node searches the index exactly, `message` says why, in a fixed text: this node doesn't lead the collection, the graph was paged out to save memory, or its build failed. The cause of a failure is in the node's log, never in the listing.
+- **Stages.** `$vectorSearch` must be the first stage (40602). It works inside `$unionWith`, but not in a `$lookup` sub-pipeline (51047) or a `$facet` branch (40600). Creating, changing and dropping search indexes are not change-stream events.
 
 ### Create a vector index
 

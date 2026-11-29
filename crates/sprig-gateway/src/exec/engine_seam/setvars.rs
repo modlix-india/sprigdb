@@ -8,7 +8,7 @@
 //! | `SET [SESSION] transaction_read_only \| tx_read_only = ...` | both names, `ON` / `OFF` |
 //! | `SET [SESSION] innodb_lock_wait_timeout = n` (1 to 1073741824; 0 too on 3307, where it fails a wait at once), `= DEFAULT` | the engine's lock wait |
 //! | `SET SESSION TRANSACTION ISOLATION LEVEL ... \| READ ONLY \| READ WRITE` | the two variables above |
-//! | `SET [SESSION] sql_mode = '...'` | 3306: MySQL 8.4's rules (the client's view, and the backend value); 3307: MariaDB's member names (combination modes such as `ANSI` stay MariaDB's) |
+//! | `SET [SESSION] sql_mode = '...' \| DEFAULT` | 3306: MySQL 8.4's rules (the client's view, and the backend value); 3307: MariaDB's member names (combination modes such as `ANSI` stay MariaDB's); `DEFAULT`: the server's default, a new session's value |
 //! | `SET [SESSION] time_zone = 'SYSTEM' \| '+HH:MM'` (-12:00 to +14:00) | as the servers show it |
 //! | `SET sql_select_limit = DEFAULT` | as is |
 //! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout = n` | the gateway's own (backend connections keep theirs) |
@@ -173,6 +173,8 @@ pub(super) enum Assign {
     LockWait(Option<u64>),
     /// `sql_mode`: the text written (each persona reads it its way).
     SqlMode(String),
+    /// `sql_mode = DEFAULT` (SE766): the port's server's default.
+    SqlModeDefault,
     /// A gateway-owned variable (a timeout the client may set): kept for
     /// the gateway to answer; backend connections keep the gateway's.
     Gateway {
@@ -359,6 +361,10 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
         });
     }
     if name == "sql_mode" {
+        // `DEFAULT`: the server's global value, which is a new session's.
+        if word(value, sql).as_deref() == Some("default") {
+            return Some(Assign::SqlModeDefault);
+        }
         if value.kind != TokenKind::String {
             return None;
         }
@@ -659,6 +665,14 @@ impl PassSession {
         }
         let mut new_sql_mode: Option<(Option<String>, String)> = None;
         let mut engine: Option<&'static str> = None;
+        // 3306's rewrite turned the client's value (`DEFAULT`, a list) into
+        // the backend's and noted the client's view: keep that view, which
+        // the backend text can't give back (`ONLY_FULL_GROUP_BY`).
+        let pending = if on_mysql {
+            self.bs(cx).vars_mut().pending_sql_mode.take()
+        } else {
+            None
+        };
         for a in &assigns {
             match a {
                 Assign::Engine(written) => {
@@ -673,11 +687,26 @@ impl PassSession {
                     engine = Some(e);
                 }
                 Assign::PersonaVar { mysql, .. } if *mysql != on_mysql => return Ok(None),
+                Assign::SqlModeDefault => {
+                    // What a new session starts with.
+                    new_sql_mode = Some(if on_mysql {
+                        let m = sprig_sql::compat::sqlmode::MYSQL84_DEFAULT;
+                        (Some(m.render()), m.backend())
+                    } else {
+                        (None, super::sessvars::default_sql_mode(false).to_owned())
+                    });
+                }
                 Assign::SqlMode(text) => {
                     new_sql_mode = Some(if on_mysql {
-                        match sprig_sql::compat::sqlmode::parse_mysql(text) {
-                            Ok(m) => (Some(m.render()), m.backend()),
-                            Err(_) => return Ok(None),
+                        if let Some((view, backend)) = &pending
+                            && sprig_sql::compat::sqlmode::same_modes(backend, text)
+                        {
+                            (Some(view.clone()), backend.clone())
+                        } else {
+                            match sprig_sql::compat::sqlmode::parse_mysql(text) {
+                                Ok(m) => (Some(m.render()), m.backend()),
+                                Err(_) => return Ok(None),
+                            }
                         }
                     } else {
                         match mariadb_mode(text) {
@@ -752,7 +781,7 @@ impl PassSession {
                             value: Bytes::from_static(v.as_bytes()),
                         });
                     }
-                    Assign::SqlMode(_) | Assign::LockWait(_) => {}
+                    Assign::SqlMode(_) | Assign::SqlModeDefault | Assign::LockWait(_) => {}
                 }
             }
         }
@@ -925,6 +954,18 @@ mod tests {
         );
         assert_eq!(mariadb_mode(""), Some(String::new()));
         assert_eq!(mariadb_mode("TRADITIONAL"), None);
+        // SE766: `DEFAULT` is the server's default, kept here (before: off
+        // to MariaDB, 39960 on an engine-only tenant).
+        assert_eq!(
+            p("SET sql_mode = DEFAULT"),
+            Some(vec![Assign::SqlModeDefault])
+        );
+        assert_eq!(
+            p("SET SESSION sql_mode=default, time_zone = '+00:00'"),
+            Some(vec![Assign::SqlModeDefault, var(&["time_zone"], "+00:00")])
+        );
+        assert!(super::super::sessvars::default_sql_mode(true).starts_with("ONLY_FULL_GROUP_BY"));
+        assert!(super::super::sessvars::default_sql_mode(false).starts_with("STRICT_TRANS_TABLES"));
         assert_eq!(time_zone("+5:30"), Some("+05:30".into()));
         assert_eq!(time_zone("-12:00"), Some("-12:00".into()));
         assert_eq!(time_zone("+14:01"), None);

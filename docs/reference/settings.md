@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-717 settings in 60 groups.
+719 settings in 60 groups.
 
 ## `advisor`
 
@@ -999,13 +999,15 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `vector.ann_min_rows` | int | `20000` | database, tenant, dc, global | 0 to 1000000000 | live | Rows before an auto index gets its graph |
-| `vector.auto_ann` | text | `on` | object, database, tenant, cluster, dc, global | on, approve, recommend, off | live | Automatic ANN (HNSW) graphs: on, approve, recommend or off |
+| `vector.ann_min_rows_search` | int | `1000` | database, tenant, dc, global | 0 to 1000000000 | live | Vectors a column holds before an automatic graph is considered for it; below it searches stay exact |
+| `vector.auto_ann` | text | `recommend` | object, database, tenant, cluster, dc, global | on, approve, recommend, off | live | Automatic ANN (HNSW) graphs: on, approve, recommend or off |
 | `vector.default_ef_search` | int | `64` | database, tenant, dc, global | 1 to 10000 | live | ef when the request gives none |
 | `vector.default_m` | int | `16` | database, tenant, dc, global | 3 to 200 | live | M for indexes SprigDB creates |
 | `vector.max_k` | int | `10000` | tenant, dc, global | 1 to 100000 | live | Largest k |
 | `vector.max_overfetch` | int | `16` | database, tenant, dc, global | 1 to 1000 | live | Largest over-fetch multiple |
 | `vector.min_recall` | float | `0.95` | database, tenant, dc, global | - | live | Recall at k to accept and keep a graph |
 | `vector.prefilter_max_rows` | int | `10000` | database, tenant, dc, global | 0 to 100000000 | live | Filtered rows per shard for exact search |
+| `vector.recall_sample_rate` | float | `0.001` | tenant, dc, global | 0 to 1 | live | Share of graph searches re-run exactly to measure recall (0 turns it off) |
 
 ## `workload`
 

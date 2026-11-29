@@ -21,8 +21,13 @@
 //! (per list, default 100, at most 10,000), `rrf_k` (default 60) and
 //! `exact` (`true` reads every row for the vector list).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sprig_engine::row::Value;
+
 use crate::error::{Result, SqlError};
-use crate::expr::{Env, Node};
+use crate::expr::{Env, Expr, Node};
 use crate::types::ExprType;
 
 use super::json::{J, parse};
@@ -30,6 +35,14 @@ use super::vecsearch::VecMetric;
 
 /// The function's name.
 pub(crate) const NAME: &str = "SPRIG_HYBRID";
+
+/// What the planner turns a served call into:
+/// `SPRIG_HYBRID_SCORE(<fused scores>, primary key columns...)`, the row's
+/// fused score by a hash lookup of its key (0 for any other row).
+pub(crate) const SCORE_NAME: &str = "SPRIG_HYBRID_SCORE";
+
+/// The largest weight (weights above it would overflow the score).
+pub const MAX_WEIGHT: f64 = 1e6;
 
 /// The most candidates per list, and the largest `LIMIT` (with `OFFSET`).
 pub const MAX_CANDIDATES: usize = 10_000;
@@ -135,8 +148,8 @@ impl HybridOptions {
                 }
                 "vector_weight" | "text_weight" => {
                     let w = number(v, k)?;
-                    if w < 0.0 {
-                        return Err(bad(&format!("'{k}' is below 0")));
+                    if !(0.0..=MAX_WEIGHT).contains(&w) {
+                        return Err(bad(&format!("'{k}' is from 0 to 1000000")));
                     }
                     if k == "vector_weight" {
                         o.vector_weight = w;
@@ -233,6 +246,79 @@ pub fn unserved() -> SqlError {
     )
 }
 
+/// The text a row's primary key values are looked up by: the same for the
+/// values the planner read and the values the statement's scan reads.
+#[must_use]
+pub fn key_text(key: &[Value]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for v in key {
+        let _ = write!(out, "{v:?}\u{1f}");
+    }
+    out
+}
+
+const ENTRY_END: char = '\u{1e}';
+
+/// The fused scores as the first argument of `SPRIG_HYBRID_SCORE`: each
+/// key's text, then its score's bits in hexadecimal. (A key's text is
+/// `Debug` output, which escapes control characters, so the separators
+/// can't occur in it.)
+#[must_use]
+pub fn encode_scores(scores: &[(Vec<Value>, f64)]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (k, s) in scores {
+        let _ = write!(out, "{}{:016x}{ENTRY_END}", key_text(k), s.to_bits());
+    }
+    out.into_bytes()
+}
+
+fn decode_scores(b: &[u8]) -> Option<HashMap<String, f64>> {
+    let text = std::str::from_utf8(b).ok()?;
+    let mut map = HashMap::new();
+    for entry in text.split(ENTRY_END).filter(|e| !e.is_empty()) {
+        let at = entry.len().checked_sub(16)?;
+        let (key, bits) = (entry.get(..at)?, entry.get(at..)?);
+        map.insert(
+            key.to_owned(),
+            f64::from_bits(u64::from_str_radix(bits, 16).ok()?),
+        );
+    }
+    Some(map)
+}
+
+/// Compiles `SPRIG_HYBRID_SCORE(scores, pk...)`: `args[0]` is the planner's
+/// constant ([`encode_scores`]), `nodes` the compiled arguments.
+pub(crate) fn build_scores(args: &[Expr], nodes: Vec<Node>, _env: Env<'_>) -> Result<Node> {
+    let blob = match args.first() {
+        Some(Expr::Typed(t)) => match &t.0 {
+            Value::Bytes(b) | Value::Str(b) => b.clone(),
+            _ => return Err(SqlError::param_count("sprig_hybrid_score")),
+        },
+        _ => return Err(SqlError::param_count("sprig_hybrid_score")),
+    };
+    let map =
+        Arc::new(decode_scores(&blob).ok_or_else(|| SqlError::param_count("sprig_hybrid_score"))?);
+    let pk: Vec<Node> = nodes.into_iter().skip(1).collect();
+    if pk.is_empty() {
+        return Err(SqlError::param_count("sprig_hybrid_score"));
+    }
+    Ok(Node::new(
+        ExprType::double(),
+        "sprig_hybrid()",
+        move |ctx, row| {
+            let mut key = Vec::with_capacity(pk.len());
+            for n in &pk {
+                key.push(n.eval(ctx, row)?);
+            }
+            Ok(Value::Double(
+                map.get(&key_text(&key)).copied().unwrap_or(0.0),
+            ))
+        },
+    ))
+}
+
 /// Compiles `SPRIG_HYBRID(match, distance [, options])`: a `DOUBLE` that
 /// only the planner's rewrite gives a value.
 pub(crate) fn build(nodes: &[Node], _env: Env<'_>) -> Result<Node> {
@@ -267,6 +353,7 @@ mod tests {
             (b"{\"fusion\":\"max\"}", 1210),
             (b"{\"nope\":1}", 1210),
             (b"{\"text_weight\":-1}", 1210),
+            (b"{\"text_weight\":1e308,\"vector_weight\":1e308}", 1210),
             (b"{\"text_weight\":0,\"vector_weight\":0}", 1210),
             (b"{\"candidates\":0}", 39738),
             (b"{\"candidates\":10001}", 39738),
@@ -281,6 +368,29 @@ mod tests {
                 String::from_utf8_lossy(text)
             );
         }
+    }
+
+    #[test]
+    fn scores_round_trip_by_key() {
+        let keys = vec![
+            (
+                vec![Value::Int(3), Value::Str("a\u{1e}b\u{1f}".into())],
+                0.25,
+            ),
+            (vec![Value::Int(-1), Value::Null], f64::MIN_POSITIVE),
+            (
+                vec![Value::UInt(7), Value::Bytes(vec![0x1e, 0x1f, 0].into())],
+                1.0 / 3.0,
+            ),
+        ];
+        let map = decode_scores(&encode_scores(&keys)).unwrap();
+        assert_eq!(map.len(), 3);
+        for (k, s) in &keys {
+            assert_eq!(map[&key_text(k)].to_bits(), s.to_bits());
+        }
+        assert!(!map.contains_key(&key_text(&[Value::Int(3), Value::Str("a".into())])));
+        assert_eq!(decode_scores(b""), Some(HashMap::new()));
+        assert_eq!(decode_scores(b"short\x1e"), None);
     }
 
     #[test]

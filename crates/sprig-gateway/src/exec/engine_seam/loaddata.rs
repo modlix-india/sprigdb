@@ -719,7 +719,11 @@ impl PassSession {
             );
             return self.fail(out, &e).await.map(Some);
         }
-        if !(cx.proto.has(sprig_proto_mysql::Caps::LOCAL_FILES) && self.tenant_local_infile()) {
+        let allowed = match self.tenant_local_infile().await {
+            Ok(on) => on,
+            Err(e) => return self.fail(out, &e).await.map(Some),
+        };
+        if !(cx.proto.has(sprig_proto_mysql::Caps::LOCAL_FILES) && allowed) {
             return self
                 .fail(out, &local_infile_disabled(self.persona))
                 .await

@@ -464,12 +464,15 @@ pub fn raft_node() -> Option<sprig_raft::Node> {
 /// group leaves this node with a tombstone, and the unit's keys here are
 /// cleared. Returns how many it dropped.
 pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
-    let (Some(raft), Ok(engine)) = (RAFT.get(), engine()) else {
+    let Ok(engine) = engine() else {
         return 0;
     };
     if tenant == 0 {
         return 0;
     }
+    let Some(raft) = RAFT.get() else {
+        return drop_tenant_data_here(&engine, tenant);
+    };
     let node = raft.node.node();
     let idx = engine.data_dir().join("idx").join(format!("u{tenant}"));
     let vidx = engine
@@ -527,6 +530,63 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
             tenant,
             units = n,
             "engine: dropped this node's replicas of a deleted tenant's units"
+        );
+    }
+    n
+}
+
+/// A one-node engine's half of [`drop_tenant_units`] (SE771): its units
+/// are no Raft groups to drop, so each unit of the deleted tenant gets one
+/// entry in its own log deleting its key range (the tenant's shards 0 and
+/// 1 in its own unit, a shard's range in a shard unit). Through the log, so
+/// a restart replays the deletion rather than the rows. Its full-text index
+/// files go too. Returns the units cleared.
+fn drop_tenant_data_here(engine: &Engine, tenant: u64) -> usize {
+    use sprig_engine::keys;
+    use sprig_engine::log::Payload;
+    use sprig_engine::store::Cf;
+    let mut n = 0;
+    for (u, _) in engine.units() {
+        if u == sprig_engine::NODE_UNIT
+            || engine.is_replicated_unit(u)
+            || tenant_of_unit(u.0) != tenant
+        {
+            continue;
+        }
+        let ranges = match sprig_engine::shards::shard_of_unit(u) {
+            Some((t, shard)) => vec![keys::shard_range(t, shard)],
+            None if u.0 == tenant => {
+                vec![keys::shard_range(tenant, 0), keys::shard_range(tenant, 1)]
+            }
+            // A partition group: its records are the stream log's files.
+            None => continue,
+        };
+        let mut p = Payload::new();
+        for r in &ranges {
+            p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
+        }
+        let done = engine
+            .consensus()
+            .propose(u, p.into_bytes(), Durability::Local)
+            .and_then(|t| t.wait_applied());
+        match done {
+            Ok(()) => n += 1,
+            Err(e) => {
+                tracing::warn!(unit = u.0, error = %e, "engine: a deleted tenant's keys weren't cleared");
+            }
+        }
+    }
+    if n > 0 {
+        if let Some(m) = crate::engine::fulltext::manager() {
+            m.forget_tenant(tenant);
+        }
+        if let Some(m) = crate::engine::vector::manager() {
+            m.forget_tenant(tenant);
+        }
+        tracing::info!(
+            tenant,
+            units = n,
+            "engine: cleared a deleted tenant's keys on this one-node engine"
         );
     }
     n
@@ -1590,6 +1650,71 @@ fn writes_catalog(tenant: u64, entries: &[sprig_engine::log::LogEntry]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE771: on an engine that doesn't replicate, a deleted tenant's keys
+    /// go through its unit's log, and another tenant's stay.
+    #[test]
+    fn a_deleted_tenants_keys_go_on_a_one_node_engine() {
+        use sprig_engine::keys::{KeyPrefix, kind};
+        use sprig_engine::txn::{ReadMode, TxnOptions};
+        let dir = std::env::temp_dir().join(format!(
+            "sprig-gw-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut c = EngineConfig::new(&dir);
+        c.store = StoreKind::Mem;
+        c.checkpoint_interval = std::time::Duration::ZERO;
+        let e = Engine::open(c).unwrap_or_else(|e| panic!("{e}"));
+        let key = |t: u64, i: u32| {
+            let mut k = KeyPrefix {
+                tenant: t,
+                shard: 0,
+                object: 40,
+                kind: kind::PRIMARY,
+                index: 0,
+            }
+            .to_vec();
+            k.extend_from_slice(&i.to_be_bytes());
+            k
+        };
+        let mut tx = e
+            .begin(TxnOptions::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..50 {
+            tx.put(key(9_000_001, i), bytes::Bytes::from_static(b"v"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        tx.commit()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .wait()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut tx = e
+            .begin(TxnOptions::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        tx.put(key(9_000_002, 1), bytes::Bytes::from_static(b"w"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        tx.commit()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .wait()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(drop_tenant_data_here(&e, 9_000_001), 1);
+        let get = |k: Vec<u8>| {
+            let mut t = e
+                .begin(TxnOptions::default())
+                .unwrap_or_else(|e| panic!("{e}"));
+            t.get(&k, ReadMode::Snapshot)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .expect_ready()
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        assert!(get(key(9_000_001, 7)).is_none());
+        assert!(get(key(9_000_002, 1)).is_some());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cfg(vars: &[(&str, &str)]) -> Result<EngineConfig> {
         config_from(

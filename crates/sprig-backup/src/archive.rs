@@ -20,6 +20,20 @@
 //! (how much a lost node can lose at most, once backups leave it), or
 //! when it reaches `segment_bytes` or `segment_entries`.
 //!
+//! **Replicated units (SE762).** Only the replica leading a unit archives
+//! it. A segment's name gives the log range it covers; on a replicated
+//! unit the entries inside may skip indexes (a new leader's empty entry,
+//! membership changes carry nothing to restore). After each segment the
+//! leader writes the unit's head object (`.../head`, the last index
+//! archived), then raises its floor. Every other replica holds its own
+//! floor from the oldest entry it has, and raises it to the head (read at
+//! most every `follow_every`, and only while its log grows), so a new
+//! leader still holds every entry after the head. When a replica takes the
+//! lead it reads the head first and continues after it: no gap, and no
+//! range archived twice. A new leader whose log starts after the head (it
+//! was given a snapshot) logs the gap, and the service takes a new backup
+//! at once so later moments can be restored again.
+//!
 //! Segment body: `magic "SPRBKL1\0" | unit u64 | (index u64 | ts u64 |
 //! len u32 | payload)*`; `ts` is the entry's commit timestamp
 //! ([`crate::payload::entry_ts`]).
@@ -50,6 +64,9 @@ pub struct ArchiveConfig {
     pub segment_bytes: usize,
     /// ... or this many entries.
     pub segment_entries: usize,
+    /// How often a replica that doesn't lead a unit reads the unit's head
+    /// to raise its own floor (only while its log grows).
+    pub follow_every: Duration,
 }
 
 impl Default for ArchiveConfig {
@@ -58,6 +75,7 @@ impl Default for ArchiveConfig {
             close_after: Duration::from_secs(30),
             segment_bytes: 16 << 20,
             segment_entries: 50_000,
+            follow_every: Duration::from_secs(60),
         }
     }
 }
@@ -133,6 +151,13 @@ pub struct PassReport {
     pub bytes: u64,
     /// Units whose upload failed (they're retried next pass).
     pub failed: Vec<(u64, String)>,
+    /// Units this node archives (it leads them, or the engine is one node).
+    pub led: u64,
+    /// Units this node holds as another replica's follower.
+    pub followed: u64,
+    /// Units whose archive got a gap in this pass (the log no longer held
+    /// entries after the archive's head).
+    pub gaps: Vec<u64>,
 }
 
 /// Archives tenant units' log entries.
@@ -142,6 +167,14 @@ pub struct Archiver {
     waiting: Mutex<HashMap<UnitId, Instant>>,
     /// Held by a pass.
     running: Mutex<()>,
+    /// The units this node archived at its last pass: a unit led now and
+    /// not then is taken over (its head read first).
+    led: Mutex<std::collections::HashSet<UnitId>>,
+    /// Units followed here: when their head was last read, and the applied
+    /// index then.
+    checked: Mutex<HashMap<UnitId, (Instant, u64)>>,
+    /// Tenants whose archive has a gap from this node: a new backup is due.
+    rebase: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl std::fmt::Debug for Archiver {
@@ -167,7 +200,16 @@ impl Archiver {
             cfg,
             waiting: Mutex::new(HashMap::new()),
             running: Mutex::new(()),
+            led: Mutex::new(std::collections::HashSet::new()),
+            checked: Mutex::new(HashMap::new()),
+            rebase: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Tenants whose archive got a gap here since the last call (each needs
+    /// a new backup to restore moments after it).
+    pub fn take_rebase(&self) -> Vec<u64> {
+        lock(&self.rebase).drain().collect()
     }
 
     /// Holds the log for each tenant unit `wanted` accepts that isn't held
@@ -205,34 +247,42 @@ impl Archiver {
 
     /// One pass: closes and uploads the segments that are due. With
     /// `force`, everything applied is uploaded now. `target_for` gives a
-    /// tenant's storage, or `None` when its backups are off.
+    /// tenant's storage, or `None` when its backups are off. `leads` says
+    /// whether this node archives a unit: it leads it (a one-node engine
+    /// leads every unit). A unit this node only follows has its floor kept
+    /// at the archive's head (SE762).
     ///
     /// # Errors
-    /// The engine is replicated (the archive runs on one node), or holding
-    /// the log failed. A unit's upload failure is reported, not returned.
+    /// Holding the log failed. A unit's upload failure is reported, not
+    /// returned.
+    #[allow(clippy::too_many_lines)] // the roles, then each unit's step
     pub fn pass(
         &self,
         engine: &Engine,
         target_for: &dyn Fn(u64) -> Result<Option<Arc<dyn BackupTarget>>>,
         keys: &dyn KeyProvider,
+        leads: &dyn Fn(UnitId) -> bool,
         force: bool,
     ) -> Result<PassReport> {
-        if engine.is_replicated() {
-            return Err(SprigError::internal(
-                "archive: the change-log archive runs on a one-node engine for now",
-            ));
-        }
         // One pass at a time: two could move a floor back.
-        let _one = self
-            .running
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = lock(&self.running);
         let mut report = PassReport::default();
         let mut targets: HashMap<UnitId, Arc<dyn BackupTarget>> = HashMap::new();
         let mut off: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
-        for (u, _) in engine.units() {
+        let mut follow: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
+        let units = engine.units();
+        for &(u, applied) in &units {
             if !is_tenant_unit(u) {
                 continue;
+            }
+            if !leads(u) {
+                // A follower reads the tenant's settings only when its
+                // head check is due: most of what a node holds it doesn't
+                // lead, and its catalog may not be cached here.
+                follow.insert(u);
+                if !self.follow_due(u, applied) {
+                    continue;
+                }
             }
             match target_for(u.0) {
                 Ok(Some(t)) => {
@@ -244,29 +294,56 @@ impl Archiver {
                 Err(e) => report.failed.push((u.0, e.to_string())),
             }
         }
-        self.hold(engine, &|u| targets.contains_key(&u), &|u| off.contains(&u))?;
-        for (u, applied) in engine.units() {
+        // Every replica holds its log from the oldest entry it has, from
+        // the first time it sees the unit, until the archive's head says
+        // what it may drop.
+        let unheld = |u: UnitId| !off.contains(&u) && engine.log_floor_of(u, FLOOR).is_none();
+        self.hold(
+            engine,
+            &|u| targets.contains_key(&u) || (follow.contains(&u) && unheld(u)),
+            &|u| off.contains(&u),
+        )?;
+        let prev_led = lock(&self.led).clone();
+        let mut now_led = std::collections::HashSet::new();
+        for (u, applied) in units {
             // Only what the log has synced: an entry applied but not yet
             // durable could vanish in a power loss after it was archived.
             let applied = applied.min(engine.consensus().durable_index(u));
+            if follow.contains(&u) {
+                report.followed += 1;
+                lock(&self.waiting).remove(&u);
+                if let Some(target) = targets.get(&u)
+                    && let Err(e) = self.follow_head(engine, target.as_ref(), keys, u, applied)
+                {
+                    tracing::debug!(unit = u.0, error = %e, "reading the archive's head failed; the log stays held");
+                }
+                continue;
+            }
             let Some(target) = targets.get(&u) else {
                 continue;
             };
-            let Some(floor) = engine.log_floor_of(u, FLOOR) else {
+            let Some(mut floor) = engine.log_floor_of(u, FLOOR) else {
                 continue;
             };
+            report.led += 1;
+            if !prev_led.contains(&u) {
+                // Taken over (or the first pass): continue after the head.
+                match Self::take_over(engine, target.as_ref(), keys, u, floor, applied) {
+                    Ok(Some(f)) => floor = f,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        report.failed.push((u.0, e.to_string()));
+                        continue;
+                    }
+                }
+            }
+            now_led.insert(u);
             if floor >= applied {
-                self.waiting
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&u);
+                lock(&self.waiting).remove(&u);
                 continue;
             }
             let due = force || {
-                let mut w = self
-                    .waiting
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut w = lock(&self.waiting);
                 let since = *w.entry(u).or_insert_with(Instant::now);
                 since.elapsed() >= self.cfg.close_after
                     || applied - floor >= self.cfg.segment_entries as u64
@@ -275,14 +352,15 @@ impl Archiver {
                 continue;
             }
             match self.archive_unit(engine, target.as_ref(), keys, u, floor, applied) {
-                Ok((segs, n, bytes)) => {
+                Ok((segs, n, bytes, gap)) => {
                     report.segments += segs;
                     report.entries += n;
                     report.bytes += bytes;
-                    self.waiting
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&u);
+                    if gap {
+                        report.gaps.push(u.0);
+                        lock(&self.rebase).insert(u.0);
+                    }
+                    lock(&self.waiting).remove(&u);
                 }
                 Err(e) => {
                     tracing::warn!(unit = u.0, error = %e, "archiving a unit's log failed; retrying next pass");
@@ -290,11 +368,74 @@ impl Archiver {
                 }
             }
         }
+        *lock(&self.led) = now_led;
         Ok(report)
     }
 
-    /// Uploads `floor+1 ..= applied` of `u` in segments, raising the floor
-    /// after each.
+    /// Whether a followed unit's head is due a read: never read, or
+    /// `follow_every` since the last read and the log grew since.
+    fn follow_due(&self, u: UnitId, applied: u64) -> bool {
+        lock(&self.checked)
+            .get(&u)
+            .is_none_or(|(at, seen)| at.elapsed() >= self.cfg.follow_every && *seen < applied)
+    }
+
+    /// A follower's step: reads the unit's head and raises this node's
+    /// floor to it (never above what is applied here).
+    fn follow_head(
+        &self,
+        engine: &Engine,
+        target: &dyn BackupTarget,
+        keys: &dyn KeyProvider,
+        u: UnitId,
+        applied: u64,
+    ) -> Result<()> {
+        lock(&self.checked).insert(u, (Instant::now(), applied));
+        let Some(head) = read_head(target, keys, u)? else {
+            return Ok(());
+        };
+        let to = head.min(applied);
+        if engine.log_floor_of(u, FLOOR).is_some_and(|f| f < to) {
+            engine.set_log_floors(FLOOR, &[(u, to)])?;
+        }
+        Ok(())
+    }
+
+    /// A unit this node starts archiving: the floor moves up to the
+    /// archive's head (the head object, else the newest segment), so the
+    /// archive continues right after it. `None`: this replica hasn't
+    /// applied the head yet; it tries again next pass.
+    fn take_over(
+        engine: &Engine,
+        target: &dyn BackupTarget,
+        keys: &dyn KeyProvider,
+        u: UnitId,
+        floor: u64,
+        applied: u64,
+    ) -> Result<Option<u64>> {
+        let head = match read_head(target, keys, u)? {
+            Some(h) => Some(h),
+            None => segments(target, u.0, u.0)?.last().map(|(_, last, _)| *last),
+        };
+        match head {
+            Some(h) if h > floor && h > applied => Ok(None),
+            Some(h) if h > floor => {
+                engine.set_log_floors(FLOOR, &[(u, h)])?;
+                tracing::info!(
+                    unit = u.0,
+                    from = h + 1,
+                    "archive: this node continues the unit's archive"
+                );
+                Ok(Some(h))
+            }
+            _ => Ok(Some(floor)),
+        }
+    }
+
+    /// Uploads `floor+1 ..= applied` of `u` in segments, writing the head
+    /// and raising the floor after each. Returns (segments, entries, bytes,
+    /// whether the log had a gap after the floor).
+    #[allow(clippy::too_many_lines)] // the reads, the cut, the upload
     fn archive_unit(
         &self,
         engine: &Engine,
@@ -303,9 +444,10 @@ impl Archiver {
         u: UnitId,
         mut floor: u64,
         applied: u64,
-    ) -> Result<(u64, u64, u64)> {
+    ) -> Result<(u64, u64, u64, bool)> {
         let key = keys.key_for(u.0)?;
-        let (mut segs, mut n, mut bytes) = (0u64, 0u64, 0u64);
+        let replicated = engine.is_replicated_unit(u);
+        let (mut segs, mut n, mut bytes, mut gap) = (0u64, 0u64, 0u64, false);
         'segments: while floor < applied {
             // Read in steps, cutting the segment at its size limits.
             let mut seg: Vec<LogEntry> = Vec::new();
@@ -316,9 +458,10 @@ impl Archiver {
                 let first_held = engine.log_first_index_of(u);
                 if seg.is_empty() && first_held.is_some_and(|f| f > next) {
                     // The log was trimmed past the floor (it was set too
-                    // late, or by an older binary): the archive has a gap
-                    // here, which restores refuse to cross. Go on from the
-                    // oldest entry held.
+                    // late, by an older binary, or this replica was given
+                    // a snapshot): the archive has a gap here, which
+                    // restores refuse to cross. Go on from the oldest
+                    // entry held.
                     let f = first_held.unwrap_or(next);
                     tracing::warn!(
                         unit = u.0,
@@ -329,51 +472,110 @@ impl Archiver {
                     engine.set_log_floors(FLOOR, &[(u, f - 1)])?;
                     floor = f - 1;
                     next = f;
+                    gap = true;
                     continue;
                 }
-                let got = engine.log().entries(u, next, to)?;
-                if got.is_empty() {
+                let got = unit_entries(engine, u, next, to)?;
+                if !replicated && got.is_empty() {
                     break;
                 }
                 for e in got {
-                    if e.index != next {
+                    if e.index < next || (!replicated && e.index != next) {
                         return Err(SprigError::internal(format!(
                             "archive: unit {} log skips from {next} to {}",
                             u.0, e.index
                         )));
                     }
+                    // A replicated log has indexes without a payload: the
+                    // segment's range covers them.
                     seg_bytes += e.data.len();
+                    next = e.index + 1;
                     seg.push(e);
-                    next += 1;
                     if seg_bytes >= self.cfg.segment_bytes || seg.len() >= self.cfg.segment_entries
                     {
                         break 'fill;
                     }
                 }
+                if replicated {
+                    next = next.max(to);
+                }
             }
-            if seg.is_empty() && floor >= applied {
-                break 'segments;
-            }
-            let (Some(first), Some(last)) =
-                (seg.first().map(|e| e.index), seg.last().map(|e| e.index))
-            else {
+            let last = next - 1;
+            if last <= floor {
+                if seg.is_empty() && floor >= applied {
+                    break 'segments;
+                }
                 return Err(SprigError::internal(format!(
                     "archive: unit {} log no longer holds entry {} (the archive has a gap)",
                     u.0,
                     floor + 1
                 )));
-            };
+            }
+            if seg.is_empty() {
+                // Only entries without a payload so far: nothing to
+                // restore; they go with the next segment's range.
+                break 'segments;
+            }
+            let first = floor + 1;
             let name = segment_name(u.0, u.0, first, last);
             let body = encode_segment(u.0, &seg);
             target.put(&name, &key.seal(&name, &body)?)?;
+            write_head(target, &key, u, last)?;
             engine.set_log_floors(FLOOR, &[(u, last)])?;
             segs += 1;
             n += seg.len() as u64;
             bytes += seg_bytes as u64;
             floor = last;
         }
-        Ok((segs, n, bytes))
+        Ok((segs, n, bytes, gap))
     }
+}
+
+/// The committed entries `from..to` of `u`, from whichever log holds it.
+fn unit_entries(engine: &Engine, u: UnitId, from: u64, to: u64) -> Result<Vec<LogEntry>> {
+    if engine.is_replicated_unit(u) {
+        return match engine.replicated_log() {
+            Some(r) => r.entries(u, from, to),
+            None => Ok(Vec::new()),
+        };
+    }
+    engine.log().entries(u, from, to)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The unit's head: the last log index archived, sealed.
+///
+/// # Errors
+/// The storage failed, or the object doesn't open with this node's key.
+pub fn read_head(
+    target: &dyn BackupTarget,
+    keys: &dyn KeyProvider,
+    u: UnitId,
+) -> Result<Option<u64>> {
+    let name = crate::head_name(u.0, u.0);
+    let Some(sealed) = target.get(&name)? else {
+        return Ok(None);
+    };
+    let key = keys.key_for(u.0)?;
+    let b = key.open(&name, &sealed)?;
+    let arr: [u8; 8] = b
+        .as_slice()
+        .try_into()
+        .map_err(|_| SprigError::internal(format!("archive: head {name} is malformed")))?;
+    Ok(Some(u64::from_be_bytes(arr)))
+}
+
+fn write_head(
+    target: &dyn BackupTarget,
+    key: &crate::crypt::DataKey,
+    u: UnitId,
+    last: u64,
+) -> Result<()> {
+    let name = crate::head_name(u.0, u.0);
+    target.put(&name, &key.seal(&name, &last.to_be_bytes())?)
 }
 
 /// The archived segments of `unit` of `tenant`: (first, last, name), by

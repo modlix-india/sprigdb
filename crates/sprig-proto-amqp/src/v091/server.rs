@@ -450,8 +450,14 @@ where
     // The vhost's own limit (its tenant's or database's), else the
     // listener's.
     let mut cfg = cfg;
-    if let Some(max) = svc.backend.max_message_bytes(&principal, &vhost_name).await {
-        cfg.max_message_bytes = max;
+    match svc.backend.max_message_bytes(&principal, &vhost_name).await {
+        Ok(Some(max)) => cfg.max_message_bytes = max,
+        Ok(None) => {}
+        Err(e) => {
+            let e = e.with_reply(reply::NOT_ALLOWED);
+            refuse(&mut rd, &mut wr, &mut inb, &e).await;
+            return Err(e);
+        }
     }
     put_method(&mut out, 0, &ConnectionOpenOk::default().into());
     flush(&mut wr, &mut out).await?;

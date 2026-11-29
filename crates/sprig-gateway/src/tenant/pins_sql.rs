@@ -65,6 +65,20 @@ pub enum PinAnswer {
     Rows(LocalAnswer),
 }
 
+/// 39960 for a tenant without a MariaDB cluster (SE765): pins and the
+/// sharding advisor's runs are rows of a cluster's catalog tables
+/// (`group_pins`, `advisor_runs`), which the engine catalog doesn't have;
+/// an engine tenant's tables split as engine shards instead.
+#[must_use]
+pub fn not_on_engine() -> SprigError {
+    SprigError::new(
+        SprigCode::NotOnEngine,
+        "SPRIG PIN, SPRIG UNPIN, SPRIG SHOW PINS and SPRIG SHOW ADVICE need a tenant with a \
+         MariaDB cluster: they read and write that cluster's sharding tables. This tenant's \
+         data is on the storage engine, whose tables split into engine shards instead",
+    )
+}
+
 fn no_database() -> SprigError {
     SprigError::standard(1046, *b"3D000", "No database selected")
 }

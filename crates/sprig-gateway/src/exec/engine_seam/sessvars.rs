@@ -350,6 +350,17 @@ fn default_of(persona: Persona, name: &str) -> Option<(Kind, &'static str)> {
     v.map(|v| (*kind, v))
 }
 
+/// The port's server's default `sql_mode` (a new session's, and what
+/// `SET sql_mode = DEFAULT` gives).
+pub(super) fn default_sql_mode(on_mysql: bool) -> &'static str {
+    let persona = if on_mysql {
+        Persona::MySql84
+    } else {
+        Persona::MariaDb
+    };
+    default_of(persona, "sql_mode").map_or("", |(_, v)| v)
+}
+
 /// Whole-number variables both servers report as signed.
 const SIGNED_NUMS: &[&str] = &["innodb_autoinc_lock_mode"];
 

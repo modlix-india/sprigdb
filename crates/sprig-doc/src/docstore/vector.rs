@@ -102,6 +102,16 @@ pub enum Similarity {
 }
 
 impl Similarity {
+    /// Atlas's name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Euclidean => "euclidean",
+            Self::Cosine => "cosine",
+            Self::DotProduct => "dotProduct",
+        }
+    }
+
     fn parse(s: &str) -> Option<Self> {
         match s {
             "euclidean" => Some(Self::Euclidean),
@@ -309,7 +319,125 @@ impl SearchDef {
             raw_dot,
         })
     }
+
+    /// The checked form a record keeps ([`CHECKED_VERSION`]).
+    #[must_use]
+    pub fn to_checked(&self) -> Document {
+        let vectors: Vec<Bson> = self
+            .vectors
+            .iter()
+            .map(|v| {
+                Bson::Document(doc! {
+                    "path": &v.path,
+                    "dims": i64::try_from(v.dims).unwrap_or(i64::MAX),
+                    "similarity": v.similarity.name(),
+                    "flat": v.flat,
+                    "maxEdges": i32::from(v.max_edges),
+                    "edgeCandidates": i32::from(v.edge_candidates),
+                })
+            })
+            .collect();
+        doc! {"v": CHECKED_VERSION, "vectors": vectors, "filters": self.filters.clone(), "rawDot": self.raw_dot}
+    }
+
+    /// A record's checked form; `None` for another version or a damaged
+    /// one (the caller checks the definition again).
+    #[must_use]
+    pub fn from_checked(d: &Document) -> Option<Self> {
+        if d.get_i32("v").ok()? != CHECKED_VERSION {
+            return None;
+        }
+        let mut vectors = Vec::new();
+        for v in d.get_array("vectors").ok()? {
+            let v = v.as_document()?;
+            vectors.push(VectorField {
+                path: v.get_str("path").ok()?.to_owned(),
+                dims: whole(v.get("dims")?, 1, MAX_DIMS)?,
+                similarity: Similarity::parse(v.get_str("similarity").ok()?)?,
+                flat: v.get_bool("flat").ok()?,
+                max_edges: u16::try_from(v.get_i32("maxEdges").ok()?).ok()?,
+                edge_candidates: u16::try_from(v.get_i32("edgeCandidates").ok()?).ok()?,
+            });
+        }
+        let filters = d
+            .get_array("filters")
+            .ok()?
+            .iter()
+            .map(|f| f.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            vectors,
+            filters,
+            raw_dot: d.get_bool("rawDot").ok()?,
+        })
+    }
+
+    /// A stored definition that today's checks refuse (an older build
+    /// accepted it), read as far as it can be: each `vector` field with a
+    /// path, a `numDimensions` in range and a known `similarity` (anything
+    /// else of it at its default), each `filter` field with a path, at most
+    /// [`MAX_FIELDS`] vector fields; the rest is ignored. Never fails: an
+    /// index left with no vector field still lists, and searches on it
+    /// answer that the path isn't indexed.
+    #[must_use]
+    pub fn parse_lenient(def: &Document) -> Self {
+        let raw_dot = def.get_str("sprigDotProduct") == Ok("raw");
+        let mut vectors: Vec<VectorField> = Vec::new();
+        let mut filters: Vec<String> = Vec::new();
+        for f in def
+            .get_array("fields")
+            .map(|a| a.iter().filter_map(Bson::as_document).collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            let Ok(path) = f.get_str("path") else {
+                continue;
+            };
+            if check_path(path).is_err()
+                || vectors.iter().any(|v| v.path == path)
+                || filters.iter().any(|p| p == path)
+            {
+                continue;
+            }
+            match f.get_str("type") {
+                Ok("vector") if vectors.len() < MAX_FIELDS => {
+                    let (Some(dims), Some(similarity)) = (
+                        f.get("numDimensions").and_then(|v| whole(v, 1, MAX_DIMS)),
+                        Similarity::parse(f.get_str("similarity").unwrap_or("")),
+                    ) else {
+                        continue;
+                    };
+                    let h = f.get_document("hnswOptions").ok();
+                    let opt = |k: &str, lo: usize, hi: usize, dflt: u16| {
+                        h.and_then(|h| h.get(k))
+                            .and_then(|v| whole(v, lo, hi))
+                            .and_then(|n| u16::try_from(n).ok())
+                            .unwrap_or(dflt)
+                    };
+                    vectors.push(VectorField {
+                        path: path.to_owned(),
+                        dims,
+                        similarity,
+                        flat: f.get_str("indexingMethod") == Ok("flat"),
+                        max_edges: opt("maxEdges", 16, 64, 16),
+                        edge_candidates: opt("numEdgeCandidates", 100, 3200, 100),
+                    });
+                }
+                Ok("filter") => filters.push(path.to_owned()),
+                _ => {}
+            }
+        }
+        Self {
+            vectors,
+            filters,
+            raw_dot,
+        }
+    }
 }
+
+/// The version of the checked definition a record keeps beside the
+/// definition as sent (`checked.v`). A build that changes the checked
+/// form raises it; entries of other versions are checked again.
+pub const CHECKED_VERSION: i32 = 1;
 
 /// One search index of a collection, as its record keeps it.
 #[derive(Debug, Clone)]
@@ -328,27 +456,49 @@ pub struct SearchIndexMeta {
 }
 
 impl SearchIndexMeta {
-    /// The record's entry.
+    /// The record's entry: the definition as sent, and its checked form
+    /// ([`CHECKED_VERSION`]), which later builds read instead of checking
+    /// the definition again.
     #[must_use]
     pub fn to_record(&self) -> Document {
-        doc! {"id": &self.id, "name": &self.name, "slot": i32::from(self.slot), "type": "vectorSearch", "definition": self.definition.clone()}
+        doc! {"id": &self.id, "name": &self.name, "slot": i32::from(self.slot), "type": "vectorSearch",
+        "definition": self.definition.clone(), "checked": self.def.to_checked()}
     }
 
-    /// From a record's entry.
+    /// From a record's entry. The checked form is read when the entry has
+    /// one this build knows; otherwise (an entry written before it, or by a
+    /// newer build) the definition is checked again, and one today's checks
+    /// refuse is read leniently ([`SearchDef::parse_lenient`]): a stored
+    /// definition never stops its collection from loading.
     ///
     /// # Errors
     /// The entry is damaged.
     pub fn from_record(d: &Document) -> Result<Self, MongoError> {
         let damaged = || MongoError::new(code::INTERNAL_ERROR, "damaged search index record");
         let definition = d.get_document("definition").map_err(|_| damaged())?.clone();
+        let def = d
+            .get_document("checked")
+            .ok()
+            .and_then(SearchDef::from_checked)
+            .or_else(|| SearchDef::parse(&definition).ok())
+            .unwrap_or_else(|| SearchDef::parse_lenient(&definition));
         Ok(Self {
             id: d.get_str("id").map_err(|_| damaged())?.to_owned(),
             name: d.get_str("name").map_err(|_| damaged())?.to_owned(),
             slot: u16::try_from(d.get_i32("slot").map_err(|_| damaged())?)
                 .map_err(|_| damaged())?,
-            def: SearchDef::parse(&definition)?,
+            def,
             definition,
         })
+    }
+
+    /// Whether this index is the one `which` (name, id) names: every one
+    /// given must match (at least one is).
+    #[must_use]
+    pub fn is(&self, which: (Option<&str>, Option<&str>)) -> bool {
+        (which.0.is_some() || which.1.is_some())
+            && which.0.is_none_or(|n| n == self.name)
+            && which.1.is_none_or(|d| d == self.id)
     }
 
     /// The graph the node keeps for vector field `i` (`None`: searched
@@ -412,6 +562,43 @@ pub enum GraphState {
     /// graph, a graph that failed or is over its memory budget): every
     /// search is exact. The reason, for listings.
     Exact(String),
+}
+
+/// What one collection's record says about its graphs
+/// ([`DocStore::graph_catalog`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollGraphs {
+    /// Every graph of its search indexes.
+    pub graphs: Vec<GraphSpec>,
+    /// The first graph slot not given out when the record was read: a
+    /// graph at or past it belongs to a definition newer than the read.
+    pub next_slot: u32,
+}
+
+/// The graphs of a tenant's collections, read fresh from their records.
+#[derive(Debug, Clone, Default)]
+pub struct GraphCatalog {
+    /// The first collection object not given out when the records were
+    /// read: a graph of an object at or past it is newer than the read.
+    pub next_object: u32,
+    /// By collection object.
+    pub colls: std::collections::HashMap<u32, CollGraphs>,
+}
+
+impl GraphCatalog {
+    /// Whether the node's graph at `slot` of collection `object` is one no
+    /// index names any more (its index dropped or redefined, or its
+    /// collection dropped). A graph newer than the read is never stale.
+    #[must_use]
+    pub fn is_stale(&self, object: u32, slot: u32) -> bool {
+        if object >= self.next_object {
+            return false;
+        }
+        match self.colls.get(&object) {
+            None => true,
+            Some(c) => slot < c.next_slot && !c.graphs.iter().any(|g| g.slot == slot),
+        }
+    }
 }
 
 /// The node's vector graphs over collections (the gateway's, over the
@@ -988,6 +1175,64 @@ impl DocStore {
         }
     }
 
+    /// The graphs `tenant`'s collections have now, as their records say:
+    /// a fresh read of the store, never the node's cache of them (another
+    /// node may have changed them while it led the unit), for the host's
+    /// sweep of graphs no index names any more.
+    ///
+    /// # Errors
+    /// The store failed.
+    pub fn graph_catalog(&self, tenant: u64) -> Result<GraphCatalog, MongoError> {
+        let p = super::layout::coll_records(tenant, None);
+        let end = super::layout::after_prefix(&p);
+        let mut t = self.begin(false);
+        let counter = t.get(&super::layout::coll_counter(tenant));
+        let rows = t.scan(&p, &end, sprig_engine::txn::Dir::Forward, usize::MAX);
+        t.rollback();
+        let n = counter?
+            .and_then(|v| <[u8; 4]>::try_from(&v[..]).ok())
+            .map_or(1, u32::from_be_bytes);
+        let mut out = GraphCatalog {
+            next_object: super::layout::Space::new(tenant, n).object,
+            colls: std::collections::HashMap::new(),
+        };
+        for (_, v) in rows? {
+            let Ok(rec) = Document::from_reader(&mut &v[..]) else {
+                continue;
+            };
+            let Some(object) = rec
+                .get_i64("n")
+                .ok()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(|n| super::layout::Space::new(tenant, n).object)
+            else {
+                continue;
+            };
+            let (db, name) = (
+                rec.get_str("db").unwrap_or(""),
+                rec.get_str("name").unwrap_or(""),
+            );
+            let graphs = match super::catalog::CollMeta::from_record(db, name, &rec) {
+                Ok(m) => CollGraphs {
+                    graphs: m
+                        .search_indexes
+                        .iter()
+                        .flat_map(SearchIndexMeta::graphs)
+                        .collect(),
+                    next_slot: u32::from(m.next_search) * u32::try_from(MAX_FIELDS).unwrap_or(16),
+                },
+                // A record this build can't read: none of its graphs is
+                // known to be stale.
+                Err(_) => CollGraphs {
+                    graphs: Vec::new(),
+                    next_slot: 0,
+                },
+            };
+            out.colls.insert(object, graphs);
+        }
+        Ok(out)
+    }
+
     /// The `$vectorSearch` stage over collection `c` (`None`: missing),
     /// reading in `t`. `in_txn`: the reader is a transaction or a kept
     /// snapshot, whose view a graph (at the latest commit) doesn't follow.
@@ -1318,8 +1563,9 @@ impl DocStore {
         Ok(out)
     }
 
-    /// `updateSearchIndex` (by `name` or `id`): a new definition under the
-    /// same id; its graphs are built again.
+    /// `updateSearchIndex` (by `name`, `id`, or both, which must then name
+    /// the same index): a new definition under the same id; its graphs are
+    /// built again.
     ///
     /// # Errors
     /// 26 for a missing collection; 27 for a missing index; 2 for a
@@ -1340,11 +1586,7 @@ impl DocStore {
             ));
         };
         let mut meta = c.meta.clone();
-        let Some(ix) = meta
-            .search_indexes
-            .iter_mut()
-            .find(|i| which.0.is_some_and(|n| n == i.name) || which.1.is_some_and(|d| d == i.id))
-        else {
+        let Some(ix) = meta.search_indexes.iter_mut().find(|i| i.is(which)) else {
             return Err(MongoError::new(
                 code::INDEX_NOT_FOUND,
                 format!(
@@ -1368,8 +1610,8 @@ impl DocStore {
         Ok(())
     }
 
-    /// `dropSearchIndex` (by `name` or `id`); a missing index or
-    /// collection is no error.
+    /// `dropSearchIndex` (by `name`, `id`, or both, which must then name
+    /// the same index); a missing index or collection is no error.
     ///
     /// # Errors
     /// The store failed.
@@ -1385,9 +1627,7 @@ impl DocStore {
         };
         let mut meta = c.meta.clone();
         let before = meta.search_indexes.len();
-        meta.search_indexes.retain(|i| {
-            !(which.0.is_some_and(|n| n == i.name) || which.1.is_some_and(|d| d == i.id))
-        });
+        meta.search_indexes.retain(|i| !i.is(which));
         if meta.search_indexes.len() == before {
             return Ok(());
         }

@@ -482,6 +482,10 @@ pub struct DocStore {
     path: Arc<dyn CommitPath>,
     /// Collections by tenant and name, as last read or changed.
     colls: Mutex<HashMap<(u64, Name), Arc<Coll>>>,
+    /// Per tenant: the leader epoch of its unit its cached collections
+    /// were read under (a regained leadership reads them again: another
+    /// leader may have changed them meanwhile).
+    epochs: Mutex<HashMap<u64, u64>>,
     /// Per tenant: writers hold it shared for a statement (or a
     /// transaction); DDL holds it exclusively, so no write runs against an
     /// old index list.
@@ -524,6 +528,7 @@ impl DocStore {
         Self {
             path,
             colls: Mutex::new(HashMap::new()),
+            epochs: Mutex::new(HashMap::new()),
             ddl: Mutex::new(HashMap::new()),
             max_sort_bytes: 100 * 1024 * 1024,
             stage_bytes: 100 * 1024 * 1024,
@@ -715,16 +720,47 @@ impl DocStore {
     /// The store failed, or the record is damaged.
     pub fn coll(&self, tenant: u64, name: &Name) -> Result<Option<Arc<Coll>>, MongoError> {
         self.note_tenant(tenant);
-        if let Some(c) = self.cache().get(&(tenant, name.clone())) {
+        let epoch = self.cache_epoch(tenant);
+        if epoch.is_some()
+            && let Some(c) = self.cache().get(&(tenant, name.clone()))
+        {
             return Ok(Some(Arc::clone(c)));
         }
         let mut t = self.begin(false);
         let got = Self::load(&mut t, tenant, name)?;
         t.rollback();
-        if let Some(c) = &got {
+        // Kept only if the leadership it was read under still stands.
+        if let (Some(c), Some(e)) = (&got, epoch)
+            && self.cache_epoch(tenant) == Some(e)
+        {
             self.cache().insert((tenant, name.clone()), Arc::clone(c));
         }
         Ok(got)
+    }
+
+    /// The leader epoch under which the cache's copies of `tenant`'s
+    /// collections can be used (`None`: they can't), by the engine's rule
+    /// for caches of a unit's state: a cache is built under the epoch this
+    /// node leads the unit under, and rebuilt when it differs. A changed
+    /// epoch forgets them (another node led the unit in between and may
+    /// have changed their records); epoch 0 (another node leads the unit,
+    /// or none does) reads the records each time, since changes made there
+    /// don't pass through this cache.
+    fn cache_epoch(&self, tenant: u64) -> Option<u64> {
+        let unit = self.path.unit_of(&layout::coll_records(tenant, None));
+        let epoch = self.path.leader_epoch_of(unit);
+        if epoch == 0 {
+            return None;
+        }
+        let was = self
+            .epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tenant, epoch);
+        if was != Some(epoch) {
+            self.forget(tenant);
+        }
+        Some(epoch)
     }
 
     fn load(t: &mut DocTxn, tenant: u64, name: &Name) -> Result<Option<Arc<Coll>>, MongoError> {

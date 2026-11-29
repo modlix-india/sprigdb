@@ -81,9 +81,10 @@ pub fn backup_cfg_at(dir: &Path) -> ServiceConfig {
         default_location: dir.join("backups").display().to_string(),
         tick: Duration::from_millis(50),
         archive: ArchiveConfig::default(),
-        policy: Arc::new(|_| Policy::default()),
+        policy: Arc::new(|_| Ok(Policy::default())),
         daily_hour: Arc::new(|| 0),
         rate_mb_per_sec: Arc::new(|| 0),
+        leads: None,
     }
 }
 

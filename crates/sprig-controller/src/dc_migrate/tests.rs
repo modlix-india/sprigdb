@@ -38,6 +38,7 @@ fn load(dc: &str, spare: f64, now: u64) -> DcLoad {
         cpu_spare: spare,
         conn_spare: spare,
         clusters: 1,
+        engine_nodes: 0,
         dc_epoch: 1,
         stable_since_ms: 1,
         at_ms: now,

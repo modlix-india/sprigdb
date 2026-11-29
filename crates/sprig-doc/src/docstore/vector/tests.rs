@@ -4,6 +4,7 @@ use bson::{Bson, doc};
 
 use super::*;
 use crate::docstore::catalog::CollMeta;
+use crate::docstore::layout;
 
 fn def(sim: &str) -> Document {
     doc! {"fields": [
@@ -371,4 +372,150 @@ fn search_stages_are_found_in_sub_pipelines() {
     let f = doc! {"$facet": {"a": [{"$count": "n"}], "b": [{"$listSearchIndexes": {}}]}};
     assert_eq!(check_facet(&f).unwrap_err().code, 40600);
     assert!(check_facet(&doc! {"$facet": {"a": [{"$count": "n"}]}}).is_ok());
+}
+
+fn meta(id: &str, name: &str, slot: u16, d: &Document) -> SearchIndexMeta {
+    SearchIndexMeta {
+        id: id.into(),
+        name: name.into(),
+        slot,
+        def: SearchDef::parse(d).unwrap(),
+        definition: d.clone(),
+    }
+}
+
+#[test]
+fn records_keep_the_checked_form_and_read_it_back_without_the_parser() {
+    let d = doc! {"fields": [
+        {"type": "vector", "path": "a.v", "numDimensions": 24, "similarity": "dotProduct",
+         "hnswOptions": {"maxEdges": 32, "numEdgeCandidates": 400}},
+        {"type": "vector", "path": "w", "numDimensions": 3, "similarity": "euclidean", "indexingMethod": "flat"},
+        {"type": "filter", "path": "cat"},
+    ], "sprigDotProduct": "raw"};
+    let m = meta("abc", "vx", 3, &d);
+    let r = m.to_record();
+    let checked = r.get_document("checked").unwrap();
+    assert_eq!(checked.get_i32("v").unwrap(), CHECKED_VERSION);
+    assert_eq!(SearchDef::from_checked(checked).unwrap(), m.def);
+    assert_eq!(SearchIndexMeta::from_record(&r).unwrap().def, m.def);
+    // A definition a later parser refuses (here: a field it doesn't know)
+    // still loads from the checked form, unchanged.
+    let mut r2 = r.clone();
+    let mut sent = d.clone();
+    sent.insert("someFutureField", true);
+    assert!(SearchDef::parse(&sent).is_err());
+    r2.insert("definition", sent.clone());
+    let back = SearchIndexMeta::from_record(&r2).unwrap();
+    assert_eq!(back.def, m.def);
+    assert_eq!(back.definition, sent);
+    // A checked form of another version (a newer build's) is not trusted:
+    // the definition is checked again.
+    let mut r3 = r.clone();
+    let mut c3 = checked.clone();
+    c3.insert("v", CHECKED_VERSION + 1);
+    c3.insert("vectors", Bson::Array(Vec::new()));
+    r3.insert("checked", c3);
+    assert_eq!(SearchIndexMeta::from_record(&r3).unwrap().def, m.def);
+    // A damaged checked form: the same.
+    let mut r4 = r.clone();
+    r4.insert(
+        "checked",
+        doc! {"v": CHECKED_VERSION, "vectors": [{"path": "a.v"}]},
+    );
+    assert_eq!(SearchIndexMeta::from_record(&r4).unwrap().def, m.def);
+}
+
+#[test]
+fn old_records_today_s_checks_refuse_still_load() {
+    // An entry written before the checked form, whose definition today's
+    // checks refuse: read leniently, and its collection still loads.
+    let sent = doc! {"fields": [
+        {"type": "vector", "path": "v", "numDimensions": 3, "similarity": "cosine",
+         "hnswOptions": {"maxEdges": 999}, "newOption": 1},
+        {"type": "vector", "path": "bad", "numDimensions": 0, "similarity": "cosine"},
+        {"type": "filter", "path": "cat", "extra": true},
+        {"type": "somethingNew", "path": "x"},
+    ], "newTopLevel": {}};
+    assert!(SearchDef::parse(&sent).is_err());
+    let entry = doc! {"id": "abc", "name": "vx", "slot": 1, "type": "vectorSearch", "definition": sent.clone()};
+    let back = SearchIndexMeta::from_record(&entry).unwrap();
+    assert_eq!(back.def.vectors.len(), 1);
+    let v = &back.def.vectors[0];
+    assert_eq!(
+        (v.path.as_str(), v.dims, v.similarity),
+        ("v", 3, Similarity::Cosine)
+    );
+    assert_eq!((v.max_edges, v.edge_candidates), (16, 100));
+    assert_eq!(back.def.filters, ["cat"]);
+    assert_eq!(back.definition, sent);
+    let mut c = CollMeta::new("d", "c", 7, Document::new());
+    c.next_search = 2;
+    let mut rec = c.to_record();
+    rec.insert("search_indexes", vec![Bson::Document(entry)]);
+    let loaded = CollMeta::from_record("d", "c", &rec).unwrap();
+    assert_eq!(loaded.search_indexes.len(), 1);
+    // Nothing usable at all: the index still loads, with no vector field.
+    let none = doc! {"id": "d", "name": "n", "slot": 2, "definition": {"fields": "?"}};
+    assert!(
+        SearchIndexMeta::from_record(&none)
+            .unwrap()
+            .def
+            .vectors
+            .is_empty()
+    );
+    // An entry written today: the same definition as checked then.
+    let ok = meta("e", "ok", 3, &def("euclidean"));
+    assert_eq!(
+        SearchIndexMeta::from_record(&ok.to_record()).unwrap().def,
+        SearchDef::parse(&def("euclidean")).unwrap()
+    );
+}
+
+#[test]
+fn an_index_named_by_name_and_id_matches_both() {
+    let a = meta("id-a", "a", 1, &def("cosine"));
+    assert!(a.is((Some("a"), None)));
+    assert!(a.is((None, Some("id-a"))));
+    assert!(a.is((Some("a"), Some("id-a"))));
+    assert!(!a.is((Some("a"), Some("id-b"))));
+    assert!(!a.is((Some("b"), Some("id-a"))));
+    assert!(!a.is((None, None)));
+}
+
+#[test]
+fn a_graph_is_stale_only_when_the_read_knows_it_went() {
+    let base = layout::Space::new(9, 1).object;
+    let mut cat = GraphCatalog {
+        next_object: base + 3,
+        colls: std::collections::HashMap::new(),
+    };
+    let ix = meta("i", "vx", 2, &def("cosine"));
+    cat.colls.insert(
+        base,
+        CollGraphs {
+            graphs: ix.graphs(),
+            next_slot: 3 * 16,
+        },
+    );
+    cat.colls.insert(
+        base + 1,
+        CollGraphs {
+            graphs: Vec::new(),
+            next_slot: 0,
+        },
+    );
+    let slot = ix.graphs()[0].slot;
+    assert_eq!(slot, 32);
+    // Named by the record: kept.
+    assert!(!cat.is_stale(base, slot));
+    // An older slot (dropped or redefined): stale.
+    assert!(cat.is_stale(base, 16));
+    // A slot past the read (a definition made after it): kept.
+    assert!(!cat.is_stale(base, 48));
+    // A record this build couldn't read: kept.
+    assert!(!cat.is_stale(base + 1, 16));
+    // A collection the records no longer have: stale; one made after the
+    // read: kept.
+    assert!(cat.is_stale(base + 2, 16));
+    assert!(!cat.is_stale(base + 3, 16));
 }

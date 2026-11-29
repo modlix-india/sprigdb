@@ -1194,6 +1194,7 @@ mod tests {
             created_by: 3,
             generation: 1,
             pending: None,
+            declared_by: None,
         };
         assert_eq!(next_generation(&d, &e, &[]), 5);
         e.pending = Some(generation(7, false));
@@ -1260,6 +1261,7 @@ mod tests {
             created_by: 3,
             generation: 1,
             pending: None,
+            declared_by: None,
         };
         assert!(orphans(&d, &text, &[&e]).is_empty());
         // The view: typed by its first row, NULL errors stay NULL.
@@ -1301,6 +1303,7 @@ mod tests {
             created_by: 3,
             generation: 1,
             pending: None,
+            declared_by: None,
         };
         let mut p = generation(2, true);
         p.state = State::Failed;

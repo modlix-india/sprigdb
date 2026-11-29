@@ -347,6 +347,10 @@ fn tenant_context(text: &str) -> bool {
         ".settings)",
         "watch_resolved(",
         "tenant_get(",
+        // Its catalog-in-hand form (`StudioState::tenant_get_in`, over a
+        // catalog `settings_catalog` returned, which refuses on a cache
+        // miss): the tenant's catalog's `setting_ctx` and settings.
+        "tenant_get_in(",
         "OwnedCtx",
         // The gateway's per-tenant readers (`reader::tenant_value` and
         // `reader::tenant_value_latest`): the tenant's own rows from its

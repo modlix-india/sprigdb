@@ -602,13 +602,17 @@ async fn login_phase(
     )
     .known();
     // limits.tenant_connections: 39001 after login.
-    let attached = match ctx.limits.as_ref().map(|l| l.attach(principal.tenant)) {
-        Some(Err(e)) => {
-            let p = ErrPacket::from_error(persona, &e);
-            let _ = write_packet(&mut conn.stream, &mut seq, &p.encode(caps)).await;
-            return Ok(None);
-        }
-        Some(Ok(a)) => Some(a),
+    // The tenant's catalog is loaded first when this gateway doesn't
+    // cache it (39301 when it can't be: never the gateway's own limits).
+    let attached = match ctx.limits.as_ref() {
+        Some(l) => match l.attach(principal.tenant).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                let p = ErrPacket::from_error(persona, &e);
+                let _ = write_packet(&mut conn.stream, &mut seq, &p.encode(caps)).await;
+                return Ok(None);
+            }
+        },
         None => None,
     };
 

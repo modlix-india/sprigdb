@@ -498,6 +498,71 @@ fn engine_in_other_txn() -> SprigError {
     )
 }
 
+/// `INSERT ... SELECT`: the query's rows with each `ENUM` or `SET` value
+/// of a plain select-list column turned into its member text where it goes
+/// into a column that isn't a number (MariaDB and MySQL convert by text
+/// there, by member number into a number column). `None`: nothing to turn.
+fn member_texts(
+    g: &crate::engine::general::General,
+    target: &crate::engine::table::TableDef,
+    cols: &[usize],
+    rows: &[Vec<Datum>],
+) -> Option<Vec<Vec<Datum>>> {
+    use crate::engine::table::ColType;
+    let mut turn: Vec<(usize, std::sync::Arc<[bytes::Bytes]>, bool)> = Vec::new();
+    for (pos, o) in g.origins.iter().enumerate() {
+        let Some(o) = o else { continue };
+        let Some(src) = g
+            .tables
+            .get(o.table)
+            .and_then(|t| t.def.columns.get(o.column))
+        else {
+            continue;
+        };
+        let set = match src.ty {
+            ColType::Enum { .. } => false,
+            ColType::Set { .. } => true,
+            _ => continue,
+        };
+        let Some(dst) = cols.get(pos).and_then(|ci| target.columns.get(*ci)) else {
+            continue;
+        };
+        let number = matches!(
+            dst.ty,
+            ColType::Int { .. }
+                | ColType::Decimal { .. }
+                | ColType::Float
+                | ColType::Double
+                | ColType::Bit { .. }
+                | ColType::Year
+        );
+        if !number {
+            turn.push((pos, src.members.clone(), set));
+        }
+    }
+    if turn.is_empty() {
+        return None;
+    }
+    let mut out = rows.to_vec();
+    for row in &mut out {
+        for (pos, members, set) in &turn {
+            let Some(d) = row.get_mut(*pos) else { continue };
+            let text = match (&*d, set) {
+                (Datum::Enum(i), false) => crate::engine::expr::enum_text(members, *i),
+                (Datum::UInt(i), false) => {
+                    crate::engine::expr::enum_text(members, u16::try_from(*i).unwrap_or(0))
+                }
+                (Datum::Set(m) | Datum::UInt(m), true) => {
+                    crate::engine::expr::set_text(members, *m)
+                }
+                _ => continue,
+            };
+            *d = Datum::Str(text);
+        }
+    }
+    Some(out)
+}
+
 /// The engine's prefix of a database's physical schema names.
 fn schema_prefix(tenant: u64, db: DbId) -> String {
     format!("t{tenant}_d{}_", db.0)
@@ -543,9 +608,22 @@ impl PassSession {
             current,
             backslash: !self.lex_opts().0.no_backslash_escapes,
         };
-        let Some(p) = plan::bind_insert_rows(&bcx, &ins, &rows.rows, rows.columns.len())? else {
+        let Some(mut p) = plan::bind_insert_rows(&bcx, &ins, &rows.rows, rows.columns.len())?
+        else {
             return Err(not_on_engine("INSERT ... SELECT"));
         };
+        // An `ENUM` or `SET` column of the query reaches a string, `ENUM` or
+        // `SET` column as its text, which the target checks against its
+        // own members (1265); only a number column takes its member
+        // number (SE773). The query hands over member numbers.
+        if let crate::engine::plan::Op::Insert { cols, .. } = &p.op
+            && let Some(texts) = member_texts(&g, &p.table, cols, &rows.rows)
+        {
+            match plan::bind_insert_rows(&bcx, &ins, &texts, rows.columns.len())? {
+                Some(q) => p = q,
+                None => return Err(not_on_engine("INSERT ... SELECT")),
+            }
+        }
         // A `UUID`, `INET4` or `INET6` column checks the query's column
         // types first (4078): a strict session's statement fails before
         // any row. (Outside strict mode the rows' own conversions warn.)
@@ -864,7 +942,6 @@ impl PassSession {
         else {
             return Ok(Bound::Elsewhere { tables: true });
         };
-        self.refuse_hidden_columns(text)?;
         let tenant = cat.tenant;
         let mentions = || {
             current.is_some_and(|c| eng.dbs.contains(&c))
@@ -2266,15 +2343,22 @@ impl PassSession {
 
     /// A user's query or write naming one of the engine's hidden columns
     /// (`_sprig_...`: an embedded column's source, hash and shadow columns)
-    /// is refused as an unknown column, as the name layer refuses it: the
-    /// engine's own reading of the text decides, so no comment, quote or
-    /// escape rule can hide the name from one and not the other. The
-    /// gateway's internal statements may name them.
-    fn refuse_hidden_columns(&self, text: &[u8]) -> Result<()> {
+    /// is refused as an unknown column, as the name layer refuses it.
+    /// `client` is the statement as the client sent it, read as the engine
+    /// reads it ([`Self::engine_reading`]), so no comment, quote or escape
+    /// rule can hide the name from one and not the other. Not the name
+    /// layer's rewrite: its `information_schema` and `SHOW` texts name
+    /// `_sprig_` aliases of their own. The gateway's internal statements
+    /// (no client text) may name them.
+    pub(super) fn refuse_hidden_columns(&self, client: &[u8]) -> Result<()> {
         use sprig_sql::lex::{ident_value, lex};
         if self.tenant.as_deref().is_some_and(|ts| ts.types.internal) {
             return Ok(());
         }
+        let Ok(text) = self.engine_reading(client) else {
+            return Ok(());
+        };
+        let text = text.as_slice();
         let Ok(tokens) = lex(text, &self.reading_lex()) else {
             return Ok(());
         };
@@ -2343,6 +2427,9 @@ impl PassSession {
         };
         let canonical = Bytes::from(self.engine_reading(sql)?);
         let sql = &canonical;
+        if let Some(client) = self.eng.entry.clone() {
+            self.refuse_hidden_columns(&client)?;
+        }
         // Once per tenant and process: what dropped tables left behind
         // (a process stopped while it deleted them) goes.
         if let Ok(e) = engine::engine() {
@@ -2730,6 +2817,7 @@ impl PassSession {
         };
         let canonical = Bytes::from(self.engine_reading(rewritten)?);
         let rewritten = &canonical;
+        self.refuse_hidden_columns(client)?;
         // Transaction control is the session's: kept as text and answered
         // at each execute, by the engine's transaction or MariaDB's.
         if !rewritten.contains(&b'?')

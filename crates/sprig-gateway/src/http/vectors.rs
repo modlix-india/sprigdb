@@ -263,6 +263,7 @@ async fn ann_gate(
 }
 
 /// Starts the automatic graph of an `auto` index in the background, once.
+#[allow(clippy::too_many_lines)] // the settings, the gate, the build, the report
 fn maybe_auto(engine: &Arc<SqlEngine>, caller: &Caller, def: &IndexDef) {
     if def.ann_mode != AnnMode::Auto || def.ann_state == index::AnnState::Ready {
         return;
@@ -288,12 +289,22 @@ fn maybe_auto(engine: &Arc<SqlEngine>, caller: &Caller, def: &IndexDef) {
         return;
     };
     let mut def = def.clone();
-    let settings = super::model_settings::vector_for(engine, caller, &def.database);
-    // `vector.auto_ann` holds the graph for an approval.
-    let mode = super::model_settings::vector_auto_ann(engine, caller, &def.database);
     let tenant = caller.principal.tenant;
     let (engine, caller) = (Arc::clone(engine), caller.clone());
     tokio::spawn(async move {
+        // The tenant's `vector.*` keys from its catalog (loaded on a miss);
+        // not readable now: no graph this time, the next write asks again.
+        let settings = super::model_settings::vector_for(&engine, &caller, &def.database).await;
+        // `vector.auto_ann` holds the graph for an approval.
+        let mode = super::model_settings::vector_auto_ann(&engine, &caller, &def.database).await;
+        let (Ok(settings), Ok(mode)) = (settings, mode) else {
+            tracing::debug!(index = %def.name, "automatic vector graph: the tenant's settings aren't readable now");
+            building()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            return;
+        };
         // `on` builds at once: once the index is due, read the mode again
         // from a catalog at least as new as the directory's, so an
         // `approve` set a moment ago holds the graph. Not due yet: nothing
@@ -309,7 +320,16 @@ fn maybe_auto(engine: &Arc<SqlEngine>, caller: &Caller, def: &IndexDef) {
                     .remove(&key);
                 return;
             }
-            super::model_settings::vector_auto_ann_fresh(&engine, &caller, &def.database).await
+            let Ok(m) =
+                super::model_settings::vector_auto_ann_fresh(&engine, &caller, &def.database).await
+            else {
+                building()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+                return;
+            };
+            m
         } else {
             mode
         };
@@ -379,7 +399,7 @@ pub async fn call(
     let name = s(body, "index");
     // Live `vector.*` settings, at the tenant's and the
     // database's scopes.
-    let settings = super::model_settings::vector_for(engine, caller, &database);
+    let settings = super::model_settings::vector_for(engine, caller, &database).await?;
     let mut sql = open(engine, caller)?;
     match rpc {
         "Vectors.CreateIndex" => {

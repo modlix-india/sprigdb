@@ -277,6 +277,10 @@ pub(crate) enum NowKind {
     Time,
     /// `UNIX_TIMESTAMP()`: seconds since 1970.
     Unix,
+    /// `NOW()` stored into a column that refuses a date or time (MariaDB's
+    /// `VECTOR`, `UUID`, `INET4`, `INET6`): a timestamp, which is what
+    /// MariaDB's refusal (4078) names it.
+    Stamp,
 }
 
 /// Names and parameters while compiling.
@@ -346,6 +350,7 @@ impl Compiler<'_> {
                             ),
                             NowKind::Time => matches!(t, ColType::Time { .. }),
                             NowKind::Unix => matches!(t, ColType::Int { .. }),
+                            NowKind::Stamp => false,
                         };
                         if !fits {
                             return Err(not_on_engine(
@@ -705,10 +710,17 @@ fn now_call(f: &Function) -> Result<CExpr> {
 }
 
 /// Whether the engine stores the current date or time `value` into `col`
-/// as the servers do (any other value: yes).
+/// as the servers do (any other value: yes). The value then goes through
+/// the column's own rules (SE767): a date or time column takes it; an
+/// integer column its digits (`YYYYMMDDhhmmss`, `YYYYMMDD`, `hhmmss`; out
+/// of range is 1264); a string or byte string column its text (too long is
+/// 1406); MariaDB's `VECTOR`, `UUID` and `INET` columns refuse it (4078).
 ///
 /// # Errors
-/// `ER_SPRIG_NOT_ON_ENGINE` for a column of another kind.
+/// `ER_SPRIG_NOT_ON_ENGINE` where the servers' answers aren't the engine's
+/// yet: fractional seconds into a number or string, a time into a date
+/// column or a date into a time column, and `DECIMAL`, `FLOAT`, `DOUBLE`,
+/// `YEAR`, `BIT`, `ENUM`, `SET` and `JSON` columns.
 pub(crate) fn now_into(value: &CExpr, col: &Column) -> Result<()> {
     let CExpr::Now { kind, fsp, .. } = value else {
         return Ok(());
@@ -716,18 +728,29 @@ pub(crate) fn now_into(value: &CExpr, col: &Column) -> Result<()> {
     let text = matches!(
         col.ty,
         ColType::Char { .. } | ColType::VarChar { .. } | ColType::Text { .. }
+    ) || matches!(
+        col.ty,
+        ColType::Binary { .. } | ColType::VarBinary { .. } | ColType::Blob { .. }
     );
+    let int = matches!(col.ty, ColType::Int { .. }) && col.vector.is_none();
+    let refuses = col.vector.is_some() || matches!(col.ty, ColType::Fbt(_));
     let dated = matches!(
         col.ty,
         ColType::Date | ColType::DateTime { .. } | ColType::Timestamp { .. }
-    );
+    ) && col.vector.is_none();
+    let whole = *fsp == 0;
     // A date into a `TIME` column and a time into a date column are
     // left out: the two servers answer them differently.
     let fits = match kind {
-        NowKind::DateTime => dated || (text && *fsp == 0),
-        NowKind::Date => dated || text,
-        NowKind::Time => matches!(col.ty, ColType::Time { .. }) || (text && *fsp == 0),
-        NowKind::Unix => matches!(col.ty, ColType::Int { .. }),
+        NowKind::DateTime => dated || ((text || int) && whole),
+        NowKind::Stamp => refuses,
+        NowKind::Date => dated || text || int || refuses,
+        NowKind::Time => {
+            (matches!(col.ty, ColType::Time { .. }) && col.vector.is_none())
+                || ((text || int) && whole)
+                || refuses
+        }
+        NowKind::Unix => int || text,
     };
     if fits {
         Ok(())
@@ -738,11 +761,32 @@ pub(crate) fn now_into(value: &CExpr, col: &Column) -> Result<()> {
     }
 }
 
+/// [`now_into`] for a value the statement keeps: `NOW()` into a column
+/// that refuses a date or time becomes a timestamp, as MariaDB names it.
+///
+/// # Errors
+/// As [`now_into`].
+pub(crate) fn now_into_mut(value: &mut CExpr, col: &Column) -> Result<()> {
+    if let CExpr::Now { kind, .. } = value
+        && *kind == NowKind::DateTime
+        && (col.vector.is_some() || matches!(col.ty, ColType::Fbt(_)))
+    {
+        *kind = NowKind::Stamp;
+    }
+    now_into(value, col)
+}
+
 /// The statement's time as `kind` asks for it.
 fn now_datum(kind: NowKind, utc: bool, fsp: u8, a: &Args<'_>) -> Result<Datum> {
     let (secs, micros) = *a.now.get_or_init(temporal::now);
     if kind == NowKind::Unix {
         return Ok(Datum::Int(secs));
+    }
+    if kind == NowKind::Stamp {
+        return Ok(Datum::Timestamp(Timestamp::new(
+            u32::try_from(secs).unwrap_or(u32::MAX),
+            0,
+        )));
     }
     let unit = 10u32.pow(6 - u32::from(fsp.min(6)));
     let t = Timestamp::new(
@@ -759,7 +803,7 @@ fn now_datum(kind: NowKind, utc: bool, fsp: u8, a: &Args<'_>) -> Result<Datum> {
                 Time::from_micros(secs * 1_000_000 + i64::from(dt.micros)).unwrap_or_default(),
             )
         }
-        NowKind::DateTime | NowKind::Unix => Datum::DateTime(dt),
+        NowKind::DateTime | NowKind::Unix | NowKind::Stamp => Datum::DateTime(dt),
     })
 }
 

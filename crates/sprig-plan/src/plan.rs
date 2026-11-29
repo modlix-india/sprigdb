@@ -1771,7 +1771,7 @@ impl<'a> Cx<'a> {
             filters.into_iter().partition(reads_subquery);
         // `ORDER BY SPRIG_HYBRID(...) DESC LIMIT n`: the fused rows and
         // their scores, put into the block.
-        self.hybrid(&mut block, &mut filters, &late)?;
+        let hybrid_rows = self.hybrid(&mut block, &filters, &late, impossible)?;
 
         // A subquery tied by `outer.k = inner.k` reads only the inner rows
         // whose key the block's own conditions allow.
@@ -2125,6 +2125,12 @@ impl<'a> Cx<'a> {
                 && let Some(p) = self.vector_path(&block, rel.base, t, &local, &mut possible)?
             {
                 paths.push(p);
+            }
+            // A served SPRIG_HYBRID: its fused rows are the only ones to read.
+            if let Some(h) = &hybrid_rows
+                && let RelKind::Table(_) = &rel.kind
+            {
+                paths = vec![h.path(local.len())];
             }
             let mut best = 0;
             for (p, path) in paths.iter().enumerate() {

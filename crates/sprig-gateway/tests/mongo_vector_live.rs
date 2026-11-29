@@ -2,7 +2,8 @@
 //! collections, through the MongoDB Rust driver: exact searches equal a
 //! brute-force answer computed here, approximate ones are measured
 //! against exact ones (recall@10), filters and `BinData` vectors, the
-//! errors, the index commands, and (with three gateways) a leader change.
+//! errors, the index commands, and (with three gateways) a leader change
+//! and an index dropped on another leader leaving no graph on any node.
 //!
 //! Needs the local stack of `tools/live/stack.sh` and a tenant made by
 //! `stack.sh tenant`:
@@ -18,7 +19,9 @@
 //!
 //! The variables are `stack.sh env`'s (`SPRIG_LIVE_USER`,
 //! `SPRIG_LIVE_PASSWORD`, `SPRIG_LIVE_GW<n>_MONGO` and `_HTTP`), plus
-//! `SPRIG_LIVE_STACK` and `SPRIG_LIVE_TENANT_ID` for the leader change.
+//! `SPRIG_LIVE_STACK` and `SPRIG_LIVE_TENANT_ID` for the leader change,
+//! and `SPRIG_LIVE_STATE` (the stack's state directory) for the graphs'
+//! directories.
 //! `SPRIG_TEST_VEC_N` sets the collection's size (default 3,000). Works in
 //! the databases `vecmongo_live` and `vecmongo_multi`, dropped at the end.
 
@@ -600,4 +603,231 @@ async fn vector_search_survives_a_leader_change() {
     // The old leader comes back as a follower.
     stack("start", a);
     cl.database("vecmongo_multi").drop().await.unwrap();
+}
+
+async fn http_post(addr: &str, path: &str, body: &Value) -> Value {
+    let Ok(mut s) = tokio::net::TcpStream::connect(addr).await else {
+        return Value::Null;
+    };
+    let b = body.to_string();
+    let req = format!(
+        "POST {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+        b.len()
+    );
+    if s.write_all(req.as_bytes()).await.is_err() {
+        return Value::Null;
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+    let text = String::from_utf8_lossy(&out);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+/// The collection graph directories (`v<object>/c<slot>-...`) node `n`
+/// keeps for `unit`.
+fn graph_dirs(n: u64, unit: u64) -> std::collections::BTreeSet<String> {
+    let root = std::path::PathBuf::from(var("SPRIG_LIVE_STATE"))
+        .join(format!("engine-{n}"))
+        .join("vidx")
+        .join(format!("u{unit}"));
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(objs) = std::fs::read_dir(&root) else {
+        return out;
+    };
+    for o in objs.flatten() {
+        let on = o.file_name().to_string_lossy().into_owned();
+        // Collections are engine objects past 0x4D00_0000.
+        if on
+            .strip_prefix('v')
+            .and_then(|x| x.parse::<u32>().ok())
+            .is_none_or(|x| x <= 0x4D00_0000)
+        {
+            continue;
+        }
+        for c in std::fs::read_dir(o.path()).into_iter().flatten().flatten() {
+            out.insert(format!("{on}/{}", c.file_name().to_string_lossy()));
+        }
+    }
+    out
+}
+
+/// The graph's slot part of a directory name (`v<object>/c<slot>-`).
+fn slot_of(d: &str) -> String {
+    d.split_once('-').map_or(d, |(a, _)| a).to_owned()
+}
+
+/// Waits until `want` leads `unit`; the time it took.
+async fn wait_leader(
+    gw: &BTreeMap<u64, (String, String)>,
+    unit: u64,
+    want: impl Fn(u64) -> bool,
+    all: &[u64],
+) -> u64 {
+    let t = Instant::now();
+    loop {
+        if let Some(l) = leader(gw, unit, all).await
+            && want(l)
+        {
+            return l;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(120),
+            "leadership didn't move in 120 s"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Three gateways (ai-review15 L6): the unit's leader builds the graph,
+/// hands the unit over (drain), the index is dropped on the new leader,
+/// and the first leader leads again within the 300 s a former leader
+/// keeps its graphs. No node may keep the graph's directory afterwards,
+/// and the first leader lists no index (it read the record again).
+#[ignore = "live: needs SPRIG_LIVE_STATE, SPRIG_LIVE_TENANT_ID, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_GW1..3_MONGO/_HTTP; tools/live/README.md"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_index_dropped_on_another_leader_leaves_no_graph() {
+    let gw: BTreeMap<u64, (String, String)> = (1..=3u64)
+        .map(|n| {
+            (
+                n,
+                (
+                    var(&format!("SPRIG_LIVE_GW{n}_MONGO")),
+                    var(&format!("SPRIG_LIVE_GW{n}_HTTP")),
+                ),
+            )
+        })
+        .collect();
+    let unit: u64 = var("SPRIG_LIVE_TENANT_ID").parse().unwrap();
+    let all = [1u64, 2, 3];
+    let a = leader(&gw, unit, &all).await.expect("a leader");
+    let before: Vec<_> = all.iter().map(|n| graph_dirs(*n, unit)).collect();
+    let cl = client(&gw[&a].0).await;
+    let db = cl.database("vecmongo_sweep");
+    db.drop().await.unwrap();
+    let c = db.collection::<Document>("items");
+    let mut g = Rng(11);
+    let vecs = clustered(&mut g, 2_000);
+    load(&c, &vecs).await;
+    create_index(&db, "items").await;
+    let built = queryable(&c, Duration::from_secs(600)).await;
+    let made: Vec<String> = graph_dirs(a, unit)
+        .difference(&before[(a - 1) as usize])
+        .cloned()
+        .collect();
+    println!("graph on gw{a} in {built:?}: {made:?}");
+    assert!(!made.is_empty(), "no graph directory on the leader gw{a}");
+    drop(cl);
+    // gw{a} hands the unit over; the index is dropped on the new leader.
+    let t_moved = Instant::now();
+    let r = http_post(
+        &gw[&a].1,
+        "/admin/v1/engine/drain",
+        &serde_json::json!({"deadline_seconds": 60, "reason": "vec-mongo L6 test"}),
+    )
+    .await;
+    println!("drain gw{a}: {r}");
+    let b = wait_leader(&gw, unit, |l| l != a, &all).await;
+    println!("gw{b} leads after {:?}", t_moved.elapsed());
+    let cl = client(&gw[&b].0).await;
+    let db = cl.database("vecmongo_sweep");
+    db.run_command(doc! {"dropSearchIndex": "items", "name": "vx"})
+        .await
+        .unwrap();
+    drop(cl);
+    // gw{a} leads again: undrained, and the others drained if its
+    // preferred-leader thread doesn't bring the unit back.
+    let r = http_post(
+        &gw[&a].1,
+        "/admin/v1/engine/undrain",
+        &serde_json::json!({}),
+    )
+    .await;
+    println!("undrain gw{a}: {r}");
+    let others: Vec<u64> = all.iter().copied().filter(|n| *n != a).collect();
+    let t = Instant::now();
+    let mut drained = Vec::new();
+    loop {
+        if leader(&gw, unit, &all).await == Some(a) {
+            break;
+        }
+        if t.elapsed() > Duration::from_secs(15) && drained.is_empty() {
+            for n in &others {
+                let gwn = gw[n].1.clone();
+                drained.push(tokio::spawn(async move {
+                    http_post(
+                        &gwn,
+                        "/admin/v1/engine/drain",
+                        &serde_json::json!({"deadline_seconds": 60, "reason": "vec-mongo L6 test"}),
+                    )
+                    .await
+                }));
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(120),
+            "gw{a} didn't lead again in 120 s"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let away = t_moved.elapsed();
+    println!("gw{a} leads again {away:?} after it handed the unit over");
+    assert!(
+        away < Duration::from_secs(240),
+        "too slow to test the 300 s keep: {away:?}"
+    );
+    for h in drained {
+        let _ = h.await;
+    }
+    for n in &others {
+        let _ = http_post(&gw[n].1, "/admin/v1/engine/undrain", &serde_json::json!({})).await;
+    }
+    // gw{a} lists no index: it read the collection's record again.
+    let cl = client(&gw[&a].0).await;
+    let c = cl
+        .database("vecmongo_sweep")
+        .collection::<Document>("items");
+    let t = Instant::now();
+    loop {
+        match agg(&c, vec![doc! {"$listSearchIndexes": {}}]).await {
+            Ok(l) => {
+                assert!(l.is_empty(), "gw{a} lists a dropped index: {l:?}");
+                break;
+            }
+            Err(e) => {
+                assert!(
+                    t.elapsed() < Duration::from_secs(60),
+                    "listing fails on gw{a}: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+    // No node keeps the graph (each node's sweep runs once a minute).
+    let slots: Vec<String> = made.iter().map(|d| slot_of(d)).collect();
+    let t = Instant::now();
+    loop {
+        let left: Vec<(u64, String)> = all
+            .iter()
+            .flat_map(|n| {
+                graph_dirs(*n, unit)
+                    .into_iter()
+                    .filter(|d| slots.contains(&slot_of(d)))
+                    .map(move |d| (*n, d))
+            })
+            .collect();
+        if left.is_empty() {
+            println!(
+                "no node keeps the dropped index's graph {:?} after gw{a} led again",
+                t.elapsed()
+            );
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(180),
+            "graph directories of a dropped index stay: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    cl.database("vecmongo_sweep").drop().await.unwrap();
 }

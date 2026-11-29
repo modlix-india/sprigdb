@@ -336,7 +336,13 @@ impl GatewayHost {
         .iter()
         .filter_map(|p| sprig_sql::compat::vars::version_number(fs.version(*p)))
         .collect();
-        let Some(dbs) = super::reads::databases_read(&cat, Some(db), text.as_bytes(), &versions)
+        let lctn = self.core.studio.tenant_get_in(
+            &sprig_catalog::ddl::LOWER_CASE_TABLE_NAMES,
+            Some(&*cat),
+            None,
+        ) == 1;
+        let Some(dbs) =
+            super::reads::databases_read(&cat, lctn, Some(db), text.as_bytes(), &versions)
         else {
             return false;
         };

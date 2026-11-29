@@ -1221,7 +1221,8 @@ fn dup_key_sets(
             }
             Err(err) => return Err(err),
         };
-        super::expr::now_into(&x, &def.columns[ci])?;
+        let mut x = x;
+        super::expr::now_into_mut(&mut x, &def.columns[ci])?;
         out.push((ci, x));
     }
     Ok((out, c.params, uses))
@@ -1565,7 +1566,8 @@ fn bind_insert(
             if !constant(&x) {
                 return Err(not_on_engine("a column reference in VALUES"));
             }
-            super::expr::now_into(&x, &def.columns[cols[row.len()]])?;
+            let mut x = x;
+            super::expr::now_into_mut(&mut x, &def.columns[cols[row.len()]])?;
             c.hint(&x, def.columns[cols[row.len()]].ty);
             row.push(Some(x));
         }

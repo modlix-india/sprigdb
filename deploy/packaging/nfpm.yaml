@@ -36,6 +36,12 @@ contents:
     dst: /etc/sprigdb/sprigdb.toml
     type: config|noreplace
     file_info: {mode: 0640, group: sprigdb}
+  # The gateway's storage-engine variables (sprigdb-gateway.service reads
+  # it when present): every line commented, so one node runs as before.
+  - src: deploy/packaging/engine.env
+    dst: /etc/sprigdb/engine.env
+    type: config|noreplace
+    file_info: {mode: 0640, group: sprigdb}
   - dst: /etc/sprigdb/creds
     type: dir
     file_info: {mode: 0750, group: sprigdb}

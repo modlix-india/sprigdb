@@ -347,8 +347,18 @@ impl Catalog for Snapshot {
         let same_db = |d: &String| d.eq_ignore_ascii_case(schema);
         // Which table `name` is, as `table` resolves it: an exact match in
         // the table list wins, though only another table, differing in
-        // case, has a vector index.
+        // case, has a vector index; else the one table matching without
+        // case, and none when several do.
         let exact = self.tables.iter().any(|(d, n, _)| same_db(d) && n == name);
+        if !exact {
+            let mut hits = self
+                .tables
+                .iter()
+                .filter(|(d, n, _)| same_db(d) && n.eq_ignore_ascii_case(name));
+            if hits.next().is_some() && hits.next().is_some() {
+                return None;
+            }
+        }
         self.vectors
             .iter()
             .find(|(d, n, c, _)| {
@@ -399,5 +409,18 @@ mod tests {
         assert_eq!(s.vector_distance("shop", "t", "v"), None);
         assert_eq!(s.vector_distance("shop", "T", "v"), Some("COSINE"));
         assert_eq!(s.vector_distance("SHOP", "docs", "E"), Some("EUCLIDEAN"));
+        // Two tables matching without case and none exactly: no table, so
+        // no index either (ai-review13 L4), though one of them has one.
+        let two = Snapshot {
+            tables: vec![
+                ("shop".into(), "Ab".into(), def("Ab")),
+                ("shop".into(), "AB".into(), def("AB")),
+            ],
+            default: Some("shop".into()),
+            vectors: vec![("shop".into(), "AB".into(), "v".into(), "COSINE")],
+        };
+        assert!(two.table("shop", "ab").is_none());
+        assert_eq!(two.vector_distance("shop", "ab", "v"), None);
+        assert_eq!(two.vector_distance("shop", "AB", "v"), Some("COSINE"));
     }
 }

@@ -3,8 +3,9 @@
 //!
 //! Read at each call from the gateway's live settings mirror, so a change
 //! applies to the next call: at the caller's tenant and database scopes
-//! when the tenant's catalog is cached here, else at the gateway's process
-//! scopes (dc, global). The limits (`vector.max_k`, `max_overfetch`,
+//! from the tenant's catalog (cached here, else loaded; 39301 when it can't
+//! be: SE760), at the gateway's process scopes (dc, global) only for a
+//! caller without a tenant. The limits (`vector.max_k`, `max_overfetch`,
 //! `prefilter_max_rows`, `analytics.max_groups`, `query_timeout_seconds`,
 //! `max_concurrent_per_tenant`) are capped by their dc and global value, so
 //! a tenant can lower them but not raise them.
@@ -113,7 +114,8 @@ key!(
 );
 
 /// Resolves the keys for one call: at the caller's tenant and database
-/// when its catalog is cached here, at the process scopes otherwise.
+/// (its catalog cached or loaded), at the process scopes for a caller
+/// without a tenant.
 struct For<'a> {
     src: &'a ApiSettingsSource,
     tenant: Option<(&'a TenantServices, Arc<TenantCatalog>)>,
@@ -121,12 +123,15 @@ struct For<'a> {
 }
 
 impl<'a> For<'a> {
-    fn new(engine: &'a SqlEngine, caller: &Caller, database: &str) -> Self {
-        let tenant = engine.tenants.as_deref().and_then(|svc| {
-            let cat = svc.cache.cached(caller.principal.tenant?)?;
-            Some((svc, cat))
-        });
-        Self::over(engine, tenant, database)
+    /// # Errors
+    /// 39301 when the caller's tenant catalog isn't cached and can't be
+    /// loaded.
+    async fn load(engine: &'a SqlEngine, caller: &Caller, database: &str) -> Result<Self> {
+        let tenant = match (engine.tenants.as_deref(), caller.principal.tenant) {
+            (Some(svc), Some(t)) => Some((svc, svc.settings_catalog(t).await?)),
+            _ => None,
+        };
+        Ok(Self::over(engine, tenant, database))
     }
 
     fn over(
@@ -181,19 +186,21 @@ impl<'a> For<'a> {
 }
 
 /// The Vectors API's settings now, for `caller` on `database`.
-#[must_use]
-pub fn vector_for(
+///
+/// # Errors
+/// 39301 when the caller's tenant catalog can't be loaded.
+pub async fn vector_for(
     engine: &SqlEngine,
     caller: &Caller,
     database: &str,
-) -> sprig_vector::plan::Settings {
+) -> Result<sprig_vector::plan::Settings> {
     if !matches!(engine.api, ApiSettingsSource::Live { .. }) {
-        return vector(&engine.api);
+        return Ok(vector(&engine.api));
     }
-    let r = For::new(engine, caller, database);
+    let r = For::load(engine, caller, database).await?;
     let d = sprig_vector::plan::Settings::default();
     let u32_of = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    sprig_vector::plan::Settings {
+    Ok(sprig_vector::plan::Settings {
         default_ef: u32_of(r.get(&VECTOR_DEFAULT_EF)),
         prefilter_max_rows: r.capped(&VECTOR_PREFILTER_MAX_ROWS),
         max_overfetch: u32_of(r.capped(&VECTOR_MAX_OVERFETCH)),
@@ -201,23 +208,29 @@ pub fn vector_for(
         ann_min_rows: r.get(&VECTOR_ANN_MIN_ROWS),
         min_recall: r.get(&VECTOR_MIN_RECALL).clamp(0.0, 1.0),
         default_m: u8::try_from(r.get(&VECTOR_DEFAULT_M)).unwrap_or(d.default_m),
-    }
+    })
 }
 
 /// The Analytics API's limits now, for `caller` on `database`.
-#[must_use]
-pub fn analytics_for(engine: &SqlEngine, caller: &Caller, database: &str) -> Analytics {
+///
+/// # Errors
+/// 39301 when the caller's tenant catalog can't be loaded.
+pub async fn analytics_for(
+    engine: &SqlEngine,
+    caller: &Caller,
+    database: &str,
+) -> Result<Analytics> {
     if !matches!(engine.api, ApiSettingsSource::Live { .. }) {
-        return analytics(&engine.api);
+        return Ok(analytics(&engine.api));
     }
-    let r = For::new(engine, caller, database);
+    let r = For::load(engine, caller, database).await?;
     let us = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
-    Analytics {
+    Ok(Analytics {
         max_groups: us(r.capped(&ANALYTICS_MAX_GROUPS)),
         timeout: Duration::from_secs(r.capped(&ANALYTICS_QUERY_TIMEOUT)),
         per_tenant: us(r.capped(&ANALYTICS_PER_TENANT)),
         per_gateway: us(r.process(&ANALYTICS_MAX_CONCURRENT)),
-    }
+    })
 }
 
 /// The Vectors API's settings now, at the process scopes.
@@ -341,18 +354,26 @@ pub async fn admit(tenant: u64, limits: Analytics) -> Result<Admitted> {
 /// holds the directory's catalog version as read now (linearizable), so a
 /// `vector.auto_ann` change made a moment ago on any gateway is seen
 /// (otherwise an automatic graph could be built just after `approve` was
-/// set, before the settings cache had it). Falls back to the cached value
-/// when the directory or the catalog can't be read.
-pub async fn vector_auto_ann_fresh(engine: &SqlEngine, caller: &Caller, database: &str) -> String {
-    let cached = vector_auto_ann(engine, caller, database);
+/// set, before the settings cache had it). Falls back to the tenant's
+/// catalog as cached (or loaded) when the directory or a newer catalog
+/// can't be read.
+///
+/// # Errors
+/// 39301 when the tenant's catalog can't be loaded at all.
+pub async fn vector_auto_ann_fresh(
+    engine: &SqlEngine,
+    caller: &Caller,
+    database: &str,
+) -> Result<String> {
+    let cached = vector_auto_ann(engine, caller, database).await?;
     if !matches!(engine.api, ApiSettingsSource::Live { .. }) {
-        return cached;
+        return Ok(cached);
     }
     let (Some(svc), Some(t)) = (engine.tenants.as_deref(), caller.principal.tenant) else {
-        return cached;
+        return Ok(cached);
     };
     let Ok(key) = svc.global.tier().key(&format!("tenants/{}", t.0)) else {
-        return cached;
+        return Ok(cached);
     };
     let want = match svc
         .global
@@ -363,25 +384,32 @@ pub async fn vector_auto_ann_fresh(engine: &SqlEngine, caller: &Caller, database
             .ok()
             .and_then(|v| v.get("catalog_version")?.as_u64())
             .unwrap_or(0),
-        _ => return cached,
+        _ => return Ok(cached),
     };
     let fresh = sprig_catalog::cache::Freshness::Cached { min_version: want };
-    match svc.cache.get(t, fresh).await {
+    Ok(match svc.cache.get(t, fresh).await {
         Ok(cat) => For::over(engine, Some((svc, cat)), database)
             .get(&sprig_approvals::settings::VECTOR_AUTO_ANN)
             .into_owned(),
         Err(_) => cached,
-    }
+    })
 }
 
 /// `vector.auto_ann` (`on`, `approve`, `recommend` or `off`) for `caller`
 /// on `database`, at the same scopes as the other `vector.*` keys.
-#[must_use]
-pub fn vector_auto_ann(engine: &SqlEngine, caller: &Caller, database: &str) -> String {
+///
+/// # Errors
+/// 39301 when the caller's tenant catalog can't be loaded.
+pub async fn vector_auto_ann(
+    engine: &SqlEngine,
+    caller: &Caller,
+    database: &str,
+) -> Result<String> {
     if !matches!(engine.api, ApiSettingsSource::Live { .. }) {
-        return "on".into();
+        return Ok("on".into());
     }
-    For::new(engine, caller, database)
+    Ok(For::load(engine, caller, database)
+        .await?
         .get(&sprig_approvals::settings::VECTOR_AUTO_ANN)
-        .into_owned()
+        .into_owned())
 }

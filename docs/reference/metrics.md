@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-510 metrics in 59 groups.
+515 metrics in 59 groups.
 
 ## `sprig_advisor_*`
 
@@ -165,7 +165,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-operator | When the newest successful backup of each cluster finished, as the backup tool or the Kubernetes operator recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Unit: Unix time in seconds. |
+| `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway, sprig-operator | When the newest successful backup of each cluster finished, as the backup tool or the Kubernetes operator recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
 
 ## `sprig_balancer_*`
 
@@ -791,7 +791,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
+| `sprig_vector_auto_graphs` | gauge | `state` | sprig-gateway | Automatic vector graphs of the tenants this node leads, by `state`: `recommended` (waiting in the approvals inbox), `building`, `validating` (recall and gain checked before plans read it) or `serving`. Unit: graphs. |
+| `sprig_vector_builds_running` | gauge | - | sprig-gateway | Vector graphs this node is building now (a first build from the table's rows; declared, automatic and the node's own). Unit: graphs. |
+| `sprig_vector_graph_bytes` | gauge | `unit` | sprig-gateway | Memory the vector graphs of one engine unit hold on this node, charged to the apply-time index budget; `unit` is the unit (the tenant's id). Unit: bytes. |
 | `sprig_vector_overfetch_retries_total` | counter | - | sprig-gateway | Extra queries vector searches ran to fill `k` results after filtering (limit `vector.max_overfetch`). Unit: count. |
+| `sprig_vector_recall_ratio` | gauge | `index`, `unit` | sprig-gateway | Recall at k of one vector index: the mean over its last 200 sampled searches (`vector.recall_sample_rate`) re-run exactly against the graph's live vectors; `unit` is the engine unit, `index` the index (a `VECTOR INDEX`, an automatic `sprig_auto_v...` graph, or the column's name for the node's own). Below `vector.min_recall` an automatic graph walks wider or is rebuilt; a declared one raises an alert. Unit: 0 to 1. |
+| `sprig_vector_removed_ratio` | gauge | `unit` | sprig-gateway | Share of the nodes in one engine unit's vector graphs that belong to deleted or replaced vectors (a graph is rebuilt past a fifth); `unit` is the unit. Unit: 0 to 1. |
 | `sprig_vector_search_duration_seconds` | histogram | `plan` | sprig-gateway | Duration of vector searches; `plan` is the search plan, such as exact or approximate. Unit: seconds. |
 | `sprig_vector_searches_total` | counter | `plan` | sprig-gateway | Vector searches; `plan` is the search plan. Unit: count. |
 

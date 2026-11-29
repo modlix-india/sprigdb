@@ -198,7 +198,7 @@ db.getSiblingDB("admin").createUser({
 | Transactions | `commitTransaction`, `abortTransaction`, with recovery tokens | yes |
 | Collections and databases | `create`, `drop`, `dropDatabase`, `listDatabases`, `listCollections`, `renameCollection`, `collMod`, `convertToCapped`, `cloneCollectionAsCapped`, `dbStats`, `collStats` | yes; `renameCollection` within one database only |
 | Indexes | `createIndexes`, `listIndexes`, `dropIndexes` | partly; see [Indexes](#indexes). `collMod` changes a TTL index's `expireAfterSeconds` |
-| Search and vector indexes | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` | not on the storage engine yet |
+| Search and vector indexes | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` | `vectorSearch` indexes yes, see [Vectors](../data-models/vectors.md#on-the-storage-engine); full-text `search` indexes not on the storage engine yet (39662) |
 | `explain` | for `find`, `aggregate`, `count`, `distinct`, `update`, `delete`, `findAndModify` | yes; other commands answer 39662 |
 | Users and roles | see [above](#users-and-roles) | partly |
 | Query settings | `setQuerySettings`, `removeQuerySettings`, `$querySettings`, `$queryStats` | yes |
@@ -218,7 +218,8 @@ MongoDB 8.0's query operators, update operators and aggregation expressions work
 | `$out`, `$merge` | yes; `$merge` matches on `_id` only, without a `whenMatched` pipeline |
 | `$changeStream` | yes |
 | `$currentOp`, `$listSessions`, `$listLocalSessions` | yes |
-| `$geoNear`, `$search`, `$searchMeta`, `$vectorSearch`, `$collStats`, `$indexStats`, `$planCacheStats` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
+| `$vectorSearch`, `$listSearchIndexes` | yes, for `vectorSearch` indexes; see [Vectors](../data-models/vectors.md#on-the-storage-engine) |
+| `$geoNear`, `$search`, `$searchMeta`, `$collStats`, `$indexStats`, `$planCacheStats` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
 
 Blocking stages and sorts may use `doc.agg_stage_memory_bytes` and `doc.max_sort_bytes` (100 MiB each). Past that they spill to local disk when `allowDiskUse` is true, the default; with it false, the command fails with 292 `QueryExceededMemoryLimitNoDiskUseAllowed`.
 

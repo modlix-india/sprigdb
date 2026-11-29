@@ -384,10 +384,9 @@ pub fn rebuild(
             if a.index < need {
                 continue;
             }
-            if a.index > need {
-                gap = Some(need);
-                break 'segs;
-            }
+            // Inside a segment's range, a skipped index is a replicated
+            // log's entry without a payload (SE762): nothing to apply.
+            need = a.index;
             if a.ts > bound {
                 reached = true;
                 break 'segs;
@@ -416,6 +415,8 @@ pub fn rebuild(
                 flush(&mut batch, &mut batch_bytes)?;
             }
         }
+        // The segment covers its whole range.
+        need = need.max(last + 1);
     }
     if let Some(at) = gap
         && !reached
@@ -514,12 +515,22 @@ pub fn restore_into(
         ));
     }
     let into_unit = Engine::unit_of_tenant(into);
-    let empty = unit_is_empty(engine, into_unit)?;
-    if !empty && !replace {
+    let has_data = !unit_is_empty(engine, into_unit)?;
+    if has_data && !replace {
         return Err(invalid(format!(
             "tenant {into} already holds data on this engine (replace it explicitly)"
         )));
     }
+    // A replicated unit is written through its log, so every replica gets
+    // the restored data; only its leader proposes to it (SE762).
+    let replicated = engine.is_replicated_unit(into_unit);
+    if replicated && engine.leader_epoch(into_unit) == 0 {
+        return Err(SprigError::new(
+            sprig_common::SprigCode::NotLeader,
+            format!("this node doesn't lead tenant {into}'s unit: run the restore on its leader"),
+        ));
+    }
+    let empty = !has_data && !replicated;
     let mode = if empty { "ingest" } else { "log" };
     std::fs::create_dir_all(work).map_err(|e| err(format!("create {}: {e}", work.display())))?;
     let mark = marker(work, into);

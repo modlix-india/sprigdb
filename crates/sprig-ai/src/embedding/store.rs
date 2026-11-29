@@ -622,6 +622,12 @@ pub struct EngineColumn {
     /// A new generation being filled in shadow columns, until its cutover.
     #[serde(default)]
     pub pending: Option<EngineGeneration>,
+    /// While `declaring`: the declaration that wrote it, as a DDL job's
+    /// owner is named (`gateway:<dc>@<process token>.emb<n>`), so a new
+    /// declaration of the same column replaces the record only once that
+    /// one has ended. `None` in records of older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_by: Option<String>,
 }
 
 fn first_generation() -> u32 {
@@ -853,6 +859,7 @@ mod engine_tests {
             created_by: 3,
             generation: 1,
             pending: None,
+            declared_by: None,
         }
     }
 

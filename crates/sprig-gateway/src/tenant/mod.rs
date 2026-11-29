@@ -43,6 +43,8 @@ pub mod settings_sql;
 // Sinks whose owner lost access (39229).
 pub mod sink_owners;
 pub mod stored_names;
+#[cfg(test)]
+pub(crate) mod testcache;
 
 use std::sync::Arc;
 
@@ -75,6 +77,35 @@ use self::locator::GatewayLocator;
 /// would let MariaDB run text the gateway never checked, so the gateway
 /// assumes the newest possible server rather than the probed one.
 pub const BACKEND_VERSION: u32 = 999_999;
+
+/// 39301: a tenant-scoped setting is needed and the tenant's catalog can't
+/// be loaded here. A cache miss is never read as "the tenant set nothing"
+/// (SE760): without the catalog a tenant-scoped key would resolve from
+/// this gateway's own scopes, over the tenant's value.
+#[must_use]
+pub fn settings_unavailable(e: &dyn std::fmt::Display) -> sprig_common::SprigError {
+    sprig_common::SprigError::new(
+        sprig_common::SprigCode::AuthUnavailable,
+        format!("the tenant's settings are unavailable on this gateway; retry ({e})"),
+    )
+}
+
+/// [`TenantServices::settings_catalog`] over `cache`.
+///
+/// # Errors
+/// 39301 when `tenant` isn't cached and can't be loaded.
+pub async fn settings_catalog_in(
+    cache: &TenantCache,
+    tenant: TenantId,
+) -> Result<Arc<sprig_catalog::TenantCatalog>> {
+    if let Some(cat) = cache.cached(tenant) {
+        return Ok(cat);
+    }
+    cache
+        .get(tenant, sprig_catalog::Freshness::Latest)
+        .await
+        .map_err(|e| settings_unavailable(&e))
+}
 
 /// The process-wide half of tenant sessions (see the module docs).
 pub struct TenantServices {
@@ -151,6 +182,19 @@ fn settings_guard(live: &LiveSettings, dc: &DcId) -> Arc<dyn sprig_settings::Val
 }
 
 impl TenantServices {
+    /// `tenant`'s catalog for a read of its tenant-scoped settings: the
+    /// snapshot cached here, else one loaded at the directory's latest
+    /// versions (SE760).
+    ///
+    /// # Errors
+    /// 39301 when it isn't cached and can't be loaded.
+    pub async fn settings_catalog(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Arc<sprig_catalog::TenantCatalog>> {
+        settings_catalog_in(&self.cache, tenant).await
+    }
+
     /// Builds the services over `live`'s stores (the global tier for the
     /// directory, this DC's tier for shard maps and cluster records),
     /// asking `backends` for writers.

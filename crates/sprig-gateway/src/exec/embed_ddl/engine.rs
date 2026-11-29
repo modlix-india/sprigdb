@@ -324,29 +324,45 @@ impl PassSession {
     }
 
     /// The durable declaration of embedded columns on table `def`: `rows`
-    /// (`declaring`) are recorded first, `ddl` adds the columns, then the
-    /// records are made `backfilling`. The record writes run on tasks of
-    /// their own; a statement stopped during the `ALTER` (a client gone, a
-    /// node stopped) leaves `declaring` records, which the runner makes
-    /// `backfilling` once the table has the columns, or removes when they
-    /// never come ([`DECLARE_GIVE_UP_MS`]).
+    /// (`declaring`, named by this [`Declaration`]) are recorded first,
+    /// `ddl` adds the columns, then the records are made `backfilling`. The
+    /// record writes run on tasks of their own; a statement stopped during
+    /// the `ALTER` (a client gone, a node stopped) leaves `declaring`
+    /// records, which the runner makes `backfilling` once the table has the
+    /// columns, or removes when they never come ([`DECLARE_GIVE_UP_MS`]).
+    /// Another declaration of the same column meanwhile is refused (39997)
+    /// until this one has ended ([`still_declaring`]).
     pub(super) async fn declare_durable(
         &mut self,
         cx: &mut ExecCtx<'_>,
         wire: Wire,
         def: &TableDef,
-        rows: Vec<EngineColumn>,
+        mut rows: Vec<EngineColumn>,
         ddl: &str,
     ) -> Result<()> {
         let (svc, tenant, _) = self.services_and_tenant()?;
+        let declaration = Declaration::start(&svc.dc);
+        for r in &mut rows {
+            r.declared_by = Some(declaration.owner.clone());
+        }
         let have: Vec<String> = def.columns.iter().map(|c| c.name.clone()).collect();
         let names: Vec<String> = rows.iter().map(|r| r.column.clone()).collect();
         let ids = detached(insert_rows(Arc::clone(&svc), tenant, rows, Some(have))).await?;
         if let Err(e) = self.embed_run(cx, wire, ddl).await {
-            // Nothing was added: the records go.
-            if let Err(x) = detached(remove_declared(Arc::clone(&svc), tenant, ids)).await {
+            // Nothing was added: the records go, unless the table's DDL is
+            // still pending (the ALTER's outcome isn't known yet: if it
+            // commits, the runner confirms the record).
+            if let Err(x) = detached(remove_declared_unless_pending(
+                Arc::clone(&svc),
+                tenant,
+                def.object.0,
+                ids,
+            ))
+            .await
+            {
                 tracing::warn!(%tenant, table = %def.name, error = %x, "an embedded column's record wasn't removed after its ALTER failed; the runner removes it");
             }
+            drop(declaration);
             return Err(e);
         }
         match detached(confirm_declared(svc, tenant, ids.clone())).await {
@@ -359,6 +375,9 @@ impl PassSession {
                 tracing::warn!(%tenant, table = %def.name, error = %e, "an embedded column's record wasn't confirmed; the runner confirms it");
             }
         }
+        // Ended only now: until its records are confirmed, a new
+        // declaration of the same columns waits.
+        drop(declaration);
         super::runner::wake();
         Ok(())
     }
@@ -554,6 +573,7 @@ pub(crate) fn new_row(
         created_by: user,
         generation: 1,
         pending: None,
+        declared_by: None,
     }
 }
 
@@ -571,31 +591,201 @@ where
 
 /// Adds `rows` in one transaction; their ids. With `have` (the table's
 /// columns now), a `declaring` record of the same name whose columns the
-/// table doesn't have (a declaration that never finished) is replaced.
+/// table doesn't have (a declaration that never finished) is replaced once
+/// that declaration has ended; while it may still be running, 39997
+/// ([`still_declaring`]).
 pub(crate) async fn insert_rows(
     svc: Arc<TenantServices>,
     tenant: TenantId,
     rows: Vec<EngineColumn>,
     have: Option<Vec<String>>,
 ) -> Result<Vec<u64>> {
+    let owners = sprig_catalog::ddl::ProcessOwners::new(svc.locator.dc_store());
+    // The table's columns as the newest catalog has them too: a session's
+    // snapshot may predate an earlier declaration's committed ALTER.
+    let have = match have {
+        Some(mut h) => {
+            if let Ok(cat) = svc
+                .cache
+                .get(tenant, sprig_catalog::Freshness::Latest)
+                .await
+            {
+                for r in &rows {
+                    if let Some(d) = table_by_object(&cat, r.object_id) {
+                        h.extend(d.columns.iter().map(|c| c.name.clone()));
+                    }
+                }
+            }
+            Some(h)
+        }
+        None => None,
+    };
     let mut tx = super::super::ai_fn::writers(&svc).begin(tenant).await?;
+    match insert_rows_in(&mut *tx, &rows, have.as_deref(), &owners, now_ms()).await {
+        Ok(ids) => {
+            tx.commit().await?;
+            Ok(ids)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// [`insert_rows`] in `tx`, at `now` (ms since the epoch), asking `owners`
+/// whether another process's declaration has ended.
+pub(crate) async fn insert_rows_in(
+    tx: &mut dyn sprig_catalog::RecordTx,
+    rows: &[EngineColumn],
+    have: Option<&[String]>,
+    owners: &dyn sprig_catalog::ddl::OwnerCheck,
+    now: i64,
+) -> Result<Vec<u64>> {
     let mut ids = Vec::with_capacity(rows.len());
-    for r in &rows {
-        if let Some(have) = &have {
+    for r in rows {
+        if let Some(have) = have {
             let has = |n: &str| have.iter().any(|c| c.eq_ignore_ascii_case(n));
-            for old in EngineColumns.of_object(&mut *tx, r.object_id).await? {
+            let mut pending = None;
+            for old in EngineColumns.of_object(tx, r.object_id).await? {
                 if old.column.eq_ignore_ascii_case(&r.column)
                     && old.state == State::Declaring
                     && !has(&old.column)
                 {
-                    EngineColumns.delete(&mut *tx, old.id).await?;
+                    let p = match pending {
+                        Some(p) => p,
+                        None => *pending.insert(ddl_pending(tx, r.object_id).await?),
+                    };
+                    if let Some(why) = still_declaring(&old, now, p, owners).await {
+                        return Err(failed(why));
+                    }
+                    tracing::info!(column = %old.column, embedding = old.id, declared_by = ?old.declared_by, "an ended declaration's record replaced");
+                    EngineColumns.delete(tx, old.id).await?;
                 }
             }
         }
-        ids.push(EngineColumns.insert(&mut *tx, r).await?);
+        ids.push(EngineColumns.insert(tx, r).await?);
     }
-    tx.commit().await?;
     Ok(ids)
+}
+
+/// Whether table `object` has a DDL job pending (its catalog row names
+/// one): an `ALTER` on it running, or stopped and not yet resolved.
+async fn ddl_pending(tx: &mut dyn sprig_catalog::RecordTx, object: u64) -> Result<bool> {
+    Ok(
+        sprig_catalog::store::rec::CoreRecords::object(tx, ObjectId(object))
+            .await?
+            .is_some_and(|o| o.pending_job_id.is_some()),
+    )
+}
+
+/// Why a new declaration of `old`'s column must wait (39997, "retry
+/// later"), or `None` when it may replace `old`, an earlier `declaring`
+/// record of it whose columns the table hasn't got: `old` is past
+/// [`DECLARE_GIVE_UP_MS`], or its declaration is known to have ended (its
+/// statement in this process returned or was stopped; another process's
+/// is gone, by its process key, [`sprig_catalog::ddl::ProcessOwners`]) and
+/// the table has no DDL job pending (`pending`), so its `ALTER` can no
+/// longer commit. A record of an older build (no declarer) waits for the
+/// cap. Replacing a live declaration's record would leave its column, once
+/// its `ALTER` commits, with no record: never filled.
+pub(crate) async fn still_declaring(
+    old: &EngineColumn,
+    now: i64,
+    pending: bool,
+    owners: &dyn sprig_catalog::ddl::OwnerCheck,
+) -> Option<String> {
+    let age = now.saturating_sub(old.from_ms).max(0);
+    if age > DECLARE_GIVE_UP_MS {
+        return None;
+    }
+    let ended = match old.declared_by.as_deref() {
+        None => false,
+        Some(o) => match Declaration::running_here(o) {
+            Some(running) => !running,
+            None => {
+                owners
+                    .gone(o, std::time::Duration::from_millis(age.unsigned_abs()))
+                    .await
+            }
+        },
+    };
+    if ended && !pending {
+        return None;
+    }
+    Some(format!(
+        "embedded column {} is still being declared by another statement (started {} s ago{}); \
+         retry when it has finished",
+        old.column,
+        age / 1000,
+        if ended {
+            ", and the table's DDL hasn't been resolved"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// One declaration of embedded columns running in this process, named in
+/// its records' [`EngineColumn::declared_by`] as a DDL job's owner is
+/// (`gateway:<dc>@<process token>.emb<n>`) and listed as running until it
+/// is dropped (its statement returned, or was stopped).
+pub(crate) struct Declaration {
+    n: u64,
+    /// Its name.
+    pub(crate) owner: String,
+}
+
+impl Declaration {
+    /// The numbers of this process's running declarations.
+    fn running() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+        static RUNNING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        RUNNING.get_or_init(Default::default)
+    }
+
+    /// A new declaration in data centre `dc`, running.
+    pub(crate) fn start(dc: &sprig_common::ids::DcId) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::running()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(n);
+        Self {
+            n,
+            owner: format!(
+                "{}@{}.emb{n}",
+                sprig_catalog::ddl::gateway_label(dc),
+                sprig_catalog::ddl::process_token()
+            ),
+        }
+    }
+
+    /// Whether the declaration named `owner` is running: `None` when it
+    /// isn't this process's (another process, or a name of another form).
+    pub(crate) fn running_here(owner: &str) -> Option<bool> {
+        let (_, token) = sprig_catalog::ddl::owner_parts(owner)?;
+        if token != sprig_catalog::ddl::process_token() {
+            return None;
+        }
+        let n: u64 = owner.rsplit_once(".emb")?.1.parse().ok()?;
+        Some(
+            Self::running()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&n),
+        )
+    }
+}
+
+impl Drop for Declaration {
+    fn drop(&mut self) {
+        Self::running()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.n);
+    }
 }
 
 /// Makes `declaring` records `ids` `backfilling` (the table has their
@@ -611,7 +801,35 @@ pub(crate) async fn confirm_declared(
             && c.state == State::Declaring
         {
             c.state = State::Backfilling;
+            c.declared_by = None;
             EngineColumns.put(&mut *tx, &c).await?;
+        }
+    }
+    tx.commit().await
+}
+
+/// Removes `declaring` records `ids` after their `ALTER` on table `object`
+/// failed, unless the table has a DDL job pending (the `ALTER`'s outcome
+/// isn't known: the runner confirms the records if it commits, else they
+/// go at [`DECLARE_GIVE_UP_MS`], and a new declaration replaces them once
+/// the job is resolved).
+pub(crate) async fn remove_declared_unless_pending(
+    svc: Arc<TenantServices>,
+    tenant: TenantId,
+    object: u64,
+    ids: Vec<u64>,
+) -> Result<()> {
+    let mut tx = super::super::ai_fn::writers(&svc).begin(tenant).await?;
+    if ddl_pending(&mut *tx, object).await? {
+        tx.rollback().await?;
+        tracing::info!(%tenant, object, "an embedded column's ALTER failed while the table's DDL is pending; its record stays declaring");
+        return Ok(());
+    }
+    for id in ids {
+        if let Some(c) = EngineColumns.get_for_update(&mut *tx, id).await?
+            && c.state == State::Declaring
+        {
+            EngineColumns.delete(&mut *tx, id).await?;
         }
     }
     tx.commit().await
@@ -893,6 +1111,7 @@ impl PassSession {
                 rows_failed: 0,
                 last_error: None,
                 created_by: user,
+                declared_by: None,
                 ..e.clone()
             })
             .collect();
@@ -996,5 +1215,184 @@ mod tests {
         ] {
             assert!(parse_like(no).is_none(), "{no}");
         }
+    }
+
+    /// Whether another process's declaration has ended, as the tests say.
+    struct Owners(bool);
+
+    #[async_trait::async_trait]
+    impl sprig_catalog::ddl::OwnerCheck for Owners {
+        async fn gone(&self, _owner: &str, _age: std::time::Duration) -> bool {
+            self.0
+        }
+    }
+
+    fn declaring(column: &str, from_ms: i64, by: Option<&str>) -> EngineColumn {
+        EngineColumn {
+            id: 0,
+            db_id: 1,
+            object_id: 9,
+            column: column.into(),
+            source: "body".into(),
+            model: sprig_ai::embedding::ModelRef::local(),
+            alias: "local:bge-small".into(),
+            max_input_tokens: None,
+            state: State::Declaring,
+            from_ms,
+            token: None,
+            backfilled: false,
+            backfill_after: None,
+            rows_embedded: 0,
+            rows_failed: 0,
+            last_error: None,
+            created_by: 3,
+            generation: 1,
+            pending: None,
+            declared_by: by.map(str::to_owned),
+        }
+    }
+
+    /// ai-review13 M2: two overlapping declarations of one column. While
+    /// the first runs (its `ALTER` still going), the second is refused with
+    /// 39997 and the first's record stays; once the first has ended, the
+    /// second replaces its record.
+    #[tokio::test]
+    async fn a_second_declaration_waits_for_the_first() {
+        use sprig_catalog::records::RecordStore as _;
+        use sprig_catalog::records::mem::MemRecords;
+        let rs = MemRecords::new();
+        let t = TenantId(4);
+        let dc = sprig_common::ids::DcId::new("dc1").unwrap();
+        let have: Vec<String> = vec!["id".into(), "body".into()];
+        let now = 1_000_000;
+        let live = Owners(false);
+
+        // The first declaration: running, its record written.
+        let a = Declaration::start(&dc);
+        assert_eq!(Declaration::running_here(&a.owner), Some(true));
+        let mut tx = rs.begin(t).await.unwrap();
+        let first = insert_rows_in(
+            &mut *tx,
+            &[declaring("emb", now, Some(&a.owner))],
+            Some(&have),
+            &live,
+            now,
+        )
+        .await
+        .unwrap()[0];
+        tx.commit().await.unwrap();
+
+        // The second (a driver's retry) while the first's ALTER runs:
+        // refused, nothing changed.
+        let b = Declaration::start(&dc);
+        let mut tx = rs.begin(t).await.unwrap();
+        let e = insert_rows_in(
+            &mut *tx,
+            &[declaring("EMB", now + 5_000, Some(&b.owner))],
+            Some(&have),
+            &live,
+            now + 5_000,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            e.code(),
+            Some(sprig_common::SprigCode::EmbeddingFailed),
+            "{e}"
+        );
+        assert!(e.message.contains("retry"), "{e}");
+        tx.rollback().await.unwrap();
+        let mut tx = rs.begin(t).await.unwrap();
+        let kept = EngineColumns.of_object(&mut *tx, 9).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].id, kept[0].declared_by.as_deref()),
+            (first, Some(a.owner.as_str()))
+        );
+
+        // The first has ended (its statement returned or was stopped) and
+        // the table has no DDL pending: the second replaces its record.
+        let a_owner = a.owner.clone();
+        drop(a);
+        assert_eq!(Declaration::running_here(&a_owner), Some(false));
+        let mut tx = rs.begin(t).await.unwrap();
+        let second = insert_rows_in(
+            &mut *tx,
+            &[declaring("EMB", now + 6_000, Some(&b.owner))],
+            Some(&have),
+            &live,
+            now + 6_000,
+        )
+        .await
+        .unwrap()[0];
+        let now_there = EngineColumns.of_object(&mut *tx, 9).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(now_there.len(), 1);
+        assert_eq!(now_there[0].id, second);
+        // A record of a column the table has is never touched (here: a
+        // declaration whose ALTER committed, its confirm still to come).
+        let with: Vec<String> = vec!["id".into(), "body".into(), "emb".into()];
+        let mut tx = rs.begin(t).await.unwrap();
+        let e = insert_rows_in(
+            &mut *tx,
+            &[declaring("emb", now + 7_000, None)],
+            Some(&with),
+            &Owners(true),
+            now + 7_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.message.contains("already an embedded column"), "{e}");
+        tx.rollback().await.unwrap();
+        drop(b);
+    }
+
+    /// Records of other declarations: another process's waits until that
+    /// process is gone and the table's DDL job is resolved, an older
+    /// build's until the cap, and any record past the cap is replaced.
+    #[tokio::test]
+    async fn another_declaration_waits_until_it_is_known_to_have_ended() {
+        let now = 1_000_000;
+        let other = "gateway:dc1@0123456789abcdef0123456789abcdef.emb7";
+        assert_eq!(Declaration::running_here(other), None);
+        let rec = declaring("emb", now, Some(other));
+        let at = now + 120_000;
+        assert!(
+            still_declaring(&rec, at, false, &Owners(false))
+                .await
+                .is_some(),
+            "its process is alive"
+        );
+        assert!(
+            still_declaring(&rec, at, false, &Owners(true))
+                .await
+                .is_none(),
+            "its process is gone"
+        );
+        assert!(
+            still_declaring(&rec, at, true, &Owners(true))
+                .await
+                .is_some(),
+            "gone, but the table's DDL job isn't resolved: its ALTER may still commit"
+        );
+        let old_build = declaring("emb", now, None);
+        assert!(
+            still_declaring(&old_build, at, false, &Owners(true))
+                .await
+                .is_some()
+        );
+        let past = now + DECLARE_GIVE_UP_MS + 1;
+        assert!(
+            still_declaring(&old_build, past, true, &Owners(false))
+                .await
+                .is_none(),
+            "past the cap"
+        );
+        assert!(
+            still_declaring(&rec, past, true, &Owners(false))
+                .await
+                .is_none()
+        );
     }
 }

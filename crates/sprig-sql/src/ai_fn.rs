@@ -744,10 +744,15 @@ pub const MAX_VERSION_THRESHOLDS: usize = 16;
 ///
 /// `None` (unresolved: the caller takes data sharing as off) when no
 /// lexing reads it, when it names more than [`MAX_VERSION_THRESHOLDS`]
-/// versions, or when any lexing's running executable comment doesn't end
+/// versions, when any lexing's running executable comment doesn't end
 /// at the first `*/` after its marker (a string, quoted name or comment in
 /// its body swallowed that `*/`, so the text splits differently at other
-/// versions in ways no list of versions is sure to cover). Every word is
+/// versions in ways no list of versions is sure to cover), or when a
+/// marker's digit run isn't 0, 5 or 6 digits long (`/*!1crm.t*/`,
+/// `/*!0000001crm.t*/`: the engine's parser strips every leading digit and
+/// reads `crm.t`, where these lexers read the body from `1crm.t`; with a
+/// run of 0, 5 or 6 digits the body never starts with a digit, and both
+/// read the same body). Every word is
 /// listed, keywords too: the caller keeps the ones naming something, so
 /// extra names only cost lookups.
 #[must_use]
@@ -758,6 +763,19 @@ pub fn references(text: &[u8], session_versions: &[u32]) -> Option<References> {
     let mut at = 0;
     while let Some(i) = find_marker(&text[at..]) {
         let start = at + i;
+        let bang = start
+            + if text[start..].starts_with(b"/*M!") {
+                4
+            } else {
+                3
+            };
+        let digits = text[bang..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if !matches!(digits, 0 | 5 | 6) {
+            return None;
+        }
         if let Some(m) = lex::versioned::ExecMarker::parse(&text[start..]) {
             versions.extend(m.version);
             at = start + m.len.max(3);
@@ -1091,16 +1109,14 @@ mod tests {
         );
     }
     /// An executable comment's body is code at any version: the default
-    /// server version (`/*!80408`), no version (`/*!`), a bare `/*!0`,
-    /// MariaDB's `/*M!`, MySQL-only versions MariaDB skips, and one above
-    /// any real version.
+    /// server version (`/*!80408`), no version (`/*!`), MariaDB's `/*M!`,
+    /// MySQL-only versions MariaDB skips, and one above any real version.
     #[test]
     fn executable_comments_are_code_at_any_version() {
         for sql in [
             "SELECT c.notes FROM shop.orders o /*!80408 JOIN crm.customers c ON c.id = o.cid */",
             "SELECT c.notes FROM shop.orders o /*!80407 JOIN crm.customers c ON c.id = o.cid */",
             "SELECT c.notes FROM shop.orders o /*! JOIN crm.customers c ON c.id = o.cid */",
-            "SELECT c.notes FROM shop.orders o /*!0 JOIN crm.customers c ON c.id = o.cid */",
             "SELECT c.notes FROM shop.orders o /*M!100000 JOIN crm.customers c ON c.id = o.cid */",
             "SELECT c.notes FROM shop.orders o /*M!999999 JOIN crm.customers c ON c.id = o.cid */",
             "SELECT c.notes FROM shop.orders o /*!57000 JOIN crm.customers c ON c.id = o.cid */",
@@ -1164,5 +1180,32 @@ mod tests {
         )
         .unwrap();
         assert!(r.qualifiers.contains(&"crm".to_owned()));
+    }
+    /// ai-review13 L1: a marker whose digit run isn't 0, 5 or 6 digits
+    /// long is read differently by the engine's parser (it strips every
+    /// leading digit: `/*!1crm.t*/` and `/*!0000001crm.t*/` read `crm.t`,
+    /// where these lexers read `1crm.t`): unresolved, sharing off.
+    #[test]
+    fn a_marker_digit_run_the_parsers_split_differently_is_unresolved() {
+        for marker in [
+            "/*!1",
+            "/*!0",
+            "/*!12",
+            "/*!123",
+            "/*!1234",
+            "/*!0000001",
+            "/*!1234567",
+            "/*M!1",
+            "/*M!1234567",
+        ] {
+            let sql = format!("SELECT AI_SUMMARIZE(notes) FROM shop.t, {marker}crm.t */");
+            assert_eq!(references(sql.as_bytes(), &[80408]), None, "{sql}");
+        }
+        // 0, 5 or 6 digits, and a space before the body: as before.
+        for marker in ["/*!", "/*!80408", "/*!100000", "/*M!", "/*M!100500"] {
+            let sql = format!("SELECT AI_SUMMARIZE(notes) FROM shop.t, {marker} crm.t */");
+            let r = references(sql.as_bytes(), &[80408]).unwrap();
+            assert!(r.qualifiers.contains(&"crm".to_owned()), "{sql}: {r:?}");
+        }
     }
 }

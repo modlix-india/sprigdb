@@ -28,6 +28,7 @@ use sprig_doc::docstore::Name;
 use sprig_doc::docstore::guard::{self, CollPolicies, Filter, RowGuard};
 use sprig_doc::docstore::vector::{GraphSpec, GraphState, VectorHost, last_search};
 use sprig_doc::filter::parse;
+use sprig_engine::txn::CommitPath;
 
 struct Rng(u64);
 
@@ -786,4 +787,182 @@ async fn row_level_security_applies_to_both_paths() {
             .collect();
         assert_eq!(got, want, "exact {exact}");
     }
+}
+
+fn listed(r: &Document) -> Vec<(String, String)> {
+    first(r)
+        .iter()
+        .map(|d| {
+            (
+                d.get_str("name").unwrap().to_owned(),
+                d.get_str("id").unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+async fn list(b: &Bed) -> Vec<(String, String)> {
+    listed(
+        &b.run(
+            "d",
+            doc! {"aggregate": "c", "pipeline": [{"$listSearchIndexes": {}}], "cursor": {}},
+        )
+        .await,
+    )
+}
+
+#[tokio::test]
+async fn an_index_named_by_both_name_and_id_must_match_both() {
+    let b = Bed::mem();
+    seed(&b).await;
+    create(&b, "a", std_def()).await;
+    create(&b, "b", std_def()).await;
+    let ids: HashMap<String, String> = list(&b).await.into_iter().collect();
+    let (a, bb) = (ids["a"].clone(), ids["b"].clone());
+    // The name of one and the id of the other name no index: nothing is
+    // dropped (a missing index is no error), nothing is updated (27).
+    let r = b
+        .run("d", doc! {"dropSearchIndex": "c", "name": "a", "id": &bb})
+        .await;
+    assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r}");
+    assert_eq!(list(&b).await.len(), 2);
+    let mut other = std_def();
+    other.insert("sprigDotProduct", "raw");
+    let r = b
+        .run(
+            "d",
+            doc! {"updateSearchIndex": "c", "name": "b", "id": &a, "definition": other.clone()},
+        )
+        .await;
+    assert_eq!(code(&r), 27, "{r}");
+    // Both naming the same index: it is the one changed.
+    let r = b
+        .run(
+            "d",
+            doc! {"updateSearchIndex": "c", "name": "b", "id": &bb, "definition": other.clone()},
+        )
+        .await;
+    assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r}");
+    let r = b
+        .run("d", doc! {"dropSearchIndex": "c", "name": "a", "id": &a})
+        .await;
+    assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r}");
+    assert_eq!(list(&b).await, [("b".to_owned(), bb.clone())]);
+    // Either alone still works.
+    let r = b.run("d", doc! {"dropSearchIndex": "c", "id": &bb}).await;
+    assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r}");
+    assert!(list(&b).await.is_empty());
+}
+
+/// One node's view of a commit path two "nodes" share: the test moves the
+/// unit's leadership between them (`leader_epoch_of`, 0 while the other
+/// leads).
+struct Led {
+    inner: Arc<sprig_engine::txn::testing::MemPath>,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl Led {
+    fn lead(&self, epoch: u64) {
+        self.epoch
+            .store(epoch, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl CommitPath for Led {
+    fn store(&self) -> &dyn sprig_engine::store::SortedStore {
+        self.inner.store()
+    }
+    fn shared(&self) -> &sprig_engine::txn::TxnShared {
+        self.inner.shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<sprig_engine::Durability>,
+    ) -> sprig_common::Result<sprig_engine::txn::DurableTicket> {
+        self.inner.propose(payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        self.inner.applied_index()
+    }
+    fn recovered_max_ts(&self) -> Option<sprig_engine::txn::Ts> {
+        self.inner.recovered_max_ts()
+    }
+    fn leader_epoch_of(&self, _unit: u64) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_leads_again_reads_the_records_another_leader_changed() {
+    let mem = sprig_engine::txn::testing::MemPath::start(
+        sprig_engine::txn::UnitConfig::default(),
+        std::time::Duration::from_micros(200),
+    );
+    let node = |epoch: u64| {
+        let p = Arc::new(Led {
+            inner: Arc::clone(&mem),
+            epoch: std::sync::atomic::AtomicU64::new(epoch),
+        });
+        let s = Arc::new(sprig_doc::docstore::DocStore::new(
+            Arc::clone(&p) as Arc<dyn CommitPath>
+        ));
+        (p, Bed::on(s))
+    };
+    let (pa, a) = node(1);
+    let (pb, b) = node(0);
+    seed(&a).await;
+    create(&a, "vx", std_def()).await;
+    assert_eq!(list(&a).await.len(), 1);
+    let object = a.store.namespaces(TENANT).unwrap()[0].object;
+    let cat = a.store.graph_catalog(TENANT).unwrap();
+    let slots: Vec<u32> = cat.colls[&object].graphs.iter().map(|g| g.slot).collect();
+    assert_eq!(slots, [16, 17]);
+    assert!(object < cat.next_object);
+    // The unit moves to b, which redefines the index (a new slot) and then
+    // drops it; a, a follower meanwhile, reads the records afresh.
+    pa.lead(0);
+    pb.lead(5);
+    let mut other = std_def();
+    other.insert("sprigDotProduct", "raw");
+    let r = b
+        .run(
+            "d",
+            doc! {"updateSearchIndex": "c", "name": "vx", "definition": other},
+        )
+        .await;
+    assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r}");
+    let cat = a.store.graph_catalog(TENANT).unwrap();
+    assert!(cat.is_stale(object, 16) && cat.is_stale(object, 17));
+    assert!(!cat.is_stale(object, 32));
+    assert_eq!(list(&a).await.len(), 1);
+    let r = b
+        .run("d", doc! {"dropSearchIndex": "c", "name": "vx"})
+        .await;
+    assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r}");
+    assert!(list(&a).await.is_empty(), "a follower read an old record");
+    // a leads again under a new epoch: its cache from its first term is
+    // gone, so it lists no index (it listed one before the fix).
+    pb.lead(0);
+    pa.lead(7);
+    assert!(
+        list(&a).await.is_empty(),
+        "a regained leader used its old cache"
+    );
+    let r = a
+        .run(
+            "d",
+            doc! {"aggregate": "c", "pipeline": [{"$vectorSearch": {"index": "vx", "path": "v",
+            "queryVector": vec![0.5f64; DIMS], "numCandidates": 10, "limit": 3}}], "cursor": {}},
+        )
+        .await;
+    assert!(first(&r).is_empty(), "{r}");
+    let cat = a.store.graph_catalog(TENANT).unwrap();
+    assert!(cat.colls[&object].graphs.is_empty());
+    assert!(cat.is_stale(object, 32));
+    // Under one epoch the cache serves (a change made here passes it).
+    create(&a, "vy", std_def()).await;
+    assert_eq!(list(&a).await.len(), 1);
+    assert_eq!(pa.leader_epoch_of(0), 7);
 }

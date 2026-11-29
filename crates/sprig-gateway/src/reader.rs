@@ -115,44 +115,119 @@ pub(crate) fn set_tenant_cache(cache: sprig_catalog::TenantCache) {
     let _ = CACHE.set(cache);
 }
 
-/// [`tenant_value`] from the tenant's latest catalog (loaded when the
-/// cached one is older).
-pub(crate) async fn tenant_value_latest<T: SettingValue>(setting: &Setting<T>, tenant: u64) -> T {
-    let (Some(live), Some(cache)) = (LIVE.get(), CACHE.get()) else {
-        return tenant_value(setting, tenant);
+/// Each tenant's settings snapshot last seen here (from the cache or a
+/// load): the cache may drop a tenant's catalog between two reads, and
+/// that is never "the tenant set nothing" (SE760).
+fn known() -> &'static Mutex<HashMap<u64, Arc<sprig_settings::TenantSettings>>> {
+    static KNOWN: OnceLock<Mutex<HashMap<u64, Arc<sprig_settings::TenantSettings>>>> =
+        OnceLock::new();
+    KNOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember(tenant: u64, ts: &Arc<sprig_settings::TenantSettings>) {
+    let mut k = known().lock().unwrap_or_else(PoisonError::into_inner);
+    if k.len() > 100_000 {
+        k.clear();
+    }
+    k.insert(tenant, Arc::clone(ts));
+}
+
+/// `tenant`'s settings snapshot: the cache's now, else the last one seen.
+fn tenant_settings(tenant: u64) -> Option<Arc<sprig_settings::TenantSettings>> {
+    if let Some(ts) = TENANTS.get().and_then(|l| l(TenantId(tenant))) {
+        remember(tenant, &ts);
+        return Some(ts);
+    }
+    known()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&tenant)
+        .cloned()
+}
+
+/// Starts a load of `tenant`'s catalog in the background (once at a time
+/// per tenant) when this thread runs on a Tokio runtime.
+fn load_in_background(tenant: u64) {
+    static LOADING: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    let (Some(cache), Ok(rt)) = (CACHE.get(), tokio::runtime::Handle::try_current()) else {
+        return;
     };
-    let Ok(cat) = cache
-        .get(TenantId(tenant), sprig_catalog::Freshness::Latest)
-        .await
-    else {
-        return tenant_value(setting, tenant);
-    };
+    let loading = LOADING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if !loading
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(tenant)
+    {
+        return;
+    }
+    let cache = cache.clone();
+    rt.spawn(async move {
+        if let Ok(cat) = cache
+            .get(TenantId(tenant), sprig_catalog::Freshness::Latest)
+            .await
+        {
+            remember(tenant, &cat.settings);
+        }
+        loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&tenant);
+    });
+}
+
+/// `setting` in `ts` (the tenant's rows, its ancestors', dc and global).
+fn resolve_in<T: SettingValue>(
+    live: &LiveSettings,
+    ts: &sprig_settings::TenantSettings,
+    setting: &Setting<T>,
+) -> T {
     let dc = live.stores().dc_id().clone();
     let snap = live.snapshot();
-    cat.settings
-        .resolve(&snap, setting.key, &cat.settings.ctx(&dc))
+    ts.resolve(&snap, setting.key, &ts.ctx(&dc))
         .ok()
         .and_then(|r| T::from_value(&r.value))
         .unwrap_or_else(|| snap.get(setting, &SettingCtx::process(&dc)))
 }
 
-/// `setting`'s value for `tenant`: the tenant's own rows when its catalog
-/// is cached here, else the DC's and global ones.
-pub(crate) fn tenant_value<T: SettingValue>(setting: &Setting<T>, tenant: u64) -> T {
-    let Some(live) = LIVE.get() else {
-        return setting.default.clone();
+/// [`tenant_value`] from the tenant's latest catalog (loaded when the
+/// cached one is older).
+///
+/// # Errors
+/// 39301 when the catalog can't be loaded: the tenant's value is unknown,
+/// and the DC's or global one is not a stand-in for it (SE760).
+pub(crate) async fn tenant_value_latest<T: SettingValue>(
+    setting: &Setting<T>,
+    tenant: u64,
+) -> sprig_common::Result<T> {
+    let (Some(live), Some(cache)) = (LIVE.get(), CACHE.get()) else {
+        return Ok(tenant_value(setting, tenant).unwrap_or_else(|| setting.default.clone()));
     };
-    let dc = live.stores().dc_id().clone();
-    let snap = live.snapshot();
-    if let Some(ts) = TENANTS.get().and_then(|l| l(TenantId(tenant)))
-        && let Some(v) = ts
-            .resolve(&snap, setting.key, &ts.ctx(&dc))
-            .ok()
-            .and_then(|r| T::from_value(&r.value))
-    {
-        return v;
+    let cat = cache
+        .get(TenantId(tenant), sprig_catalog::Freshness::Latest)
+        .await
+        .map_err(|e| crate::tenant::settings_unavailable(&e))?;
+    remember(tenant, &cat.settings);
+    Ok(resolve_in(live, &cat.settings, setting))
+}
+
+/// `setting`'s value for `tenant`: from the tenant's catalog settings
+/// (cached here, or the last snapshot seen), through its ancestors to the
+/// DC's and global values. `None` when this gateway has neither: a load is
+/// started, and the caller takes the strict answer (SE760). Tenant 0 (no
+/// tenant known yet) reads the DC's and global values.
+pub(crate) fn tenant_value<T: SettingValue>(setting: &Setting<T>, tenant: u64) -> Option<T> {
+    let Some(live) = LIVE.get() else {
+        return Some(setting.default.clone());
+    };
+    if tenant == 0 {
+        let dc = live.stores().dc_id().clone();
+        return Some(live.snapshot().get(setting, &SettingCtx::process(&dc)));
     }
-    snap.get(setting, &SettingCtx::process(&dc))
+    if let Some(ts) = tenant_settings(tenant) {
+        return Some(resolve_in(live, &ts, setting));
+    }
+    load_in_background(tenant);
+    None
 }
 
 /// A tenant's `reads.*` values.
@@ -176,10 +251,25 @@ impl Default for Knobs {
     }
 }
 
+impl Knobs {
+    /// While a tenant's settings aren't known here (SE760): reads go to the
+    /// leader, and a copy serves a bounded read only when it is not behind
+    /// at all. Never looser than any value the tenant can have set.
+    #[must_use]
+    pub fn strict() -> Self {
+        Self {
+            wait: FOLLOWER_WAIT,
+            nearest: Duration::ZERO,
+            read_from: ReadFrom::Leader,
+        }
+    }
+}
+
 /// How long a tenant's values are reused before they are read again.
 const KNOBS_TTL: Duration = Duration::from_secs(1);
 
-/// `tenant`'s values (read at most once a second per tenant).
+/// `tenant`'s values (read at most once a second per tenant); the strict
+/// values while its settings aren't known here.
 #[must_use]
 pub fn knobs(tenant: u64) -> Knobs {
     static CACHE: OnceLock<Mutex<HashMap<u64, (Instant, Knobs)>>> = OnceLock::new();
@@ -195,10 +285,17 @@ pub fn knobs(tenant: u64) -> Knobs {
     {
         return *k;
     }
+    let (Some(wait), Some(nearest), Some(from)) = (
+        tenant_value(&FOLLOWER_WAIT_MS, tenant),
+        tenant_value(&NEAREST_MAX_LAG_MS, tenant),
+        tenant_value(&READ_FROM, tenant),
+    ) else {
+        return Knobs::strict();
+    };
     let k = Knobs {
-        wait: Duration::from_millis(tenant_value(&FOLLOWER_WAIT_MS, tenant)),
-        nearest: Duration::from_millis(tenant_value(&NEAREST_MAX_LAG_MS, tenant)),
-        read_from: parse_read_from(&tenant_value(&READ_FROM, tenant)).unwrap_or(ReadFrom::Leader),
+        wait: Duration::from_millis(wait),
+        nearest: Duration::from_millis(nearest),
+        read_from: parse_read_from(&from).unwrap_or(ReadFrom::Leader),
     };
     let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if c.len() > 100_000 {
@@ -523,6 +620,24 @@ pub fn raise_session_token(t: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE760 (L2): a tenant whose catalog left the cache keeps the settings
+    /// last seen; one never seen gets no value (the caller takes
+    /// [`Knobs::strict`]: leader reads, no staleness), never the DC's.
+    #[test]
+    fn an_emptied_slot_never_reads_the_dcs_values() {
+        let registry = sprig_settings::Registry::global().unwrap();
+        let ts = Arc::new(
+            sprig_settings::TenantSettings::builder(registry, TenantId(4_242_001), 1).build(),
+        );
+        // No cache here (TENANTS unset): only what was seen counts.
+        remember(4_242_001, &ts);
+        assert!(tenant_settings(4_242_001).is_some_and(|t| Arc::ptr_eq(&t, &ts)));
+        assert!(tenant_settings(4_242_002).is_none());
+        let strict = Knobs::strict();
+        assert_eq!(strict.read_from, ReadFrom::Leader);
+        assert_eq!(strict.nearest, Duration::ZERO);
+    }
 
     fn attrs(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter()
