@@ -1157,7 +1157,15 @@ impl PassSession {
         } else {
             std::collections::HashMap::new()
         };
-        let eng = catalog::of(&cat)?;
+        // A tenant without MariaDB that has no database yet: an empty
+        // engine catalog answers (the system schemas, nothing of its own),
+        // never a MariaDB it hasn't got (SE775; 39960 before, which the
+        // Vectors API's index lookups returned instead of 39735).
+        let eng = match catalog::of(&cat) {
+            Some(e) => e,
+            None if engine_only && cat.databases.is_empty() => catalog::empty(),
+            None => return None,
+        };
         // The MySQL port's `SHOW COLUMNS` and `SHOW INDEX` (queries over
         // `COLUMNS` and `STATISTICS`) read the table itself, for 1146 when
         // it doesn't exist: for an engine table the probe goes; for any

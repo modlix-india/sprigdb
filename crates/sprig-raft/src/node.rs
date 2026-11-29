@@ -180,6 +180,9 @@ pub struct NodeStats {
     /// Snapshots let go of because the log above them outgrew
     /// [`RaftConfig::snapshot_pin_bytes`] before the replica got them.
     pub snapshots_abandoned: u64,
+    /// The longest turn of the driver loop since the node opened, in
+    /// microseconds (a turn that runs long delays every group's ticks).
+    pub max_turn_micros: u64,
 }
 
 #[derive(Default)]
@@ -203,6 +206,7 @@ struct Counters {
     late_ticks: AtomicU64,
     role_changes: AtomicU64,
     snapshots_abandoned: AtomicU64,
+    max_turn_micros: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -646,6 +650,7 @@ impl Node {
         // is trimmed at open, as the next checkpoint would.
         let store = Arc::clone(&node.inner.store);
         let mut prepared: BTreeMap<GroupId, Prepared> = BTreeMap::new();
+        let mut trims: Vec<GroupWrite> = Vec::new();
         let recovered =
             store.recover_from(&mut |rg: &RecoveredGroup| -> Result<u64, RaftError> {
                 let p = node.prepare_group(rg)?;
@@ -677,17 +682,33 @@ impl Node {
                 meta.get_conf_state().clone(),
             )?;
             if let Some(snap) = p.trim {
-                lock(&node.inner.inbox).writes.push(GroupWrite {
+                trims.push(GroupWrite {
                     group: rg.group,
                     snapshot: Some(SnapshotWrite::Checkpoint(snap)),
                     ..GroupWrite::default()
                 });
             }
         }
+        node.write_open_trims(trims)?;
         // Recovered groups may have committed entries to apply again.
         let ids: Vec<GroupId> = node.read_groups().keys().copied().collect();
         lock(&node.inner.inbox).dirty.extend(ids);
         Ok(node)
+    }
+
+    /// The trims at open, written (synced) before the node is handed out,
+    /// not in the driver's first turn: an apply observer that registers
+    /// after open (the change log, apply-time indexes) checks the log's
+    /// first index and then reads from it, and a trim landing between the
+    /// two left it missing entries it was told were there ("the log of
+    /// unit ... no longer holds entry 1", SE935). Only entries the store
+    /// already holds and every observer's floor covers are trimmed
+    /// (`prepare_group`), so nothing is lost here.
+    fn write_open_trims(&self, trims: Vec<GroupWrite>) -> Result<(), RaftError> {
+        if trims.is_empty() {
+            return Ok(());
+        }
+        self.inner.store.write(&WriteBatch { groups: trims }, true)
     }
 
     /// At open, for one recovered group: its state machine, the index up
@@ -1758,6 +1779,7 @@ impl Node {
             late_ticks: ld(&c.late_ticks),
             role_changes: ld(&c.role_changes),
             snapshots_abandoned: ld(&c.snapshots_abandoned),
+            max_turn_micros: ld(&c.max_turn_micros),
         }
     }
 
@@ -2222,7 +2244,13 @@ impl Node {
             if live {
                 next_live = now + cfg.liveness_interval;
             }
-            if let Err(e) = self.turn(now, ticks, live).await {
+            let began = Instant::now();
+            let turned = self.turn(now, ticks, live).await;
+            self.inner
+                .counters
+                .max_turn_micros
+                .fetch_max(micros(began), Ordering::Relaxed);
+            if let Err(e) = turned {
                 tracing::error!(node = self.inner.id, error = %e, "raft driver stopped: log store failed");
                 self.close();
                 return;

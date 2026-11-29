@@ -25,6 +25,8 @@ use crate::pubsub::{Kind, Msg};
 use crate::reply;
 use crate::spec::{self, Spec};
 
+#[cfg(test)]
+mod engine_batch_tests;
 mod lua_engine;
 
 /// A logged-in principal: its SQL, its tenant and its name.
@@ -547,6 +549,11 @@ impl Session {
             .ns_override
             .clone()
             .unwrap_or_else(|| sprig_kv::Namespace::redis(&cfg.logical_database, self.db));
+        // A database on the storage engine runs no compound statement
+        // (SE774): its commands go one by one.
+        if login.sql.engine_placed(&ns.database) {
+            return None;
+        }
         // Writes need every reply's rows back from one statement, and a
         // database whose router refused a group (sharded) keeps its
         // writes one by one.
@@ -1120,6 +1127,13 @@ impl Session {
             .ns_override
             .clone()
             .unwrap_or_else(|| sprig_kv::Namespace::redis(&cfg.logical_database, db));
+        // The batch is MariaDB's `BEGIN NOT ATOMIC ... END`, which the
+        // storage engine doesn't run: a namespace there (the `KeyValue`
+        // API's `Exec` on an engine database) takes the statement path
+        // (SE774).
+        if self.login.as_ref()?.sql.engine_placed(&ns.database) {
+            return None;
+        }
         let plan = crate::batch::plan(&ns, name, a)?;
         let login = self.login.as_mut()?;
         let scope = login.scope.clone();

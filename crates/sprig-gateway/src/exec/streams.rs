@@ -25,29 +25,6 @@ use super::PassSession;
 use super::tenant::Step;
 use crate::pipeline::{ExecCtx, ResultSink, RowFormat};
 
-/// A bound value of a prepared publish as a literal: text as
-/// `_utf8mb4 X'..'` (the engine tier's form), other bytes as `X'..'`, so
-/// no `sql_mode` changes them and the stream layer measures them exactly.
-/// Numbers, times and `NULL` as for a prepared search.
-pub(super) fn param_literal(p: &sprig_proto_mysql::command::BoundParam) -> String {
-    use sprig_proto_mysql::Value;
-    use sprig_proto_mysql::command::ParamValue;
-    use std::fmt::Write as _;
-    let ParamValue::Value(Value::Bytes(b)) = &p.value else {
-        return super::search::param_literal(p);
-    };
-    let mut h = String::with_capacity(b.len() * 2 + 12);
-    if std::str::from_utf8(b).is_ok() {
-        h.push_str("_utf8mb4 ");
-    }
-    h.push_str("X'");
-    for x in b {
-        let _ = write!(h, "{x:02X}");
-    }
-    h.push('\'');
-    h
-}
-
 impl PassSession {
     fn streams_status(&self, more: bool) -> StatusFlags {
         let s = self.status();

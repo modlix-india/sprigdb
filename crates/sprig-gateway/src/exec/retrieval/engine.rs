@@ -310,8 +310,13 @@ impl PassSession {
             ));
         };
         tx.commit().await?;
-        let ddl =
-            rx::create_engine_table_sql(db, id, &n.key_columns, &n.filters, n.model.dimensions);
+        let ddl = rx::create_engine_table_sql(
+            db,
+            id,
+            &n.key_columns,
+            &n.filters,
+            super::sync::chunk_dims(&n.model),
+        );
         if let Err(e) = self.rx_internal_rows(cx, wire, &ddl).await {
             if let Ok(mut tx) = self.rx_records().await
                 && rec::delete(tx.as_mut(), id).await.is_ok()

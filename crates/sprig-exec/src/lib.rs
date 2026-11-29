@@ -76,7 +76,7 @@ pub use func::fulltext::{FtMode, FtSpec, FullText};
 pub mod hybrid {
     pub use crate::func::hybrid::{
         DEFAULT_CANDIDATES, DEFAULT_RRF_K, Fusion, HybridOptions, MAX_CANDIDATES, MAX_WEIGHT,
-        Place, encode_scores, fuse, key_text, limit_invalid, text_score, unserved, vector_score,
+        Place, encode_scores, fuse, key_bytes, limit_invalid, text_score, unserved, vector_score,
     };
     /// The function's name.
     pub const FUNCTION: &str = crate::func::hybrid::NAME;

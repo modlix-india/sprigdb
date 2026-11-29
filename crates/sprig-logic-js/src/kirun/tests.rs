@@ -252,3 +252,24 @@ fn tokens_round_trip() {
     assert_eq!(token("x [sprig#3 1142] denied"), Some((3, 1142)));
     assert_eq!(token("no token"), None);
 }
+
+/// A definition whose expression nests too deeply is refused when it is
+/// prepared, before the runtime's parser sees it.
+#[test]
+fn deep_expressions_are_refused_when_prepared() {
+    let def = |e: &str| {
+        serde_json::json!({
+            "name": "deep", "namespace": "t",
+            "steps": {"out": {"statementName": "out", "namespace": "System", "name": "GenerateEvent",
+                "parameterMap": {"results": {"one": {"key": "one", "type": "EXPRESSION", "expression": e}}}}}
+        })
+        .to_string()
+    };
+    let deep = format!("{}1{}", "(".repeat(50_000), ")".repeat(50_000));
+    let e = Prepared::new(&def(&deep)).unwrap_err();
+    assert!(e.message.contains("more than 64 levels"), "{e}");
+    let chain = format!("1{}", " + 1".repeat(5_000));
+    let e = Prepared::new(&def(&chain)).unwrap_err();
+    assert!(e.message.contains("operators"), "{e}");
+    assert!(Prepared::new(&def("(1 + 2) * 3")).is_ok());
+}

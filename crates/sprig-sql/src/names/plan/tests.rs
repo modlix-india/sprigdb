@@ -281,6 +281,34 @@ fn information_schema_in_other_statements() {
     )
     .unwrap_err();
     assert_eq!(e.errno(), 39051);
+    // SE775b: a text planned again when it runs (an engine-only tenant's
+    // SQL-level prepared statements) passes; a compound body and a view
+    // still fail closed.
+    let replanned = |sql: &str| {
+        let map = acme();
+        let reg = ColumnRegistry::mariadb_11_8();
+        let rctx = RewriteCtx::new(&map, Persona::MariaDb).current_db(Some("billing"));
+        plan(
+            sql.as_bytes(),
+            &PlanCtx::new(rctx, &reg)
+                .sessions(&Sessions)
+                .prepares_replanned(true),
+        )
+    };
+    assert!(replanned("PREPARE s FROM 'SELECT * FROM information_schema.TABLES'").is_ok());
+    assert!(replanned("EXECUTE IMMEDIATE 'SELECT * FROM information_schema.TABLES'").is_ok());
+    assert_eq!(
+        replanned("CREATE VIEW v AS SELECT * FROM information_schema.TABLES")
+            .unwrap_err()
+            .errno(),
+        39051
+    );
+    assert_eq!(
+        replanned("BEGIN NOT ATOMIC SELECT * FROM information_schema.TABLES; END")
+            .unwrap_err()
+            .errno(),
+        39051
+    );
     let (sql, _) = fwd(
         "INSERT INTO t SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
     );

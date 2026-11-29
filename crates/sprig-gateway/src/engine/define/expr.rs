@@ -89,7 +89,14 @@ pub(crate) struct Reader<'a> {
     pub t: &'a [Tok],
     pub i: usize,
     pub charset: &'a str,
+    /// Levels open now, operator-chain links included ([`MAX_DEPTH`]).
+    pub depth: usize,
 }
+
+/// Most levels a definition's expression may nest: reading it, and every
+/// walk over the stored tree (printing, renaming, `SHOW CREATE TABLE`),
+/// recurse once per level.
+pub(crate) const MAX_DEPTH: usize = 128;
 
 // Binding strengths, loosest first.
 const P_OR: u8 = 2;
@@ -149,7 +156,18 @@ impl Reader<'_> {
     }
 
     fn binary(&mut self, min: u8) -> Result<E, Bad> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Bad::Syntax(self.i));
+        }
+        self.depth += 1;
+        let r = self.binary_at(min);
+        self.depth -= 1;
+        r
+    }
+
+    fn binary_at(&mut self, min: u8) -> Result<E, Bad> {
         let mut left = self.prefix()?;
+        let mut links = 0usize;
         while let Some(t) = self.peek().cloned() {
             // `NOT LIKE`, `NOT IN`, `NOT BETWEEN`, `NOT REGEXP`
             let negated_postfix = t.is("NOT")
@@ -186,6 +204,11 @@ impl Reader<'_> {
             };
             if prec < min {
                 break;
+            }
+            // Each link of a chain (`a + b + c`) deepens the tree.
+            links += 1;
+            if self.depth + links > MAX_DEPTH {
+                return Err(Bad::Syntax(self.i));
             }
             self.i += 1;
             left = match name {
@@ -312,6 +335,16 @@ impl Reader<'_> {
     }
 
     fn prefix(&mut self) -> Result<E, Bad> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Bad::Syntax(self.i));
+        }
+        self.depth += 1;
+        let r = self.prefix_at();
+        self.depth -= 1;
+        r
+    }
+
+    fn prefix_at(&mut self) -> Result<E, Bad> {
         let Some(t) = self.peek().cloned() else {
             return Err(Bad::Syntax(self.i));
         };

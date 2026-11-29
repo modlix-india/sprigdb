@@ -83,6 +83,10 @@ pub(super) struct Bound {
     /// read is locked in this mode, waiting as the clause says, and read as
     /// it is now.
     lock: Option<(LockMode, Wait)>,
+    /// The statement's locking clause covers this table: as `lock`, and
+    /// also when the plan is only described (no transaction, so nothing
+    /// is read or locked), for the planner's `locks_rows`.
+    locking: bool,
     /// A MongoDB collection read as a table (`coll`).
     coll: Option<coll::CollBound>,
     /// A stream read as a table: its storage (`engine::streamtable`).
@@ -105,6 +109,7 @@ impl Bound {
             }
         }
         Self {
+            locking: lock.is_some(),
             lock,
             def: Arc::clone(&t.def),
             plan: Arc::clone(&t.plan),
@@ -115,6 +120,13 @@ impl Bound {
             stream: t.stream.as_ref().map(|s| Arc::clone(&s.storage)),
             redis: t.stream.as_ref().and_then(|s| s.redis),
         }
+    }
+
+    /// The same table, with the planner told whether the statement's
+    /// locking clause covers it (see `locking`).
+    pub(super) fn locking(mut self, on: bool) -> Self {
+        self.locking = on;
+        self
     }
 
     fn mask(&self, row: &mut [Datum]) {
@@ -612,7 +624,7 @@ impl Storage for TxStorage {
     }
 
     fn locks_rows(&self, table: &PlanTable) -> bool {
-        self.inner.bound(table).is_ok_and(|b| b.lock.is_some())
+        self.inner.bound(table).is_ok_and(|b| b.locking)
     }
 
     fn table_rows(&self, table: &PlanTable) -> u64 {

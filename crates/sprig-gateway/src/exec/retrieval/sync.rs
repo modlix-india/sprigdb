@@ -278,6 +278,18 @@ async fn list(svc: &TenantServices, tenant: TenantId) -> Result<Vec<(u64, u32)>>
 }
 
 /// A failure of the job's own statements.
+/// The dimensions of the vectors the chunk sync stores for `model`, so a
+/// chunk table's `VECTOR(n)`: a local alias runs the bundled model,
+/// whatever dimensions its record lists (a record made before local
+/// aliases had to give the bundled model's).
+pub(super) fn chunk_dims(model: &sprig_ai::embedding::ModelRef) -> u32 {
+    if model.is_local() {
+        u32::try_from(sprig_embed::DIM).unwrap_or(sprig_ai::embedding::LOCAL_DIMENSIONS)
+    } else {
+        model.dimensions
+    }
+}
+
 fn sql_failed(what: &str, e: &sprig_doc::engine::SqlError) -> SprigError {
     SprigError::new(
         SprigCode::EmbeddingFailed,
@@ -801,7 +813,7 @@ impl Job {
             ix.id,
             &ix.key_columns,
             &ix.filters,
-            ix.model.dimensions,
+            chunk_dims(&ix.model),
         );
         sql.exec(&ddl)
             .await
@@ -1522,6 +1534,24 @@ fn unhex(b: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_tables_take_the_bundled_models_dimensions() {
+        use sprig_ai::embedding::{LOCAL_DIMENSIONS, ModelRef};
+        assert_eq!(u32::try_from(sprig_embed::DIM).ok(), Some(LOCAL_DIMENSIONS));
+        assert_eq!(chunk_dims(&ModelRef::local()), LOCAL_DIMENSIONS);
+        // A local alias recorded with other dimensions still stores the
+        // bundled model's vectors.
+        let old = ModelRef {
+            alias: "local:e5".into(),
+            provider: "local".into(),
+            model: "intfloat/e5-base".into(),
+            dimensions: 768,
+        };
+        assert_eq!(chunk_dims(&old), LOCAL_DIMENSIONS);
+        let ddl = rx::create_engine_table_sql("d", 7, &keys(), &[], chunk_dims(&old));
+        assert!(ddl.contains("`embedding` VECTOR(384) NOT NULL"), "{ddl}");
+    }
 
     fn keys() -> Vec<KeyColumn> {
         vec![

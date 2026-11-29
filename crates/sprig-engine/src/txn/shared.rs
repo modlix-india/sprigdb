@@ -104,6 +104,11 @@ pub struct TxnShared {
     next_txn: AtomicU64,
     open_txns: AtomicUsize,
     early_lock_release: AtomicBool,
+    /// Single-unit commits batch at the unit's latch (SE980): one waiting
+    /// committer takes the latch for every commit queued behind it.
+    commit_batching: AtomicBool,
+    /// Each unit's queue of commits waiting for its latch (SE980).
+    queues: RwLock<HashMap<u64, Arc<CommitQueue>>>,
     min_retention_ms: AtomicU64,
     pub(crate) max_txn_bytes: AtomicUsize,
     /// With early lock release off: commits whose locks wait for durability.
@@ -130,6 +135,149 @@ impl std::fmt::Debug for TxnShared {
 impl Default for TxnShared {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Most commits one combiner takes under a unit's latch (SE980).
+const BATCH_MAX: usize = 256;
+
+/// Commit batching's default (SE980): on. The gateway's
+/// `engine.commit_batching` setting turns it off or on live.
+pub const COMMIT_BATCHING_DEFAULT: bool = true;
+
+/// `SPRIG_COMMIT_BATCHING=on|off`, when set: it overrides the default and
+/// the setting (benchmarks, tests).
+#[must_use]
+pub fn commit_batching_override() -> Option<bool> {
+    match std::env::var("SPRIG_COMMIT_BATCHING").ok()?.trim() {
+        v if v.eq_ignore_ascii_case("on") => Some(true),
+        v if v.eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    }
+}
+
+fn batching_from_env() -> bool {
+    commit_batching_override().unwrap_or(COMMIT_BATCHING_DEFAULT)
+}
+
+/// One unit's part of a commit as the log entry's payload, its writes
+/// versioned at `cts`.
+fn unit_payload<'e>(
+    writes: &[(Bytes, Option<Bytes>)],
+    delete: Option<&[u8]>,
+    extras: impl Iterator<Item = &'e super::transaction::Extra>,
+    cts: Ts,
+) -> Vec<u8> {
+    use super::transaction::Extra;
+    let size: usize = writes
+        .iter()
+        .map(|(k, v)| k.len() + 24 + v.as_ref().map_or(0, Bytes::len))
+        .sum();
+    let mut p = Payload::with_capacity(size);
+    let mut val = Vec::new();
+    for (k, v) in writes {
+        val.clear();
+        encode_value_into(&mut val, v.as_deref());
+        p.put(Cf::Data, &keys::versioned(k, cts), &val);
+    }
+    if let Some(key) = delete {
+        p.delete(Cf::Data, key);
+    }
+    for n in extras {
+        match n {
+            Extra::Note(_, b) => p.note(b),
+            Extra::Put(cf, k, v) => p.put(*cf, k, v),
+            Extra::Delete(cf, k) => p.delete(*cf, k),
+        }
+    }
+    p.into_bytes()
+}
+
+/// A unit's commits waiting for its latch (SE980).
+#[derive(Default)]
+struct CommitQueue {
+    state: Mutex<QueueState>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Arc<CommitJob>>,
+    /// A committer is combining (or about to: the role was handed over).
+    active: bool,
+}
+
+/// One queued single-unit commit, owned so the combiner can commit it.
+struct CommitJob {
+    writes: Vec<(Bytes, Option<Bytes>)>,
+    delete: Option<Vec<u8>>,
+    extras: Vec<super::transaction::Extra>,
+    durability: Option<Durability>,
+    state: Mutex<JobState>,
+    woken: Condvar,
+}
+
+enum JobState {
+    Waiting,
+    Combine,
+    Done(Result<(Ts, Vec<DurableTicket>)>),
+    Taken,
+}
+
+enum JobWake {
+    Done(Result<(Ts, Vec<DurableTicket>)>),
+    Combine,
+}
+
+impl CommitJob {
+    fn new(
+        writes: Vec<(Bytes, Option<Bytes>)>,
+        delete: Option<Vec<u8>>,
+        extras: Vec<super::transaction::Extra>,
+        durability: Option<Durability>,
+    ) -> Self {
+        Self {
+            writes,
+            delete,
+            extras,
+            durability,
+            state: Mutex::new(JobState::Waiting),
+            woken: Condvar::new(),
+        }
+    }
+
+    /// Its outcome: its committer wakes with it.
+    fn finish(&self, r: Result<(Ts, Vec<DurableTicket>)>) {
+        *lock_or_recover(&self.state) = JobState::Done(r);
+        self.woken.notify_one();
+    }
+
+    /// Its committer combines next (it is the queue's first).
+    fn hand_over(&self) {
+        let mut st = lock_or_recover(&self.state);
+        if matches!(*st, JobState::Waiting) {
+            *st = JobState::Combine;
+            drop(st);
+            self.woken.notify_one();
+        }
+    }
+
+    /// Waits until the job is done or its committer is to combine.
+    fn wait(&self) -> JobWake {
+        let mut st = lock_or_recover(&self.state);
+        loop {
+            match std::mem::replace(&mut *st, JobState::Taken) {
+                JobState::Done(r) => return JobWake::Done(r),
+                JobState::Combine => {
+                    *st = JobState::Waiting;
+                    return JobWake::Combine;
+                }
+                other => *st = other,
+            }
+            st = self
+                .woken
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
@@ -171,6 +319,8 @@ impl TxnShared {
             next_txn: AtomicU64::new(1),
             open_txns: AtomicUsize::new(0),
             early_lock_release: AtomicBool::new(config.early_lock_release),
+            commit_batching: AtomicBool::new(batching_from_env()),
+            queues: RwLock::new(HashMap::new()),
             min_retention_ms: AtomicU64::new(config.min_retention_ms),
             max_txn_bytes: AtomicUsize::new(config.max_txn_bytes),
             held: Arc::default(),
@@ -180,6 +330,17 @@ impl TxnShared {
             cross: cross::CrossTable::default(),
             stats: TxnStats::default(),
         }
+    }
+
+    /// Turns commit batching at the units' latches on or off (SE980).
+    pub fn set_commit_batching(&self, on: bool) {
+        self.commit_batching.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether commit batching is on (SE980).
+    #[must_use]
+    pub fn commit_batching(&self) -> bool {
+        self.commit_batching.load(Ordering::Relaxed)
     }
 
     /// Turns early lock release on or off (benchmarks compare the two).
@@ -533,37 +694,34 @@ impl TxnShared {
         {
             path.settle(dep)?;
         }
-        let latches: Vec<Arc<Mutex<()>>> = parts.keys().map(|u| self.latch(*u)).collect();
-        let (cts, tickets) = {
+        let (cts, tickets) = if self.commit_batching() && parts.len() == 1 {
+            let Some((u, part)) = parts.into_iter().next() else {
+                return Err(sprig_common::SprigError::internal("commit: no part"));
+            };
+            let job = Arc::new(CommitJob::new(
+                part.writes,
+                part.delete.map(<[u8]>::to_vec),
+                part.extras.into_iter().cloned().collect(),
+                durability,
+            ));
+            let (cts, tickets) = self.commit_batched(path, u, &job)?;
+            parts = BTreeMap::new();
+            parts.insert(u, UnitPart::default());
+            (cts, tickets)
+        } else {
+            let latches: Vec<Arc<Mutex<()>>> = parts.keys().map(|u| self.latch(*u)).collect();
             let _held: Vec<MutexGuard<'_, ()>> =
                 latches.iter().map(|l| lock_or_recover(l)).collect();
             let cts = self.take_commit_ts();
-            let mut val = Vec::new();
-            let mut payloads = Vec::with_capacity(parts.len());
-            for (u, part) in &parts {
-                let size: usize = part
-                    .writes
-                    .iter()
-                    .map(|(k, v)| k.len() + 24 + v.as_ref().map_or(0, Bytes::len))
-                    .sum();
-                let mut p = Payload::with_capacity(size);
-                for (k, v) in &part.writes {
-                    val.clear();
-                    encode_value_into(&mut val, v.as_deref());
-                    p.put(Cf::Data, &keys::versioned(k, cts), &val);
-                }
-                if let Some(key) = part.delete {
-                    p.delete(Cf::Data, key);
-                }
-                for n in &part.extras {
-                    match n {
-                        Extra::Note(_, b) => p.note(b),
-                        Extra::Put(cf, k, v) => p.put(*cf, k, v),
-                        Extra::Delete(cf, k) => p.delete(*cf, k),
-                    }
-                }
-                payloads.push((*u, p.into_bytes()));
-            }
+            let payloads: Vec<(u64, Vec<u8>)> = parts
+                .iter()
+                .map(|(u, part)| {
+                    (
+                        *u,
+                        unit_payload(&part.writes, part.delete, part.extras.iter().copied(), cts),
+                    )
+                })
+                .collect();
             let tickets = match path.propose_many(payloads, durability) {
                 Ok(t) => t,
                 Err(e) => {
@@ -572,16 +730,7 @@ impl TxnShared {
                 }
             };
             for (part, ticket) in parts.values().zip(&tickets) {
-                if part.writes.is_empty() {
-                    continue;
-                }
-                self.overlay
-                    .insert(cts, ticket, part.writes.iter().map(|(k, v)| (k, v)));
-                lock_or_recover(&self.unapplied).push_back((
-                    ticket.unit_key().unwrap_or(u64::MAX),
-                    ticket.index(),
-                    part.writes.iter().map(|(k, _)| k.clone()).collect(),
-                ));
+                self.note_pending(cts, ticket, &part.writes);
             }
             self.commit_seq.fetch_add(1, Ordering::AcqRel);
             self.publish_commit_ts(cts);
@@ -618,6 +767,116 @@ impl TxnShared {
             ticket,
             later: DurableTicket::Ready,
         })
+    }
+
+    /// A commit's versions go into the overlay and its keys into the list
+    /// of commits the store hasn't applied yet (under the unit's latch).
+    fn note_pending(&self, cts: Ts, ticket: &DurableTicket, writes: &[(Bytes, Option<Bytes>)]) {
+        if writes.is_empty() {
+            return;
+        }
+        self.overlay
+            .insert(cts, ticket, writes.iter().map(|(k, v)| (k, v)));
+        lock_or_recover(&self.unapplied).push_back((
+            ticket.unit_key().unwrap_or(u64::MAX),
+            ticket.index(),
+            writes.iter().map(|(k, _)| k.clone()).collect(),
+        ));
+    }
+
+    /// `unit`'s queue of commits waiting for its latch.
+    fn queue(&self, unit: u64) -> Arc<CommitQueue> {
+        if let Some(q) = self
+            .queues
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&unit)
+        {
+            return Arc::clone(q);
+        }
+        let mut w = self
+            .queues
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(w.entry(unit).or_default())
+    }
+
+    /// A single-unit commit through the unit's commit queue (SE980): the
+    /// committer that finds no one combining takes the latch once for
+    /// every commit queued so far (its own first if it came first) and
+    /// commits each in queue order, exactly as one latch hold per commit
+    /// would (a timestamp, then its log entry, then the overlay and
+    /// publication). Each committer is woken once, with its own outcome;
+    /// a combiner hands the role to the queue's next waiter instead of
+    /// waking everyone. A lone committer combines at once.
+    fn commit_batched(
+        &self,
+        path: &dyn CommitPath,
+        unit: u64,
+        job: &Arc<CommitJob>,
+    ) -> Result<(Ts, Vec<DurableTicket>)> {
+        let q = self.queue(unit);
+        let mut combine = {
+            let mut g = lock_or_recover(&q.state);
+            g.jobs.push_back(Arc::clone(job));
+            !std::mem::replace(&mut g.active, true)
+        };
+        loop {
+            if combine {
+                let batch: Vec<Arc<CommitJob>> = {
+                    let mut g = lock_or_recover(&q.state);
+                    let n = g.jobs.len().min(BATCH_MAX);
+                    g.jobs.drain(..n).collect()
+                };
+                {
+                    let latch = self.latch(unit);
+                    let _held = lock_or_recover(&latch);
+                    for j in &batch {
+                        let r = self.commit_one_locked(path, unit, j);
+                        j.finish(r);
+                    }
+                }
+                let next = {
+                    let mut g = lock_or_recover(&q.state);
+                    let next = g.jobs.front().cloned();
+                    if next.is_none() {
+                        g.active = false;
+                    }
+                    next
+                };
+                if let Some(n) = next {
+                    n.hand_over();
+                }
+            }
+            match job.wait() {
+                JobWake::Done(r) => return r,
+                JobWake::Combine => combine = true,
+            }
+        }
+    }
+
+    /// One queued commit, under its unit's latch.
+    fn commit_one_locked(
+        &self,
+        path: &dyn CommitPath,
+        unit: u64,
+        job: &CommitJob,
+    ) -> Result<(Ts, Vec<DurableTicket>)> {
+        let cts = self.take_commit_ts();
+        let payload = unit_payload(&job.writes, job.delete.as_deref(), job.extras.iter(), cts);
+        let tickets = match path.propose_many(vec![(unit, payload)], job.durability) {
+            Ok(t) => t,
+            Err(e) => {
+                self.publish_commit_ts(cts);
+                return Err(e);
+            }
+        };
+        if let Some(ticket) = tickets.first() {
+            self.note_pending(cts, ticket, &job.writes);
+        }
+        self.commit_seq.fetch_add(1, Ordering::AcqRel);
+        self.publish_commit_ts(cts);
+        Ok((cts, tickets))
     }
 
     /// `unit`'s commit latch.

@@ -41,6 +41,32 @@ pub static SNAPSHOT_MB_PER_SECOND: Setting<u64> = Setting {
 };
 sprig_settings::register!(SNAPSHOT_MB_PER_SECOND);
 
+/// `engine.commit_batching`: single-unit commits batch at their unit's
+/// commit latch (SE980). `SPRIG_COMMIT_BATCHING=on|off` overrides it.
+pub static COMMIT_BATCHING: Setting<bool> = Setting {
+    key: "engine.commit_batching",
+    default: sprig_engine::txn::COMMIT_BATCHING_DEFAULT,
+    scopes: Scopes::PROCESS,
+    hard: HardBounds::NONE,
+    apply: Apply::Live,
+    operator_only: true,
+    owner: 57,
+    doc: "Single-unit commits wait in their unit's queue and one committer commits a batch of them under one latch hold, in order (off: each commit takes the latch itself)",
+};
+sprig_settings::register!(COMMIT_BATCHING);
+
+/// Applies `engine.commit_batching` to the node's engine, unless the
+/// environment overrides it.
+fn commit_batching() {
+    if sprig_engine::txn::commit_batching_override().is_some() {
+        return;
+    }
+    if let Ok(e) = node_engine::engine() {
+        e.txn_shared()
+            .set_commit_batching(super::setting(&COMMIT_BATCHING));
+    }
+}
+
 /// Applies `replication.snapshot_mb_per_second` to the Raft node and
 /// exports its snapshot counters.
 #[allow(clippy::cast_precision_loss)]
@@ -145,6 +171,7 @@ pub(super) fn start(stop: sprig_common::CancellationToken) {
             }
             let c = tokio::task::spawn_blocking(count).await.unwrap_or_default();
             snapshots();
+            commit_batching();
             metrics::gauge!("sprig_node_units").set(c.units as f64);
             metrics::gauge!("sprig_node_leaders").set(c.leaders as f64);
             metrics::gauge!("sprig_node_units_under_replicated").set(c.under_replicated as f64);

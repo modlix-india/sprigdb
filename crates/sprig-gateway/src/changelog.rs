@@ -38,15 +38,28 @@ pub(crate) fn open_on(e: &Engine) {
         {
             cfg.retention_bytes = mb << 20;
         }
-        match ChangeLog::open(e, &dir, cfg) {
-            Ok(l) => {
-                l.spawn_background();
-                tracing::info!(dir = %dir.display(), "change log open");
-                Some(l)
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "change log not started");
-                None
+        // A failed open is tried again a few times before the node gives up
+        // on its change log: change streams, sinks and feeds read it, and
+        // one that never starts stalls them all (SE935). Each try starts
+        // from the files' manifest; a log trimmed past them is a gap the
+        // open records ("history lost" before it), not a failure.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match ChangeLog::open(e, &dir, cfg.clone()) {
+                Ok(l) => {
+                    l.spawn_background();
+                    tracing::info!(dir = %dir.display(), tries, "change log open");
+                    return Some(l);
+                }
+                Err(err) if tries < 3 => {
+                    tracing::warn!(error = %err, tries, "change log didn't open; trying again");
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, tries, "change log not started: change streams, sinks and feeds on this node refuse until a restart");
+                    return None;
+                }
             }
         }
     });

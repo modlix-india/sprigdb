@@ -22,6 +22,15 @@
 //! - [`memory`]: what a graph holds, estimated before it exists (placement,
 //!   the index budget).
 //! - [`recall`]: a graph's recall for one query against an exact scan.
+//! - [`quant`]: int8, binary and product quantisers (short codes a walk
+//!   compares instead of full vectors).
+//! - [`vamana`]: the Vamana graph (one level, few hops), built in parallel
+//!   batches, part by part past the build memory.
+//! - [`disk`]: an index in a file read through a page cache: the Vamana
+//!   graph with full vectors on disk, codes in memory, a delta graph.
+//! - [`memgov`]: index memory that follows the node's load.
+//! - [`store`]: one index's graph in memory or in a file, behind one set
+//!   of calls.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -32,13 +41,18 @@
 )]
 
 pub mod brute;
+pub mod disk;
 pub mod hnsw;
 pub mod index;
 pub mod items;
+pub mod memgov;
 pub mod memory;
 pub mod plan;
+pub mod quant;
 pub mod recall;
 pub mod search;
+pub mod store;
+pub mod vamana;
 
 pub use index::{AnnMode, AnnState, IndexDef, Metric, Similarity};
 pub use plan::{Plan, Settings};

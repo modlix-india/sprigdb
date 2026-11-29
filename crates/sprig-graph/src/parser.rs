@@ -189,6 +189,19 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>> {
                             s.push(cp);
                             i += 4;
                         }
+                        // Past the basic plane: eight hex digits (the
+                        // gateway writes bound strings this way, SE776).
+                        b'U' => {
+                            let h = src
+                                .get(i..i + 8)
+                                .ok_or_else(|| syntax(i, "bad unicode escape"))?;
+                            let cp = u32::from_str_radix(h, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| syntax(i, "bad unicode escape"))?;
+                            s.push(cp);
+                            i += 8;
+                        }
                         _ => return Err(syntax(i - 2, "bad escape")),
                     }
                     continue;
@@ -248,11 +261,22 @@ pub fn parse(src: &str) -> Result<Query> {
     // GQL's forms become Cypher first (`crate::gql`).
     let rewritten = crate::gql::rewrite(src)?;
     let src = rewritten.as_str();
+    if src.len() > MAX_STATEMENT_BYTES {
+        return Err(SprigError::new(
+            SprigCode::GraphSyntax,
+            format!(
+                "the statement is {} bytes long, more than {MAX_STATEMENT_BYTES}",
+                src.len()
+            ),
+        ));
+    }
     let toks = lex(src)?;
     let mut p = Parser {
         src: src.to_owned(),
         toks,
         pos: 0,
+        nest: 0,
+        subqueries: 0,
     };
     p.query_options()?;
     let q = p.query()?;
@@ -305,11 +329,19 @@ pub fn parse_shared(src: &str) -> Result<std::sync::Arc<Query>> {
 /// # Errors
 /// 39900.
 pub fn parse_expr(src: &str) -> Result<Expr> {
+    if src.len() > MAX_STATEMENT_BYTES {
+        return Err(SprigError::new(
+            SprigCode::GraphSyntax,
+            format!("the expression is longer than {MAX_STATEMENT_BYTES} bytes"),
+        ));
+    }
     let toks = lex(src)?;
     let mut p = Parser {
         src: src.to_owned(),
         toks,
         pos: 0,
+        nest: 0,
+        subqueries: 0,
     };
     let e = p.expr()?;
     if !matches!(p.peek(), Tok::Eof) {
@@ -322,6 +354,110 @@ struct Parser {
     src: String,
     toks: Vec<(Tok, usize)>,
     pos: usize,
+    /// Nested levels open now: each recursive descent ([`Parser::enter`]).
+    nest: usize,
+    /// Subqueries (and `FOREACH` bodies) open now.
+    subqueries: usize,
+}
+
+/// Most levels an expression may nest, counting both the parser's own
+/// recursion and the depth of the tree it builds (left-deep operator
+/// chains included): the executor, the semantic checks and dropping the
+/// tree all recurse once per level.
+pub const MAX_EXPR_DEPTH: usize = 256;
+
+/// Most subqueries (`EXISTS {}`, `COUNT {}`, `COLLECT {}`, `CALL {}`,
+/// `FOREACH`) that may nest inside one another.
+pub const MAX_SUBQUERY_DEPTH: usize = 8;
+
+/// Longest statement text, in bytes.
+pub const MAX_STATEMENT_BYTES: usize = 4 << 20;
+
+fn too_deep(what: &str) -> SprigError {
+    SprigError::new(
+        SprigCode::GraphSyntax,
+        format!("{what} is nested too deeply"),
+    )
+}
+
+/// The depth of `e`'s tree, counted without recursion; past `cap`, `cap + 1`.
+/// Patterns and subqueries count as one level: their own expressions were
+/// checked as they were parsed.
+fn expr_depth<'a>(e: &'a Expr, cap: usize) -> usize {
+    let mut stack: Vec<(&'a Expr, usize)> = vec![(e, 1)];
+    let mut max = 0;
+    while let Some((e, d)) = stack.pop() {
+        max = max.max(d);
+        if max > cap {
+            return cap + 1;
+        }
+        let mut push = |x: &'a Expr| stack.push((x, d + 1));
+        match e {
+            Expr::Prop(a, _) | Expr::Unary(_, a) | Expr::IsNull(a, _) | Expr::HasLabels(a, _) => {
+                push(a);
+            }
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                push(a);
+                push(b);
+            }
+            Expr::Slice(a, b, c) => {
+                push(a);
+                for x in [b, c].into_iter().flatten() {
+                    push(x);
+                }
+            }
+            Expr::List(v) | Expr::Func { args: v, .. } => v.iter().for_each(&mut push),
+            Expr::Map(v) => v.iter().for_each(|(_, x)| push(x)),
+            Expr::Case {
+                subject,
+                whens,
+                else_,
+            } => {
+                for x in [subject, else_].into_iter().flatten() {
+                    push(x);
+                }
+                for (a, b) in whens {
+                    push(a);
+                    push(b);
+                }
+            }
+            Expr::ListComp {
+                list, pred, map, ..
+            } => {
+                push(list);
+                for x in [pred, map].into_iter().flatten() {
+                    push(x);
+                }
+            }
+            Expr::Quantifier { list, pred, .. } => {
+                push(list);
+                push(pred);
+            }
+            Expr::Reduce {
+                init, list, expr, ..
+            } => {
+                push(init);
+                push(list);
+                push(expr);
+            }
+            Expr::MapProjection(a, items) => {
+                push(a);
+                for i in items {
+                    if let MapItem::Lit(_, x) = i {
+                        push(x);
+                    }
+                }
+            }
+            Expr::Lit(_)
+            | Expr::Param(_)
+            | Expr::Var(_)
+            | Expr::CountStar
+            | Expr::Pattern(_)
+            | Expr::Slot(_)
+            | Expr::Subquery(..) => {}
+        }
+    }
+    max
 }
 
 const RESERVED: [&str; 35] = [
@@ -505,13 +641,29 @@ impl Parser {
                 union_all: vec![],
             });
         }
-        let mut q = self.query_inner()?;
+        let mut q = self.query_parts()?;
         q.explain = explain;
         Ok(q)
     }
 
     /// Single queries joined by `UNION`, up to the end or a `}`.
+    /// A subquery's (or `FOREACH` body's) parse, at most
+    /// [`MAX_SUBQUERY_DEPTH`] inside one another.
+    fn subquery<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.subqueries >= MAX_SUBQUERY_DEPTH {
+            return Err(too_deep("the subquery"));
+        }
+        self.subqueries += 1;
+        let r = self.nested(f);
+        self.subqueries -= 1;
+        r
+    }
+
     fn query_inner(&mut self) -> Result<Query> {
+        self.subquery(Self::query_parts)
+    }
+
+    fn query_parts(&mut self) -> Result<Query> {
         let mut parts = vec![self.single()?];
         let mut union_all = Vec::new();
         while self.accept_kw("UNION") {
@@ -939,7 +1091,7 @@ impl Parser {
                 self.expect_kw("IN")?;
                 let list = self.expr()?;
                 self.expect_sym("|")?;
-                let body = self.single()?.clauses;
+                let body = self.subquery(Self::single)?.clauses;
                 for c in &body {
                     if !matches!(
                         c,
@@ -1317,13 +1469,14 @@ impl Parser {
 
     fn label_atom(&mut self, colon_chain: bool) -> Result<LabelExpr> {
         if self.accept_sym("!") {
-            return Ok(LabelExpr::Not(Box::new(self.label_atom(colon_chain)?)));
+            let l = self.nested(|p| p.label_atom(colon_chain))?;
+            return Ok(LabelExpr::Not(Box::new(l)));
         }
         if self.accept_sym("%") {
             return Ok(LabelExpr::Any);
         }
         if self.accept_sym("(") {
-            let e = self.label_expr(colon_chain)?;
+            let e = self.nested(|p| p.label_expr(colon_chain))?;
             self.expect_sym(")")?;
             return Ok(e);
         }
@@ -1446,13 +1599,51 @@ impl Parser {
     // Expressions
     // ---------------------------------------------------------------
 
+    /// One more nested level ([`MAX_EXPR_DEPTH`]); [`Parser::leave`]
+    /// closes it.
+    fn enter(&mut self) -> Result<()> {
+        if self.nest >= MAX_EXPR_DEPTH {
+            return Err(too_deep("the expression"));
+        }
+        self.nest += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.nest = self.nest.saturating_sub(1);
+    }
+
+    /// `f` one level deeper.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.enter()?;
+        let r = f(self);
+        self.leave();
+        r
+    }
+
+    /// One more link of an operator or postfix chain, which deepens the
+    /// tree without recursing: `chain` counts them.
+    fn link(&self, chain: &mut usize) -> Result<()> {
+        *chain += 1;
+        if self.nest + *chain > MAX_EXPR_DEPTH {
+            return Err(too_deep("the expression"));
+        }
+        Ok(())
+    }
+
     fn expr(&mut self) -> Result<Expr> {
-        self.or()
+        let e = self.nested(Self::or)?;
+        if self.nest + expr_depth(&e, MAX_EXPR_DEPTH) > MAX_EXPR_DEPTH {
+            return Err(too_deep("the expression"));
+        }
+        Ok(e)
     }
 
     fn or(&mut self) -> Result<Expr> {
         let mut l = self.xor()?;
+        let mut chain = 0;
         while self.accept_kw("OR") {
+            self.link(&mut chain)?;
             l = Expr::Binary(BinOp::Or, Box::new(l), Box::new(self.xor()?));
         }
         Ok(l)
@@ -1460,7 +1651,9 @@ impl Parser {
 
     fn xor(&mut self) -> Result<Expr> {
         let mut l = self.and()?;
+        let mut chain = 0;
         while self.accept_kw("XOR") {
+            self.link(&mut chain)?;
             l = Expr::Binary(BinOp::Xor, Box::new(l), Box::new(self.and()?));
         }
         Ok(l)
@@ -1468,7 +1661,9 @@ impl Parser {
 
     fn and(&mut self) -> Result<Expr> {
         let mut l = self.not()?;
+        let mut chain = 0;
         while self.accept_kw("AND") {
+            self.link(&mut chain)?;
             l = Expr::Binary(BinOp::And, Box::new(l), Box::new(self.not()?));
         }
         Ok(l)
@@ -1476,7 +1671,8 @@ impl Parser {
 
     fn not(&mut self) -> Result<Expr> {
         if self.accept_kw("NOT") {
-            return Ok(Expr::Unary(UnOp::Not, Box::new(self.not()?)));
+            let e = self.nested(Self::not)?;
+            return Ok(Expr::Unary(UnOp::Not, Box::new(e)));
         }
         self.comparison()
     }
@@ -1499,6 +1695,9 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            if self.nest + ops.len() + 1 > MAX_EXPR_DEPTH {
+                return Err(too_deep("the expression"));
+            }
             ops.push(op);
             operands.push(self.predicate()?);
         }
@@ -1524,7 +1723,9 @@ impl Parser {
     /// NULL` over additive expressions.
     fn predicate(&mut self) -> Result<Expr> {
         let mut l = self.additive()?;
+        let mut chain = 0;
         loop {
+            self.link(&mut chain)?;
             let op = match self.peek() {
                 Tok::Sym("=~") => BinOp::Regex,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("IN") => BinOp::In,
@@ -1558,6 +1759,7 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Expr> {
         let mut l = self.multiplicative()?;
+        let mut chain = 0;
         loop {
             let op = if self.is_sym("+") {
                 BinOp::Add
@@ -1567,12 +1769,14 @@ impl Parser {
                 return Ok(l);
             };
             self.bump();
+            self.link(&mut chain)?;
             l = Expr::Binary(op, Box::new(l), Box::new(self.multiplicative()?));
         }
     }
 
     fn multiplicative(&mut self) -> Result<Expr> {
         let mut l = self.power()?;
+        let mut chain = 0;
         loop {
             let op = if self.is_sym("*") {
                 BinOp::Mul
@@ -1584,6 +1788,7 @@ impl Parser {
                 return Ok(l);
             };
             self.bump();
+            self.link(&mut chain)?;
             l = Expr::Binary(op, Box::new(l), Box::new(self.power()?));
         }
     }
@@ -1591,11 +1796,8 @@ impl Parser {
     fn power(&mut self) -> Result<Expr> {
         let l = self.unary()?;
         if self.accept_sym("^") {
-            return Ok(Expr::Binary(
-                BinOp::Pow,
-                Box::new(l),
-                Box::new(self.power()?),
-            ));
+            let r = self.nested(Self::power)?;
+            return Ok(Expr::Binary(BinOp::Pow, Box::new(l), Box::new(r)));
         }
         Ok(l)
     }
@@ -1611,17 +1813,23 @@ impl Parser {
                 self.bump();
                 return self.postfix(Expr::Lit(Value::Int(i64::MIN)));
             }
-            return Ok(Expr::Unary(UnOp::Neg, Box::new(self.unary()?)));
+            let e = self.nested(Self::unary)?;
+            return Ok(Expr::Unary(UnOp::Neg, Box::new(e)));
         }
         if self.accept_sym("+") {
-            return Ok(Expr::Unary(UnOp::Plus, Box::new(self.unary()?)));
+            let e = self.nested(Self::unary)?;
+            return Ok(Expr::Unary(UnOp::Plus, Box::new(e)));
         }
         let a = self.atom()?;
         self.postfix(a)
     }
 
     fn postfix(&mut self, mut e: Expr) -> Result<Expr> {
+        let mut chain = 0;
         loop {
+            if self.is_sym(".") || self.is_sym("[") || self.is_sym(":") || self.is_sym("{") {
+                self.link(&mut chain)?;
+            }
             if self.is_sym(".") {
                 self.bump();
                 e = Expr::Prop(Box::new(e), self.name()?);
@@ -2041,6 +2249,20 @@ mod tests {
     }
 
     #[test]
+    fn string_escapes_past_the_basic_plane() {
+        // SE776: the gateway writes bound strings with \uXXXX and
+        // \UXXXXXXXX only; the lexer reads them back.
+        let toks = lex(r"RETURN 'a\u0027b\U0001F600\u005C' AS x").unwrap();
+        assert!(
+            toks.iter()
+                .any(|(t, _)| matches!(t, Tok::Str(s) if s == "a'b\u{1F600}\\")),
+            "{toks:?}"
+        );
+        assert!(lex(r"RETURN '\U0011FFFF'").is_err());
+        assert!(lex(r"RETURN '\U0001F6'").is_err());
+    }
+
+    #[test]
     fn parses_the_worked_example() {
         let q = ok(
             "MATCH (a:Person {email: $email})-[:KNOWS*1..2]->(f:Person)-[:BOUGHT]->(p:Product)
@@ -2156,5 +2378,265 @@ mod tests {
         };
         let names: Vec<&str> = p.items.iter().map(|(_, a)| a.as_str()).collect();
         assert_eq!(names, ["n.name", "count(*)", "toUpper(n.name)"]);
+    }
+
+    fn deep_err(s: &str) -> bool {
+        match parse(s) {
+            Err(e) => {
+                assert!(
+                    e.message.contains("nested too deeply") || e.message.contains("bytes"),
+                    "{}: {e}",
+                    &s[..s.len().min(60)]
+                );
+                true
+            }
+            Ok(_) => false,
+        }
+    }
+
+    /// Runs `f` on a thread with a gateway worker's stack: 8 MiB in a
+    /// release build. Debug frames are several times larger, so a debug
+    /// build gets 64 MiB (the limits are sized for release workers).
+    fn on_worker_stack(f: impl FnOnce() + Send + 'static) {
+        let mib = if cfg!(debug_assertions) { 64 } else { 8 };
+        std::thread::Builder::new()
+            .stack_size(mib << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    type Shape = (&'static str, Box<dyn Fn(usize) -> String + Send>);
+
+    /// Every way an expression nests: the parser's recursion and the
+    /// tree's depth both stop at the limit, with a syntax error (on a
+    /// worker's stack: the deepest accepted parse, in this debug build).
+    #[test]
+    fn nesting_is_bounded() {
+        on_worker_stack(nesting_is_bounded_here);
+    }
+
+    fn nesting_is_bounded_here() {
+        let ret = |e: String| format!("RETURN {e} AS x");
+        let parens = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        let lists = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let maps = |n: usize| format!("{}1{}", "{a: ".repeat(n), "}".repeat(n));
+        let chain = |n: usize, op: &str| format!("1{}", format!(" {op} 1").repeat(n));
+        let shapes: Vec<Shape> = vec![
+            ("parens", Box::new(move |n| ret(parens(n)))),
+            ("lists", Box::new(move |n| ret(lists(n)))),
+            ("maps", Box::new(move |n| ret(maps(n)))),
+            (
+                "minus",
+                Box::new(move |n| ret(format!("{}1", "- ".repeat(n)))),
+            ),
+            (
+                "not",
+                Box::new(move |n| ret(format!("{}true", "NOT ".repeat(n)))),
+            ),
+            ("plus chain", Box::new(move |n| ret(chain(n, "+")))),
+            (
+                "and chain",
+                Box::new(move |n| ret(format!("true{}", " AND true".repeat(n)))),
+            ),
+            (
+                "or chain",
+                Box::new(move |n| ret(format!("true{}", " OR true".repeat(n)))),
+            ),
+            ("power", Box::new(move |n| ret(chain(n, "^")))),
+            ("compare", Box::new(move |n| ret(chain(n, "<")))),
+            (
+                "is null",
+                Box::new(move |n| ret(format!("1{}", " IS NULL".repeat(n)))),
+            ),
+            (
+                "index",
+                Box::new(move |n| ret(format!("[1]{}", "[0]".repeat(n)))),
+            ),
+            (
+                "props",
+                Box::new(move |n| format!("WITH {{}} AS m RETURN m{} AS x", ".a".repeat(n))),
+            ),
+            (
+                "labels",
+                Box::new(move |n| {
+                    format!("MATCH (n:{}A{}) RETURN n", "(".repeat(n), ")".repeat(n))
+                }),
+            ),
+            (
+                "label not",
+                Box::new(move |n| format!("MATCH (n:{}A) RETURN n", "!".repeat(n))),
+            ),
+            (
+                "func",
+                Box::new(move |n| ret(format!("{}1{}", "abs(".repeat(n), ")".repeat(n)))),
+            ),
+        ];
+        for (name, make) in &shapes {
+            assert!(!deep_err(&make(10)), "{name} at 10");
+            assert!(!deep_err(&make(100)), "{name} at 100");
+            for n in [300, 5_000, 200_000] {
+                assert!(deep_err(&make(n)), "{name} at {n} parsed");
+            }
+        }
+        // Subqueries nest at most 8 deep.
+        let sub = |n: usize| {
+            format!(
+                "RETURN {}1{} AS x",
+                "COUNT { MATCH (n) WHERE n.v = ".repeat(n),
+                " }".repeat(n)
+            )
+        };
+        assert!(!deep_err(&sub(MAX_SUBQUERY_DEPTH)));
+        assert!(deep_err(&sub(MAX_SUBQUERY_DEPTH + 1)));
+        assert!(deep_err(&sub(1_000)));
+        let call = |n: usize| {
+            format!(
+                "{}RETURN 1 AS x{}",
+                "CALL { ".repeat(n),
+                " } RETURN x".repeat(n)
+            )
+        };
+        assert!(deep_err(&call(1_000)));
+        // A statement longer than the cap is refused before lexing.
+        let long = format!("RETURN [{}] AS x", "1,".repeat(3 << 20));
+        assert!(deep_err(&long));
+        // Wide is fine: a long list or many separate conditions.
+        let wide = format!("RETURN [{}1] AS x", "1,".repeat(50_000));
+        assert!(!deep_err(&wide));
+        let many = format!(
+            "MATCH (n) WHERE {} RETURN n",
+            (0..200)
+                .map(|i| format!("n.p{i} = {i}"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        );
+        assert!(!deep_err(&many));
+    }
+
+    /// Random statements over Cypher's characters, and random deep ones,
+    /// never panic (a small xorshift, no dependency).
+    #[test]
+    fn random_statements_never_panic() {
+        on_worker_stack(random_statements_never_panic_here);
+    }
+
+    fn random_statements_never_panic_here() {
+        const PARTS: &[&str] = &[
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            "-",
+            "+",
+            "NOT ",
+            " AND ",
+            " OR ",
+            "^",
+            ".a",
+            ":A",
+            "!",
+            "1",
+            "'s'",
+            "$p",
+            "n",
+            ",",
+            " IS NULL",
+            "COUNT { ",
+            "MATCH (n) ",
+            "RETURN ",
+            " AS x",
+            "|",
+            "*",
+            "=",
+            "<",
+            " IN ",
+            "CASE ",
+            " WHEN ",
+            " THEN ",
+            " END",
+            "[x IN ",
+            " | ",
+            "reduce(",
+            ";",
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let n = usize::try_from(next() % 40).unwrap_or(0);
+            let mut q = String::from("RETURN ");
+            for _ in 0..n {
+                q.push_str(PARTS[usize::try_from(next() % PARTS.len() as u64).unwrap_or(0)]);
+            }
+            let _ = parse(&q);
+        }
+        for _ in 0..300 {
+            let n = usize::try_from(next() % 20_000).unwrap_or(0);
+            let mut q = String::from("RETURN ");
+            for _ in 0..n {
+                q.push_str(
+                    ["(", "[", "-", "NOT ", "{a: ", "!"][usize::try_from(next() % 6).unwrap_or(0)],
+                );
+            }
+            let _ = parse(&q);
+        }
+    }
+
+    /// The deepest statements the limits let through run (evaluation, the
+    /// semantic checks and dropping their trees) on a worker-sized stack,
+    /// in this debug build.
+    #[test]
+    fn the_deepest_accepted_statements_run_on_a_worker_stack() {
+        let deepest: Vec<String> = {
+            let near = MAX_EXPR_DEPTH - 8;
+            let inner = format!("{}1{}", "(".repeat(near / 2), ")".repeat(near / 2));
+            let chain = format!("1{}", " + 1".repeat(near));
+            // Each subquery level also costs a few nested levels of its own.
+            let short = format!("1{}", " + 1".repeat(180));
+            let sub = (0..MAX_SUBQUERY_DEPTH - 1).fold(format!("({short}) > 0"), |acc, _| {
+                format!("EXISTS {{ MATCH (n) WHERE {acc} }} OR {short} > 0")
+            });
+            vec![
+                format!("RETURN {inner} AS x"),
+                format!("RETURN {chain} AS x"),
+                format!("RETURN {}1 AS x", "- ".repeat(near)),
+                format!(
+                    "RETURN {} AS x",
+                    format!("{}[1]{}", "[".repeat(near / 2), "]".repeat(near / 2))
+                ),
+                format!("CREATE (:N) WITH 1 AS one RETURN {sub} AS x"),
+            ]
+        };
+        let mib = if cfg!(debug_assertions) { 64 } else { 8 };
+        let h = std::thread::Builder::new()
+            .stack_size(mib << 20)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    for q in &deepest {
+                        let mut s = crate::mem::MemStore::new(1);
+                        let r = crate::execute(
+                            &mut s,
+                            q,
+                            &crate::eval::Params::new(),
+                            &crate::exec::Budgets::default(),
+                        )
+                        .await;
+                        assert!(r.is_ok(), "{}: {:?}", &q[..q.len().min(80)], r.err());
+                    }
+                });
+            })
+            .unwrap();
+        h.join().unwrap();
     }
 }

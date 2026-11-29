@@ -1003,9 +1003,10 @@ async fn hardening_on(addr: &str, db: &str, ck: &mut Checks, tag: &str) {
         "UPDATE plant SET emb = X'0000803F', _sprig_emb_emb_hash = NULL WHERE id = 1",
     )
     .await;
+    // Hidden columns are unknown to a client's statements (1054).
     ck.ok(
         &format!("{tag}: client DML can't name the hidden hash or source columns"),
-        e1 != 0 && e2 != 0 && e3 != 0 && e4 != 0,
+        [e1, e2, e3, e4].iter().all(|e| *e == 1054),
         || format!("{e1} {e2} {e3} {e4}"),
     );
     // Row-level security: a user it limits can't declare one.

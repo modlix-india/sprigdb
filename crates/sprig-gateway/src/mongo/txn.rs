@@ -62,6 +62,8 @@ pub fn token_dbs(body: &Document, tenant: u64) -> Option<BTreeSet<String>> {
         .ok()?
         .get_binary_generic("sprig")
         .ok()?;
+    // The client's bytes: their depth is checked before they decode.
+    super::conn::depth_ok(bson::RawDocument::from_bytes(b).ok()?).ok()?;
     let inner = bson::from_slice::<Document>(b).ok()?;
     if inner.get_i64("t").ok()? != i64::try_from(tenant).ok()? {
         return None;

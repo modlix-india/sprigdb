@@ -744,3 +744,15 @@ fn ftdiff_model() {
     }
     std::fs::write(format!("{dir}/model.out"), out).unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// A boolean-mode query nests at most 64 levels of parentheses.
+#[test]
+fn deep_groups_are_refused() {
+    let a = an();
+    let nested = |n: usize| format!("{}apple{}", "(".repeat(n), ")".repeat(n));
+    assert!(parse_boolean(&nested(MAX_GROUP_DEPTH), &a).is_ok());
+    for n in [MAX_GROUP_DEPTH + 1, 100_000] {
+        let e = parse_boolean(&nested(n), &a).unwrap_err();
+        assert!(e.0.contains("more than 64 levels"), "{e}");
+    }
+}

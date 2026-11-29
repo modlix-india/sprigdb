@@ -77,7 +77,12 @@ impl VecIndex {
     /// `f` over the graph while it is held for reading (`None` before the
     /// first vector). Writers wait for `f`: keep it short.
     pub(crate) fn with_graph<R>(&self, f: impl FnOnce(&Graph) -> R) -> Option<R> {
-        self.kind.read_graph().as_ref().map(f)
+        // An index in the disk form has no graph in memory to sample.
+        self.kind
+            .read_graph()
+            .as_ref()
+            .and_then(Store::as_mem)
+            .map(f)
     }
 }
 

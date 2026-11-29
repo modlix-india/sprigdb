@@ -18,7 +18,9 @@
 //!   to each key's list (read under its record lock): `OK <key>=[<list
 //!   before>]...` or `ERR ...`;
 //! - `SUM <tenant>`: this replica's unit checksum: `SUM <rows> <crc>
-//!   <applied>`.
+//!   <applied>`;
+//! - `STATS`: this node's Raft counters (turns, writes, syncs, sync time,
+//!   frames), one line: `STATS <NodeStats as Debug>`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -59,9 +61,12 @@ fn sync_mode() -> SyncMode {
     }
 }
 
-fn handle(engine: &Engine, line: &str) -> String {
+fn handle(engine: &Engine, node: &sprig_raft::Node, line: &str) -> String {
     let p: Vec<&str> = line.split_whitespace().collect();
     let num = |i: usize| p.get(i).and_then(|s| s.parse::<u64>().ok());
+    if p.first() == Some(&"STATS") {
+        return format!("STATS {:?}", node.stats());
+    }
     match (p.first().copied(), num(1)) {
         (Some("PUT"), Some(tenant)) => {
             let (Some(id), Some(v)) = (num(2), p.get(3)) else {
@@ -162,13 +167,13 @@ fn handle(engine: &Engine, line: &str) -> String {
     }
 }
 
-fn serve(engine: &Engine, s: TcpStream) {
+fn serve(engine: &Engine, node: &sprig_raft::Node, s: TcpStream) {
     let _ = s.set_nodelay(true);
     let Ok(w) = s.try_clone() else { return };
     let mut w = std::io::BufWriter::new(w);
     for line in BufReader::new(s).lines() {
         let Ok(line) = line else { return };
-        let reply = handle(engine, &line);
+        let reply = handle(engine, node, &line);
         if writeln!(w, "{reply}").and_then(|()| w.flush()).is_err() {
             return;
         }
@@ -234,7 +239,7 @@ fn main() {
     );
     for s in l.incoming() {
         let Ok(s) = s else { continue };
-        let e = engine.clone();
-        std::thread::spawn(move || serve(&e, s));
+        let (e, n) = (engine.clone(), node.node().clone());
+        std::thread::spawn(move || serve(&e, &n, s));
     }
 }

@@ -264,13 +264,10 @@ static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
 pub(crate) fn engine() -> Result<&'static Engine> {
     ENGINE
         .get_or_init(|| {
+            // The node's engine starts the apply-time indexes as it opens
+            // (`node_engine::engine`), before any protocol's first use.
             crate::node_engine::engine()
-                .map(|e| {
-                    // The apply-time indexes (full text) follow every apply
-                    // from before the first statement.
-                    fulltext::start(&e);
-                    Engine::new(e)
-                })
+                .map(Engine::new)
                 .map_err(|e| e.message)
         })
         .as_ref()

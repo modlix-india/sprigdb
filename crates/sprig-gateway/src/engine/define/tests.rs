@@ -409,3 +409,31 @@ fn vectors_print_and_fail_as_mariadb() {
     let text = render(&d2);
     assert_eq!(render(&super::parse_stored(&text).unwrap()), text);
 }
+
+/// A definition's expression nests at most 128 levels (parentheses,
+/// unary operators and operator chains alike): deeper is a syntax error,
+/// never a crash.
+#[test]
+fn deep_definition_expressions_are_refused() {
+    let check = |e: &str| shown(&format!("create table d1 (a int, check ({e}))"));
+    for ok in [
+        format!("{}a > 0{}", "(".repeat(60), ")".repeat(60)),
+        format!("a{} > 0", " + 1".repeat(100)),
+        format!("{}a", "- ".repeat(60)),
+    ] {
+        assert!(!check(&ok).starts_with("ERROR"), "{}", check(&ok));
+    }
+    for deep in [
+        format!("{}a > 0{}", "(".repeat(200_000), ")".repeat(200_000)),
+        format!("a{} > 0", " + 1".repeat(200_000)),
+        format!("{}a > 0", "NOT ".repeat(200_000)),
+        format!("{}a > 0", "- ".repeat(200_000)),
+        format!("{}a > 0", "~".repeat(200_000)),
+    ] {
+        assert!(
+            check(&deep).starts_with("ERROR 1064"),
+            "{}",
+            &check(&deep)[..80]
+        );
+    }
+}

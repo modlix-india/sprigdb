@@ -382,6 +382,10 @@ impl WhatIfStorage {
 }
 
 impl Storage for WhatIfStorage {
+    fn locks_rows(&self, table: &TableDef) -> bool {
+        self.real.locks_rows(table)
+    }
+
     fn table_rows(&self, table: &TableDef) -> u64 {
         self.real.table_rows(table)
     }

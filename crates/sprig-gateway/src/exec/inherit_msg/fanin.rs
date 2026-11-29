@@ -337,18 +337,21 @@ impl PassSession {
             ));
         }
         let full = format!("{}.{}", def.db_name, def.name);
+        let strict = inherited::messaging_strict(svc, cat);
         let mut rows = Vec::new();
         for t in members {
             if t == me && !def.scope.including_self {
                 continue;
             }
+            // Members whose residency forbids the read are left out, as
+            // Kafka fan-in topics and fan-in sinks leave them out (SE933).
+            let Some(entry) = inherited::fan_in_member(svc, me, t, strict).await? else {
+                continue;
+            };
             let Some(topic) = eng.topic(t.0, &full)? else {
                 continue;
             };
-            let Ok(name) = inherited::tenant_name(svc, t).await else {
-                continue;
-            };
-            rows.extend(member_rows(&eng, t.0, &name, topic.stream_id)?);
+            rows.extend(member_rows(&eng, t.0, &entry.name, topic.stream_id)?);
         }
         let catalog = FanInCatalog {
             current: self.current_logical(),

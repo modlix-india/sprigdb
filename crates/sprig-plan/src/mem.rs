@@ -307,6 +307,11 @@ impl Catalog for MemDb {
 }
 
 impl Storage for MemDb {
+    /// In-memory tables take no locks.
+    fn locks_rows(&self, _table: &TableDef) -> bool {
+        false
+    }
+
     fn table_rows(&self, table: &TableDef) -> u64 {
         self.mem(table).map_or(0, |t| t.rows.len() as u64)
     }

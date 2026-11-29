@@ -691,15 +691,23 @@ impl PassSession {
             binding,
         )
         .await?;
+        let reader = sprig_common::ids::TenantId(tenant);
+        let reader_cat = crate::inherited::catalog(&svc, reader).await?;
+        let strict = crate::inherited::messaging_strict(&svc, &reader_cat);
         let mut parts = Vec::new();
         for m in members {
+            // Members whose residency forbids the read are left out (their
+            // positions stay), as fan-in sinks leave them out (SE933); a
+            // change shows at the next refresh.
+            let Ok(Some(entry)) =
+                crate::inherited::fan_in_member(&svc, reader, m.member, strict).await
+            else {
+                continue;
+            };
             let Some(topic) = streams.topic_by_id(m.member.0, m.stream)? else {
                 continue;
             };
-            let name: Arc<str> = match crate::inherited::tenant_name(&svc, m.member).await {
-                Ok(n) => Arc::from(n),
-                Err(_) => continue,
-            };
+            let name: Arc<str> = Arc::from(entry.name);
             for p in 0..u32::try_from(topic.partitions.max(0)).unwrap_or(0) {
                 parts.push(Part {
                     log_tenant: m.member.0,

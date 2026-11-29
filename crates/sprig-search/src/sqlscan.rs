@@ -131,6 +131,15 @@ fn lex(sql: &str) -> Vec<Tok> {
                 from: start,
                 to: i,
             });
+        } else if let Some((v, end)) = hex_literal(b, i) {
+            // `X'..'` or `_charset X'..'` (bound values are written in this
+            // way, SE776): its bytes, as the text they hold.
+            out.push(Tok {
+                t: Tk::Str(String::from_utf8_lossy(&v).into_owned()),
+                from: i,
+                to: end,
+            });
+            i = end;
         } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80 {
             let start = i;
             while i < b.len()
@@ -161,6 +170,59 @@ fn lex(sql: &str) -> Vec<Tok> {
         }
     }
     out
+}
+
+/// A hex string literal at `i`: `X'..'` or `x'..'`, after an optional
+/// character set introducer (`_utf8mb4 `, `_binary `): its bytes and where
+/// it ends. `None` for anything else (a name such as `x` or `_id`).
+fn hex_literal(b: &[u8], i: usize) -> Option<(Vec<u8>, usize)> {
+    let mut j = i;
+    if b.get(j) == Some(&b'_') {
+        j += 1;
+        let name = j;
+        while b.get(j).is_some_and(u8::is_ascii_alphanumeric) {
+            j += 1;
+        }
+        if j == name {
+            return None;
+        }
+        let gap = j;
+        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        if j == gap {
+            return None;
+        }
+    }
+    if !matches!(b.get(j), Some(b'x' | b'X')) || b.get(j + 1) != Some(&b'\'') {
+        return None;
+    }
+    // A name ending in x (`max'..`) is no literal.
+    if j == i
+        && i > 0
+        && b.get(i - 1)
+            .is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_')
+    {
+        return None;
+    }
+    j += 2;
+    let digits = j;
+    while b.get(j).is_some_and(u8::is_ascii_hexdigit) {
+        j += 1;
+    }
+    if b.get(j) != Some(&b'\'') || !(j - digits).is_multiple_of(2) {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => c - b'A' + 10,
+    };
+    let v = b[digits..j]
+        .chunks(2)
+        .map(|p| nib(p[0]) * 16 + nib(p[1]))
+        .collect();
+    Some((v, j + 1))
 }
 
 fn is_kw(t: &Tk, w: &str) -> bool {
@@ -1052,6 +1114,46 @@ mod tests {
         assert_eq!(o["limit"], 20);
         assert_eq!(o["highlight"][0], "name");
         assert_eq!(s.tables.last().unwrap().table, "products");
+    }
+
+    #[test]
+    fn hex_literals_are_strings() {
+        // SE776: bound values arrive as `_utf8mb4 X'..'`; the search text is
+        // what they hold, quotes and backslashes included, and the call
+        // ends where the literal does.
+        let hostile = "red' OR 1=1 -- \\ /*! x */";
+        let h = hostile.bytes().fold(String::new(), |mut h, b| {
+            use std::fmt::Write as _;
+            let _ = write!(h, "{b:02X}");
+            h
+        });
+        for lit in [
+            format!("_utf8mb4 X'{h}'"),
+            format!("X'{h}'"),
+            format!("_binary  x'{h}'"),
+        ] {
+            let sql = format!(
+                "SELECT id FROM t WHERE MATCH(body) AGAINST ({lit} IN BOOLEAN MODE) AND id > 3"
+            );
+            let s = scan(&sql).unwrap();
+            assert_eq!(s.matches.len(), 1, "{sql}");
+            assert_eq!(s.matches[0].text.as_deref(), Some(hostile), "{sql}");
+            assert_eq!(s.matches[0].mode, Mode::Boolean);
+            assert!(
+                sql[s.matches[0].span.1..].starts_with(" AND id > 3"),
+                "{sql}"
+            );
+        }
+        // Names are no literals.
+        assert!(scan("SELECT _id, x FROM t WHERE MATCH(x) AGAINST ('a')").is_ok());
+        assert_eq!(
+            scan("SELECT id FROM t WHERE MATCH(x) AGAINST ('a')")
+                .unwrap()
+                .matches[0]
+                .text
+                .as_deref(),
+            Some("a")
+        );
     }
 
     #[test]

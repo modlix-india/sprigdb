@@ -118,6 +118,64 @@ fn number(e: &SprigError) -> u16 {
     }
 }
 
+/// Most levels of brackets an expression may nest, and most operators it
+/// may hold: parsing one recurses per bracket, and the tree it builds
+/// (walked recursively by lowering and evaluation) is as deep as its
+/// operator chains.
+pub const MAX_EXPRESSION_DEPTH: usize = 64;
+/// See [`MAX_EXPRESSION_DEPTH`].
+pub const MAX_EXPRESSION_OPERATORS: usize = 512;
+
+/// Checks an expression's shape before any parser sees it, without
+/// recursion: bracket depth (`(`, `[`, `{`) and the number of operators,
+/// string literals skipped.
+///
+/// # Errors
+/// What is over the limit.
+pub fn expression_shape(src: &str) -> std::result::Result<(), String> {
+    let b = src.as_bytes();
+    let (mut depth, mut ops, mut i) = (0usize, 0usize, 0usize);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_EXPRESSION_DEPTH {
+                    return Err(format!(
+                        "the expression nests more than {MAX_EXPRESSION_DEPTH} levels of brackets"
+                    ));
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=' | b'!' | b'&' | b'|' | b'^'
+            | b'?' | b'~' => ops += 1,
+            c if c.is_ascii_alphabetic() => {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if matches!(&src[s..i], "and" | "or" | "not") {
+                    ops += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if ops > MAX_EXPRESSION_OPERATORS {
+            return Err(format!(
+                "the expression has more than {MAX_EXPRESSION_OPERATORS} operators"
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// A definition ready to run: parsed once per version.
 #[derive(Debug, Clone)]
 pub struct Prepared {
@@ -139,6 +197,28 @@ impl Prepared {
                 format!("the KIRun definition isn't valid JSON: {e}"),
             )
         })?;
+        // Every expression, before the runtime's parser (which recurses per
+        // bracket) sees one, here and when it runs.
+        let mut stack = vec![&v];
+        while let Some(x) = stack.pop() {
+            match x {
+                Value::Object(m) => {
+                    for (k, y) in m {
+                        if let (true, Value::String(e)) = (k == "expression", y) {
+                            expression_shape(e).map_err(|m| {
+                                SprigError::new(
+                                    SprigCode::LogicSyntax,
+                                    format!("the KIRun definition isn't valid: {m}"),
+                                )
+                            })?;
+                        }
+                        stack.push(y);
+                    }
+                }
+                Value::Array(a) => stack.extend(a.iter()),
+                _ => {}
+            }
+        }
         let fd = FunctionDefinition::from_value(&v).map_err(|e| {
             SprigError::new(
                 SprigCode::LogicSyntax,

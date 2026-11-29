@@ -21,9 +21,14 @@
 //!                become the table's only access path (point reads, the
 //!                conditions checked again); the call becomes
 //!                SPRIG_HYBRID_SCORE(<scores>, key), a lookup of the row's
-//!                key; ties go by the key
-//! refused (1235): another shape, other ORDER BY keys, a locking read,
-//!                a WHERE with effects of its own
+//!                key by its storage key bytes (a miss is 1105); ties go
+//!                by the key
+//! LIMIT 0, or a WHERE that is always false: no list, no row
+//! no full-text search to ask (planning without reading): the text list
+//!                from every row, scored by MATCH
+//! refused (1235): another shape, no LIMIT (SQL_CALC_FOUND_ROWS too), other
+//!                ORDER BY keys, a locking read (or storage that doesn't
+//!                say it never locks), a WHERE with effects of its own
 //! ```
 //!
 //! Both lists see exactly the rows the statement sees, so a row a
@@ -34,7 +39,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use sprig_engine::row::Value;
+use sprig_engine::row::{ColumnType, Value};
 use sprig_exec::hybrid::{self as hy, HybridOptions, Place};
 use sprig_exec::{Compiled, Ctx, Expr, ExprType, Result, SqlError, VecMetric, VecSpec, compile};
 
@@ -74,23 +79,24 @@ fn grow(n: usize, c: usize, kept: usize, read: usize) -> usize {
     n.saturating_mul(4).max(by_rate)
 }
 
-/// The keys a list has read already, so a larger round reads only the new
-/// ones.
+/// The keys a list has read already (by their storage key bytes), so a
+/// larger round reads only the new ones.
 #[derive(Default)]
 struct Seen {
-    keys: std::collections::HashSet<String>,
+    keys: std::collections::HashSet<Vec<u8>>,
     count: usize,
 }
 
 impl Seen {
-    fn fresh(&mut self, keys: &[Vec<Value>]) -> Vec<Vec<Value>> {
-        let out: Vec<Vec<Value>> = keys
-            .iter()
-            .filter(|k| self.keys.insert(format!("{k:?}")))
-            .cloned()
-            .collect();
+    fn fresh(&mut self, types: &[ColumnType], keys: &[Vec<Value>]) -> Result<Vec<Vec<Value>>> {
+        let mut out = Vec::new();
+        for k in keys {
+            if self.keys.insert(hy::key_bytes(types, k)?) {
+                out.push(k.clone());
+            }
+        }
         self.count += out.len();
-        out
+        Ok(out)
     }
 }
 
@@ -306,10 +312,11 @@ impl Cx<'_> {
         if self.storage.locks_rows(&table) {
             return Err(SqlError::unsupported("SPRIG_HYBRID with a locking read"));
         }
+        // Without a LIMIT (`SQL_CALC_FOUND_ROWS` plans the statement
+        // without it, too) every row would need a place: refused.
         let Some(need) = block
             .limit
             .and_then(|l| usize::try_from(l.saturating_add(block.offset)).ok())
-            .filter(|n| *n >= 1)
         else {
             return refuse();
         };
@@ -385,9 +392,9 @@ impl Cx<'_> {
             })
             .collect();
         // A condition that is always false (a policy that hides every row,
-        // say): no list is made, no row is read.
-        if impossible {
-            return Ok(Some(finish(block, &call, &cols, Vec::new())));
+        // say), or `LIMIT 0`: no list is made, no row is read.
+        if impossible || block.limit == Some(0) {
+            return finish(block, &call, &cols, Vec::new()).map(Some);
         }
 
         // The table's own conditions, checked on every row of both lists.
@@ -401,6 +408,7 @@ impl Cx<'_> {
             }
             checks.push(compile(e, &self.session)?);
         }
+        let types: Vec<ColumnType> = pk.iter().map(|c| table.columns[*c].ty).collect();
         let lists = Lists {
             table: &table,
             base,
@@ -418,6 +426,14 @@ impl Cx<'_> {
         };
         let text = match (&query, self.session.info.fulltext.as_ref()) {
             (None, _) => Vec::new(),
+            // No search to ask (planning without reading, as a PREPARE's
+            // description does): the rows themselves, scored by MATCH as
+            // the statement would score them (none, when storage holds no
+            // rows).
+            (Some(_), None) => {
+                let all = lists.every_row(self, &text_value, &|v| v > 0.0)?;
+                lists.first(all, c, true)
+            }
             (Some(q), Some(ft)) => {
                 // The search's first n rows (n from c, x4): enough once c of
                 // them pass and the last one scores below the c-th kept
@@ -432,7 +448,7 @@ impl Cx<'_> {
                         break lists.first(all, c, true);
                     };
                     // Only rows not read in an earlier round.
-                    let fresh = seen.fresh(&keys);
+                    let fresh = seen.fresh(&types, &keys)?;
                     kept.extend(
                         lists
                             .read(self, &fresh, &text_value)?
@@ -452,7 +468,6 @@ impl Cx<'_> {
                     n = grow(n, c, kept.len(), seen.count);
                 }
             }
-            (Some(_), None) => return Err(hy::unserved()),
         };
 
         // The vector list.
@@ -487,7 +502,7 @@ impl Cx<'_> {
                 let Ok(Some(hits)) = vs.nearest(&vspec, qv, want, ef_for(want)) else {
                     break;
                 };
-                let fresh = seen.fresh(&hits.keys);
+                let fresh = seen.fresh(&types, &hits.keys)?;
                 got.extend(lists.read(self, &fresh, &dist_value)?);
                 if got.len() >= c {
                     vector = Some(lists.first(std::mem::take(&mut got), c, false));
@@ -556,7 +571,7 @@ impl Cx<'_> {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| lists.key_cmp(&a.0, &b.0)));
         scored.truncate(need);
 
-        Ok(Some(finish(block, &call, &cols, scored)))
+        finish(block, &call, &cols, scored).map(Some)
     }
 }
 
@@ -586,11 +601,24 @@ impl Rows {
 }
 
 /// Puts the fused scores into the block: the call becomes
-/// `SPRIG_HYBRID_SCORE(<scores>, pk...)`, a lookup of the row's key, ties
-/// go by the key, and the rows are those of `scored` only.
-fn finish(block: &mut Block, call: &Expr, cols: &[Expr], scored: Vec<(Vec<Value>, f64)>) -> Rows {
+/// `SPRIG_HYBRID_SCORE(<scores>, pk...)`, a lookup of the row's key (by its
+/// storage key bytes), ties go by the key, and the rows are those of
+/// `scored` only.
+fn finish(
+    block: &mut Block,
+    call: &Expr,
+    cols: &[Expr],
+    scored: Vec<(Vec<Value>, f64)>,
+) -> Result<Rows> {
+    let types: Vec<ColumnType> = cols
+        .iter()
+        .filter_map(|c| match c {
+            Expr::Column(c) => Some(c.ty),
+            _ => None,
+        })
+        .collect();
     let blob = Expr::Typed(Box::new((
-        Value::Bytes(hy::encode_scores(&scored).into()),
+        Value::Bytes(hy::encode_scores(&types, &scored)?.into()),
         ExprType::string(
             0,
             sprig_engine::keys::collation::Collation::Binary,
@@ -611,7 +639,7 @@ fn finish(block: &mut Block, call: &Expr, cols: &[Expr], scored: Vec<(Vec<Value>
     for c in cols {
         block.order_by.push((c.clone(), false));
     }
-    Rows {
+    Ok(Rows {
         keys: scored.into_iter().map(|(k, _)| k).collect(),
-    }
+    })
 }

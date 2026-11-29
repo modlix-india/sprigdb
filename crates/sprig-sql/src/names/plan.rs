@@ -55,6 +55,13 @@ pub struct PlanCtx<'a> {
     /// The session's `sql_mode` has `ORACLE`, where `SQLERRM` is the
     /// caught error's text.
     pub oracle: bool,
+    /// The text of a `PREPARE` (or `EXECUTE IMMEDIATE`) is planned again
+    /// when it runs, under the executing session's tenant, and never reaches
+    /// a backend as written: the gateway's own SQL-level prepared statements
+    /// of a tenant with no MariaDB (SE775, part b). Its `information_schema`
+    /// references then pass; without it they fail closed, as the string
+    /// can't be rewritten. Compound bodies and DDL fail closed either way.
+    pub prepares_replanned: bool,
 }
 
 impl std::fmt::Debug for PlanCtx<'_> {
@@ -79,7 +86,16 @@ impl<'a> PlanCtx<'a> {
             visible: None,
             stored_names: false,
             oracle: false,
+            prepares_replanned: false,
         }
+    }
+
+    /// With `PREPARE` texts planned again at execute (see
+    /// [`Self::prepares_replanned`]).
+    #[must_use]
+    pub fn prepares_replanned(mut self, on: bool) -> Self {
+        self.prepares_replanned = on;
+        self
     }
 
     /// With `sql_mode=ORACLE` on or off.
@@ -329,7 +345,9 @@ fn plan_statement(
             return Ok((None, forward(text, mapper)));
         }
         StmtKind::Prepare | StmtKind::Compound | StmtKind::Ddl => {
-            for r in &info.system_refs {
+            // A prepared statement's text planned again when it runs (SE775b).
+            let replanned = info.kind == StmtKind::Prepare && ctx.prepares_replanned;
+            for r in info.system_refs.iter().filter(|_| !replanned) {
                 if r.schema != SystemSchema::InformationSchema {
                     continue;
                 }

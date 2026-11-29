@@ -264,7 +264,26 @@ fn get_mut<'a>(doc: &'a mut Document, parts: &[&str]) -> Option<&'a mut Bson> {
 /// 28 `PathNotViable` through a scalar.
 pub fn set_path(doc: &mut Document, path: &str, v: Bson) -> Result<(), MongoError> {
     let parts: Vec<&str> = path.split('.').collect();
+    path_ok(&parts, path)?;
     set_in_doc(doc, &parts, v, path)
+}
+
+/// Most parts a dotted path may have: setting one recurses once per part,
+/// and MongoDB refuses longer field paths too.
+pub const MAX_PATH_PARTS: usize = 200;
+
+fn path_ok(parts: &[&str], path: &str) -> Result<(), MongoError> {
+    if parts.len() > MAX_PATH_PARTS {
+        return Err(MongoError::new(
+            code::BAD_VALUE,
+            format!(
+                "FieldPath is too long: {} parts, at most {MAX_PATH_PARTS} ({}...)",
+                parts.len(),
+                &path[..path.len().min(40)]
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn set_in_doc(d: &mut Document, parts: &[&str], v: Bson, full: &str) -> Result<(), MongoError> {
@@ -511,6 +530,7 @@ fn expand(doc: &Document, path: &str, cx: &ApplyCx<'_>) -> Result<Vec<String>, M
         return Ok(vec![path.to_owned()]);
     }
     let parts: Vec<&str> = path.split('.').collect();
+    path_ok(&parts, path)?;
     let mut prefixes: Vec<String> = vec![String::new()];
     for (i, p) in parts.iter().enumerate() {
         let mut next = Vec::new();

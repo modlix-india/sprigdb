@@ -2814,6 +2814,23 @@ impl PassSession {
         client: &Bytes,
         recheck: Option<crate::tenant::authz::Recheck>,
     ) -> Result<Option<ExecSummary>> {
+        // An engine-only tenant's `information_schema` read is the engine's
+        // to answer as text (`engine_infoschema`), with or without a
+        // database yet: prepared, it is kept as the client's text and run
+        // with the bound values written in at each execute (SE775). It
+        // used to go to MariaDB, which such a tenant hasn't got (39960).
+        if self.engine_only()
+            && std::str::from_utf8(client).is_ok_and(|t| {
+                crate::engine::infoschema::reads_tables(t)
+                    || crate::engine::infoschema::reads_extra(t)
+            })
+        {
+            self.refuse_hidden_columns(client)?;
+            let results = self.engine_vars(cx).results;
+            // The values go in as hex literals (`literal`, SE776): no
+            // `sql_mode` or character set reads them another way.
+            return Ok(Some(self.write_prepare(client, results, &[])));
+        }
         let Some((cat, current)) = self.engine_scope() else {
             return Ok(None);
         };
@@ -3014,13 +3031,20 @@ impl PassSession {
         if let Some(l) = &logical
             && self.engine_prepared_fires(l).await
         {
-            // The bound values as literals, then the text path.
+            // The bound values as literals (`literal`, SE776), then the
+            // text path.
+            let client = crate::exec::literal::Client::of(
+                self.bs
+                    .as_ref()
+                    .and_then(|b| b.vars().vars.get("character_set_client").cloned())
+                    .as_deref(),
+            );
             let values: Vec<String> = self
                 .stmts
                 .get_mut(stmt)?
                 .params_for_backend(params, persona)?
                 .iter()
-                .map(crate::exec::search::param_literal)
+                .map(|p| crate::exec::literal::sql(p, &client))
                 .collect();
             let text = std::str::from_utf8(l)
                 .ok()

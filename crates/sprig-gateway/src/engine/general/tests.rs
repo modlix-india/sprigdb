@@ -1816,3 +1816,41 @@ async fn uuid_and_address_columns_order_compare_and_convert_as_mariadb_does() {
         .unwrap_err();
     assert!(e4079.to_string().contains("cast_as_signed"), "{e4079}");
 }
+
+/// A hybrid search is described without a run (a PREPARE: no full-text
+/// search, no rows), and the same statement under a locking clause is
+/// refused there, as each run of it would be.
+#[test]
+fn a_hybrid_search_is_described_and_refused_under_a_lock() {
+    let mut f = Fake::new();
+    f.tables.insert(
+        "docs".into(),
+        Arc::new(table::parse(
+            ObjectId(40),
+            1,
+            DB,
+            &create(
+                "CREATE TABLE `docs` (\n  `id` int(11) NOT NULL,\n  `body` text NOT NULL,\n  `v` varbinary(8) NOT NULL,\n  PRIMARY KEY (`id`),\n  FULLTEXT KEY `ft` (`body`)",
+            ),
+        )),
+    );
+    let sql = "SELECT id, SPRIG_HYBRID(MATCH (body) AGAINST ('red'), \
+               VEC_DISTANCE_EUCLIDEAN(v, x'0000803f0000803f')) AS s FROM docs ORDER BY s DESC LIMIT 3";
+    let g = general(&f, sql).unwrap().unwrap();
+    let cols = Engine::general_describe(&g, &seed()).unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[1].name, "s");
+    let lock = plan::RowLock {
+        exclusive: true,
+        wait: sprig_engine::txn::Wait::Block,
+    };
+    let locked = bind(&cx(&f), &parse(sql), Some(sql), Some(lock))
+        .unwrap()
+        .unwrap();
+    let e = Engine::general_describe(&locked, &seed()).unwrap_err();
+    assert_eq!(e.protocol().mysql_errno, NOT_ON_ENGINE, "{e:?}");
+    assert!(e.message.contains("locking"), "{e:?}");
+    // EXPLAIN of it is refused too: the clause stays in the parsed text.
+    let explain = format!("EXPLAIN {sql} FOR UPDATE");
+    assert_eq!(refused(&f, &explain).0, NOT_ON_ENGINE);
+}

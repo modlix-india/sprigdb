@@ -998,3 +998,84 @@ fn a_task_spawned_from_an_apply_does_not_hold_the_driver() {
         after - before
     );
 }
+
+/// A node restarted while its groups are quiesced learns each group's
+/// leader at once, not at the group's next write (SE932). Before, a restart
+/// shorter than the peer timeout left the leaders quiesced (they never saw
+/// the node go), and the restarted replica reported no leader until the
+/// group's next append. Both a node that leads none of the groups and one
+/// that leads the most (its groups need a new election, or its old
+/// followers to take it back), after a quick restart and after one longer
+/// than the peer timeout.
+#[test]
+fn a_restarted_node_learns_quiesced_leaders_at_once() {
+    for (most, pause) in [
+        (false, Duration::ZERO),
+        (false, Duration::from_millis(400)),
+        (true, Duration::ZERO),
+        (true, Duration::from_millis(400)),
+    ] {
+        let mut c = Cluster::new(&[1, 2, 3], fast());
+        let groups: Vec<GroupId> = (1..=12).collect();
+        for g in &groups {
+            c.create(*g, &[1, 2, 3]);
+            c.put(*g, 1, *g);
+        }
+        until("every group to quiesce", || {
+            c.members
+                .values()
+                .all(|m| m.node.stats().active == 0)
+                .then_some(())
+        });
+        let leaders: Vec<NodeId> = groups.iter().map(|g| c.leader(*g)).collect();
+        let led = |id: &NodeId| leaders.iter().filter(|l| *l == id).count();
+        let restarted = if most {
+            [1u64, 2, 3].into_iter().max_by_key(led)
+        } else {
+            [1u64, 2, 3].into_iter().min_by_key(led)
+        }
+        .expect("a node");
+        let store = c.stop(restarted);
+        std::thread::sleep(pause);
+        c.start(restarted, store);
+        let t = Instant::now();
+        let known = |c: &Cluster| {
+            groups
+                .iter()
+                .filter(|g| {
+                    c.node(restarted)
+                        .status(**g)
+                        .is_some_and(|s| s.leader.is_some())
+                })
+                .count()
+        };
+        // A follower within two election timeouts (20 ticks of 10 ms) and
+        // slack; a former leader's groups may first need an election.
+        let limit = Duration::from_millis(if most { 1500 } else { 600 });
+        while known(&c) < groups.len() && t.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = t.elapsed();
+        eprintln!(
+            "restarted node {restarted} (leads {} of {}), pause {pause:?}: {} of {} leaders known after {took:?}",
+            led(&restarted),
+            groups.len(),
+            known(&c),
+            groups.len()
+        );
+        assert_eq!(
+            known(&c),
+            groups.len(),
+            "node {restarted}, pause {pause:?}: after {took:?}"
+        );
+        if !most {
+            // No write was needed, and no group the restarted node didn't
+            // lead changed its leader.
+            for (g, l) in groups.iter().zip(&leaders) {
+                if *l != restarted {
+                    assert_eq!(c.leader(*g), *l, "group {g}");
+                }
+            }
+        }
+    }
+}

@@ -524,8 +524,18 @@ pub(crate) enum Leg {
     Desc,
 }
 
-/// A path; `None` when it isn't one.
+/// Most legs a path may have: walking one recurses once per leg (an `[0]`
+/// on a scalar doesn't go deeper into the document), and no document is
+/// deeper than 100 levels.
+pub(crate) const MAX_PATH_LEGS: usize = 256;
+
+/// A path; `None` when it isn't one (or has more than [`MAX_PATH_LEGS`]
+/// legs).
 pub(crate) fn parse_path(s: &str) -> Option<Vec<Leg>> {
+    parse_legs(s).filter(|legs| legs.len() <= MAX_PATH_LEGS)
+}
+
+fn parse_legs(s: &str) -> Option<Vec<Leg>> {
     let b = s.trim().as_bytes();
     if b.first() != Some(&b'$') {
         return None;
@@ -538,6 +548,9 @@ pub(crate) fn parse_path(s: &str) -> Option<Vec<Leg>> {
         }
     };
     loop {
+        if legs.len() > MAX_PATH_LEGS {
+            return None;
+        }
         ws(&mut i);
         if i >= b.len() {
             break;
@@ -1833,6 +1846,18 @@ mod tests {
         assert_eq!(show(r#""hé\n""#, false), "\"h\u{e9}\\n\"");
         assert!(parse(b"{a}").is_none());
         assert!(parse(b"[1,]").is_none());
+    }
+
+    /// A path's legs are bounded: walking one recurses once per leg.
+    #[test]
+    fn paths_have_at_most_256_legs() {
+        let j = parse(b"1").unwrap();
+        let ok = format!("${}", "[0]".repeat(MAX_PATH_LEGS));
+        let mut out = Vec::new();
+        select(&j, &parse_path(&ok).unwrap(), &mut out);
+        assert_eq!(out, vec![&J::Num("1".into())]);
+        assert!(parse_path(&format!("${}", "[0]".repeat(MAX_PATH_LEGS + 1))).is_none());
+        assert!(parse_path(&format!("${}", ".a".repeat(5_000_000))).is_none());
     }
 
     #[test]

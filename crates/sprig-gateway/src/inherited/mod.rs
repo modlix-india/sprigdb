@@ -414,6 +414,61 @@ pub async fn instances_of(svc: &TenantServices, def: DefKey) -> Result<Vec<Insta
         .collect())
 }
 
+/// Member `t`'s directory entry when `reader` may fan in from `t`'s
+/// instance (`SELECT ... FAN IN`, `FAN IN` triggers; SE933): `t` is the
+/// reader itself, or a tenant below it that doesn't deny remote access
+/// (`residency.deny_remote_access`, as Kafka fan-in topics, fan-in sinks
+/// and the AMQP fan-in consumer check) and, when `strict`
+/// (`residency.cross_tenant_messaging_strict = on`), whose residency allows
+/// the reader's home data center, where its records are read (SE603's rule
+/// with the data going the other way). Otherwise `None`; a member left out
+/// for its residency counts in `sprig_inherit_fanin_skipped_total`.
+///
+/// # Errors
+/// The store's.
+pub async fn fan_in_member(
+    svc: &TenantServices,
+    reader: TenantId,
+    t: TenantId,
+    strict: bool,
+) -> Result<Option<DirEntry>> {
+    let Some(d) = dir_entry(svc, t).await? else {
+        return Ok(None);
+    };
+    if t == reader {
+        return Ok(Some(d));
+    }
+    if !d.path_ids().contains(&reader.0) {
+        return Ok(None);
+    }
+    let residency = sprig_auth::TenantResidency::of(&d.residency);
+    let mut denied = residency.as_ref().is_some_and(|r| r.deny_remote_access);
+    if !denied
+        && strict
+        && let Some(r) = &residency
+    {
+        let home = dir_entry(svc, reader).await?.unwrap_or_default().home_dc;
+        denied = !r.allowed_dcs.iter().any(|dc| dc.as_str() == home);
+    }
+    if denied {
+        metrics::counter!("sprig_inherit_fanin_skipped_total", "reason" => "residency")
+            .increment(1);
+        return Ok(None);
+    }
+    Ok(Some(d))
+}
+
+/// Whether `residency.cross_tenant_messaging_strict` is on for `cat`'s
+/// tenant.
+#[must_use]
+pub fn messaging_strict(svc: &TenantServices, cat: &TenantCatalog) -> bool {
+    svc.settings.get(
+        &sprig_inherit::msg::settings::CROSS_TENANT_MESSAGING_STRICT,
+        &cat.setting_ctx(&svc.dc),
+        Some(&cat.settings),
+    ) == "on"
+}
+
 /// Under `residency.cross_tenant_messaging_strict`: refuses (`code`) a
 /// message of `publisher`'s stored in `owner`'s home data center when
 /// `publisher`'s residency doesn't allow that data center.

@@ -278,6 +278,8 @@ pub async fn serve(shared: Arc<Shared>, mut conn: ClientConn) -> Result<()> {
             }
             let (reply, used) = match frame {
                 Frame::Query(q) => {
+                    depth_ok(&q.query)
+                        .map_err(|e| codec_err(&codec::CodecError::Malformed(e.message)))?;
                     let cmd = q
                         .query
                         .to_document()
@@ -932,6 +934,10 @@ impl Conn {
     pub(crate) async fn dispatch(&mut self, m: OpMsg) -> (String, Reply) {
         self.raw = None;
         let started = std::time::Instant::now();
+        // Decoding, and every walker after it, recurse once per level.
+        if let Err(e) = depth_ok(&m.body) {
+            return (String::new(), Reply::Doc(e.to_doc()));
+        }
         let mut body = match m.body.to_document() {
             Ok(d) => d,
             Err(e) => {
@@ -1337,4 +1343,51 @@ mod code {
     pub(crate) use sprig_proto_mongo::errors::code::*;
     pub(crate) const PROTOCOL_ERROR_OR_AUTH: i32 = 17;
     pub(crate) const INTERRUPTED: i32 = 11601;
+}
+
+/// Most levels of documents and arrays a client's BSON may nest, as
+/// MongoDB's `maxBSONDepth` (and the insert check, `check_raw`).
+pub(crate) const MAX_BSON_DEPTH: usize = 200;
+
+/// Checks that `d` nests at most [`MAX_BSON_DEPTH`] levels, walking the raw
+/// bytes before anything decodes them (decoding recurses once per level).
+///
+/// # Errors
+/// `BadValue` past the limit or for malformed BSON.
+pub(crate) fn depth_ok(d: &bson::RawDocument) -> std::result::Result<(), MongoError> {
+    fn walk(v: bson::RawBsonRef<'_>, depth: usize) -> std::result::Result<(), MongoError> {
+        let deep = || {
+            MongoError::new(
+                code::BAD_VALUE,
+                format!("BSON nested deeper than {MAX_BSON_DEPTH} levels"),
+            )
+        };
+        let bad =
+            |e: bson::raw::Error| MongoError::new(code::BAD_VALUE, format!("invalid BSON: {e}"));
+        match v {
+            bson::RawBsonRef::Document(d) => {
+                if depth >= MAX_BSON_DEPTH {
+                    return Err(deep());
+                }
+                for e in d {
+                    walk(e.map_err(bad)?.1, depth + 1)?;
+                }
+                Ok(())
+            }
+            bson::RawBsonRef::Array(a) => {
+                if depth >= MAX_BSON_DEPTH {
+                    return Err(deep());
+                }
+                for e in a {
+                    walk(e.map_err(bad)?, depth + 1)?;
+                }
+                Ok(())
+            }
+            bson::RawBsonRef::JavaScriptCodeWithScope(c) => {
+                walk(bson::RawBsonRef::Document(c.scope), depth)
+            }
+            _ => Ok(()),
+        }
+    }
+    walk(bson::RawBsonRef::Document(d), 0)
 }

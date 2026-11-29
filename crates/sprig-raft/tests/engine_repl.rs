@@ -99,6 +99,22 @@ impl Cluster {
     }
 
     fn start(&mut self, id: u64) {
+        let (engine, node) = self.open_replica(id);
+        self.net.register(node.node());
+        let thread = Some(node.spawn().unwrap());
+        self.replicas.insert(
+            id,
+            Replica {
+                engine,
+                node,
+                thread,
+            },
+        );
+    }
+
+    /// Replica `id`'s engine and Raft node, opened, its driver not
+    /// started.
+    fn open_replica(&self, id: u64) -> (Engine, EngineNode) {
         let d = self.dir.join(format!("n{id}"));
         let mut cfg = EngineConfig::new(d.join("engine"));
         cfg.store = StoreKind::Rocks;
@@ -121,16 +137,7 @@ impl Cluster {
             },
         )
         .unwrap();
-        self.net.register(node.node());
-        let thread = Some(node.spawn().unwrap());
-        self.replicas.insert(
-            id,
-            Replica {
-                engine,
-                node,
-                thread,
-            },
-        );
+        (engine, node)
     }
 
     fn kill(&mut self, id: u64) {
@@ -1658,6 +1665,71 @@ fn a_restart_holds_only_what_the_store_lacks() {
             .then_some(())
     });
     // The replica still takes part: new writes reach it.
+    c.put(unit, &key(tenant, 1 << 40), b"after");
+    c.converged(unit);
+}
+
+/// SE935: the trim at open is on disk before the node is handed out, not
+/// written in the driver's first turn. An apply observer that registers
+/// after open (the change log, apply-time indexes) checks the log's first
+/// index and then reads from it; a trim landing in between left the
+/// change log unstarted after a `kill -9` ("the log of unit ... no longer
+/// holds entry 1, which an observer needs"). Before: the first index of a
+/// reopened replica whose driver hadn't run was still 1.
+#[test]
+fn the_trim_at_open_is_written_before_the_node_is_handed_out() {
+    // No tail kept below the store's applied index, so a few writes show
+    // the trim.
+    let mut c = Cluster::with_config("open-trim", |_| RaftConfig {
+        retain_log_bytes: 0,
+        ..fast()
+    });
+    let tenant = TENANT + 34;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    for r in c.replicas.values() {
+        r.engine.set_log_floors("test", &[(unit, 1)]).unwrap();
+    }
+    for i in 0..40u64 {
+        c.put(unit, &key(tenant, i), b"v");
+    }
+    c.converged(unit);
+    let victim = VOTERS.into_iter().find(|id| *id != c.leader(unit)).unwrap();
+    {
+        let r = &c.replicas[&victim];
+        r.engine.checkpoint().unwrap();
+        // The floor goes; no checkpoint runs before the stop, so only the
+        // open trims.
+        r.engine
+            .set_log_floors("test", &[(unit, u64::MAX)])
+            .unwrap();
+        assert!(
+            r.node
+                .node()
+                .log_first_index(unit.0)
+                .is_some_and(|f| f <= 10),
+            "the log was trimmed before the stop"
+        );
+    }
+    c.kill(victim);
+    let (engine, node) = c.open_replica(victim);
+    let applied = engine.last_applied_of(unit);
+    let first = node.node().log_first_index(unit.0);
+    println!("reopened, driver not started: applied {applied}, log first index {first:?}");
+    assert!(
+        applied >= 40,
+        "the store holds the writes: applied {applied}"
+    );
+    assert!(
+        first.is_none_or(|f| f > 20),
+        "the open trim isn't on disk yet: first index {first:?} (applied {applied})"
+    );
+    // An observer registering now reads what the first index promises.
+    assert!(engine.log_first_index_of(unit) == first);
+    node.close();
+    drop(node);
+    drop(engine);
+    c.start(victim);
     c.put(unit, &key(tenant, 1 << 40), b"after");
     c.converged(unit);
 }

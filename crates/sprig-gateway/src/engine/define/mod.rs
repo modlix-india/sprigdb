@@ -385,6 +385,7 @@ impl P<'_> {
             t: self.t,
             i: self.i,
             charset,
+            depth: 0,
         };
         let e = r.expr().map_err(|b| match b {
             expr::Bad::Syntax(at) => Fail::Syntax(at),
@@ -1064,6 +1065,7 @@ fn generated_expr(p: &mut P<'_>, cs: &str) -> Result<E, Fail> {
         t: p.t,
         i: p.i,
         charset: cs,
+        depth: 0,
     };
     let e = r.expr().map_err(|b| match b {
         expr::Bad::Syntax(at) => Fail::Syntax(at),

@@ -551,3 +551,289 @@ async fn a_failed_index_holds_no_floor_or_memory_and_is_built_again() {
     assert!(eng.budgets().index.used() > 0);
     m.shutdown();
 }
+
+/// Whether the index's graph is in the disk form.
+fn on_disk_form(ix: &VecIndex) -> bool {
+    ix.kind.read_graph().as_ref().is_some_and(Store::is_disk)
+}
+
+/// Writes one row and checks until `cond` holds (each write commits, and a
+/// commit is where a finished generation is put in place).
+async fn until(
+    eng: &sprig_engine::Engine,
+    def: &TableDef,
+    sp: &Space,
+    model: &mut Model,
+    what: &str,
+    cond: &dyn Fn() -> bool,
+) {
+    for i in 0..600 {
+        if cond() {
+            return;
+        }
+        let r = [(90_000 + i, 1, Some(vec_of(90_000 + i, 0)))];
+        put(eng, def, sp, &r).await;
+        model.insert(r[0].0, (1, r[0].2.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what}: never happened");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // one scenario: move to disk, follow, restart, merge
+async fn a_large_index_moves_to_disk_follows_restarts_and_merges() {
+    const T2: u64 = TENANT + 1;
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((T2, 2_000, 500));
+    let dir = TempDir::new();
+    let def = def();
+    let mut model = Model::new();
+    let rows = |lo: i64, hi: i64, generation: u64| -> Vec<(i64, i64, Option<Vec<f32>>)> {
+        (lo..hi)
+            .map(|id| (id, id % 10, Some(vec_of(id, generation))))
+            .collect()
+    };
+    let note = |model: &mut Model, rs: &[(i64, i64, Option<Vec<f32>>)]| {
+        for (id, c, v) in rs {
+            model.insert(*id, (*c, v.clone()));
+        }
+    };
+    let search_t2 = |m: &Arc<Manager>, def: &TableDef, sp: &Space, q: &[f32]| -> Option<Nearest> {
+        for _ in 0..600 {
+            if let Some(n) = m
+                .nearest(T2, def, sp, 2, Metric::Euclidean, q, 10, 64, None)
+                .unwrap_or_else(|e| panic!("{e}"))
+            {
+                return Some(n);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    };
+    let check2 = |m: &Arc<Manager>, def: &TableDef, sp: &Space, model: &Model, what: &str| {
+        let mut sum = 0.0;
+        for i in 0..20 {
+            let q = vec_of(20_000 + i, 9);
+            let got = search_t2(m, def, sp, &q).unwrap_or_else(|| panic!("{what}: not ready"));
+            for h in &got.hits {
+                let Some(Datum::Int(id)) = h.row.first() else {
+                    panic!("row")
+                };
+                let v = model[id]
+                    .1
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{what}: no vector"));
+                let d = sprig_vector::brute::distance(Metric::Euclidean, &q, v);
+                assert!((d - h.distance).abs() < 1e-9, "{what}: distance");
+            }
+            sum += recall(&ids(&got), &exact(model, &q, 10, &|_| true));
+        }
+        let r = sum / 20.0;
+        assert!(r >= 0.95, "{what}: recall@10 {r}");
+    };
+    let index_dir;
+    {
+        let eng = open(&dir.0);
+        let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+        let sp = Space::plain(T2, 41, Vec::new(), false, &def);
+        let first = rows(0, 3_000, 0);
+        put(&eng, &def, &sp, &first).await;
+        note(&mut model, &first);
+        let ix = m
+            .ensure_column(T2, &def, &sp, 2, Metric::Euclidean)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("no index"));
+        ix.handle
+            .wait_built(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{e}"));
+        index_dir = ix.dir.clone();
+        // Past 2,000 vectors: the next generation is the disk form.
+        until(&eng, &def, &sp, &mut model, "the move to disk", &|| {
+            on_disk_form(&ix)
+        })
+        .await;
+        assert!(ondisk::latest_base(&ix.dir).is_some());
+        assert!(!ix.dir.join("graph.bin").exists());
+        check2(&m, &def, &sp, &model, "on disk");
+        // Changes go to its in-memory layer; removals are dead marks.
+        let more = rows(3_000, 3_200, 0);
+        put(&eng, &def, &sp, &more).await;
+        note(&mut model, &more);
+        let changed = rows(0, 100, 1);
+        put(&eng, &def, &sp, &changed).await;
+        note(&mut model, &changed);
+        let gone: Vec<i64> = (100..150).collect();
+        del(&eng, &def, &sp, &gone).await;
+        for g in &gone {
+            model.remove(g);
+        }
+        check2(&m, &def, &sp, &model, "following the log on disk");
+        // The state of the changes is saved beside the file.
+        until(&eng, &def, &sp, &mut model, "the state saved", &|| {
+            ix.dir.join(ondisk::STATE).exists()
+        })
+        .await;
+        m.shutdown();
+    }
+    // A restart opens the file (compressed vectors only) and its state,
+    // and the log replays after it.
+    {
+        let eng = open(&dir.0);
+        let t = std::time::Instant::now();
+        let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+        let sp = Space::plain(T2, 41, Vec::new(), false, &def);
+        let ix = m
+            .index_of(T2, &def, &sp, 2, Metric::Euclidean)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("the index didn't reopen"));
+        assert_eq!(ix.phase(), Phase::Ready);
+        assert!(on_disk_form(&ix), "reopened in memory");
+        check2(&m, &def, &sp, &model, "after a restart");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        // Changes past a quarter of the file: merged into a new generation.
+        let (seq0, _) = ondisk::latest_base(&ix.dir).unwrap_or_else(|| panic!("no file"));
+        let changed = rows(200, 1_200, 2);
+        put(&eng, &def, &sp, &changed).await;
+        note(&mut model, &changed);
+        until(&eng, &def, &sp, &mut model, "a merge", &|| {
+            ondisk::latest_base(&ix.dir).is_some_and(|(s, _)| s > seq0)
+                && ix.kind.read_graph().as_ref().is_some_and(|g| g.dead() == 0)
+        })
+        .await;
+        check2(&m, &def, &sp, &model, "after a merge");
+        // Only the newest generation's file is kept.
+        let files: Vec<String> = std::fs::read_dir(&ix.dir)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("base-g"))
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        m.shutdown();
+    }
+    assert!(index_dir.exists());
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|x| x.0 != T2);
+}
+
+const T64: &str = "CREATE TABLE `wide` (\n  `id` int(11) NOT NULL,\n  `cat` int(11) DEFAULT NULL,\n  `emb` varbinary(256) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+
+/// Clustered 64-value vectors (64 centres, spread 0.35), as the live run
+/// writes them.
+fn clustered(id: i64, generation: u64) -> Vec<f32> {
+    let mut c = 0xC0FF_EE00u64 | 1;
+    let mut x = (id as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(generation.wrapping_mul(0xD1B5_4A32_D192_ED03))
+        | 1;
+    let next = |s: &mut u64| {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        ((*s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    let which = (next(&mut x) + 0.5) * 63.99;
+    let centres: Vec<f32> = (0..64 * 64).map(|_| next(&mut c) * 3.5).collect();
+    let base = &centres[which as usize * 64..which as usize * 64 + 64];
+    base.iter().map(|b| b + 0.6 * next(&mut x)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // one scenario: load through generations, then churn
+async fn the_disk_form_keeps_recall_through_generations_and_churn() {
+    const T3: u64 = TENANT + 2;
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((T3, 1_000, 200));
+    let dir = TempDir::new();
+    let def = table::parse(ObjectId(43), 3, DbId(1), T64).unwrap_or_else(|e| panic!("{e}"));
+    let mut model = Model::new();
+    let eng = open(&dir.0);
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    let sp = Space::plain(T3, 43, Vec::new(), false, &def);
+    let ix = m
+        .ensure_column(T3, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    ix.handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Loaded in batches: the graph moves to disk and is merged as it grows.
+    for lo in (0..6_000).step_by(500) {
+        let rs: Vec<(i64, i64, Option<Vec<f32>>)> = (lo..lo + 500)
+            .map(|id| (id, id % 10, Some(clustered(id, 0))))
+            .collect();
+        put(&eng, &def, &sp, &rs).await;
+        for (id, c, v) in &rs {
+            model.insert(*id, (*c, v.clone()));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let near = |m: &Arc<Manager>, model: &Model, what: &str| {
+        let mut sum = 0.0;
+        for i in 0..30 {
+            let q = clustered(50_000 + i, 3);
+            let mut got = None;
+            for _ in 0..600 {
+                got = m
+                    .nearest(T3, &def, &sp, 2, Metric::Euclidean, &q, 10, 128, None)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                if got.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let got = got.unwrap_or_else(|| panic!("{what}: not ready"));
+            sum += recall(&ids(&got), &exact(model, &q, 10, &|_| true));
+        }
+        let r = sum / 30.0;
+        assert!(r >= 0.95, "{what}: recall@10 {r}");
+        r
+    };
+    // Each write commits; a commit puts a finished generation in place.
+    for i in 0..600 {
+        if on_disk_form(&ix)
+            && ix
+                .kind
+                .read_graph()
+                .as_ref()
+                .is_some_and(|g| g.len() == model.len())
+        {
+            break;
+        }
+        let r = [(80_000 + i, 1, Some(clustered(80_000 + i, 0)))];
+        put(&eng, &def, &sp, &r).await;
+        model.insert(r[0].0, (1, r[0].2.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(on_disk_form(&ix), "never moved to disk");
+    let before = near(&m, &model, "loaded, on disk");
+    // A tenth of the rows get new vectors (another cluster), a twentieth go.
+    let changed: Vec<(i64, i64, Option<Vec<f32>>)> = (0..600)
+        .map(|id| (id, id % 10, Some(clustered(id, 9))))
+        .collect();
+    put(&eng, &def, &sp, &changed).await;
+    for (id, c, v) in &changed {
+        model.insert(*id, (*c, v.clone()));
+    }
+    let gone: Vec<i64> = (600..900).collect();
+    del(&eng, &def, &sp, &gone).await;
+    for g in &gone {
+        model.remove(g);
+    }
+    let after = near(&m, &model, "after the changes");
+    assert!(
+        after >= before - 0.03,
+        "recall fell from {before} to {after}"
+    );
+    m.shutdown();
+    ondisk::TEST_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|x| x.0 != T3);
+}

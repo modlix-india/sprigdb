@@ -67,7 +67,7 @@ pub use hlc::Ts;
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
 pub(crate) use shared::cross::prepared_write_keys;
 pub use shared::cross::{CrossFault, CrossFaults, CrossStage};
-pub use shared::{TxnShared, TxnStats};
+pub use shared::{COMMIT_BATCHING_DEFAULT, TxnShared, TxnStats, commit_batching_override};
 pub use transaction::{
     AbortReason, CommitTicket, InsertLock, InsertProbe, InterruptHandle, LockRequest, Locked,
     Savepoint, Txn, TxnState,

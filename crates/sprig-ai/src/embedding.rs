@@ -41,6 +41,10 @@ const GLOBAL: Scopes = Scopes(0b10_0000);
 /// The bundled model's alias.
 pub const LOCAL_ALIAS: &str = "local:bge-small";
 
+/// The dimensions of the bundled model's vectors: what every local alias
+/// gives, whatever model name it lists.
+pub const LOCAL_DIMENSIONS: u32 = 384;
+
 /// The default of `ai.embedding_models`.
 pub const DEFAULT_MODELS: &str =
     r#"{"local:bge-small":{"provider":"local","model":"BAAI/bge-small-en-v1.5","dimensions":384}}"#;
@@ -65,7 +69,7 @@ macro_rules! key {
 key!(
     /// `ai.embedding_models`.
     MODELS: Text = "ai.embedding_models", Cow::Borrowed(DEFAULT_MODELS), GLOBAL, HardBounds::NONE, true,
-    "Embedding model aliases offered to tenants, a JSON object: alias to {provider, model, dimensions}; provider local is the bundled model"
+    "Embedding model aliases offered to tenants, a JSON object: alias to {provider, model, dimensions}; provider local is the bundled model, so a local alias needs dimensions 384"
 );
 key!(
     /// `ai.embedding.backfill_rows_per_s`.
@@ -112,7 +116,7 @@ impl ModelRef {
             alias: LOCAL_ALIAS.to_owned(),
             provider: "local".to_owned(),
             model: "BAAI/bge-small-en-v1.5".to_owned(),
-            dimensions: 384,
+            dimensions: LOCAL_DIMENSIONS,
         }
     }
 
@@ -120,6 +124,21 @@ impl ModelRef {
     #[must_use]
     pub fn is_local(&self) -> bool {
         self.provider == "local"
+    }
+
+    /// Why a local alias can't be used: every local alias runs the bundled
+    /// model, whose vectors have [`LOCAL_DIMENSIONS`] values, so an alias
+    /// that declares other dimensions would store vectors of the wrong
+    /// length. `None` for a provider's model or a local alias of the
+    /// bundled model's dimensions.
+    #[must_use]
+    pub fn local_mismatch(&self) -> Option<String> {
+        (self.is_local() && self.dimensions != LOCAL_DIMENSIONS).then(|| {
+            format!(
+                "'{}' is a local model of {} dimensions, but local models run the bundled model ({LOCAL_ALIAS}), which makes {LOCAL_DIMENSIONS}-dimension vectors; a local alias in ai.embedding_models needs \"dimensions\": {LOCAL_DIMENSIONS}",
+                self.alias, self.dimensions
+            )
+        })
     }
 }
 
@@ -134,7 +153,10 @@ pub fn failed(msg: impl Into<String>) -> SprigError {
 /// # Errors
 ///
 /// 39997 when the value isn't an object of `{provider, model,
-/// dimensions}`.
+/// dimensions}`, or names a local alias whose dimensions aren't the
+/// bundled model's ([`ModelRef::local_mismatch`]): the value is the
+/// operator's, and one alias that can't work fails it as a whole, as a
+/// malformed one does.
 pub fn models(json: &str) -> Result<Vec<ModelRef>, SprigError> {
     let v: Value = serde_json::from_str(json)
         .map_err(|e| failed(format!("ai.embedding_models isn't JSON: {e}")))?;
@@ -157,12 +179,16 @@ pub fn models(json: &str) -> Result<Vec<ModelRef>, SprigError> {
                     "ai.embedding_models: {alias} needs dimensions from 1 to 16383"
                 ))
             })?;
-        out.push(ModelRef {
+        let m = ModelRef {
             alias: alias.clone(),
             provider: get("provider")?,
             model: get("model")?,
             dimensions,
-        });
+        };
+        if let Some(why) = m.local_mismatch() {
+            return Err(failed(format!("ai.embedding_models: {why}")));
+        }
+        out.push(m);
     }
     Ok(out)
 }
@@ -248,5 +274,32 @@ mod tests {
         let m = resolve("openai/small", two).unwrap();
         assert!(!m.is_local());
         assert_eq!(m.dimensions, 1536);
+        assert_eq!(m.local_mismatch(), None);
+    }
+
+    #[test]
+    fn a_local_alias_needs_the_bundled_models_dimensions() {
+        // A second alias of the bundled model is fine.
+        let ok = r#"{"local:bge-small":{"provider":"local","model":"BAAI/bge-small-en-v1.5","dimensions":384},"local:b":{"provider":"local","model":"BAAI/bge-small-en-v1.5","dimensions":384}}"#;
+        assert_eq!(models(ok).unwrap().len(), 2);
+        assert_eq!(resolve("local:b", ok).unwrap().local_mismatch(), None);
+        // A local alias of other dimensions fails the value, for every alias.
+        let bad = r#"{"local:bge-small":{"provider":"local","model":"BAAI/bge-small-en-v1.5","dimensions":384},"local:e5":{"provider":"local","model":"intfloat/e5-base","dimensions":768}}"#;
+        let e = models(bad).unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::EmbeddingFailed));
+        assert!(e.to_string().contains("local:e5"), "{e}");
+        assert!(e.to_string().contains("\"dimensions\": 384"), "{e}");
+        assert!(resolve("local:e5", bad).is_err());
+        assert!(resolve(LOCAL_ALIAS, bad).is_err());
+        // A record made before the check (stored with its model) says why.
+        let old = ModelRef {
+            alias: "local:e5".to_owned(),
+            provider: "local".to_owned(),
+            model: "intfloat/e5-base".to_owned(),
+            dimensions: 768,
+        };
+        let why = old.local_mismatch().unwrap();
+        assert!(why.contains("768") && why.contains("384"), "{why}");
+        assert_eq!(ModelRef::local().local_mismatch(), None);
     }
 }

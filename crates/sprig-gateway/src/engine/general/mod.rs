@@ -762,7 +762,7 @@ impl Engine {
             .enumerate()
             .map(|(i, (t, sp))| {
                 let l = match (&g.lock_each, lock) {
-                    (Some(each), Some(l)) if !dry => {
+                    (Some(each), Some(l)) => {
                         let mode = if each.get(i).copied().unwrap_or(false) {
                             LockMode::Exclusive
                         } else {
@@ -771,10 +771,13 @@ impl Engine {
                         (l.all || g.top.get(i).copied().unwrap_or(true)).then_some((mode, l.wait))
                     }
                     _ => lock
-                        .filter(|l| !dry && (l.all || g.top.get(i).copied().unwrap_or(true)))
+                        .filter(|l| l.all || g.top.get(i).copied().unwrap_or(true))
                         .map(|l| (l.mode, l.wait)),
                 };
-                Bound::new(t, sp, l)
+                // Without a transaction nothing is read, so nothing is
+                // locked; the planner still hears of the lock, so a plan
+                // refused under it is refused when only described too.
+                Bound::new(t, sp, l.filter(|_| !dry)).locking(l.is_some())
             })
             .collect();
         let interrupt = lock
@@ -1122,7 +1125,10 @@ impl Engine {
             deadline: None,
             stop: None,
         };
-        Self::general_exec(g, spaces, None, &a, None)
+        // The locking clause too: a statement refused under it (hybrid
+        // search) is refused at PREPARE, not only at each EXECUTE.
+        let lock = g.lock.map(|l| lock_of(l, false));
+        Self::general_exec(g, spaces, None, &a, lock)
             .1
             .map(|ran| ran.columns)
     }

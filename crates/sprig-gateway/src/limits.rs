@@ -1188,6 +1188,21 @@ impl SessionExec for LimitedSession {
         req: Request,
         out: &mut dyn ResultSink,
     ) -> Result<ExecSummary> {
+        // Every walker after the parser recurses once per operator of a
+        // chain: a statement deeper than a worker's stack would abort the
+        // gateway, so it is refused here, before anything parses it.
+        if let Request::Query { sql, .. } | Request::Prepare { sql } = &req
+            && let Err(depth) = sprig_sql::depth::check(sql)
+        {
+            return Err(sprig_common::SprigError::standard(
+                1436,
+                *b"HY000",
+                format!(
+                    "Thread stack overrun: the statement's operators nest {depth} levels deep, more than {}; split long AND/OR chains (an IN list has no such limit)",
+                    sprig_sql::depth::MAX_CHAIN
+                ),
+            ));
+        }
         let _permit = if free_pass(&req) {
             None
         } else {

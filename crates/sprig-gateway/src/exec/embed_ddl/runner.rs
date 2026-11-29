@@ -39,9 +39,13 @@
 //!   VARBINARY(4n)) is switched in place once, before a round, on a table
 //!   of at most UPGRADE_MAX_ROWS rows: ALTER TABLE ... MODIFY c VECTOR(n)
 //!   as its declarer (the engine checks every row; a row whose bytes
-//!   aren't a vector is set to NULL with its hash first, and embedded
-//!   again); a larger table switches by the user's own MODIFY c VECTOR(n)
-//!   or at its next generation's cutover
+//!   aren't a vector is set to NULL with its hash first, if it still
+//!   holds the bytes read, and embedded again; when more than a tenth of
+//!   the values aren't vectors, none is changed and the column fails,
+//!   saying why); a larger table switches by the user's own MODIFY c
+//!   VECTOR(n) or at its next generation's cutover; a declarer row-level
+//!   security limits, or a local alias recorded with other dimensions
+//!   than the bundled model's, is never switched by the runner
 //! ```
 //!
 //! **Why a read sees at least the change it follows.** The change log is
@@ -121,6 +125,15 @@ const UPGRADE_MAX_ROWS: u64 = 50_000;
 const UPGRADE_RETRY: Duration = Duration::from_secs(30 * 60);
 /// Rows one page of the search for bytes that aren't a vector reads.
 const UPGRADE_PAGE: usize = 1_000;
+/// The share of a column's stored values, in tenths, above which the
+/// switch sets none of them to `NULL` (and the column fails, saying why):
+/// so many values that aren't vectors means something else is wrong (a
+/// model of other dimensions, say), and clearing them would throw every
+/// vector away.
+const CLEAR_MAX_TENTHS: u64 = 1;
+/// Literal bytes one `UPDATE` of the clear names at most (each row is
+/// matched by its key and the value it had when read).
+const CLEAR_STATEMENT_BYTES: usize = 256 << 10;
 
 fn notify() -> &'static Notify {
     static N: OnceLock<Notify> = OnceLock::new();
@@ -281,6 +294,23 @@ impl Table {
             .join(" OR ")
     }
 
+    /// `(k1 = a AND c = X'..') OR ...` for `rows` (a key and the bytes
+    /// column `column` held when read).
+    fn matching_value(&self, rows: &[(Vec<String>, Vec<u8>)], column: &str) -> String {
+        rows.iter()
+            .map(|(k, v)| {
+                let key = self.equal(k);
+                format!(
+                    "({} AND {} = {})",
+                    &key[1..key.len() - 1],
+                    quote(column),
+                    hex_lit(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    }
+
     fn equal(&self, k: &[String]) -> String {
         let parts: Vec<String> = self
             .key
@@ -430,6 +460,16 @@ struct Live {
     /// When the switch of a `VARBINARY(4n)` column to `VECTOR(n)` was last
     /// tried.
     upgrade_at: Option<Instant>,
+    /// Why the switch was refused without changing a row (too many values
+    /// that aren't vectors): the column is `failed` with it, and only a
+    /// new generation is worked on until the column no longer needs the
+    /// switch.
+    upgrade_refused: Option<String>,
+    /// What the last switch attempt that didn't happen logged, so a
+    /// column that waits (a large table, a declarer limited by row-level
+    /// security, a model of other dimensions) logs once, and again only
+    /// when that changes.
+    upgrade_said: Option<String>,
 }
 
 /// Vectors remembered per column at most ([`Live::wrote`]).
@@ -641,31 +681,30 @@ impl Runner {
         };
         live.missing_since = None;
         let cutting = c.pending.as_ref().is_some_and(|p| p.cutover);
-        if !cutting
+        let upgradable = !cutting
             && table
                 .def
                 .as_deref()
-                .is_some_and(|d| needs_upgrade(d, &c.column, c.model.dimensions))
+                .is_some_and(|d| needs_upgrade(d, &c.column, c.model.dimensions));
+        if !upgradable {
+            live.upgrade_refused = None;
+            live.upgrade_said = None;
+        }
+        if upgradable
             && live
                 .upgrade_at
                 .is_none_or(|at| at.elapsed() >= UPGRADE_RETRY)
         {
             live.upgrade_at = Some(Instant::now());
-            match Box::pin(self.upgrade(t, &c, &table)).await {
-                Ok(true) => {
-                    tracing::info!(tenant = %t, table = %table.name, column = %c.column, embedding = c.id, "embedded column switched to VECTOR({}) in place", c.model.dimensions);
-                }
-                Ok(false) => {
-                    tracing::info!(tenant = %t, table = %table.name, column = %c.column, embedding = c.id, "embedded column stays VARBINARY({}): more than {UPGRADE_MAX_ROWS} rows; ALTER TABLE ... MODIFY {} VECTOR({}) switches it", c.model.dimensions.saturating_mul(4), c.column, c.model.dimensions);
-                }
-                Err(e) => {
-                    if let Some(l) = self.live.get_mut(&key) {
-                        l.sessions.clear();
-                    }
-                    tracing::warn!(tenant = %t, table = %table.name, column = %c.column, error = %e, "embedded column not switched to VECTOR; tried again later");
-                }
-            }
+            Box::pin(self.try_upgrade(t, cat, &c, &table)).await;
         }
+        // A switch refused for its values: the column stays `failed`
+        // (only a new generation goes on) until it no longer needs one.
+        let current_waits = current_waits
+            || self
+                .live
+                .get(&key)
+                .is_some_and(|l| l.upgrade_refused.is_some());
         match Box::pin(self.round(t, cat, &c, &table, current_waits)).await {
             Ok(waiting) => waiting,
             Err(e) => {
@@ -683,6 +722,70 @@ impl Runner {
                     let _ = self.set_failed(t, c.id, &e.to_string()).await;
                 }
                 0
+            }
+        }
+    }
+
+    /// The switch of column `c` (still `VARBINARY(4n)`) to `VECTOR(n)`,
+    /// or why it waits, logged once per reason.
+    async fn try_upgrade(
+        &mut self,
+        t: TenantId,
+        cat: &TenantCatalog,
+        c: &EngineColumn,
+        table: &Table,
+    ) {
+        let key = (t.0, c.id);
+        let wait = if let Some(why) = c.model.local_mismatch() {
+            // Its vectors are the bundled model's, not of the declared
+            // length: a VECTOR column would refuse every one of them.
+            Some(format!(
+                "{why}; the column stays VARBINARY and isn't switched"
+            ))
+        } else if super::engine::bound_by_rls(cat, c.created_by, c.object_id) {
+            // The switch reads and may clear every row, past the
+            // declarer's policies: it waits for the user's own MODIFY
+            // or the next generation's cutover, as the round does.
+            Some(super::engine::rls_refused(&table.name).to_string())
+        } else {
+            None
+        };
+        if let Some(why) = wait {
+            if self.live.entry(key).or_default().upgrade_said.as_deref() != Some(why.as_str()) {
+                tracing::warn!(tenant = %t, table = %table.name, column = %c.column, embedding = c.id, reason = %why, "embedded column not switched to VECTOR");
+                self.live.entry(key).or_default().upgrade_said = Some(why);
+            }
+        } else {
+            match Box::pin(self.upgrade(t, c, table)).await {
+                Ok(Upgrade::Switched) => {
+                    tracing::info!(tenant = %t, table = %table.name, column = %c.column, embedding = c.id, "embedded column switched to VECTOR({}) in place", c.model.dimensions);
+                    if let Some(l) = self.live.get_mut(&key) {
+                        l.upgrade_refused = None;
+                        l.upgrade_said = None;
+                    }
+                }
+                Ok(Upgrade::TooLarge) => {
+                    let said = format!("more than {UPGRADE_MAX_ROWS} rows");
+                    if let Some(l) = self.live.get_mut(&key)
+                        && l.upgrade_said.as_deref() != Some(said.as_str())
+                    {
+                        l.upgrade_said = Some(said);
+                        tracing::info!(tenant = %t, table = %table.name, column = %c.column, embedding = c.id, "embedded column stays VARBINARY({}): more than {UPGRADE_MAX_ROWS} rows; ALTER TABLE ... MODIFY {} VECTOR({}) switches it", c.model.dimensions.saturating_mul(4), c.column, c.model.dimensions);
+                    }
+                }
+                Ok(Upgrade::Refused(why)) => {
+                    tracing::warn!(tenant = %t, table = %table.name, column = %c.column, embedding = c.id, reason = %why, "embedded column not switched to VECTOR; no row changed");
+                    let _ = self.set_failed(t, c.id, &why).await;
+                    if let Some(l) = self.live.get_mut(&key) {
+                        l.upgrade_refused = Some(why);
+                    }
+                }
+                Err(e) => {
+                    if let Some(l) = self.live.get_mut(&key) {
+                        l.sessions.clear();
+                    }
+                    tracing::warn!(tenant = %t, table = %table.name, column = %c.column, error = %e, "embedded column not switched to VECTOR; tried again later");
+                }
             }
         }
     }
@@ -772,14 +875,49 @@ impl Runner {
     }
 
     /// Switches column `c`, stored as `VARBINARY(4n)`, to `VECTOR(n)` in
-    /// place (`false`: the table has more than [`UPGRADE_MAX_ROWS`] rows).
-    /// The engine checks every row (1292 in strict mode): a row whose bytes
-    /// aren't a vector of `n` values gets `NULL` and no hash, so the runner
-    /// embeds it again, and the switch runs once more.
-    async fn upgrade(&mut self, t: TenantId, c: &EngineColumn, table: &Table) -> Result<bool> {
+    /// place, on a table of at most [`UPGRADE_MAX_ROWS`] rows. The engine
+    /// checks every row (1292 in strict mode): a row whose bytes aren't a
+    /// vector of `n` values gets `NULL` and no hash, so the runner embeds
+    /// it again, and the switch runs once more; unless more than a tenth
+    /// of the stored values aren't vectors, when no row is changed and the
+    /// switch is refused ([`Upgrade::Refused`]).
+    async fn upgrade(&mut self, t: TenantId, c: &EngineColumn, table: &Table) -> Result<Upgrade> {
         let key = (t.0, c.id);
         let user = c.created_by;
         self.session(t, key, user, table).await?;
+        if self.rows_over(key, user, table).await? {
+            return Ok(Upgrade::TooLarge);
+        }
+        let sql = format!(
+            "ALTER TABLE {} {}",
+            table.qualified(),
+            super::engine::retype_spec(&c.column, c.model.dimensions)
+        );
+        match self.exec(key, user, &sql).await {
+            Ok(_) => Ok(Upgrade::Switched),
+            Err(e) if e.protocol().mysql_errno == 1292 => {
+                let (checked, bad) = Box::pin(self.bad_vectors(key, table, c, false)).await?;
+                if clear_refused(checked, bad) {
+                    return Ok(Upgrade::Refused(format!(
+                        "{} of the {checked} stored values of {} aren't vectors of {} values, so it wasn't switched to VECTOR({}) and none was set to NULL; fix or clear those values (UPDATE {} SET {} = NULL ...), or declare the column again with MODIFY COLUMN ... GENERATED BY EMBEDDING (a new generation, filled beside it), then the runner tries again within 30 minutes",
+                        bad, c.column, c.model.dimensions, c.model.dimensions, table.name, c.column
+                    )));
+                }
+                let (_, cleared) = Box::pin(self.bad_vectors(key, table, c, true)).await?;
+                tracing::info!(tenant = %t, table = %table.name, column = %c.column, cleared, "embedded column: rows whose bytes weren't a vector set to NULL, to be embedded again");
+                // The clear took a while: the table may have grown past the
+                // switch's size meanwhile.
+                if self.rows_over(key, user, table).await? {
+                    return Ok(Upgrade::TooLarge);
+                }
+                self.exec(key, user, &sql).await.map(|_| Upgrade::Switched)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `table` has more than [`UPGRADE_MAX_ROWS`] rows.
+    async fn rows_over(&mut self, key: (u64, u64), user: u32, table: &Table) -> Result<bool> {
         let rows = self
             .query(
                 key,
@@ -795,43 +933,32 @@ impl Runner {
             .first()
             .and_then(|r| r.first().cloned().flatten())
             .and_then(|b| String::from_utf8_lossy(&b).parse().ok())
-            .unwrap_or(u64::MAX);
-        if have > UPGRADE_MAX_ROWS {
-            return Ok(false);
-        }
-        let sql = format!(
-            "ALTER TABLE {} {}",
-            table.qualified(),
-            super::engine::retype_spec(&c.column, c.model.dimensions)
-        );
-        match self.exec(key, user, &sql).await {
-            Ok(_) => Ok(true),
-            Err(e) if e.protocol().mysql_errno == 1292 => {
-                let cleared = Box::pin(self.clear_bad_vectors(key, table, c)).await?;
-                tracing::info!(tenant = %t, table = %table.name, column = %c.column, cleared, "embedded column: rows whose bytes weren't a vector set to NULL, to be embedded again");
-                self.exec(key, user, &sql).await.map(|_| true)
-            }
-            Err(e) => Err(e),
-        }
+            .ok_or_else(|| SprigError::internal("the table's row count wasn't a number"))?;
+        Ok(have > UPGRADE_MAX_ROWS)
     }
 
-    /// Sets to `NULL`, with no hash, every value of column `c` that a
-    /// `VECTOR(n)` column wouldn't take (another length, a value that
-    /// isn't finite): the runner's write, so no change event, trigger or
-    /// timestamp. The number of rows.
-    async fn clear_bad_vectors(
+    /// The values of column `c` that a `VECTOR(n)` column wouldn't take
+    /// (another length, a value that isn't finite), read in key order:
+    /// `(stored values read, values that aren't vectors)`. With `clear`,
+    /// each such value is set to `NULL` with its hash (no hash, so the
+    /// runner embeds the row again) as the column's declarer, in the
+    /// runner's write (no change event, trigger or timestamp), and only if
+    /// the row still holds the bytes read: a value written meanwhile is
+    /// left alone. The second number is then the rows cleared.
+    async fn bad_vectors(
         &mut self,
         key: (u64, u64),
         table: &Table,
         c: &EngineColumn,
-    ) -> Result<u64> {
+        clear: bool,
+    ) -> Result<(u64, u64)> {
         let user = c.created_by;
         let dims = c.model.dimensions;
         let vec = quote(&c.column);
         let hash = embedcol::hash_column(&c.column, None);
         let n = table.key.len();
         let mut after: Option<Vec<String>> = None;
-        let mut cleared = 0u64;
+        let (mut checked, mut bad_or_cleared) = (0u64, 0u64);
         loop {
             let mut cond = format!("{vec} IS NOT NULL");
             if let Some(a) = &after {
@@ -850,32 +977,34 @@ impl Runner {
                 )
                 .await?;
             let full = rows.len() == UPGRADE_PAGE;
-            let mut bad: Vec<Vec<String>> = Vec::new();
+            let mut bad: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
             for r in &rows {
                 let Some(k) = table.literals(&r[..n.min(r.len())]) else {
                     continue;
                 };
-                let ok = r
-                    .get(n)
-                    .and_then(Option::as_deref)
-                    .is_some_and(|b| sprig_exec::vector::valid_vector(b, dims));
-                if !ok {
-                    bad.push(k.clone());
+                checked += 1;
+                let v = r.get(n).and_then(Option::as_deref);
+                if let Some(b) = v.filter(|b| !sprig_exec::vector::valid_vector(b, dims)) {
+                    bad.push((k.clone(), b.to_vec()));
                 }
                 after = Some(k);
             }
-            for chunk in bad.chunks(64) {
-                let sql = format!(
-                    "UPDATE {} SET {vec} = NULL, {} = NULL WHERE {}",
-                    table.qualified(),
-                    quote(&hash),
-                    table.matching(chunk)
-                );
-                let cols = vec![c.column.clone(), hash.clone()];
-                cleared += super::write::scope(cols, self.exec(key, user, &sql)).await?;
+            if clear {
+                for chunk in clear_chunks(&bad) {
+                    let sql = format!(
+                        "UPDATE {} SET {vec} = NULL, {} = NULL WHERE {}",
+                        table.qualified(),
+                        quote(&hash),
+                        table.matching_value(chunk, &c.column)
+                    );
+                    let cols = vec![c.column.clone(), hash.clone()];
+                    bad_or_cleared += super::write::scope(cols, self.exec(key, user, &sql)).await?;
+                }
+            } else {
+                bad_or_cleared += u64::try_from(bad.len()).unwrap_or(u64::MAX);
             }
             if !full {
-                return Ok(cleared);
+                return Ok((checked, bad_or_cleared));
             }
         }
     }
@@ -1113,8 +1242,29 @@ impl Runner {
         // already, so the current generation's columns may be the new one's;
         // only the new generation's part runs (it finishes the cutover).
         let cutting = c.pending.as_ref().is_some_and(|p| p.cutover);
+        // A local alias recorded with other dimensions than the bundled
+        // model's (declared before aliases were checked): a `VECTOR(n)`
+        // column refuses every vector the runner makes, so it fails saying
+        // why; a `VARBINARY` one keeps being filled as before, and says why
+        // it isn't switched.
+        let mismatch = c.model.local_mismatch();
+        let is_vector = table.def.as_deref().is_some_and(|d| {
+            d.columns
+                .iter()
+                .any(|x| x.name.eq_ignore_ascii_case(&c.column) && x.vector.is_some())
+        });
+        let note = mismatch
+            .as_ref()
+            .filter(|_| !is_vector)
+            .map(|why| format!("{why}; the column stays VARBINARY and isn't switched to VECTOR: declare it again with MODIFY COLUMN ... USING MODEL '{}' (a new generation)", embedding::LOCAL_ALIAS));
         let current: Option<Result<CurrentOut>> = if current_waits || cutting {
             None
+        } else if let Some(why) = mismatch.as_ref().filter(|_| is_vector) {
+            Some(Err(failed(format!(
+                "embedded column {}: {why}; declare it again with MODIFY COLUMN ... USING MODEL '{}' (a new generation)",
+                c.column,
+                embedding::LOCAL_ALIAS
+            ))))
         } else if super::engine::bound_by_rls(cat, c.created_by, c.object_id) {
             Some(Err(super::engine::rls_refused(&table.name)))
         } else {
@@ -1194,6 +1344,7 @@ impl Runner {
                         || o.filled.failures > 0
                         || c.state == State::Failed
                         || (o.backfilled && c.state != State::Ready)
+                        || (o.filled.error.is_none() && c.last_error != note)
                 }
                 Some(Err(_)) => true,
                 None => false,
@@ -1242,12 +1393,13 @@ impl Runner {
                         State::Backfilling
                     };
                     // The last row's error, or none once a round passes over
-                    // no row.
+                    // no row (but why the column isn't switched, if so).
                     row.last_error = o
                         .filled
                         .error
                         .as_ref()
-                        .map(|e| e.chars().take(1000).collect());
+                        .map(|e| e.chars().take(1000).collect())
+                        .or_else(|| note.clone());
                 }
                 Some(Err(e)) => {
                     tracing::warn!(tenant = %t, column = %c.column, error = %e, "embedded column failed; its new generation goes on");
@@ -1456,6 +1608,17 @@ impl Runner {
         if super::engine::bound_by_rls(cat, p.created_by, c.object_id) {
             return Err(super::engine::rls_refused(&table.name));
         }
+        // A local alias recorded with other dimensions: its shadow, and the
+        // column after its cutover, would refuse the bundled model's
+        // vectors.
+        if let Some(why) = p.model.local_mismatch() {
+            return Err(failed(format!(
+                "the new generation {} of {}: {why}; declare it again with a local alias of {} dimensions",
+                p.generation,
+                c.column,
+                embedding::LOCAL_DIMENSIONS
+            )));
+        }
         // Its shadow columns, in the latest catalog when this one lacks them.
         let mut def = table.def.clone();
         if !def
@@ -1598,7 +1761,7 @@ impl Runner {
         };
         let handled = keys.len();
         if ready {
-            let row = Box::pin(self.cutover(t, c, p, table, &def, &target)).await?;
+            let row = Box::pin(self.cutover(t, c, p, table, &target)).await?;
             return Ok(PendingOut {
                 backfilled,
                 backfill_after,
@@ -1619,30 +1782,31 @@ impl Runner {
     /// The engine's definition of table `object` in the tenant's latest
     /// catalog.
     async fn latest_def(&mut self, t: TenantId, object: u64) -> Option<Arc<TableDef>> {
-        let cat = self
-            .svc
-            .cache
-            .get(t, sprig_catalog::Freshness::Latest)
-            .await
-            .ok()?;
-        table_by_object(&cat, object)
+        latest_def_in(&self.svc, t, object).await
     }
 
     /// Generation `p`'s cutover: marked in the record (under its lock, so a
     /// `MODIFY` meanwhile is refused), the `ALTER TABLE` that renames the
     /// shadow into place, then the record. `None` when the record no
-    /// longer has `p` (a `MODIFY` won the lock).
+    /// longer has `p` (a `MODIFY` won the lock), or the table's latest
+    /// definition doesn't have its shadow.
+    ///
+    /// The statement is made from the table's latest definition, read
+    /// under the record's lock right before the mark commits, not from the
+    /// catalog the round began with: a `CREATE VECTOR INDEX` or `DROP
+    /// INDEX` on the column while the generation was checked is kept as
+    /// the user left it (the `ALTER` drops the old column with whatever
+    /// index it has, and declares again only the ones it names).
     async fn cutover(
         &mut self,
         t: TenantId,
         c: &EngineColumn,
         p: &EngineGeneration,
         table: &Table,
-        def: &TableDef,
         target: &Target,
     ) -> Result<Option<EngineColumn>> {
         let key = (t.0, c.id);
-        {
+        let sql = {
             let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
             let Some(mut row) = EngineColumns.get_for_update(&mut *tx, c.id).await? else {
                 tx.rollback().await?;
@@ -1657,31 +1821,18 @@ impl Runner {
                     return Ok(None);
                 }
             }
+            let svc = Arc::clone(&self.svc);
+            let latest = latest_def_in(&svc, t, c.object_id)
+                .await
+                .filter(|d| generation::has_shadow(d, &c.column, p));
+            let Some(def) = latest else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
             EngineColumns.put(&mut *tx, &row).await?;
             tx.commit().await?;
-        }
-        // The vector keeps its place: after the column before it.
-        let dropped = [
-            c.column.clone(),
-            embedcol::hash_column(&c.column, None),
-            embedcol::src_column(&c.column, None),
-        ];
-        let at = def
-            .columns
-            .iter()
-            .position(|x| x.name.eq_ignore_ascii_case(&c.column));
-        let after = at.and_then(|i| {
-            def.columns[..i]
-                .iter()
-                .rev()
-                .map(|x| x.name.clone())
-                .find(|n| !dropped.iter().any(|d| d.eq_ignore_ascii_case(n)))
-        });
-        // A vector index on the column goes with the dropped column: the
-        // same statement declares it again on the new one.
-        let keys = generation::vector_key_adds(def, &c.column);
-        let sql =
-            generation::cutover_sql(&table.qualified(), &c.column, p, after.as_deref(), &keys);
+            cutover_statement(&def, &table.qualified(), &c.column, p)
+        };
         let ran = self.exec(key, target.user, &sql).await;
         match ran {
             Ok(_) => {}
@@ -1994,6 +2145,84 @@ impl Runner {
     }
 }
 
+/// The engine's definition of table `object` in tenant `t`'s latest
+/// catalog.
+async fn latest_def_in(svc: &TenantServices, t: TenantId, object: u64) -> Option<Arc<TableDef>> {
+    let cat = svc
+        .cache
+        .get(t, sprig_catalog::Freshness::Latest)
+        .await
+        .ok()?;
+    table_by_object(&cat, object)
+}
+
+/// The cutover `ALTER TABLE` of generation `p` of `column` on `table`
+/// (qualified), from the table's definition `def`: the vector keeps its
+/// place (after the column before it, past the hidden ones the statement
+/// drops), and the vector indexes `def` has on the column are declared
+/// again.
+fn cutover_statement(def: &TableDef, table: &str, column: &str, p: &EngineGeneration) -> String {
+    let dropped = [
+        column.to_owned(),
+        embedcol::hash_column(column, None),
+        embedcol::src_column(column, None),
+    ];
+    let at = def
+        .columns
+        .iter()
+        .position(|x| x.name.eq_ignore_ascii_case(column));
+    let after = at.and_then(|i| {
+        def.columns[..i]
+            .iter()
+            .rev()
+            .map(|x| x.name.clone())
+            .find(|n| !dropped.iter().any(|d| d.eq_ignore_ascii_case(n)))
+    });
+    // A vector index on the column goes with the dropped column: the same
+    // statement declares it again on the new one.
+    let keys = generation::vector_key_adds(def, column);
+    generation::cutover_sql(table, column, p, after.as_deref(), &keys)
+}
+
+/// What a switch of a `VARBINARY(4n)` column to `VECTOR(n)` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Upgrade {
+    /// The column is `VECTOR(n)` now.
+    Switched,
+    /// The table has more than [`UPGRADE_MAX_ROWS`] rows: it waits for
+    /// its user's `MODIFY` or its next generation's cutover.
+    TooLarge,
+    /// Too many of its values aren't vectors; none was changed.
+    Refused(String),
+}
+
+/// Whether `bad` values that aren't vectors, of `checked` stored values,
+/// are too many to set to `NULL` by the switch itself: more than
+/// [`CLEAR_MAX_TENTHS`] tenths of them (so always when every one is bad).
+fn clear_refused(checked: u64, bad: u64) -> bool {
+    bad > 0 && bad.saturating_mul(10) > checked.saturating_mul(CLEAR_MAX_TENTHS)
+}
+
+/// `rows` (a key and its bytes) in groups whose literals stay near
+/// [`CLEAR_STATEMENT_BYTES`], 64 rows at most.
+fn clear_chunks(rows: &[(Vec<String>, Vec<u8>)]) -> Vec<&[(Vec<String>, Vec<u8>)]> {
+    let mut out = Vec::new();
+    let (mut from, mut bytes) = (0, 0usize);
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let size = v.len() * 2 + k.iter().map(String::len).sum::<usize>();
+        if i > from && (i - from >= 64 || bytes + size > CLEAR_STATEMENT_BYTES) {
+            out.push(&rows[from..i]);
+            from = i;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if from < rows.len() {
+        out.push(&rows[from..]);
+    }
+    out
+}
+
 /// Whether embedded column `column` (of `dims` dimensions) of `def` is
 /// still stored as `VARBINARY(4n)` (declared before the `VECTOR` type
 /// existed): the runner switches it to `VECTOR(n)`.
@@ -2152,6 +2381,147 @@ mod tests {
         assert!(!needs_upgrade(&def("blob"), "emb", 384));
         assert!(!needs_upgrade(&def("varbinary(1536)"), "other", 384));
         assert!(!needs_upgrade(&def("varbinary(0)"), "emb", 0));
+    }
+
+    #[test]
+    fn the_switch_clears_a_few_bad_values_but_never_most() {
+        // At most a tenth of the stored values: cleared and embedded again.
+        assert!(!clear_refused(1000, 0));
+        assert!(!clear_refused(1000, 50));
+        assert!(!clear_refused(1000, 100));
+        assert!(!clear_refused(0, 0));
+        // More, or every one (a model of other dimensions, say): none.
+        assert!(clear_refused(1000, 101));
+        assert!(clear_refused(1000, 1000));
+        assert!(clear_refused(3, 3));
+        assert!(clear_refused(9, 1));
+    }
+
+    #[test]
+    fn the_clear_matches_the_bytes_it_read() {
+        let tb = t(&[("id", KeyKind::Number)]);
+        let rows = vec![
+            (vec!["7".to_owned()], vec![1, 2, 3]),
+            (vec!["8".to_owned()], vec![0xFF]),
+        ];
+        assert_eq!(
+            tb.matching_value(&rows, "emb"),
+            "(`id` = 7 AND `emb` = X'010203') OR (`id` = 8 AND `emb` = X'FF')"
+        );
+        let two = t(&[("a", KeyKind::Number), ("b", KeyKind::Number)]);
+        assert_eq!(
+            two.matching_value(&[(vec!["1".into(), "2".into()], vec![9])], "v"),
+            "(`a` = 1 AND `b` = 2 AND `v` = X'09')"
+        );
+        // Statements stay near their size: 64 rows, or about 256 KiB of
+        // literals, at most.
+        let small: Vec<(Vec<String>, Vec<u8>)> = (0..130)
+            .map(|i| (vec![i.to_string()], vec![0; 16]))
+            .collect();
+        let c = clear_chunks(&small);
+        assert_eq!(c.iter().map(|x| x.len()).collect::<Vec<_>>(), [64, 64, 2]);
+        let big: Vec<(Vec<String>, Vec<u8>)> = (0..10)
+            .map(|i| (vec![i.to_string()], vec![0; 60_000]))
+            .collect();
+        let c = clear_chunks(&big);
+        assert_eq!(c.iter().map(|x| x.len()).sum::<usize>(), 10);
+        assert!(
+            c.iter().all(|x| x.len() <= 2),
+            "{:?}",
+            c.iter().map(|x| x.len()).collect::<Vec<_>>()
+        );
+        assert!(clear_chunks(&[]).is_empty());
+    }
+
+    /// The engine's definition after `create` and each of `alters`.
+    fn engine_def(create: &str, alters: &[&str]) -> Arc<TableDef> {
+        use crate::engine::define::{self, Created, Ctx};
+        let cx = Ctx {
+            mysql: false,
+            db_cs: ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()),
+        };
+        let Created::Def(mut d) = define::create(create, &cx).unwrap() else {
+            panic!("not a definition");
+        };
+        for a in alters {
+            *d = define::alter(&d, a, &cx).unwrap_or_else(|e| panic!("{a}: {e}"));
+        }
+        crate::engine::table::parse(
+            sprig_common::ids::ObjectId(3),
+            1,
+            DbId(1),
+            &define::render(&d),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_cutover_keeps_the_index_the_user_left() {
+        use sprig_ai::embedding::ModelRef;
+        let p = EngineGeneration {
+            generation: 2,
+            source: "body".into(),
+            new_source: false,
+            model: ModelRef::local(),
+            alias: embedding::LOCAL_ALIAS.into(),
+            max_input_tokens: None,
+            created_by: 3,
+            since_ms: 1,
+            state: State::Backfilling,
+            backfilled: true,
+            backfill_after: None,
+            rows_embedded: 0,
+            rows_failed: 0,
+            last_error: None,
+            cutover: false,
+        };
+        let create = "CREATE TABLE t (id INT PRIMARY KEY, body TEXT, \
+             emb VECTOR(384) NULL DEFAULT NULL, \
+             `_sprig_emb_emb_src` MEDIUMTEXT GENERATED ALWAYS AS (body) VIRTUAL INVISIBLE, \
+             `_sprig_emb_emb_hash` BINARY(16) NULL DEFAULT NULL INVISIBLE)";
+        let shadow = format!(
+            "ALTER TABLE t {}",
+            super::generation::shadow_adds("emb", &p).join(", ")
+        );
+        let index = "ALTER TABLE t ADD VECTOR INDEX v (emb) DISTANCE=cosine";
+        let vectors = |d: &TableDef| -> Vec<String> {
+            d.vectors
+                .iter()
+                .map(|k| format!("{}:{}", k.name, d.columns[k.col].name))
+                .collect()
+        };
+        // The round began without an index; the user created one while
+        // the generation was checked. The latest definition keeps it.
+        let began = engine_def(create, &[&shadow]);
+        let latest = engine_def(create, &[&shadow, index]);
+        let cut = cutover_statement(&latest, "t", "emb", &p);
+        let after = engine_def(create, &[&shadow, index, &cut]);
+        assert_eq!(vectors(&after), ["v:emb"], "{cut}");
+        assert!(after.column("_sprig_emb_emb_g2").is_none());
+        // (The definition the round began with would have lost it.)
+        let stale = cutover_statement(&began, "t", "emb", &p);
+        assert!(vectors(&engine_def(create, &[&shadow, index, &stale])).is_empty());
+        // The mirror: the round saw the index, the user dropped it. It
+        // stays dropped.
+        let dropped = engine_def(create, &[index, &shadow, "ALTER TABLE t DROP INDEX v"]);
+        let cut = cutover_statement(&dropped, "t", "emb", &p);
+        assert!(!cut.contains("VECTOR INDEX"), "{cut}");
+        let after = engine_def(
+            create,
+            &[index, &shadow, "ALTER TABLE t DROP INDEX v", &cut],
+        );
+        assert!(vectors(&after).is_empty());
+        let stale = cutover_statement(&engine_def(create, &[index, &shadow]), "t", "emb", &p);
+        assert_eq!(
+            vectors(&engine_def(
+                create,
+                &[index, &shadow, "ALTER TABLE t DROP INDEX v", &stale]
+            )),
+            ["v:emb"]
+        );
+        // The vector keeps its place.
+        let at = after.column("emb").unwrap();
+        assert_eq!(after.columns[at - 1].name, "body");
     }
 
     #[test]

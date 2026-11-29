@@ -138,6 +138,7 @@ fn user_in(cmd: &Document) -> Option<String> {
 }
 
 fn doc_of(raw: &RawDocumentBuf) -> Option<Document> {
+    super::conn::depth_ok(raw).ok()?;
     raw.to_document().ok()
 }
 

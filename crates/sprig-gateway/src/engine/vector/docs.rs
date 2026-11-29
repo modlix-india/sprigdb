@@ -36,6 +36,7 @@ use sprig_doc::docstore::layout::{CATALOG, MAX_COLLECTION};
 use sprig_doc::docstore::vector::{GraphCatalog, GraphSpec, GraphState, VectorHost};
 
 use sprig_vector::hnsw::Graph;
+use sprig_vector::store::Store;
 
 use super::{
     FRESH_WAIT, Layout, Manager, Metric, Phase, Result, TableIdx, VecDef, VecIndex, is_paged_out,
@@ -232,7 +233,7 @@ impl Manager {
             Some(g) => {
                 let dir = want.dir(&self.root);
                 write_def(&dir, &want)?;
-                self.seeded(want, dir, Some(layout), g)
+                self.seeded(want, dir, Some(layout), Store::Mem(Box::new(g)))
             }
             None => self.create(want, layout),
         });
@@ -363,11 +364,10 @@ pub(crate) fn spawn_sweep(store: &Arc<DocStore>) {
     }));
 }
 
-/// The node's vector graphs. The apply-time indexes start with the SQL
-/// backend, which a node serving only MongoDB clients may not have opened
-/// yet: open it first.
+/// The node's vector graphs (the apply-time indexes start with the node's
+/// engine, whichever protocol opens it first: SE937).
 fn graphs() -> Option<&'static Arc<Manager>> {
-    let _ = crate::engine::engine();
+    let _ = crate::node_engine::engine();
     manager()
 }
 
@@ -424,13 +424,9 @@ impl VectorHost for DocGraphs {
             tracing::debug!(tenant, object, error = %e, "vector graph behind; the search is exact");
             return None;
         }
-        Some(
-            ix.kind
-                .search(q, want, ef.max(want))
-                .into_iter()
-                .map(|(k, _)| k.to_vec())
-                .collect(),
-        )
+        // `None`: the disk form couldn't be read; the search is exact.
+        let found = ix.kind.search(q, want, ef.max(want))?;
+        Some(found.into_iter().map(|(k, _)| k.to_vec()).collect())
     }
 
     fn state(&self, tenant: u64, object: u32, g: &GraphSpec) -> GraphState {

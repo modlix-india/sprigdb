@@ -150,6 +150,34 @@ pub fn with_id(d: Document) -> Document {
     }
 }
 
+/// Most levels of documents and arrays a stored document may nest, as
+/// MongoDB's `maxBSONDepth`. Inserts are checked as they arrive; updates
+/// (a pipeline's `$set: {a: {x: "$a"}}` adds a level each time) are checked
+/// here, so reading a stored document never recurses deeper.
+pub const MAX_DOC_DEPTH: usize = 200;
+
+/// Checks `d`'s nesting without recursion.
+fn depth_ok(d: &Document) -> Result<(), MongoError> {
+    let mut stack: Vec<(&Bson, usize)> = d.values().map(|v| (v, 1)).collect();
+    while let Some((v, depth)) = stack.pop() {
+        let (Bson::Document(_) | Bson::Array(_)) = v else {
+            continue;
+        };
+        if depth >= MAX_DOC_DEPTH {
+            return Err(MongoError::new(
+                code::BAD_VALUE,
+                format!("document is nested deeper than {MAX_DOC_DEPTH} levels"),
+            ));
+        }
+        match v {
+            Bson::Document(x) => stack.extend(x.values().map(|v| (v, depth + 1))),
+            Bson::Array(x) => stack.extend(x.iter().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The `_id` key of a document about to be stored, after MongoDB's checks.
 ///
 /// # Errors
@@ -169,6 +197,7 @@ fn checked(d: &Document) -> Result<(Vec<u8>, Vec<u8>), MongoError> {
         ));
     }
     let idk = crate::json::id_key(id)?;
+    depth_ok(d)?;
     let bytes = bson::to_vec(d).map_err(|e| MongoError::new(code::BAD_VALUE, e.to_string()))?;
     if bytes.len() > MAX_DOC {
         return Err(MongoError::new(
@@ -537,5 +566,34 @@ impl DocStore {
             }
         }
         Ok(gone)
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use bson::{Bson, Document, doc};
+
+    use super::{MAX_DOC_DEPTH, depth_ok};
+
+    fn nested(n: usize) -> Document {
+        let mut d = doc! {"leaf": 1};
+        for _ in 0..n {
+            d = doc! {"a": d};
+        }
+        d
+    }
+
+    /// A stored document nests at most 200 levels, however it got there.
+    #[test]
+    fn stored_documents_are_at_most_200_deep() {
+        assert!(depth_ok(&nested(MAX_DOC_DEPTH - 1)).is_ok());
+        let e = depth_ok(&nested(MAX_DOC_DEPTH + 5)).unwrap_err();
+        assert!(
+            e.message.contains("nested deeper than 200"),
+            "{}",
+            e.message
+        );
+        let arrays = (0..300).fold(Bson::Int32(1), |a, _| Bson::Array(vec![a]));
+        assert!(depth_ok(&doc! {"x": arrays}).is_err());
     }
 }

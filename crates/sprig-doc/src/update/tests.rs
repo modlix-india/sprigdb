@@ -256,3 +256,15 @@ fn pull_with_a_logical_query_on_the_elements() {
     let r = up(d, doc! {"$pull": {"v": {"$gte": 5}}}).unwrap();
     assert_eq!(r.get_array("v").unwrap(), &vec![Bson::Int32(1)]);
 }
+
+/// A dotted path has at most 200 parts: setting one recurses per part.
+#[test]
+fn long_dotted_paths_are_refused() {
+    let ok = vec!["a"; MAX_PATH_PARTS].join(".");
+    assert!(up(doc! {}, doc! {"$set": {ok.as_str(): 1}}).is_ok());
+    for n in [MAX_PATH_PARTS + 1, 1_000_000] {
+        let deep = vec!["a"; n].join(".");
+        let e = up(doc! {}, doc! {"$set": {deep.as_str(): 1}}).unwrap_err();
+        assert!(e.message.contains("FieldPath is too long"), "{}", e.message);
+    }
+}

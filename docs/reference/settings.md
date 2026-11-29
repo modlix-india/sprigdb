@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-719 settings in 60 groups.
+720 settings in 61 groups.
 
 ## `advisor`
 
@@ -55,7 +55,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `ai.embedding.batch_rows` | int | `64` | global (operator only) | 1 to 1024 | live | Inputs the embedding worker sends to the model at once |
 | `ai.embedding.max_input_bytes` | int | `65536` | global (operator only) | 256 to 16777216 | live | A source value longer than this is cut to this many bytes before it is embedded |
 | `ai.embedding.rows_per_s` | int | `2000` | tenant, global | 1 to 1000000 | live | Rows one embedded column embeds per second at most, changes and backfill together |
-| `ai.embedding_models` | text | `{"local:bge-small":{"provider":"local","model":"BAAI/bge-small-en-v1.5","dimensions":384}}` | global (operator only) | - | live | Embedding model aliases offered to tenants, a JSON object: alias to {provider, model, dimensions}; provider local is the bundled model |
+| `ai.embedding_models` | text | `{"local:bge-small":{"provider":"local","model":"BAAI/bge-small-en-v1.5","dimensions":384}}` | global (operator only) | - | live | Embedding model aliases offered to tenants, a JSON object: alias to {provider, model, dimensions}; provider local is the bundled model, so a local alias needs dimensions 384 |
 | `ai.enabled` | bool | `false` | tenant, global | - | live | Turn on the tenant's AI assistants. Off until a provider is configured and a tenant admin turns it on |
 | `ai.functions.cache_days` | int | `30` | tenant, global | 0 to 3650 | live | Days an AI function's answer from a provider is reused for the same function, model, arguments and input; 0 turns the cache off |
 | `ai.functions.cache_max_entries` | int | `100000` | tenant, global (operator only) | 0 to 100000000 | live | Answers the tenant's AI function cache keeps; past it the least recently used go first |
@@ -396,6 +396,12 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `docs.pack_mismatch` | text | `auto` | dc, global (operator only) | auto, refuse, serve | live | What a node (and the controller's docs readers) does with a docs pack that isn't the one compiled into its binary (docs/pack.sha256 at build time; the same pages and model built elsewhere count as that pack): refuse (docs search answers from elsewhere or 39989), serve (with the docs.pack.unverified warning and sprig_docs_pack_verified 0), or auto: refuse in a release-profile build, serve in any other |
 | `docs.pack_path` | text | `` | dc, global (operator only) | - | live | The docs pack each node reads (and a controller with MariaDB clusters loads); empty: sprig-docs-<version>.pack next to the sprigdb binary |
 | `docs.search_limit` | int | `8` | dc, global (operator only) | 1 to 50 | live | Hits a docs search returns when the request gives no limit (at most 50 either way) |
+
+## `engine`
+
+| Key | Type | Default | Scopes | Bounds | Applies | Description |
+|---|---|---|---|---|---|---|
+| `engine.commit_batching` | bool | `true` | dc, global (operator only) | - | live | Single-unit commits wait in their unit's queue and one committer commits a batch of them under one latch hold, in order (off: each commit takes the latch itself) |
 
 ## `failover`
 

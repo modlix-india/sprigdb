@@ -266,6 +266,14 @@ fn raft_engine_syncs_beside_writes_keep_what_came_before_them() {
                     s.write_unsynced(&[&b], true).unwrap();
                     written.store(i, Ordering::Release);
                 }
+                // The 300 unsynced writes can all finish before a sync
+                // thread first runs (a busy machine): wait until a sync
+                // has covered some of them, or the run checks nothing
+                // ("no sync covered anything", 2 of ~17 runs on the build
+                // VM, p4-fix).
+                while durable.load(Ordering::Acquire) == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 done.store(true, Ordering::Release);
             });
             sim.power_cut();

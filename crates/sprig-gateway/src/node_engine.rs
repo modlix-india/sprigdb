@@ -1112,6 +1112,12 @@ pub fn engine() -> Result<Engine> {
                     tracing::info!(dir = %dir, replicated = raft.is_some(), "storage engine open");
                     crate::changelog::open_on(&e);
                     crate::backup::open_on(&e);
+                    // The apply-time indexes (full text, vectors, retrieval's
+                    // graphs) follow every apply from the engine's first
+                    // use, whichever protocol uses it first: a node serving
+                    // only MongoDB, Redis or Kafka had none until something
+                    // opened the SQL backend (SE937).
+                    crate::engine::fulltext::start(&e);
                     Ok(e)
                 }
                 Err(e) => {
@@ -1473,7 +1479,9 @@ pub const UNITS_PATH: &str = "/admin/v1/engine/units";
 /// The units this node holds a replica of, with their membership and
 /// leader as this node knows them: `{"node": id, "placed": bool,
 /// "units": [{"unit", "home", "voters", "learners", "leader", "leading", "term",
-/// "committed", "applied"}]}`. On a one-node engine, `{"node": null}`.
+/// "committed", "applied"}], "stats": {"role_changes", "late_ticks",
+/// "max_turn_ms", "turns", "syncs"}}` (the driver's counters since start).
+/// On a one-node engine, `{"node": null}`.
 #[must_use]
 pub fn units_report() -> serde_json::Value {
     let Some(raft) = RAFT.get() else {
@@ -1502,7 +1510,20 @@ pub fn units_report() -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({"node": node.id(), "placed": raft.placed, "units": units})
+    // The driver's health (SE980's measurements: elections under load).
+    let st = node.stats();
+    serde_json::json!({
+        "node": node.id(),
+        "placed": raft.placed,
+        "units": units,
+        "stats": {
+            "role_changes": st.role_changes,
+            "late_ticks": st.late_ticks,
+            "max_turn_ms": st.max_turn_micros / 1000,
+            "turns": st.turns,
+            "syncs": st.syncs,
+        },
+    })
 }
 
 /// What [`replace_replica`] did.

@@ -831,3 +831,38 @@ async fn an_index_dropped_on_another_leader_leaves_no_graph() {
     }
     cl.database("vecmongo_sweep").drop().await.unwrap();
 }
+
+/// A node whose first client is MongoDB serves a collection's vector index
+/// with a graph behind it, with no SQL connection ever made (SE937). Before,
+/// the apply-time indexes (vector graphs) started with the SQL backend,
+/// which nothing had opened on such a node: the index searched exactly
+/// ("no graph behind index vx"), unless the MongoDB path opened the SQL
+/// backend itself (vec-mongo's stopgap). (Text and `search` indexes on
+/// engine collections answer 39662 for now, so only the vector index is
+/// checked.) Run it first on a fresh single-gateway stack (`stack.sh
+/// purge`, `up 1`, `tenant live`), before any SQL client.
+#[ignore = "live: needs SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_GW1_MONGO on a fresh stack; tools/live/README.md"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mongo_only_node_serves_its_vector_index() {
+    let cl = client(&var("SPRIG_LIVE_GW1_MONGO")).await;
+    let db = cl.database("vecmongo_first");
+    db.drop().await.unwrap();
+    let c = db.collection::<Document>("notes");
+    let mut g = Rng(7);
+    let vecs = clustered(&mut g, 400);
+    load(&c, &vecs).await;
+    create_index(&db, "notes").await;
+    let built = queryable(&c, Duration::from_secs(120)).await;
+    let q = vecs[17].clone();
+    let approx = hits(&agg(&c, search(&q, Some(100), 10, None)).await.unwrap());
+    let exact = hits(&agg(&c, search(&q, None, 10, None)).await.unwrap());
+    println!(
+        "mongo-only node: vector index queryable after {built:?}, approx {} hits (top {:?}), exact top {:?}",
+        approx.len(),
+        approx.first(),
+        exact.first()
+    );
+    assert_eq!(approx.len(), 10);
+    assert_eq!(approx.first().map(|x| x.0), exact.first().map(|x| x.0));
+    db.drop().await.unwrap();
+}

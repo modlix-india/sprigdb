@@ -1259,6 +1259,343 @@ async fn targeted_queue_publishes_keep_residency() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// Runs `q`, retrying for up to 10 s while it answers `code` (a
+/// retryable refusal such as 39110 while a new unit elects its leader).
+async fn must_retrying(c: &mut Conn, q: &str, code: u16) {
+    let t = std::time::Instant::now();
+    loop {
+        match c.query_drop(q).await {
+            Ok(()) => return,
+            Err(mysql_async::Error::Server(e))
+                if e.code == code && t.elapsed() < std::time::Duration::from_secs(10) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{q}: {e}"),
+        }
+    }
+}
+
+/// Whether a fan-in read `q` (tenant, count) returned members `first` and `second`.
+async fn read_members(conn: &mut Conn, q: &str, first: &str, second: &str) -> (bool, bool) {
+    let rows: Vec<(String, u64)> = conn.query(q).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+    (
+        rows.iter().any(|(t, _)| t == first),
+        rows.iter().any(|(t, _)| t == second),
+    )
+}
+
+/// `SELECT ... FAN IN` leaves out members whose residency forbids the read,
+/// as Kafka fan-in topics and fan-in sinks do (SE933): a member denying
+/// remote access, and, under `residency.cross_tenant_messaging_strict =
+/// on`, a member whose residency doesn't allow the reader's home data
+/// center. Before, both were read. Two members of the stack's tenant, each
+/// with an instance of a `FOR EACH TENANT` stream; the second member's
+/// residency is edited in its directory entry and put back after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_ETCD, SPRIG_LIVE_ADMIN, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn fan_in_selects_keep_residency() {
+    const DB: &str = "nonly_fanin";
+    let parent = var("SPRIG_LIVE_TENANT");
+    let (ma, mb) = (format!("{parent}fa"), format!("{parent}fb"));
+    for m in [&ma, &mb] {
+        let _ = sprigctl(&["tenant", "create", m, "--under", &parent, "--yes"]);
+    }
+    let b_id = tenant_id(&mb);
+    println!("reader {parent}, members {ma} and {mb} ({b_id})");
+    let mut conn = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut conn,
+        &format!("CREATE STREAM {DB}.ev FOR EACH TENANT PARTITIONS 1"),
+    )
+    .await;
+    // SPRIG_FAN_IN is granted by name only, to the tenant's own user (the
+    // login is `<tenant>.<user>`).
+    let local = user()
+        .split_once('.')
+        .map_or_else(user, |(_, u)| u.to_owned());
+    must(&mut conn, &format!("GRANT SPRIG_FAN_IN ON *.* TO {local}")).await;
+    // A new member's unit starts on its first write, which answers 39110
+    // (retryable) until the unit has a leader.
+    for m in [&ma, &mb] {
+        let q = format!("INSERT INTO {DB}.ev FOR TENANT {m} (key, value) VALUES ('k', 'v-{m}')");
+        must_retrying(&mut conn, &q, 39110).await;
+    }
+    let q = format!("SELECT tenant, COUNT(*) FROM {DB}.ev FAN IN GROUP BY tenant ORDER BY tenant");
+    // Both instances are read (the instances start on their first record).
+    let t = std::time::Instant::now();
+    let mut both = (false, false);
+    while t.elapsed() < std::time::Duration::from_secs(60) {
+        both = read_members(&mut conn, &q, &ma, &mb).await;
+        if both == (true, true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert_eq!(both, (true, true), "both members' instances");
+    let key = format!("/sprig/g/tenants/{b_id}");
+    let before = etcd_edit(
+        &key,
+        r#".residency = {"policy": "test", "allowed_dcs": [], "deny_remote_access": true, "state": "compliant"}"#,
+    );
+    let mut problems = Vec::new();
+    let got = read_members(&mut conn, &q, &ma, &mb).await;
+    println!("{mb} denies remote access: read {got:?}");
+    if got != (true, false) {
+        problems.push(format!("deny_remote_access: {got:?}"));
+    }
+    // Remote access allowed, but not in the reader's data center.
+    etcd_edit(
+        &key,
+        r#".residency = {"policy": "test", "allowed_dcs": ["dc-z"], "deny_remote_access": false, "state": "compliant"}"#,
+    );
+    let got = read_members(&mut conn, &q, &ma, &mb).await;
+    println!("{mb} allows only dc-z, strict off: read {got:?}");
+    if got != (true, true) {
+        problems.push(format!("strict off: {got:?}"));
+    }
+    sprigctl(&[
+        "settings",
+        "set",
+        "residency.cross_tenant_messaging_strict",
+        "on",
+        "--scope",
+        "global",
+        "--reason",
+        "p4-fix live test",
+        "--yes",
+    ])
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let got = read_members(&mut conn, &q, &ma, &mb).await;
+    println!("{mb} allows only dc-z, strict on: read {got:?}");
+    if got != (true, false) {
+        problems.push(format!("strict on: {got:?}"));
+    }
+    etcd_put_raw(&key, &before);
+    let _ = sprigctl(&[
+        "settings",
+        "reset",
+        "residency.cross_tenant_messaging_strict",
+        "--scope",
+        "global",
+        "--reason",
+        "p4-fix live test",
+        "--yes",
+    ]);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let got = read_members(&mut conn, &q, &ma, &mb).await;
+    println!("put back: read {got:?}");
+    if got != (true, true) {
+        problems.push(format!("put back: {got:?}"));
+    }
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// `tools/live/stack.sh <args>` on this stack (the test's environment).
+fn stack(args: &[&str]) -> Result<String, String> {
+    let sh = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/live/stack.sh");
+    let out = std::process::Command::new("bash")
+        .arg(sh)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// Logs in to gw1 again, for up to `secs` (after a restart).
+async fn reconnect(secs: u64) -> Conn {
+    let t = std::time::Instant::now();
+    loop {
+        let addr = var("SPRIG_LIVE_GW1_MYSQL");
+        let (host, port) = addr.rsplit_once(':').unwrap();
+        let o = OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port.parse().unwrap())
+            .user(Some(user()))
+            .pass(Some(password()))
+            .ssl_opts(Some(
+                SslOpts::default().with_danger_accept_invalid_certs(true),
+            ))
+            .prefer_socket(false);
+        match Conn::new(o).await {
+            Ok(c) => return c,
+            Err(_) if t.elapsed().as_secs() < secs => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("no login after {secs} s: {e}"),
+        }
+    }
+}
+
+/// After a `kill -9` under writes and a restart, a table's full-text and
+/// vector indexes answer within seconds and the node's change log starts
+/// (SE935, SE936). Before: `MATCH` answered 39826 and the vector path read
+/// every row for ~280 s (until the unit's next write: a new leader's first
+/// entry has no payload, and readers waited for the index to pass it), and
+/// the change log logged "change log not started ... no longer holds entry
+/// 1" (the trim at open landed between its check of the log's first index
+/// and its read).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_STATE, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD and a stack this test may kill -9 (tools/live/stack.sh); tools/live/README.md"]
+async fn kill9_restart_keeps_indexes_and_change_log() {
+    const DB: &str = "nonly_restart";
+    const ROWS: u64 = 2000;
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let _ = c.query_drop(format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut c, &format!("USE {DB}")).await;
+    must(
+        &mut c,
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT NOT NULL, v VECTOR(4) NOT NULL, \
+         FULLTEXT KEY ft (body), VECTOR INDEX (v) DISTANCE=cosine)",
+    )
+    .await;
+    let row = |i: u64| {
+        format!(
+            "({i}, 'w{} common words', VEC_FromText('[{}, {}, 1, 0.5]'))",
+            i % 50,
+            f64::from(u32::try_from(i % 97).unwrap()) / 97.0 + 0.01,
+            f64::from(u32::try_from(i % 89).unwrap()) / 89.0 + 0.01
+        )
+    };
+    for chunk in (0..ROWS).collect::<Vec<_>>().chunks(200) {
+        let vals: Vec<String> = chunk.iter().map(|i| row(*i)).collect();
+        must(
+            &mut c,
+            &format!("INSERT INTO docs VALUES {}", vals.join(", ")),
+        )
+        .await;
+    }
+    let ft = "SELECT COUNT(*) FROM docs WHERE MATCH(body) AGAINST ('common')";
+    let vq = "EXPLAIN SELECT id FROM docs ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[0.5, 0.5, 1, 0.5]')) LIMIT 10";
+    // Both indexes serve before the kill.
+    let t = std::time::Instant::now();
+    loop {
+        let n: mysql_async::Result<Option<u64>> = c.query_first(ft).await;
+        if matches!(n, Ok(Some(x)) if x >= ROWS) {
+            break;
+        }
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "full text before the kill: {n:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // Writes go on while gw1 is killed.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = std::sync::Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut w = connect("SPRIG_LIVE_GW1_MYSQL").await;
+            let _ = w.query_drop(format!("USE {DB}")).await;
+            let mut i = 100_000u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = w
+                    .query_drop(format!(
+                        "INSERT INTO docs VALUES ({i}, 'w{} common words', VEC_FromText('[0.3, 0.6, 1, 0.5]'))",
+                        i % 50
+                    ))
+                    .await;
+                i += 1;
+            }
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let log = std::path::PathBuf::from(var("SPRIG_LIVE_STATE")).join("gw1.log");
+    let mark = std::fs::metadata(&log).map_or(0, |m| m.len());
+    stack(&["kill", "gw1"]).unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = writer.await;
+    drop(c);
+    let t0 = std::time::Instant::now();
+    stack(&["start", "gw1"]).unwrap();
+    let started = t0.elapsed();
+    let mut c = reconnect(60).await;
+    must(&mut c, &format!("USE {DB}")).await;
+    let ready = t0.elapsed();
+    // Full text: the first answer that isn't an error.
+    let mut errors = 0;
+    let ft_at = loop {
+        match c.query_first::<u64, _>(ft).await {
+            Ok(Some(n)) if n >= ROWS => break t0.elapsed(),
+            Ok(other) => panic!("full text after the restart: {other:?}"),
+            Err(e) => {
+                errors += 1;
+                if errors == 1 {
+                    println!("full text after the restart, first error: {e}");
+                }
+                assert!(
+                    t0.elapsed().as_secs() < 120,
+                    "full text still failing after 120 s: {e}"
+                );
+            }
+        }
+    };
+    // Vector: the first EXPLAIN that doesn't read every row.
+    let vec_at = loop {
+        let rows: Vec<mysql_async::Row> = c.query(vq).await.unwrap();
+        let all = rows.iter().any(|r| {
+            (0..r.len()).any(|i| {
+                r.get_opt::<String, _>(i)
+                    .and_then(Result::ok)
+                    .is_some_and(|x| x == "ALL")
+            })
+        });
+        if !all {
+            break t0.elapsed();
+        }
+        assert!(
+            t0.elapsed().as_secs() < 120,
+            "the vector path still reads every row after 120 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let after = std::fs::read(&log)
+        .map(|b| {
+            let from = usize::try_from(mark).unwrap_or(0).min(b.len());
+            String::from_utf8_lossy(&b[from..]).into_owned()
+        })
+        .unwrap_or_default();
+    let not_started = after.contains("change log not started");
+    let opened = after.contains("change log open");
+    println!(
+        "restart: gw1 ready after {started:?}, login after {ready:?}; MATCH answered after {ft_at:?} ({errors} errors before); \
+         the vector path used its index after {vec_at:?}; change log open: {opened}, not started: {not_started}"
+    );
+    for l in after.lines().filter(|l| l.contains("change log")) {
+        println!("  gw1.log: {}", l.chars().take(300).collect::<String>());
+    }
+    let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert!(
+        !not_started && opened,
+        "the change log didn't start after the restart"
+    );
+    assert!(
+        ft_at.as_secs() < 20,
+        "MATCH took {ft_at:?} after the restart"
+    );
+    assert!(
+        vec_at.as_secs() < 30,
+        "the vector index took {vec_at:?} after the restart"
+    );
+}
+
 // ---- 5. Redis FCALL of logic functions ------------------------------------------
 
 /// `FCALL` and `FCALL_RO` of logic-layer functions exposed to Redis, on an

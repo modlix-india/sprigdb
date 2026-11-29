@@ -594,13 +594,29 @@ fn phrase(an: &Analyzer, text: &str, near: Option<u32>) -> Node {
 /// # Errors
 /// Syntax `InnoDB` rejects (1064, with its message).
 pub fn parse_boolean(q: &str, an: &Analyzer) -> Result<Node, SyntaxError> {
-    let mut p = BoolParser {
-        toks: lex(q),
-        at: 0,
-        an,
-    };
+    let toks = lex(q);
+    // Parsing, scoring and dropping a group recurse once per level.
+    let mut depth = 0usize;
+    for t in &toks {
+        match t {
+            Lex::Open => {
+                depth += 1;
+                if depth > MAX_GROUP_DEPTH {
+                    return Err(SyntaxError(format!(
+                        "syntax error, the query nests more than {MAX_GROUP_DEPTH} levels of parentheses"
+                    )));
+                }
+            }
+            Lex::Close => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut p = BoolParser { toks, at: 0, an };
     Ok(Node::Group(p.list(false)?))
 }
+
+/// Most levels of parentheses a boolean-mode query may nest.
+pub const MAX_GROUP_DEPTH: usize = 64;
 
 /// Parses a natural-language query: every word and phrase optional.
 #[must_use]

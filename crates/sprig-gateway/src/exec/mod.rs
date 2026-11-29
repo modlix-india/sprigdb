@@ -53,6 +53,8 @@ pub mod relay;
 pub mod settings;
 pub mod split;
 pub mod stmt;
+// Bound values written into a statement's text (SE776).
+pub(crate) mod literal;
 // Logic declarations.
 mod logic;
 // Validations, triggers, schedules, computed fields.
@@ -626,6 +628,15 @@ impl PassSession {
         // One statement per execute: probes allowed.
         self.wl_multi = false;
         self.wl_text = None;
+        // The bound values of a statement run as text are written in for
+        // the client's character set, as no `sql_mode` reads them as SQL
+        // (`literal`, SE776).
+        let client = literal::Client::of(
+            self.bs
+                .as_ref()
+                .and_then(|b| b.vars().vars.get("character_set_client").cloned())
+                .as_deref(),
+        );
         let s = self.stmts.get_mut(stmt)?;
         if let Some(text) = s.deferred.clone() {
             // A search text: the bound values as literals.
@@ -633,10 +644,10 @@ impl PassSession {
             let text = if s.graph_params {
                 // GRAPH_TABLE with `?`.
                 let values = s.params_for_backend(params, persona)?;
-                let sql_l: Vec<String> = values.iter().map(search::param_literal).collect();
+                let sql_l: Vec<String> = values.iter().map(|p| literal::sql(p, &client)).collect();
                 let cy_l = values
                     .iter()
-                    .map(graph_ddl::cypher_param)
+                    .map(|p| literal::cypher(p, &client))
                     .collect::<Result<Vec<String>>>()?;
                 std::str::from_utf8(&text)
                     .ok()
@@ -650,15 +661,10 @@ impl PassSession {
                         )
                     })?
             } else if s.deferred_params {
-                let literal = if s.stream_params {
-                    streams::param_literal
-                } else {
-                    search::param_literal
-                };
                 let values: Vec<String> = s
                     .params_for_backend(params, persona)?
                     .iter()
-                    .map(literal)
+                    .map(|p| literal::sql(p, &client))
                     .collect();
                 std::str::from_utf8(&text)
                     .ok()

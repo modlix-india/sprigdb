@@ -316,6 +316,8 @@ struct Cfg {
     short: bool,
     composite: bool,
     locks: bool,
+    /// No full-text search to ask (planning without reading).
+    no_text: bool,
     n: i64,
 }
 
@@ -325,6 +327,7 @@ const CFG: Cfg = Cfg {
     short: false,
     composite: false,
     locks: false,
+    no_text: false,
     n: N,
 };
 
@@ -363,7 +366,9 @@ fn try_run_with(sql: &str, cfg: Cfg) -> std::result::Result<Run, SqlError> {
         composite: cfg.composite,
         n: cfg.n,
     });
-    session.info.fulltext = Some(Arc::clone(&text) as Arc<dyn FullText>);
+    if !cfg.no_text {
+        session.info.fulltext = Some(Arc::clone(&text) as Arc<dyn FullText>);
+    }
     let stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
     let mut plan = Planner::new(&cat, store, &session).plan(&stmt, &[])?;
     let mut ctx = Ctx::new(&session);
@@ -811,4 +816,148 @@ fn ten_thousand_rows_on_a_composite_key() {
     same(&r.rows, &want[..10_000], "LIMIT 10000");
     assert_eq!(r.explain[0], "index:PRIMARY:10000", "{:?}", r.explain);
     eprintln!("LIMIT 10000 on 12,000 rows, composite key: {took:?}");
+}
+
+/// `LIMIT 0` is the empty set, as for any other query: no list is made.
+/// `LIMIT 0` with an `OFFSET` is empty too.
+#[test]
+fn limit_zero_is_the_empty_set() {
+    let (_, lit) = qv();
+    let h =
+        format!("SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, {lit})) AS s");
+    let r = run(&format!("SELECT id, {h} FROM t ORDER BY s DESC LIMIT 0"));
+    assert!(r.rows.is_empty());
+    assert!(
+        r.asked.is_empty() && r.pages.is_empty(),
+        "{:?} {:?}",
+        r.asked,
+        r.pages
+    );
+    let r = run(&format!("SELECT id, {h} FROM t ORDER BY s DESC LIMIT 5, 0"));
+    assert!(r.rows.is_empty());
+    // The options are still checked.
+    let e = try_run(
+        &format!(
+            "SELECT id FROM t ORDER BY SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), \
+             VEC_DISTANCE_EUCLIDEAN(v, {lit}), '{{\"fusion\": \"max\"}}') DESC LIMIT 0"
+        ),
+        false,
+        false,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e.code, 1210, "{e:?}");
+}
+
+/// `SQL_CALC_FOUND_ROWS` plans the statement without its `LIMIT`, and
+/// without a LIMIT every row would need a place: refused (39960 at the
+/// gateway), never a `FOUND_ROWS()` of only the fused rows.
+#[test]
+fn sql_calc_found_rows_is_refused() {
+    let (_, lit) = qv();
+    let e = try_run(
+        &format!(
+            "SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY SPRIG_HYBRID(MATCH(body) AGAINST \
+             ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, {lit})) DESC LIMIT 5"
+        ),
+        false,
+        false,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e.code, 1235, "{e:?}");
+}
+
+/// Planning without reading (a `PREPARE`'s description: no full-text
+/// search, storage holds no rows) describes the statement instead of
+/// refusing it; with rows and still no search, MATCH's own answer.
+#[test]
+fn planning_without_a_search_describes() {
+    let (_, lit) = qv();
+    let sql = format!(
+        "SELECT id, SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), VEC_DISTANCE_EUCLIDEAN(v, {lit})) \
+         AS s FROM t ORDER BY s DESC LIMIT 10"
+    );
+    let r = try_run_with(
+        &sql,
+        Cfg {
+            no_text: true,
+            none: true,
+            n: 0,
+            ..CFG
+        },
+    )
+    .unwrap();
+    assert!(r.rows.is_empty());
+    let e = try_run_with(
+        &sql,
+        Cfg {
+            no_text: true,
+            ..CFG
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e.code, 1235, "{e:?}");
+}
+
+/// A storage that doesn't say whether it locks the rows it reads gets no
+/// hybrid plan (`Storage::locks_rows` is `true` by default); `MemDb` says
+/// it never locks.
+#[test]
+fn storage_that_may_lock_is_refused() {
+    struct Silent(MemDb, TableDef);
+    impl Storage for Silent {
+        fn table_rows(&self, _t: &TableDef) -> u64 {
+            self.0.table_rows(&self.1)
+        }
+        fn rows_in_range(&self, _t: &TableDef, key: KeyId, range: &KeyRange) -> u64 {
+            self.0.rows_in_range(&self.1, key, range)
+        }
+        fn rows_per_key(&self, _t: &TableDef, key: KeyId, parts: usize) -> Option<f64> {
+            self.0.rows_per_key(&self.1, key, parts)
+        }
+        fn get(&self, _t: &TableDef, key: &[Value], counters: &Counters) -> Result<Option<Row>> {
+            self.0.get(&self.1, key, counters)
+        }
+        fn scan(
+            &self,
+            _t: &TableDef,
+            key: KeyId,
+            ranges: Vec<KeyRange>,
+            reverse: bool,
+            fetch: Fetch,
+            counters: Arc<Counters>,
+        ) -> Result<Box<dyn RowCursor>> {
+            self.0.scan(&self.1, key, ranges, reverse, fetch, counters)
+        }
+    }
+    let (_, lit) = qv();
+    let sql = format!(
+        "SELECT id FROM t ORDER BY SPRIG_HYBRID(MATCH(body) AGAINST ('{Q}'), \
+         VEC_DISTANCE_EUCLIDEAN(v, {lit})) DESC LIMIT 5"
+    );
+    let stmt = Parser::parse_sql(&MySqlDialect {}, &sql).unwrap().remove(0);
+    let mut session = Session::new(Persona::MariaDb);
+    session.info.fulltext = Some(Arc::new(Text {
+        n: 100,
+        ..Text::default()
+    }) as Arc<dyn FullText>);
+    let (cat, _) = table(false, 100);
+    let (mem, def) = table(false, 100);
+    let silent: Arc<dyn Storage> = Arc::new(Silent(mem.clone(), def));
+    let e = Planner::new(&cat, silent, &session)
+        .plan(&stmt, &[])
+        .err()
+        .unwrap();
+    assert_eq!(e.code, 1235, "{e:?}");
+    assert!(e.message.contains("locking"), "{e:?}");
+    let mem: Arc<dyn Storage> = Arc::new(mem);
+    let mut plan = Planner::new(&cat, mem, &session).plan(&stmt, &[]).unwrap();
+    let mut ctx = Ctx::new(&session);
+    let mut n = 0;
+    while plan.source.next(&mut ctx).unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 5);
 }

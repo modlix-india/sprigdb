@@ -2020,47 +2020,6 @@ pub(crate) async fn run_op(
     r
 }
 
-/// A bound parameter as a SQL literal (prepared statements whose `MATCH
-/// ... AGAINST (?)` runs on a search index are run as text at execute).
-#[allow(clippy::single_match_else, clippy::explicit_iter_loop)]
-pub(super) fn param_literal(p: &sprig_proto_mysql::command::BoundParam) -> String {
-    use sprig_proto_mysql::Value;
-    use sprig_proto_mysql::command::ParamValue;
-    let ParamValue::Value(v) = &p.value else {
-        return "NULL".to_owned();
-    };
-    match v {
-        Value::Null => "NULL".to_owned(),
-        Value::Int(i) => i.to_string(),
-        Value::UInt(u) => u.to_string(),
-        Value::Float(f) => format!("{:e}", f64::from(*f)),
-        Value::Double(f) => format!("{f:e}"),
-        Value::Bytes(b) => match std::str::from_utf8(b) {
-            Ok(t) => lit(t),
-            Err(_) => {
-                let mut h = String::from("X'");
-                for x in b.iter() {
-                    let _ = write!(h, "{x:02X}");
-                }
-                h.push('\'');
-                h
-            }
-        },
-        Value::DateTime(d) => format!(
-            "'{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}'",
-            d.year, d.month, d.day, d.hour, d.minute, d.second, d.micro
-        ),
-        Value::Time(t) => format!(
-            "'{}{}:{:02}:{:02}.{:06}'",
-            if t.negative { "-" } else { "" },
-            u64::from(t.days) * 24 + u64::from(t.hour),
-            t.minute,
-            t.second,
-            t.micro
-        ),
-    }
-}
-
 /// An `EXPLAIN` result with one row per search appended to its first
 /// resultset.
 struct ExplainSink<'a> {

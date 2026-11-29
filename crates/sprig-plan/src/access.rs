@@ -213,9 +213,16 @@ pub trait Storage: Send + Sync {
 
     /// The statement locks the rows of `table` it reads (`FOR UPDATE`,
     /// `LOCK IN SHARE MODE`): every row read through this storage is
-    /// locked, returned or not.
+    /// locked, returned or not. Also when planning without reading (a
+    /// `PREPARE`'s description), so a plan refused under a lock is refused
+    /// there too.
+    ///
+    /// `true` unless the storage says otherwise: a plan that reads more
+    /// rows than it returns (hybrid search's candidate lists) is refused
+    /// rather than lock rows nobody asked for on a storage that never said
+    /// whether it locks.
     fn locks_rows(&self, _table: &TableDef) -> bool {
-        false
+        true
     }
 
     /// The row with this complete primary key.

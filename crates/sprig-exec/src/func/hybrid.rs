@@ -24,7 +24,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sprig_engine::row::Value;
+use sprig_engine::keys::memcmp;
+use sprig_engine::keys::typed::{self, KeyColumn};
+use sprig_engine::row::{ColumnType, Value};
 
 use crate::error::{Result, SqlError};
 use crate::expr::{Env, Expr, Node};
@@ -38,7 +40,7 @@ pub(crate) const NAME: &str = "SPRIG_HYBRID";
 
 /// What the planner turns a served call into:
 /// `SPRIG_HYBRID_SCORE(<fused scores>, primary key columns...)`, the row's
-/// fused score by a hash lookup of its key (0 for any other row).
+/// fused score by a hash lookup of its key (an error for any other row).
 pub(crate) const SCORE_NAME: &str = "SPRIG_HYBRID_SCORE";
 
 /// The largest weight (weights above it would overflow the score).
@@ -246,50 +248,78 @@ pub fn unserved() -> SqlError {
     )
 }
 
-/// The text a row's primary key values are looked up by: the same for the
-/// values the planner read and the values the statement's scan reads.
-#[must_use]
-pub fn key_text(key: &[Value]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for v in key {
-        let _ = write!(out, "{v:?}\u{1f}");
+/// The bytes a row's primary key is looked up by: the storage key
+/// encoding of each value under its column's type
+/// ([`sprig_engine::keys::typed`]), so two values the key treats as one
+/// are one here too (`-0.0` and `0.0`, `'a'` and `'A '` under a
+/// case-insensitive collation), whatever form the value arrived in. A
+/// `DECIMAL` is written without its scale (`1.0` and `1.00` alike), which
+/// its column type would otherwise insist on.
+///
+/// # Errors
+/// The counts differ, or a value isn't one of its column's type (1105).
+pub fn key_bytes(types: &[ColumnType], key: &[Value]) -> Result<Vec<u8>> {
+    if types.len() != key.len() {
+        return Err(lookup_failed(&format!(
+            "a key of {} columns was given {} values",
+            types.len(),
+            key.len()
+        )));
     }
-    out
+    let mut out = Vec::new();
+    for (ty, v) in types.iter().zip(key) {
+        if let Value::Decimal(d) = v {
+            memcmp::put_null_marker(&mut out, false);
+            memcmp::put_decimal(&mut out, d.is_negative(), d.int_digits(), d.frac_digits());
+            continue;
+        }
+        typed::encode_column(&mut out, &KeyColumn::new(*ty).nullable(), v)
+            .map_err(|e| lookup_failed(&e.to_string()))?;
+    }
+    Ok(out)
 }
 
-const ENTRY_END: char = '\u{1e}';
+/// A key the scores can't be looked up by, or a row they don't hold: the
+/// planner's rewrite went wrong somewhere, never an answer of 0.
+fn lookup_failed(why: &str) -> SqlError {
+    SqlError::new(1105, "HY000", format!("SPRIG_HYBRID_SCORE: {why}"))
+}
 
-/// The fused scores as the first argument of `SPRIG_HYBRID_SCORE`: each
-/// key's text, then its score's bits in hexadecimal. (A key's text is
-/// `Debug` output, which escapes control characters, so the separators
-/// can't occur in it.)
-#[must_use]
-pub fn encode_scores(scores: &[(Vec<Value>, f64)]) -> Vec<u8> {
-    use std::fmt::Write as _;
-    let mut out = String::new();
+/// The fused scores as the first argument of `SPRIG_HYBRID_SCORE`: per
+/// row, its [`key_bytes`] under `types` (length first, 4 bytes big-endian),
+/// then its score's bits (8 bytes big-endian).
+///
+/// # Errors
+/// A key isn't one of `types` (1105).
+pub fn encode_scores(types: &[ColumnType], scores: &[(Vec<Value>, f64)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     for (k, s) in scores {
-        let _ = write!(out, "{}{:016x}{ENTRY_END}", key_text(k), s.to_bits());
+        let key = key_bytes(types, k)?;
+        let len = u32::try_from(key.len()).map_err(|_| lookup_failed("a key over 4 GB"))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&key);
+        out.extend_from_slice(&s.to_bits().to_be_bytes());
     }
-    out.into_bytes()
+    Ok(out)
 }
 
-fn decode_scores(b: &[u8]) -> Option<HashMap<String, f64>> {
-    let text = std::str::from_utf8(b).ok()?;
+fn decode_scores(mut b: &[u8]) -> Option<HashMap<Vec<u8>, f64>> {
     let mut map = HashMap::new();
-    for entry in text.split(ENTRY_END).filter(|e| !e.is_empty()) {
-        let at = entry.len().checked_sub(16)?;
-        let (key, bits) = (entry.get(..at)?, entry.get(at..)?);
-        map.insert(
-            key.to_owned(),
-            f64::from_bits(u64::from_str_radix(bits, 16).ok()?),
-        );
+    while !b.is_empty() {
+        let (len, rest) = b.split_first_chunk::<4>()?;
+        let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+        let (key, rest) = rest.split_at_checked(len)?;
+        let (bits, rest) = rest.split_first_chunk::<8>()?;
+        map.insert(key.to_vec(), f64::from_bits(u64::from_be_bytes(*bits)));
+        b = rest;
     }
     Some(map)
 }
 
 /// Compiles `SPRIG_HYBRID_SCORE(scores, pk...)`: `args[0]` is the planner's
-/// constant ([`encode_scores`]), `nodes` the compiled arguments.
+/// constant ([`encode_scores`]), the others the primary key's columns;
+/// `nodes` the compiled arguments. A row whose key the scores don't hold
+/// is an error (1105), not a score of 0.
 pub(crate) fn build_scores(args: &[Expr], nodes: Vec<Node>, _env: Env<'_>) -> Result<Node> {
     let blob = match args.first() {
         Some(Expr::Typed(t)) => match &t.0 {
@@ -298,10 +328,19 @@ pub(crate) fn build_scores(args: &[Expr], nodes: Vec<Node>, _env: Env<'_>) -> Re
         },
         _ => return Err(SqlError::param_count("sprig_hybrid_score")),
     };
+    let types: Vec<ColumnType> = args
+        .iter()
+        .skip(1)
+        .map(|a| match a {
+            Expr::Column(c) => Some(c.ty),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| SqlError::param_count("sprig_hybrid_score"))?;
     let map =
         Arc::new(decode_scores(&blob).ok_or_else(|| SqlError::param_count("sprig_hybrid_score"))?);
     let pk: Vec<Node> = nodes.into_iter().skip(1).collect();
-    if pk.is_empty() {
+    if pk.is_empty() || pk.len() != types.len() {
         return Err(SqlError::param_count("sprig_hybrid_score"));
     }
     Ok(Node::new(
@@ -312,9 +351,10 @@ pub(crate) fn build_scores(args: &[Expr], nodes: Vec<Node>, _env: Env<'_>) -> Re
             for n in &pk {
                 key.push(n.eval(ctx, row)?);
             }
-            Ok(Value::Double(
-                map.get(&key_text(&key)).copied().unwrap_or(0.0),
-            ))
+            match map.get(&key_bytes(&types, &key)?) {
+                Some(s) => Ok(Value::Double(*s)),
+                None => Err(lookup_failed("a row the fused scores don't hold")),
+            }
         },
     ))
 }
@@ -372,25 +412,126 @@ mod tests {
 
     #[test]
     fn scores_round_trip_by_key() {
+        let types = [ColumnType::int(false), ColumnType::VarBinary { bytes: 8 }];
         let keys = vec![
-            (
-                vec![Value::Int(3), Value::Str("a\u{1e}b\u{1f}".into())],
-                0.25,
-            ),
+            (vec![Value::Int(3), Value::bytes(b"a\x1eb\x1f")], 0.25),
             (vec![Value::Int(-1), Value::Null], f64::MIN_POSITIVE),
             (
-                vec![Value::UInt(7), Value::Bytes(vec![0x1e, 0x1f, 0].into())],
+                vec![Value::Int(7), Value::bytes(&[0x1e, 0x1f, 0])],
                 1.0 / 3.0,
             ),
         ];
-        let map = decode_scores(&encode_scores(&keys)).unwrap();
+        let map = decode_scores(&encode_scores(&types, &keys).unwrap()).unwrap();
         assert_eq!(map.len(), 3);
         for (k, s) in &keys {
-            assert_eq!(map[&key_text(k)].to_bits(), s.to_bits());
+            assert_eq!(map[&key_bytes(&types, k).unwrap()].to_bits(), s.to_bits());
         }
-        assert!(!map.contains_key(&key_text(&[Value::Int(3), Value::Str("a".into())])));
+        let other = key_bytes(&types, &[Value::Int(3), Value::bytes(b"a")]).unwrap();
+        assert!(!map.contains_key(&other));
         assert_eq!(decode_scores(b""), Some(HashMap::new()));
-        assert_eq!(decode_scores(b"short\x1e"), None);
+        assert_eq!(decode_scores(b"\0\0\0\x09short"), None);
+        assert_eq!(decode_scores(b"\0\0\0\x01a\0\0"), None);
+        // A value of another type, or a count that differs: 1105.
+        assert_eq!(
+            key_bytes(&types, &[Value::str("x"), Value::Null])
+                .unwrap_err()
+                .code,
+            1105
+        );
+        assert_eq!(key_bytes(&types, &[Value::Int(1)]).unwrap_err().code, 1105);
+    }
+
+    /// Keys that are one key to storage are one key to the lookup.
+    #[test]
+    fn equal_keys_look_up_alike() {
+        use sprig_engine::keys::collation::Collation;
+        use sprig_engine::row::Decimal;
+        let one = |ty: ColumnType, v: Value| key_bytes(&[ty], &[v]).unwrap();
+        // DOUBLE: -0.0 is 0.0.
+        assert_eq!(
+            one(ColumnType::Double, Value::Double(-0.0)),
+            one(ColumnType::Double, Value::Double(0.0))
+        );
+        assert_ne!(
+            one(ColumnType::Double, Value::Double(1.0)),
+            one(ColumnType::Double, Value::Double(0.0))
+        );
+        assert_eq!(
+            one(ColumnType::Float, Value::Float(-0.0)),
+            one(ColumnType::Float, Value::Float(0.0))
+        );
+        // DECIMAL: the scale doesn't matter, the number does.
+        let dec = ColumnType::Decimal {
+            precision: 10,
+            scale: 2,
+        };
+        let d = |s: &str| Value::Decimal(Decimal::parse(s).unwrap());
+        assert_eq!(one(dec, d("1.5")), one(dec, d("1.50")));
+        assert_eq!(one(dec, d("1.5")), one(dec, d("1.500")));
+        assert_eq!(one(dec, d("0.00")), one(dec, d("-0.0")));
+        assert_ne!(one(dec, d("1.5")), one(dec, d("1.05")));
+        assert_ne!(one(dec, d("1.5")), one(dec, d("-1.5")));
+        // Collated strings: what the collation calls equal (case, trailing
+        // pad spaces) is one key; a binary collation tells them apart.
+        let ci = ColumnType::VarChar {
+            chars: 20,
+            collation: Collation::Utf8mb4GeneralCi,
+        };
+        assert_eq!(one(ci, Value::str("Abc")), one(ci, Value::str("aBC ")));
+        assert_ne!(one(ci, Value::str("abc")), one(ci, Value::str("abd")));
+        let bin = ColumnType::VarChar {
+            chars: 20,
+            collation: Collation::Utf8mb4Bin,
+        };
+        assert_ne!(one(bin, Value::str("Abc")), one(bin, Value::str("abc")));
+        // A composite key: the parts can't run into each other.
+        let two = [ci, ColumnType::int(false)];
+        assert_ne!(
+            key_bytes(&two, &[Value::str("a"), Value::Int(12)]).unwrap(),
+            key_bytes(&two, &[Value::str("a1"), Value::Int(2)]).unwrap()
+        );
+    }
+
+    /// The compiled lookup: a key the scores hold (in any equal form) gets
+    /// its score; any other row is 1105, never 0.
+    #[test]
+    fn a_lookup_miss_is_an_error() {
+        use crate::expr::ColumnRef;
+        let ty = ColumnType::Double;
+        let blob = encode_scores(&[ty], &[(vec![Value::Double(0.0)], 0.5)]).unwrap();
+        let call = Expr::Func(
+            SCORE_NAME.to_owned(),
+            vec![
+                Expr::Typed(Box::new((
+                    Value::Bytes(blob.into()),
+                    ExprType::string(
+                        0,
+                        sprig_engine::keys::collation::Collation::Binary,
+                        crate::types::Derivation::Implicit,
+                    ),
+                ))),
+                Expr::Column(ColumnRef {
+                    slot: 0,
+                    ty,
+                    nullable: false,
+                    name: "k".into(),
+                    mb3: false,
+                }),
+            ],
+        );
+        let session = crate::Session::new(crate::Persona::MariaDb);
+        let c = crate::compile(&call, &session).unwrap();
+        let mut ctx = crate::Ctx::new(&session);
+        for k in [0.0, -0.0] {
+            assert_eq!(
+                c.eval(&mut ctx, &[Value::Double(k)]).unwrap(),
+                Value::Double(0.5)
+            );
+        }
+        assert_eq!(
+            c.eval(&mut ctx, &[Value::Double(1.0)]).unwrap_err().code,
+            1105
+        );
     }
 
     #[test]

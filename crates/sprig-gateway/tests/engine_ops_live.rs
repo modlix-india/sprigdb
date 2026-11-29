@@ -1211,3 +1211,548 @@ async fn ops_insert_ignore_null_and_enum_select() {
         must(&mut c, "DROP DATABASE ops_null").await;
     }
 }
+
+// ---- SE774: KV REST `Exec` on an engine database ---------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_HTTP, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn ops_kv_exec_on_an_engine_database() {
+    // `Exec` runs Redis commands on the namespace's own tables, which
+    // `Get`, `Put` and `Scan` read: each verb sees the others' keys. Before
+    // SE774 the hottest writes (SET, INCR, HSET, LPUSH, ZADD) sent MariaDB's
+    // `BEGIN NOT ATOMIC` batch and answered 39960 on the engine.
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, "CREATE DATABASE IF NOT EXISTS ops_kvx").await;
+    let h = http();
+    let ns = "/v1/databases/ops_kvx/namespaces/carts";
+    let exec = |cmd: Value| {
+        let h = h.clone();
+        async move {
+            let (st, v) = data(
+                &h,
+                "POST",
+                &format!("{ns}:exec"),
+                &json!({ "command": cmd }),
+            )
+            .await;
+            assert_eq!(st, 200, "{cmd}: {v}");
+            assert!(v["reply"].get("error").is_none(), "{cmd}: {v}");
+            v["reply"].clone()
+        }
+    };
+    // A key written by Put is read by Exec, and Exec's writes by Get.
+    let (st, v) = data(
+        &h,
+        "POST",
+        &format!("{ns}:put"),
+        &json!({"key": "p1", "text": "from put"}),
+    )
+    .await;
+    assert_eq!(st, 200, "put: {v}");
+    assert_eq!(exec(json!(["GET", "p1"])).await, json!("from put"));
+    assert_eq!(exec(json!(["SET", "s1", "from exec"])).await, json!("OK"));
+    let (st, v) = data(&h, "POST", &format!("{ns}:get"), &json!({"key": "s1"})).await;
+    assert_eq!(st, 200, "get: {v}");
+    assert_eq!(v["found"], json!(true), "{v}");
+    assert!(v.to_string().contains("from exec"), "{v}");
+    // Every structure, through the statement path.
+    assert_eq!(exec(json!(["INCR", "n"])).await, json!(1));
+    assert_eq!(exec(json!(["INCRBY", "n", "4"])).await, json!(5));
+    assert_eq!(exec(json!(["APPEND", "s1", "!"])).await, json!(10));
+    assert_eq!(
+        exec(json!(["HSET", "h", "f", "v", "g", "w"])).await,
+        json!(2)
+    );
+    assert_eq!(exec(json!(["HINCRBY", "h", "c", "3"])).await, json!(3));
+    assert_eq!(exec(json!(["HGET", "h", "f"])).await, json!("v"));
+    assert_eq!(exec(json!(["HDEL", "h", "g"])).await, json!(1));
+    assert_eq!(exec(json!(["HLEN", "h"])).await, json!(2));
+    assert_eq!(exec(json!(["LPUSH", "l", "a", "b"])).await, json!(2));
+    assert_eq!(exec(json!(["RPUSH", "l", "c"])).await, json!(3));
+    assert_eq!(
+        exec(json!(["LRANGE", "l", "0", "-1"])).await,
+        json!(["b", "a", "c"])
+    );
+    assert_eq!(exec(json!(["LPOP", "l"])).await, json!("b"));
+    assert_eq!(exec(json!(["SADD", "st", "m", "n"])).await, json!(2));
+    assert_eq!(exec(json!(["SREM", "st", "n"])).await, json!(1));
+    assert_eq!(
+        exec(json!(["ZADD", "z", "1", "a", "2", "b"])).await,
+        json!(2)
+    );
+    assert_eq!(exec(json!(["ZINCRBY", "z", "5", "a"])).await, json!(6.0));
+    assert_eq!(
+        exec(json!(["ZRANGE", "z", "0", "-1"])).await,
+        json!(["b", "a"])
+    );
+    assert_eq!(
+        exec(json!(["MSET", "m1", "x", "m2", "y"])).await,
+        json!("OK")
+    );
+    assert_eq!(
+        exec(json!(["MGET", "m1", "m2", "nope"])).await,
+        json!(["x", "y", null])
+    );
+    assert_eq!(
+        exec(json!(["SET", "e", "v", "NX", "EX", "100"])).await,
+        json!("OK")
+    );
+    assert_eq!(exec(json!(["TTL", "e"])).await, json!(100));
+    assert_eq!(exec(json!(["PERSIST", "e"])).await, json!(1));
+    assert_eq!(exec(json!(["RENAME", "e", "e2"])).await, json!("OK"));
+    assert_eq!(exec(json!(["TYPE", "h"])).await, json!("hash"));
+    // Scan sees the keys Exec wrote; DEL takes them away for every verb.
+    let (st, v) = data(&h, "POST", &format!("{ns}:scan"), &json!({"prefix": ""})).await;
+    assert_eq!(st, 200, "scan: {v}");
+    let keys: Vec<String> = v["entries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e["key"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for k in ["p1", "s1", "n", "h", "l", "st", "z", "m1", "m2", "e2"] {
+        assert!(keys.iter().any(|x| x == k), "{k} missing from {keys:?}");
+    }
+    assert_eq!(exec(json!(["DEL", "s1", "h", "l"])).await, json!(3));
+    let (_, v) = data(&h, "POST", &format!("{ns}:get"), &json!({"key": "s1"})).await;
+    assert_ne!(v["found"], json!(true), "{v}");
+    assert_eq!(exec(json!(["DBSIZE"])).await, json!(7));
+}
+
+// ---- SE775: information_schema on an engine-only tenant, prepared and with no database ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_OPS_STACK, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_GW1_HTTP, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn ops_information_schema_prepared_and_with_no_database() {
+    // Before SE775 both answered 39960 ("needs MariaDB"): a tenant with no
+    // database yet sent its `information_schema.TABLES` reads to MariaDB,
+    // and every engine-only tenant its prepared ones; the Vectors API's
+    // index lookups then gave 39960 (HTTP 500), not 39735.
+    let q = "SELECT TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+    // The stack's tenant, which has databases: prepared reads.
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, "CREATE DATABASE IF NOT EXISTS ops_isp").await;
+    must(&mut c, "DROP TABLE IF EXISTS ops_isp.t").await;
+    must(
+        &mut c,
+        "CREATE TABLE ops_isp.t (id INT PRIMARY KEY) COMMENT 'hello'",
+    )
+    .await;
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        let mut c = connect(port).await;
+        let got: Vec<String> = c.exec(q, ("ops_isp", "t")).await.unwrap();
+        assert_eq!(got, vec!["hello".to_owned()], "{port}");
+        let none: Vec<String> = c.exec(q, ("ops_isp", "nope")).await.unwrap();
+        assert!(none.is_empty(), "{port}: {none:?}");
+        // The same statement executed again with other values.
+        let st = c.prep(q).await.unwrap();
+        for _ in 0..2 {
+            let got: Vec<String> = c.exec(&st, ("ops_isp", "t")).await.unwrap();
+            assert_eq!(got, vec!["hello".to_owned()], "{port}");
+        }
+    }
+    // A tenant with no database at all: text and prepared reads, and the
+    // Vectors API's answer for an index that isn't there.
+    stack(&["tenant", "opsnodb"]);
+    let user = "opsnodb.app";
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        let mut c = connect_as(&var(port), user, None).await;
+        let n: u64 = c
+            .query_first(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'nodb'",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "{port}");
+        let none: Vec<String> = c.exec(q, ("nodb", "x")).await.unwrap();
+        assert!(none.is_empty(), "{port}: {none:?}");
+    }
+    let h = http();
+    let base = format!("http://{}", var("SPRIG_LIVE_GW1_HTTP"));
+    let auth = Some((user, "sprig-live-app"));
+    for (m, p, b) in [
+        ("GET", "/v1/databases/nodb/vectorIndexes/x", Value::Null),
+        (
+            "POST",
+            "/v1/databases/nodb/vectorIndexes/x:search",
+            json!({"vector": [1.0, 0.0, 0.0], "top_k": 3}),
+        ),
+    ] {
+        let (st, v) = call(&h, m, &format!("{base}{p}"), auth, &b).await;
+        assert_eq!((st, v["code"].as_u64()), (404, Some(39735)), "{m} {p}: {v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn ops_information_schema_prepared_values_are_never_sql() {
+    // SE775: a prepared `information_schema` read runs as text with the
+    // bound values written in. They go in as `_utf8mb4 X'..'` / `X'..'`,
+    // so no `sql_mode` and no character set reads them as SQL: hostile
+    // values match nothing (an injected `OR 1=1` would match every table),
+    // a value equal to a comment full of quotes, backslashes and comment
+    // markers matches that table exactly, and each answer equals the
+    // text form's.
+    use mysql_async::Value as V;
+    let comment = "it's \\ a \"q\" /*! OR 1=1 */ -- x # y \u{e9}\u{20ac}\u{6c49}";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, "CREATE DATABASE IF NOT EXISTS ops_isp").await;
+    must(&mut c, "DROP TABLE IF EXISTS ops_isp.hostile").await;
+    let quoted = comment.replace('\\', "\\\\").replace('\'', "''");
+    must(
+        &mut c,
+        &format!("CREATE TABLE ops_isp.hostile (id INT PRIMARY KEY) COMMENT '{quoted}'"),
+    )
+    .await;
+    let hostile: Vec<V> = vec![
+        V::from("x' OR '1'='1"),
+        V::from("x\\' OR 1=1 -- "),
+        V::from("x\\\\' OR 1=1 #"),
+        V::from("*/ OR 1=1 /*"),
+        V::from("/*!50000 x' OR 1=1 */"),
+        V::from("') OR ('1'='1"),
+        V::from("\" OR \"1\"=\"1"),
+        V::from("\u{e9}\u{20ac}\u{6c49}' OR 1=1 -- "),
+        V::Bytes(vec![0xBF, b'\'', b'\\', 0x00, 0xFF, b'\'']),
+        V::Bytes(vec![0x81, b'\\', b'\'', b' ', b'O', b'R', b' ', b'1']),
+    ];
+    let hex = |v: &V| match v {
+        V::Bytes(b) => {
+            let h = b.iter().fold(String::new(), |mut h, x| {
+                use std::fmt::Write as _;
+                let _ = write!(h, "{x:02X}");
+                h
+            });
+            if std::str::from_utf8(b).is_ok() {
+                format!("_utf8mb4 X'{h}'")
+            } else {
+                format!("X'{h}'")
+            }
+        }
+        other => panic!("{other:?}"),
+    };
+    let by_name = "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+    let by_comment = "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT = ?";
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        for mode in [
+            "",
+            "NO_BACKSLASH_ESCAPES",
+            "ANSI_QUOTES",
+            "NO_BACKSLASH_ESCAPES,ANSI_QUOTES",
+        ] {
+            let mut c = connect(port).await;
+            if !mode.is_empty() {
+                let base: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
+                must(&mut c, &format!("SET SESSION sql_mode = '{base},{mode}'")).await;
+            }
+            let at = format!("{port} sql_mode +{mode}");
+            // The hostile comment, as a bound value: exactly its table.
+            let got: Vec<String> = c
+                .exec(by_comment, (V::from("ops_isp"), V::from(comment)))
+                .await
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(got, vec!["hostile".to_owned()], "{at}");
+            let back: Vec<String> = c
+                .exec(
+                    "SELECT TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    ("ops_isp", "hostile"),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(back, vec![comment.to_owned()], "{at}");
+            for v in &hostile {
+                let v = v.clone();
+                let prepared: Vec<String> = c
+                    .exec(by_name, (V::from("ops_isp"), v.clone()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{at} {v:?}: {e}"));
+                assert!(prepared.is_empty(), "{at} {v:?}: {prepared:?}");
+                let text = by_name
+                    .replacen('?', "'ops_isp'", 1)
+                    .replacen('?', &hex(&v), 1);
+                let texted: Vec<String> = c
+                    .query(&text)
+                    .await
+                    .unwrap_or_else(|e| panic!("{at} {text}: {e}"));
+                assert_eq!(prepared, texted, "{at} {v:?}");
+                // NULL is NULL, never the text "NULL".
+                let null: Vec<String> = c
+                    .exec(by_name, (V::from("ops_isp"), V::NULL))
+                    .await
+                    .unwrap_or_else(|e| panic!("{at} NULL: {e}"));
+                assert!(null.is_empty(), "{at} NULL: {null:?}");
+            }
+            // The session is still usable: nothing ran but the reads.
+            let n: u64 = c.query_first("SELECT 1").await.unwrap().unwrap();
+            assert_eq!(n, 1, "{at}");
+        }
+    }
+    // Nothing was created or dropped by a value.
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let n: u64 = c
+        .query_first("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'ops_isp' AND TABLE_NAME = 'hostile'")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+// ---- SE775b: information_schema in SQL-level PREPARE on an engine-only tenant ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_OPS_STACK, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn ops_information_schema_in_sql_prepare_stays_in_the_tenant() {
+    // The text of `PREPARE ... FROM` is planned again under the executing
+    // session's tenant when it runs (`EXECUTE`), so an engine-only tenant
+    // may prepare `information_schema` reads (39051 before). Another
+    // tenant's tables never show, whether the text is a literal, a user
+    // variable, or built with CONCAT; naming the other tenant's table is
+    // refused.
+    let mut a = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut a, "CREATE DATABASE IF NOT EXISTS ops_iso_a").await;
+    must(
+        &mut a,
+        "CREATE TABLE IF NOT EXISTS ops_iso_a.secret (id INT PRIMARY KEY)",
+    )
+    .await;
+    stack(&["tenant", "opsiso"]);
+    let b_user = "opsiso.app";
+    let mut b = connect_as(&var("SPRIG_LIVE_GW1_MYSQL"), b_user, None).await;
+    must(&mut b, "CREATE DATABASE IF NOT EXISTS ops_iso_b").await;
+    must(
+        &mut b,
+        "CREATE TABLE IF NOT EXISTS ops_iso_b.mine (id INT PRIMARY KEY)",
+    )
+    .await;
+    drop(b);
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        let mut b = connect_as(&var(port), b_user, None).await;
+        // A literal text: all of B's tables, none of A's.
+        must(
+            &mut b,
+            "PREPARE ps FROM 'SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES'",
+        )
+        .await;
+        let all: Vec<(String, String)> = b.query("EXECUTE ps").await.unwrap();
+        assert!(
+            all.iter().any(|(s, t)| s == "ops_iso_b" && t == "mine"),
+            "{port}: {all:?}"
+        );
+        assert!(
+            !all.iter()
+                .any(|(s, t)| s.contains("ops_iso_a") || t == "secret"),
+            "{port}: {all:?}"
+        );
+        // Naming A's schema in the text: nothing.
+        must(
+            &mut b,
+            "PREPARE ps FROM 'SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ''ops_iso_a'''",
+        )
+        .await;
+        let none: Vec<(String, String)> = b.query("EXECUTE ps").await.unwrap();
+        assert!(none.is_empty(), "{port}: {none:?}");
+        // The text in a user variable, and built with CONCAT.
+        must(
+            &mut b,
+            "SET @v = 'SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ''ops_iso_a'''",
+        )
+        .await;
+        must(&mut b, "PREPARE ps FROM @v").await;
+        let none: Vec<(String, String)> = b.query("EXECUTE ps").await.unwrap();
+        assert!(none.is_empty(), "{port} @v: {none:?}");
+        for db in ["ops_iso_a", "ops_iso_b"] {
+            must(&mut b, &format!("SET @db = '{db}'")).await;
+            must(
+                &mut b,
+                "SET @q = CONCAT('SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ''', @db, '''')",
+            )
+            .await;
+            must(&mut b, "PREPARE ps FROM @q").await;
+            let got: Vec<(String, String)> = b.query("EXECUTE ps").await.unwrap();
+            if db == "ops_iso_b" {
+                assert_eq!(
+                    got,
+                    vec![("ops_iso_b".to_owned(), "mine".to_owned())],
+                    "{port}"
+                );
+            } else {
+                assert!(got.is_empty(), "{port} CONCAT {db}: {got:?}");
+            }
+        }
+        // A's table itself, directly or built: refused (no such database
+        // for B), never its rows.
+        must(
+            &mut b,
+            "SET @q = CONCAT('SELECT * FROM ', 'ops_iso_a', '.secret')",
+        )
+        .await;
+        for prep in [
+            "PREPARE ps FROM 'SELECT * FROM ops_iso_a.secret'",
+            "PREPARE ps FROM @q",
+        ] {
+            let r = match b.query_drop(prep).await {
+                Ok(()) => b
+                    .query::<mysql_async::Row, _>("EXECUTE ps")
+                    .await
+                    .map(|_| ()),
+                Err(e) => Err(e),
+            };
+            let e = r.expect_err(&format!("{port} {prep}: A's table was read"));
+            assert!(
+                matches!(code(&e), 1049 | 1146 | 1142 | 1044),
+                "{port} {prep}: {e}"
+            );
+        }
+        must(&mut b, "DEALLOCATE PREPARE ps").await;
+    }
+    // The MariaDB port's EXECUTE IMMEDIATE, the same way.
+    let mut b = connect_as(&var("SPRIG_LIVE_GW1_MARIADB"), b_user, None).await;
+    let none: Vec<(String, String)> = b
+        .query("EXECUTE IMMEDIATE 'SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ''ops_iso_a'''")
+        .await
+        .unwrap();
+    assert!(none.is_empty(), "{none:?}");
+}
+
+// ---- SE776: bound values written into a statement's text ----------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn ops_bound_values_in_text_paths_are_never_sql() {
+    // A prepared multi-table write runs as text at each execute with its
+    // values written in. Since SE776 they go in as `_utf8mb4 X'..'` after
+    // converting them from the client's character set: under any
+    // `sql_mode` a hostile value is stored byte for byte and matches
+    // nothing it shouldn't; a latin1 client's text arrives as its
+    // characters; gbk, sjis and big5 can't be chosen on an engine-only
+    // tenant (39960), so no value is ever read in them.
+    use mysql_async::Value as V;
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, "CREATE DATABASE IF NOT EXISTS ops_lit").await;
+    must(&mut c, "DROP TABLE IF EXISTS ops_lit.a").await;
+    must(&mut c, "DROP TABLE IF EXISTS ops_lit.b").await;
+    must(
+        &mut c,
+        "CREATE TABLE ops_lit.a (id INT PRIMARY KEY, v TEXT)",
+    )
+    .await;
+    must(
+        &mut c,
+        "CREATE TABLE ops_lit.b (id INT PRIMARY KEY, k VARCHAR(100))",
+    )
+    .await;
+    must(
+        &mut c,
+        "INSERT INTO ops_lit.b VALUES (1, 'key1'), (2, 'key2')",
+    )
+    .await;
+    let hostile: [&str; 8] = [
+        "x' OR '1'='1",
+        "x\\' OR 1=1 -- ",
+        "x\\\\' OR 1=1 #",
+        "*/ OR 1=1 /*",
+        "/*!50000 x' OR 1=1 */",
+        "') OR ('1'='1",
+        "\" OR \"1\"=\"1",
+        "\u{e9}\u{20ac}\u{6c49}\\' OR 1=1 -- ",
+    ];
+    let upd = "UPDATE ops_lit.a JOIN ops_lit.b ON a.id = b.id SET a.v = ? WHERE b.k = ?";
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        for mode in [
+            "",
+            "NO_BACKSLASH_ESCAPES",
+            "ANSI_QUOTES",
+            "NO_BACKSLASH_ESCAPES,ANSI_QUOTES",
+        ] {
+            let mut c = connect(port).await;
+            if !mode.is_empty() {
+                let base: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
+                must(&mut c, &format!("SET SESSION sql_mode = '{base},{mode}'")).await;
+            }
+            let at = format!("{port} +{mode}");
+            for v in hostile {
+                must(&mut c, "DELETE FROM ops_lit.a").await;
+                must(
+                    &mut c,
+                    "INSERT INTO ops_lit.a VALUES (1, 'one'), (2, 'two')",
+                )
+                .await;
+                // The value stored is the value bound, and only row 1 moved.
+                c.exec_drop(upd, (V::from(v), V::from("key1")))
+                    .await
+                    .unwrap_or_else(|e| panic!("{at} {v:?}: {e}"));
+                let rows: Vec<(i32, String)> = c
+                    .query("SELECT id, v FROM ops_lit.a ORDER BY id")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rows,
+                    vec![(1, v.to_owned()), (2, "two".to_owned())],
+                    "{at} {v:?}"
+                );
+                // As the key, it matches nothing (an injected OR would
+                // update both rows).
+                c.exec_drop(upd, (V::from("moved"), V::from(v)))
+                    .await
+                    .unwrap_or_else(|e| panic!("{at} key {v:?}: {e}"));
+                let moved: u64 = c
+                    .query_first("SELECT COUNT(*) FROM ops_lit.a WHERE v = 'moved'")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(moved, 0, "{at} key {v:?}");
+            }
+            // Bytes that are no text, as the key: nothing, no error.
+            c.exec_drop(
+                upd,
+                (
+                    V::from("moved"),
+                    V::Bytes(vec![0xBF, b'\\', b'\'', 0x00, 0xFF]),
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{at} binary key: {e}"));
+            // NULL stays NULL.
+            c.exec_drop(upd, (V::NULL, V::from("key2")))
+                .await
+                .unwrap_or_else(|e| panic!("{at} NULL: {e}"));
+            let n: u64 = c
+                .query_first("SELECT COUNT(*) FROM ops_lit.a WHERE id = 2 AND v IS NULL")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 1, "{at} NULL");
+        }
+        // A latin1 client: its bytes are characters (é, €), stored as such.
+        let mut c = connect(port).await;
+        must(&mut c, "SET NAMES latin1").await;
+        c.exec_drop(upd, (V::Bytes(vec![0xE9, 0x80]), V::from("key1")))
+            .await
+            .unwrap_or_else(|e| panic!("{port} latin1: {e}"));
+        let mut u = connect(port).await;
+        let v: String = u
+            .query_first("SELECT v FROM ops_lit.a WHERE id = 1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v, "\u{e9}\u{20ac}", "{port} latin1");
+        // gbk, sjis and big5 can't be the client's character set here.
+        for cs in ["gbk", "sjis", "big5"] {
+            let e = u
+                .query_drop(format!("SET NAMES {cs}"))
+                .await
+                .expect_err(&format!("{port} SET NAMES {cs}"));
+            assert_eq!(code(&e), 39960, "{port} {cs}: {e}");
+        }
+    }
+    // Nothing else changed: the key table is as it was.
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let keys: Vec<(i32, String)> = c
+        .query("SELECT id, k FROM ops_lit.b ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(keys, vec![(1, "key1".to_owned()), (2, "key2".to_owned())]);
+}

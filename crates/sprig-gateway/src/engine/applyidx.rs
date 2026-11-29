@@ -50,6 +50,9 @@ pub(crate) const COMMIT_EVERY: Duration = Duration::from_millis(200);
 const COMMIT_PENDING: u64 = 10_000;
 /// How often the dispatcher tells an idle-looking index how far it got.
 const MARK_EVERY: Duration = Duration::from_millis(50);
+/// How often a reader waiting for its unit's commits looks at the unit's
+/// applied index (entries with no payload move it without a dispatch).
+const APPLIED_POLL: Duration = Duration::from_millis(5);
 /// How often an index with no changes of its own raises its floor.
 const FLOOR_EVERY: Duration = Duration::from_secs(1);
 /// A failed index is built again (from a fresh read of its rows) no sooner
@@ -204,6 +207,8 @@ struct State {
     committed: u64,
     /// Rows the build wrote.
     built: u64,
+    /// When the running build (from the table's rows) began.
+    build_started: Option<Instant>,
     /// When it failed.
     failed_at: Option<Instant>,
 }
@@ -286,13 +291,7 @@ impl Handle {
             }
             let now = Instant::now();
             if now >= until {
-                return Err(SprigError::new(
-                    SprigCode::SearchIndexNotReady,
-                    format!(
-                        "the index is still being built ({} rows so far); try again",
-                        st.built
-                    ),
-                ));
+                return Err(building(&st));
             }
             st = self
                 .changed
@@ -326,7 +325,13 @@ impl Handle {
             }
             let now = Instant::now();
             if now >= until {
-                return Err(timed_out());
+                // A build from the rows (a rebuild after a failure or a
+                // snapshot) says how far it got; a replay of the log says
+                // how far behind the unit's commits it still is.
+                if st.phase == Phase::Building {
+                    return Err(building(&st));
+                }
+                return Err(catching_up(st.committed, target));
             }
             st = self
                 .changed
@@ -335,6 +340,33 @@ impl Handle {
                 .0;
         }
     }
+}
+
+/// 39824: the index is being built from the table's rows, with how far it
+/// got (SE936).
+fn building(st: &State) -> SprigError {
+    let secs = st.build_started.map_or(0, |t| t.elapsed().as_secs());
+    SprigError::new(
+        SprigCode::SearchIndexNotReady,
+        format!(
+            "the index is being built from the table's rows: {} rows indexed so far, {secs} s in; \
+             it answers once the build is done (try again)",
+            st.built
+        ),
+    )
+}
+
+/// 39826, retryable: the index is still replaying the unit's commits.
+fn catching_up(committed: u64, target: u64) -> SprigError {
+    let mut e = SprigError::new(
+        SprigCode::SearchWaitTimeout,
+        format!(
+            "the index didn't catch up with the latest commits in time: it covers the unit's log \
+             up to entry {committed} of {target} (try again)"
+        ),
+    );
+    e.retryable = true;
+    e
 }
 
 fn failed(m: &str) -> SprigError {
@@ -536,6 +568,16 @@ impl Dispatcher {
 
     /// Waits until every change of `h`'s unit up to `target` was handed to
     /// it, then queues a flush behind them.
+    ///
+    /// An entry with no payload (a new leader's first entry, a membership
+    /// change) never reaches the observers, so after a restart or an
+    /// election the unit's target can sit above the last entry dispatched
+    /// until the next write: every reader then waited out its timeout
+    /// (39826 for minutes after a `kill -9`, SE936). Once the unit's log is
+    /// applied up to `target`, every entry at or below it was handed over
+    /// (the observers run inside the apply, before the applied index
+    /// moves), so the ones above the last dispatched carried no changes:
+    /// the flush covers `target`.
     fn flush_after(&self, h: &Handle, target: u64, until: Instant) -> Result<()> {
         let mut units = lock(&self.units);
         loop {
@@ -544,13 +586,22 @@ impl Dispatcher {
                 h.send(Msg::Flush(d));
                 return Ok(());
             }
+            if self.eng.consensus().applied_index(h.unit) >= target {
+                if let Some(us) = units.get_mut(&h.unit) {
+                    us.dispatched = us.dispatched.max(target);
+                }
+                h.send(Msg::Flush(target));
+                return Ok(());
+            }
             let now = Instant::now();
             if now >= until {
                 return Err(timed_out());
             }
+            // The applied index moves without a dispatch for entries with
+            // no payload: look again soon.
             units = self
                 .progress
-                .wait_timeout(units, until - now)
+                .wait_timeout(units, (until - now).min(APPLIED_POLL))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -597,6 +648,7 @@ impl Dispatcher {
                 },
                 committed: from.unwrap_or(0),
                 built: 0,
+                build_started: None,
                 failed_at: None,
             }),
             changed: Condvar::new(),
@@ -827,9 +879,8 @@ impl Worker {
                 n += 1;
                 self.store.upsert(&k[keys::PREFIX_LEN..], v, n)?;
             }
-            if n % 65_536 < BUILD_BATCH as u64 {
-                self.set(|s| s.built = n);
-            }
+            // Progress for the readers' "being built" answers.
+            lock(&self.h.state).built = n;
             match batch.last() {
                 Some((k, _)) if batch.len() == BUILD_BATCH => {
                     lo = keys::prefix_end(k).unwrap_or_else(|| hi.clone());
@@ -868,6 +919,10 @@ impl Worker {
         let Some(_slot) = BuildSlot::take(&self.h) else {
             return Ok(());
         };
+        self.set(|s| {
+            s.built = 0;
+            s.build_started = Some(Instant::now());
+        });
         let n = self.build_rows()?;
         self.set(|s| s.built = n);
         self.commit(seen)

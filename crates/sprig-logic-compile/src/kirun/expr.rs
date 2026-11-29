@@ -324,11 +324,70 @@ fn err(at: usize, m: &str) -> ParseError {
     }
 }
 
+/// Most levels of brackets an expression may nest, and most operators it
+/// may hold: parsing one recurses per bracket, and the tree it builds
+/// (walked recursively by lowering and evaluation) is as deep as its
+/// operator chains.
+pub const MAX_EXPRESSION_DEPTH: usize = 64;
+/// See [`MAX_EXPRESSION_DEPTH`].
+pub const MAX_EXPRESSION_OPERATORS: usize = 512;
+
+/// Checks an expression's shape before any parser sees it, without
+/// recursion: bracket depth (`(`, `[`, `{`) and the number of operators,
+/// string literals skipped.
+///
+/// # Errors
+/// What is over the limit.
+pub fn expression_shape(src: &str) -> std::result::Result<(), String> {
+    let b = src.as_bytes();
+    let (mut depth, mut ops, mut i) = (0usize, 0usize, 0usize);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_EXPRESSION_DEPTH {
+                    return Err(format!(
+                        "the expression nests more than {MAX_EXPRESSION_DEPTH} levels of brackets"
+                    ));
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=' | b'!' | b'&' | b'|' | b'^'
+            | b'?' | b'~' => ops += 1,
+            c if c.is_ascii_alphabetic() => {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if matches!(&src[s..i], "and" | "or" | "not") {
+                    ops += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if ops > MAX_EXPRESSION_OPERATORS {
+            return Err(format!(
+                "the expression has more than {MAX_EXPRESSION_OPERATORS} operators"
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Parses one expression.
 ///
 /// # Errors
 /// A [`ParseError`] for anything outside the grammar.
 pub fn parse(src: &str) -> Result<KExpr, ParseError> {
+    expression_shape(src).map_err(|m| err(0, &m))?;
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -537,6 +596,28 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deep or operator-heavy expressions are refused before parsing; up
+    /// to the limits they parse.
+    #[test]
+    fn expression_shapes_are_bounded() {
+        let parens = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&parens(MAX_EXPRESSION_DEPTH)).is_ok());
+        for deep in [
+            parens(MAX_EXPRESSION_DEPTH + 1),
+            parens(100_000),
+            format!("{}1", "-".repeat(100_000)),
+            format!("{}1", "not ".repeat(100_000)),
+            format!("1{}", "+1".repeat(100_000)),
+            format!("{}1{}", "[".repeat(100_000), "]".repeat(100_000)),
+        ] {
+            let e = parse(&deep).unwrap_err();
+            assert!(e.message.contains("more than"), "{e}");
+        }
+        assert!(parse(&format!("1{}", "+1".repeat(MAX_EXPRESSION_OPERATORS))).is_ok());
+        // Operators inside string literals don't count.
+        assert!(parse(&format!("'{}'", "+(".repeat(10_000))).is_ok());
+    }
 
     fn p(s: &str) -> KExpr {
         parse(s).unwrap_or_else(|e| panic!("{s}: {e}"))

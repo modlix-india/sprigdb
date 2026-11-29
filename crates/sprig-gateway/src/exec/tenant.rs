@@ -1580,13 +1580,26 @@ impl PassSession {
                 rw.internal = ts.types.internal;
                 let dbs = crate::tenant::authz::DbVisibility::of(ts);
                 let visible = |d: &sprig_sql::names::LogicalDb| dbs.allows(d);
+                // SE775b: a tenant with no MariaDB, by its session's backend
+                // and by the placement known now, both, for this statement:
+                // its `PREPARE` texts are the engine's own (`sqlprep`),
+                // planned again under this tenant when they run, and never
+                // reach a backend as written. Anything else fails closed.
+                let engine_only = crate::tenant::locator::ENGINE_ONLY_CLUSTER;
+                let replanned = ts.principal.backend.cluster.as_str() == engine_only
+                    && ts
+                        .services()
+                        .locator
+                        .cached_cluster(ts.tenant)
+                        .is_some_and(|c| c.as_str() == engine_only);
                 let pctx = PlanCtx::new(rw, &ts.services().columns)
                     .vis(ts.visibility(self.persona))
                     .sessions(&sessions)
                     .visible(&visible)
                     // Account columns mapped inside MariaDB.
                     .stored_names(crate::tenant::stored_names::ready(&ts.principal.backend.cluster))
-                    .oracle(self.oracle_mode());
+                    .oracle(self.oracle_mode())
+                    .prepares_replanned(replanned);
                 plan(text, &pctx)
             };
             match r {

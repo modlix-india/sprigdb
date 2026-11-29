@@ -815,14 +815,15 @@ async fn raw_empty_password_is_one_nul() {
 /// time. Before, the gateway dropped the connection and clients reported
 /// "2013 Lost connection" once a name's delays grew past the timeout.
 ///
-/// The first attempt is the process's first plain-TCP login, which waits
-/// for the generated RSA key (seconds in a debug build on a slow machine).
-/// That wait counted toward the deadline too, and on a CI runner it cut the
-/// login off with no packet at all; it is the gateway's wait now, as the
-/// delays are (`sprig_auth::login_waits` has the timing cases on a paused
-/// clock).
+/// The process's first plain-TCP login waits for the generated RSA key
+/// (0.8 to 3.9 s in a debug build, sometimes past 5 s). That wait is the
+/// gateway's, as the delays are (`sprig_auth::login_waits` has the timing
+/// cases on a paused clock), but it fell inside this test's fixed 5 s
+/// client timeout and the test flaked (SE930). So the key is generated
+/// first, before any attempt is timed.
 #[tokio::test]
 async fn delayed_refusals_outlast_the_handshake_timeout() {
+    assert!(super::rsa::key_for("").await.is_some(), "RSA key generated");
     let gw = Gateway::start(TlsMode::Off).await;
     let mut specs = gw.specs.clone();
     for s in &mut specs {

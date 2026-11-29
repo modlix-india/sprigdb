@@ -9,9 +9,9 @@ sidebar:
 
 This page covers embeddings: storing them, computing distances, and finding the nearest ones.
 
-> **On SprigDB's own storage engine** (every database created since the engine replaced MariaDB), the `VECTOR(n)` column type and `VECTOR INDEX` aren't available yet. What works there: [embedded columns](#embedded-columns), `AI_EMBED`, and the functions `VEC_DISTANCE_COSINE(a, b)`, `VEC_DISTANCE_EUCLIDEAN(a, b)`, `VEC_FromText('[...]')` and `VEC_ToText(v)` over binary strings of little-endian 32-bit floats (a `VARBINARY` column holds them). Two vectors of different lengths give `NULL`, and so does the cosine distance of a zero vector; a binary string that isn't a whole number of floats is error 4206, and text that isn't a JSON array of numbers error 4205. Searches over them are exact.
+> **On SprigDB's own storage engine** (every database created since the engine replaced MariaDB), `VECTOR(n)` columns and `VECTOR INDEX`, [embedded columns](#embedded-columns) and `AI_EMBED`, `$vectorSearch` on MongoDB collections, and the Vectors API all work. The functions `VEC_DISTANCE_COSINE(a, b)`, `VEC_DISTANCE_EUCLIDEAN(a, b)`, `VEC_FromText('[...]')` and `VEC_ToText(v)` also take binary strings of little-endian 32-bit floats. Two vectors of different lengths give `NULL`, and so does the cosine distance of a zero vector; a binary string that isn't a whole number of floats is error 4206, and text that isn't a JSON array of numbers error 4205.
 
-The rest of this page describes vectors as they work on MariaDB tables of SprigDB's earlier MariaDB-based layout: `VECTOR` columns with MariaDB's vector index (an HNSW graph), fields of MongoDB documents searched with `$vectorSearch`, and standalone vector indexes managed through the Vectors API over REST and gRPC. Sections marked "on the storage engine" say what differs there; `$vectorSearch` on engine collections is described [below](#on-the-storage-engine).
+Some sections also describe SprigDB's earlier MariaDB-based layout, where vectors are MariaDB rows with MariaDB's vector index (an HNSW graph); they say so. Sections marked "on the storage engine" say what differs there, and `$vectorSearch` on engine collections is described [below](#on-the-storage-engine).
 
 Your application can create embeddings with the model of its choice and store them as arrays of 32-bit floats. Or a SQL table can declare an [embedded column](#embedded-columns), which SprigDB fills itself with its bundled embedding model.
 
@@ -147,7 +147,7 @@ ORDER BY SPRIG_HYBRID(MATCH (body) AGAINST ('late delivery'),
 LIMIT 10
 ```
 
-The vector list comes from the table's `VECTOR INDEX` when its graph is ready. Every row is read instead when the graph isn't ready or gives fewer rows than asked, inside a transaction that has changed rows, or when the `WHERE` keeps too few of the nearest rows. Only the rows returned are read again for the result, by primary key. `SPRIG_HYBRID` must be the only `ORDER BY` key, descending, with a `LIMIT`, on one table (it may also appear in the select list). Ties are broken by primary key, so another sort key after it isn't accepted. Anywhere else, with a join, with another `ORDER BY` key, with `FOR UPDATE` or `LOCK IN SHARE MODE` (the searches would lock every candidate they read, not just the rows returned), or with a `WHERE` that calls `RAND()` or assigns a variable, the statement fails with error 39960 ("This statement can't run on the storage engine yet", naming the reason). A `LIMIT` + `OFFSET` or `candidates` above 10,000 fails with 39738, and malformed settings with 1210.
+The vector list comes from the table's `VECTOR INDEX` when its graph is ready. Every row is read instead when the graph isn't ready or gives fewer rows than asked, inside a transaction that has changed rows, or when the `WHERE` keeps too few of the nearest rows. Only the rows returned are read again for the result, by primary key. `SPRIG_HYBRID` must be the only `ORDER BY` key, descending, with a `LIMIT`, on one table (it may also appear in the select list). Ties are broken by primary key, so another sort key after it isn't accepted. `LIMIT 0` returns no rows without searching. Anywhere else, with a join, with another `ORDER BY` key, with `SQL_CALC_FOUND_ROWS` (the statement holds only the fused rows, so `FOUND_ROWS()` couldn't count the rest), with `FOR UPDATE` or `LOCK IN SHARE MODE` or inside a `SERIALIZABLE` transaction (the searches would lock every candidate they read, not just the rows returned), or with a `WHERE` that calls `RAND()` or assigns a variable, the statement fails with error 39960 ("This statement can't run on the storage engine yet", naming the reason). A prepared statement fails the same way at `PREPARE`, except inside a `SERIALIZABLE` transaction, which is known only at each `EXECUTE`. A `LIMIT` + `OFFSET` or `candidates` above 10,000 fails with 39738, and malformed settings with 1210.
 
 Both indexes follow the latest commits. Under `REPEATABLE READ`, a row deleted or changed after your transaction's snapshot was taken can be missing from both lists, though your snapshot still sees its old version. The search may then miss it, but it never returns a row your snapshot doesn't hold.
 
@@ -208,7 +208,7 @@ ALTER TABLE items ADD COLUMN embedding VECTOR(384)
   USING MODEL 'local:bge-small';
 ```
 
-The model `local:bge-small` is bundled with SprigDB: BAAI's bge-small-en-v1.5, 384 dimensions, English. It runs inside SprigDB's own processes, so your rows never leave SprigDB. The full syntax and its rules are in [Search and vectors in SQL](../sql/search-and-vectors.md#embedded-columns).
+The model `local:bge-small` is bundled with SprigDB: BAAI's bge-small-en-v1.5, 384 dimensions, English. It runs inside SprigDB's own processes, so your rows never leave SprigDB. An operator may add other local aliases in `ai.embedding_models`, but each one runs the same bundled model, so it must say `"dimensions": 384`; while the setting has a local alias of other dimensions, declarations are refused (39997) until it is fixed. The full syntax and its rules are in [Search and vectors in SQL](../sql/search-and-vectors.md#embedded-columns).
 
 ### How the column is filled
 
@@ -233,7 +233,11 @@ A column declared before the engine had the `VECTOR` type is stored as `VARBINAR
 ALTER TABLE items MODIFY COLUMN embedding VECTOR(384);
 ```
 
-The switch checks every row and holds the table's other statements while it runs, so choose a quiet moment for a large table. A row whose stored bytes aren't a vector of `n` finite floats is embedded again. Like any definition change, the switch ends open change feeds on the table.
+The switch checks every row and holds the table's other statements while it runs, so choose a quiet moment for a large table. A row whose stored bytes aren't a vector of `n` finite floats is set to `NULL` and embedded again, unless a client changed it meanwhile. If more than a tenth of the stored values aren't vectors, SprigDB changes none of them: the column stays `VARBINARY`, and `SHOW EMBEDDED COLUMNS` shows it as `failed`, with the count in its error. Fix or clear those values, or declare the column again (below), and the switch is tried again within 30 minutes.
+
+SprigDB doesn't switch a column by itself in two more cases, and the column keeps working as before: when row-level security limits its declarer on the table (the switch would read past the policies), and when its model alias is a local one declared with other dimensions than the bundled model's 384 (earlier builds accepted that; the vectors are the bundled model's all the same). `SHOW EMBEDDED COLUMNS` says why in the second case; declare the column again with `local:bge-small` and `VECTOR(384)` to fix it.
+
+Open change feeds on the table get one `ddl` event for the switch, like any definition change, and go on. The switch sends no row events.
 
 ### Searching
 
