@@ -513,10 +513,16 @@ pub(crate) fn index(def: &Def, rows_estimate: u64) -> Answer {
         for (i, p) in k.parts.iter().enumerate() {
             let seq = (i + 1).to_string();
             let coll = if p.desc { "D" } else { "A" };
-            let card = rows_estimate.to_string();
+            // MariaDB counts no cardinality for a vector key.
+            let vector = k.kind == KeyKind::Vector;
+            let card = (!vector).then(|| rows_estimate.to_string());
             let sub = p.len.map(|l| l.to_string());
             let nullable = def.col(&p.col).is_some_and(|ci| !def.cols[ci].not_null);
-            let itype = k.using.clone().unwrap_or_else(|| "BTREE".into());
+            let itype = if vector {
+                "VECTOR".into()
+            } else {
+                k.using.clone().unwrap_or_else(|| "BTREE".into())
+            };
             let icomment = k.comment.clone().unwrap_or_default();
             let ignored = if k.ignored { "YES" } else { "NO" };
             out.push(encode_text_row([
@@ -526,7 +532,7 @@ pub(crate) fn index(def: &Def, rows_estimate: u64) -> Answer {
                 Some(seq.as_bytes()),
                 Some(p.col.as_bytes()),
                 Some(coll.as_bytes()),
-                Some(card.as_bytes()),
+                card.as_deref().map(str::as_bytes),
                 sub.as_deref().map(str::as_bytes),
                 None,
                 Some(if nullable {

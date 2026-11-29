@@ -113,7 +113,7 @@ ALTER {DATABASE | SCHEMA} [db_name] SPRIG RESET (key [, ...])
 **Privileges:** `ALTER` on the database.
 
 ```sql test
-ALTER DATABASE SPRIG SET (auto_index.mode = 'approve');   -- the current database
+ALTER DATABASE SPRIG SET (auto_index.mode = 'recommend');   -- the current database
 SELECT SETTING_NAME, VALUE, SOURCE_SCOPE
 FROM information_schema.SPRIG_SETTINGS
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
@@ -122,7 +122,7 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
 
 ```text output
 SETTING_NAME	VALUE	SOURCE_SCOPE
-auto_index.mode	approve	database
+auto_index.mode	recommend	database
 ```
 
 The table's own value was reset above, so it now takes the database's. With a name: `ALTER DATABASE shop SPRIG SET (…)`.
@@ -182,7 +182,7 @@ Bounds apply to scopes narrower than the one that sets them. Tenant bounds bind 
 
 ```sql
 ALTER TENANT SPRIG SET BOUNDS (auto_index.max_per_table MAX 6,
-                              auto_index.mode ALLOWED ('on', 'recommend'));
+                              auto_index.mode ALLOWED ('recommend'));
 ALTER TENANT SPRIG RESET BOUNDS (auto_index.max_per_table);
 ```
 
@@ -194,7 +194,7 @@ ALTER DATABASE SPRIG SET BOUNDS (auto_index.mode LOCKED);
 
 ```sql test-error
 -- auto_index.mode is locked for every table of the database: 39083
-ALTER TABLE orders SPRIG SET (auto_index.mode = 'off');
+ALTER TABLE orders SPRIG SET (auto_index.mode = 'auto');
 ```
 
 ```sql test
@@ -284,7 +284,7 @@ Some object-scope settings start work when you set them:
 
 | Key | Effect |
 |---|---|
-| `stream.change_topic` | `true` creates the table's change topic; `false` drops it. See [Streams, queues and sinks](streams-queues-sinks.md) |
+| `stream.change_topic` | Earlier MariaDB layout only: on the storage engine every table has its change topic and this isn't a setting. See [Streams, queues and sinks](streams-queues-sinks.md#change-topics) |
 | `queue.change_exchange` | An exchange name starts forwarding the table's changes to it; empty stops. See [Streams, queues and sinks](streams-queues-sinks.md) |
 
 ## When changes apply

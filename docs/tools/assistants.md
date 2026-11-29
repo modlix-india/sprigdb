@@ -172,7 +172,7 @@ The tools each assistant may call, all as you:
 
 A tool call outside the assistant's role, or with invalid input, is refused; three refusals in one turn stop it with 39996.
 
-When `ai.share_data` is off, a query's rows are withheld and the assistant gets only its columns and row count. In the chat you still see every row: the stream's `result` line carries the whole result, and the model is told you have it, so it describes the result's shape and never guesses values. In `ASK`, which shows no results, it offers you the query instead, and an MCP client that isn't offered `propose_sql` is told to give you the query.
+Rows and values reach the provider only when `ai.share_data` is on for every database a tool call reads: the tool's `db`, the databases its SQL names, and the databases the views and stored routines it uses read. When sharing is off for any of them, a query's rows are withheld and the assistant gets only its columns and row count. The call is reduced this way, never refused, and it is reduced the same way when SprigDB can't tell what it reads (the tenant's catalog can't be loaded, or a view's or routine's definition can't be read). In the chat you still see every row: the stream's `result` line carries the whole result, and the model is told you have it, so it describes the result's shape and never guesses values. In `ASK`, which shows no results, it offers you the query instead, and an MCP client that isn't offered `propose_sql` is told to give you the query.
 
 When a tool fails (an unknown table, a statement that doesn't parse), the error the model gets says what to try next, such as listing the tables or fixing the statement and running it again.
 
@@ -186,9 +186,9 @@ The DBA assistant checks schemas with SprigDB's own rules, not the model's guess
 | Part | Holds |
 |---|---|
 | `findings` | Each one with a level: `error` (won't run as written, with the error code), `change` (runs, but SprigDB does something different, such as `ENGINE=MyISAM` becoming InnoDB or a `FULLTEXT` key becoming a search index), or `note` |
-| `groups`, `reference`, `unsharded`, `pins` | Table groups along your foreign keys, small code tables to pin `REFERENCE`, and the `SPRIG PIN` statements for them. Pins are optional: without them the sharding advisor designs groups from your workload |
+| `groups`, `reference`, `unsharded`, `pins` | Table groups along your foreign keys, small code tables to pin `REFERENCE`, and the `SPRIG PIN` statements for them. These belong to SprigDB's earlier MariaDB-based layout: on a tenant whose data is on the storage engine, pins and the sharding advisor aren't built (see [Sharding in SQL](../sql/sharding.md)), so skip them |
 | `load_order` | The tables, parents first |
-| `plan` | The import steps: dump options, the port to load through, pins, loading, checks |
+| `plan` | The import steps: dump options, the port to load through, pins, loading, checks. On the storage engine skip the pins step and the `SPRIG SHOW ADVICE` check: neither is built there |
 
 For MongoDB, sample documents are never read: only collection options, validators and indexes. The checks follow the [MySQL and MariaDB](../connect/mysql-and-mariadb.md) and [MongoDB](../connect/mongodb.md) pages: views, time-series and clustered collections, and `2d`, `geoHaystack` and wildcard indexes are errors (39662); sparse, partial and hidden index options are kept but don't change what the index holds.
 
@@ -197,7 +197,7 @@ For MongoDB, sample documents are never read: only collection options, validator
 Ask the DBA assistant which columns hold personal or sensitive data. Its `sensitive_columns` tool scans a database, or one table, and decides by fixed rules, so the same schema gives the same answer:
 
 - **Names, types, comments and constraints.** Column names are split into words (`customerEmail`, `date_of_birth`), and each category has its words: email, phone, birth date or age, national, tax, passport and licence numbers, card numbers and security codes, bank accounts and IBANs, addresses and postcodes, people's names, IP addresses (and `INET4`/`INET6` columns), locations (and spatial columns), passwords, keys and tokens, special categories (health, sex, ethnicity, religion and the like), salaries and credit scores, device ids, and long free text such as `notes`. A comment that says `PII`, `GDPR` or `sensitive`, or a `CHECK` that makes a column look like an email, counts too. Flags, counts and kinds of the data aren't the data: `email_verified`, `phone_type` and `TINYINT(1)` columns are left alone.
-- **Values, only with `ai.share_data` on.** Up to 200 values of each text column (50 columns a table, 20 tables a call) are read in a read-only transaction and matched against patterns: email addresses, phone numbers, card numbers that pass the Luhn check, US social security numbers, IBANs with valid check digits, IP addresses, and tokens or keys. Only the counts leave the gateway ("188 of 200 sampled values look like an email"), never a value. Matches raise a finding's confidence or find a column whose name hides its data; a large sample with no match lowers it.
+- **Values, only with `ai.share_data` on** for the database, and when the whole database is scanned, for each table sampled. Up to 200 values of each text column (50 columns a table, 20 tables a call) are read in a read-only transaction and matched against patterns: email addresses, phone numbers, card numbers that pass the Luhn check, US social security numbers, IBANs with valid check digits, IP addresses, and tokens or keys. Only the counts leave the gateway ("188 of 200 sampled values look like an email"), never a value. Matches raise a finding's confidence or find a column whose name hides its data; a large sample with no match lowers it.
 
 Each finding has a category, a confidence (`high`, `medium`, `low`) and its reasons, and the result says which tables have row-level security on. The assistant then suggests what SprigDB has: row-level security for whose rows a user sees, column-level grants or a view for which columns, and residency, which operators set for a whole tenant. SprigDB has no column masking.
 
@@ -247,7 +247,7 @@ The assistant fixes what the compile reports and compiles again, then proposes t
 
 The assistant may add a hint per column, as a line such as `status: one_of, values=paid|paid|new`, `total: decimal, min=5, max=500` or `email: email, domain=test.example` (also `nulls=20` for a share of NULLs in a nullable column). Composite unique keys are kept distinct among the generated rows. A `CHECK` that SprigDB doesn't understand is reported, and rows that fail it are refused when the statements run.
 
-The rows go to you only: the proposal's `generated` holds the `INSERT` statements (500 rows each, at most 4 MiB in all), and the assistant gets a summary of how each column was filled, with counts but no value. Over MCP, `generated` is returned only when `ai.share_data` is on, because it may hold existing keys. Accepting the proposal runs the inserts as you.
+The rows go to you only: the proposal's `generated` holds the `INSERT` statements (500 rows each, at most 4 MiB in all), and the assistant gets a summary of how each column was filled, with counts but no value. Over MCP, `generated` is returned only when `ai.share_data` is on for the table's database and for the databases of its foreign keys' parent tables, because it may hold their existing keys. Accepting the proposal runs the inserts as you.
 
 ## The data specialist
 
@@ -257,7 +257,7 @@ The data specialist answers questions about your data with queries it runs as yo
 - **It uses your glossary.** When a question uses a glossary term, it uses the term's definition and SQL exactly and says so. When you rely on a term that isn't there, it may propose one (`propose_glossary`) for an administrator to accept.
 - **It runs one read-only `SELECT`.** `run_query` runs inside a read-only transaction that is rolled back, capped at its limit (1 to 1,000 rows, 100 by default) and at `studio.statement_timeout_ms`. A write, a locking read or `SELECT ... INTO` is refused before anything runs.
 - **Results.** You see every row in the chat. With `ai.share_data` off, the model gets the columns and the row count only, so it describes the result rather than quoting numbers; with sharing on it gets up to 200 rows and 64 KiB and can state the figures.
-- **Explaining data.** `describe`, `relationships` and `column_stats` (counts, nulls and distinct estimates; minimum, maximum and common values only with sharing on) let it explain a table without reading rows.
+- **Explaining data.** `describe`, `relationships` and `column_stats` (counts, nulls and distinct estimates; minimum, maximum and common values only with sharing on for the table's database and what its view reads: without it, no values are even read) let it explain a table without reading rows.
 - **Charts.** It proposes a tile with `propose_tile`: a title, the database, one `SELECT`, and a chart spec. The query is planned as you (`EXPLAIN`, in a read-only transaction) and never run; one that doesn't plan goes back to the assistant to fix. The chart spec's mark must fit its shelves by [Show Me](dashboards.md#show-me)'s rules; one that doesn't goes back to the assistant with the marks that fit. The proposal reaches you as a card, and the dashboard's ask bar shows it as a preview tile you can accept into the dashboard.
 
 A chart spec is JSON text:
@@ -380,7 +380,7 @@ The data center's leading controller looks at each tenant once an hour. When the
 
 1. **The facts, measured by SprigDB:**
    - schema changes in the period (the object and the statement's verb, never its text);
-   - table sizes (approximate rows and bytes), compared with the previous digest, when they can be read (engine tables' sizes aren't read yet; the digest lists them under what is missing);
+   - table sizes (approximate rows and bytes per table), compared with the previous digest. On the storage engine they come from the planner's statistics plus the rows written since, and the store's byte estimates; nothing is scanned. A table with no statistics yet has its first 1,000 rows counted, so a larger one shows 1,000 (the DBA assistant's `catalog` tool, which also shows `approx_rows` and `approx_bytes`, marks it `rows_at_least`). MongoDB collections aren't sized yet. When sizes can't be read, the digest lists them under what is missing;
    - the five statements that took the most time (their normalized text, runs, mean and longest time, failures);
    - your tenant's statements, failures and mean time against the period before;
    - recommendations waiting for review (kind, target, age), automatic index proposals among them.

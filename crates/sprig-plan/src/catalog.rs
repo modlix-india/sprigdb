@@ -293,6 +293,16 @@ pub trait Catalog {
             format!("Unknown SEQUENCE: '{name}'"),
         ))
     }
+
+    /// The function computing the distance of the vector index on column
+    /// `column` of table `name` in database `schema`
+    /// (`VEC_DISTANCE_EUCLIDEAN` or `VEC_DISTANCE_COSINE`), which
+    /// MariaDB's `VEC_DISTANCE(a, b)` takes; `None` when the column has no
+    /// vector index.
+    fn vector_distance(&self, schema: &str, name: &str, column: &str) -> Option<&'static str> {
+        let _ = (schema, name, column);
+        None
+    }
 }
 
 /// A catalog of a fixed list of tables: `(database, table, definition)`.
@@ -304,6 +314,9 @@ pub struct Snapshot {
     pub tables: Vec<(String, String, Arc<TableDef>)>,
     /// The current database.
     pub default: Option<String>,
+    /// The vector indexes: database, table, column, and the distance
+    /// function ([`Catalog::vector_distance`]).
+    pub vectors: Vec<(String, String, String, &'static str)>,
 }
 
 impl Catalog for Snapshot {
@@ -328,5 +341,25 @@ impl Catalog for Snapshot {
 
     fn shared(&self) -> Option<Arc<dyn Catalog>> {
         Some(Arc::new(self.clone()))
+    }
+
+    fn vector_distance(&self, schema: &str, name: &str, column: &str) -> Option<&'static str> {
+        let same_db = |d: &String| d.eq_ignore_ascii_case(schema);
+        let exact = self
+            .vectors
+            .iter()
+            .any(|(d, n, _, _)| same_db(d) && n == name);
+        self.vectors
+            .iter()
+            .find(|(d, n, c, _)| {
+                same_db(d)
+                    && (if exact {
+                        n == name
+                    } else {
+                        n.eq_ignore_ascii_case(name)
+                    })
+                    && c.eq_ignore_ascii_case(column)
+            })
+            .map(|v| v.3)
     }
 }

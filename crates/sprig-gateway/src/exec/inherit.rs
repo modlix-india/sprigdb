@@ -623,16 +623,18 @@ impl PassSession {
                 Ok(Some(step))
             }
             Ok(Handled::Forward(sql)) => {
-                if let Some(ts) = self.tenant.as_deref_mut() {
+                let was = self.tenant.as_deref_mut().map(|ts| {
+                    let w = (ts.types.internal, ts.inherit.generated);
                     ts.types.internal = true;
                     ts.types.typed_plan = false;
                     ts.inherit.generated = true;
-                }
+                    w
+                });
                 let text = Bytes::from(sql.into_bytes());
                 let r = Box::pin(self.tenant_text(cx, &text, attrs, more, format, out)).await;
-                if let Some(ts) = self.tenant.as_deref_mut() {
-                    ts.types.internal = false;
-                    ts.inherit.generated = false;
+                if let (Some(ts), Some((internal, generated))) = (self.tenant.as_deref_mut(), was) {
+                    ts.types.internal = internal;
+                    ts.inherit.generated = generated;
                 }
                 r.map(Some)
             }

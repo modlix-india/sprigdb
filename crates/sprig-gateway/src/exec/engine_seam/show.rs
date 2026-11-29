@@ -21,6 +21,16 @@ impl PassSession {
     /// databases. `None`: not the engine's (the backend answers, as
     /// for a table that doesn't exist).
     pub(in crate::exec) async fn engine_show(&self, sql: &[u8]) -> Option<Result<Answer>> {
+        self.engine_show_with(sql, None).await
+    }
+
+    /// [`Self::engine_show`] with the session's facts, which the session
+    /// tables of an engine-only tenant read (SE642).
+    pub(in crate::exec) async fn engine_show_with(
+        &self,
+        sql: &[u8],
+        facts: Option<&crate::engine::infoschema::SessionFacts>,
+    ) -> Option<Result<Answer>> {
         let lex = sprig_sql::lex::LexOptions::mariadb();
         let toks: Vec<_> = sprig_sql::lex::lex(sql, &lex)
             .ok()?
@@ -44,7 +54,7 @@ impl PassSession {
             }
         });
         let Some(info) = described.or_else(|| classify(sql, &toks, false)) else {
-            return self.engine_infoschema(sql).await;
+            return self.engine_infoschema(sql, facts).await;
         };
         // An engine database has no MariaDB schema to ask.
         if info.kind == ShowKind::CreateDatabase {
@@ -428,7 +438,7 @@ impl PassSession {
         if info.kind == ShowKind::TableStatus {
             let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
             let sql = table_status_query(&schema_name, info.like.as_deref(), mysql);
-            return self.engine_infoschema(sql.as_bytes()).await;
+            return self.engine_infoschema(sql.as_bytes(), None).await;
         }
         let name = info.object.clone()?;
         // A sequence: its own text, or the table MariaDB keeps it in.
@@ -528,10 +538,16 @@ impl PassSession {
         };
         Some(match info.kind {
             ShowKind::CreateTable => match e.next_counter(ts.tenant.0, td).await {
-                Ok(next) if eng.temps.contains(&td.object) => Ok(show::create_table(
-                    &def.name,
-                    &crate::engine::temp::shown(&show::with_counter(&def, next)),
-                )),
+                Ok(next) if eng.temps.contains(&td.object) => {
+                    let text = show::with_counter(&def, next);
+                    let shown = self
+                        .eng
+                        .temps
+                        .iter()
+                        .find(|t| u64::from(t.object) == td.object.0)
+                        .map_or_else(|| crate::engine::temp::shown(&text), |t| t.shown(&text));
+                    Ok(show::create_table(&def.name, &shown))
+                }
                 Ok(next) => Ok(show::create_table(
                     &def.name,
                     &show::with_counter(&def, next),
@@ -1023,9 +1039,85 @@ impl PassSession {
 }
 
 impl PassSession {
+    /// What the session tables and `SHOW VARIABLES` / `SHOW STATUS` read on
+    /// an engine-only tenant (SE641, SE642).
+    pub(in crate::exec) fn session_facts(
+        &mut self,
+        cx: &crate::exec::ExecCtx<'_>,
+    ) -> crate::engine::infoschema::SessionFacts {
+        let vars = self.variable_rows(cx);
+        let status = self
+            .status_rows()
+            .into_iter()
+            .map(|(n, v)| (n.to_owned(), v))
+            .collect();
+        let mut f = crate::engine::infoschema::SessionFacts {
+            vars,
+            status,
+            ..Default::default()
+        };
+        if let Some(ts) = self.tenant.as_deref() {
+            f.account = (ts.principal.user.clone(), ts.principal.host.clone());
+            if let Some((p, enabled)) = crate::tenant::authz::privilege_rows(ts) {
+                f.privileges = Some(p);
+                f.enabled = enabled;
+            }
+            if let Some(cat) = ts.catalog() {
+                f.db_names = cat
+                    .databases
+                    .iter()
+                    .map(|d| (d.db_id, d.name.clone()))
+                    .collect();
+            }
+        }
+        f
+    }
+
+    /// Whether `sql` is one of the server's `SHOW` statements or reads one
+    /// of the session tables, on an engine-only tenant: the caller builds
+    /// [`Self::session_facts`] for it.
+    pub(in crate::exec) fn wants_session_facts(&self, sql: &[u8]) -> bool {
+        if !self.engine_only() {
+            return false;
+        }
+        if super::show_server::parse(sql).is_some() {
+            return true;
+        }
+        let Ok(text) = std::str::from_utf8(sql) else {
+            return false;
+        };
+        let l = text.to_ascii_lowercase();
+        l.contains("information_schema")
+            && crate::engine::infoschema::SESSION_TABLES
+                .iter()
+                .any(|t| l.contains(&t.to_ascii_lowercase()))
+    }
+
+    /// The server's `SHOW` statements on an engine-only tenant
+    /// (`show_server`), read from the client's text: `None` for any other
+    /// statement.
+    pub(in crate::exec) fn engine_server_show(
+        &self,
+        sql: &[u8],
+        facts: &crate::engine::infoschema::SessionFacts,
+    ) -> Option<Result<Answer>> {
+        if !self.engine_only() {
+            return None;
+        }
+        let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
+        super::show_server::respond(sql, mysql, facts)
+    }
+}
+
+impl PassSession {
     /// The engine's answer to an `information_schema` query about tables
     /// (`crate::engine::infoschema`).
-    async fn engine_infoschema(&self, sql: &[u8]) -> Option<Result<Answer>> {
+    #[allow(clippy::too_many_lines)] // the catalog, the counters, the answer
+    async fn engine_infoschema(
+        &self,
+        sql: &[u8],
+        facts: Option<&crate::engine::infoschema::SessionFacts>,
+    ) -> Option<Result<Answer>> {
         let text = std::str::from_utf8(sql).ok()?;
         // A tenant without MariaDB: the tables that name no schema too.
         let engine_only = self.tenant.as_deref().is_some_and(|ts| {
@@ -1048,11 +1140,22 @@ impl PassSession {
         }
         let ts = self.tenant.as_deref()?;
         // `SHOW COLUMNS` and `SHOW INDEX` of a temporary table read it;
-        // other queries list the catalog's tables only.
-        let cat = if strip_probe(text).is_some() {
+        // the MariaDB port lists the session's temporary tables too, as
+        // MariaDB does (SE643); MySQL lists none.
+        let maria = self.persona != sprig_proto_mysql::packets::Persona::MySql84;
+        let cat = if strip_probe(text).is_some() || (maria && !self.eng.temps.is_empty()) {
             self.eng.temps.overlay(ts.catalog()?)
         } else {
             Arc::clone(ts.catalog()?)
+        };
+        let temps: std::collections::HashMap<u64, &'static str> = if maria {
+            self.eng
+                .temps
+                .iter()
+                .map(|t| (u64::from(t.object), t.engine.unwrap_or("InnoDB")))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
         };
         let eng = catalog::of(&cat)?;
         // The MySQL port's `SHOW COLUMNS` and `SHOW INDEX` (queries over
@@ -1119,6 +1222,8 @@ impl PassSession {
             Vec::new()
         };
         let src = crate::engine::infoschema::Source {
+            session: facts.filter(|_| engine_only),
+            temps: &temps,
             eng,
             tenant: ts.tenant.0,
             counters: &counters,

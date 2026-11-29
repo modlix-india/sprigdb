@@ -162,16 +162,23 @@ fn query_json(r: &QueryRequest) -> serde_json::Value {
 }
 
 /// The caps a gRPC request asks for, clamped for Studio sessions.
-fn caps_of(core: &Core, c: &super::sql::Caller, r: &QueryRequest) -> super::sql::Caps {
-    core.studio.caps_for(
-        c,
-        &r.database,
-        super::sql::Caps {
-            max_rows: r.max_rows,
-            max_bytes: r.max_bytes,
-            timeout: (r.timeout_ms > 0).then(|| std::time::Duration::from_millis(r.timeout_ms)),
-        },
-    )
+async fn caps_of(
+    core: &Core,
+    c: &super::sql::Caller,
+    r: &QueryRequest,
+) -> Result<super::sql::Caps, Status> {
+    core.studio
+        .caps_for(
+            c,
+            &r.database,
+            super::sql::Caps {
+                max_rows: r.max_rows,
+                max_bytes: r.max_bytes,
+                timeout: (r.timeout_ms > 0).then(|| std::time::Duration::from_millis(r.timeout_ms)),
+            },
+        )
+        .await
+        .map_err(|e| st(&e))
 }
 
 #[derive(Clone)]
@@ -211,7 +218,7 @@ impl Sql for SqlSvc {
         }
         let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
         let engine = Arc::clone(&self.0.engine);
-        let caps = caps_of(&self.0, &c, &r);
+        let caps = caps_of(&self.0, &c, &r).await?;
         let call = SqlCall {
             database: r.database,
             sql: r.sql,
@@ -257,7 +264,7 @@ impl Sql for SqlSvc {
         let engine = Arc::clone(&self.0.engine);
         let max = engine.settings().max_buffered;
         let charge = engine.charge(&c);
-        let caps = caps_of(&self.0, &c, &r);
+        let caps = caps_of(&self.0, &c, &r).await?;
         let call = SqlCall {
             database: r.database,
             sql: r.sql,
@@ -755,7 +762,7 @@ async fn admin_call<R: AdminReq>(
     if route.service == "sprig.admin.v1.Operators" {
         let mtls = core
             .studio
-            .tenant_get(&sprig_studio::settings::OPERATOR_MTLS, None, None);
+            .process_get(&sprig_studio::settings::OPERATOR_MTLS);
         super::studio::ops::operators_cert_check(
             mtls.as_ref(),
             info.as_ref()

@@ -131,6 +131,9 @@ impl Cluster {
                     liveness_interval: Duration::from_millis(30),
                     liveness_timeout: Duration::from_millis(150),
                     static_voters: VOTERS.to_vec(),
+                    // These tests send replicas the log left behind a
+                    // snapshot: a leader keeps nothing for them (SE621).
+                    retain_log_bytes: 0,
                     ..RaftConfig::default()
                 },
                 store: {

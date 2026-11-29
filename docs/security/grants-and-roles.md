@@ -187,25 +187,13 @@ GRANT `order_clerk`@`%` TO `app`@`%`
 
 In Studio, **Access control** has two pages for this: **Users and access** lists accounts and their grants and builds `GRANT` statements (with `WITH GRANT OPTION` if you want), and **Roles and policies** lists roles and their grants. Both generate the statements and show them to you before running them.
 
-## How grants are enforced twice
+## How grants are enforced
 
-**In the gateway.** For each statement, the gateway checks every object it touches against the session's compiled privileges, and refuses with MySQL's error before anything reaches MariaDB. This covers every protocol: a MongoDB `find`, a Redis `GET`, a REST call or a Cypher query is checked against the same grants on the tables behind it. Privileges that MariaDB can't express (`SPRIG_*`, `BYPASS RLS`, `GRANT OPTION`, `CREATE USER`, settings) are checked only here.
+For each statement, the gateway checks every object it touches against the session's compiled privileges, and refuses with MySQL's error before the statement runs. This covers every protocol: a MongoDB `find`, a Redis `GET`, a REST call or a Cypher query is checked against the same grants on the tables behind it. Privileges that only SprigDB has (`SPRIG_*`, `BYPASS RLS`, `GRANT OPTION`, `CREATE USER`, settings) are checked the same way.
 
-**In MariaDB.** Every user of a tenant also has its own MariaDB account, named `t<tenant id>_u<user id>`, used for that user's statements. Its MariaDB grants are derived from the user's grants, translated to the tenant's shard schemas:
+For a query, the set of tables and columns it may read is fixed before it is planned: the planner sees only the tables the statement names, and storage serves only the columns it names, so column privileges apply exactly. A column the session wasn't checked for reads as nothing.
 
-| SprigDB grant | MariaDB grant |
-|---|---|
-| `*.*` | Every shard schema of the tenant (`t42_d%`), now and later; never the tenant's catalog schema |
-| `shop.*` | Every schema of database `shop` (`t42_d1_%`), now and later |
-| `shop.orders` | `orders` in each schema that holds it on that cluster |
-| `shop.orders (status)` | The column, in each schema that holds the table |
-| `FUNCTION shop.f` | The function in each schema that holds it |
-
-An account gets its own privileges plus those of every role granted to it; which roles are active is enforced by the gateway. Only data and object privileges reach MariaDB. Backend accounts' passwords are derived from a secret only gateways hold and are never stored; the accounts require TLS.
-
-So even a statement the gateway let through by mistake can only touch the tenant's own schemas, with the user's own rights. MariaDB also applies exact column-level rules, which the gateway checks only per table.
-
-Gateways keep the backend accounts in step with the grants: every account change updates them, and a sweep every `auth.reconcile_interval_seconds` (300) per tenant and cluster corrects any drift, for example a grant changed by hand on MariaDB. `sprig_auth_drift_corrections_total` counts corrections.
+An account gets its own privileges plus those of every role granted to it, and which roles are active is decided by the session.
 
 ## Pluggable authorization
 
@@ -220,7 +208,6 @@ Gateways keep the backend accounts in step with the grants: every account change
 | `auth.grants_on_drop` | text | `keep` | database, tenant, global | `keep` or `drop` grants when a table or database is dropped |
 | `auth.unsafe_privilege_action` | text | `warn` | tenant, dc, global | `warn` (drop server-wide privileges with 39350) or `error` (refuse with 1227) |
 | `auth.authorizer` | text | `mysql_grants` | tenant, dc, global | The authorization engine; applies to new sessions |
-| `auth.reconcile_interval_seconds` | int | 300 | dc, global (operator only) | Drift sweep of backend grants |
 
 ## Not supported yet
 

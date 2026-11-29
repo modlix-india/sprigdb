@@ -210,6 +210,17 @@ struct SlotState {
     writer_done_at: Option<Instant>,
     /// Since when the directory is known to be ahead of `current`.
     behind_since: Option<Instant>,
+    /// The versions of the changes committed through this node (a local
+    /// session's DDL, `GRANT`, `CREATE USER`, ...): no read here is served
+    /// a snapshot below them while a load can reach them (read your writes
+    /// across the node's sessions; [`TenantCache::committed`]).
+    floor: Want,
+    /// Writes replication applied to this node's records ([`TenantCache::applied`]),
+    /// counted; and how many of them the last successful writer load read.
+    /// While a load is still to read one, reads wait for it (SE645), and
+    /// get the cached snapshot if it fails or runs out of time (SE608).
+    applied: u64,
+    applied_loaded: u64,
 }
 
 struct Slot {
@@ -584,10 +595,33 @@ impl TenantCache {
         if let Some(c) = &st.current {
             st.reached = Want::of(c);
         }
+        st.applied += 1;
         // A load already running may have read before the write: one more
         // follows it (`finish`), from this node's records.
         st.writer_requested = true;
         self.inner.start_load(&slot, &mut st);
+    }
+
+    /// A change to `tenant`'s catalog committed through this node at
+    /// catalog version `catalog` and auth version `auth` (0: that kind
+    /// didn't move). From now on no read on this node is served a snapshot
+    /// below them: a reader waits for the load that reaches them (started
+    /// here), however fresh it asked for. The committing session asks
+    /// for its own version and gets an error if no load reaches it; another
+    /// reader whose own need is met gets the cached snapshot once the wait
+    /// runs out, as before (SE645: SE608's stale-while-reloading served a
+    /// follower's own new `CHECK` constraint late).
+    pub fn committed(&self, tenant: TenantId, catalog: u64, auth: u64) {
+        if catalog == 0 && auth == 0 {
+            return;
+        }
+        let slot = self.inner.slot(tenant);
+        let mut st = slot.lock();
+        st.floor = st.floor.max(Want { catalog, auth });
+        if st.current.is_some() && !st.floor.within(st.reached) {
+            st.want = st.want.max(st.floor);
+            self.inner.start_load(&slot, &mut st);
+        }
     }
 
     /// Drops `tenant` from the cache; `true` if it was cached.
@@ -685,24 +719,43 @@ impl Inner {
         // Read the clock only when a wait starts: a cached snapshot (every
         // statement's case) needs no deadline.
         let mut deadline = None;
+        // The caller's own need; `need` adds what was committed through
+        // this node (read your writes, `TenantCache::committed`).
+        let own = need;
+        let mut need = need;
         loop {
-            let (mut rx, seen) = {
+            let (mut rx, seen, applied_only) = {
                 let mut st = slot.lock();
+                need = need.max(st.floor);
                 if let Some(cur) = st.current.clone()
                     && need.within(st.reached)
+                    && st.applied_loaded >= st.applied
                 {
                     self.revalidate(slot, &mut st);
                     return Ok(cur);
                 }
+                // The caller's own need is met and only this node's writes
+                // (applied or committed here) are outstanding: wait for them
+                // no longer than `catalog.version_wait_ms`, then serve the
+                // snapshot (SE608 keeps reads up while a reload hangs).
+                let applied_only = st.current.is_some() && own.within(st.reached);
                 st.want = st.want.max(need);
                 self.start_load(slot, &mut st);
-                (slot.published.subscribe(), st.loads)
+                (slot.published.subscribe(), st.loads, applied_only)
             };
-            let deadline = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + limit);
+            let wait = if applied_only {
+                limit.min(self.config().version_wait)
+            } else {
+                limit
+            };
+            let deadline = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + wait);
             loop {
                 match tokio::time::timeout_at(deadline, rx.changed()).await {
                     Err(_) => {
-                        if latest && let Some(c) = slot.lock().current.clone() {
+                        let st = slot.lock();
+                        if let Some(c) = st.current.clone()
+                            && (latest || own.within(st.reached))
+                        {
                             return Ok(c);
                         }
                         return Err(load_timeout(slot.tenant, limit));
@@ -716,13 +769,16 @@ impl Inner {
                 }
                 if let Some(cur) = &st.current
                     && need.within(st.reached)
+                    && st.applied_loaded >= st.applied
                 {
                     return Ok(Arc::clone(cur));
                 }
                 if let Some(e) = &st.error
                     && !st.loading
                 {
-                    if latest && let Some(c) = &st.current {
+                    if let Some(c) = &st.current
+                        && (latest || own.within(st.reached))
+                    {
                         tracing::debug!(tenant = %slot.tenant, error = %e.message, "load failed; serving the cached catalog");
                         return Ok(Arc::clone(c));
                     }
@@ -1000,15 +1056,15 @@ fn count_load(incremental: bool, node: Node, outcome: &'static str) {
 async fn load_task(inner: Arc<Inner>, slot: Arc<Slot>) {
     let tenant = slot.tenant;
     loop {
-        let (prev, want, writer) = {
+        let (prev, want, writer, covers) = {
             let mut st = slot.lock();
             let w = std::mem::take(&mut st.writer_requested);
-            (st.current.clone(), st.want, w)
+            (st.current.clone(), st.want, w, st.applied)
         };
         let target = match inner.feed.versions(tenant).await {
             Ok(d) => want.max(Want::dir(d)),
             Err(e) if e.code() == Some(SprigCode::TenantNotReady) => {
-                finish(&inner, &slot, Err(e), want, writer);
+                finish(&inner, &slot, Err(e), want, writer, covers);
                 return;
             }
             // The global tier is down: load what the catalog has.
@@ -1021,6 +1077,7 @@ async fn load_task(inner: Arc<Inner>, slot: Arc<Slot>) {
             r.map(|(c, gap)| (c, gap, prev)),
             target,
             writer,
+            covers,
         );
         if !again {
             return;
@@ -1036,6 +1093,7 @@ fn finish(
     r: Result<(Arc<TenantCatalog>, bool, Option<Arc<TenantCatalog>>)>,
     target: Want,
     writer: bool,
+    covers: u64,
 ) -> bool {
     let mut loaded = None;
     let again = {
@@ -1054,6 +1112,8 @@ fn finish(
                 st.confirmed_at = Some(Instant::now());
                 if writer {
                     st.writer_done_at = Some(Instant::now());
+                    // A writer load reads every write applied before it.
+                    st.applied_loaded = st.applied_loaded.max(covers);
                 }
                 let caught_up = inner
                     .feed

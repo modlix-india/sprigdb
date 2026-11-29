@@ -3,6 +3,9 @@
 //!
 //! ```text
 //! docs-pack --model <dir> [--version <v>] [--out <file>] [--root <repo>] [--check-repro]
+//!           [--write-hash]
+//! docs-pack hash [--root <repo>]
+//! docs-pack verify (--model <dir> [--pack <file>] | --no-model) [--root <repo>]
 //! docs-pack eval --model <dir> [--pack <file>] [--golden <file>] [--version <v>]
 //!                [--root <repo>] [--verbose]
 //! docs-pack stats [--root <repo>]
@@ -17,14 +20,29 @@
 //!   It prints the chunk count, the size and the pack's SHA-256.
 //!   `--check-repro` builds twice from scratch and fails unless both builds
 //!   give the same bytes. The version defaults to the workspace's.
+//!   `--write-hash` also writes `docs/pack.sha256`, the pack the source tree
+//!   builds, which `sprig-docs` compiles into the binary, with this pack's
+//!   own SHA-256.
+//! - **Hash** brings `docs/pack.sha256` up to date with the pages without
+//!   the model: the version and the contents' SHA-256 (the model's fields
+//!   are kept; `pack` is emptied when the contents changed, since no pack
+//!   of the new contents was built). Run it after any change under `docs/`.
+//! - **Verify** checks `docs/pack.sha256` against the docs: the version,
+//!   the contents' SHA-256 and, with the model, the model. With the model
+//!   it builds the pack (or reads `--pack`) and also says whether its bytes
+//!   are the ones the file names: another machine's build can differ in a
+//!   few rounded embedding values, which nodes accept. `--no-model` checks
+//!   what the pages give without the model. Exits 1 when the file is stale.
 //! - **Eval** loads a pack, runs each question of the golden set
 //!   (default `docs/tests/retrieval-golden.toml`) through vector-only,
 //!   BM25-only and hybrid search, and reports recall@5 for each: the share
 //!   of questions with an answering chunk in the top five hits. Hybrid is
-//!   reciprocal-rank fusion (k = 60, at most two hits per page), with the
-//!   keyword list's vote weighted by the identifier boost when the query
-//!   names an exact identifier; plain fusion is reported beside it. Exits 1
-//!   when hybrid recall@5 is under 0.9.
+//!   the search nodes run (`sprig_docs::search::hybrid_hits`: exact
+//!   identifier hits lead, each list's best is kept, then reciprocal-rank
+//!   fusion with k = 60, at most two hits per page). Weighted fusion alone
+//!   (the keyword vote weighted by the identifier boost) and plain fusion
+//!   are reported beside it. Exits 1 when hybrid recall@5 is under 0.9 or
+//!   below BM25 alone.
 //! - **Stats** chunks the docs without the model and prints the chunk count
 //!   and sizes, the largest chunks first.
 
@@ -34,12 +52,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use sprig_docs::chunk::query_terms;
 use sprig_docs::index::DocsIndex;
 use sprig_docs::pack::{Chunk, Pack, chunk_pages, hex};
 use sprig_docs::page::read_pages;
+use sprig_docs::pinfile::{self, PinFile};
 use sprig_docs::search::{
-    Bm25, CANDIDATES, MAX_PER_PAGE, RRF_K, cap_per_page, cosine_top, ids, keyword_weight, rrf,
-    rrf_weighted,
+    Bm25, CANDIDATES, MAX_PER_PAGE, RRF_K, cap_per_page, cosine_top, hybrid_hits, ids,
+    keyword_weight, names_identifier, rrf, rrf_weighted,
 };
 use sprig_embed::Embedder;
 
@@ -66,7 +86,7 @@ impl Args {
 fn main() -> ExitCode {
     let mut rest: Vec<String> = std::env::args().skip(1).collect();
     let mode = match rest.first().map(String::as_str) {
-        Some(m @ ("eval" | "stats")) => {
+        Some(m @ ("eval" | "stats" | "verify" | "hash")) => {
             let m = m.to_owned();
             rest.remove(0);
             m
@@ -76,7 +96,9 @@ fn main() -> ExitCode {
     let args = Args { rest };
     if args.has("--help") || args.has("-h") {
         println!(
-            "docs-pack --model <dir> [--version <v>] [--out <file>] [--root <repo>] [--check-repro]\n\
+            "docs-pack --model <dir> [--version <v>] [--out <file>] [--root <repo>] [--check-repro] [--write-hash]\n\
+             docs-pack hash [--root <repo>]\n\
+             docs-pack verify (--model <dir> [--pack <file>] | --no-model) [--root <repo>]\n\
              docs-pack eval --model <dir> [--pack <file>] [--golden <file>] [--version <v>] [--root <repo>] [--verbose]\n\
              docs-pack stats [--root <repo>]"
         );
@@ -85,6 +107,8 @@ fn main() -> ExitCode {
     let result = match mode.as_str() {
         "eval" => run_eval(&args),
         "stats" => run_stats(&args),
+        "verify" => run_verify(&args),
+        "hash" => run_hash(&args),
         _ => run_build(&args),
     };
     match result {
@@ -168,6 +192,12 @@ fn run_build(args: &Args) -> Result<ExitCode, String> {
     println!("built in {:.1}s", took.as_secs_f64());
     token_report(&pack, &model)?;
 
+    if args.has("--write-hash") {
+        let path = pin_path(&root);
+        std::fs::write(&path, pin_of(&pack, &bytes).render())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("hash     written to {}", path.display());
+    }
     if args.has("--check-repro") {
         let again = build(&root, &version, &model)?.0;
         if again == bytes {
@@ -184,6 +214,151 @@ fn run_build(args: &Args) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `docs/pack.sha256` under `root`.
+fn pin_path(root: &Path) -> PathBuf {
+    root.join("docs").join(pinfile::FILE_NAME)
+}
+
+/// What `docs/pack.sha256` says about `pack`, whose file is `bytes`.
+fn pin_of(pack: &Pack, bytes: &[u8]) -> PinFile {
+    PinFile {
+        version: pack.version.clone(),
+        pack: hex(&bytes[bytes.len() - 32..]),
+        content: hex(&pack.content_sha256()),
+        model: pack.model_id.clone(),
+        model_sha256: hex(&pack.model_sha256),
+    }
+}
+
+/// The docs under `root` as release `version`'s pack without embeddings,
+/// for the model `pin` names: what [`Pack::content_sha256`] compares.
+fn bare_pack(root: &Path, version: &str, pin: &PinFile) -> Result<Pack, String> {
+    let pages = read_pages(&root.join("docs"))?;
+    let model_sha256 = sprig_docs::pack::parse_hex32(&pin.model_sha256)
+        .ok_or("model_sha256 isn't 64 hexadecimal digits")?;
+    Ok(Pack {
+        version: version.to_owned(),
+        model_id: pin.model.clone(),
+        model_sha256,
+        chunks: chunk_pages(version, &pages),
+    })
+}
+
+/// The differences between `docs/pack.sha256` (`want`) and the docs
+/// (`got`) that make the file stale. The pack's own SHA-256 isn't one of
+/// them: a pack built on another machine can round a few embedding values
+/// differently, and nodes accept it when its contents and model match.
+fn pin_differences(want: &PinFile, got: &PinFile) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, w, g) in [
+        ("version", &want.version, &got.version),
+        ("content", &want.content, &got.content),
+        ("model", &want.model, &got.model),
+        ("model_sha256", &want.model_sha256, &got.model_sha256),
+    ] {
+        if !g.is_empty() && w != g {
+            out.push(format!("{k}: the file says {w}, the docs give {g}"));
+        }
+    }
+    out
+}
+
+/// The command that refreshes `docs/pack.sha256` without the model.
+const HASH_COMMAND: &str =
+    "cargo run -p sprig-docs-gen --no-default-features --bin docs-pack -- hash";
+
+fn run_hash(args: &Args) -> Result<ExitCode, String> {
+    let root = root(args);
+    let path = pin_path(&root);
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "{}: {e} (the first one needs the model: docs-pack --model <dir> --write-hash)",
+            path.display()
+        )
+    })?;
+    let old = PinFile::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bare = bare_pack(&root, &version(args), &old)?;
+    let content = hex(&bare.content_sha256());
+    let new = PinFile {
+        version: bare.version.clone(),
+        pack: if content == old.content {
+            old.pack.clone()
+        } else {
+            String::new()
+        },
+        content,
+        ..old.clone()
+    };
+    if new == old {
+        println!("hash     {} is current", path.display());
+    } else {
+        std::fs::write(&path, new.render()).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!(
+            "hash     wrote {} (contents {}, release {})",
+            path.display(),
+            new.content,
+            new.version
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_verify(args: &Args) -> Result<ExitCode, String> {
+    let root = root(args);
+    let path = pin_path(&root);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let want = PinFile::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let got = if args.has("--no-model") {
+        let bare = bare_pack(&root, &version(args), &want)?;
+        PinFile {
+            version: bare.version.clone(),
+            pack: String::new(),
+            content: hex(&bare.content_sha256()),
+            ..want.clone()
+        }
+    } else {
+        let bytes = if let Some(p) = args.flag("--pack") {
+            std::fs::read(p).map_err(|e| format!("{p}: {e}"))?
+        } else {
+            build(&root, &version(args), &load_model(args)?)?.0
+        };
+        let pack = Pack::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        pin_of(&pack, &bytes)
+    };
+    let diffs = pin_differences(&want, &got);
+    if diffs.is_empty() {
+        println!(
+            "verify   ok: {} names the pack these docs build (version, contents and model)",
+            path.display()
+        );
+        if got.pack.is_empty() {
+            println!("verify   the pack's own SHA-256 wasn't checked (no model)");
+        } else if want.pack.is_empty() {
+            println!(
+                "verify   the file records no pack's SHA-256 (none built since the docs changed)"
+            );
+        } else if got.pack == want.pack {
+            println!("verify   the pack's SHA-256 is the same too: {}", got.pack);
+        } else {
+            println!(
+                "verify   note: this pack's bytes differ ({}; the file says {}): built on another \
+                 machine, whose floating point rounds some embedding values differently. Nodes \
+                 accept it, since its contents and model match",
+                got.pack, want.pack
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    for d in &diffs {
+        eprintln!("verify   STALE {d}");
+    }
+    eprintln!(
+        "verify   {} is stale: run `{HASH_COMMAND}` and check the file in",
+        path.display()
+    );
+    Ok(ExitCode::from(1))
 }
 
 fn run_stats(args: &Args) -> Result<ExitCode, String> {
@@ -300,33 +475,46 @@ impl<'a> Index<'a> {
 
     /// The top hits for each of [`MODES`], each with at most two hits
     /// per page.
-    fn rank(&self, query: &str, query_vector: &[f32], top: usize) -> [Vec<(usize, f64)>; 4] {
+    fn rank(&self, query: &str, query_vector: &[f32], top: usize) -> [Vec<(usize, f64)>; 5] {
         let page_of = |i: usize| self.chunks[i].page.as_str();
         let by_vector = cosine_top(query_vector, &self.vectors, CANDIDATES);
         let by_words = self.bm25.search(query, CANDIDATES);
         let (words, vector) = (ids(&by_words), ids(&by_vector));
-        let fused = rrf_weighted(&[(&words, keyword_weight(query)), (&vector, 1.0)], RRF_K);
+        let qids = query_terms(query);
+        let hybrid = hybrid_hits(
+            &qids,
+            &words,
+            &vector,
+            |i| names_identifier(self.chunks[i].terms.iter().map(String::as_str), &qids),
+            page_of,
+            top,
+        );
+        let weighted = rrf_weighted(&[(&words, keyword_weight(query)), (&vector, 1.0)], RRF_K);
         let plain = rrf(&[&words, &vector], RRF_K);
-        [by_vector, by_words, fused, plain].map(|l| cap_per_page(&l, page_of, MAX_PER_PAGE, top))
+        let [by_vector, by_words, weighted, plain] = [by_vector, by_words, weighted, plain]
+            .map(|l| cap_per_page(&l, page_of, MAX_PER_PAGE, top));
+        [by_vector, by_words, hybrid, weighted, plain]
     }
 }
 
-/// The search modes eval compares: vector only, BM25 only, hybrid (the
-/// keyword list weighted up for identifier queries), and hybrid with plain
-/// reciprocal-rank fusion.
-const MODES: [&str; 4] = ["vector", "bm25", "hybrid", "plain-rrf"];
+/// The search modes eval compares: vector only, BM25 only, hybrid (as
+/// nodes search), weighted fusion alone (the keyword list weighted up for
+/// identifier queries; hybrid before identifier leads and kept bests), and
+/// plain reciprocal-rank fusion.
+const MODES: [&str; 5] = ["vector", "bm25", "hybrid", "weighted-rrf", "plain-rrf"];
 
 /// The answer to one golden question, printed when it was missed or with
 /// `--verbose`.
-fn report_question(q: &Question, index: &Index<'_>, qv: &[f32], found: [bool; 4]) {
+fn report_question(q: &Question, index: &Index<'_>, qv: &[f32], found: [bool; 5]) {
     let chunks = index.chunks;
     println!(
-        "{} {}  [vector {}, bm25 {}, plain-rrf {}]  want {}{}",
+        "{} {}  [vector {}, bm25 {}, weighted-rrf {}, plain-rrf {}]  want {}{}",
         if found[2] { "ok  " } else { "MISS" },
         q.q,
         mark(found[0]),
         mark(found[1]),
         mark(found[3]),
+        mark(found[4]),
         q.page,
         q.heading
             .as_ref()
@@ -341,8 +529,8 @@ fn report_question(q: &Question, index: &Index<'_>, qv: &[f32], found: [bool; 4]
             .map_or_else(|| "-".to_owned(), |p| (p + 1).to_string())
     });
     println!(
-        "       answer ranks: vector {}, bm25 {}, hybrid {}, plain-rrf {}",
-        pos[0], pos[1], pos[2], pos[3]
+        "       answer ranks: vector {}, bm25 {}, hybrid {}, weighted-rrf {}, plain-rrf {}",
+        pos[0], pos[1], pos[2], pos[3], pos[4]
     );
     for &(i, s) in deep[2].iter().take(TOP) {
         println!(
@@ -376,7 +564,7 @@ fn run_eval(args: &Args) -> Result<ExitCode, String> {
     let index = Index::new(chunks);
 
     // Per kind of question: hits in each mode, then the question count.
-    let mut by_kind: BTreeMap<String, [usize; 5]> = BTreeMap::new();
+    let mut by_kind: BTreeMap<String, [usize; 6]> = BTreeMap::new();
     let mut embed_times: Vec<Duration> = Vec::new();
     let mut qvs: Vec<Vec<f32>> = Vec::new();
     for q in &golden.question {
@@ -388,7 +576,7 @@ fn run_eval(args: &Args) -> Result<ExitCode, String> {
             .rank(&q.q, &qv, TOP)
             .map(|m| m.iter().any(|&(i, _)| q.answered_by(&chunks[i])));
         let k = by_kind.entry(q.kind.clone()).or_default();
-        k[4] += 1;
+        k[5] += 1;
         for (m, f) in found.iter().enumerate() {
             k[m] += usize::from(*f);
         }
@@ -397,7 +585,7 @@ fn run_eval(args: &Args) -> Result<ExitCode, String> {
         }
     }
     let n = golden.question.len();
-    let hits: [usize; 4] = std::array::from_fn(|m| by_kind.values().map(|k| k[m]).sum::<usize>());
+    let hits: [usize; 5] = std::array::from_fn(|m| by_kind.values().map(|k| k[m]).sum::<usize>());
     #[allow(clippy::cast_precision_loss)]
     let r = |h: usize| h as f64 / n.max(1) as f64;
     println!();
@@ -420,7 +608,7 @@ fn run_eval(args: &Args) -> Result<ExitCode, String> {
             .join("  ")
     );
     for (kind, k) in &by_kind {
-        println!("  {kind:<16} {}", line(&k[..4], k[4]));
+        println!("  {kind:<16} {}", line(&k[..5], k[5]));
     }
     embed_times.sort_unstable();
     let ms = |d: Option<&Duration>| d.map_or(0.0, |d| d.as_secs_f64() * 1000.0);
@@ -432,7 +620,7 @@ fn run_eval(args: &Args) -> Result<ExitCode, String> {
         ms(embed_times.last())
     );
     check_node_index(&bytes, &golden, &qvs, &index)?;
-    Ok(if r(hits[2]) >= 0.9 {
+    Ok(if r(hits[2]) >= 0.9 && hits[2] >= hits[1] {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -486,6 +674,40 @@ fn mark(b: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `docs/pack.sha256` names the pack these docs build: its version is
+    /// the workspace's and its contents' SHA-256 is the docs' (both found
+    /// without the model). It fails after a change under `docs/` until
+    /// `docs-pack hash` is run. The binary compiled the same file in.
+    #[test]
+    fn the_checked_in_pack_hash_is_current() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = pin_path(&root);
+        let want = PinFile::parse(&std::fs::read_to_string(&path).expect("docs/pack.sha256"))
+            .expect("docs/pack.sha256 parses");
+        let bare = bare_pack(&root, env!("CARGO_PKG_VERSION"), &want).expect("docs");
+        let got = PinFile {
+            version: bare.version.clone(),
+            pack: String::new(),
+            content: hex(&bare.content_sha256()),
+            ..want.clone()
+        };
+        let diffs = pin_differences(&want, &got);
+        assert!(
+            diffs.is_empty(),
+            "docs/pack.sha256 is stale ({}): after a change under docs/, run `{HASH_COMMAND}` \
+             (a few seconds, no model) and check the file in",
+            diffs.join("; ")
+        );
+        let pin = sprig_docs::pack::pinned().expect("a pack hash compiled in");
+        assert_eq!(pin.sha256.map(|s| hex(&s)).unwrap_or_default(), want.pack);
+        assert_eq!(pin.version, want.version);
+        let (content, model) = pin.content.expect("contents compiled in");
+        assert_eq!(
+            (hex(&content), hex(&model)),
+            (want.content, want.model_sha256)
+        );
+    }
 
     /// The golden set parses, has about fifty questions, and names only
     /// pages and headings that exist.

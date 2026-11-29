@@ -15,6 +15,12 @@ The pack holds the pages cut into chunks of a few hundred words, each with its p
 
 The pack is a file shipped beside the `sprigdb` binary: `sprig-docs-<version>.pack`, or the file `docs.pack_path` names. Each node reads it into memory when it starts, after checking its SHA-256, and serves every docs search from that copy. Nothing is written anywhere, so nobody can change the docs a node serves. An upgrade brings the new release's pack with the new binary, so the docs always match the release that answers. A node also looks at the file again every minute and reads it again when it changed. A file that no longer reads, for example a damaged one, leaves the copy it had in place.
 
+Each `sprigdb` binary knows which pack it was built with: the build compiles in the pack's SHA-256, and the SHA-256 of its contents and model. A node checks every pack it reads against them. A pack with the same contents and model but other bytes (built on another machine) is accepted. Any other pack, such as an older release's pack left beside a new binary after an upgrade, is not served silently:
+
+- A release build refuses it (event `docs.pack.refused`). A copy the node read before keeps serving; otherwise searches fail with 39989, and the error names both SHA-256 values.
+- A debug (development) build serves it, flagged: event `docs.pack.unverified` and `sprig_docs_pack_verified` 0.
+- The operator setting `docs.pack_mismatch` changes this: `refuse`, `serve`, or `auto` (the default, as above). A change applies within a minute.
+
 Without a pack, searches fail with 39989 `ER_SPRIG_DOCS_UNAVAILABLE` (retryable). The gateway logs the events `docs.pack.loaded` (with the release, the SHA-256 and the chunk count) and `docs.pack.unavailable` (no valid pack found).
 
 ## From SQL: the sprig_docs database
@@ -103,7 +109,10 @@ DELETE FROM sprig_docs.chunks;   -- 1044: the docs are read-only
 
 ## Over REST: POST /v1/docs:search
 
-`POST /v1/docs:search` runs the hybrid search: the 40 best chunks by keywords and the 40 nearest by meaning, merged by reciprocal-rank fusion, at most two chunks per page. A question that names an exact identifier (an error code or name, a SQLSTATE, a setting key) gives keyword matches three times the weight, since the embedding model doesn't know those names. Any signed-in user can call it: Basic authentication, a Studio session or an API key (see [REST and gRPC](../connect/rest-and-grpc.md)).
+`POST /v1/docs:search` runs the hybrid search: the 40 best chunks by keywords and the 40 nearest by meaning, merged by reciprocal-rank fusion, at most two chunks per page. Two rules come first:
+
+- A question that names an exact identifier (an error code or name, a SQLSTATE, a setting key) is led by the two best keyword matches that mention it. Keyword matches also get three times the weight in the fusion, since the embedding model doesn't know those names.
+- The page of the best chunk by keywords, and the page of the best chunk by meaning, are always among the hits: when neither of a page's chunks made the list, that best chunk takes the last place. Any signed-in user can call it: Basic authentication, a Studio session or an API key (see [REST and gRPC](../connect/rest-and-grpc.md)).
 
 | Field | Required | What |
 |---|---|---|
@@ -139,7 +148,7 @@ curl -s -u acme.app:'<password>' -X POST https://sprig.example.com/v1/docs:searc
 ```
 
 - `mode` is `hybrid`, or `keyword` when the question wasn't embedded: `docs.embed_queries` is off, or the gateway couldn't load the model (counted in `sprig_docs_search_degraded_total`). Keyword search still answers.
-- `bm25_rank` and `vector_rank` are the hit's place in each list, or `null` when it wasn't in that list. `score` is the fused score.
+- `bm25_rank` and `vector_rank` are the hit's place in each list, or `null` when it wasn't in that list. `score` is the fused score. Hits come best first, except that identifier matches leading the hits may have a lower score than the hits after them.
 - An empty `query`, an unknown audience, or a `limit` that isn't a positive integer fails with 400. A `version` that isn't loaded fails with 503 and 39989.
 
 ## Over REST: GET /v1/docs/pages/{page}
@@ -180,18 +189,20 @@ All are operator settings, live, at data-centre or global scope. See [Settings](
 |---|---|---|
 | `docs.enabled` | `true` | Load the docs and serve docs search |
 | `docs.pack_path` | empty | The pack each node reads; empty: `sprig-docs-<version>.pack` next to the `sprigdb` binary |
+| `docs.pack_mismatch` | `auto` | What to do with a pack that isn't the one the binary was built with: `refuse`, `serve` (flagged), or `auto` (refuse in a release build, serve in a debug build) |
 | `docs.search_limit` | `8` | Hits returned when a request gives no `limit` |
 | `docs.embed_queries` | `true` | Embed questions for hybrid search; off: keyword search only, and the model is never loaded |
 | `docs.embed_threads` | `2` | CPU threads one query's embedding may use |
 | `docs.model_dir` | empty | The model's directory (`config.json`, `tokenizer.json`, `model.safetensors`); empty: `models/bge-small-en-v1.5` next to the `sprigdb` binary |
 
-The gateway loads the model on the first search that needs it.
-
+The gateway loads the model on the first search that needs it, and shares it with embedded columns and retrieval indexes (one copy per process). Questions that arrive together are embedded together, up to 8 in one pass, in the order they arrived; one question takes about 40–50 ms on 2 threads, and with many callers at once the wait grows with the queue (raise `docs.embed_threads` for more questions a second).
 ## Monitoring
 
 | Metric | What |
 |---|---|
 | `sprig_docs_pack_info{version,sha}` | The pack the node read and serves |
+| `sprig_docs_pack_verified` | 1 while the pack served is the one the binary was built with, else 0 |
+| `sprig_docs_pack_refused_total` | Packs refused because they aren't the one the binary was built with |
 | `sprig_docs_load_seconds` | Time to read the pack into memory |
 | `sprig_docs_search_total{result}` | Searches by result: `ok`, `empty`, `invalid`, `refused`, `unavailable`, `error` |
 | `sprig_docs_search_seconds{mode}` | Search time: `hybrid`, `keyword` or `sql` |
@@ -206,4 +217,5 @@ See [Metrics](../reference/metrics.md).
 | 39989 on every search | The node has no pack. Check `docs.enabled`, that the pack is next to the binary or at `docs.pack_path`, and the gateway's `docs.pack.unavailable` event |
 | 39989 from `sprig_docs.embed` only | The gateway has no model: check `docs.embed_queries` and `docs.model_dir` |
 | `mode` is always `keyword` | Same cause; `sprig_docs_search_degraded_total` rises |
+| 39989 naming two SHA-256 values, or the event `docs.pack.refused` | The pack beside the binary isn't the one this build was made with (often an older release's pack after an upgrade). Install the pack built with this release; to serve that pack anyway, set `docs.pack_mismatch = serve` |
 | Results from an older release | The pack beside the binary is an older release's (the gateway logs a warning when the pack's release isn't its own); install the release's pack |

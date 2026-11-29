@@ -250,6 +250,10 @@ pub(crate) struct TempTable {
     pub text: Arc<str>,
     /// The same, read.
     pub parsed: Arc<Parsed>,
+    /// The engine its `CREATE TEMPORARY TABLE` named, as the port's server
+    /// names it, when not `InnoDB` (SE643): stored as the engine's own
+    /// tables, shown as named.
+    pub engine: Option<&'static str>,
 }
 
 impl TempTable {
@@ -271,7 +275,26 @@ impl TempTable {
             object,
             text: Arc::from(text),
             parsed: Arc::new(parsed),
+            engine: None,
         })
+    }
+
+    /// The same table shown with engine `engine` (SE643).
+    #[must_use]
+    pub(crate) fn with_engine(mut self, engine: Option<&'static str>) -> Self {
+        self.engine = engine;
+        self
+    }
+
+    /// Its definition as `SHOW CREATE TABLE` shows it: `TEMPORARY`, and the
+    /// engine it was created with.
+    #[must_use]
+    pub(crate) fn shown(&self, text: &str) -> String {
+        let t = shown(text);
+        match self.engine {
+            Some(e) => t.replacen("\n) ENGINE=InnoDB", &format!("\n) ENGINE={e}"), 1),
+            None => t,
+        }
     }
 
     /// The same table under `name` in `db` (`RENAME TABLE`): its rows stay.
@@ -281,7 +304,7 @@ impl TempTable {
     pub(crate) fn renamed(&self, db: DbId, name: &str) -> Result<Self> {
         let mut d = define::parse_stored(&self.text)?;
         name.clone_into(&mut d.name);
-        Self::new(db, name, self.object, define::render(&d))
+        Ok(Self::new(db, name, self.object, define::render(&d))?.with_engine(self.engine))
     }
 
     /// Whether the table is `name` of `db` (names compare in lower case

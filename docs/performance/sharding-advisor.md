@@ -7,6 +7,8 @@ sidebar:
 
 # Sharding advisor
 
+**This page describes SprigDB's earlier MariaDB-based layout.** On the storage engine there is no sharding advisor: a tenant's data is one placement unit, and an operator splits a large table with `sprigctl shard split` (see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table)). The advisor's runs, pins and re-keys need a tenant catalog on a MariaDB cluster, and Studio's Shards page, the `/v1/shards` routes and the `sprigctl advisor` commands have been removed.
+
 Before a tenant's data splits across shards for the first time, the sharding advisor decides which tables belong together in a table group and which column each group is split by, its distribution key. A good design keeps each statement and each transaction on one shard. This page explains how the advisor chooses, when it runs, how to read its runs, and how to accept, delay or override its choices with pins.
 
 For table groups, keys and shards in general, see [Shards and table groups](../concepts/shards-and-table-groups.md).
@@ -100,9 +102,8 @@ Rows for tables you have no privilege on are left out. With no run yet, the resu
 
 ### In Studio
 
-**Performance**, then **Shards**, shows the tenant's table groups with their members, key columns and shard maps (ranges, clusters and states), and the advisor's last 50 runs with cause, mode, status, verdict, scores and confidence. Select a run to see its design, evidence and plan. Members show only in databases you hold a grant on; advisor runs need `SPRIG_TENANT_ADMIN` or a grant on `*.*` (error 1227 otherwise). The view is read-only.
+Studio's **Shards** page, and the `/v1/shards` routes behind it, have been removed (the routes answer 404 with 39792).
 
-The same data is available at `GET /v1/shards`, `GET /v1/shards/advisor` and `GET /v1/shards/advisor/{run}`.
 
 ### With sprigctl
 

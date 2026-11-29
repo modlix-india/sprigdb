@@ -74,12 +74,14 @@ pub(crate) mod row;
 pub(crate) mod sequence;
 pub(crate) mod session;
 pub(crate) mod show;
+pub(crate) mod sizes;
 pub(crate) mod stats;
 pub(crate) mod store;
 pub(crate) mod streamtable;
 pub(crate) mod table;
 pub(crate) mod temp;
 pub(crate) mod temporal;
+pub(crate) mod vector;
 pub(crate) mod view;
 
 use std::collections::HashMap;
@@ -308,6 +310,8 @@ fn start_of(sp: &Space, def: &TableDef) -> u64 {
 impl Engine {
     /// The SQL backend over `eng`.
     pub(crate) fn new(eng: sprig_engine::Engine) -> Self {
+        // Row changes are counted where they apply, from now on.
+        stats::observe(&eng);
         Self {
             eng,
             autoinc: Mutex::new(HashMap::new()),

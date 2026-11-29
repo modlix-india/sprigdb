@@ -713,6 +713,41 @@ pub fn current_role(ts: &TenantSession, persona: Persona) -> Option<String> {
     }
 }
 
+/// The session's own grants and roles as `information_schema`'s privilege
+/// and role tables list them (SE642): its direct grants and the roles it
+/// can use (`sprig_auth::authz::show::privilege_rows`), and its active
+/// roles (`ENABLED_ROLES`) by name and host, sorted. `None` for an
+/// operator or a catalog without the module.
+#[must_use]
+pub fn privilege_rows(
+    ts: &TenantSession,
+) -> Option<(
+    sprig_auth::authz::show::PrivilegeRows,
+    Vec<(String, String)>,
+)> {
+    let cat = ts.catalog()?;
+    let user = ts.principal.user_id?;
+    let _ = privileges(ts, cat); // the login's default roles, once
+    let state = AuthzState::of(cat)?;
+    let acc = sprig_auth::authz::stmt::AccountRef {
+        name: ts.principal.user.clone(),
+        host: ts.principal.host.clone(),
+    };
+    let rows = sprig_auth::authz::show::privilege_rows(state, cat, user, &acc);
+    let mut enabled: Vec<(String, String)> = ts
+        .authz
+        .active()
+        .into_iter()
+        .filter_map(|r| {
+            state
+                .role(r)
+                .map(|row| (row.name.clone(), row.host.clone()))
+        })
+        .collect();
+    enabled.sort();
+    Some((rows, enabled))
+}
+
 /// The session's engine (read from `auth.authorizer` once).
 fn session_engine(ts: &TenantSession, cat: &TenantCatalog) -> Option<Arc<dyn Authorizer>> {
     ts.authz
@@ -1003,6 +1038,9 @@ pub async fn account_statement(
 /// Waits (up to 5 s) until this gateway's cache holds `tenant` at auth
 /// version `v` or later; the snapshot, or `None` on timeout.
 async fn await_auth(svc: &TenantServices, tenant: TenantId, v: u64) -> Option<Arc<TenantCatalog>> {
+    // Every later read on this node reads the change, logins and other
+    // sessions included (SE645).
+    svc.cache.committed(tenant, 0, v);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(c) = svc.cache.get(tenant, Freshness::Latest).await

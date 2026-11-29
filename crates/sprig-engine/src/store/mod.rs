@@ -477,6 +477,13 @@ pub trait SortedStore: Send + Sync {
     /// Approximate bytes stored in `range`.
     fn approx_size(&self, cf: Cf, range: &KeyRange) -> u64;
 
+    /// Approximate bytes in `range`, writes not flushed yet included (for
+    /// size reports: a table still in the memtables isn't 0). The default
+    /// is [`SortedStore::approx_size`].
+    fn approx_size_all(&self, cf: Cf, range: &KeyRange) -> u64 {
+        self.approx_size(cf, range)
+    }
+
     /// Counters.
     fn stats(&self) -> StoreStats;
 }

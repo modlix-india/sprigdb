@@ -195,6 +195,17 @@ fn catalog_at(engine: &Engine, tenant: u64, at: Ts) -> HashMap<u32, CollMeta> {
     out
 }
 
+/// Whether `before` and `after` differ in their search indexes only.
+fn search_only(before: &CollMeta, after: &CollMeta) -> bool {
+    let strip = |m: &CollMeta| {
+        let mut r = m.to_record();
+        r.remove("search_indexes");
+        r.remove("next_search");
+        r
+    };
+    strip(before) == strip(after)
+}
+
 fn keeps_images(m: &CollMeta) -> bool {
     m.options
         .get_document("changeStreamPreAndPostImages")
@@ -718,6 +729,12 @@ impl Run {
                                     && (p.indexes.iter().any(|i| i.building)
                                         || m.indexes.iter().any(|i| i.building))
                                 {
+                                    return Out::Skip;
+                                }
+                                // Atlas's search indexes are not part of a
+                                // change stream: a record change that only
+                                // touches them is no event.
+                                if search_only(&p, &m) {
                                     return Out::Skip;
                                 }
                                 let (kind, specs) = if after.len() > before.len() {

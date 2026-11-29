@@ -85,6 +85,144 @@ fn named_key(cat: &TenantCatalog, db_key: &str, name_key: &str) -> ObjKey {
         .unwrap_or_else(|| (db_key.to_owned(), name_key.to_owned(), ObjectType::Table))
 }
 
+/// A user's own grants as `information_schema`'s privilege tables list
+/// them, one row per privilege (`super::privilege::listed`); names are
+/// logical. Both servers list only the account's direct grants there,
+/// whatever roles are active (measured on MariaDB 11.8 and MySQL 8.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrivilegeRows {
+    /// `USER_PRIVILEGES`: privilege, grantable; `USAGE` when there is none.
+    pub global: Vec<(&'static str, bool)>,
+    /// `SCHEMA_PRIVILEGES`: database, privilege, grantable.
+    pub schema: Vec<(String, &'static str, bool)>,
+    /// `TABLE_PRIVILEGES`: database, table, privilege, grantable.
+    pub table: Vec<(String, String, &'static str, bool)>,
+    /// `COLUMN_PRIVILEGES`: database, table, column, privilege, grantable
+    /// (the table's `GRANT OPTION` makes its columns' grantable too).
+    pub column: Vec<(String, String, String, &'static str, bool)>,
+    /// `APPLICABLE_ROLES`: who holds the role (the user, or a role it
+    /// holds), the role, `WITH ADMIN OPTION`, a default role.
+    pub roles: Vec<(AccountRef, AccountRef, bool, bool)>,
+}
+
+/// [`PrivilegeRows`] of `user` (`acc`) at `cat`.
+#[must_use]
+#[allow(clippy::too_many_lines)] // the levels, then the roles
+pub fn privilege_rows(
+    state: &AuthzState,
+    cat: &TenantCatalog,
+    user: sprig_common::ids::UserId,
+    acc: &AccountRef,
+) -> PrivilegeRows {
+    let grantee = Grantee::User(user);
+    let mut tenant = ActionSet::EMPTY;
+    let mut dbs: BTreeMap<String, ActionSet> = BTreeMap::new();
+    let mut objects: BTreeMap<ObjKey, ActionSet> = BTreeMap::new();
+    let mut columns: BTreeMap<ObjKey, BTreeMap<String, ActionSet>> = BTreeMap::new();
+    let add = |m: &mut ActionSet, a: ActionSet| *m = m.union(a);
+    for p in state.privileges_of(grantee) {
+        let (key, column) = match &p.target {
+            PrivTarget::Tenant => {
+                add(&mut tenant, p.actions);
+                continue;
+            }
+            PrivTarget::Database(n) => {
+                // The database's own name when it exists.
+                let name = cat
+                    .database(n)
+                    .filter(|d| d.state == DbState::Active)
+                    .map_or_else(|| n.clone(), |d| d.name.clone());
+                add(dbs.entry(name).or_default(), p.actions);
+                continue;
+            }
+            PrivTarget::Restriction(_) | PrivTarget::GraphElement { .. } => continue,
+            PrivTarget::Object { object, .. } => (live_key(cat, *object), None),
+            PrivTarget::Column { object, column, .. } => (live_key(cat, *object), Some(column)),
+            PrivTarget::Named {
+                db_key,
+                name_key,
+                column,
+            } => (Some(named_key(cat, db_key, name_key)), column.as_ref()),
+        };
+        // Routines have no table here.
+        let Some(key) = key.filter(|k| k.2 == ObjectType::Table) else {
+            continue;
+        };
+        match column {
+            None => add(objects.entry(key).or_default(), p.actions),
+            Some(c) => add(
+                columns
+                    .entry(key)
+                    .or_default()
+                    .entry(c.clone())
+                    .or_default(),
+                p.actions,
+            ),
+        }
+    }
+    let grantable = |s: ActionSet| s.has(Action::GrantOption);
+    let mut out = PrivilegeRows::default();
+    let g = grantable(tenant);
+    out.global = super::privilege::listed(tenant, true)
+        .into_iter()
+        .map(|n| (n, g))
+        .collect();
+    if out.global.is_empty() {
+        out.global.push(("USAGE", g));
+    }
+    for (db, set) in &dbs {
+        let g = grantable(*set);
+        out.schema.extend(
+            super::privilege::listed(*set, false)
+                .into_iter()
+                .map(|n| (db.clone(), n, g)),
+        );
+    }
+    for ((db, t, _), set) in &objects {
+        let g = grantable(*set);
+        out.table.extend(
+            super::privilege::listed(*set, false)
+                .into_iter()
+                .map(|n| (db.clone(), t.clone(), n, g)),
+        );
+    }
+    for (key, cols) in &columns {
+        let table_option = objects.get(key).is_some_and(|s| grantable(*s));
+        for (c, set) in cols {
+            let g = table_option || grantable(*set);
+            out.column.extend(
+                super::privilege::listed(*set, false)
+                    .into_iter()
+                    .map(|n| (key.0.clone(), key.1.clone(), c.clone(), n, g)),
+            );
+        }
+    }
+    // The user's roles, then the roles those hold, breadth first.
+    let account_of = |r: RoleId| {
+        state.role(r).map(|row| AccountRef {
+            name: row.name.clone(),
+            host: row.host.clone(),
+        })
+    };
+    let mut queue: Vec<(AccountRef, Grantee)> = vec![(acc.clone(), grantee)];
+    let mut seen: Vec<RoleId> = Vec::new();
+    while !queue.is_empty() {
+        let (holder, g) = queue.remove(0);
+        for e in state.edges_of(g) {
+            let Some(role) = account_of(e.role) else {
+                continue;
+            };
+            out.roles
+                .push((holder.clone(), role.clone(), e.admin_option, e.is_default));
+            if !seen.contains(&e.role) {
+                seen.push(e.role);
+                queue.push((role, Grantee::Role(e.role)));
+            }
+        }
+    }
+    out
+}
+
 /// The lines of `SHOW GRANTS FOR acc [USING extra]`. On the MariaDB
 /// persona a role's lines are followed by those of every role granted to
 /// it, depth first, as MariaDB 11.8 prints them (measured).

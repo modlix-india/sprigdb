@@ -15,7 +15,7 @@ A model is a semantic layer, not a copy of your data:
 
 - **Facts and dimensions are ordinary tables** in one database. You keep writing them with SQL or any other protocol; there is nothing to load or refresh.
 - **The model is a JSON document** stored in that database, in a table named `__sprig_dim_models` (one row per model: name, definition, version and state).
-- **A query compiles to one SQL statement** with partial aggregates (`SUM`, `COUNT`, `MIN`, `MAX`), which runs in your own session through the router, on one shard or on all of them. The gateway then merges the shards' partial results, adds subtotals and a grand total, sorts and limits.
+- **A query compiles to one SQL statement** with partial aggregates (`SUM`, `COUNT`, `MIN`, `MAX`), which runs in your own session. The gateway then adds subtotals and a grand total, sorts and limits.
 - **Every query reads live data.** There are no pre-built aggregates, materialised rollups or result caches; each call runs against the tables as they are.
 
 Because each statement runs in your session, you need `SELECT` on the tables a model reads, and row-level security policies apply as they do to your own SQL.
@@ -62,7 +62,7 @@ A model has a name, optional time settings, a list of dimensions and at least on
 | `dimensions` | list | `[]` | The dimensions below |
 | `facts` | list | required | At least one fact |
 
-A named zone needs MariaDB's time zone tables loaded on the clusters; an offset always works.
+Named zones come from the IANA time zone data SprigDB carries; an offset always works.
 
 ### Dimensions
 
@@ -247,15 +247,19 @@ To stream a large answer, send `Accept: application/x-ndjson`. The reply is a `{
 
 Drilling down moves the dimension one level finer (`country` to `region`) and adds a filter on the member (`country = 'in'`). Drilling up moves one level coarser and removes the filters below it. Drilling past the finest or coarsest level fails with `ER_SPRIG_DIM_UNKNOWN_MEMBER` (39751).
 
-## Sharding
+## Sharding (MariaDB layout)
+
+This section and the next describe the earlier MariaDB-based layout, where tables were spread over shards on MariaDB clusters.
 
 A query's SQL runs through the router like your own SQL, so the model works whether its fact table is on one shard or many, and keeps working through splits and moves. On several shards, each shard computes partial aggregates for its rows and the gateway combines them: sums and counts add, minimums and maximums compare, and an average is a sum over a count. Distinct counts with totals run one statement per rollup level, so they stay exact. See [Shards and table groups](../concepts/shards-and-table-groups.md).
 
 The dimension joins follow the router's usual rules for joins across shards. See [Sharding](../sql/sharding.md).
 
-## Analytic SQL across shards
+## Analytic SQL across shards (MariaDB layout)
 
 Ordinary SQL aggregates also work across shards without a model. When a `SELECT` would have to copy many rows from the shards to the gateway, the router can answer it with an analytic read instead: it streams each shard's rows into an engine inside the gateway (DataFusion) that joins, groups and aggregates them with exact integer and decimal arithmetic.
+
+None of the settings below is registered in this release: the router and its analytic reads aren't built on the storage engine.
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|

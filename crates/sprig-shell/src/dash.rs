@@ -2,8 +2,14 @@
 //! as tables, for the TUI's Dashboard tab and `sprig top --once`.
 //!
 //! Every view reads only what the user may: tenant users get sessions,
-//! fingerprints and messaging for their own tenant; the cluster, shard and
-//! DC views need a profile with an Admin API (`admin_url`).
+//! fingerprints and messaging for their own tenant; the node, unit and DC
+//! views need a profile with an Admin API (`admin_url`, the controller's).
+//!
+//! `nodes` and `units` show the storage engine as `sprigctl node list` and
+//! `sprigctl unit balance` do (`GET /admin/v1/nodes`,
+//! `GET /admin/v1/balancer/units`). `nodes` adds the MariaDB clusters of
+//! the earlier layout (`GET /admin/v1/clusters`) only when the controller
+//! lists some.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -23,8 +29,8 @@ use crate::output::cell_text;
 pub const VIEW_NAMES: &[&str] = &[
     "sessions",
     "fingerprints",
-    "clusters",
-    "shards",
+    "nodes",
+    "units",
     "dcs",
     "messaging",
 ];
@@ -84,7 +90,7 @@ pub struct Source {
     pub database: Option<String>,
     /// The Admin API, for operators.
     pub admin: Option<AdminApi>,
-    /// The tenant, for the shards view.
+    /// The profile's tenant.
     pub tenant: Option<String>,
 }
 
@@ -245,6 +251,69 @@ async fn admin_panel(src: &Source, view: &str, paths: &[(&str, Option<&str>, &[&
     panel
 }
 
+/// Adds a titled list under `p`: a separator row, then its columns and
+/// rows, position by position (or as the panel's own table when it has
+/// none yet).
+fn append(p: &mut Panel, title: &str, cols: Vec<String>, rows: Vec<Vec<String>>) {
+    if rows.is_empty() {
+        return;
+    }
+    if p.columns.is_empty() {
+        p.columns = cols;
+        p.rows = rows;
+        return;
+    }
+    p.rows.push(vec![format!("── {title}")]);
+    p.rows.push(cols);
+    p.rows.extend(rows);
+}
+
+/// The units view from the controller's balance report
+/// (`GET /admin/v1/balancer/units`): units and homes per node, replica
+/// moves pending and what the balancer's next pass would do.
+fn units_panel(view: &str, v: &Value) -> Panel {
+    let (columns, rows) = json_table(
+        v,
+        Some("nodes"),
+        &["id", "state", "usable", "units", "homes"],
+        9,
+    );
+    let mut p = Panel {
+        view: view.to_owned(),
+        columns,
+        rows,
+        note: v["mode"].as_str().map(|m| format!("balancer.mode {m}")),
+    };
+    let cell = |x: &Value| match x {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let pending: Vec<Vec<String>> = v["pending"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| (0..3).map(|i| cell(&m[i])).collect())
+        .collect();
+    append(
+        &mut p,
+        "moves pending",
+        vec!["unit".into(), "from".into(), "to".into()],
+        pending,
+    );
+    let (cols, rows) = json_table(
+        v,
+        Some("planned"),
+        &["kind", "tenant", "from", "to", "reason"],
+        9,
+    );
+    append(&mut p, "next pass", cols, rows);
+    if p.columns.is_empty() && p.note.is_none() {
+        p.note = Some("no engine units placed per tenant".into());
+    }
+    p
+}
+
 /// Reads one view.
 #[allow(clippy::too_many_lines)]
 pub async fn fetch(src: &Source, view: &str) -> Panel {
@@ -269,12 +338,33 @@ pub async fn fetch(src: &Source, view: &str) -> Panel {
             }
             Err(e) => Panel::note(view, e.to_string()),
         },
-        "clusters" => {
-            admin_panel(
+        "nodes" => {
+            let mut p = admin_panel(
                 src,
                 view,
                 &[(
-                    "/admin/v1/clusters",
+                    "/admin/v1/nodes",
+                    None,
+                    &[
+                        "id",
+                        "state",
+                        "ready",
+                        "version",
+                        "failure_domain",
+                        "units",
+                        "homes",
+                        "reason",
+                    ],
+                )],
+            )
+            .await;
+            // The earlier layout's MariaDB clusters, only where the DC still
+            // has some; a controller without them isn't an error here.
+            if let Some(a) = &src.admin
+                && let Ok(v) = a.get("/admin/v1/clusters").await
+            {
+                let (cols, rows) = json_table(
+                    &v,
                     Some("clusters"),
                     &[
                         "record.id",
@@ -283,30 +373,23 @@ pub async fn fetch(src: &Source, view: &str) -> Panel {
                         "health_report.writer",
                         "health_report.max_lag_ms",
                     ],
-                )],
-            )
-            .await
-        }
-        "shards" => {
-            let tenant_path = src
-                .tenant
-                .as_ref()
-                .map(|t| format!("/admin/v1/tenants/{}/shards", crate::api::encode(t)));
-            let mut paths: Vec<(&str, Option<&str>, &[&str])> = Vec::new();
-            if let Some(p) = &tenant_path {
-                paths.push((
-                    p.as_str(),
-                    None,
-                    &["group", "shard", "cluster", "size_bytes", "rows"],
-                ));
+                    9,
+                );
+                append(&mut p, "MariaDB clusters", cols, rows);
             }
-            paths.push((
-                "/admin/v1/mover/jobs",
-                None,
-                &["id", "tenant", "state", "phase", "progress"],
-            ));
-            admin_panel(src, view, &paths).await
+            if p.columns.is_empty() && p.note.is_none() {
+                p.note =
+                    Some("no engine nodes registered: this DC's engine doesn't replicate".into());
+            }
+            p
         }
+        "units" => match &src.admin {
+            None => admin_panel(src, view, &[]).await,
+            Some(a) => match a.get("/admin/v1/balancer/units").await {
+                Ok(v) => units_panel(view, &v),
+                Err(e) => Panel::note(view, format!("/admin/v1/balancer/units: {e}")),
+            },
+        },
         "dcs" => {
             admin_panel(
                 src,
@@ -528,6 +611,32 @@ mod tests {
             note: None,
         };
         assert_eq!(p.to_json(), json!({"rows": [{"a": "1"}]}));
+    }
+
+    #[test]
+    fn units_from_the_balance_report() {
+        let v = json!({
+            "mode": "auto",
+            "nodes": [
+                {"id": 1, "state": "active", "usable": true, "units": 4, "homes": 2},
+                {"id": 2, "state": "draining", "usable": false, "units": 3, "homes": 0}
+            ],
+            "pending": [[42, 2, 3, 1_700_000_000_000_u64]],
+            "planned": [{"kind": "unit.move", "tenant": 7, "from": 1, "to": 3, "reason": "spread"}]
+        });
+        let p = units_panel("units", &v);
+        assert_eq!(p.columns, ["id", "state", "usable", "units", "homes"]);
+        assert_eq!(p.rows[0], ["1", "active", "true", "4", "2"]);
+        assert_eq!(p.rows[2], ["── moves pending"]);
+        assert_eq!(p.rows[4], ["42", "2", "3"]);
+        assert_eq!(p.rows[5], ["── next pass"]);
+        assert_eq!(p.rows[7], ["unit.move", "7", "1", "3", "spread"]);
+        assert_eq!(p.note.as_deref(), Some("balancer.mode auto"));
+        let empty = units_panel("units", &json!({"nodes": [], "pending": [], "planned": []}));
+        assert_eq!(
+            empty.note.as_deref(),
+            Some("no engine units placed per tenant")
+        );
     }
 
     #[test]

@@ -1062,6 +1062,11 @@ fn logins(
             let tenants = tenant::TenantServices::start(live, backends, sessions, clock.clone())?;
             // A replica's cached catalogs follow what replication applies.
             node_engine::follow_catalogs(tenants.cache.clone())?;
+            // A replica counts the row changes it applies from the start (for
+            // automatic statistics after it takes a unit's leadership).
+            if node_engine::replicated_from_env() {
+                crate::engine::engine()?;
+            }
             let resolver = if let Some(p) = &cfg.backends_file {
                 tenant::backends::TenantBackends::open(p, Arc::clone(&tenants.locator))?
             } else {

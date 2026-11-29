@@ -26,7 +26,7 @@ To react to a record by writing into SprigDB itself, use a trigger instead (see 
 
 ## How sinks are stored and run
 
-Connections and sinks belong to one database of one tenant. Their definitions are rows in the tenant's catalog, in MariaDB: connections, sealed credentials, sinks, sink tasks, `USAGE` grants and dead letters. Creating a sink makes no tables in your databases.
+Connections and sinks belong to one database of one tenant. Their definitions are records in the tenant's catalog: connections, sealed credentials, sinks, sink tasks, `USAGE` grants and dead letters. Creating a sink makes no tables in your databases.
 
 A sink runs as one or more **tasks** in `sprigdb worker` processes of the tenant's home data centre. Each task reads its share of the source from the source's own positions:
 
@@ -239,7 +239,7 @@ A tenant may hold `sink.max_per_tenant` (50) sinks; one more fails with `ER_SPRI
 |---|---|---|
 | `STREAM s` | An event stream, or a change topic such as `` `orders.changes` `` | Partitions are read in parallel, each in offset order |
 | `QUEUE q` | A durable queue of the sink's database (its virtual host) | Needs the queue engine (AMQP) running in the data centre. The owner needs `SELECT` and `DELETE` on the queue |
-| `CHANGES OF t, ...` | The committed changes of one or more tables of the database | Reads each table's change topic, which must be on (`ALTER TABLE t SPRIG SET (stream.change_topic = on)`); 39218 names the statement otherwise. See [Change feed](../concepts/change-feed.md) |
+| `CHANGES OF t, ...` | The committed changes of one or more tables of the database | Reads each table's changes from the node's change log; on the storage engine every table has them, with nothing to turn on. See [Change feed](../concepts/change-feed.md) |
 | `... FAN IN` | Every member tenant's instance of an inherited stream or queue | See [Fan-in sinks](#fan-in-sinks) |
 
 A change record has `op` (`c`, `u`, `d`), `before` and `after`. Owners bound by row-level security get only the changes their policies show them, as for any reader of a change topic; see [Row-level security](../security/row-level-security.md).
@@ -491,7 +491,7 @@ A combination marked No fails with `ER_SPRIG_SINK_EXACTLY_ONCE_UNSUPPORTED` (392
 All records with the same key go to the same lane, and a lane sends one batch at a time and retries in place, so **records of one key arrive in source order**:
 
 - streams: offset order within a partition;
-- changes: commit order within a shard, which is commit order per row;
+- changes: commit order, which is commit order per row;
 - queues: with `ordering = 'key'` (default) each routing key stays in order and lanes run in parallel; `WITH (ordering = 'queue')` uses one lane and waits for earlier unacknowledged messages, so the whole queue goes in order;
 - fan-in: per member instance only.
 

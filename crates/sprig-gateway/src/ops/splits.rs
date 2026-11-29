@@ -35,7 +35,7 @@ use crate::node_engine;
 /// The admin path prefix: `POST /admin/v1/engine/shards:<action>`.
 pub const SHARDS_PATH: &str = "/admin/v1/engine/shards:";
 /// Bytes of stored entries per copied slice.
-const CHUNK_BYTES: usize = 1 << 20;
+const CHUNK_BYTES: usize = 256 << 10;
 /// The copy's pace, per source (keeps the Raft driver's apply stalls short
 /// and leaves the disk to the writers).
 const COPY_BYTES_PER_SECOND: u64 = 96 << 20;
@@ -198,19 +198,35 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
         }
         let mut voters = st.voters.clone();
         voters.sort_unstable();
-        let t0 = Instant::now();
-        let ticket = e.propose_cutover(
-            u,
-            spec.job,
-            voters,
-            sprig_raft::INIT_INDEX,
-            Durability::Strict,
-        )?;
-        if let Err(err) = ticket.wait_applied() {
-            e.lift_cutover_fence(u);
-            return Err(err);
+        // A cutover that found a commit across units still prepared on the
+        // source applies as nothing: propose it again shortly.
+        let retired = |e: &Engine| {
+            e.split_state(u)
+                .is_some_and(|s| s.spec.job == spec.job && s.phase == Phase::Retired)
+        };
+        let mut held = Duration::ZERO;
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let ticket = e.propose_cutover(
+                u,
+                spec.job,
+                voters.clone(),
+                sprig_raft::INIT_INDEX,
+                Durability::Strict,
+            )?;
+            if let Err(err) = ticket.wait_applied() {
+                e.lift_cutover_fence(u);
+                return Err(err);
+            }
+            held = t0.elapsed();
+            if retired(e) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let held = t0.elapsed();
+        if !retired(e) {
+            return Ok(false);
+        }
         metrics::histogram!("sprig_shard_cutover_seconds").record(held.as_secs_f64());
         fence_ms.push(held.as_secs_f64() * 1000.0);
     }

@@ -23,11 +23,11 @@ SprigDB's queues follow RabbitMQ's model: exchanges route messages to queues thr
 
 The database must exist: opening a virtual host whose database the tenant doesn't have fails with 530 `NOT_ALLOWED` and `ER_SPRIG_MQ_NOT_FOUND` (39250) in the reply text. Create the database first, for example `CREATE DATABASE mq;` for virtual host `/`.
 
-Durable messages are rows in internal tables in the virtual host database's first shard schema, on the tenant's cluster: messages, per-queue state, an outbox for transactional publishes and dead letters, and delayed messages. They are written in batches (group commit), and a publisher confirm means the batch committed on the MariaDB primary. Messages are always on disk, whatever `delivery_mode` says, except in temporary queues (below).
+Durable messages are stored in SprigDB's storage engine, in the tenant's own placement unit (unversioned entries in the tenant's range of keys): messages, per-queue state, dead letters and delayed messages. A publisher confirm means the message's commit is durable: on one node at once, and on three or more nodes once a majority of the tenant's copies have it. Messages are always on disk, whatever `delivery_mode` says, except in temporary queues (below).
 
 Each queue has one **owner**: a gateway that holds the queue's lease, keeps its head in memory and decides every delivery. Clients can connect to any gateway; a gateway that doesn't own a queue relays to the owner. The owner moves to the gateway where most of a queue's consumers are, and if the owner's gateway stops, another gateway takes the queue over once the lease expires (at most about 10 seconds).
 
-**Temporary queues** (exclusive, auto-delete or server-named) live only in the memory of the gateway that declared them, messages included. They aren't written to MariaDB and are lost if that gateway stops, as they would be when the connection drops. Other gateways can still route to them.
+**Temporary queues** (exclusive, auto-delete or server-named) live only in the memory of the gateway that declared them, messages included. They aren't written to the storage engine and are lost if that gateway stops, as they would be when the connection drops. Other gateways can still route to them.
 
 ## Exchanges, queues and bindings
 
@@ -45,7 +45,7 @@ Every virtual host has RabbitMQ's built-in exchanges: the default exchange `""` 
 
 ### Queue types
 
-`x-queue-type` is `classic` or `quorum`; without it, `queue.default_type` (`classic`) applies. Both types use the same storage and engine, and MariaDB replicates both. The type only selects which arguments and rules apply:
+`x-queue-type` is `classic` or `quorum`; without it, `queue.default_type` (`classic`) applies. Both types use the same storage, replicated with the tenant's data. The type only selects which arguments and rules apply:
 
 | | Classic | Quorum |
 |---|---|---|
@@ -143,7 +143,7 @@ Reply codes follow RabbitMQ: an unknown delivery tag is 406, a reused consumer t
 
 ### Publishing and confirms
 
-- A confirm means the message is committed on the shard's MariaDB primary. With `queue.confirm_mode = replica`, the confirm also waits until a replica has applied it; on a single node or Galera, the commit is the confirm.
+- A confirm means the message is committed in the storage engine; where the tenant is replicated, on a majority of its copies.
 - A publish not confirmed within `amqp.publish_timeout_ms` (10 s) is nacked (`ER_SPRIG_MQ_CONFIRM_TIMEOUT`, 39261). Republish nacked messages.
 - Confirms come one per message, never with `multiple`, and a `basic.return` comes before its confirm.
 - `mandatory` returns unroutable messages with 312 `NO_ROUTE`.
@@ -290,7 +290,7 @@ ch.basic_publish("later", "billing", b"retry",
                  pika.BasicProperties(headers={"x-delay": 60000}))
 ```
 
-The message is stored in MariaDB and routed when it is due, so bindings added in the meantime count. A missing, zero or negative `x-delay` routes at once. An `x-delay` above `queue.delay_max_ms` (4,294,967,295) is refused (`ER_SPRIG_MQ_DELAY_OUT_OF_RANGE`, 39264). `mandatory` is accepted but can't return a delayed message, because its route isn't known when it is published. From SQL, publish to the delayed exchange with `headers` containing `x-delay`.
+The message is stored and routed when it is due, so bindings added in the meantime count. A missing, zero or negative `x-delay` routes at once. An `x-delay` above `queue.delay_max_ms` (4,294,967,295) is refused (`ER_SPRIG_MQ_DELAY_OUT_OF_RANGE`, 39264). `mandatory` is accepted but can't return a delayed message, because its route isn't known when it is published. From SQL, publish to the delayed exchange with `headers` containing `x-delay`.
 
 ## Ordering and delivery guarantees
 
@@ -300,7 +300,7 @@ The message is stored in MariaDB and routed when it is due, so bindings added in
 - **At least once.** A message that a consumer received but didn't acknowledge is delivered again after a crash, a lost connection or an owner takeover, always marked `redelivered`. A message is never delivered twice without the flag.
 - **Exactly-once effects** come from acknowledging inside the database transaction that does the work (`sprig.mq_ack`, or a trigger `ON QUEUE`).
 - **Owner failover.** When a queue's owner gateway stops, deliveries pause until another gateway takes the queue over: up to the 10-second lease, plus `queue.takeover_grace_ms` (2,000 ms) during which consumers that re-attach keep the deliveries they hold. Publishes waiting on an unreachable owner fail with `ER_SPRIG_MQ_OWNER_MOVED` (39260, retryable); republish them.
-- **Shard moves.** When the tenant moves between clusters, queue tables move with their shard. During the brief hold, some publishes may be nacked; republish them.
+- **Leader changes.** Queues follow the tenant's data: when another node becomes its leader, AMQP connections end with their queue owners, and clients reconnect.
 
 ## Changes of a table to an exchange
 
@@ -358,7 +358,7 @@ A user with no right on a virtual host's database, or on any of its exchanges an
 | `mq_get` and `mq_browse` per call | 1,000 messages | | |
 | `mq_republish` per call | 10,000 messages | | |
 
-Sharding: all of a virtual host's queues live in its database's first shard, on one MariaDB primary, and each queue is served by one owner gateway at a time. A queue doesn't spread across shards. For more throughput, use more queues, possibly in different databases.
+A virtual host's queues live in the tenant's placement unit, and each queue is served by one owner at a time, on the node that leads the tenant's data. For more throughput, use more queues.
 
 ## Settings
 

@@ -22,6 +22,12 @@ struct Host {
 
 #[async_trait]
 impl ToolHost for Host {
+    /// As the gateway's host: a call whose SQL reads `crm` (whose
+    /// `ai.share_data` is off) doesn't share.
+    async fn shares_data(&self, _spec: &ToolSpec, input: &Value) -> Result<bool> {
+        Ok(!input["sql"].as_str().unwrap_or("").contains("crm."))
+    }
+
     async fn call(&self, spec: &ToolSpec, input: &Value) -> Result<ToolOutput> {
         self.calls
             .lock()
@@ -184,6 +190,33 @@ async fn sharing_on_sends_the_rows() {
     assert!(body.contains(SECRET_A) && body.contains(SECRET_B), "{body}");
     assert!(!body.contains("rows_withheld"));
     assert!(ev.iter().any(|e| matches!(e, TurnEvent::Result { .. })));
+}
+
+/// A turn sharing data (its database's `ai.share_data` on) whose tool
+/// call reads another database the host says doesn't share: that result
+/// goes out as its shape; the user still sees every row.
+#[tokio::test]
+async fn a_call_into_a_database_without_sharing_sends_the_shape() {
+    let (p, _, ev, _) = turn(
+        vec![
+            run_query("SELECT email, revenue FROM crm.customers"),
+            Reply::Text("One row.".into()),
+        ],
+        true,
+        crate::prompt::base(Role::Data),
+    )
+    .await;
+    let body = sent(&p);
+    assert!(
+        !body.contains(SECRET_A) && !body.contains(SECRET_B),
+        "{body}"
+    );
+    assert!(body.contains("rows_withheld"), "{body}");
+    let shown = ev.iter().find_map(|e| match e {
+        TurnEvent::Result { result, .. } => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(shown.expect("a result event").rows[0][0], json!(SECRET_A));
 }
 
 #[tokio::test]

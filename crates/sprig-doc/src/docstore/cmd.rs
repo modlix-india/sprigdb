@@ -1289,7 +1289,14 @@ impl DocStore {
         }
         if matches!(
             name,
-            "createIndexes" | "dropIndexes" | "deleteIndexes" | "listIndexes" | "collMod"
+            "createIndexes"
+                | "dropIndexes"
+                | "deleteIndexes"
+                | "listIndexes"
+                | "collMod"
+                | "createSearchIndexes"
+                | "updateSearchIndex"
+                | "dropSearchIndex"
         ) && let Some(Bson::String(c)) = body.get(name)
         {
             self.not_a_view(tenant, db, c)?;
@@ -1621,6 +1628,56 @@ impl DocStore {
                     .map(Reply::Doc)
             }
             "dbStats" => self.db_stats(tenant, db, body).map(Reply::Doc),
+            "createSearchIndexes" => {
+                let cname = coll_of(body, name)?;
+                let specs = match body.get("indexes") {
+                    Some(Bson::Array(a)) => a
+                        .iter()
+                        .map(|x| {
+                            x.as_document().cloned().ok_or_else(|| {
+                                MongoError::new(
+                                    code::TYPE_MISMATCH,
+                                    "The 'indexes' field must be an array of objects",
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => Vec::new(),
+                };
+                if specs.is_empty() {
+                    return Err(MongoError::new(
+                        code::BAD_VALUE,
+                        "createSearchIndexes needs 'indexes'",
+                    ));
+                }
+                let created = self
+                    .create_search_indexes(tenant, &Name::new(db, &cname), &specs)
+                    .await?;
+                Ok(Reply::Doc(doc! {
+                    "indexesCreated": created.into_iter().map(Bson::Document).collect::<Vec<_>>(),
+                    "ok": 1.0,
+                }))
+            }
+            "updateSearchIndex" | "dropSearchIndex" => {
+                let cname = coll_of(body, name)?;
+                let which = (body.get_str("name").ok(), body.get_str("id").ok());
+                if which.0.is_none() && which.1.is_none() {
+                    return Err(MongoError::new(
+                        code::BAD_VALUE,
+                        format!("{name} needs 'name' or 'id'"),
+                    ));
+                }
+                let ns = Name::new(db, &cname);
+                if name == "updateSearchIndex" {
+                    let def = body.get_document("definition").map_err(|_| {
+                        MongoError::new(code::BAD_VALUE, "updateSearchIndex needs 'definition'")
+                    })?;
+                    self.update_search_index(tenant, &ns, which, def).await?;
+                } else {
+                    self.drop_search_index(tenant, &ns, which).await?;
+                }
+                Ok(Reply::Doc(doc! {"ok": 1.0}))
+            }
             "dropIndexes" | "deleteIndexes" => {
                 let cname = coll_of(body, name)?;
                 let which = match body.get("index") {

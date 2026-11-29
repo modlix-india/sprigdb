@@ -180,6 +180,22 @@ pub(crate) fn describe_fulltext(row: &mut ExplainRow, index: &str, maria: bool) 
     }
 }
 
+/// Fills an `EXPLAIN` row for the rows a vector index `index` found
+/// nearest (read by primary key, ranked by their exact distance), as
+/// `MariaDB` shows a vector key: an `index` read of the key, its length the
+/// vector's bytes plus two, no ordering note. MySQL has no vector keys and
+/// shows the same.
+pub(crate) fn describe_vector(row: &mut ExplainRow, index: &str, key_len: usize, rows: u64) {
+    row.access = Some("index".into());
+    row.possible_keys = None;
+    row.key = Some(index.to_owned());
+    row.key_len = Some(key_len.to_string());
+    row.key_parts = Vec::new();
+    row.r#ref = None;
+    row.rows = Some(rows);
+    row.extra.retain(|e| e != "Using index");
+}
+
 /// Fills an `EXPLAIN` row for a scan of `key`.
 pub(crate) fn describe_path(
     row: &mut ExplainRow,

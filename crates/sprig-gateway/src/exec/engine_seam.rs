@@ -92,6 +92,8 @@ mod sessvars;
 // `GET_LOCK` and its kin, kept in the gateway.
 mod locks;
 mod show;
+// `SHOW` statements about the server on a tenant without MariaDB.
+mod show_server;
 // DDL on the session's temporary tables.
 mod temp;
 // Multi-table and subquery UPDATE and DELETE.

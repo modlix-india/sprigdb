@@ -7,7 +7,7 @@ sidebar:
 
 # Row-level security
 
-Row-level security limits which rows of a table each user can read and write. You attach policies to a table; the gateway adds them to every statement that touches the table, and MariaDB checks them again on every write. Use it when users of one tenant share tables but must see only their own rows: each customer's orders, each region's accounts, each sub-tenant's data.
+Row-level security limits which rows of a table each user can read and write. You attach policies to a table; the gateway adds them to every statement that touches the table, and the storage engine checks them again on every write. Use it when users of one tenant share tables but must see only their own rows: each customer's orders, each region's accounts, each sub-tenant's data.
 
 This page explains how policies work and gives recipes. For the full statement grammar, see [Row-level security in SQL](../sql/row-level-security.md).
 
@@ -38,16 +38,8 @@ A protected table binds a session unless:
 
 ### Enforced twice
 
-1. **In the gateway.** Every reference to a protected table in a `SELECT`, `WITH`, `UPDATE`, `DELETE`, `INSERT ... SELECT`, `SET` or `DO` gets the policies' predicate, before any join, so the statement can't see past it. The predicate is placed first and your own condition stays in parentheses, so nothing in your statement can change what it means. Because the predicate is part of the statement, the router can use it to skip shards.
-2. **In MariaDB.** Each shard of a protected table gets write-check triggers, which raise 39363 when a row version fails the policies, and policy views that keep only visible rows. The gateway sets the session's policy context on every backend connection; clients can never set it themselves (a statement naming it fails with 39050).
-
-`rls.backend_enforcement` chooses MariaDB's part:
-
-| Value | MariaDB enforces |
-|---|---|
-| `views` (default) | Write checks, and policy views for stored code |
-| `triggers` | Write checks only |
-| `off` | Nothing; the gateway's rewrite alone |
+1. **In the gateway.** Every reference to a protected table in a `SELECT`, `WITH`, `UPDATE`, `DELETE`, `INSERT ... SELECT`, `SET` or `DO` gets the policies' predicate, before any join, so the statement can't see past it. The predicate is placed first and your own condition stays in parentheses, so nothing in your statement can change what it means. A statement that reads a protected table the rewrite didn't cover is refused.
+2. **In the storage engine.** Every write to a protected table checks the policies' `WITH CHECK` on the new row version, and fails with 39363 `ER_SPRIG_RLS_CHECK_FAILED` when it fails them. The session's policies come with the statement; clients can never set the policy context themselves (a statement naming `@sprig_rls` fails with 39050). MongoDB collections apply their policies in the document store the same way.
 
 ## A first policy
 
@@ -202,13 +194,12 @@ Policies are table policies, so they apply wherever the table's rows go:
 
 | Path | How policies apply |
 |---|---|
-| MySQL and MariaDB listeners, REST `sql:query` and `sql:execute`, Studio | The gateway's rewrite, then MariaDB's write checks |
+| MySQL and MariaDB listeners, REST `sql:query` and `sql:execute`, Studio | The gateway's rewrite, then the engine's write checks |
 | MongoDB drivers | Collections are tables: reads and writes go through the same rewrite and checks. MongoDB commands create policies in filter form (below) |
 | Change streams, Kafka change topics, stream triggers, sinks | Each change record is filtered by the reader's `SELECT` policies, over its before and after images: an update whose row becomes visible arrives as an insert, one that becomes hidden as a delete |
 | Redis keyspace notifications | Filtered the same way, per key |
 | Redis hashes, sets, lists and sorted sets | Their elements follow the policies of the key-value table, so a user sees only the elements of keys they may read |
-| Search | Hits are re-read through your session; counts and facets count only the hits you can see |
-| `LOAD DATA` into a protected table | MariaDB's write checks |
+| `LOAD DATA` into a protected table | The engine's write checks |
 
 Change records carry some columns in another form than the table, and the filter reads them back as the table types them: binary strings (such as a key-value table's key) as their bytes, `TIMESTAMP` values in the reader's time zone, and `ENUM` and `SET` values as their members' text when the policy compares them with string literals. A policy that uses an `ENUM` or `SET` column any other way, or reads a bit, spatial or vector column, hides every change record of the table from the users it binds; the table itself is filtered as usual.
 
@@ -268,15 +259,13 @@ The rules:
 - **`BYPASS RLS` and `SPRIG_TENANT_ADMIN`.** `BYPASS RLS` skips every policy it covers. A tenant's first administrator holds `ALL` on `*.*`, which includes `ALTER`, so they are a manager of every table and see all rows of unforced tables.
 - **Claims and attributes.** `SPRIG_USER_ATTR('key')` reads the account's attributes, which an administrator sets with `CREATE USER` or `ALTER USER ... ATTRIBUTE '{json}'` (or `COMMENT 'text'`, read as `SPRIG_USER_ATTR('comment')`); see [Accounts and logins](accounts-and-logins.md#users-and-passwords). `SPRIG_CLAIM('key')` reads a top-level claim of the token the session logged in with. For a token from an identity provider the tenant registered, that is any of the token's verified claims, unchanged, on MySQL, MariaDB, Redis, MongoDB, REST and gRPC; see [Logins with identity provider tokens](external-tokens.md#claims-in-row-level-security). For SprigDB's own session token (REST, gRPC, Studio) it is one of its fixed claims: `sub` (`<tenant id>:<user id>`), `ten` (the tenant's name), `sid` (the session id), `amr` (the login methods, an array), `cli` (`studio`, `api` or `cli`), `iat` and `exp` (Unix seconds), `act` while an administrator impersonates the user, and `iss` and `aud` (always `sprigdb`). Sessions without a token (password logins on any protocol, HTTP Basic, API keys) have no claims, so `SPRIG_CLAIM` returns `NULL` there, and a policy that relies on a claim hides rows from them. Claims come from whoever issued the token: trust only issuers whose claims you would let decide what a user sees.
 - **Constraint errors.** A plain `INSERT` whose key collides with a hidden row fails with the duplicate-key error, which tells the user that a row with that key exists. Don't rely on row-level security to keep the existence of keys secret; use keys that reveal nothing.
-- **Stored code.** Views and routines over protected tables are pointed at the policy views when they're created, so `SQL SECURITY DEFINER` routines run under their definer's policies while they run, and the caller's again afterwards. Code that couldn't be pointed (a table without its policy view, or a failed repoint) is refused to bound sessions with 39366 until it's fixed. For a few milliseconds after a `CREATE`, a call that reaches another gateway runs with the caller's policies.
-- **Search indexes and analytics copies** are filled without row-level security; queries re-check results through your session, but treat index storage as containing every row.
-- **`rls.backend_enforcement = off`** leaves the gateway as the only enforcement. Keep the default unless you have measured the cost of the triggers.
+- **Stored code.** `SQL SECURITY DEFINER` routines over protected tables switch to their definer's policies while they run, and back to the caller's afterwards.
+- **Full-text indexes** hold every row of their table; queries filter matches through your session's policies, but treat index storage as containing every row.
 
 ## Settings
 
 | Setting | Type | Default | Scopes | Meaning |
 |---|---|---|---|---|
-| `rls.backend_enforcement` | text | `views` | database, tenant, global | `views`, `triggers` or `off` |
 | `rls.inline_subtree_max` | int | 1000 | tenant, dc, global | Tenant ids inlined for `SPRIG_TENANT_IN_SUBTREE` and `SPRIG_TENANT_MANAGED`. Above it, sessions read the ids from a table. After-commit triggers and schedules get their definer's subtree and managed tenants inline at any size, up to 100,000 tenants; beyond that the sets are empty for them, so such a policy hides every row from that code (it fails closed) |
 | `studio.view_as` | text | `on` | tenant, dc, global | Allow the row-level security tester |
 

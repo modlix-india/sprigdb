@@ -205,6 +205,32 @@ pub trait ToolHost: Send + Sync {
     /// timeout); the model sees the message and may try another way.
     async fn call(&self, spec: &ToolSpec, input: &Value) -> Result<ToolOutput>;
 
+    /// Whether this call's rows and values may reach the provider, by
+    /// every database it reads (a tool's `db`, the databases its SQL names,
+    /// and those its views and routines read): the surface's
+    /// `ai.share_data` is the ceiling, and the gate sends values only when
+    /// both are on. A host that can't tell answers `false`, never an
+    /// error: a result is reduced, not refused. The default, `true`,
+    /// leaves the surface's value to decide.
+    ///
+    /// # Errors
+    /// None by contract; the `Result` is for hosts that wrap one.
+    async fn shares_data(&self, _spec: &ToolSpec, _input: &Value) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// [`Self::call`] with [`Self::shares_data`]'s answer for the same call,
+    /// decided once (a host that computes values itself, such as column
+    /// statistics, decides before it reads). The turn and the MCP surface
+    /// run read tools through it and gate the result by the answer.
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    async fn call_sharing(&self, spec: &ToolSpec, input: &Value) -> Result<(ToolOutput, bool)> {
+        let shared = self.shares_data(spec, input).await.unwrap_or(false);
+        Ok((self.call(spec, input).await?, shared))
+    }
+
     /// Checks proposal tool `spec`'s input before it becomes a proposal,
     /// as the caller and without changing anything: a proposed statement
     /// must parse and pass SprigDB's own rules, a policy is tried as its

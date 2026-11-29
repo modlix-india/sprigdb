@@ -40,7 +40,7 @@ use sprig_engine::row::record::{self, Column as RecordColumn, RowSchema};
 use sprig_engine::txn::TxnOptions;
 use sprig_exec::{FtMode, FtSpec, FullText, SqlError};
 use sprig_search::ftindex::{FtStore, Hit, MIN_WRITER_BYTES};
-use sprig_search::innodb::{self, Analyzer, COLUMN_GAP, Fold, Parser, Rules};
+use sprig_search::innodb::{self, Analyzer, COLUMN_GAP, DocId, Fold, Parser, Rules};
 
 use super::applyidx::{self, Dispatcher, Handle, IndexStore, Phase};
 use super::keys::{self, Space};
@@ -621,6 +621,11 @@ impl Manager {
                     }
                 }
             }
+            // The node's vector indexes reopen in the same pass, so the
+            // replay reaches them too.
+            if node {
+                lows.extend(super::vector::recover_node(d));
+            }
             lows
         };
         let d = if node {
@@ -893,8 +898,9 @@ pub(crate) struct StmtSearch {
     answers: Mutex<Answers>,
 }
 
-/// One statement's searches already run, by `MATCH` and query text.
-type Answers = HashMap<(FtSpec, Vec<u8>), Arc<AnswerBox>>;
+/// One statement's searches already run, by `MATCH`, query text and (for
+/// a page of the best rows only) the page's size.
+type Answers = HashMap<(FtSpec, Vec<u8>, Option<usize>), Arc<AnswerBox>>;
 
 #[derive(Debug)]
 struct AnswerBox(Answer);
@@ -962,7 +968,32 @@ impl StmtSearch {
     }
 
     fn answer(&self, spec: &FtSpec, query: &[u8]) -> Result<Arc<AnswerBox>, SqlError> {
-        let k = (spec.clone(), query.to_vec());
+        self.answer_n(spec, query, None)
+    }
+
+    /// The score of row key `key` from a page of the best rows already
+    /// searched (`top_hits`), when it is among them.
+    fn paged_score(&self, spec: &FtSpec, query: &[u8], key: &[u8]) -> Option<f32> {
+        lock(&self.answers).iter().find_map(|((s, q, page), a)| {
+            (page.is_some() && s == spec && q == query)
+                .then(|| a.0.scores.get(key).copied())
+                .flatten()
+        })
+    }
+
+    /// The search's answer: every row it finds (`top`: `None`), or only the
+    /// first `top` in its order. The page ranks every row too (the scores
+    /// decide the order), but reads the keys of the rows that can be among
+    /// the first `top` only.
+    fn answer_n(
+        &self,
+        spec: &FtSpec,
+        query: &[u8],
+        top: Option<usize>,
+    ) -> Result<Arc<AnswerBox>, SqlError> {
+        // Query expansion reads the first search's rows: always whole.
+        let top = top.filter(|_| spec.mode != FtMode::Expansion);
+        let k = (spec.clone(), query.to_vec(), top);
         if let Some(a) = lock(&self.answers).get(&k) {
             return Ok(Arc::clone(a));
         }
@@ -1006,9 +1037,49 @@ impl StmtSearch {
         } else {
             node
         };
-        let ranked = innodb::rank(&node, &snap);
+        let mut ranked = innodb::rank(&node, &snap);
+        if let Some(n) = top
+            && n < ranked.len()
+        {
+            // The rows scoring at least the `n`th best score (more where
+            // scores tie: their order is by `seq`, read with the keys).
+            let mut scores: Vec<f32> = ranked.iter().map(|r| r.1).collect();
+            let at = n.saturating_sub(1);
+            scores.select_nth_unstable_by(at, |a, b| b.total_cmp(a));
+            let floor = scores[at];
+            // Above the floor: all of them. At it: the oldest (`seq`) that
+            // fill the page, as the order takes them.
+            let above = ranked
+                .iter()
+                .filter(|r| r.1.total_cmp(&floor).is_gt())
+                .count();
+            let mut tied: Vec<(DocId, f32)> = ranked
+                .iter()
+                .copied()
+                .filter(|r| r.1.total_cmp(&floor).is_eq())
+                .collect();
+            let room = n.saturating_sub(above);
+            if tied.len() > room {
+                let docs: Vec<DocId> = tied.iter().map(|r| r.0).collect();
+                let mut by_seq: Vec<(u64, usize)> = snap
+                    .seqs(&docs)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, q)| (q, i))
+                    .collect();
+                by_seq.sort_unstable();
+                let keep: Vec<(DocId, f32)> =
+                    by_seq.iter().take(room).map(|&(_, i)| tied[i]).collect();
+                tied = keep;
+            }
+            ranked.retain(|r| r.1.total_cmp(&floor).is_gt());
+            ranked.extend(tied);
+        }
         let mut hits = snap.hits(&ranked);
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.seq.cmp(&b.seq)));
+        if let Some(n) = top {
+            hits.truncate(n);
+        }
         let scores = hits.iter().map(|h| (h.key.clone(), h.score)).collect();
         let pk_schema = lock(&ix.kind.ex).pk_schema.clone();
         let a = Arc::new(AnswerBox(Answer {
@@ -1034,7 +1105,6 @@ impl FullText for StmtSearch {
         query: &[u8],
         pk: &[sprig_engine::row::Value],
     ) -> Result<f64, SqlError> {
-        let a = self.answer(spec, query)?;
         let t = self.table(spec).ok_or_else(no_index)?;
         let mut key = Vec::with_capacity(16);
         for (v, kc) in pk.iter().zip(t.def.pk_key(false)) {
@@ -1042,6 +1112,10 @@ impl FullText for StmtSearch {
                 return Ok(0.0);
             }
         }
+        if let Some(s) = self.paged_score(spec, query, &key) {
+            return Ok(f64::from(s));
+        }
+        let a = self.answer(spec, query)?;
         Ok(a.0.scores.get(&key).map_or(0.0, |s| f64::from(*s)))
     }
 
@@ -1050,7 +1124,25 @@ impl FullText for StmtSearch {
         spec: &FtSpec,
         query: &[u8],
     ) -> Result<Option<(String, Vec<Vec<sprig_engine::row::Value>>)>, SqlError> {
-        let a = self.answer(spec, query)?;
+        self.hits_of(spec, query, None)
+    }
+
+    fn top_hits(
+        &self,
+        spec: &FtSpec,
+        query: &[u8],
+        n: usize,
+    ) -> Result<Option<(String, Vec<Vec<sprig_engine::row::Value>>)>, SqlError> {
+        self.hits_of(spec, query, Some(n))
+    }
+}
+
+/// A search's index name and rows' primary keys ([`FullText::hits`]).
+type Found = Option<(String, Vec<Vec<sprig_engine::row::Value>>)>;
+
+impl StmtSearch {
+    fn hits_of(&self, spec: &FtSpec, query: &[u8], top: Option<usize>) -> Result<Found, SqlError> {
+        let a = self.answer_n(spec, query, top)?;
         let mut out = Vec::with_capacity(a.0.hits.len());
         for h in &a.0.hits {
             let Ok(v) = record::decode(&a.0.pk_schema, &Bytes::from(h.pk.clone())) else {

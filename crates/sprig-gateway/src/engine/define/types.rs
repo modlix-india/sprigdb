@@ -97,6 +97,11 @@ impl Ty {
         s
     }
 
+    /// The dimensions of a `VECTOR(n)` type.
+    pub(crate) fn vector_dims(&self) -> Option<u32> {
+        (self.base == "vector").then_some(self.len / 4)
+    }
+
     /// The most bytes one character of the column's character set takes.
     pub(crate) fn mbmax(&self) -> u32 {
         self.cs.as_ref().map_or(1, |(cs, _)| mbmax(cs))
@@ -554,8 +559,34 @@ pub(crate) fn read(t: &[Tok], i: &mut usize, col: &str, spec: &mut CsSpec) -> Re
             ty.args = if n == 2 { "(2)".into() } else { "(4)".into() };
         }
         "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING"
-        | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "UUID" | "INET4" | "INET6" | "VECTOR" => {
+        | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "UUID" | "INET4" | "INET6" => {
             ty.base = w.to_ascii_lowercase();
+        }
+        "VECTOR" => {
+            // `VECTOR(n)`: n little-endian `f32` values, 1 to 16383.
+            let (Some(n), 1) = (num(0), args.len()) else {
+                return Err(Fail::Syntax(*i));
+            };
+            if n == 0 {
+                return Err(err(
+                    1063,
+                    "42000",
+                    format!("Incorrect column specifier for column '{col}'"),
+                ));
+            }
+            if n > u64::from(sprig_exec::vector::MAX_DIM) {
+                return Err(err(
+                    1074,
+                    "42000",
+                    format!(
+                        "Column length too big for column '{col}' (max = {}); use BLOB or TEXT instead",
+                        sprig_exec::vector::MAX_DIM
+                    ),
+                ));
+            }
+            ty.base = "vector".into();
+            ty.args = format!("({n})");
+            ty.len = u32::try_from(n * 4).unwrap_or(u32::MAX);
         }
         _ => {
             return Err(err(

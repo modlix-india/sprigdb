@@ -7,7 +7,7 @@ sidebar:
 
 # AMQP
 
-SprigDB speaks AMQP 0-9-1, the protocol of RabbitMQ, and AMQP 1.0. RabbitMQ clients can declare exchanges and queues, publish with confirms and consume with acknowledgements, and every message is stored durably in MariaDB. Use it when your application already uses RabbitMQ, or when you want work queues that can also be written and acknowledged inside SQL transactions.
+SprigDB speaks AMQP 0-9-1, the protocol of RabbitMQ, and AMQP 1.0. RabbitMQ clients can declare exchanges and queues, publish with confirms and consume with acknowledgements, and every message is stored durably in SprigDB's own storage engine. Use it when your application already uses RabbitMQ, or when you want work queues that can also be written and acknowledged inside SQL transactions.
 
 This page covers connecting. For the queue model, arguments, dead-lettering, delays and SQL access, see [Queues](../data-models/queues.md).
 
@@ -191,7 +191,7 @@ Queue arguments, such as `x-message-ttl`, `x-expires`, `x-max-length`, `x-overfl
 
 ### Delivery guarantees
 
-- **A confirm means committed.** `basic.ack` after `confirm.select` comes once the message is committed on MariaDB; with `queue.confirm_mode = replica`, once a replica has also applied it. A publish not committed within `amqp.publish_timeout_ms` is nacked (39261); republish it.
+- **A confirm means committed.** `basic.ack` after `confirm.select` comes once the message is committed in the storage engine; where the tenant is replicated, on a majority of its copies. A publish not committed within `amqp.publish_timeout_ms` is nacked (39261); republish it.
 - **Messages are always on disk**, whatever `delivery_mode` says, except in temporary queues (see [Queues](../data-models/queues.md#how-queues-are-stored)).
 - **Unacknowledged deliveries return to their queue** when the channel or connection closes, marked `redelivered`.
 - **A stuck consumer is cancelled.** A delivery unacknowledged longer than `amqp.consumer_timeout_ms` (30 minutes) is requeued and the consumer gets `basic.cancel` (39262).

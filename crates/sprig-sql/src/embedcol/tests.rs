@@ -337,3 +337,67 @@ fn comment_keys_have_one_order_and_any_order_parses() {
     let old = "sprig:embedding {\"column\":\"e\\\"x\",\"model\":\"local:bge-small\",\"generation\":3,\"mode\":\"async\",\"max_input_tokens\":512,\"shadow\":true}";
     assert_eq!(Meta::from_comment(old), Some(meta));
 }
+
+#[test]
+fn show_embedded_columns_is_read() {
+    let o = LexOptions::mariadb();
+    let p = |q: &str| parse_show(q.as_bytes(), &o);
+    assert_eq!(
+        p("SHOW EMBEDDED COLUMNS").unwrap().unwrap(),
+        ShowColumns {
+            db: None,
+            like: None
+        }
+    );
+    assert_eq!(
+        p("show embedded columns from `my db` like 'doc%';")
+            .unwrap()
+            .unwrap(),
+        ShowColumns {
+            db: Some("my db".into()),
+            like: Some("doc%".into())
+        }
+    );
+    assert_eq!(
+        p("SHOW EMBEDDED COLUMNS IN shop")
+            .unwrap()
+            .unwrap()
+            .db
+            .as_deref(),
+        Some("shop")
+    );
+    for bad in [
+        "SHOW EMBEDDED",
+        "SHOW EMBEDDED INDEXES",
+        "SHOW EMBEDDED COLUMNS FROM",
+        "SHOW EMBEDDED COLUMNS LIKE x",
+        "SHOW EMBEDDED COLUMNS FROM a b",
+        "SHOW EMBEDDED COLUMNS; SELECT 1",
+    ] {
+        assert!(p(bad).unwrap().is_err(), "{bad}");
+    }
+    assert!(p("SHOW COLUMNS FROM t").is_none());
+    assert!(p("SELECT 1").is_none());
+}
+
+#[test]
+fn source_columns_are_read_from_a_definition() {
+    let m = Meta {
+        column: "emb".into(),
+        model: "local:bge-small".into(),
+        generation: 3,
+        mode: Mode::Async,
+        max_input_tokens: Some(64),
+        shadow: false,
+    };
+    let text = format!(
+        "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `emb` varbinary(1536) DEFAULT NULL,\n  `_sprig_emb_emb_src` mediumtext GENERATED ALWAYS AS (concat(`a`,' (x) ',`b`)) VIRTUAL INVISIBLE COMMENT '{}',\n  `_sprig_emb_emb_hash` binary(16) DEFAULT NULL INVISIBLE,\n  PRIMARY KEY (`id`)\n)",
+        m.comment().replace('\'', "''")
+    );
+    let v = src_columns(&text);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].name, "_sprig_emb_emb_src");
+    assert_eq!(v[0].expr, "concat(`a`,' (x) ',`b`)");
+    assert_eq!(v[0].meta, m);
+    assert!(src_columns("CREATE TABLE `t` (`id` int)").is_empty());
+}

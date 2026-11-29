@@ -128,6 +128,9 @@ pub(crate) enum KeyKind {
     Plain,
     Fulltext,
     Spatial,
+    /// MariaDB's `VECTOR KEY` (an apply-time vector index; no entries in
+    /// the keyspace).
+    Vector,
 }
 
 /// One part of a key.
@@ -150,6 +153,9 @@ pub(crate) struct Key {
     pub comment: Option<String>,
     /// MariaDB's `IGNORED`.
     pub ignored: bool,
+    /// A `VECTOR` key's options (`M`, `DISTANCE`), in the order first
+    /// written: the name as last written and the value as written.
+    pub opts: Vec<(String, String)>,
 }
 
 /// A table `CHECK` constraint.
@@ -532,6 +538,7 @@ fn create_in(toks: &[Tok], cx: &Ctx) -> Result<Created, Fail> {
     if let Some(s) = part {
         partition::check(&s, &def, cx.mysql)?;
         def.partition = Some(s);
+        no_vector_partitions(&def)?;
     }
     Ok(Created::Def(Box::new(def)))
 }
@@ -605,6 +612,9 @@ pub(crate) fn element(p: &mut P<'_>, raw: &mut Raw, cs: &str) -> Result<(), Fail
         return Ok(());
     }
     if p.eat("UNIQUE") {
+        if p.is("VECTOR") {
+            return Err(Fail::Syntax(p.i));
+        }
         if !p.eat("KEY") {
             p.eat("INDEX");
         }
@@ -694,6 +704,11 @@ pub(crate) fn element(p: &mut P<'_>, raw: &mut Raw, cs: &str) -> Result<(), Fail
         raw.keys.push(key_body(p, kind, true)?);
         return Ok(());
     }
+    if p.is("VECTOR") && (p.is_at(1, "INDEX") || p.is_at(1, "KEY")) {
+        p.i += 2;
+        raw.keys.push(key_body(p, KeyKind::Vector, true)?);
+        return Ok(());
+    }
     if p.is("PERIOD") {
         return Err(refuse("PERIOD FOR"));
     }
@@ -722,12 +737,17 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
         using: None,
         comment: None,
         ignored: false,
+        opts: Vec::new(),
     };
+    let vector = kind == KeyKind::Vector;
     if named && !p.op("(") && !p.is("USING") {
         k.name = p.ident()?;
     } else if !named && !p.op("(") && !p.is("USING") {
         // `PRIMARY KEY name (...)`: the name is ignored.
         p.ident()?;
+    }
+    if vector && (p.is("USING") || p.is("TYPE")) {
+        return Err(Fail::Syntax(p.i));
     }
     if p.eat("USING") || p.eat("TYPE") {
         k.using = Some(index_type(p)?);
@@ -738,6 +758,16 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
             return Err(Fail::Functional(p.i));
         }
         let col = p.ident()?;
+        // A vector key has one whole column, in no direction.
+        if vector {
+            k.parts.push(Part {
+                col,
+                len: None,
+                desc: false,
+            });
+            p.want_op(")")?;
+            break;
+        }
         let len = if p.eat_op("(") {
             let n = p.number()?;
             p.want_op(")")?;
@@ -759,6 +789,9 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
         break;
     }
     loop {
+        if vector && (p.is("USING") || p.is("TYPE")) {
+            return Err(Fail::Syntax(p.i));
+        }
         if p.eat("USING") || p.eat("TYPE") {
             k.using = Some(index_type(p)?);
         } else if p.eat("COMMENT") {
@@ -777,11 +810,93 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
             return Err(refuse("full-text parsers"));
         } else if p.is("CLUSTERING") {
             return Err(refuse("CLUSTERING keys"));
+        } else if vector && vector_option(p, &mut k.opts)? {
         } else {
             break;
         }
     }
     Ok(k)
+}
+
+/// The options a `VECTOR` key takes (MariaDB 11.8's).
+const VECTOR_OPTIONS: [&str; 2] = ["M", "DISTANCE"];
+
+/// One `name = value` option of a `VECTOR` key, if one is next: `M` (an
+/// integer from 3 to 200) or `DISTANCE` (`euclidean` or `cosine`); a value
+/// `DEFAULT` takes the option out. A name written again keeps its place
+/// and takes the new spelling and value.
+///
+/// # Errors
+/// 1911 for another name, 1912 for a value out of range, a syntax error
+/// for a value that is no number, string or word.
+fn vector_option(p: &mut P<'_>, opts: &mut Vec<(String, String)>) -> Result<bool, Fail> {
+    let name = match p.peek().map(|t| &t.t) {
+        // `CREATE INDEX`'s own clauses.
+        Some(T::Word(w))
+            if ["ALGORITHM", "LOCK", "WAIT", "NOWAIT"]
+                .iter()
+                .any(|c| w.eq_ignore_ascii_case(c)) =>
+        {
+            return Ok(false);
+        }
+        Some(T::Word(w)) if p.t.get(p.i + 1).is_some_and(|t| t.op("=")) => w.clone(),
+        Some(T::Quoted(w)) => w.clone(),
+        Some(T::Word(w)) if !reserved(w) => w.clone(),
+        _ => return Ok(false),
+    };
+    p.i += 1;
+    p.want_op("=")?;
+    let value = match p.peek().map(|t| &t.t) {
+        Some(T::Num(n)) if n.bytes().all(|b| b.is_ascii_digit()) => {
+            n.trim_start_matches('0').to_owned()
+        }
+        Some(T::Str(v)) => v.clone(),
+        Some(T::Word(w) | T::Quoted(w)) => w.clone(),
+        _ => return Err(Fail::Syntax(p.i)),
+    };
+    let default =
+        matches!(p.peek().map(|t| &t.t), Some(T::Word(w)) if w.eq_ignore_ascii_case("DEFAULT"));
+    p.i += 1;
+    let upper = name.to_ascii_uppercase();
+    if !VECTOR_OPTIONS.contains(&upper.as_str()) {
+        return Err(err(1911, "HY000", format!("Unknown option '{name}'")));
+    }
+    let value = if upper == "M" && value.is_empty() && !default {
+        "0".to_owned()
+    } else {
+        value
+    };
+    let at = opts.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name));
+    if default {
+        if let Some(at) = at {
+            opts.remove(at);
+        }
+        return Ok(true);
+    }
+    let fits = match upper.as_str() {
+        "M" => value
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|m| (3..=200).contains(&m)),
+        _ => ["euclidean", "cosine"]
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(value.trim())),
+    };
+    if !fits {
+        return Err(err(
+            1912,
+            "HY000",
+            format!(
+                "Incorrect value '{value}' for option '{}'",
+                upper.to_ascii_lowercase()
+            ),
+        ));
+    }
+    match at {
+        Some(at) => opts[at] = (name, value),
+        None => opts.push((name, value)),
+    }
+    Ok(true)
 }
 
 fn index_type(p: &mut P<'_>) -> Result<String, Fail> {
@@ -829,6 +944,23 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
     };
     let charset = table_cs.to_owned();
     loop {
+        // A vector is bytes: no character set or collation (a syntax error
+        // on MariaDB).
+        if c.col.ty.vector_dims().is_some()
+            && [
+                "COLLATE",
+                "CHARACTER",
+                "CHARSET",
+                "BINARY",
+                "ASCII",
+                "UNICODE",
+                "BYTE",
+            ]
+            .iter()
+            .any(|w| p.is(w))
+        {
+            return Err(Fail::Syntax(p.i));
+        }
         if p.eat("NOT") {
             p.want("NULL")?;
             if c.col.generated.is_some() {
@@ -1010,6 +1142,18 @@ fn default_value(p: &mut P<'_>, cs: &str) -> Result<Default, Fail> {
             }
             e if expr::is_literal(&e) => Default::Raw(e),
             e => Default::Expr(e),
+        });
+    }
+    // A function call written bare, as the servers print one
+    // (`DEFAULT VEC_FromText('[1,2]')`).
+    if matches!(p.peek().map(|t| &t.t), Some(T::Word(w)) if !w.starts_with('_') && !reserved(w))
+        && p.t.get(p.i + 1).is_some_and(|t| t.op("("))
+    {
+        let e = p.expr(cs)?;
+        return Ok(if expr::is_literal(&e) {
+            Default::Raw(e)
+        } else {
+            Default::Expr(e)
         });
     }
     // A signed number, a string (with introducer), hex / bit, TRUE / FALSE.
@@ -1270,6 +1414,7 @@ pub(crate) fn add_column(
             using: None,
             comment: None,
             ignored: false,
+            opts: Vec::new(),
         });
     }
     match null_said {
@@ -1305,6 +1450,7 @@ pub(crate) fn add_column(
             using: None,
             comment: None,
             ignored: false,
+            opts: Vec::new(),
         });
     }
     if unique {
@@ -1319,6 +1465,7 @@ pub(crate) fn add_column(
             using: None,
             comment: None,
             ignored: false,
+            opts: Vec::new(),
         });
     }
     let at = match place {
@@ -1493,6 +1640,7 @@ pub(crate) fn add_fk(def: &mut Def, mut f: Fk) -> Result<(), Fail> {
             using: None,
             comment: None,
             ignored: false,
+            opts: Vec::new(),
         };
         add_key(def, k)?;
     }
@@ -1537,6 +1685,48 @@ pub(crate) fn add_check(def: &mut Def, name: Option<String>, e: E) -> Result<(),
         }
     }
     def.checks.push(Check { name, expr: e });
+    Ok(())
+}
+
+/// 1506 for a partitioned table with a `VECTOR` key (MariaDB 11.8 has
+/// none), however it got there: `CREATE TABLE`, `ADD VECTOR INDEX`,
+/// `CREATE VECTOR INDEX` or `PARTITION BY`.
+///
+/// # Errors
+/// 1506.
+pub(crate) fn no_vector_partitions(def: &Def) -> Result<(), Fail> {
+    if def.partition.is_some() && def.keys.iter().any(|k| k.kind == KeyKind::Vector) {
+        return Err(err(
+            1506,
+            "HY000",
+            "Partitioned tables do not support VECTOR",
+        ));
+    }
+    Ok(())
+}
+
+/// A `VECTOR` key's column, as MariaDB 11.8 takes it: a `VECTOR(n)`
+/// column (1210), `NOT NULL` (1252).
+fn vector_key(k: &Key, cols: &[Col]) -> Result<(), Fail> {
+    for part in &k.parts {
+        let Some(c) = cols.iter().find(|c| c.name.eq_ignore_ascii_case(&part.col)) else {
+            return Err(err(
+                1072,
+                "42000",
+                format!("Key column '{}' doesn't exist in table", part.col),
+            ));
+        };
+        if c.ty.vector_dims().is_none() {
+            return Err(err(1210, "HY000", "Incorrect arguments to VECTOR INDEX"));
+        }
+        if !c.not_null {
+            return Err(err(
+                1252,
+                "42000",
+                "All parts of a VECTOR index must be NOT NULL",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1609,6 +1799,10 @@ pub(crate) fn settle(def: &mut Def, cx: &Ctx) -> Result<(), Fail> {
             fulltext_key(k, &def.cols, cx)?;
             continue;
         }
+        if k.kind == KeyKind::Vector {
+            vector_key(k, &def.cols)?;
+            continue;
+        }
         for part in &mut k.parts {
             let Some(ci) = def
                 .cols
@@ -1664,6 +1858,21 @@ pub(crate) fn settle(def: &mut Def, cx: &Ctx) -> Result<(), Fail> {
         if k.kind == KeyKind::Spatial {
             return Err(refuse("SPATIAL keys"));
         }
+    }
+    // MariaDB 11.8 keeps one vector index per table.
+    if def
+        .keys
+        .iter()
+        .filter(|k| k.kind == KeyKind::Vector)
+        .count()
+        > 1
+    {
+        let server = if cx.mysql { "MySQL" } else { "MariaDB" };
+        return Err(err(
+            1235,
+            "42000",
+            format!("This version of {server} doesn't yet support 'multiple VECTOR indexes'"),
+        ));
     }
     // AUTO_INCREMENT: one column, numeric, first in some key, NOT NULL.
     let autos: Vec<usize> = (0..def.cols.len())
@@ -1780,6 +1989,7 @@ fn sort_keys(def: &mut Def) {
             KeyKind::Plain => 4,
             KeyKind::Spatial => 5,
             KeyKind::Fulltext => 6,
+            KeyKind::Vector => 7,
         }
     };
     let ranks: Vec<u8> = def.keys.iter().map(|k| rank(def, k)).collect();
@@ -1910,6 +2120,7 @@ fn literal_default(def: &Def, i: usize, e: &E) -> Option<String> {
         using: None,
         comment: None,
         ignored: false,
+        opts: Vec::new(),
     });
     one.fks.clear();
     one.checks.clear();
@@ -1961,6 +2172,15 @@ fn print_value(c: &Col, col: &super::table::Column, v: &super::row::Datum) -> St
         Datum::Bit(b) => {
             let bits = format!("{b:b}");
             format!("b'{bits}'")
+        }
+        Datum::Bytes(b) if c.ty.vector_dims().is_some() => {
+            let mut h = String::with_capacity(b.len() * 2 + 3);
+            h.push_str("x'");
+            for x in b {
+                _ = write!(h, "{x:02x}");
+            }
+            h.push('\'');
+            h
         }
         _ => {
             let text = super::meta::text(col, v).unwrap_or_default();
@@ -2126,6 +2346,7 @@ fn key_text(k: &Key) -> String {
         KeyKind::Plain => format!("KEY {} ({parts})", quote_name(&k.name)),
         KeyKind::Fulltext => format!("FULLTEXT KEY {} ({parts})", quote_name(&k.name)),
         KeyKind::Spatial => format!("SPATIAL KEY {} ({parts})", quote_name(&k.name)),
+        KeyKind::Vector => format!("VECTOR KEY {} ({parts})", quote_name(&k.name)),
     };
     if let Some(u) = &k.using {
         _ = write!(s, " USING {u}");
@@ -2135,6 +2356,9 @@ fn key_text(k: &Key) -> String {
     }
     if k.ignored {
         s.push_str(" IGNORED");
+    }
+    for (name, value) in &k.opts {
+        _ = write!(s, " {}={}", quote_name(name), quote_str(value));
     }
     s
 }

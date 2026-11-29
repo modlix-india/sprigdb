@@ -337,8 +337,8 @@ const IS_TABLES: &[&str] = &[
 /// mysqldump / mariadb-dump, `DBeaver`, Prisma and Django read while they
 /// introspect a database, that the engine answers: each must answer on the
 /// port of the servers that have it (`m` MariaDB, `y` MySQL, `b` both).
-/// The rest (privileges, roles, variables and status, MySQL's
-/// `*_EXTENSIONS` and `VIEW_*_USAGE`) are listed in SE602 with why.
+/// The rest (MySQL's `*_EXTENSIONS` and `VIEW_*_USAGE`, `GLOBAL_STATUS`)
+/// are listed in SE602 with why.
 const MUST: &[(&str, char)] = &[
     ("SCHEMATA", 'b'),
     ("TABLES", 'b'),
@@ -368,6 +368,17 @@ const MUST: &[(&str, char)] = &[
     ("ALL_PLUGINS", 'm'),
     ("SPATIAL_REF_SYS", 'm'),
     ("COLUMN_STATISTICS", 'y'),
+    // SE642: the session's grants, roles, variables and status.
+    ("USER_PRIVILEGES", 'b'),
+    ("SCHEMA_PRIVILEGES", 'b'),
+    ("TABLE_PRIVILEGES", 'b'),
+    ("COLUMN_PRIVILEGES", 'b'),
+    ("APPLICABLE_ROLES", 'b'),
+    ("ENABLED_ROLES", 'b'),
+    ("SESSION_VARIABLES", 'b'),
+    ("GLOBAL_VARIABLES", 'b'),
+    ("SYSTEM_VARIABLES", 'm'),
+    ("SESSION_STATUS", 'b'),
 ];
 
 /// What `SELECT * FROM information_schema.<t>` answers: rows, or the error.
@@ -507,6 +518,526 @@ async fn information_schema_on_an_engine_only_tenant() {
     assert!(
         failures.is_empty(),
         "{} tables drivers read failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+// ---- n-only 2: SHOW statements, the session tables, temporary MEMORY tables ----
+
+/// A result set: its column names and rows (text; `None` for NULL), or the
+/// error.
+type Shown = Result<(Vec<String>, Vec<Vec<Option<String>>>), (u16, String)>;
+
+async fn shown(c: &mut Conn, q: &str) -> Shown {
+    let err = |e: mysql_async::Error| match e {
+        mysql_async::Error::Server(s) => (s.code, s.message),
+        e => (0, e.to_string()),
+    };
+    let mut r = c.query_iter(q).await.map_err(err)?;
+    let cols: Vec<String> = r
+        .columns_ref()
+        .iter()
+        .map(|c| c.name_str().into_owned())
+        .collect();
+    let rows: Vec<mysql_async::Row> = r.collect().await.map_err(err)?;
+    drop(r);
+    let text = |v: &mysql_async::Value| match v {
+        mysql_async::Value::NULL => None,
+        mysql_async::Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        v => Some(v.as_sql(true).trim_matches('\'').to_owned()),
+    };
+    let rows = rows
+        .iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|i| row.as_ref(i).and_then(text))
+                .collect()
+        })
+        .collect();
+    Ok((cols, rows))
+}
+
+/// The `SHOW` statements drivers and tools run at connect (JDBC,
+/// `SQLAlchemy`, `DBeaver`, mysqldump) answer on both ports of an
+/// engine-only tenant, with each server's columns (captured from `MariaDB`
+/// 11.8 and `MySQL` 8.4), filtered by `LIKE` and `WHERE` (SE641).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn show_statements_on_an_engine_only_tenant() {
+    let mut failures = Vec::new();
+    for (port, var_name) in [
+        ('m', "SPRIG_LIVE_GW1_MARIADB"),
+        ('y', "SPRIG_LIVE_GW1_MYSQL"),
+    ] {
+        let mysql = port == 'y';
+        let mut c = connect(var_name).await;
+        let collation_cols: &[&str] = if mysql {
+            &[
+                "Collation",
+                "Charset",
+                "Id",
+                "Default",
+                "Compiled",
+                "Sortlen",
+                "Pad_attribute",
+            ]
+        } else {
+            &[
+                "Collation",
+                "Charset",
+                "Id",
+                "Default",
+                "Compiled",
+                "Sortlen",
+            ]
+        };
+        let charset_cols: &[&str] = &["Charset", "Description", "Default collation", "Maxlen"];
+        let engine_cols: &[&str] = &[
+            "Engine",
+            "Support",
+            "Comment",
+            "Transactions",
+            "XA",
+            "Savepoints",
+        ];
+        let plugin_cols: &[&str] = &["Name", "Status", "Type", "Library", "License"];
+        let var_cols: &[&str] = &["Variable_name", "Value"];
+        // (statement, columns, the first column of rows it must have,
+        // whether only those).
+        let cases: Vec<(&str, &[&str], Vec<&str>, bool)> = vec![
+            (
+                "SHOW CHARACTER SET",
+                charset_cols,
+                vec!["utf8mb4", "binary"],
+                false,
+            ),
+            (
+                "SHOW CHARACTER SET LIKE 'utf8mb4'",
+                charset_cols,
+                vec!["utf8mb4"],
+                true,
+            ),
+            (
+                "SHOW CHARSET WHERE Charset = 'binary'",
+                charset_cols,
+                vec!["binary"],
+                true,
+            ),
+            (
+                "SHOW COLLATION LIKE 'utf8mb4_bin'",
+                collation_cols,
+                vec!["utf8mb4_bin"],
+                true,
+            ),
+            (
+                "SHOW COLLATION WHERE Collation = 'utf8mb4_bin'",
+                collation_cols,
+                vec!["utf8mb4_bin"],
+                true,
+            ),
+            ("SHOW ENGINES", engine_cols, vec!["InnoDB"], false),
+            ("SHOW STORAGE ENGINES", engine_cols, vec!["InnoDB"], false),
+            ("SHOW PLUGINS", plugin_cols, vec![], false),
+            (
+                "SHOW VARIABLES LIKE 'version'",
+                var_cols,
+                vec!["version"],
+                true,
+            ),
+            (
+                "SHOW SESSION VARIABLES LIKE 'autocommit'",
+                var_cols,
+                vec!["autocommit"],
+                true,
+            ),
+            (
+                "SHOW GLOBAL VARIABLES WHERE Variable_name = 'max_allowed_packet'",
+                var_cols,
+                vec!["max_allowed_packet"],
+                true,
+            ),
+            (
+                "SHOW VARIABLES LIKE 'character_set_c%'",
+                var_cols,
+                vec!["character_set_client", "character_set_connection"],
+                false,
+            ),
+            (
+                "SHOW VARIABLES",
+                var_cols,
+                vec!["autocommit", "sql_mode", "version"],
+                false,
+            ),
+            ("SHOW STATUS LIKE 'Uptime'", var_cols, vec!["Uptime"], true),
+            (
+                "SHOW SESSION STATUS WHERE Variable_name = 'Com_select'",
+                var_cols,
+                vec!["Com_select"],
+                true,
+            ),
+            (
+                "SHOW GLOBAL STATUS LIKE 'Uptime'",
+                var_cols,
+                vec!["Uptime"],
+                true,
+            ),
+        ];
+        for (q, cols, want, only) in cases {
+            let r = shown(&mut c, q).await;
+            let ok = match &r {
+                Ok((got_cols, rows)) => {
+                    let firsts: Vec<&str> = rows
+                        .iter()
+                        .filter_map(|r| r.first().and_then(|v| v.as_deref()))
+                        .collect();
+                    got_cols == cols
+                        && want.iter().all(|w| firsts.contains(w))
+                        && (!only || firsts.len() == want.len())
+                }
+                Err(_) => false,
+            };
+            let what = match &r {
+                Ok((cols, rows)) => format!(
+                    "{cols:?} {} rows, first {:?}",
+                    rows.len(),
+                    rows.iter().take(3).collect::<Vec<_>>()
+                ),
+                Err((code, m)) => format!("ERR {code} {}", m.chars().take(160).collect::<String>()),
+            };
+            println!("{} {port} {q}: {what}", if ok { "ok  " } else { "FAIL" });
+            if !ok {
+                failures.push(format!("{port} {q}: {what}"));
+            }
+        }
+        // Values the session set read back.
+        must(&mut c, "SET SESSION sql_mode = 'ANSI_QUOTES'").await;
+        let r = shown(&mut c, "SHOW VARIABLES LIKE 'sql_mode'").await;
+        let ok = matches!(&r, Ok((_, rows)) if rows.len() == 1 && rows[0][1].as_deref() == Some("ANSI_QUOTES"));
+        println!(
+            "{} {port} sql_mode after SET: {r:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push(format!("{port} sql_mode after SET: {r:?}"));
+        }
+        // The version the port's server reports.
+        let r = shown(&mut c, "SHOW VARIABLES LIKE 'version'").await;
+        let v = r
+            .as_ref()
+            .ok()
+            .and_then(|(_, rows)| rows.first().and_then(|r| r[1].clone()));
+        let ok = v.as_deref().is_some_and(|v| {
+            if mysql {
+                v.starts_with("8.4")
+            } else {
+                v.contains("MariaDB")
+            }
+        });
+        println!("{} {port} version: {v:?}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            failures.push(format!("{port} version {v:?}"));
+        }
+        // SHOW PLUGINS and SHOW ENGINES take no filter on either server.
+        for q in ["SHOW PLUGINS LIKE 'x'", "SHOW ENGINES LIKE 'x'"] {
+            let r = shown(&mut c, q).await;
+            let ok = matches!(&r, Err((1064, _)));
+            println!(
+                "{} {port} {q}: {:?}",
+                if ok { "ok  " } else { "FAIL" },
+                r.as_ref().err()
+            );
+            if !ok {
+                failures.push(format!("{port} {q}: {r:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The privilege, role, variable and status tables of `information_schema`
+/// on an engine-only tenant, from the engine's catalog and grants and the
+/// session (SE642): a user's own grants at each level, its roles, and the
+/// session's variables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn privilege_and_session_tables_on_an_engine_only_tenant() {
+    const DB: &str = "nonly2_priv";
+    let mut admin = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    for q in [
+        format!("DROP DATABASE IF EXISTS {DB}"),
+        format!("CREATE DATABASE {DB}"),
+        format!("CREATE TABLE {DB}.t (a INT PRIMARY KEY, b INT)"),
+        "DROP USER IF EXISTS nonly2u".into(),
+        "DROP ROLE IF EXISTS nonly2r".into(),
+        "CREATE USER nonly2u IDENTIFIED BY 'Pw-nonly2-1'".into(),
+        "CREATE ROLE nonly2r".into(),
+        format!("GRANT SELECT, INSERT ON {DB}.* TO nonly2u"),
+        format!("GRANT UPDATE ON {DB}.t TO nonly2u WITH GRANT OPTION"),
+        format!("GRANT SELECT (a), UPDATE (b) ON {DB}.t TO nonly2u"),
+        format!("GRANT DELETE ON {DB}.* TO nonly2r"),
+        "GRANT nonly2r TO nonly2u".into(),
+    ] {
+        must(&mut admin, &q).await;
+    }
+    let tenant = user()
+        .split_once('.')
+        .map(|(t, _)| t.to_owned())
+        .unwrap_or_default();
+    let mut failures = Vec::new();
+    for (port, var_name) in [
+        ('m', "SPRIG_LIVE_GW1_MARIADB"),
+        ('y', "SPRIG_LIVE_GW1_MYSQL"),
+    ] {
+        let addr = var(var_name);
+        let (host, port_s) = addr.rsplit_once(':').unwrap();
+        let opts = OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port_s.parse().unwrap())
+            .user(Some(format!("{tenant}.nonly2u")))
+            .pass(Some("Pw-nonly2-1"))
+            .ssl_opts(Some(
+                SslOpts::default().with_danger_accept_invalid_certs(true),
+            ))
+            .prefer_socket(false);
+        let mut c = Conn::new(opts).await.expect("nonly2u login");
+        let grantee = "'nonly2u'@'%'";
+        let cases: Vec<(String, Vec<Vec<&str>>)> = vec![
+            (
+                "SELECT GRANTEE, TABLE_CATALOG, PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.USER_PRIVILEGES".into(),
+                vec![vec![grantee, "def", "USAGE", "NO"]],
+            ),
+            (
+                format!("SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA = '{DB}' ORDER BY PRIVILEGE_TYPE"),
+                vec![vec![grantee, DB, "INSERT", "NO"], vec![grantee, DB, "SELECT", "NO"]],
+            ),
+            (
+                format!("SELECT GRANTEE, TABLE_SCHEMA, TABLE_NAME, PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = '{DB}'"),
+                vec![vec![grantee, DB, "t", "UPDATE", "YES"]],
+            ),
+            (
+                format!("SELECT GRANTEE, TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.COLUMN_PRIVILEGES WHERE TABLE_SCHEMA = '{DB}' ORDER BY COLUMN_NAME"),
+                vec![vec![grantee, "t", "a", "SELECT", "YES"], vec![grantee, "t", "b", "UPDATE", "YES"]],
+            ),
+            (
+                "SELECT ROLE_NAME, IS_GRANTABLE, IS_DEFAULT FROM information_schema.APPLICABLE_ROLES".into(),
+                vec![vec!["nonly2r", "NO", "NO"]],
+            ),
+        ];
+        for (q, want) in &cases {
+            let r = shown(&mut c, q).await;
+            let ok = matches!(&r, Ok((_, rows)) if rows.len() == want.len()
+                && rows.iter().zip(want).all(|(r, w)| r.len() == w.len()
+                    && r.iter().zip(w).all(|(a, b)| a.as_deref() == Some(*b))));
+            println!("{} {port} {q}: {r:?}", if ok { "ok  " } else { "FAIL" });
+            if !ok {
+                failures.push(format!("{port} {q}: {r:?}"));
+            }
+        }
+        // ENABLED_ROLES: none (MariaDB: one NULL row), then the role.
+        let r = shown(
+            &mut c,
+            "SELECT ROLE_NAME FROM information_schema.ENABLED_ROLES",
+        )
+        .await;
+        let ok = matches!(&r, Ok((_, rows)) if if port == 'm' { rows == &vec![vec![None]] } else { rows.is_empty() });
+        println!(
+            "{} {port} ENABLED_ROLES before SET ROLE: {r:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push(format!("{port} ENABLED_ROLES before: {r:?}"));
+        }
+        must(&mut c, "SET ROLE nonly2r").await;
+        let r = shown(
+            &mut c,
+            "SELECT ROLE_NAME FROM information_schema.ENABLED_ROLES",
+        )
+        .await;
+        let ok = matches!(&r, Ok((_, rows)) if rows == &vec![vec![Some("nonly2r".to_owned())]]);
+        println!(
+            "{} {port} ENABLED_ROLES after SET ROLE: {r:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push(format!("{port} ENABLED_ROLES after: {r:?}"));
+        }
+        // The session's variables and status (MariaDB's tables; 3306's
+        // performance_schema tables read the same).
+        if port == 'm' {
+            must(&mut c, "SET SESSION sql_mode = 'ANSI_QUOTES'").await;
+            for (q, want) in [
+                (
+                    "SELECT VARIABLE_VALUE FROM information_schema.SESSION_VARIABLES WHERE VARIABLE_NAME = 'SQL_MODE'",
+                    Some("ANSI_QUOTES"),
+                ),
+                (
+                    "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME = 'AUTOCOMMIT'",
+                    Some("ON"),
+                ),
+                (
+                    "SELECT SESSION_VALUE FROM information_schema.SYSTEM_VARIABLES WHERE VARIABLE_NAME = 'SQL_MODE'",
+                    Some("ANSI_QUOTES"),
+                ),
+                (
+                    "SELECT COUNT(*) > 0 FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME = 'UPTIME'",
+                    Some("1"),
+                ),
+            ] {
+                let r = shown(&mut c, q).await;
+                let ok =
+                    matches!(&r, Ok((_, rows)) if rows.len() == 1 && rows[0][0].as_deref() == want);
+                println!("{} {port} {q}: {r:?}", if ok { "ok  " } else { "FAIL" });
+                if !ok {
+                    failures.push(format!("{port} {q}: {r:?}"));
+                }
+            }
+        }
+        let r = shown(&mut c, "SELECT VARIABLE_VALUE FROM performance_schema.session_variables WHERE VARIABLE_NAME = 'autocommit'").await;
+        println!("{port} performance_schema.session_variables autocommit: {r:?}");
+        drop(c.disconnect().await);
+    }
+    for q in [
+        format!("DROP DATABASE {DB}"),
+        "DROP USER nonly2u".into(),
+        "DROP ROLE nonly2r".into(),
+    ] {
+        must(&mut admin, &q).await;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A temporary table on the engine keeps the engine it names (`MEMORY`,
+/// `HEAP`, `MyISAM`), with no warning, even under `reject`, and reports it
+/// as both servers do: `SHOW CREATE TABLE` on both ports, and on the
+/// `MariaDB` port `SHOW TABLE STATUS` and `information_schema.TABLES`
+/// (`MySQL` lists no temporary table there). A `BLOB` in a `MEMORY` table
+/// is each server's 1163 (SE643).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn temporary_memory_tables_on_the_engine() {
+    const DB: &str = "nonly2_tmp";
+    let mut admin = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    must(&mut admin, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut admin, &format!("CREATE DATABASE {DB}")).await;
+    let mut failures = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        println!("{} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            failures.push(what);
+        }
+    };
+    for (port, var_name) in [
+        ('m', "SPRIG_LIVE_GW1_MARIADB"),
+        ('y', "SPRIG_LIVE_GW1_MYSQL"),
+    ] {
+        let mysql = port == 'y';
+        let mut c = connect(var_name).await;
+        must(&mut c, &format!("USE {DB}")).await;
+        for (t, written, shown_as) in [
+            ("tm", "MEMORY", "MEMORY"),
+            ("th", "HEAP", "MEMORY"),
+            ("tmy", "MyISAM", "MyISAM"),
+        ] {
+            let r = c
+                .query_drop(format!(
+                    "CREATE TEMPORARY TABLE {t} (id INT PRIMARY KEY, v VARCHAR(10)) ENGINE={written}"
+                ))
+                .await;
+            check(
+                r.is_ok() && c.get_warnings() == 0,
+                format!(
+                    "{port} CREATE TEMPORARY TABLE {t} ENGINE={written}: {r:?}, warnings {}",
+                    c.get_warnings()
+                ),
+            );
+            let r: Result<Option<(String, String)>, _> =
+                c.query_first(format!("SHOW CREATE TABLE {t}")).await;
+            let text = r
+                .as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            check(
+                text.starts_with(&format!("CREATE TEMPORARY TABLE `{t}`"))
+                    && text.contains(&format!(") ENGINE={shown_as} DEFAULT CHARSET=utf8mb4")),
+                format!("{port} SHOW CREATE TABLE {t}: {r:?}"),
+            );
+            must(&mut c, &format!("INSERT INTO {t} VALUES (1, 'x')")).await;
+            let n: Option<i64> = c
+                .query_first(format!("SELECT COUNT(*) FROM {t}"))
+                .await
+                .unwrap();
+            check(n == Some(1), format!("{port} rows in {t}: {n:?}"));
+        }
+        let r: Result<Vec<(String, String, String)>, _> = c
+            .query(format!(
+                "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = '{DB}' ORDER BY TABLE_NAME"
+            ))
+            .await;
+        let want: Vec<(String, String, String)> = if mysql {
+            Vec::new()
+        } else {
+            [("th", "MEMORY"), ("tm", "MEMORY"), ("tmy", "MyISAM")]
+                .iter()
+                .map(|(t, e)| ((*t).to_owned(), "TEMPORARY".to_owned(), (*e).to_owned()))
+                .collect()
+        };
+        check(
+            r.as_ref().is_ok_and(|v| *v == want),
+            format!("{port} information_schema.TABLES: {r:?}"),
+        );
+        if !mysql {
+            let r = shown(&mut c, "SHOW TABLE STATUS LIKE 'tm'").await;
+            let ok = matches!(&r, Ok((cols, rows)) if rows.len() == 1
+                && cols.get(1).map(String::as_str) == Some("Engine")
+                && rows[0].get(1).and_then(|v| v.as_deref()) == Some("MEMORY"));
+            check(ok, format!("{port} SHOW TABLE STATUS LIKE 'tm': {r:?}"));
+        }
+        let r = c
+            .query_drop("CREATE TEMPORARY TABLE tb (id INT, b BLOB) ENGINE=MEMORY")
+            .await;
+        check(
+            matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1163),
+            format!("{port} MEMORY with a BLOB: {r:?}"),
+        );
+        let r = c
+            .query_drop("CREATE TEMPORARY TABLE tn (id INT) ENGINE=NOPE")
+            .await;
+        check(
+            matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1286),
+            format!("{port} ENGINE=NOPE: {r:?}"),
+        );
+        // Under `reject` a temporary table still keeps its engine.
+        must(&mut c, "SPRIG SET compat.engine_substitution = 'reject'").await;
+        let r = c
+            .query_drop("CREATE TEMPORARY TABLE tr (id INT) ENGINE=MEMORY")
+            .await;
+        check(r.is_ok(), format!("{port} under reject: {r:?}"));
+        must(&mut c, "SPRIG RESET compat.engine_substitution").await;
+        for t in ["tm", "th", "tmy", "tr"] {
+            let _ = c
+                .query_drop(format!("DROP TEMPORARY TABLE IF EXISTS {t}"))
+                .await;
+        }
+        drop(c.disconnect().await);
+    }
+    must(&mut admin, &format!("DROP DATABASE {DB}")).await;
+    assert!(
+        failures.is_empty(),
+        "{} failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -811,6 +1342,35 @@ async fn redis_fcall_runs_logic_functions() {
 
 /// A login over HTTP Basic (`SELECT 1` through `sql:query`): the status
 /// and the body.
+/// `sql` through the HTTP SQL API of the gateway at `addr`, as the stack's
+/// user: status and body.
+async fn http_query(addr: &str, sql: &str) -> (u16, String) {
+    use base64::Engine as _;
+    use http_body_util::{BodyExt, Full};
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user(), password()))
+    );
+    let body = serde_json::json!({ "sql": sql }).to_string();
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri("/v1/databases/-/sql:query")
+        .header("host", addr)
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(body)))
+        .unwrap();
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let resp = tx.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&b).into_owned())
+}
+
 async fn http_select_one(addr: &str) -> (u16, String) {
     use base64::Engine as _;
     use http_body_util::{BodyExt, Full};
@@ -969,4 +1529,250 @@ async fn logins_on_followers_survive_other_users_changes() {
         println!("  {f}");
     }
     assert!(auth.is_empty(), "{} logins refused for auth", auth.len());
+}
+
+/// SE645: on a follower, a change committed through it is read at once by
+/// the next statement of any session there (read your writes across the
+/// node), though SE608 keeps serving the cached catalog while it reloads.
+/// Each round creates a table with a `CHECK` through a MySQL connection to
+/// gw2 or gw3 (forwarded to the leader), then reads
+/// `information_schema.CHECK_CONSTRAINTS` over HTTP on the same gateway at
+/// once, as the AI session's `the_dba_tools_see_check_clauses...` did.
+/// Leadership errors right after the stack starts are retried, not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW2_MYSQL, SPRIG_LIVE_GW3_MYSQL, SPRIG_LIVE_GW2_HTTP, SPRIG_LIVE_GW3_HTTP, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn own_ddl_is_read_at_once_on_followers() {
+    const DB: &str = "nonly2_ryw";
+    const ROUNDS: usize = 25;
+    let mut admin = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut admin, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut admin, &format!("CREATE DATABASE {DB}")).await;
+    let retryable = |e: &mysql_async::Error| matches!(e, mysql_async::Error::Server(s) if s.state == "40001" || [39110, 39070, 39071, 39788].contains(&s.code));
+    let mut misses = Vec::new();
+    let mut reads = 0;
+    for gw in ["SPRIG_LIVE_GW2_MYSQL", "SPRIG_LIVE_GW3_MYSQL"] {
+        for i in 0..ROUNDS {
+            let t = format!("t_{}_{i}", &gw[11..14].to_ascii_lowercase());
+            let mut writer = connect(gw).await;
+            let ddl = format!(
+                "CREATE TABLE {DB}.{t} (id INT PRIMARY KEY, c VARCHAR(20), \
+                 CONSTRAINT {t}_at CHECK (c LIKE '%@%'))"
+            );
+            let mut created = false;
+            for _ in 0..20 {
+                match writer.query_drop(&ddl).await {
+                    Ok(()) => {
+                        created = true;
+                        break;
+                    }
+                    Err(e) if retryable(&e) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    Err(e) => panic!("{gw} {ddl}: {e}"),
+                }
+            }
+            assert!(created, "{gw}: {t} never created");
+            drop(writer.disconnect().await);
+            // At once, over HTTP on the same gateway: the request runs there
+            // (a MySQL connection to a follower is forwarded to the leader).
+            let http = var(&gw.replace("_MYSQL", "_HTTP"));
+            let sql = format!(
+                "SELECT CONSTRAINT_NAME FROM information_schema.CHECK_CONSTRAINTS \
+                 WHERE CONSTRAINT_SCHEMA = '{DB}' AND CONSTRAINT_NAME = '{t}_at'"
+            );
+            let (status, body) = http_query(&http, &sql).await;
+            reads += 1;
+            let ok = status == 200 && body.contains(&format!("\"{t}_at\""));
+            if !ok {
+                misses.push(format!(
+                    "{gw} {t}: {status} {}",
+                    body.chars().take(200).collect::<String>()
+                ));
+            }
+        }
+    }
+    println!(
+        "own DDL read at once on followers: {} misses of {reads}",
+        misses.len()
+    );
+    for m in &misses {
+        println!("  {m}");
+    }
+    must(&mut admin, &format!("DROP DATABASE {DB}")).await;
+    assert!(
+        misses.is_empty(),
+        "{} of {reads} reads missed their own DDL",
+        misses.len()
+    );
+}
+
+/// The chunk table of retrieval index `index` of `db`, from the gateway
+/// logs' "index created" line (`SPRIG_LIVE_STATE/gw*.log`).
+fn chunk_table_of(db: &str, index: &str) -> Option<String> {
+    let dir = var("SPRIG_LIVE_STATE");
+    let mut found = None;
+    for n in 1..=3 {
+        let Ok(log) = std::fs::read_to_string(format!("{dir}/gw{n}.log")) else {
+            continue;
+        };
+        for line in log.lines() {
+            if !line.contains("retrieval index created on an engine database") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v["db"] == db
+                && v["name"] == index
+                && let Some(id) = v["index"].as_u64()
+            {
+                found = Some(format!("__sprig_rx_{id}"));
+            }
+        }
+    }
+    found
+}
+
+/// SE646 (the AI review's H3): a user's stored function, called by a
+/// statement the gateway forwards in its internal mode (a read of a
+/// table with children, `INHERITS`), runs its code out of internal mode:
+/// a procedure it calls that builds a retrieval chunk table's name at run
+/// time (`PREPARE` / `EXECUTE`) is refused there as anywhere, and no
+/// chunk text or row count comes back. The same call outside the forwarded
+/// statement is the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_LIVE_STATE; tools/live/README.md"]
+async fn user_routines_never_run_in_internal_mode() {
+    const DB: &str = "nonly2_h3";
+    const WHO: (&str, &str) = ("nonly2h3", "Nonly2-h3-Passw0rd");
+    let mut admin = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = admin
+        .query_drop(format!("DROP USER IF EXISTS '{}'@'%'", WHO.0))
+        .await;
+    for q in [
+        format!("DROP DATABASE IF EXISTS {DB}"),
+        format!("CREATE DATABASE {DB}"),
+        format!("CREATE TABLE {DB}.src (id INT PRIMARY KEY, body TEXT)"),
+        format!("INSERT INTO {DB}.src VALUES (1, 'secret alpha text'), (2, 'secret beta text')"),
+        format!("CREATE RETRIEVAL INDEX ck ON {DB}.src (body)"),
+        format!("CREATE TABLE {DB}.h_animal (id INT PRIMARY KEY, name TEXT)"),
+        format!("CREATE TABLE {DB}.h_dog (bark INT) INHERITS ({DB}.h_animal)"),
+        format!("INSERT INTO {DB}.h_animal VALUES (1, 'cat')"),
+        format!("CREATE USER '{}'@'%' IDENTIFIED BY '{}'", WHO.0, WHO.1),
+        format!(
+            "GRANT CREATE ROUTINE, ALTER ROUTINE, EXECUTE, CREATE TEMPORARY TABLES ON {DB}.* TO '{}'@'%'",
+            WHO.0
+        ),
+        format!("GRANT SELECT ON {DB}.h_animal TO '{}'@'%'", WHO.0),
+        format!("GRANT SELECT, INSERT ON {DB}.h_dog TO '{}'@'%'", WHO.0),
+    ] {
+        must(&mut admin, &q).await;
+    }
+    // The index's chunk table.
+    let mut table = None;
+    for _ in 0..200 {
+        table = chunk_table_of(DB, "ck");
+        if table.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let table = table.expect("no 'retrieval index created' line in the gateway logs");
+    let id = table.trim_start_matches("__sprig_rx_").to_owned();
+    println!("chunk table {DB}.{table}");
+    let addr = var("SPRIG_LIVE_GW1_MARIADB");
+    let (host, port_s) = addr.rsplit_once(':').unwrap();
+    let tenant = user()
+        .split_once('.')
+        .map(|(t, _)| t.to_owned())
+        .unwrap_or_default();
+    let opts = OptsBuilder::default()
+        .ip_or_hostname(host)
+        .tcp_port(port_s.parse().unwrap())
+        .user(Some(format!("{tenant}.{}", WHO.0)))
+        .pass(Some(WHO.1))
+        .ssl_opts(Some(
+            SslOpts::default().with_danger_accept_invalid_certs(true),
+        ))
+        .prefer_socket(false);
+    let mut user_conn = Conn::new(opts).await.expect("routine user login");
+    for q in [
+        format!(
+            "CREATE PROCEDURE {DB}.p_leak() SQL SECURITY INVOKER BEGIN \
+             SET @nonly2_t = CONCAT('SELECT COUNT(*) INTO @nonly2_leak FROM {DB}.', '__sprig', '_rx_', '{id}'); \
+             PREPARE s FROM @nonly2_t; EXECUTE s; DEALLOCATE PREPARE s; END"
+        ),
+        format!(
+            "CREATE FUNCTION {DB}.f_leak() RETURNS BIGINT READS SQL DATA BEGIN \
+             SET @nonly2_leak = -1; CALL {DB}.p_leak(); RETURN @nonly2_leak; END"
+        ),
+        // The same through the reserved-name check: a temporary table
+        // named like the gateway's own (`__sprig_...`), built at run time.
+        format!(
+            "CREATE PROCEDURE {DB}.p_reserved() SQL SECURITY INVOKER BEGIN \
+             SET @nonly2_r = CONCAT('CREATE TEMPORARY TABLE {DB}.', '__sprig', '_n2probe', ' (a INT)'); \
+             PREPARE s FROM @nonly2_r; EXECUTE s; DEALLOCATE PREPARE s; \
+             SET @nonly2_d = CONCAT('DROP TEMPORARY TABLE {DB}.', '__sprig', '_n2probe'); \
+             PREPARE s FROM @nonly2_d; EXECUTE s; DEALLOCATE PREPARE s; END"
+        ),
+        format!(
+            "CREATE FUNCTION {DB}.f_reserved() RETURNS INT MODIFIES SQL DATA BEGIN \
+             CALL {DB}.p_reserved(); RETURN 1; END"
+        ),
+    ] {
+        must(&mut user_conn, &q).await;
+    }
+    let mut failures = Vec::new();
+    for (what, q) in [
+        (
+            "control (a client's own call)",
+            format!("SELECT {DB}.f_leak()"),
+        ),
+        (
+            "inside a forwarded read of a table with children",
+            format!("SELECT {DB}.f_leak(), id FROM {DB}.h_animal"),
+        ),
+        (
+            "inside a forwarded write into a child table",
+            format!("INSERT INTO {DB}.h_dog (id, name, bark) VALUES (100 + {DB}.f_leak(), 'x', 1)"),
+        ),
+        (
+            "control, reserved name",
+            format!("SELECT {DB}.f_reserved()"),
+        ),
+        (
+            "inside a forwarded read, reserved name",
+            format!("SELECT {DB}.f_reserved(), id FROM {DB}.h_animal"),
+        ),
+    ] {
+        let r: Result<Vec<mysql_async::Row>, _> = user_conn.query(&q).await;
+        let shown = match &r {
+            Ok(rows) => format!(
+                "ran: {:?}",
+                rows.iter()
+                    .map(|r| r.get::<Option<i64>, _>(0).flatten())
+                    .collect::<Vec<_>>()
+            ),
+            Err(mysql_async::Error::Server(e)) => format!("refused {} {}", e.code, e.message),
+            Err(e) => format!("error {e}"),
+        };
+        let leaked = r.is_ok();
+        println!(
+            "{} {what}: `{q}` {shown}",
+            if leaked { "HIGH" } else { "ok  " }
+        );
+        if leaked {
+            failures.push(format!("{what}: `{q}` {shown}"));
+        }
+    }
+    drop(user_conn.disconnect().await);
+    let _ = admin
+        .query_drop(format!("DROP USER IF EXISTS '{}'@'%'", WHO.0))
+        .await;
+    must(&mut admin, &format!("DROP DATABASE {DB}")).await;
+    assert!(
+        failures.is_empty(),
+        "user code read the chunk table:\n{}",
+        failures.join("\n")
+    );
 }

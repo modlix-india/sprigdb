@@ -543,7 +543,8 @@ async fn run_local(
             // Caps and timeout asked for, clamped for Studio.
             let caps = core
                 .studio
-                .caps_for(caller, &database, super::studio::asked_caps(body));
+                .caps_for(caller, &database, super::studio::asked_caps(body))
+                .await?;
             let call = SqlCall {
                 database,
                 sql: s(body, "sql"),

@@ -69,6 +69,13 @@ pub(crate) struct Tx {
     /// of a MongoDB collection until the transaction ends, so no index
     /// build or collection change runs between that write and the commit.
     doc_guard: Option<sprig_doc::docstore::WriteGuard>,
+    /// The row changes per table so far (`stats::Counts`): a note of the
+    /// commit, counted where it applies.
+    counts: super::stats::Counts,
+    /// `counts` when the current statement started.
+    stmt_counts: super::stats::Counts,
+    /// `counts` at each savepoint taken.
+    marks: std::sync::Mutex<Vec<(Savepoint, super::stats::Counts)>>,
 }
 
 impl std::fmt::Debug for Tx {
@@ -96,6 +103,9 @@ impl Tx {
             held: Vec::new(),
             eng: std::ptr::from_ref(e).addr(),
             doc_guard: None,
+            counts: super::stats::Counts::default(),
+            stmt_counts: super::stats::Counts::default(),
+            marks: std::sync::Mutex::default(),
         })
     }
 
@@ -112,6 +122,9 @@ impl Tx {
             held: Vec::new(),
             eng: std::ptr::from_ref(e).addr(),
             doc_guard: None,
+            counts: super::stats::Counts::default(),
+            stmt_counts: super::stats::Counts::default(),
+            marks: std::sync::Mutex::default(),
         })
     }
 
@@ -126,12 +139,44 @@ impl Tx {
             held: Vec::new(),
             eng: std::ptr::from_ref(&e.eng).addr(),
             doc_guard: None,
+            counts: super::stats::Counts::default(),
+            stmt_counts: super::stats::Counts::default(),
+            marks: std::sync::Mutex::default(),
         }
     }
 
     /// The engine transaction [`Tx::lent`] took, back to its lender.
-    pub(crate) fn into_lent(self) -> Txn {
+    pub(crate) fn into_lent(mut self) -> Txn {
+        self.flush_counts();
         self.t
+    }
+
+    /// Puts the row changes counted so far into notes of the commit (one
+    /// per tenant), and starts counting afresh.
+    fn flush_counts(&mut self) {
+        for (tenant, note) in self.counts.notes() {
+            let _ = self.t.add_note_for_tenant(tenant, note);
+        }
+        self.counts = super::stats::Counts::default();
+        self.stmt_counts = super::stats::Counts::default();
+        self.marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// The tables written and their definitions, for the statistics'
+    /// check after the commit.
+    fn written(&self) -> Vec<(u64, Arc<TableDef>)> {
+        self.counts
+            .tables()
+            .filter_map(|(t, o)| {
+                self.held
+                    .iter()
+                    .find(|(_, sp)| sp.tenant == t && sp.object == o)
+                    .map(|(d, _)| (t, Arc::clone(d)))
+            })
+            .collect()
     }
 
     /// The session's rules for the statements that follow (its `sql_mode`
@@ -203,6 +248,7 @@ impl Tx {
 
     /// A statement starts: its writes can be undone alone.
     pub(crate) fn begin_statement(&mut self) {
+        self.stmt_counts.clone_from(&self.counts);
         self.t.begin_statement();
     }
 
@@ -211,16 +257,30 @@ impl Tx {
         if self.is_open() {
             self.t.rollback_statement();
         }
+        self.counts.clone_from(&self.stmt_counts);
     }
 
     /// `SAVEPOINT`.
     pub(crate) fn savepoint(&self) -> Savepoint {
-        self.t.savepoint()
+        let sp = self.t.savepoint();
+        self.marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((sp, self.counts.clone()));
+        sp
     }
 
     /// `ROLLBACK TO SAVEPOINT`.
     pub(crate) fn rollback_to(&mut self, sp: Savepoint) {
         self.t.rollback_to(sp);
+        let mut marks = self
+            .marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = marks.iter().rposition(|(s, _)| *s == sp) {
+            self.counts.clone_from(&marks[i].1);
+            marks.truncate(i + 1);
+        }
     }
 
     /// Waits until every pending version the transaction read so far is
@@ -484,7 +544,7 @@ impl Tx {
     pub(crate) async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
         self.t.lock(&key, CURRENT).await?;
         super::ddl::note_write(self.eng, &key);
-        super::stats::note_write(&key, 0);
+        self.counts.add(&key, 0);
         self.t.put(key, value)
     }
 
@@ -520,7 +580,7 @@ impl Tx {
             InsertProbe::Exists(_) => Ok(false),
             InsertProbe::Free => {
                 super::ddl::note_write(self.eng, &key);
-                super::stats::note_write(&key, 1);
+                self.counts.add(&key, 1);
                 self.t.put(key, value)?;
                 Ok(true)
             }
@@ -553,7 +613,7 @@ impl Tx {
     pub(crate) async fn delete(&mut self, key: Bytes) -> Result<()> {
         self.t.lock(&key, CURRENT).await?;
         super::ddl::note_write(self.eng, &key);
-        super::stats::note_write(&key, -1);
+        self.counts.add(&key, -1);
         self.t.delete(key)
     }
 
@@ -565,6 +625,7 @@ impl Tx {
     /// # Errors
     /// The engine's (the xid is taken, the log refused).
     pub(crate) fn xa_prepare(&mut self, xid: &[u8]) -> Result<sprig_engine::txn::DurableTicket> {
+        self.flush_counts();
         self.t.xa_prepare(xid)
     }
 
@@ -573,9 +634,15 @@ impl Tx {
     ///
     /// # Errors
     /// The log refused the commit, or failed before it was durable.
-    pub(crate) async fn finish(self) -> Result<()> {
+    pub(crate) async fn finish(mut self) -> Result<()> {
+        let written = self.written();
+        self.flush_counts();
         let ticket = self.t.commit()?;
-        ticket.wait_async().await
+        ticket.wait_async().await?;
+        for (tenant, def) in &written {
+            super::stats::wrote(*tenant, def);
+        }
+        Ok(())
     }
 
     /// Commits without waiting for durability: the caller waits on the
@@ -585,8 +652,14 @@ impl Tx {
     ///
     /// # Errors
     /// The log refused the commit.
-    pub(crate) fn commit_queued(self) -> Result<sprig_engine::txn::CommitTicket> {
-        self.t.commit()
+    pub(crate) fn commit_queued(mut self) -> Result<sprig_engine::txn::CommitTicket> {
+        let written = self.written();
+        self.flush_counts();
+        let ticket = self.t.commit()?;
+        for (tenant, def) in &written {
+            super::stats::wrote(*tenant, def);
+        }
+        Ok(ticket)
     }
 
     /// Rolls back: the writes go and every lock is released.

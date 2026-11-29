@@ -129,7 +129,8 @@ impl DocStore {
         if let Reader::Own(t) = r {
             t.finish_read().await?;
         }
-        let (docs, writes) = res?;
+        let (mut docs, writes) = res?;
+        super::vector::strip_scores(&mut docs);
         if let Some(w) = writes {
             if in_txn {
                 return Err(MongoError::new(
@@ -189,6 +190,9 @@ impl DocStore {
                     "change streams are not supported on collections stored on the SprigDB engine yet",
                 ));
             }
+            if name == "$facet" {
+                super::vector::check_facet(s)?;
+            }
             if i > 0
                 && matches!(
                     name,
@@ -198,6 +202,7 @@ impl DocStore {
                         | "$indexStats"
                         | "$search"
                         | "$vectorSearch"
+                        | "$listSearchIndexes"
                 )
             {
                 return Err(MongoError::new(
@@ -234,6 +239,20 @@ impl DocStore {
             // A statistics stage opens the pipeline: the rest runs on its
             // documents.
             docs = d;
+            stages = &stages[1..];
+        } else if let Some((name, arg)) = stages
+            .first()
+            .and_then(|s0| s0.iter().next())
+            .filter(|(k, _)| matches!(k.as_str(), "$vectorSearch" | "$listSearchIndexes"))
+        {
+            // Atlas's search stages over the store's own collections.
+            let c = self.coll(tenant, &Name::new(db, coll))?;
+            docs = if name == "$vectorSearch" {
+                let in_txn = matches!(r, Reader::Txn(_));
+                self.vector_search(r.txn(), tenant, c.as_deref(), arg, in_txn)?
+            } else {
+                self.list_search_indexes(tenant, c.as_deref(), arg)?
+            };
             stages = &stages[1..];
         } else {
             if let Some(s0) = stages.first() {
@@ -409,6 +428,12 @@ impl DocStore {
             .get_array("pipeline")
             .map(|a| a.iter().filter_map(|x| x.as_document().cloned()).collect())
             .unwrap_or_default();
+        if let Some(n) = super::vector::search_stage_in(&pipe) {
+            return Err(MongoError::new(
+                51047,
+                format!("{n} is not allowed within a $lookup's sub-pipeline"),
+            ));
+        }
         let lets = spec.get_document("let").ok();
         let mut out = Vec::with_capacity(docs.len());
         let mut bytes = 0usize;

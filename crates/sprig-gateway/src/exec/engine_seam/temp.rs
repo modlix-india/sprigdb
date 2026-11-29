@@ -399,7 +399,8 @@ impl PassSession {
                 let ts = self.tenant.as_deref().map_or(0, |t| t.tenant.0);
                 let eng = engine::engine()?;
                 let object = temp::new_object(eng, ts).await?;
-                let fresh = TempTable::new(old.db, &old.name, object, old.text.to_string())?;
+                let fresh = TempTable::new(old.db, &old.name, object, old.text.to_string())?
+                    .with_engine(old.engine);
                 self.eng.temps.replace(i, fresh);
                 temp::discard(ts, vec![old.object]);
                 self.temp_changed();
@@ -641,6 +642,7 @@ impl PassSession {
 
     /// The definition of new temporary table `name` in `db`: from the
     /// statement's column list, or from table `like`'s definition.
+    #[allow(clippy::too_many_lines)] // the two forms, then the engine's checks
     async fn temp_define(
         &self,
         db: DbId,
@@ -661,6 +663,7 @@ impl PassSession {
         let cat = self.eng.temps.overlay(base);
         let eng_cat = catalog::of(&cat).ok_or_else(|| SprigError::internal("no engine catalog"))?;
         let text = String::from_utf8_lossy(text);
+        let mut engine_named: Option<&'static str> = None;
         let def = if let Some(src) = like {
             let src_db = src
                 .db
@@ -682,6 +685,16 @@ impl PassSession {
                 .map(|d| (d.default_charset.clone(), d.default_collation.clone()))
                 .filter(|(cs, co)| !cs.is_empty() && !co.is_empty())
                 .unwrap_or_else(|| ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()));
+            // The engine it names stays the table's name for it (SE643).
+            let (named, text) = match temp_engine(&text, mysql)? {
+                Some((range, e)) => {
+                    let mut t = text.to_string();
+                    t.replace_range(range, "InnoDB");
+                    (Some(e), std::borrow::Cow::Owned(t))
+                }
+                None => (None, text),
+            };
+            engine_named = named;
             if let Err(why) = crate::engine::table::check_create(&text) {
                 return Err(not_on_engine(&why));
             }
@@ -714,10 +727,155 @@ impl PassSession {
         if !def.fks.is_empty() {
             return Err(no_foreign_keys(mysql, db_name, &name.name));
         }
+        // MEMORY keeps no BLOB or TEXT column, on both servers.
+        if engine_named == Some("MEMORY")
+            && def.cols.iter().any(|c| {
+                matches!(
+                    c.ty.base.as_str(),
+                    "tinyblob"
+                        | "blob"
+                        | "mediumblob"
+                        | "longblob"
+                        | "tinytext"
+                        | "text"
+                        | "mediumtext"
+                        | "longtext"
+                        | "json"
+                )
+            })
+        {
+            return Err(SprigError::standard(
+                1163,
+                *b"42000",
+                if mysql {
+                    "The used table type doesn't support BLOB/TEXT columns"
+                } else {
+                    "Storage engine MEMORY doesn't support BLOB/TEXT columns"
+                },
+            ));
+        }
         let rendered = define::render(&def);
         // The engine must be able to serve it before a number is taken.
         TempTable::new(db, &name.name, temp::TEMP_BASE, rendered.clone())?;
         let object = temp::new_object(engine::engine()?, ts.tenant.0).await?;
-        TempTable::new(db, &name.name, object, rendered)
+        Ok(TempTable::new(db, &name.name, object, rendered)?.with_engine(engine_named))
+    }
+}
+
+/// The engine a `CREATE TEMPORARY TABLE` names (`ENGINE [=] e`, or `TYPE`,
+/// after the column list), when not `InnoDB`: where it is written, and the
+/// port's server's name for it (SE643; the names of SE606). An engine the
+/// server doesn't have: its 1286.
+///
+/// # Errors
+/// 1286 `Unknown storage engine '<as written>'`.
+#[allow(clippy::many_single_char_names)] // tokens and their indexes
+fn temp_engine(text: &str, mysql: bool) -> Result<Option<(std::ops::Range<usize>, &'static str)>> {
+    use sprig_sql::lex::{self, LexOptions, TokenKind};
+    let b = text.as_bytes();
+    let Ok(toks) = lex::lex(b, &LexOptions::mariadb()) else {
+        return Ok(None);
+    };
+    let toks: Vec<_> = toks.into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let punct = |i: usize, c: u8| {
+        toks.get(i)
+            .is_some_and(|t| t.kind == TokenKind::Punct && t.bytes(b) == [c].as_slice())
+    };
+    let mut depth = 0i32;
+    let mut opened = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if punct(i, b'(') {
+            depth += 1;
+            opened = true;
+        } else if punct(i, b')') {
+            depth -= 1;
+        } else if depth == 0
+            && opened
+            && t.kind == TokenKind::Word
+            && (t.bytes(b).eq_ignore_ascii_case(b"ENGINE")
+                || t.bytes(b).eq_ignore_ascii_case(b"TYPE"))
+        {
+            let mut j = i + 1;
+            if toks.get(j).is_some_and(|t| t.bytes(b) == &b"="[..]) {
+                j += 1;
+            }
+            let Some(n) = toks.get(j) else {
+                return Ok(None);
+            };
+            let raw = n.bytes(b);
+            let written = match n.kind {
+                TokenKind::Word => String::from_utf8_lossy(raw).into_owned(),
+                TokenKind::QuotedIdent => {
+                    String::from_utf8_lossy(&lex::ident_value(raw)).into_owned()
+                }
+                TokenKind::String => lex::string_value(raw, false)
+                    .map(|v| String::from_utf8_lossy(&v).into_owned())
+                    .unwrap_or_default(),
+                _ => return Ok(None),
+            };
+            let Some(e) = super::setvars::storage_engine(&written, mysql) else {
+                return Err(SprigError::standard(
+                    1286,
+                    *b"42000",
+                    format!("Unknown storage engine '{written}'"),
+                ));
+            };
+            if e == "InnoDB" {
+                return Ok(None);
+            }
+            return Ok(Some((n.start as usize..n.end as usize, e)));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::temp_engine;
+
+    #[test]
+    fn a_temporary_table_s_engine_as_each_server_names_it() {
+        let e = |s: &str, mysql: bool| {
+            temp_engine(s, mysql).map(|o| o.map(|(r, e)| (s[r].to_owned(), e)))
+        };
+        assert_eq!(
+            e("CREATE TEMPORARY TABLE t (a int) ENGINE=MEMORY", false).unwrap(),
+            Some(("MEMORY".into(), "MEMORY"))
+        );
+        assert_eq!(
+            e(
+                "create temporary table t (a int, key (a)) engine = heap",
+                true
+            )
+            .unwrap(),
+            Some(("heap".into(), "MEMORY"))
+        );
+        assert_eq!(
+            e(
+                "CREATE TEMPORARY TABLE t (a int) COMMENT 'x' TYPE 'MyISAM'",
+                false
+            )
+            .unwrap(),
+            Some(("'MyISAM'".into(), "MyISAM"))
+        );
+        assert_eq!(
+            e("CREATE TEMPORARY TABLE t (a int) ENGINE=InnoDB", false).unwrap(),
+            None
+        );
+        assert_eq!(
+            e("CREATE TEMPORARY TABLE t (engine int)", false).unwrap(),
+            None
+        );
+        assert_eq!(
+            e("CREATE TEMPORARY TABLE t (a int) ENGINE=Aria", false).unwrap(),
+            Some(("Aria".into(), "Aria"))
+        );
+        let err = e("CREATE TEMPORARY TABLE t (a int) ENGINE=Aria", true).unwrap_err();
+        assert_eq!(err.message, "Unknown storage engine 'Aria'");
+        let err = e("CREATE TEMPORARY TABLE t (a int) ENGINE=NOPE", false).unwrap_err();
+        assert_eq!(err.message, "Unknown storage engine 'NOPE'");
     }
 }

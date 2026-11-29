@@ -199,3 +199,213 @@ fn each_port_gives_its_own_default_collation() {
         "{cs}"
     );
 }
+
+/// `VECTOR(n)` columns and `VECTOR` keys, as MariaDB 11.8 printed and
+/// refused them (observed as a black box).
+#[test]
+#[allow(clippy::too_many_lines)] // one table of MariaDB's answers
+fn vectors_print_and_fail_as_mariadb() {
+    let tail = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+    assert_eq!(
+        shown("create table t1 (id int primary key, v vector(3))"),
+        format!(
+            "CREATE TABLE `t1` (\n  `id` int(11) NOT NULL,\n  `v` vector(3) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n{tail}"
+        )
+    );
+    assert_eq!(
+        shown(
+            "create table t3 (id int primary key, v vector(3) not null, vector index iv (v) m=8 distance=cosine)"
+        ),
+        format!(
+            "CREATE TABLE `t3` (\n  `id` int(11) NOT NULL,\n  `v` vector(3) NOT NULL,\n  PRIMARY KEY (`id`),\n  VECTOR KEY `iv` (`v`) `m`='8' `distance`='cosine'\n{tail}"
+        )
+    );
+    // Options keep the place they were first written at, with the last
+    // spelling and value; DEFAULT takes one out; numbers lose leading zeros.
+    let s = shown(
+        "create table c7 (id int primary key, v vector(2) not null, ft text, fulltext key (ft), key k(id), \
+         vector index (v) distance=cosine m=5 M=6)",
+    );
+    assert!(
+        s.contains("  KEY `k` (`id`),\n  FULLTEXT KEY `ft` (`ft`),\n  VECTOR KEY `v` (`v`) `distance`='cosine' `M`='6'\n"),
+        "{s}"
+    );
+    assert!(
+        shown("create table z9 (v vector(2) not null, vector index (v) m=default)")
+            .contains("VECTOR KEY `v` (`v`)\n")
+    );
+    assert!(
+        shown("create table z11 (v vector(2) not null, vector index (v) M=08)").contains("`M`='8'")
+    );
+    assert!(
+        shown("create table z3 (v vector(2) not null, vector index (v) m=4 comment 'c' ignored distance=cosine)")
+            .contains("VECTOR KEY `v` (`v`) COMMENT 'c' IGNORED `m`='4' `distance`='cosine'")
+    );
+    assert!(
+        shown("create table p1 (id int primary key, v vector(1) default x'0000803F', w vector(1) default (VEC_FROMTEXT('[1]')))")
+            .contains("  `v` vector(1) DEFAULT x'0000803f',\n  `w` vector(1) DEFAULT VEC_FromText('[1]'),\n"),
+    );
+    for (sql, want) in [
+        (
+            "create table e1 (id int, v vector(3), vector index (v))",
+            "ERROR 1252: All parts of a VECTOR index must be NOT NULL",
+        ),
+        (
+            "create table e2 (v vector(3) not null, w vector(3) not null, vector index (v), vector index(w))",
+            "ERROR 1235: This version of MariaDB doesn't yet support 'multiple VECTOR indexes'",
+        ),
+        (
+            "create table e3 (v varbinary(12) not null, vector index (v))",
+            "ERROR 1210: Incorrect arguments to VECTOR INDEX",
+        ),
+        (
+            "create table e4 (v vector(0))",
+            "ERROR 1063: Incorrect column specifier for column 'v'",
+        ),
+        (
+            "create table e5 (v vector(16384))",
+            "ERROR 1074: Column length too big for column 'v' (max = 16383); use BLOB or TEXT instead",
+        ),
+        (
+            "create table e6 (v vector(3) not null, vector index (v) m=2)",
+            "ERROR 1912: Incorrect value '2' for option 'm'",
+        ),
+        (
+            "create table e7 (v vector(3) not null, vector index (v) M=201)",
+            "ERROR 1912: Incorrect value '201' for option 'm'",
+        ),
+        (
+            "create table e8 (v vector(3) not null, vector index (v) distance=dot)",
+            "ERROR 1912: Incorrect value 'dot' for option 'distance'",
+        ),
+        (
+            "create table e9 (v vector(3) not null, vector index (v) Foo=1)",
+            "ERROR 1911: Unknown option 'Foo'",
+        ),
+        (
+            "create table e10 (v vector(3) not null, vector index (v) m='abc')",
+            "ERROR 1912: Incorrect value 'abc' for option 'm'",
+        ),
+        (
+            "create table e11 (v vector(2), vector index (v) m=1)",
+            "ERROR 1912: Incorrect value '1' for option 'm'",
+        ),
+        (
+            "create table e12 (v vector(2) default x'00')",
+            "ERROR 1067: Invalid default value for 'v'",
+        ),
+        (
+            "create table e13 (v vector(2) default 'abcdefgh')",
+            "ERROR 1067: Invalid default value for 'v'",
+        ),
+        (
+            "create table e14 (id int, v vector(2) not null, vector index (v)) partition by hash(id) partitions 2",
+            "ERROR 1506: Partitioned tables do not support VECTOR",
+        ),
+    ] {
+        assert_eq!(shown(sql), want, "{sql}");
+    }
+    for sql in [
+        "create table s1 (id int, v vector)",
+        "create table s2 (id int, v vector(3) not null, vector index (v, id))",
+        "create table s3 (id int, v vector(3) not null, vector index (v(2)))",
+        "create table s4 (id int, v vector(3) not null, vector index (v desc))",
+        "create table s5 (id int, v vector(3) not null, vector index (v) using btree)",
+        "create table s6 (id int, v vector(3) not null, unique vector index (v))",
+        "create table s7 (id int, v vector(3) character set utf8mb4)",
+        "create table s8 (id int, v vector(3) not null, vector index (v) m 8)",
+        "create table s9 (id int, v vector(3) not null, vector index (v) m=-1)",
+    ] {
+        assert!(
+            shown(sql).starts_with("ERROR 1064: "),
+            "{sql}: {}",
+            shown(sql)
+        );
+    }
+    // ALTER TABLE ... ADD, CREATE INDEX, DROP, RENAME, MODIFY.
+    let Ok(Created::Def(d)) = create(
+        "create table a2 (id int primary key, v vector(3) not null, w vector(3) not null)",
+        &cx(),
+    ) else {
+        panic!("create");
+    };
+    let d1 = alter(
+        &d,
+        "create vector index iv on a2 (v) m=5 distance=cosine",
+        &cx(),
+    )
+    .unwrap();
+    assert!(
+        render(&d1).contains("  VECTOR KEY `iv` (`v`) `m`='5' `distance`='cosine'\n"),
+        "{}",
+        render(&d1)
+    );
+    let e = alter(&d1, "alter table a2 add vector index (w)", &cx()).unwrap_err();
+    assert_eq!(e.protocol().mysql_errno, 1235);
+    let d2 = alter(
+        &d1,
+        "alter table a2 drop index iv, add vector key (w) distance=cosine",
+        &cx(),
+    )
+    .unwrap();
+    assert!(
+        render(&d2).contains("  VECTOR KEY `w` (`w`) `distance`='cosine'\n"),
+        "{}",
+        render(&d2)
+    );
+    let d3 = alter(&d2, "alter table a2 rename index w to w2", &cx()).unwrap();
+    assert!(
+        render(&d3).contains("VECTOR KEY `w2` (`w`)"),
+        "{}",
+        render(&d3)
+    );
+    assert_eq!(
+        alter(&d3, "alter table a2 modify w vector(3) null", &cx())
+            .unwrap_err()
+            .protocol()
+            .mysql_errno,
+        1252
+    );
+    assert_eq!(
+        alter(&d3, "alter table a2 modify w varbinary(12) not null", &cx())
+            .unwrap_err()
+            .protocol()
+            .mysql_errno,
+        1210
+    );
+    let d4 = alter(&d3, "alter table a2 modify w vector(5) not null", &cx()).unwrap();
+    assert!(render(&d4).contains("`w` vector(5) NOT NULL"));
+    let d5 = alter(&d4, "alter table a2 drop column w", &cx()).unwrap();
+    assert!(!render(&d5).contains("VECTOR KEY"), "{}", render(&d5));
+    // 1506 on every path to a partitioned table with a vector key.
+    let Ok(Created::Def(p)) = create(
+        "create table d4 (id int, v vector(2) not null) partition by hash(id) partitions 2",
+        &cx(),
+    ) else {
+        panic!("create d4");
+    };
+    for sql in [
+        "alter table d4 add vector index (v)",
+        "create vector index iv on d4 (v)",
+    ] {
+        assert_eq!(
+            alter(&p, sql, &cx()).unwrap_err().protocol().mysql_errno,
+            1506,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        alter(
+            &d2,
+            "alter table a2 partition by hash(id) partitions 2",
+            &cx()
+        )
+        .unwrap_err()
+        .protocol()
+        .mysql_errno,
+        1506
+    );
+    // The printed text reads back to the same definition.
+    let text = render(&d2);
+    assert_eq!(render(&super::parse_stored(&text).unwrap()), text);
+}

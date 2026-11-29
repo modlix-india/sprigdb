@@ -79,7 +79,7 @@ If your application runs in several data centres, end its `appName` with `~` and
 mongodb://acme.app:<password>@db.example.com:27017/shop?authSource=admin&tls=true&appName=orders~fra1
 ```
 
-The text after the last `~` is taken from the first `hello`. When it is a registered data centre, the connection's commands count as traffic from it, and SprigDB moves a tenant towards the data centre most of its traffic comes from (see [Clusters and data centres](../concepts/clusters-and-data-centres.md#naming-the-clients-dc)). An unknown id is ignored. The hint never chooses which copy serves a read, and never grants access.
+The text after the last `~` is taken from the first `hello`. When it is a registered data centre, the connection's commands count as traffic from it (see [Clusters and data centres](../concepts/clusters-and-data-centres.md#naming-the-clients-dc)). An unknown id is ignored. The hint never chooses which copy serves a read, and never grants access.
 
 To spread load over several gateways, list them in the connection string, or put them behind a load balancer and add `loadBalanced=true`. The gateway presents itself as a `mongos` (`msg: "isdbgrid"`), so drivers use the sharded-cluster rules: any gateway serves any request.
 
@@ -184,8 +184,8 @@ db.getSiblingDB("admin").createUser({
 | Stable API version 1 | accepted; another version fails with 322 |
 | Sessions, causal consistency, `$clusterTime` | yes; cluster time is unsigned |
 | Retryable writes and reads | yes |
-| Read preference | accepted; SprigDB decides which copy serves a read, and you always read your own writes. See [Read routing](../performance/read-routing.md) |
-| Write concern | accepted; every write has committed in MariaDB when it is acknowledged |
+| Read preference | `primary` reads from the node leading the tenant's data; `secondary` and `secondaryPreferred` may read from a copy. See [Read routing](../performance/read-routing.md) |
+| Write concern | accepted; every write has committed in SprigDB's storage engine (on a majority of the copies, where the tenant is replicated) when it is acknowledged |
 
 ## Commands
 
@@ -198,12 +198,12 @@ db.getSiblingDB("admin").createUser({
 | Transactions | `commitTransaction`, `abortTransaction`, with recovery tokens | yes |
 | Collections and databases | `create`, `drop`, `dropDatabase`, `listDatabases`, `listCollections`, `renameCollection`, `collMod`, `convertToCapped`, `cloneCollectionAsCapped`, `dbStats`, `collStats` | yes; `renameCollection` within one database only |
 | Indexes | `createIndexes`, `listIndexes`, `dropIndexes` | partly; see [Indexes](#indexes). `collMod` changes a TTL index's `expireAfterSeconds` |
-| Search and vector indexes | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` | yes; see [Search](../data-models/search.md) and [Vectors](../data-models/vectors.md) |
+| Search and vector indexes | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` | not on the storage engine yet |
 | `explain` | for `find`, `aggregate`, `count`, `distinct`, `update`, `delete`, `findAndModify` | yes; other commands answer 39662 |
 | Users and roles | see [above](#users-and-roles) | partly |
 | Query settings | `setQuerySettings`, `removeQuerySettings`, `$querySettings`, `$queryStats` | yes |
 | SprigDB extensions | `sprigCall` (logic functions), `sprigCreatePolicy`, `sprigDropPolicy`, `sprigRowSecurity` | yes |
-| Sharding | `shardCollection`, `enableSharding` | accepted as a hint only; SprigDB shards collections itself |
+| Sharding | `shardCollection`, `enableSharding` | answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. The reply's `note` ("SprigDB shards collections itself") is left over from the earlier MariaDB layout and isn't true on the engine |
 | `mapReduce`, `eval`, `geoNear` | | no: 115 `CommandNotSupported` |
 | Replication and server administration, such as `replSetGetStatus`, `fsync` and `shutdown` | | no: 59 `CommandNotFound` |
 
@@ -216,10 +216,9 @@ MongoDB 8.0's query operators, update operators and aggregation expressions work
 | `$match`, `$project`, `$addFields`, `$set`, `$unset`, `$replaceRoot`, `$replaceWith`, `$sort`, `$skip`, `$limit`, `$sample`, `$count`, `$group`, `$sortByCount`, `$unwind`, `$facet`, `$bucket`, `$bucketAuto`, `$setWindowFields`, `$densify`, `$fill`, `$redact`, `$documents` | yes |
 | `$lookup`, `$graphLookup`, `$unionWith` | yes; `$lookup` with `let` isn't supported, use `pipeline` |
 | `$out`, `$merge` | yes; `$merge` matches on `_id` only, without a `whenMatched` pipeline |
-| `$geoNear` | yes, with a `2dsphere` index |
-| `$search`, `$searchMeta`, `$vectorSearch` | yes, over SprigDB's search and vector indexes |
 | `$changeStream` | yes |
-| `$collStats`, `$indexStats`, `$planCacheStats`, `$currentOp`, `$listSessions`, `$listLocalSessions` | yes |
+| `$currentOp`, `$listSessions`, `$listLocalSessions` | yes |
+| `$geoNear`, `$search`, `$searchMeta`, `$vectorSearch`, `$collStats`, `$indexStats`, `$planCacheStats` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
 
 Blocking stages and sorts may use `doc.agg_stage_memory_bytes` and `doc.max_sort_bytes` (100 MiB each). Past that they spill to local disk when `allowDiskUse` is true, the default; with it false, the command fails with 292 `QueryExceededMemoryLimitNoDiskUseAllowed`.
 
@@ -231,28 +230,26 @@ SprigDB's own AI operators, `$aiEmbed`, `$aiClassify`, `$aiExtract`, `$aiSummari
 
 | Index | Support |
 |---|---|
-| Single-field, compound, ascending, descending | yes; one MariaDB index over generated columns |
+| Single-field, compound, ascending, descending | yes |
 | `unique` | yes |
-| `hashed` | accepted; built as an ascending index |
-| `text` | yes, one per collection, as a search index |
-| `2dsphere` | yes, on one path |
-| Vector search indexes | yes, with `createSearchIndexes` |
-| Multikey (indexing array elements) | no; queries on array fields are checked in the gateway |
-| Wildcard (`$**`), `2d`, `geoHaystack` | no |
-| `sparse`, `partialFilterExpression` | yes on unique indexes: uniqueness covers only the documents the index includes; on other indexes kept and listed, and the index holds every document |
+| `hashed` | yes, on one field |
+| Multikey (indexing array elements) | yes: an array is indexed one entry per element |
+| Wildcard (`$**`) | yes, on one field; a compound wildcard index fails with 39662 |
+| `text`, `2dsphere`, `2d`, `geoHaystack` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
+| `sparse`, `partialFilterExpression` | yes: the index holds only the documents they include |
 | `hidden` | yes through `collMod`; kept and listed from `createIndexes` |
 | `collation` | yes; an index without one takes the collection's default |
 | TTL (`expireAfterSeconds`) | yes: expired documents are deleted in the background; see [Documents](../data-models/documents.md#ttl-indexes) |
 
-SprigDB also creates indexes on its own from your queries; `listIndexes` hides those unless you pass `showAutoIndexes: true`. See [Automatic indexing](../performance/automatic-indexing.md).
+On the storage engine, automatic indexing works from SQL statements only, so it creates no indexes for collections yet. (In the earlier MariaDB layout it did, and `listIndexes` hid them unless you passed `showAutoIndexes: true`.) See [Automatic indexing](../concepts/automatic-indexing.md).
 
 ### Transactions and sessions
 
-Multi-document transactions work through the drivers' session API, across collections and databases. A transaction is one MariaDB transaction; a driver that retries `commitTransaction` on another gateway gets the real outcome. `readConcern: "snapshot"` works inside transactions and for reads outside them. See [Documents](../data-models/documents.md#transactions).
+Multi-document transactions work through the drivers' session API, across collections and databases. A transaction is one transaction of SprigDB's storage engine; a driver that retries `commitTransaction` on another gateway gets the real outcome. `readConcern: "snapshot"` works inside transactions and for reads outside them. See [Documents](../data-models/documents.md#transactions).
 
 ### Change streams
 
-`watch()` on a collection, a database or the whole deployment works, with `fullDocument`, `fullDocumentBeforeChange`, `resumeAfter`, `startAfter`, `startAtOperationTime` and `showExpandedEvents`. `startAtOperationTime` leaves out events stamped before the time; a time older than the feed's time index reaches back, or than the tenant's last move to another cluster, fails with 286 `ChangeStreamHistoryLost`, labelled `NonResumableChangeStreamError` (see [Change feed](../concepts/change-feed.md#starting-at-a-point-in-time)). A stream at a gateway outside the tenant's home data centre is relayed from there, with the same events and resume tokens (see [Change feed](../concepts/change-feed.md#from-another-data-centre)). A stream needs `find` and `changeStream` on what it watches: in SprigDB's terms `SELECT` and `WATCH`. The built-in `read` and `readWrite` roles include both; see [Grants and roles](../security/grants-and-roles.md#change-streams-need-watch). An event larger than 16,793,600 bytes ends its stream with 10334 `BSONObjectTooLarge`, as in MongoDB. `serverStatus` counts change-stream batches, events and bytes under `metrics.changeStreams`. See [Documents](../data-models/documents.md#change-streams).
+`watch()` on a collection, a database or the whole deployment works, with `fullDocument`, `fullDocumentBeforeChange`, `resumeAfter`, `startAfter`, `startAtOperationTime` and `showExpandedEvents`. `startAtOperationTime` leaves out events stamped before the time; a time older than the feed's time index reaches back fails with 286 `ChangeStreamHistoryLost`, labelled `NonResumableChangeStreamError` (see [Change feed](../concepts/change-feed.md#starting-at-a-point-in-time)). A stream needs `find` and `changeStream` on what it watches: in SprigDB's terms `SELECT` and `WATCH`. The built-in `read` and `readWrite` roles include both; see [Grants and roles](../security/grants-and-roles.md#change-streams-need-watch). An event larger than 16,793,600 bytes ends its stream with 10334 `BSONObjectTooLarge`, as in MongoDB. `serverStatus` counts change-stream batches, events and bytes under `metrics.changeStreams`. See [Documents](../data-models/documents.md#change-streams).
 
 ## Not supported
 
@@ -261,7 +258,7 @@ Multi-document transactions work through the drivers' session API, across collec
 | SCRAM-SHA-1, MONGODB-X509, LDAP, Kerberos and AWS logins | Authentication fails |
 | Views, time-series collections, clustered collections, Queryable Encryption | 39662 `SprigDocFeatureUnsupported` |
 | `mapReduce`, `eval`, the `geoNear` command | 115 `CommandNotSupported` |
-| Multikey, wildcard and `2d` indexes; sparse and partial semantics on non-unique indexes | See [Indexes](#indexes) |
+| `text`, geospatial, search and vector indexes, and the stages that use them | 39662 `SprigDocFeatureUnsupported`; see [Indexes](#indexes) |
 | Replica-set commands and topology | SprigDB presents a `mongos` |
 
 ## Tested clients

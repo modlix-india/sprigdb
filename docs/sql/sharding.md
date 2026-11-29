@@ -7,17 +7,17 @@ sidebar:
 
 # Sharding in SQL
 
-SprigDB shards tables for you: the sharding advisor groups related tables into table groups, chooses each group's distribution key, and the balancer splits, merges and moves shards as data grows. This page covers the SQL you use to steer those choices (pins), to read the advisor's design, and how ordinary statements behave once a table is sharded. For the model itself, see [Shards and table groups](../concepts/shards-and-table-groups.md).
+On SprigDB's storage engine, there is no SQL for sharding. A tenant's data is one placement unit, and an operator can split a large table into shards with `sprigctl shard split`, while SQL keeps working unchanged; see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table).
+
+The statements on this page (`SPRIG PIN`, `SPRIG UNPIN`, `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` and the lookup-index statements) belong to SprigDB's earlier MariaDB-based layout, where the sharding advisor grouped tables into table groups on MariaDB clusters. They need a tenant catalog on a MariaDB cluster: on a tenant whose data is on the storage engine they don't work. The rest of the page describes that layout.
 
 ## What is and isn't in SQL
 
-You don't declare sharding in `CREATE TABLE`. There is no `SHARD KEY`, `DISTRIBUTED BY`, table-group or reference-table clause in DDL, and no SQL statement splits, merges or moves a shard. Write ordinary MySQL DDL. Then:
+You don't declare sharding in `CREATE TABLE`. There is no `SHARD KEY`, `DISTRIBUTED BY`, table-group or reference-table clause in DDL, and no SQL statement splits, merges or moves a shard. In the earlier layout:
 
 - to fix a table's place in every design the advisor makes, use [`SPRIG PIN`](#sprig-pin);
 - to see the design, use [`SPRIG SHOW ADVICE`](#sprig-show-advice) and [`SPRIG SHOW PINS`](#sprig-show-pins);
-- to approve or ignore a sharding recommendation, use [`SPRIG APPROVE RECOMMENDATION`](explain-and-workload.md#sprig-approve-recommendation);
-- to make a unique key hold across shards, add it with `ALTER TABLE … ADD UNIQUE` and manage its [lookup index](#unique-keys-and-lookup-indexes);
-- to list groups and shards, split, merge or re-key by hand, use `sprigctl shard list | split | merge | rekey` and `sprigctl advisor run | show | apply` (see [sprigctl](../tools/sprigctl.md)), or Studio's shards view.
+- to make a unique key hold across shards, add it with `ALTER TABLE … ADD UNIQUE` and manage its [lookup index](#unique-keys-and-lookup-indexes).
 
 `SHOW SHARDS` and `SHOW TABLE GROUPS` don't exist.
 
@@ -295,7 +295,7 @@ While child rows wait, inserting a parent row on another cluster than the group'
 
 ### Transactions across shards
 
-A transaction that writes on one cluster commits there, exactly as MariaDB. One that writes on several clusters commits with XA two-phase commit when the clusters support it. `txn.non_xa_policy` (`reject`, `best_effort` or `sprig_2pc`) decides what happens when a cluster lacks XA. A transaction may span at most `txn.max_branches` clusters (default 32). See [MySQL compatibility](overview.md#transactions-across-shards) for the isolation rules and errors.
+A transaction that writes on one cluster commits there, exactly as MariaDB. One that writes on several clusters commits with XA two-phase commit when the clusters support it. `txn.non_xa_policy` (`reject`, `best_effort` or `sprig_2pc`) decides what happens when a cluster lacks XA. A transaction may span at most `txn.max_branches` clusters (default 32). See [MySQL compatibility](overview.md#transactions) for the isolation rules and errors.
 
 ### Reference tables
 

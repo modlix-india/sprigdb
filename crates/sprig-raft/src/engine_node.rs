@@ -262,6 +262,14 @@ impl EngineNode {
         // The simulator steps every thread itself: snapshots stay on the
         // driver there.
         config.snapshot_off_driver &= !inline;
+        // A unit's log is trimmed at open to what the store holds, never
+        // past an observer's floor (the change log, the archive).
+        if config.recovery_cap.is_none() {
+            let caps = engine.log_caps();
+            config.recovery_cap = Some(crate::RecoveryCap::new(move |g| {
+                caps.get(&UnitId(g)).copied()
+            }));
+        }
         let node = Node::open(NodeOptions {
             id: opts.id,
             config,

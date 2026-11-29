@@ -1100,7 +1100,19 @@ impl PassSession {
         // The routine's database is the current one while it runs.
         let saved_db = self.tenant.as_deref().and_then(|ts| ts.current.clone());
         self.sp_use(Some(frame.db.clone()));
+        // User code never runs in the gateway's internal mode, whatever
+        // statement called it (a typed or inherited statement the gateway
+        // forwards runs in it): its statements, dynamic SQL included, meet
+        // the reserved-name check and every privilege check, as KIRun
+        // functions do (SE646, the review's H3).
+        let saved_internal = self
+            .tenant
+            .as_deref_mut()
+            .is_some_and(|ts| std::mem::replace(&mut ts.types.internal, false));
         let r = Box::pin(self.sp_loop(cx, frame, &mut out)).await;
+        if let Some(ts) = self.tenant.as_deref_mut() {
+            ts.types.internal = saved_internal;
+        }
         self.sp_use(saved_db);
         if let (Some(w), Some(ts)) = (saved_who, self.tenant.as_deref_mut()) {
             ts.principal.user_id = w.0;

@@ -1521,7 +1521,7 @@ async fn watched_counter_loses_nothing() {
         .query_async(&mut c0)
         .await
         .unwrap();
-    eprintln!("watched counter: 320 increments, {retries} retries");
+    eprintln!("watched counter: 320 increments, {retries} retries, ctr {ctr}, ops {ops}");
     assert_eq!(ctr, 320);
     assert_eq!(ops, 320);
 }

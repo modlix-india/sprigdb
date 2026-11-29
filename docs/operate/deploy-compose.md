@@ -7,19 +7,59 @@ sidebar:
 
 # Deploy with Docker Compose
 
-SprigDB ships two Compose setups. The **development stack** in `deploy/compose/` runs etcd and MariaDB on your machine, with the SprigDB processes on the host; use it to try SprigDB, develop against it and run the tests. The **VM bundle** in `deploy/compose-vm/` runs a complete, TLS-everywhere data centre in containers on one VM or three; use it when you want Compose in production.
+SprigDB stores its data in its own storage engine, so a deployment is SprigDB's own processes plus etcd. There is no Compose file for storage-engine nodes yet. On one machine, run them with `tools/live/stack.sh`, below.
 
-| | Development stack | VM bundle |
+The two Compose setups in the repository deploy SprigDB's earlier MariaDB-based layout:
+
+- the **MariaDB development stack** in `deploy/compose/`, which SprigDB's tests still use for their reference servers and for tenants on MariaDB clusters;
+- the **VM bundle** in `deploy/compose-vm/`, a TLS-everywhere data centre in containers, with MariaDB as its storage.
+
+| | Engine-only stack | MariaDB development stack | VM bundle |
+|---|---|---|---|
+| Directory | `tools/live/` | `deploy/compose/` | `deploy/compose-vm/` |
+| Runs in containers | etcd | etcd, MariaDB (one topology per profile) | etcd, MariaDB, controller, worker, gateway, agent, Prometheus, Envoy |
+| SprigDB processes | on the host, started by `stack.sh` | on the host, started by `gateway-dev.sh` | in the `sprigdb` image |
+| Where data lives | each gateway's engine directory | MariaDB and the gateway's engine | MariaDB |
+| Ports | loopback only, 45xxx | loopback only, 13xxx | the product defaults (3306, 3307, 8443, ...) |
+| Fit for | trying SprigDB, development, the live test suites | SprigDB's own MariaDB-era tests | the earlier layout only |
+
+## Engine-only stack
+
+`tools/live/stack.sh` runs etcd in a container, a controller and one to five gateways on the host, each gateway with its own engine directory. With three or more gateways, every tenant's data is copied between them over Raft. No MariaDB runs.
+
+```sh
+cargo build -p sprigdb -p sprigctl          # target/debug/sprigdb, sprigctl
+tools/live/stack.sh up 3                    # etcd, the controller, gateways 1 to 3
+tools/live/stack.sh tenant acme             # tenant acme, login acme.app / sprig-live-app
+tools/live/stack.sh env acme                # every address, as VAR=value lines
+tools/live/stack.sh stop gw2                # stop one gateway (start, kill for kill -9)
+tools/live/stack.sh ctl node list           # sprigctl against this stack's controller
+tools/live/stack.sh down                    # stop; purge also deletes target/live-stack
+```
+
+Ports are on 127.0.0.1 from a base `B` of 45000 (`SPRIG_LIVE_PORT`):
+
+| Process | Ports |
+|---|---|
+| etcd | `B`+79 |
+| Controller | Admin API `B`+80, telemetry `B`+81 |
+| Gateway `n` (1 to 5) | Bolt `B`+100n, HTTP +1, Kafka +2, peer +3, MongoDB +4, AMQP +5, MySQL +6, MariaDB +7, Redis +9; Raft `B`+70+n; telemetry `B`+90+n |
+
+So gateway 1's MySQL port is 45106. Tenant ids start at `B` × 1,000,000.
+
+| Variable | Default | Meaning |
 |---|---|---|
-| Directory | `deploy/compose/` | `deploy/compose-vm/` |
-| Runs in containers | etcd, MariaDB (one topology per profile) | etcd, MariaDB, controller, worker, gateway, agent, Prometheus, Envoy |
-| SprigDB processes | on the host, started by `gateway-dev.sh` | in the `sprigdb` image |
-| TLS | optional; self-signed development certificates | required on every client port, etcd and MariaDB |
-| Passwords | fixed development values | generated per deployment, read from files |
-| Ports | loopback only, 13xxx | the product defaults (3306, 3307, 8443, ...) |
-| Fit for | laptops, CI, tests | one data centre on one or three VMs |
+| `SPRIG_LIVE_BIN` | `target/debug` | Where `sprigdb` and `sprigctl` are |
+| `SPRIG_LIVE_STATE` | `target/live-stack` | Logs, engine directories and configs |
+| `SPRIG_LIVE_PORT` | `45000` | The port base |
+| `LIVE_PREFIX` | `sprig-live-$USER` | Prefix of the etcd container's name |
+| `SPRIG_LIVE_PLACEMENT` | unset | `on`: each tenant's unit only on the three nodes its descriptor names (`SPRIGDB_ENGINE_PLACEMENT`); unset, every node holds every unit |
 
-## Development stack
+The stack reads the development certificate in `deploy/compose/gateway-certs/` (see the [Quick start](../get-started/quick-start.md) for making it), sets the MySQL, MariaDB, Redis, MongoDB and Bolt listeners to TLS `optional` (HTTP, Kafka and AMQP without TLS), turns on the Redis, HTTP, MongoDB, Kafka, AMQP and Bolt listeners (HTTPS and AMQPS stay off), and turns self-fencing off. Its passwords and certificates are for development only.
+
+## MariaDB development stack
+
+The rest of this section describes the earlier layout. Use it only for SprigDB's own tests that need MariaDB.
 
 ### Start MariaDB and etcd
 
@@ -165,7 +205,7 @@ For building from source, running single roles and the tests, see [Developing Sp
 
 ## The VM bundle
 
-`deploy/compose-vm/` runs one data centre in containers, with TLS on every client port, an HTTPS Admin API, mutual TLS to etcd, encrypted backups, and every password, token and key read from files that each process checks at start. It runs on one VM, or on three for high availability.
+`deploy/compose-vm/` deploys the earlier MariaDB-based layout: it has no storage-engine nodes. It runs one data centre in containers, with TLS on every client port, an HTTPS Admin API, mutual TLS to etcd, encrypted backups, and every password, token and key read from files that each process checks at start. It runs on one VM, or on three for high availability.
 
 ### Requirements
 
@@ -347,22 +387,9 @@ Every container logs to Docker's `json-file` driver, rotated at `SPRIG_LOG_MAX_S
 
 ## Development or production
 
-Use the development stack only for development and tests:
+Use the engine-only stack and the MariaDB development stack only for development and tests: their passwords are fixed and public, self-fencing is off, etcd is one plaintext member, and the SprigDB processes run from your build directory, with no supervisor.
 
-- its passwords are fixed and public;
-- its MariaDB nodes accept plaintext connections and don't boot `read_only`;
-- `gateway-dev.sh` turns self-fencing off;
-- etcd is one plaintext member;
-- the SprigDB processes run from your build directory, with no supervisor.
-
-For production on Compose, use the VM bundle on three VMs with MariaDB high availability and a load balancer, follow the checklist in `deploy/compose-vm/GO-LIVE.md` (VMs, network, DNS names, certificates, secrets, backups, monitoring), and rehearse a failover before real data arrives: stop the primary (`docker compose stop mariadb-1`) and watch the writer move. Then start it again; it rejoins as a replica.
-
-Not supported in the VM bundle:
-
-- Two gateways on one VM: listener ports are DC-wide settings, so run one gateway per VM.
-- Point-in-time restore: backups are full copies, taken a few seconds apart for MariaDB and etcd. Take them when no move, split or merge is running.
-- Restore of a three-node MariaDB cluster in one step: restore the primary's VM, then rebuild the replicas from it.
-- An Alertmanager: Prometheus loads the alert rules but sends nothing until you point its `alerting:` section at yours.
+There is no production Compose deployment of storage-engine nodes yet. The VM bundle's production checklist (`deploy/compose-vm/GO-LIVE.md`) is for the earlier MariaDB layout.
 
 ## Related
 

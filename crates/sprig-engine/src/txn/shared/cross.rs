@@ -469,6 +469,15 @@ fn decode_record(raw: &[u8]) -> Result<RecordBody> {
     Ok((outcome, units))
 }
 
+/// The keys a prepare record (its stored value) will write when its
+/// transaction finishes; empty when it doesn't decode.
+pub(crate) fn prepared_write_keys(raw: &[u8]) -> Vec<Bytes> {
+    decode_prepare(raw).map_or_else(
+        |_| Vec::new(),
+        |s| s.writes.into_iter().map(|(k, _)| k).collect(),
+    )
+}
+
 fn decode_prepare(raw: &[u8]) -> Result<Share> {
     let mut rd = Reader(raw);
     if rd.byte()? != FORMAT {

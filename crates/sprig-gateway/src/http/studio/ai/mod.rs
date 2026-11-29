@@ -44,6 +44,7 @@ pub mod chat;
 pub mod host;
 pub mod mcp;
 pub mod proposals;
+pub mod reads;
 pub mod schema_check;
 pub mod system;
 
@@ -177,20 +178,18 @@ pub(crate) async fn provider_for(
 /// then dc and global.
 pub struct GatewayLookup<'a> {
     st: &'a StudioState,
-    tenant: Option<TenantId>,
     db: Option<&'a str>,
-    /// The tenant's catalog as [`StudioState::load_tenant`] returned it:
-    /// read instead of the cache, which may drop the tenant again between
-    /// the load and the read. `None`: the cache as it is.
+    /// The tenant's catalog as [`StudioState::load_tenant`] (or
+    /// [`StudioState::settings_catalog`]) returned it, read instead of the
+    /// cache, which may drop the tenant again between the load and the read.
+    /// `None` only for a caller without a tenant: this gateway's scopes,
+    /// never for a tenant whose catalog isn't in hand.
     cat: Option<Arc<sprig_catalog::TenantCatalog>>,
 }
 
 impl GatewayLookup<'_> {
     fn get<T: sprig_settings::SettingValue>(&self, s: &'static Setting<T>) -> T {
-        match &self.cat {
-            Some(cat) => self.st.tenant_get_in(s, Some(cat), self.db),
-            None => self.st.tenant_get(s, self.tenant, self.db),
-        }
+        self.st.tenant_get_in(s, self.cat.as_deref(), self.db)
     }
 }
 
@@ -212,16 +211,22 @@ impl Lookup for GatewayLookup<'_> {
 /// what applied), and the roles the caller may chat with that have a model
 /// (`ai.model.<role>`) on a gateway with a provider store. Studio shows the
 /// assistant's controls only when a role is listed.
-pub(crate) fn whoami_json(st: &StudioState, tenant: Option<TenantId>, operator: bool) -> Value {
+///
+/// `cat` is the caller's tenant catalog ([`StudioState::settings_catalog`]);
+/// `None` for a caller without a tenant.
+pub(crate) fn whoami_json(
+    st: &StudioState,
+    tenant: Option<TenantId>,
+    cat: Option<&Arc<sprig_catalog::TenantCatalog>>,
+    operator: bool,
+) -> Value {
     let l = GatewayLookup {
         st,
-        tenant,
         db: None,
-        cat: None,
+        cat: cat.cloned(),
     };
     let g = GatewayLookup {
         st,
-        tenant: None,
         db: None,
         cat: None,
     };
@@ -500,9 +505,8 @@ async fn chat_route(
     let settings = TurnSettings::read(
         &GatewayLookup {
             st: &core.studio,
-            tenant,
             db: database.as_deref(),
-            cat,
+            cat: cat.clone(),
         },
         Role::parse(asked.trim()).unwrap_or(Role::Data),
     );
@@ -582,6 +586,7 @@ async fn chat_route(
     let cfg = TurnConfig::from_settings(role, &settings, model);
     let host = Arc::new(
         host::GatewayHost::new(Arc::clone(core), caller.clone(), settings.share_data)
+            .with_catalog(cat)
             .for_role(role),
     );
     let turn = chat::Turn {

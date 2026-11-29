@@ -620,6 +620,32 @@ pub fn render_static(set: ActionSet, level: Level, object: ObjectType) -> Vec<&'
         .collect()
 }
 
+/// Each privilege of `set` by itself, as `information_schema`'s privilege
+/// tables list them (never `ALL PRIVILEGES`, never `GRANT OPTION`, which is
+/// their `IS_GRANTABLE`): the static ones in `SHOW GRANTS` order, then the
+/// extension `WATCH`, then, when `dynamic`, the dynamic ones by name.
+#[must_use]
+pub fn listed(set: ActionSet, dynamic: bool) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = ORDER
+        .iter()
+        .filter(|a| set.has(**a))
+        .map(|a| a.command())
+        .collect();
+    if set.has(Action::Watch) {
+        out.push(Action::Watch.command());
+    }
+    if dynamic {
+        let mut d: Vec<&'static str> = set
+            .iter()
+            .filter(|a| a.is_dynamic() && *a != Action::Watch)
+            .map(Action::command)
+            .collect();
+        d.sort_unstable();
+        out.extend(d);
+    }
+    out
+}
+
 /// MySQL's order of static privileges in `SHOW GRANTS`.
 const ORDER: &[Action] = &[
     Action::Select,

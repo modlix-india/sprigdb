@@ -24,8 +24,11 @@
 //! their foreign keys under a root with a one-column primary key that can
 //! be a distribution key; children that hold the root's key are co-located
 //! with it, and small code tables referenced from several groups are
-//! suggested as `REFERENCE`. The groups come as `SPRIG PIN` statements,
-//! which are optional: the sharding advisor designs groups by itself.
+//! suggested as `REFERENCE`. The groups also come as `SPRIG PIN`
+//! statements, which only the earlier MariaDB-based layout reads: an
+//! imported schema's databases are new, so they are on the storage engine
+//! (SE79), where neither pins nor the sharding advisor are built, and the
+//! import plan doesn't recommend them.
 //!
 //! **MongoDB.** Each collection's options go through the same checks as
 //! `create` (`$jsonSchema` validators included), and each index through
@@ -972,13 +975,11 @@ pub fn mysql_report(ddl: &str, db: &str, source: &str) -> Value {
             q(db)
         ),
     ];
-    if d.pins.is_empty() {
-        plan.push("No table groups to pin: the sharding advisor designs them from the workload once data and traffic arrive.".into());
-    } else {
-        plan.push(format!("Optional: run the {} SPRIG PIN statements before loading, to fix the table groups now; otherwise the sharding advisor designs them from the workload.", d.pins.len()));
-    }
+    // The databases an import makes are new, so on the storage engine
+    // (SE79): no pins and no sharding advisor there.
+    plan.push("Placement: nothing to do. On SprigDB's storage engine the tenant's data is one placement unit; if a table grows large, an operator splits it later with sprigctl shard split. Don't run the SPRIG PIN statements below: they are for the earlier MariaDB-based layout.".into());
     plan.push(format!("Load the data in this order, parents first: {}. A big table loads fastest with LOAD DATA LOCAL INFILE.", order.join(", ")));
-    plan.push("Check: row counts per table, SPRIG SHOW ADVICE after a day of traffic, and the workload view for slow statements.".into());
+    plan.push("Check: row counts per table (SELECT COUNT(*)), then after a day of traffic the workload view (Studio: Performance > Fingerprints) for slow statements and automatic indexing (Performance > Automatic indexing) for the indexes it built or recommends.".into());
     json!({
         "source": source,
         "db": db,
@@ -996,7 +997,7 @@ pub fn mysql_report(ddl: &str, db: &str, source: &str) -> Value {
         "pins": d.pins,
         "load_order": order,
         "plan": plan,
-        "note": "Deterministic: from SprigDB's own rules, not the model. Table groups follow foreign keys and are suggestions; the sharding advisor decides from the real workload unless tables are pinned.",
+        "note": "Deterministic: from SprigDB's own rules, not the model. Table groups follow foreign keys and show which tables belong together; nothing places tables in SQL on the storage engine, and the pins are for the earlier MariaDB-based layout only.",
     })
 }
 
@@ -1331,6 +1332,41 @@ INSERT INTO `logs` VALUES (1,'a');
             true,
         );
         assert!(r.has_errors(), "{}", lines(&r.findings));
+    }
+
+    /// The import plan recommends nothing the storage engine lacks: no
+    /// SPRIG PIN step and no SPRIG SHOW ADVICE check (an imported schema's
+    /// databases are new, so on the engine), and says what to check instead.
+    #[test]
+    fn the_import_plan_recommends_only_what_the_engine_has() {
+        let ddl = "CREATE TABLE customers (id BIGINT PRIMARY KEY);
+CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT, FOREIGN KEY (customer_id) REFERENCES customers(id));";
+        for source in ["mysql", "mariadb"] {
+            let r = mysql_report(ddl, "shop", source);
+            let plan: Vec<&str> = r["plan"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap())
+                .collect();
+            assert!(!plan.iter().any(|p| p.contains("SHOW ADVICE")), "{plan:?}");
+            assert!(
+                !plan
+                    .iter()
+                    .any(|p| p.contains("PIN") && !p.contains("Don't run the SPRIG PIN")),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().any(|p| p.contains("sprigctl shard split")),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().any(|p| p.contains("Automatic indexing")),
+                "{plan:?}"
+            );
+        }
+        assert!(sprig_ai::prompt::DBA.contains("Never propose SPRIG PIN or SPRIG SHOW ADVICE"));
+        assert!(!sprig_ai::prompt::DBA.contains("propose the pins"));
     }
 
     #[test]

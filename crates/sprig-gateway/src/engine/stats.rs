@@ -10,11 +10,13 @@
 //!          (PRIMARY for the primary key). It is written in its own
 //!          transaction, goes with the table when it is dropped, and is
 //!          no row change (change readers skip META keys).
-//! counters per (tenant, object), in hashed buckets: row writes (Tx put,
-//!          insert, delete of a row key) and net rows added. A collection
-//!          notes the counters it started at; changes since are the
-//!          difference (a bucket two tables share over-counts: a refresh
-//!          comes early, never late).
+//! counters per (tenant, object), never shared: row writes (Tx put,
+//!          insert, delete of a row key) and net rows added, counted by the
+//!          transaction (a statement or savepoint rolled back takes its
+//!          counts along), put into a note of its commit (one per tenant)
+//!          and added by every replica when it applies the entry. A
+//!          collection notes the counters it started at; changes since are
+//!          the difference.
 //! cache    the record as last read, per (tenant, object), read again from
 //!          the statement's transaction after TTL (another node may have
 //!          collected); a collection here replaces it at once.
@@ -22,8 +24,12 @@
 //!          process: a table without statistics once it holds AUTO_MIN_ROWS
 //!          rows, a table whose changes since its collection reach
 //!          REFRESH_SHARE of its rows (at least REFRESH_MIN), and a table
-//!          whose statistics count rows its first entries don't have
-//!          (emptied by TRUNCATE). Not retried for RETRY after it started.
+//!          whose statistics count rows its
+//!          first entries don't have (emptied by TRUNCATE). Asked by a
+//!          planner read on the node leading the tenant's unit and, every
+//!          CHECK_EVERY changes, by the commit that wrote the table, on the
+//!          node that ran it. Not asked again for RETRY after one started,
+//!          unless it finished.
 //! switch   SPRIGDB_ENGINE_STATS=off: plans ignore the statistics and none
 //!          are collected on their own; ANALYZE TABLE still collects.
 //! ```
@@ -96,26 +102,61 @@ pub(crate) fn record_key(tenant: u64, object: u32) -> Vec<u8> {
     k
 }
 
-// Write counters.
+// Row-change counters.
+//
+// Per table (tenant, object), never shared: a committing transaction puts
+// the row changes and net rows it made per table into a note of its
+// tenant's log entry ([`Counts`]); every replica adds the note's figures
+// when it applies the entry ([`Observer`]). So a rolled-back write counts
+// nothing, a statement or savepoint rolled back takes its counts with it,
+// and every replica (a new leader too) holds the same figures for what it
+// applied since it started.
 
-const BUCKETS: usize = 1 << 13;
+/// The note's tag.
+const NOTE_TAG: &[u8; 4] = b"STC1";
+
+/// One table's figures: row changes, net rows added, and the changes at
+/// the last write-side check.
+#[derive(Default)]
+struct TableCount {
+    changes: AtomicU64,
+    net: AtomicI64,
+    checked: AtomicU64,
+}
 
 struct Counters {
-    changes: Vec<AtomicU64>,
-    net: Vec<AtomicI64>,
-    /// When counting started (µs since the epoch): every write since is
-    /// counted.
+    tables: std::sync::RwLock<HashMap<(u64, u32), Arc<TableCount>>>,
+    /// When counting started (µs since the epoch): every change applied
+    /// since is counted.
     since_us: u64,
 }
 
 static COUNTERS: LazyLock<Counters> = LazyLock::new(|| Counters {
-    changes: (0..BUCKETS).map(|_| AtomicU64::new(0)).collect(),
-    net: (0..BUCKETS).map(|_| AtomicI64::new(0)).collect(),
+    tables: std::sync::RwLock::new(HashMap::new()),
     since_us: collect::now_us(),
 });
 
+fn table_count(tenant: u64, object: u32) -> Arc<TableCount> {
+    if let Some(c) = COUNTERS
+        .tables
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(tenant, object))
+    {
+        return Arc::clone(c);
+    }
+    Arc::clone(
+        COUNTERS
+            .tables
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((tenant, object))
+            .or_default(),
+    )
+}
+
 /// The counters a record's changes are counted from: zero when it was
-/// collected before counting started here (every write since is after
+/// collected before counting started here (every change since is after
 /// it), else the counters now.
 fn base_for(tenant: u64, object: u32, st: Option<&TableStats>) -> (u64, i64) {
     match st {
@@ -124,41 +165,199 @@ fn base_for(tenant: u64, object: u32, st: Option<&TableStats>) -> (u64, i64) {
     }
 }
 
-fn bucket(tenant: u64, object: u32) -> usize {
-    let mut h = tenant ^ (u64::from(object) << 32 | u64::from(object));
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    (h as usize) & (BUCKETS - 1)
-}
-
-/// A write of `key` by a transaction: a row of a table (a primary-kind
-/// key) counts as one change, and `delta` rows more (1 inserted, -1
-/// deleted, 0 changed). Any other key is not counted.
-pub(crate) fn note_write(key: &[u8], delta: i64) {
+/// The table of a row key (a primary-kind key): (tenant, object).
+fn row_table(key: &[u8]) -> Option<(u64, u32)> {
     const KIND_AT: usize = 16;
     if key.get(KIND_AT) != Some(&kind::PRIMARY) {
-        return;
+        return None;
     }
-    let (Some(t), Some(o)) = (key.get(..8), key.get(12..16)) else {
-        return;
-    };
-    let tenant = u64::from_be_bytes(t.try_into().unwrap_or_default());
-    let object = u32::from_be_bytes(o.try_into().unwrap_or_default());
-    let b = bucket(tenant, object);
-    COUNTERS.changes[b].fetch_add(1, Ordering::Relaxed);
-    if delta != 0 {
-        COUNTERS.net[b].fetch_add(delta, Ordering::Relaxed);
+    let t = u64::from_be_bytes(key.get(..8)?.try_into().ok()?);
+    let o = u32::from_be_bytes(key.get(12..16)?.try_into().ok()?);
+    Some((t, o))
+}
+
+/// The counters of a table now: (changes, net rows added), as applied on
+/// this node since it started.
+pub(crate) fn counters(tenant: u64, object: u32) -> (u64, i64) {
+    let c = COUNTERS
+        .tables
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(tenant, object))
+        .cloned();
+    c.map_or((0, 0), |c| {
+        (
+            c.changes.load(Ordering::Relaxed),
+            c.net.load(Ordering::Relaxed),
+        )
+    })
+}
+
+/// The row changes one transaction made so far, per table: each row write
+/// is one change, and an insert one row more, a delete one row less.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Counts(Vec<((u64, u32), (u64, i64))>);
+
+impl Counts {
+    /// A write of `key` (`delta`: 1 inserted, -1 deleted, 0 changed); any
+    /// key but a table row's is not counted.
+    pub(crate) fn add(&mut self, key: &[u8], delta: i64) {
+        let Some(t) = row_table(key) else { return };
+        match self.0.iter_mut().find(|(k, _)| *k == t) {
+            Some((_, (c, n))) => {
+                *c += 1;
+                *n += delta;
+            }
+            None => self.0.push((t, (1, delta))),
+        }
+    }
+
+    /// The tables written, (tenant, object).
+    pub(crate) fn tables(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.0.iter().map(|(k, _)| *k)
+    }
+
+    /// One note per tenant: (tenant, note).
+    pub(crate) fn notes(&self) -> Vec<(u64, Vec<u8>)> {
+        let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+        for &((tenant, object), (changes, net)) in &self.0 {
+            let at = if let Some(i) = out.iter().position(|(t, _)| *t == tenant) {
+                i
+            } else {
+                let mut n = NOTE_TAG.to_vec();
+                n.extend_from_slice(&tenant.to_be_bytes());
+                out.push((tenant, n));
+                out.len() - 1
+            };
+            let n = &mut out[at].1;
+            n.extend_from_slice(&object.to_be_bytes());
+            n.extend_from_slice(&changes.to_be_bytes());
+            n.extend_from_slice(&net.to_be_bytes());
+        }
+        out
     }
 }
 
-/// The counters of a table now: (changes, net rows added).
-pub(crate) fn counters(tenant: u64, object: u32) -> (u64, i64) {
-    let b = bucket(tenant, object);
-    (
-        COUNTERS.changes[b].load(Ordering::Relaxed),
-        COUNTERS.net[b].load(Ordering::Relaxed),
-    )
+/// A note's figures: (tenant, [(object, changes, net)]).
+type NoteFigures = (u64, Vec<(u32, u64, i64)>);
+
+/// A note's figures; `None` for any other note.
+fn decode_note(note: &[u8]) -> Option<NoteFigures> {
+    let rest = note.strip_prefix(&NOTE_TAG[..])?;
+    let tenant = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+    let rest = &rest[8..];
+    if rest.len() % 20 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rest.len() / 20);
+    for c in rest.chunks_exact(20) {
+        out.push((
+            u32::from_be_bytes(c[..4].try_into().ok()?),
+            u64::from_be_bytes(c[4..12].try_into().ok()?),
+            i64::from_be_bytes(c[12..20].try_into().ok()?),
+        ));
+    }
+    Some((tenant, out))
+}
+
+/// Adds an applied note's figures to the counters.
+fn apply_note(note: &[u8]) {
+    let Some((tenant, tables)) = decode_note(note) else {
+        return;
+    };
+    for (object, changes, net) in tables {
+        let c = table_count(tenant, object);
+        c.changes.fetch_add(changes, Ordering::Relaxed);
+        c.net.fetch_add(net, Ordering::Relaxed);
+    }
+}
+
+/// Counts the notes of every entry the engine applies.
+struct Observer;
+
+impl sprig_engine::ApplyObserver for Observer {
+    fn applied(&self, _unit: sprig_engine::UnitId, entries: &[sprig_engine::log::LogEntry]) {
+        for e in entries {
+            if e.data.is_empty() {
+                continue;
+            }
+            if let Ok(notes) = sprig_engine::log::payload::notes(&e.data) {
+                for n in notes {
+                    if n.starts_with(NOTE_TAG) {
+                        apply_note(n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Counts what `eng` applies from now on (once per engine).
+pub(crate) fn observe(eng: &sprig_engine::Engine) {
+    if let Err(e) = eng.observe(Arc::new(Observer), eng.last_applied()) {
+        tracing::warn!(error = %e, "statistics: row changes not counted");
+    }
+}
+
+/// Changes between two write-side checks of a table.
+const CHECK_EVERY: u64 = 64;
+
+/// A transaction that wrote `def`'s rows (tenant `tenant`) committed here:
+/// statistics are asked for when the table has none and holds enough
+/// rows, or when its changes since they were taken make them stale. Cheap
+/// unless the table changed by [`CHECK_EVERY`] rows since the last check.
+pub(crate) fn wrote(tenant: u64, def: &Arc<TableDef>) {
+    let Ok(object) = u32::try_from(def.object.0) else {
+        return;
+    };
+    // Only for the process's own engine (statements' commits); a test's
+    // engine of its own collects nothing in the background.
+    if !enabled() || !super::ENGINE.get().is_some_and(Result::is_ok) {
+        return;
+    }
+    let c = table_count(tenant, object);
+    let n = c.changes.load(Ordering::Relaxed);
+    let last = c.checked.load(Ordering::Relaxed);
+    if n.saturating_sub(last) < CHECK_EVERY
+        || c.checked
+            .compare_exchange(last, n, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let held = {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .get(&(tenant, object))
+            .map(|e| (e.stats.clone(), e.base))
+    };
+    if let Some((Some(st), base)) = held {
+        let (writes, _) = counters(tenant, object);
+        if st.version != def.version || stale(st.rows, writes.saturating_sub(base.0)) {
+            ask_as(tenant, def, true);
+        }
+    } else {
+        // Not read here yet: the stored record decides, in the background.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let def = Arc::clone(def);
+        rt.spawn(async move {
+            let Ok(eng) = super::engine() else { return };
+            let stored = collect::stored(eng, tenant, object).ok().flatten();
+            let (writes, net) = counters(tenant, object);
+            let ask_now = match &stored {
+                None => net >= AUTO_MIN_ROWS as i64,
+                Some(st) => {
+                    let base = base_for(tenant, object, Some(st));
+                    st.version != def.version || stale(st.rows, writes.saturating_sub(base.0))
+                }
+            };
+            if ask_now {
+                ask_as(tenant, &def, true);
+            }
+        });
+    }
 }
 
 // The cache.
@@ -276,9 +475,21 @@ pub(crate) fn counted(tenant: u64, def: &Arc<TableDef>, rows: u64) {
 /// Asks for an automatic collection of `def`'s statistics, unless one was
 /// asked for lately or another runs.
 fn ask(tenant: u64, def: &Arc<TableDef>) {
+    ask_as(tenant, def, false);
+}
+
+/// [`ask`]; `wrote`: the node that ran the writes asks (it collects whether
+/// or not it leads the unit: the leader may never see the table's
+/// statements). A planner read asks only on the node leading the tenant's
+/// unit, so that a replica of several doesn't collect on every node; the
+/// others read the record after `TTL`.
+fn ask_as(tenant: u64, def: &Arc<TableDef>, wrote: bool) {
     let Ok(object) = u32::try_from(def.object.0) else {
         return;
     };
+    if !wrote && !leads(tenant) {
+        return;
+    }
     let now = Instant::now();
     {
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -315,6 +526,19 @@ fn ask(tenant: u64, def: &Arc<TableDef>) {
     });
 }
 
+/// Whether this node may collect `tenant`'s statistics: it leads the
+/// tenant's unit, or its engine isn't replicated.
+fn leads(tenant: u64) -> bool {
+    if !crate::node_engine::replicated_from_env() {
+        return true;
+    }
+    super::engine().is_ok_and(|e| {
+        e.eng
+            .leader_epoch(sprig_engine::Engine::unit_of_tenant(tenant))
+            > 0
+    })
+}
+
 /// A collection of `object`'s statistics finished: the cache holds them
 /// from now, with changes counted from `base` (the counters when it
 /// started).
@@ -332,6 +556,9 @@ pub(crate) fn collected(tenant: u64, object: u32, stats: Arc<TableStats>, base: 
     e.read_at = now;
     e.base = base;
     e.emptied = None;
+    // A collection that finished leaves nothing to wait for: the next time
+    // the table goes stale asks at once.
+    e.asked = None;
 }
 
 /// Share of a table's rows above which reading an index's entries and
@@ -420,6 +647,35 @@ pub(crate) fn cached(tenant: u64, object: u32) -> Option<Arc<TableStats>> {
         .and_then(|e| e.stats.clone())
 }
 
+/// The rows of `object` as well as this process knows them without reading
+/// anything (size reports): its cached statistics' count, or `stored` (the
+/// record as just read) when none are cached, plus the net rows written
+/// here since they were taken when every write since was counted here.
+/// Returns (rows, when the statistics were taken in µs, whether this
+/// process's writes were added); `None` without statistics.
+pub(crate) fn rows_now(
+    tenant: u64,
+    object: u32,
+    stored: Option<&TableStats>,
+) -> Option<(u64, u64, bool)> {
+    let (_, net) = counters(tenant, object);
+    let held = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(tenant, object))
+        .and_then(|e| e.stats.clone().map(|s| (s, e.base, e.emptied)));
+    if let Some((s, base, emptied)) = held {
+        let rows = emptied.unwrap_or_else(|| (s.rows as i64 + (net - base.1)).max(0) as u64);
+        return Some((rows, s.at_us, true));
+    }
+    let s = stored?;
+    if s.at_us < COUNTERS.since_us {
+        Some(((s.rows as i64 + net).max(0) as u64, s.at_us, true))
+    } else {
+        Some((s.rows, s.at_us, false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,21 +694,31 @@ mod tests {
         k
     }
 
+    fn row_key_n(tenant: u64, object: u32, n: u32) -> Vec<u8> {
+        let mut k = row_key(tenant, object);
+        k.truncate(k.len() - 4);
+        k.extend_from_slice(&(n | 0x8000_0000).to_be_bytes());
+        k
+    }
+
     #[test]
-    fn only_row_writes_count() {
+    fn only_row_writes_count_and_notes_name_their_tenant() {
         let (t, o) = (9_123_456_789, 77);
-        let before = counters(t, o);
-        note_write(&row_key(t, o), 1);
-        note_write(&row_key(t, o), 0);
-        note_write(&row_key(t, o), -1);
-        note_write(&row_key(t, o), 1);
+        let mut c = Counts::default();
+        c.add(&row_key(t, o), 1);
+        c.add(&row_key(t, o), 0);
+        c.add(&row_key(t, o), -1);
+        c.add(&row_key(t, o), 1);
         let mut meta = row_key(t, o);
         meta[16] = kind::META;
-        note_write(&meta, 1);
-        note_write(b"short", 1);
-        let after = counters(t, o);
-        assert_eq!(after.0 - before.0, 4);
-        assert_eq!(after.1 - before.1, 1);
+        c.add(&meta, 1);
+        c.add(b"short", 1);
+        c.add(&row_key(t + 1, o), 1);
+        let notes = c.notes();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(decode_note(&notes[0].1), Some((t, vec![(o, 4, 1)])));
+        assert_eq!(decode_note(&notes[1].1), Some((t + 1, vec![(o, 1, 1)])));
+        assert_eq!(decode_note(b"EVT1xyz"), None);
         assert!(!stale(30_000, 2_999));
         assert!(stale(30_000, 3_000));
         assert!(!stale(100, 199));
@@ -460,5 +726,81 @@ mod tests {
         let k = record_key(t, o);
         assert_eq!(k[16], kind::META);
         assert!(k.ends_with(b"stats"));
+    }
+
+    async fn put(tx: &mut super::super::store::Tx, t: u64, o: u32, n: u32) -> bool {
+        tx.insert(
+            Bytes::from(row_key_n(t, o, n)),
+            Bytes::from_static(b"\x01"),
+            true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The counters a table's rows get once the engine applied them.
+    async fn settled(tenant: u64, object: u32, want: (u64, i64)) -> (u64, i64) {
+        for _ in 0..200 {
+            let now = counters(tenant, object);
+            if now == want {
+                return now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        counters(tenant, object)
+    }
+
+    /// Counted at commit, per table: a rolled-back transaction, statement
+    /// or savepoint adds nothing, and one tenant's rows never move another
+    /// tenant's table with the same object number.
+    #[tokio::test]
+    async fn counted_at_commit_per_tenant_and_table() {
+        use sprig_engine::txn::TxnOptions;
+        let mut cfg = sprig_engine::EngineConfig::new(
+            std::env::temp_dir().join(format!("sprig-gw-stats-counts-{}", std::process::id())),
+        );
+        cfg.store = sprig_engine::StoreKind::Mem;
+        cfg.checkpoint_interval = std::time::Duration::ZERO;
+        let inner = sprig_engine::Engine::open(cfg).unwrap_or_else(|e| panic!("{e}"));
+        let eng = super::super::Engine::new(inner);
+        let (a, b, o) = (61_306_000_901, 61_306_000_902, 4_242);
+        // A transaction rolled back.
+        let mut tx = super::super::store::Tx::begin(&eng.eng, TxnOptions::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        for n in 0..10 {
+            assert!(put(&mut tx, a, o, n).await);
+        }
+        tx.rollback();
+        // A statement and a savepoint rolled back, the rest committed.
+        let mut tx = super::super::store::Tx::begin_session(&eng.eng, TxnOptions::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        tx.begin_statement();
+        for n in 0..5 {
+            assert!(put(&mut tx, a, o, n).await);
+        }
+        tx.begin_statement();
+        for n in 5..8 {
+            assert!(put(&mut tx, a, o, n).await);
+        }
+        tx.rollback_statement();
+        let sp = tx.savepoint();
+        assert!(put(&mut tx, a, o, 20).await);
+        tx.rollback_to(sp);
+        tx.finish().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(settled(a, o, (5, 5)).await, (5, 5));
+        assert_eq!(
+            counters(b, o),
+            (0, 0),
+            "another tenant's table, same object"
+        );
+        // Tenant b's rows: a's figures stay.
+        let mut tx = super::super::store::Tx::begin(&eng.eng, TxnOptions::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        for n in 0..7 {
+            assert!(put(&mut tx, b, o, n).await);
+        }
+        tx.finish().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(settled(b, o, (7, 7)).await, (7, 7));
+        assert_eq!(counters(a, o), (5, 5));
     }
 }

@@ -217,7 +217,8 @@ pub(super) async fn run_as(
         .map(TenantId);
     let on = core
         .studio
-        .tenant_get(&sprig_studio::settings::VIEW_AS, tid, None);
+        .tenant_get(&sprig_studio::settings::VIEW_AS, tid, None)
+        .await?;
     if on.as_ref() != "on" {
         return Err(denied(format!("studio.view_as is off for tenant {tenant}")));
     }
@@ -258,10 +259,12 @@ pub(super) async fn run_as(
     let db = (database != "-").then_some(database.as_str());
     let max_rows = core
         .studio
-        .tenant_get(&sprig_studio::settings::MAX_RESULT_ROWS, tid, db);
+        .tenant_get(&sprig_studio::settings::MAX_RESULT_ROWS, tid, db)
+        .await?;
     let timeout_ms = core
         .studio
-        .tenant_get(&sprig_studio::settings::STATEMENT_TIMEOUT_MS, tid, db);
+        .tenant_get(&sprig_studio::settings::STATEMENT_TIMEOUT_MS, tid, db)
+        .await?;
     let caps = Caps {
         max_rows,
         max_bytes: 0,

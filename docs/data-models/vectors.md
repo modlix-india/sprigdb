@@ -7,13 +7,17 @@ sidebar:
 
 # Vectors
 
-SprigDB stores embeddings in MariaDB `VECTOR` columns and finds the nearest ones with MariaDB's vector index, an HNSW graph. You reach vectors in three ways: as columns of SQL tables, as fields of MongoDB documents searched with `$vectorSearch`, and as standalone vector indexes managed through the Vectors API over REST and gRPC.
+This page covers embeddings: storing them, computing distances, and finding the nearest ones.
+
+> **On SprigDB's own storage engine** (every database created since the engine replaced MariaDB), the `VECTOR(n)` column type and `VECTOR INDEX` aren't available yet. What works there: [embedded columns](#embedded-columns), `AI_EMBED`, and the functions `VEC_DISTANCE_COSINE(a, b)`, `VEC_DISTANCE_EUCLIDEAN(a, b)`, `VEC_FromText('[...]')` and `VEC_ToText(v)` over binary strings of little-endian 32-bit floats (a `VARBINARY` column holds them). Two vectors of different lengths give `NULL`, and so does the cosine distance of a zero vector; a binary string that isn't a whole number of floats is error 4206, and text that isn't a JSON array of numbers error 4205. Searches over them are exact.
+
+The rest of this page describes vectors as they work on MariaDB tables of SprigDB's earlier MariaDB-based layout: `VECTOR` columns with MariaDB's vector index (an HNSW graph), fields of MongoDB documents searched with `$vectorSearch`, and standalone vector indexes managed through the Vectors API over REST and gRPC. Those three aren't available on the storage engine yet; on an engine collection, `$vectorSearch` fails with 39662.
 
 Your application can create embeddings with the model of its choice and store them as arrays of 32-bit floats. Or a SQL table can declare an [embedded column](#embedded-columns), which SprigDB fills itself with its bundled embedding model.
 
 ## How vectors are stored
 
-Every form of vector is MariaDB rows:
+In the earlier layout, every form of vector is MariaDB rows:
 
 | Where the vector lives | What MariaDB holds | Index |
 |---|---|---|
@@ -47,7 +51,6 @@ The graph has two parameters:
 
 `VECTOR(n)`, `VECTOR INDEX`, the `VEC_*` functions and `IGNORE INDEX` pass through both SQL personas unchanged, on port 3306 and port 3307. You write MariaDB's vector SQL as you would against MariaDB.
 
-> **On SprigDB's own storage engine** (every database created since the engine replaced MariaDB), the `VECTOR(n)` column type and `VECTOR INDEX` aren't available yet. What works there: [embedded columns](#embedded-columns), `AI_EMBED`, and the functions `VEC_DISTANCE_COSINE(a, b)`, `VEC_DISTANCE_EUCLIDEAN(a, b)`, `VEC_FromText('[...]')` and `VEC_ToText(v)` over binary strings of little-endian 32-bit floats (a `VARBINARY` column holds them). Two vectors of different lengths give `NULL`, and so does the cosine distance of a zero vector; a binary string that isn't a whole number of floats is error 4206, and text that isn't a JSON array of numbers error 4205. Searches over them are exact.
 
 ```sql test
 CREATE TABLE products (
@@ -114,6 +117,8 @@ A [row policy](../security/row-level-security.md) on a vector-indexed table is p
 | `auto_index.vector_ann` | `recommend` | `on`, `approve`, `recommend` or `off` for vector indexes on SQL tables |
 | `auto_index.vector_min_recall` | `0.95` | Recall at k a candidate index must reach, measured against exact answers, before it is accepted |
 
+Neither setting is registered in this release: automatic vector indexes aren't built on the storage engine yet.
+
 ### Sharded tables
 
 Each statement runs through your session and the router. When a table is split across shards, each shard keeps its own slice of rows and its own graph, answers `ORDER BY distance LIMIT n` on its own, and the gateway merges the results by distance. Every shard is asked for the full `n`, because the nearest rows may all sit on one shard. With exact search on every shard the merged answer is exact; with approximate search, recall across shards is about the recall of each shard's graph.
@@ -167,6 +172,9 @@ The model `local:bge-small` is bundled with SprigDB: BAAI's bge-small-en-v1.5, 3
 - **After the write.** The node that holds the table follows its change log and embeds each new or changed source, usually within a second or two. Until then the column is `NULL`, so a search should skip unfilled rows: `WHERE embedding IS NOT NULL`. Your statement never waits for the model.
 - **Only when the source changes.** SprigDB keeps a hash of the text it embedded with each row. An update that leaves the source as it was costs nothing. A source that becomes `NULL` or blank makes the vector `NULL`. A deleted row's vector goes with the row.
 - **Existing rows.** Declaring the column on a table with rows starts a backfill that embeds them in key order, at most `ai.embedding.backfill_rows_per_s` rows a second (500 by default), while new changes are embedded as they come.
+- **How fast, in practice.** The bundled model runs on the node's CPU, and it is usually the limit, not the setting: about 0.13–0.17 CPU-seconds for a row of about 50 words, so roughly 30 rows a second on an 8-core node (measured on Arm server cores). A backfill of 100,000 such rows takes about an hour, a million rows most of a working day; shorter values go faster. The node keeps serving statements meanwhile.
+- **Keeping the model's CPU in check.** The model uses every core it sees. To leave cores for statements, start the node with `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` set (half the cores, say): on 8 cores, `4` and `4` kept the same backfill speed with a third less CPU, and point reads stayed at their idle latency during the backfill. Both are read when the process starts.
+- **Existing rows.** Declaring the column on a table with rows starts a backfill that embeds them in key order, at most `ai.embedding.backfill_rows_per_s` rows a second (500 by default), while new changes are embedded as they come.
 - **Exactly once, across restarts.** SprigDB records how far it has read the change log, and how far the backfill got, only after its writes commit, and writes a vector only if the row's source is still the one it embedded. After a restart (or a `kill -9`) it reads the last changes again and passes over the rows it had already written; a row changed again meanwhile gets the vector of its newest source.
 - **A background check.** Once the column is filled, SprigDB also rereads its rows slowly (at a tenth of `ai.embedding.backfill_rows_per_s`, resting a minute after each pass) and embeds any row whose vector isn't its current source's, so a change that was missed is embedded late rather than never.
 - **Whose rights.** The column is filled as the user who declared it, with that user's privileges on the table (`SELECT` and `UPDATE`), and every row is filled whatever row-level security policies say; readers' own policies apply when they read it. So on a table with row-level security, only a user its policies don't limit (`BYPASS RLS`, an administrator, or exempt from the table's policies) can declare one (39997). If the declarer is dropped, loses the privileges or becomes limited by a policy, the column stops until that is fixed.
@@ -209,21 +217,46 @@ The model's vectors have length 1, so cosine distance is the one to use. A `VECT
 
 ### Changing the model or the source
 
-To embed with another model or another expression, drop the column and add it again; the new column is backfilled:
+Declare the column again with `MODIFY COLUMN`, alone in its statement. A new source, model or token cap starts a new generation of the column:
 
 ```sql
-ALTER TABLE items DROP COLUMN embedding;
-ALTER TABLE items ADD COLUMN embedding VECTOR(384)
-  GENERATED BY EMBEDDING(description)
+ALTER TABLE items MODIFY COLUMN embedding VECTOR(384)
+  GENERATED BY EMBEDDING(CONCAT_WS(' ', name, description))
   USING MODEL 'local:bge-small';
 ```
 
-`ALTER TABLE ... MODIFY COLUMN` with a new embedding clause, which re-embedded in place on MariaDB-backed tables, isn't available yet (39997).
+- **While it fills,** readers keep seeing the current vectors, and changes to the rows are followed in both generations. When every row has its new vector, SprigDB switches the column over in one step: a query sees all old vectors or all new ones, never a mix. `SHOW CREATE TABLE` prints the new clause from then on.
+- **If the new generation fails** (for example, the user who declared it can't `UPDATE` the table), the current one stays as it is and is still kept up to date. The new one is tried again every minute, or at once when you declare it again.
+- **To give it up,** declare the current clause again. Declaring the same clause as the new generation's changes nothing.
+- **Privileges:** `ALTER` on the table. The new generation is filled as the user who declared it, who then becomes the column's declarer.
+
+### Seeing a column's state
+
+```sql
+SHOW EMBEDDED COLUMNS [FROM db] [LIKE 'table pattern'];
+```
+
+One row per generation of each embedded column of the tables you may `SELECT`:
+
+| Column | Meaning |
+|---|---|
+| `Table`, `Column` | The embedded column |
+| `Generation` | 1 at the declaration; each new model or source raises it |
+| `Current` | `YES` for the generation readers see, `NO` for a new one being filled |
+| `Model`, `Source` | The declaration |
+| `State` | `declaring` (its `ALTER TABLE` is still adding the column), `backfilling` (rows are being filled), `ready` (every row filled; changes are followed) or `failed` |
+| `Rows_embedded`, `Rows_failed` | Rows filled, and rows passed over because filling them failed (tried again later) |
+| `Error` | Why the generation failed, or why a row was last passed over |
+
+The same rows, for every database you can see, are in `information_schema.SPRIG_EMBEDDED_COLUMNS` (`TABLE_SCHEMA`, `TABLE_NAME`, `COLUMN_NAME`, `GENERATION`, `IS_CURRENT`, `MODEL`, `SOURCE`, `STATE`, `ROWS_EMBEDDED`, `ROWS_FAILED`, `ERROR`). Read it in a statement of its own, not in a view, routine or prepared statement.
+
+- **A long `ALTER TABLE ... ADD COLUMN`.** On a large table the `ALTER` can take minutes. If your client goes away meanwhile, the column is still filled once the `ALTER` finishes. If the `ALTER` was stopped (`KILL`, a restart) and never finished, the column isn't there; run the statement again.
+- **A column listed as `failed` with "its declaration didn't finish"** has its hidden columns but no record, for example from an older version. Declare it again with `MODIFY COLUMN ... GENERATED BY EMBEDDING` and the model it shows, and it is filled.
+- **Change feeds.** Filling the column, or a new generation of it, isn't a change of your rows: change feeds, Kafka change topics, sinks and change triggers get no event for it. A change you make still has its event, with the vector column as it was and none of the hidden columns.
 
 ### What you can't do
 
-- Change the column with `CHANGE`, `MODIFY`, `RENAME COLUMN` or `ALTER COLUMN`: drop it and add it again (39997).
-- Drop a column the source uses while the embedded column exists: it is refused, as for any generated column (1054 on port 3307, 3837 on port 3306).
+- Change the column with `CHANGE`, `RENAME COLUMN`, `ALTER COLUMN`, or `MODIFY` without the embedding clause (39997). Change its model or source with `MODIFY COLUMN ... GENERATED BY EMBEDDING`.
 - Declare an embedded column on a table without a primary key, or whose primary key is a floating-point, `JSON` or `BIT` column (39997).
 - Make a `TEMPORARY` copy of such a table with `CREATE TEMPORARY TABLE ... LIKE` (39997). A plain `CREATE TABLE ... LIKE` copy gets embedded columns of its own, filled like a new table.
 - Embed something that isn't a function of the row, such as `RAND()`, `NOW()`, `USER()`, a variable or a subquery (39997).

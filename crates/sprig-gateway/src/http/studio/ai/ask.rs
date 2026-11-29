@@ -146,7 +146,6 @@ impl AskEnv for GatewayEnv {
         TurnSettings::read(
             &GatewayLookup {
                 st: &self.core.studio,
-                tenant: self.caller.principal.tenant,
                 db,
                 cat: self.cat.clone(),
             },
@@ -175,11 +174,10 @@ impl AskEnv for GatewayEnv {
         })
     }
     fn host(&self, share_data: bool) -> Arc<dyn ToolHost> {
-        Arc::new(host::GatewayHost::new(
-            Arc::clone(&self.core),
-            self.caller.clone(),
-            share_data,
-        ))
+        Arc::new(
+            host::GatewayHost::new(Arc::clone(&self.core), self.caller.clone(), share_data)
+                .with_catalog(self.cat.clone()),
+        )
     }
 }
 

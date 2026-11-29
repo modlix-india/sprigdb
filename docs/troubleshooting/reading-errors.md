@@ -15,28 +15,27 @@ Every SprigDB error has:
 
 | Part | Example | Notes |
 |---|---|---|
-| Number | `39420` | SprigDB's own errors use 39000 to 39999 |
-| Name | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` | Always starts `ER_SPRIG_` |
-| MongoDB code name | `SprigStatementNotDistributable` | The name in CamelCase, starting `Sprig` |
+| Number | `39960` | SprigDB's own errors use 39000 to 39999 |
+| Name | `ER_SPRIG_NOT_ON_ENGINE` | Always starts `ER_SPRIG_` |
+| MongoDB code name | `SprigNotOnEngine` | The name in CamelCase, starting `Sprig` |
 | SQLSTATE | `HY000` | See below |
 | Retryable | no | Whether retrying as it is can succeed |
-| HTTP status, gRPC status | `400`, `FailedPrecondition` | Fixed per code |
-| Message | `Statement not distributable (window_function): ...` | Says what, and usually which setting or object |
+| HTTP status, gRPC status | `501`, `Unimplemented` | Fixed per code |
+| Message | `This statement can't run on the storage engine yet: ...` | Says what, and usually which setting or object |
 
 The [error reference](../reference/errors.md) lists every code with all of these, what it means and what to do.
 
 Three kinds of errors reach clients:
 
 - **SprigDB's own** (39000 to 39999).
-- **MariaDB's**, passed through with the same number, SQLSTATE and message. SprigDB only translates physical schema names back to yours, so you see `Table 'shop.orders' doesn't exist`, never the shard's schema name.
-- **Standard MySQL errors SprigDB raises itself**, with their usual numbers: 1045 (access denied), 1040 (too many connections), 3159 (TLS required), 1205 (lock wait timeout) and 1213 (deadlock) among them.
+- **The servers' own errors**, which SprigDB raises with MySQL's numbers on 3306 and MariaDB's on 3307, as each server would: 1062 (duplicate key), 1146 (table doesn't exist), 1045 (access denied), 1040 (too many connections), 3159 (TLS required), 1205 (lock wait timeout) and 1213 (deadlock) among them. They name your databases and tables.
 
 ### SQLSTATE classes
 
 | SQLSTATE | Meaning for SprigDB's codes |
 |---|---|
 | `HY000` | General error; most codes |
-| `08S01` | The connection or backend was lost or is closing: reconnect |
+| `08S01` | The connection was lost or is closing: reconnect |
 | `08004` | The server refused the connection (`ER_SPRIG_TENANT_CONNECTION_LIMIT`) |
 | `40001` | The transaction was rolled back and can be retried as a whole |
 | `42000` | A reserved name (`ER_SPRIG_RESERVED_NAME`) |
@@ -46,8 +45,8 @@ Three kinds of errors reach clients:
 On ports 3306 and 3307 an error is a standard ERR packet: the number, the SQLSTATE and the message.
 
 ```text
-mysql> SELECT ROW_NUMBER() OVER (ORDER BY created_at) FROM orders;
-ERROR 39420 (HY000): Statement not distributable (window_function): a window function across shards
+mysql> LOCK TABLES orders WRITE;
+ERROR 39960 (HY000): This statement can't run on the storage engine yet: LOCK TABLES on a table of an engine database (use a transaction: START TRANSACTION, or mysqldump --single-transaction)
 ```
 
 In code, read the number and SQLSTATE from the driver's exception:
@@ -56,18 +55,18 @@ In code, read the number and SQLSTATE from the driver's exception:
 import pymysql
 
 try:
-    cur.execute("SELECT ROW_NUMBER() OVER (ORDER BY created_at) FROM orders")
+    cur.execute("LOCK TABLES orders WRITE")
 except pymysql.err.MySQLError as e:
     errno, message = e.args[0], e.args[1]
-    if errno == 39420:
-        ...  # rewrite the query: filter by the distribution key
+    if errno == 39960:
+        ...  # use a transaction instead
 ```
 
 ```java
 try {
     stmt.execute(sql);
 } catch (SQLException e) {
-    int errno = e.getErrorCode();        // 39420
+    int errno = e.getErrorCode();        // 39960
     String state = e.getSQLState();      // "HY000"
 }
 ```
@@ -79,8 +78,8 @@ The message is at most 512 bytes; longer messages are cut. The two personas send
 On port 27017 an error has a numeric `code`, a `codeName` and, for some errors, labels:
 
 ```json
-{ "ok": 0, "code": 39420, "codeName": "SprigStatementNotDistributable",
-  "errmsg": "Statement not distributable (aggregate): WITH ROLLUP across shards" }
+{ "ok": 0, "code": 39662, "codeName": "SprigDocFeatureUnsupported",
+  "errmsg": "'text' indexes are not supported on collections stored on the SprigDB engine yet" }
 ```
 
 SprigDB's codes keep their number and use the `Sprig...` code name, except where MongoDB has its own code with the same meaning, so drivers react the way they already do:
@@ -91,13 +90,13 @@ SprigDB's codes keep their number and use the `Sprig...` code name, except where
 | `ER_SPRIG_DC_FENCED` (39501), `ER_SPRIG_RECOVERY_FENCED` (39530) | 10107, `NotWritablePrimary` | `RetryableWriteError` |
 | `ER_SPRIG_LOGIC_VALIDATION_FAILED` | 121, `DocumentValidationFailure` | |
 
-MariaDB errors map like this:
+The servers' errors map like this:
 
-| MariaDB error | MongoDB `code`, `codeName` |
+| Server error | MongoDB `code`, `codeName` |
 |---|---|
 | 1062, duplicate key | 11000, `DuplicateKey` |
 | 1205, 1213, lock wait timeout or deadlock | 112, `WriteConflict` |
-| Any other | 8, `UnknownError`, with the MariaDB message |
+| Any other | 8, `UnknownError`, with the server's message |
 
 Inside a transaction, the MongoDB front end adds `TransientTransactionError` to errors after which the whole transaction can be retried. Drivers' `withTransaction` helpers retry on that label.
 
@@ -114,13 +113,13 @@ try {
 Over HTTP (8080, 8443) an error is an HTTP status with SprigDB's error body:
 
 ```http
-HTTP/1.1 400 Bad Request
+HTTP/1.1 501 Not Implemented
 Content-Type: application/json
 
 {
-  "code": 39420,
-  "name": "ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE",
-  "message": "Statement not distributable (window_function): a window function across shards",
+  "code": 39960,
+  "name": "ER_SPRIG_NOT_ON_ENGINE",
+  "message": "This statement can't run on the storage engine yet: LOCK TABLES on a table of an engine database (use a transaction: START TRANSACTION, or mysqldump --single-transaction)",
   "sqlstate": "HY000",
   "retryable": false
 }
@@ -128,16 +127,16 @@ Content-Type: application/json
 
 | Field | Meaning |
 |---|---|
-| `code` | The MySQL error number: 39000 to 39999 for SprigDB's own, MariaDB's number otherwise |
-| `name` | `ER_SPRIG_...`, or `MYSQL_ERROR` for a MariaDB or standard error |
+| `code` | The MySQL error number: 39000 to 39999 for SprigDB's own, the server's number otherwise |
+| `name` | `ER_SPRIG_...`, or `MYSQL_ERROR` for a server error |
 | `message` | The same text a MySQL client gets |
 | `sqlstate` | The SQLSTATE |
 | `trace_id` | The request's trace id, when the gateway knows one; left out otherwise |
 | `retryable` | Whether retrying as it is can succeed |
 
-The HTTP status of each SprigDB code is in the [error reference](../reference/errors.md). MariaDB errors map like this:
+The HTTP status of each SprigDB code is in the [error reference](../reference/errors.md). The servers' errors map like this:
 
-| MariaDB error | HTTP | gRPC |
+| Server error | HTTP | gRPC |
 |---|---|---|
 | 1205, 1213, or any SQLSTATE `40001` | 409 | `ABORTED` |
 | 1062 | 409 | `ALREADY_EXISTS` |
@@ -179,7 +178,7 @@ for _, d := range st.Details() {
 
 ## The trace id
 
-A trace follows one request through the gateway and its round trips to MariaDB. To find the trace of a failed request:
+A trace follows one request through the gateway. To find the trace of a failed request:
 
 - Over REST, use `trace_id` from the error body when it is present.
 - Every gateway keeps failed requests' traces (they are always kept, whatever the sampling) and serves recent ones at `/debug/traces` on its telemetry port (9180). Filter by an attribute of the root span, such as the protocol:
@@ -188,7 +187,7 @@ A trace follows one request through the gateway and its round trips to MariaDB. 
   curl -s 'http://gw1.example.internal:9180/debug/traces?attr=protocol=mysql'
   ```
 
-- A MySQL client on port 3306 can send its own W3C `traceparent` as a query attribute; the gateway joins that trace and passes it on to MariaDB as a comment, so your application's trace and SprigDB's line up.
+- A MySQL client on port 3306 can send its own W3C `traceparent` as a query attribute; the gateway joins that trace, so your application's trace and SprigDB's line up.
 
 Error messages over MySQL and MongoDB don't contain a trace id. Note the time, the tenant and the gateway, and look the request up in the gateway's log and traces.
 
@@ -210,11 +209,12 @@ Common retryable errors:
 
 | Error | Retry how |
 |---|---|
-| 1213, deadlock (also when a Galera cluster rolled back a transaction it would otherwise have reported as committed); `ER_SPRIG_SHARD_MAP_CHANGED` (39424); `ER_SPRIG_DTX_ROLLED_BACK` (39443) | The whole transaction, from `BEGIN` |
+| 1213, deadlock | The whole transaction, from `BEGIN` |
+| `ER_SPRIG_SHARD_MOVED` (39110): the write reached a node that no longer leads the tenant's data | The statement, or the whole transaction if one was open |
 | 1205, lock wait timeout | The statement or the transaction |
-| `ER_SPRIG_GATEWAY_DRAINING` (39000), `ER_SPRIG_LISTENER_RETIRED` (39004) | Reconnect, then retry |
-| `ER_SPRIG_ADMISSION_TIMEOUT` (39002), `ER_SPRIG_MEMORY_LIMIT` (39003), `ER_SPRIG_BACKEND_POOL_TIMEOUT` (39031) | With backoff; these mean the system is busy |
-| `ER_SPRIG_BACKEND_UNAVAILABLE` (39030), `ER_SPRIG_CLUSTER_UNAVAILABLE` (39100), `ER_SPRIG_CATALOG_UNAVAILABLE` (39070) | With backoff, for up to a minute while a failover finishes |
+| `ER_SPRIG_GATEWAY_DRAINING` (39000), `ER_SPRIG_LISTENER_RETIRED` (39004), `ER_SPRIG_SESSION_MOVED` (39502) | Reconnect, then retry |
+| `ER_SPRIG_ADMISSION_TIMEOUT` (39002), `ER_SPRIG_MEMORY_LIMIT` (39003) | With backoff; these mean the system is busy |
+| `ER_SPRIG_CATALOG_UNAVAILABLE` (39070) | With backoff, for up to a minute while a failover finishes |
 | `ER_SPRIG_DC_FENCED` (39501), `ER_SPRIG_RECOVERY_FENCED` (39530) | With backoff, once the tenant is re-routed |
 | `ER_SPRIG_ADMISSION_BACKOFF` (39531) | After the delay in the message |
 | `ER_SPRIG_LOGIN_RATE_LIMITED` (39300) | After the block ends; fix the failing logins first |
@@ -223,10 +223,7 @@ Never retry these blindly; their outcome is unknown, and a second attempt may ap
 
 | Error | What to do |
 |---|---|
-| `ER_SPRIG_OUTCOME_UNKNOWN` (39032) | The connection was lost during a commit or an autocommit write. Read back whether the change happened, then repeat it only if it didn't |
-| `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` (39441) | The same for a transaction across clusters; the connection is closed |
-| `ER_SPRIG_PARTIAL_COMMIT` (39442) | Some clusters committed; repair the rest from the message |
-| `ER_SPRIG_BACKEND_LOST` (39034) | Part of a result was sent; discard it and run the read again |
+| `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` (39441) | The leader stopped during a commit or an autocommit write, and the connection is closed. Read back whether the change happened, then repeat it only if it didn't |
 
 A retry loop for transactions, in Python:
 
@@ -252,7 +249,7 @@ def run_txn(conn, work, attempts=5):
 
 ## Negative error numbers
 
-Some drivers store the MySQL error number in a signed 16-bit integer. SprigDB's numbers are above 32767, so these drivers show them as negative: 39420 appears as -26116.
+Some drivers store the MySQL error number in a signed 16-bit integer. SprigDB's numbers are above 32767, so these drivers show them as negative: 39960 appears as -25576.
 
 To get the real number, add 65536:
 
@@ -260,8 +257,8 @@ To get the real number, add 65536:
 |---|---|---|
 | -26536 | 39000 | `ER_SPRIG_GATEWAY_DRAINING` |
 | -26236 | 39300 | `ER_SPRIG_LOGIN_RATE_LIMITED` |
-| -26116 | 39420 | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` |
 | -26035 | 39501 | `ER_SPRIG_DC_FENCED` |
+| -25576 | 39960 | `ER_SPRIG_NOT_ON_ENGINE` |
 | -25537 | 39999 | `ER_SPRIG_INTERNAL` |
 
 ```python

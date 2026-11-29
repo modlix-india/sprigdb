@@ -639,13 +639,13 @@ impl RaftConsensus {
         flush_store()?;
         let mut n = 0;
         for (g, applied) in floors {
-            // The driver trims only at the applied index (where it knows
-            // the configuration), so a capped unit waits for a later
-            // checkpoint.
-            if cap(UnitId(g)).is_some_and(|c| c < applied) {
-                continue;
-            }
-            if self.node.compact_durable(g, applied) {
+            // Up to what was applied before the flush, and no further than
+            // the unit's cap (an observer's floor, which under a steady
+            // load always trails the applied index a little: skipping a
+            // capped unit, as before, never trimmed it while writes went
+            // on).
+            let up_to = cap(UnitId(g)).map_or(applied, |c| c.min(applied));
+            if self.node.compact_durable(g, up_to) {
                 n += 1;
             }
         }
@@ -756,6 +756,10 @@ impl ReplicatedLog for RaftConsensus {
 
     fn first_index(&self, unit: UnitId) -> Option<u64> {
         self.node.log_first_index(unit.0)
+    }
+
+    fn bytes_appended(&self) -> u64 {
+        self.node.appended_bytes()
     }
 
     fn applied(&self) -> Vec<(UnitId, u64)> {

@@ -1624,7 +1624,55 @@ impl Cx<'_> {
                 _ => return Err(unsupported(&format!("{name} with these arguments"))),
             }
         }
+        // MariaDB's `VEC_DISTANCE(a, b)` is the distance of the vector
+        // index on its column argument; with none, the expression engine
+        // refuses it (4206).
+        if name == "VEC_DISTANCE"
+            && let Some(f) = self.vector_distance(&out, x)
+        {
+            return Ok(Expr::Func(f.to_owned(), out));
+        }
         Ok(Expr::Func(name, out))
+    }
+
+    /// The distance function of the vector index on the first argument of
+    /// `args` that is a column of a stored table of this block, read
+    /// directly or through a view or derived table that passes the column
+    /// on unchanged (MariaDB 11.8 resolves those too; a recursive common
+    /// table expression's column it doesn't, nor do we).
+    fn vector_distance(&self, args: &[Expr], x: &ExprCx<'_, '_>) -> Option<&'static str> {
+        args.iter().find_map(|a| {
+            let Expr::Column(c) = a else {
+                return None;
+            };
+            self.vector_of(x.scope.rels, c.slot, 0)
+        })
+    }
+
+    /// The distance function of the vector index behind slot `slot` of
+    /// the items `rels`.
+    fn vector_of(&self, rels: &[Rel], slot: usize, depth: usize) -> Option<&'static str> {
+        if depth > 32 {
+            return None;
+        }
+        let rel = rels
+            .iter()
+            .find(|r| slot >= r.base && slot < r.base + r.width)?;
+        match &rel.kind {
+            RelKind::Table(t) => {
+                let col = t.columns.get(slot - rel.base)?;
+                self.catalog.vector_distance(&t.schema, &t.name, &col.name)
+            }
+            RelKind::Derived(d) => {
+                let block = d.block.borrow();
+                let b = block.as_ref()?;
+                let Expr::Column(c) = &b.items.get(slot - rel.base)?.expr else {
+                    return None;
+                };
+                self.vector_of(&b.rels, c.slot, depth + 1)
+            }
+            RelKind::JsonTable(_) => None,
+        }
     }
 
     /// `JSON_VALUE(doc, path RETURNING type)`: MySQL's, with the type

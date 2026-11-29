@@ -2,8 +2,8 @@
 ┌ Views ─────────┐┌ sessions · not polled yet · r refresh ─────────────────────────────────────────┐
 │1 sessions      ││Id User       db   Command Time Info                                            │
 │2 fingerprints  ││41 acme.alice shop Query   3    SELECT SLEEP(30)                                │
-│3 clusters      ││42 acme.bob   shop Sleep   120                                                  │
-│4 shards        ││                                                                                │
+│3 nodes         ││42 acme.bob   shop Sleep   120                                                  │
+│4 units         ││                                                                                │
 │5 dcs           ││                                                                                │
 │6 messaging     ││                                                                                │
 │                ││                                                                                │

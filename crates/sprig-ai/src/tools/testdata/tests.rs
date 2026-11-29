@@ -481,3 +481,30 @@ mod turn {
         assert!(checked > 300, "{checked}");
     }
 }
+
+/// A unique integer column's sequence starts after the table's largest
+/// value: the checks name that start only when the call shares data;
+/// without sharing they say "after the current maximum", and the number
+/// is nowhere in them.
+#[test]
+fn a_sequence_start_is_withheld_without_sharing() {
+    let mut badge = col("badge_no", "int");
+    badge.unique = true;
+    badge.max_existing = Some(48_212);
+    let t = GenTable {
+        db: "hr".into(),
+        table: "employees".into(),
+        columns: vec![badge],
+        ..GenTable::default()
+    };
+    let g = generate(&t, 1, &[], 1, TODAY).unwrap();
+    let shared = g.summary_sharing(&t, 1, 100, true).to_string();
+    assert!(shared.contains("a sequence from 48213"), "{shared}");
+    let off = g.summary_sharing(&t, 1, 100, false).to_string();
+    assert!(!off.contains("48213") && !off.contains("48212"), "{off}");
+    assert!(
+        off.contains("a sequence after the current maximum"),
+        "{off}"
+    );
+    assert_eq!(g.summary(&t, 1, 100).to_string(), shared);
+}

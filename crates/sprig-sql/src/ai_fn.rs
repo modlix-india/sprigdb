@@ -701,6 +701,172 @@ impl Plan {
     }
 }
 
+/// A name a statement's text refers to: a table, view or routine
+/// candidate, for finding every database the statement reads.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NameRef {
+    /// The qualifier (`x` in `x.y`); `None` for a bare name.
+    pub db: Option<String>,
+    /// The name.
+    pub name: String,
+    /// Called: followed by `(`, or after `CALL`.
+    pub call: bool,
+}
+
+/// What a statement's text refers to ([`references`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct References {
+    /// Every name that qualifies another (`x` in `x.y`), as
+    /// [`Plan::qualifiers`].
+    pub qualifiers: Vec<String>,
+    /// Every bare and qualified name, keyword or not.
+    pub names: Vec<NameRef>,
+    /// The text prepares or executes statements (`PREPARE`, `EXECUTE`):
+    /// what those read isn't in the text.
+    pub dynamic: bool,
+}
+
+/// Distinct executable-comment versions [`references`] lexes at, at most;
+/// a text needing more is unresolved.
+pub const MAX_VERSION_THRESHOLDS: usize = 16;
+
+/// The names `text` refers to, under every way a session could lex it, so
+/// no setting hides a name inside what another lexing reads as a string or
+/// a comment:
+///
+/// - both personas, `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` on and off;
+/// - every version that decides which executable comments run: 0, the
+///   highest, `session_versions` (the versions the sessions report), and
+///   each version a `/*!NNNNN` or `/*M!NNNNNN` marker in the text names. A
+///   comment runs when its version is at most the session's, so between two
+///   of these the same comments run: these lexings are every way the text
+///   can split into comments and code.
+///
+/// `None` (unresolved: the caller takes data sharing as off) when no
+/// lexing reads it, when it names more than [`MAX_VERSION_THRESHOLDS`]
+/// versions, or when any lexing's running executable comment doesn't end
+/// at the first `*/` after its marker (a string, quoted name or comment in
+/// its body swallowed that `*/`, so the text splits differently at other
+/// versions in ways no list of versions is sure to cover). Every word is
+/// listed, keywords too: the caller keeps the ones naming something, so
+/// extra names only cost lookups.
+#[must_use]
+pub fn references(text: &[u8], session_versions: &[u32]) -> Option<References> {
+    use sprig_proto_mysql::packets::Persona;
+    let mut versions: Vec<u32> = vec![0, u32::MAX];
+    versions.extend_from_slice(session_versions);
+    let mut at = 0;
+    while let Some(i) = find_marker(&text[at..]) {
+        let start = at + i;
+        if let Some(m) = lex::versioned::ExecMarker::parse(&text[start..]) {
+            versions.extend(m.version);
+            at = start + m.len.max(3);
+        } else {
+            at = start + 3;
+        }
+    }
+    versions.sort_unstable();
+    versions.dedup();
+    if versions.len() > MAX_VERSION_THRESHOLDS {
+        return None;
+    }
+    let mut out = References::default();
+    let mut lexed = false;
+    for persona in [Persona::MySql84, Persona::MariaDb] {
+        for &version in &versions {
+            for (ansi, nbe) in [(false, false), (true, false), (false, true), (true, true)] {
+                let opts = LexOptions::for_persona(persona)
+                    .version(version)
+                    .ansi_quotes(ansi)
+                    .no_backslash_escapes(nbe);
+                let Ok(all) = lex::lex(text, &opts) else {
+                    continue;
+                };
+                if !exec_comments_close_plainly(text, &all) {
+                    return None;
+                }
+                lexed = true;
+                let tk = Toks {
+                    sql: text,
+                    t: all.into_iter().filter(|t| !t.kind.is_trivia()).collect(),
+                    depth: Vec::new(),
+                    parent: Vec::new(),
+                };
+                refs_of(&tk, &mut out);
+            }
+        }
+    }
+    if !lexed {
+        return None;
+    }
+    out.qualifiers.sort();
+    out.qualifiers.dedup();
+    out.names.sort();
+    out.names.dedup();
+    Some(out)
+}
+
+/// The next `/*!` or `/*M!` in `text`.
+fn find_marker(text: &[u8]) -> Option<usize> {
+    (0..text.len()).find(|&i| text[i..].starts_with(b"/*!") || text[i..].starts_with(b"/*M!"))
+}
+
+/// Whether every running executable comment in `toks` ends at the first
+/// `*/` after its marker, as it does when it doesn't run.
+fn exec_comments_close_plainly(text: &[u8], toks: &[Token]) -> bool {
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].kind == TokenKind::ExecOpen {
+            let body = toks[i].end as usize;
+            let Some(first) = text[body..].windows(2).position(|w| w == b"*/") else {
+                return false;
+            };
+            let Some(close) = toks[i + 1..]
+                .iter()
+                .position(|t| t.kind == TokenKind::ExecClose)
+                .map(|j| i + 1 + j)
+            else {
+                return false;
+            };
+            if toks[close].start as usize != body + first {
+                return false;
+            }
+            i = close;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn refs_of(tk: &Toks<'_>, out: &mut References) {
+    for i in 0..tk.t.len() {
+        if tk.is_word(i, "PREPARE") || tk.is_word(i, "EXECUTE") {
+            out.dynamic = true;
+        }
+        let Some(name) = tk.ident(i) else {
+            continue;
+        };
+        let after_dot = i > 0 && tk.punct(i - 1, b'.');
+        let called = |j: usize| tk.punct(j + 1, b'(') || (j > 0 && tk.is_word(j - 1, "CALL"));
+        if tk.punct(i + 1, b'.')
+            && !after_dot
+            && let Some(inner) = tk.ident(i + 2)
+        {
+            out.qualifiers.push(name.clone());
+            out.names.push(NameRef {
+                db: Some(name.clone()),
+                name: inner,
+                call: tk.punct(i + 3, b'(') || (i > 0 && tk.is_word(i - 1, "CALL")),
+            });
+        }
+        out.names.push(NameRef {
+            db: None,
+            name,
+            call: called(i),
+        });
+    }
+}
+
 /// A string as a SQL literal.
 #[must_use]
 pub fn string_literal(s: &str, no_backslash_escapes: bool) -> String {
@@ -879,5 +1045,107 @@ mod tests {
     fn literals() {
         assert_eq!(hex_literal(&[0, 0x80, 0x3f]), "X'00803F'");
         assert_eq!(string_literal("it's", false), "'it''s'");
+    }
+
+    /// Every name a statement refers to, qualified or not, and the calls;
+    /// a name no lexing could hide (a string under `ANSI_QUOTES`, an escape
+    /// under `NO_BACKSLASH_ESCAPES`) is still found.
+    #[test]
+    fn references_find_every_name() {
+        let r =
+            references(b"SELECT c.notes, f(id) FROM `crm`.customers c JOIN v USING (id)", &[]).unwrap();
+        assert!(r.qualifiers.contains(&"crm".to_owned()) && r.qualifiers.contains(&"c".to_owned()));
+        let has = |db: Option<&str>, name: &str, call: bool| {
+            r.names
+                .iter()
+                .any(|n| n.db.as_deref() == db && n.name == name && n.call == call)
+        };
+        assert!(has(Some("crm"), "customers", false));
+        assert!(has(None, "v", false));
+        assert!(has(None, "f", true));
+        assert!(!r.dynamic);
+        // `"crm".x` is a name under ANSI_QUOTES.
+        let r = references(br#"SELECT * FROM "crm".x"#, &[]).unwrap();
+        assert!(r.qualifiers.contains(&"crm".to_owned()), "{r:?}");
+        // With NO_BACKSLASH_ESCAPES, 'a\' ends at the second quote.
+        let r = references(br"SELECT 'a\', crm.t.x FROM crm.t -- '", &[]).unwrap();
+        assert!(r.qualifiers.contains(&"crm".to_owned()), "{r:?}");
+        let r =
+            references(b"BEGIN PREPARE s FROM @q; EXECUTE s; CALL shop.p(); CALL q; END", &[]).unwrap();
+        assert!(r.dynamic);
+        assert!(
+            r.names
+                .iter()
+                .any(|n| n.db.as_deref() == Some("shop") && n.name == "p" && n.call)
+        );
+        assert!(
+            r.names
+                .iter()
+                .any(|n| n.db.is_none() && n.name == "q" && n.call)
+        );
+    }
+    /// An executable comment's body is code at any version: the default
+    /// server version (`/*!80408`), no version (`/*!`), a bare `/*!0`,
+    /// MariaDB's `/*M!`, MySQL-only versions MariaDB skips, and one above
+    /// any real version.
+    #[test]
+    fn executable_comments_are_code_at_any_version() {
+        for sql in [
+            "SELECT c.notes FROM shop.orders o /*!80408 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*!80407 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*! JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*!0 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*M!100000 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*M!999999 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*!57000 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT c.notes FROM shop.orders o /*!999999 JOIN crm.customers c ON c.id = o.cid */",
+            "SELECT AI_SUMMARIZE(c.notes) FROM /*!80408 crm.customers c */",
+        ] {
+            let r = references(sql.as_bytes(), &[]).unwrap();
+            assert!(r.qualifiers.contains(&"crm".to_owned()), "{sql}: {r:?}");
+            assert!(
+                r.names
+                    .iter()
+                    .any(|n| n.db.as_deref() == Some("crm") && n.name == "customers"),
+                "{sql}"
+            );
+        }
+        // A plain comment and a hint are still not code.
+        let r = references(b"SELECT 1 FROM shop.t /* crm.x */ /*+ crm.y */", &[]).unwrap();
+        assert!(!r.qualifiers.contains(&"crm".to_owned()), "{r:?}");
+    }
+    /// A comment that doesn't run at the session's version ends at its
+    /// first `*/`, but at a version where it runs, a string, quoted name or
+    /// comment in its body can swallow that `*/` and hide what follows. The
+    /// lexings at every version in the text see `crm` (or give up); none
+    /// of these is decided without crm.
+    #[test]
+    fn a_body_that_swallows_the_close_never_hides_a_database() {
+        for q in ["' */", "\" */", "` */", "-- */\n", "# */\n"] {
+            for marker in ["/*!120000", "/*!80500", "/*M!120000", "/*!"] {
+                let sql = format!(
+                    "SELECT AI_SUMMARIZE(c.notes) FROM shop.orders o {marker} {q} JOIN crm.customers c ON c.id = o.cid /*{} */",
+                    q.trim_end().trim_end_matches("*/").trim()
+                );
+                match references(sql.as_bytes(), &[80408]) {
+                    None => {}
+                    Some(r) => assert!(r.qualifiers.contains(&"crm".to_owned()), "{sql}: {r:?}"),
+                }
+            }
+        }
+        // The review's statement is unresolved: its body hides the close.
+        let review = b"SELECT AI_SUMMARIZE(c.notes) FROM shop.orders o /*!120000 ' */ JOIN crm.customers c ON c.id=o.cid /*' */";
+        assert_eq!(references(review, &[80408, 110_803]), None);
+        // Nested markers: the inner comment ends the outer one's first */.
+        assert_eq!(
+            references(b"SELECT 1 FROM shop.t /*!80000 /*!90000 x */ JOIN crm.c */", &[]),
+            None
+        );
+        // More versions than the cap: unresolved.
+        let many: String = (0..20).map(|i| format!("/*!{} 1 */ ", 80000 + i)).collect();
+        assert_eq!(references(format!("SELECT {many}").as_bytes(), &[]), None);
+        // An ordinary comment that runs: fine.
+        let r = references(b"SELECT 1 FROM shop.t /*!80000 JOIN crm.c ON 1 */", &[80408]).unwrap();
+        assert!(r.qualifiers.contains(&"crm".to_owned()));
     }
 }

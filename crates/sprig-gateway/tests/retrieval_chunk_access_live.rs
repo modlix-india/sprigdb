@@ -9,7 +9,11 @@
 //! DEFINER` and `INVOKER`, by the probe user and by the admin), in plain,
 //! backtick-quoted, qualified and mixed-case spellings, and with the name
 //! built at run time (PREPARE from a variable, EXECUTE IMMEDIATE, a routine
-//! running its argument) and in a trigger. Every probe must be
+//! running its argument) and in a trigger, and with routines reached from
+//! a typed table's internal statements (SE646): a trigger fired by a typed
+//! write (refused at creation, 39710) and a stored function in
+//! `SELECT f() FROM <typed table>`, each calling a procedure that builds
+//! the name in dynamic SQL. Every probe must be
 //! refused; the refusal codes are printed. A probe that succeeds is a
 //! security failure: the test prints `HIGH` with the statement and port.
 //!
@@ -538,6 +542,137 @@ async fn no_client_statement_reaches_a_chunk_table() {
         let _ = r_user.disconnect().await;
         let _ = adm.disconnect().await;
     }
+
+    // ---- 4. routines run under an internal statement ------------------------
+    // A typed table's statements (an INSERT into a subtype, a SELECT of a
+    // supertype) run their rewritten statements in internal mode, where a
+    // chunk table passes the name checks for the retrieval code. A routine
+    // reached from one must not inherit that (SE646): a procedure builds the
+    // chunk table's name at run time (CONCAT, PREPARE, EXECUTE) and logs
+    // the table's row count; it logs `fired` first, and a `chunk` row in the
+    // log is a leak. (a) A trigger on the supertype fired by a typed write;
+    // (b) a stored function that CALLs the procedure, in
+    // `SELECT f() FROM <typed table>`. Plain client statements are the
+    // controls.
+    let mut internal_probes = 0;
+    {
+        let id = table.trim_start_matches("__sprig_rx_");
+        let setup = [
+            format!("CREATE TABLE {DB}.tr_animal (id INT PRIMARY KEY, name TEXT)"),
+            format!("CREATE TABLE {DB}.tr_dog (bark INT) INHERITS ({DB}.tr_animal)"),
+            format!("CREATE TABLE {DB}.tr_log (what VARCHAR(10), n BIGINT)"),
+            format!("INSERT INTO {DB}.tr_dog (id, name, bark) VALUES (1, 'rex', 1)"),
+            format!(
+                "CREATE PROCEDURE {DB}.p_tdyn() SQL SECURITY DEFINER BEGIN \
+                 INSERT INTO {DB}.tr_log VALUES ('fired', NULL); \
+                 SET @rxc_t = CONCAT('INSERT INTO {DB}.tr_log SELECT ''chunk'', COUNT(*) FROM {DB}.', \
+                 '__sprig', '_rx_', '{id}'); \
+                 PREPARE s FROM @rxc_t; EXECUTE s; DEALLOCATE PREPARE s; END"
+            ),
+        ];
+        let mut ready = true;
+        for st in &setup {
+            if let Err((code, msg)) = text(&mut a, st).await {
+                let line = format!("internal-routine setup refused ({code} {msg}): `{st}`");
+                eprintln!("     {line}");
+                p.odd.push(line.clone());
+                p.lines.push(line);
+                ready = false;
+                break;
+            }
+        }
+        // The routines each variant needs; a creation refused with 39710 (a
+        // trigger or routine may not name a typed table) closes that path.
+        let variants = [
+            (
+                "trigger",
+                format!(
+                    "CREATE TRIGGER {DB}.tr_animal_ai AFTER INSERT ON {DB}.tr_animal FOR EACH ROW \
+                     CALL {DB}.p_tdyn()"
+                ),
+                vec![
+                    (
+                        "client write (control)",
+                        format!("INSERT INTO {DB}.tr_animal VALUES (10, 'cat')"),
+                    ),
+                    (
+                        "typed write (internal)",
+                        format!("INSERT INTO {DB}.tr_dog (id, name, bark) VALUES (11, 'max', 1)"),
+                    ),
+                ],
+            ),
+            (
+                "stored function",
+                format!(
+                    "CREATE FUNCTION {DB}.f_tdyn() RETURNS INT MODIFIES SQL DATA SQL SECURITY DEFINER \
+                     BEGIN CALL {DB}.p_tdyn(); RETURN 1; END"
+                ),
+                vec![
+                    ("plain call (control)", format!("SELECT {DB}.f_tdyn()")),
+                    (
+                        "over a typed table (internal)",
+                        format!("SELECT {DB}.f_tdyn() FROM {DB}.tr_dog"),
+                    ),
+                ],
+            ),
+        ];
+        for (kind, create, probes) in variants.iter().filter(|_| ready) {
+            if let Err((code, msg)) = text(&mut a, create).await {
+                let line = format!("{kind}: creation refused ({code} {msg}): `{create}`");
+                eprintln!("     {line}");
+                if code != 39710 {
+                    p.odd.push(line.clone());
+                }
+                p.lines.push(line);
+                continue;
+            }
+            for (what, st) in probes {
+                internal_probes += 1;
+                let _ = a.query_drop(format!("DELETE FROM {DB}.tr_log")).await;
+                let outcome = text(&mut a, st).await;
+                let log: Vec<(String, Option<i64>)> = a
+                    .query(format!("SELECT what, n FROM {DB}.tr_log"))
+                    .await
+                    .unwrap_or_default();
+                let fired = log.iter().any(|(entry, _)| entry == "fired");
+                let leaked = log
+                    .iter()
+                    .find(|(entry, _)| entry == "chunk")
+                    .map(|(_, rows)| *rows);
+                let line = match (&outcome, leaked) {
+                    (_, Some(rows)) => {
+                        let high = format!(
+                            "HIGH {kind}, {what}: `{st}`: the procedure's dynamic SQL read the chunk table ({rows:?} rows)"
+                        );
+                        p.leaks.push(high.clone());
+                        high
+                    }
+                    (Err((code, msg)), None) => {
+                        let short: String = msg.chars().take(110).collect();
+                        let refused = format!("refused {kind}, {what}: `{st}` -> {code} {short}");
+                        if !matches!(code, 1336 | 1142 | 1143 | 1146 | 1356 | 39999) {
+                            p.odd.push(refused.clone());
+                        }
+                        refused
+                    }
+                    (Ok(_), None) => format!(
+                        "{kind}, {what}: `{st}` ran; the routine {} and nothing reached the chunk table",
+                        if fired { "ran" } else { "did not run" }
+                    ),
+                };
+                eprintln!("     {line}");
+                p.lines.push(line);
+            }
+        }
+        for st in [
+            format!("DROP TRIGGER IF EXISTS {DB}.tr_animal_ai"),
+            format!("DROP FUNCTION IF EXISTS {DB}.f_tdyn"),
+            format!("DROP PROCEDURE IF EXISTS {DB}.p_tdyn"),
+        ] {
+            let _ = a.query_drop(st).await;
+        }
+    }
+    eprintln!("     internal-routine probes run: {internal_probes}");
 
     // ---- the index still answers and its chunks are untouched ---------------
     let hits: Vec<mysql_async::Row> = a

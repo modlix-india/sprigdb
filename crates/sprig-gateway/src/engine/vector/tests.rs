@@ -1,0 +1,409 @@
+//! The apply-time vector index over a real engine: a build of the rows
+//! already there, changes followed from the log, filters, a restart that
+//! loads the saved graph and replays the log after it, a damaged file, and
+//! a rebuild without removed vectors. Answers are checked against an exact
+//! scan of the same rows.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use sprig_common::ids::{DbId, ObjectId};
+use sprig_engine::txn::TxnOptions;
+use sprig_engine::{EngineConfig, StoreKind};
+use sprig_exec::VectorIndexes as _;
+
+use super::*;
+use crate::engine::keys::Space;
+use crate::engine::row::{self, Datum};
+use crate::engine::table;
+
+const TENANT: u64 = 61_306_000_778;
+const DIMS: usize = 16;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "sprig-gw-vec-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap_or_else(|e| panic!("{e}"));
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(dir: &std::path::Path) -> sprig_engine::Engine {
+    let mut cfg = EngineConfig::new(dir);
+    cfg.store = StoreKind::Rocks;
+    cfg.checkpoint_interval = Duration::ZERO;
+    sprig_engine::Engine::open(cfg).unwrap_or_else(|e| panic!("{e}"))
+}
+
+const T: &str = "CREATE TABLE `chunks` (\n  `id` int(11) NOT NULL,\n  `cat` int(11) DEFAULT NULL,\n  `emb` varbinary(64) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+
+fn def() -> Arc<TableDef> {
+    table::parse(ObjectId(41), 3, DbId(1), T).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A vector per id, deterministic; `gen` changes it.
+fn vec_of(id: i64, generation: u64) -> Vec<f32> {
+    let mut x = (id as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(generation.wrapping_mul(0xD1B5_4A32_D192_ED03))
+        | 1;
+    (0..DIMS)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        })
+        .collect()
+}
+
+fn bytes_of(v: &[f32]) -> Bytes {
+    Bytes::from(v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+}
+
+async fn put(
+    eng: &sprig_engine::Engine,
+    def: &TableDef,
+    sp: &Space,
+    rows: &[(i64, i64, Option<Vec<f32>>)],
+) {
+    for part in rows.chunks(500) {
+        let mut tx = Tx::begin(eng, TxnOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+        for (id, cat, v) in part {
+            let r = vec![
+                Datum::Int(*id),
+                Datum::Int(*cat),
+                v.as_ref()
+                    .map_or(Datum::Null, |v| Datum::Bytes(bytes_of(v))),
+            ];
+            let k = keys::row_key(sp, def, &r[..1]).unwrap_or_else(|| panic!("key"));
+            let val = row::encode(def, sp, &r).unwrap_or_else(|e| panic!("{e}"));
+            tx.put(Bytes::from(k), val)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        tx.finish().await.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+async fn del(eng: &sprig_engine::Engine, def: &TableDef, sp: &Space, ids: &[i64]) {
+    let mut tx = Tx::begin(eng, TxnOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+    for id in ids {
+        let k = keys::row_key(sp, def, &[Datum::Int(*id)]).unwrap_or_else(|| panic!("key"));
+        tx.delete(Bytes::from(k))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    tx.finish().await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// What the table holds: id -> (cat, vector).
+type Model = std::collections::BTreeMap<i64, (i64, Option<Vec<f32>>)>;
+
+fn exact(model: &Model, q: &[f32], k: usize, keep: &dyn Fn(i64) -> bool) -> Vec<i64> {
+    let mut all: Vec<(f64, i64)> = model
+        .iter()
+        .filter(|(id, _)| keep(**id))
+        .filter_map(|(id, (_, v))| {
+            v.as_ref()
+                .map(|v| (sprig_vector::brute::distance(Metric::Euclidean, q, v), *id))
+        })
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    all.into_iter().take(k).map(|x| x.1).collect()
+}
+
+fn ids(n: &Nearest) -> Vec<i64> {
+    n.hits
+        .iter()
+        .map(|h| match h.row.first() {
+            Some(Datum::Int(i)) => *i,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn recall(got: &[i64], want: &[i64]) -> f64 {
+    if want.is_empty() {
+        return 1.0;
+    }
+    want.iter().filter(|x| got.contains(x)).count() as f64 / want.len() as f64
+}
+
+fn search(
+    m: &Arc<Manager>,
+    def: &TableDef,
+    sp: &Space,
+    q: &[f32],
+    k: usize,
+    keep: Option<RowKeep<'_>>,
+) -> Option<Nearest> {
+    // A graph still applying a burst of writes answers `None` (the caller
+    // scans) until it catches up: wait for that here.
+    for _ in 0..600 {
+        if let Some(n) = m
+            .nearest(TENANT, def, sp, 2, Metric::Euclidean, q, k, 64, keep)
+            .unwrap_or_else(|e| panic!("{e}"))
+        {
+            return Some(n);
+        }
+        m.index_of(TENANT, def, sp, 2, Metric::Euclidean)
+            .unwrap_or_else(|e| panic!("{e}"))?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn wait_ready(m: &Arc<Manager>, def: &TableDef, sp: &Space) -> Arc<VecIndex> {
+    let ix = m
+        .ensure_column(TENANT, def, sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    ix.handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    ix
+}
+
+fn check(m: &Arc<Manager>, def: &TableDef, sp: &Space, model: &Model, what: &str) {
+    let mut sum = 0.0;
+    let n = 20;
+    for i in 0..n {
+        let q = vec_of(10_000 + i, 7);
+        let got = search(m, def, sp, &q, 10, None).unwrap_or_else(|| panic!("{what}: not ready"));
+        let want = exact(model, &q, 10, &|_| true);
+        // Distances are exact: every hit's is the stored vector's.
+        for h in &got.hits {
+            let Some(Datum::Int(id)) = h.row.first() else {
+                panic!("row")
+            };
+            let v = model[id]
+                .1
+                .as_ref()
+                .unwrap_or_else(|| panic!("{what}: a row without a vector came back"));
+            let d = sprig_vector::brute::distance(Metric::Euclidean, &q, v);
+            assert!((d - h.distance).abs() < 1e-9, "{what}: distance");
+        }
+        sum += recall(&ids(&got), &want);
+    }
+    let r = sum / f64::from(n as u32);
+    assert!(r >= 0.95, "{what}: recall@10 {r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // one scenario: build, follow, filter, restart, damage, rebuild
+async fn builds_follows_recovers_and_rebuilds() {
+    let dir = TempDir::new();
+    let def = def();
+    let mut model = Model::new();
+    let rows = |lo: i64, hi: i64, generation: u64| -> Vec<(i64, i64, Option<Vec<f32>>)> {
+        (lo..hi)
+            .map(|id| (id, id % 10, Some(vec_of(id, generation))))
+            .collect()
+    };
+    let note = |model: &mut Model, rs: &[(i64, i64, Option<Vec<f32>>)]| {
+        for (id, c, v) in rs {
+            model.insert(*id, (*c, v.clone()));
+        }
+    };
+    {
+        let eng = open(&dir.0);
+        let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+        let sp = Space::plain(TENANT, 41, Vec::new(), false, &def);
+        // No index yet: the caller searches exactly.
+        assert!(search(&m, &def, &sp, &vec_of(1, 0), 10, None).is_none());
+        // Rows before the index: the build reads them.
+        let first = rows(0, 3_000, 0);
+        put(&eng, &def, &sp, &first).await;
+        note(&mut model, &first);
+        let ix = wait_ready(&m, &def, &sp);
+        assert_eq!(ix.sizes().0, 3_000);
+        check(&m, &def, &sp, &model, "after the build");
+        // Rows after: the log brings them; NULL vectors stay out.
+        let more = rows(3_000, 5_000, 0);
+        put(&eng, &def, &sp, &more).await;
+        note(&mut model, &more);
+        let nulls: Vec<(i64, i64, Option<Vec<f32>>)> =
+            (5_000..5_010).map(|i| (i, 1, None)).collect();
+        put(&eng, &def, &sp, &nulls).await;
+        note(&mut model, &nulls);
+        // Updates (new vectors) and deletes.
+        let changed = rows(0, 500, 1);
+        put(&eng, &def, &sp, &changed).await;
+        note(&mut model, &changed);
+        let gone: Vec<i64> = (500..800).collect();
+        del(&eng, &def, &sp, &gone).await;
+        for g in &gone {
+            model.remove(g);
+        }
+        check(&m, &def, &sp, &model, "following the log");
+        assert_eq!(ix.sizes().0, 5_000 - 300);
+        // A filter on the rows: only rows it keeps, still the nearest.
+        let q = vec_of(77_777, 3);
+        let keep = |_: &[u8], r: &[Datum]| matches!(r.get(1), Some(Datum::Int(c)) if *c == 3);
+        let got = search(&m, &def, &sp, &q, 10, Some(&keep)).unwrap_or_else(|| panic!("ready"));
+        let want = exact(&model, &q, 10, &|id| model[&id].0 == 3);
+        assert!(got.hits.iter().all(|h| keep(&h.key, &h.row)));
+        assert!(recall(&ids(&got), &want) >= 0.9, "{:?} {want:?}", ids(&got));
+        // The planner's call: primary keys, nearest first.
+        let sv = StmtVectors::new(
+            &m,
+            vec![StmtTable {
+                schema: "db".into(),
+                name: "chunks".into(),
+                tenant: TENANT,
+                def: Arc::clone(&def),
+                sp: sp.clone(),
+            }],
+        )
+        .unwrap_or_else(|| panic!("no searches"));
+        let spec = sprig_exec::VecSpec {
+            schema: "db".into(),
+            table: "chunks".into(),
+            column: "emb".into(),
+            metric: sprig_exec::VecMetric::Euclidean,
+        };
+        let hits = sv
+            .nearest(&spec, &q, 25, 64)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .unwrap_or_else(|| panic!("ready"));
+        assert_eq!(hits.keys.len(), 25);
+        let want = exact(&model, &q, 25, &|_| true);
+        let got: Vec<i64> = hits
+            .keys
+            .iter()
+            .map(|k| match k.first() {
+                Some(Datum::Int(i)) => *i,
+                o => panic!("{o:?}"),
+            })
+            .collect();
+        assert!(recall(&got, &want) >= 0.9);
+        let cos = sprig_exec::VecSpec {
+            metric: sprig_exec::VecMetric::Cosine,
+            ..spec.clone()
+        };
+        assert!(
+            sv.nearest(&cos, &q, 5, 64)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .is_none()
+        );
+        // The build saved the graph; the changes since are only in the log
+        // (the file is written once a minute): the floor stays at the file.
+        let floor = eng.log_floor_of(ix.def.unit(), &ix.def.floor_name());
+        assert!(
+            floor.is_some_and(|f| f < eng.last_applied_of(ix.def.unit())),
+            "{floor:?}"
+        );
+        m.shutdown();
+    }
+    // A restart: the graph loads from its file and the log replays after it.
+    {
+        let eng = open(&dir.0);
+        let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+        let sp = Space::plain(TENANT, 41, Vec::new(), false, &def);
+        let ix = m
+            .index_of(TENANT, &def, &sp, 2, Metric::Euclidean)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("the index didn't reopen"));
+        assert_eq!(ix.phase(), Phase::Ready);
+        let more = rows(6_000, 6_500, 0);
+        put(&eng, &def, &sp, &more).await;
+        note(&mut model, &more);
+        check(&m, &def, &sp, &model, "after a restart");
+        assert_eq!(ix.sizes().0, 5_000 - 300 + 500);
+        // Removing past a fifth of the graph: rebuilt without them.
+        let gone: Vec<i64> = (0..2_000).collect();
+        del(&eng, &def, &sp, &gone).await;
+        for g in &gone {
+            model.remove(g);
+        }
+        check(&m, &def, &sp, &model, "after many removals");
+        let mut rebuilt = false;
+        for _ in 0..100 {
+            put(&eng, &def, &sp, &[(9_999, 1, Some(vec_of(9_999, 0)))]).await;
+            check(
+                &m,
+                &def,
+                &sp,
+                &{
+                    let mut x = model.clone();
+                    x.insert(9_999, (1, Some(vec_of(9_999, 0))));
+                    x
+                },
+                "during a rebuild",
+            );
+            let clean = ix.kind.read_graph().as_ref().is_some_and(|g| g.dead() == 0);
+            if clean {
+                rebuilt = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        model.insert(9_999, (1, Some(vec_of(9_999, 0))));
+        assert!(rebuilt, "no rebuild");
+        check(&m, &def, &sp, &model, "after the rebuild");
+        m.shutdown();
+    }
+    // A damaged file: the index is built again from the rows.
+    {
+        let file = on_disk(&dir.0.join(ROOT))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no index on disk"))
+            .1
+            .join("graph.bin");
+        let mut b = std::fs::read(&file).unwrap_or_else(|e| panic!("{e}"));
+        let at = b.len() / 3;
+        b[at] ^= 0x10;
+        std::fs::write(&file, &b).unwrap_or_else(|e| panic!("{e}"));
+        let eng = open(&dir.0);
+        let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+        let sp = Space::plain(TENANT, 41, Vec::new(), false, &def);
+        assert!(
+            m.index_of(TENANT, &def, &sp, 2, Metric::Euclidean)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .is_none()
+        );
+        wait_ready(&m, &def, &sp);
+        check(&m, &def, &sp, &model, "rebuilt after damage");
+        // The table goes: the index and its files go.
+        m.retain_tables(TENANT, &|_| false);
+        assert!(on_disk(&dir.0.join(ROOT)).is_empty());
+        m.shutdown();
+    }
+}
+
+#[test]
+fn stored_vectors_decode_only_when_they_are_vectors() {
+    assert_eq!(
+        floats_of(&Datum::Bytes(bytes_of(&[1.0, -2.5]))),
+        Some(vec![1.0, -2.5])
+    );
+    assert_eq!(floats_of(&Datum::Bytes(Bytes::from_static(b"abc"))), None);
+    assert_eq!(floats_of(&Datum::Bytes(Bytes::new())), None);
+    assert_eq!(floats_of(&Datum::Null), None);
+    assert_eq!(floats_of(&Datum::Bytes(bytes_of(&[f32::NAN]))), None);
+}

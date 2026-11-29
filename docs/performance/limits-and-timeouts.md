@@ -15,15 +15,7 @@ Errors marked **retry: yes** are transient: back off and try again. The full lis
 
 ### In SQL sessions
 
-Set a timeout per session, or per statement, with the variables your client already knows. On the MySQL listener (3306), MySQL's names work and the gateway translates them to MariaDB's:
-
-| You send (3306) | MariaDB runs |
-|---|---|
-| `SET SESSION max_execution_time = 5000` | `max_statement_time = 5` (seconds) |
-| `SELECT /*+ MAX_EXECUTION_TIME(5000) */ ...` | `SET STATEMENT max_statement_time = 5 FOR SELECT ...` |
-| `/*+ SET_VAR(v = x) */` after the first word | `SET STATEMENT v = x FOR ...` |
-
-On the MariaDB listener (3307), use `max_statement_time` (in seconds) directly, as on MariaDB.
+Set a timeout per session, or per statement, with the variables your client already knows. On the MySQL listener (3306), use MySQL's `max_execution_time` (milliseconds; `SET SESSION max_execution_time = 5000`, or `SELECT /*+ MAX_EXECUTION_TIME(5000) */ ...`). On the MariaDB listener (3307), use `max_statement_time` (seconds) as on MariaDB.
 
 ```sql test
 SET SESSION max_execution_time = 5000;
@@ -33,9 +25,7 @@ SET SESSION max_execution_time = 0;
 
 A statement that runs out of time fails with error 3024 (`HY000`, "Query execution was interrupted, maximum statement execution time exceeded") on 3306, and MariaDB's 1969 on 3307.
 
-One difference from MySQL: MySQL's `max_execution_time` limits only `SELECT`, but MariaDB's `max_statement_time` limits every statement, so a session that sets it also bounds its writes.
-
-The session's timeout survives connection pooling: the gateway replays session variables on whichever backend connection runs the next statement.
+As on each server, MySQL's `max_execution_time` limits only `SELECT`, and MariaDB's `max_statement_time` limits every statement. The gateway keeps the session's variables itself.
 
 ### Over the REST API
 
@@ -90,9 +80,9 @@ A tenant session's `@@max_connections` reports the tenant's limit, so drivers th
 
 With several gateways, each limit applies on each gateway. A tenant behind four gateways may hold up to four times `limits.tenant_connections` sessions.
 
-### Backend connections
+### Backend connections (MariaDB layout)
 
-Gateways pool connections to MariaDB, so thousands of client sessions share far fewer backend connections. A statement that can't get a backend connection within `backend.acquire_timeout_ms` (2000) fails with `ER_SPRIG_BACKEND_POOL_TIMEOUT` (39031), retry: yes.
+In SprigDB's earlier MariaDB-based layout, gateways pool connections to MariaDB, so thousands of client sessions share far fewer backend connections. A statement that can't get a backend connection within `backend.acquire_timeout_ms` (2000) fails with `ER_SPRIG_BACKEND_POOL_TIMEOUT` (39031), retry: yes.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -127,9 +117,9 @@ What a gateway buffers (results it merges across shards, HTTP results it holds) 
 | A tenant on one gateway | `limits.tenant_memory_mb` | 1024 |
 | A user on one gateway | A quarter of the tenant's | 256 |
 
-One statement's merging is also limited by `router.max_statement_memory_mb` (256), which fails with `ER_SPRIG_ROUTER_MEMORY_LIMIT` (39422). A gathered read that copies more than `router.gather.max_rows` (100,000) rows fails with `ER_SPRIG_PLAN_LIMIT_EXCEEDED` (39421) when no analytic read can take it over. See [Query plans](query-plans.md#limits-on-one-statement).
+In the earlier MariaDB layout, one statement's merging across shards is also limited by `router.max_statement_memory_mb` (256), which fails with `ER_SPRIG_ROUTER_MEMORY_LIMIT` (39422). A gathered read that copies more than `router.gather.max_rows` (100,000) rows fails with `ER_SPRIG_PLAN_LIMIT_EXCEEDED` (39421) when no analytic read can take it over. See [Query plans](query-plans.md#limits-on-one-statement).
 
-The MySQL wire relay is bounded by `gateway.relay_buffer_kb` (256 KB) per session: when a client reads slowly, the gateway stops reading from MariaDB rather than buffering the result.
+In the earlier layout, the MySQL wire relay is bounded by `gateway.relay_buffer_kb` (256 KB) per session: when a client reads slowly, the gateway stops reading from MariaDB rather than buffering the result.
 
 ### Packet and request sizes
 

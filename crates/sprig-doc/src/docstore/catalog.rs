@@ -392,6 +392,10 @@ pub struct CollMeta {
     /// The default collation (`create`'s `collation`): reads and writes
     /// that name none use it, and new indexes that name none get it.
     pub collation: Option<Collation>,
+    /// Atlas's search indexes (type `vectorSearch`).
+    pub search_indexes: Vec<super::vector::SearchIndexMeta>,
+    /// The next search index slot.
+    pub next_search: u16,
 }
 
 impl CollMeta {
@@ -423,6 +427,8 @@ impl CollMeta {
             next_index: 1,
             validator,
             collation,
+            search_indexes: Vec::new(),
+            next_search: 1,
         }
     }
 
@@ -476,7 +482,7 @@ impl CollMeta {
     /// The record stored in the catalog.
     #[must_use]
     pub fn to_record(&self) -> Document {
-        doc! {
+        let mut r = doc! {
             "n": i64::from(self.n),
             "uuid": self.uuid_bson(),
             "options": self.options.clone(),
@@ -488,7 +494,20 @@ impl CollMeta {
                 }
                 Bson::Document(d)
             }).collect::<Vec<_>>(),
+        };
+        // Only when there are any: records of collections without them
+        // stay as they were.
+        if !self.search_indexes.is_empty() || self.next_search > 1 {
+            r.insert(
+                "search_indexes",
+                self.search_indexes
+                    .iter()
+                    .map(|i| Bson::Document(i.to_record()))
+                    .collect::<Vec<_>>(),
+            );
+            r.insert("next_search", i32::from(self.next_search));
         }
+        r
     }
 
     /// From a stored record.
@@ -521,6 +540,18 @@ impl CollMeta {
             .ok()
             .and_then(|v| filter::parse(v).ok());
         let collation = default_collation(&options);
+        let mut search_indexes = Vec::new();
+        if let Ok(a) = r.get_array("search_indexes") {
+            for i in a {
+                search_indexes.push(super::vector::SearchIndexMeta::from_record(
+                    i.as_document().ok_or_else(damaged)?,
+                )?);
+            }
+        }
+        let next_search = match r.get_i32("next_search") {
+            Ok(n) => u16::try_from(n).map_err(|_| damaged())?,
+            Err(_) => 1,
+        };
         Ok(Self {
             db: db.to_owned(),
             name: name.to_owned(),
@@ -531,6 +562,8 @@ impl CollMeta {
             next_index,
             validator,
             collation,
+            search_indexes,
+            next_search,
         })
     }
 

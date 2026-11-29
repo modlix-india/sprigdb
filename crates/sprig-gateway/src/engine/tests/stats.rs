@@ -207,8 +207,16 @@ async fn row_writes_are_counted_per_table() {
     run(&e, &f, "DELETE FROM other WHERE id = 3", &[])
         .await
         .unwrap();
-    let after = stats::counters(TENANT.0, 902);
-    // Three inserts, one update, one delete; two rows more.
+    // Counted where the commits apply: three inserts, one update, one
+    // delete; two rows more.
+    let mut after = stats::counters(TENANT.0, 902);
+    for _ in 0..200 {
+        if after.0 - before.0 >= 5 && after.1 - before.1 == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        after = stats::counters(TENANT.0, 902);
+    }
     assert!(after.0 - before.0 >= 5, "{before:?} {after:?}");
     assert_eq!(after.1 - before.1, 2);
 }

@@ -7,7 +7,9 @@ sidebar:
 
 # Data centres
 
-A data centre (DC) is a site with its own gateways, controllers, workers, MariaDB clusters and etcd. Every tenant has one **home DC**, where its data is written. SprigDB measures the latency between DCs, places new tenants in the least busy DC their residency allows, moves tenants towards their traffic, and fails tenants over to another DC when theirs is lost.
+A data centre (DC) is a site with its own storage-engine nodes (gateways), controllers, workers and etcd. Every tenant has one **home DC**, where its data is written. SprigDB measures the latency between DCs and places new tenants in a DC their residency allows.
+
+On the storage engine, a tenant's data stays in its home DC: moving tenants between DCs, standbys and DC failover are built only for SprigDB's earlier MariaDB-based layout, and the sections on them below describe that layout.
 
 This page covers the two etcd tiers, registering and draining DCs, tenant homes, moving tenants between DCs, and latency.
 
@@ -15,14 +17,14 @@ This page covers the two etcd tiers, registering and draining DCs, tenant homes,
 
 | Tier | Holds | Where it runs |
 |---|---|---|
-| **DC tier**, one etcd per DC | That DC's clusters, shard maps, leases, jobs and DC-scope settings | Three or five members inside the DC |
+| **DC tier**, one etcd per DC | That DC's node records and unit descriptors (and, in the earlier layout, its MariaDB clusters and shard maps), leases, jobs and DC-scope settings | Three or five members inside the DC |
 | **Global tier**, one etcd for the deployment | The tenant directory (each tenant's home), DC records, global settings, operators, the latency matrix, DC failover records | One voting member in each of three or more sites |
 
 A process finds both through `[meta] dc_seeds` and `[meta] global_seeds` in `sprigdb.toml` (see [Configuration](configuration.md)). Inside a DC, everything keeps working while the global tier is unreachable, except what changes the directory: creating tenants, moving them, and DC failover.
 
-**Single-etcd mode.** With `global_seeds` empty (or equal to `dc_seeds`), one etcd serves both tiers. Use it for one DC and for development. Automatic standbys need single-etcd mode; deployments with separate tiers use replica-cluster standbys instead (see [Failover](failover.md#standbys)).
+**Single-etcd mode.** With `global_seeds` empty (or equal to `dc_seeds`), one etcd serves both tiers. Use it for one DC and for development. Automatic standbys need single-etcd mode; deployments with separate tiers use replica-cluster standbys instead (see [Failover](failover.md#standbys-mariadb-layout)).
 
-Each DC has one **DC leader**, a controller elected through its DC tier, which runs that DC's loops: probes, the balancer, failover, moves. The deployment has one **global leader**, elected through the global tier among controllers with `[controller] global_candidate = true`, which activates DCs and decides DC failovers.
+Each DC has one **DC leader**, a controller elected through its DC tier, which runs that DC's loops: tenant creation and placement, node health, the balancer, jobs. The deployment has one **global leader**, elected through the global tier among controllers with `[controller] global_candidate = true`, which activates DCs and decides DC failovers.
 
 etcd access can be restricted per role with `deploy/etcd/roles.sh`, which creates one etcd user per SprigDB role, named after the role's certificate common name and limited to its key prefixes:
 
@@ -119,7 +121,7 @@ sprigctl tenant move acme --to fra1 --wait
 sprigctl dc undrain ams1      # changed your mind: active again
 ```
 
-A draining DC keeps serving its tenants. Automatic placement no longer chooses it, so move its tenants out. The global leader retires the DC once no tenant is homed in it.
+A draining DC keeps serving its tenants. Automatic placement no longer chooses it. In the earlier MariaDB layout you then move its tenants out, and the global leader retires the DC once no tenant is homed in it; tenants on the storage engine can't move to another DC yet.
 
 ## Tenant homes
 
@@ -129,11 +131,13 @@ When you create a tenant without `--cluster`, SprigDB homes it in the **least bu
 score(dc) = 0.4 × storage_spare + 0.4 × cpu_spare + 0.2 × connections_spare
 ```
 
-with the weights from `placement.least_busy_weights`. Only DCs that have been `active` for `recovery.stability_minutes` (60) count, unless none has, as in a new deployment. If no allowed DC has a placeable cluster, creation fails with 39525 `ER_SPRIG_NO_DC_CAPACITY`. With `--cluster`, the tenant is homed in the DC of the controller you called, on that cluster.
+with the weights from `placement.least_busy_weights`. Only DCs that have been `active` for `recovery.stability_minutes` (60) count, unless none has, as in a new deployment. The score counts MariaDB clusters only. When no allowed DC has a placeable cluster, the tenant is homed in the DC of the controller you called if its residency allows that DC, and creation fails with 39525 `ER_SPRIG_NO_DC_CAPACITY` if not. With `--cluster`, the tenant is homed in the DC of the controller you called, on that cluster.
+
+**Not built yet on the storage engine:** least-busy homing across DCs whose nodes run only the engine. On an engine-only deployment no DC has a placeable cluster, so a new tenant is homed in the DC of the controller you call (`--dc` names another).
 
 A child tenant's residency lies within its parent's, so its home must be one of the parent's allowed DCs. Within that, a child can live in another DC than its parent: `sprigctl tenant create c --under p --cluster <a cluster of that DC>` creates it there directly. See [Residency](../security/residency.md).
 
-## Move a tenant to another DC
+## Move a tenant to another DC (MariaDB layout)
 
 ```sh
 sprigctl --dry-run tenant move acme --to ams1     # check and show the plan
@@ -174,7 +178,7 @@ sprigctl tenant unpin acme
 
 A pinned tenant stays on its cluster and in its DC. The balancer and automatic DC moves leave it alone, and drains and residency changes report it as blocked. `--cluster` pins it to another cluster of the same DC.
 
-## Automatic moves towards traffic
+## Automatic moves towards traffic (MariaDB layout)
 
 Gateways report every tenant's reads and writes per client DC to the tenant's home DC every `routing.traffic_report_seconds` (10). A gateway knows a client's DC only when the client names it: the connection attribute or `SET @sprig_dc` on MySQL and MariaDB, the `Sprig-DC` header on REST and `sprig-dc` metadata on gRPC, an `appName` ending in `~fra1` on MongoDB, or a `CLIENT SETNAME` name ending in `~fra1` on Redis. Traffic without a hint, or with an unregistered DC, is reported without a client DC. See [Naming the client's DC](../concepts/clusters-and-data-centres.md#naming-the-clients-dc). The home DC's leader then decides, every `migration.evaluate_seconds` (60):
 

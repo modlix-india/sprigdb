@@ -38,7 +38,6 @@ Bolt-specific settings:
 | `bolt.recv_timeout_seconds` | int | `120` | Receive-timeout hint sent to drivers; idle connections close after twice this |
 | `bolt.default_graph` | text | `neo4j` | Graph of requests that name no database |
 | `bolt.logical_database` | text | `graph` | Database of graphs named without a database |
-| `bolt.isolation` | text | `read_committed` | `read_committed` or `repeatable_read` |
 | `bolt.max_buffered_result_mb` | int | `64` | Size of a result that can't stream; more fails with 39918 |
 
 ## Connect
@@ -136,27 +135,26 @@ The login runs the same checks as on the other protocols: account locks, expired
 | `ROUTE` | yes | One address for routing, reads and writes; see below |
 | `TELEMETRY` | accepted | Ignored |
 | Bookmarks | yes | Causal consistency across sessions and gateways |
-| Access mode `READ` | yes | Reads may go to a replica that has caught up with your bookmarks |
+| Access mode `READ` | yes | With a routing table, read transactions may go to a node holding a copy that has caught up with your bookmarks |
 | Notifications and GQL statuses in summaries | yes | |
 | Message size | 16 MiB | Largest message accepted |
 
 ### Routing
 
-The `neo4j://` and `neo4j+s://` schemes ask for a routing table. Every SprigDB gateway can serve every request, so the answer lists one address for routers, readers and writers: `bolt.advertise_address`, or the address the driver connected to. Put the gateways behind a load balancer and give drivers its address. The table lives for `bolt.routing_ttl_seconds`.
+The `neo4j://` and `neo4j+s://` schemes ask for a routing table. Any gateway accepts the connection and passes it to the node that leads the tenant's data. Where the tenant's data is replicated and the nodes advertise their own Bolt addresses, the table names that node as the writer and the nodes holding the other copies as readers; otherwise it lists one address for routers, readers and writers: `bolt.advertise_address`, or the address the driver connected to. The table lives for `bolt.routing_ttl_seconds`.
 
 ### Bookmarks and replica reads
 
-After a transaction that wrote, SprigDB returns a signed bookmark (starting `SB1:`) that records the commit's position in replication. Pass it to a later session, on any gateway, and that session sees the write. Drivers do this for you within a driver instance.
+After a transaction that wrote, SprigDB returns a bookmark that carries the commit's timestamp. Pass it to a later session, on any gateway, and that session sees the write. Drivers do this for you within a driver instance.
 
-A read in `READ` access mode goes to a replica only after the replica has applied the session's bookmarks, waiting up to `reads.gtid_wait_timeout_ms`; otherwise it runs on the writer. Writes, and reads in `WRITE` mode, always use the writer. A bookmark that is malformed or belongs to another tenant fails with 39917 `Neo.ClientError.Transaction.InvalidBookmark`.
+A read transaction sent to a reader reads that node's copy, at most `reads.nearest_max_lag_ms` old and never older than the session's bookmarks. A write transaction sent to a node that doesn't lead the tenant's data gets `Neo.ClientError.Cluster.NotALeader`, and the driver refreshes its routing table. A bookmark that is malformed or belongs to another tenant fails with 39917 `Neo.ClientError.Transaction.InvalidBookmark`.
 
 ### Transactions
 
-- An auto-commit `RUN` is one MariaDB transaction. An explicit transaction holds its connections until `COMMIT` or `ROLLBACK`.
-- Transactions run at `READ COMMITTED` by default, Neo4j's level; `bolt.isolation` can make it `REPEATABLE READ`.
-- A transaction that writes to several clusters commits with two-phase commit.
+- An auto-commit `RUN` is one transaction of SprigDB's storage engine.
+- Transactions run at `READ COMMITTED`, Neo4j's level. No setting changes it yet.
 - Deleting a node that still has relationships fails at commit with 39906. Use `DETACH DELETE`.
-- If a shard moves during an explicit transaction, it fails with a transient error (`Neo.TransientError.General.DatabaseUnavailable`), which drivers retry in managed transactions.
+- If the node stops leading the tenant's data during an explicit transaction, the transaction fails with a transient error, which drivers retry in managed transactions.
 
 ### Results
 
@@ -214,9 +212,9 @@ Each error carries a Neo4j status code, so drivers classify and retry as they wo
 | `Neo.ClientError.Transaction.InvalidBookmark` | 39917 | A malformed or foreign bookmark |
 | `Neo.ClientError.Statement.SprigBoltResultBufferLimit` | 39918 | A result larger than `bolt.max_buffered_result_mb` that can't stream |
 | `Neo.ClientError.Request.Invalid` | 39914 | A Bolt protocol error |
-| `Neo.TransientError.Transaction.DeadlockDetected` | MariaDB 1213 or 1205 | A deadlock or lock wait timeout; retry |
-| `Neo.TransientError.Transaction.Terminated` | MariaDB 1317 | The statement was killed |
-| `Neo.TransientError.General.DatabaseUnavailable` | 39000, 39424 and others | The gateway is draining or a shard moved; retry |
+| `Neo.TransientError.Transaction.DeadlockDetected` | 1213 or 1205 | A deadlock or lock wait timeout; retry |
+| `Neo.TransientError.Transaction.Terminated` | 1317 | The statement was killed |
+| `Neo.TransientError.General.DatabaseUnavailable` | 39000 and others | The gateway is draining, or another node now leads the tenant's data; retry |
 
 A driver that offers only Bolt 4 or earlier gets no common version: SprigDB answers `00 00 00 00` and closes the connection, and the driver reports that the server doesn't support its protocol versions.
 

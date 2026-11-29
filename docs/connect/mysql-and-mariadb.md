@@ -21,7 +21,7 @@ SprigDB speaks the MySQL client protocol on two ports. Port 3306 behaves as MySQ
 | `COM_STMT_BULK_EXECUTE` and extended metadata | no | yes |
 | SQL dialect and error numbers | MySQL 8.4's | MariaDB's |
 
-Both personas store data in MariaDB. On 3306 SprigDB translates MySQL 8.4 syntax and answers in MySQL's words, for example `ONLY_FULL_GROUP_BY` semantics, `information_schema` columns that MySQL tools read, and MySQL error numbers such as 3118 where MariaDB would send 4151. See [SQL overview](../sql/overview.md) for the statement-level differences.
+Both personas read and write the same data in SprigDB's own storage engine; the persona decides only how statements are parsed and how answers look. On 3306 SprigDB answers in MySQL 8.4's words, for example `ONLY_FULL_GROUP_BY` semantics, `information_schema` columns that MySQL tools read, and MySQL error numbers such as 3118 where MariaDB would send 4151. See [SQL overview](../sql/overview.md) for the statement-level differences.
 
 ## Enable the listeners
 
@@ -157,7 +157,7 @@ Clients that don't support MySQL 4.1 authentication get 1251.
 | `COM_QUERY` | yes | Text protocol, multi-statements when the client asks for them |
 | `COM_STMT_PREPARE`, `EXECUTE`, `CLOSE`, `RESET` | yes | Server-side prepared statements |
 | `COM_STMT_SEND_LONG_DATA` | yes | Buffered up to `gateway.long_data_max_bytes` (64 MiB) per statement; more fails with 39011 |
-| `COM_STMT_FETCH` | yes | Server-side cursors; an open cursor holds its backend connection |
+| `COM_STMT_FETCH` | not verified on the engine | Server-side cursors. The gateway relays fetches to a MariaDB backend; on storage-engine tables cursors haven't been verified yet |
 | `COM_STMT_BULK_EXECUTE` | 3307 only | MariaDB's array binding |
 | `COM_INIT_DB` | yes | As `USE` |
 | `COM_PING` | yes | Answered by the gateway |
@@ -175,17 +175,18 @@ Clients that don't support MySQL 4.1 authentication get 1251.
 
 | Feature | Support | Notes |
 |---|---|---|
-| Prepared statements | yes | Up to `gateway.max_prepared_per_session` (1024) per session; they survive moves to other backend connections and are prepared again where needed |
-| `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE`, `DEALLOCATE PREPARE` | yes | SQL-level prepared statements. Once the tenant has a sharded table, the gateway holds them and plans each execution afresh; errors come at `PREPARE`, and an unknown name fails with 1243. Before that they go to MariaDB, and the session keeps one backend connection. See [SQL-level prepared statements](../sql/overview.md#sql-level-prepared-statements) |
+| Prepared statements | yes | Up to `gateway.max_prepared_per_session` (1024) per session; the gateway plans them itself |
+| `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE`, `DEALLOCATE PREPARE` | yes | SQL-level prepared statements, held by the gateway; an unknown name fails with 1243. See [SQL-level prepared statements](../sql/overview.md#sql-level-prepared-statements) |
 | Multi-statements | yes | Needs `CLIENT_MULTI_STATEMENTS` or `COM_SET_OPTION`. Without it, two statements in one query fail with 1064. An error stops the remaining statements |
 | Multiple result sets, stored procedures with `CALL` | yes | |
 | `LOAD DATA LOCAL INFILE` | yes | Needs the client's local-files option and `sql.local_infile` (default `true`). Otherwise 3948 on 3306, 4166 on 3307. Into a sharded table the rows become routed inserts |
-| Transactions: `BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `SET TRANSACTION` | yes | A transaction that touches several clusters commits with two-phase commit. See [SQL overview](../sql/overview.md) |
-| `XA` from the client | yes | The session keeps its backend connection until the branch ends |
-| Temporary tables, `LOCK TABLES`, `GET_LOCK()`, `HANDLER` | yes | The session keeps its backend connection while they exist |
+| Transactions: `BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `SET TRANSACTION` | yes | The four isolation levels, with InnoDB-style row and gap locks. See [SQL overview](../sql/overview.md) |
+| `XA` from the client | yes | A branch's data must belong to one tenant's unit |
+| Temporary tables, `GET_LOCK()` | yes | Kept by the session on its gateway |
+| `LOCK TABLES` | no | Fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; use a transaction (`START TRANSACTION`, or `mysqldump --single-transaction`) |
 | `SET NAMES`, character sets and collations | yes | |
 | `USE` | yes | |
-| `KILL [CONNECTION \| QUERY] id` | yes | Ids are the gateway's connection ids. You can kill your own user's sessions, and with `CONNECTION_ADMIN` any session of your tenant; another user's session otherwise fails with 1095. A killed statement returns 1317. A `COMMIT` of a transaction across shards that is killed still finishes, and answers its outcome: OK, or 39443 when it rolled back; 1317 only when the outcome is still unknown after `txn.commit_resolve_timeout_ms` |
+| `KILL [CONNECTION \| QUERY] id` | yes | Ids are the gateway's connection ids. You can kill your own user's sessions, and with `CONNECTION_ADMIN` any session of your tenant; another user's session otherwise fails with 1095. A killed statement returns 1317. |
 | `SHOW [FULL] PROCESSLIST` | yes | Your own user's sessions on this gateway |
 | Compression | yes | zlib on both; zstd on 3306 |
 | Query attributes | 3306 | |
@@ -195,7 +196,7 @@ Clients that don't support MySQL 4.1 authentication get 1251.
 
 ### Session variables
 
-These session variables are tracked and applied to whichever backend connection runs your next statement, so they behave as on a single server:
+The gateway keeps these session variables itself, so they behave as on a single server:
 
 ```text
 autocommit, sql_mode, time_zone, character_set_client, character_set_connection,
@@ -211,11 +212,11 @@ innodb_snapshot_isolation
 
 User variables (`SET @v = ...`) and `LAST_INSERT_ID()` follow the session too.
 
-The gateway owns `wait_timeout`, `interactive_timeout`, `net_read_timeout`, `net_write_timeout` and the `session_track_*` variables. You may set them, and `SELECT` shows your value, but they don't change the backend. `@@version`, `@@version_comment`, `@@protocol_version`, `@@max_allowed_packet` and `@@hostname` come from the persona.
+The gateway owns `wait_timeout`, `interactive_timeout`, `net_read_timeout`, `net_write_timeout` and the `session_track_*` variables. You may set them, and `SELECT` shows your value. `@@version`, `@@version_comment`, `@@protocol_version`, `@@max_allowed_packet` and `@@hostname` come from the persona.
 
-`SET GLOBAL` doesn't change MariaDB. With `SYSTEM_VARIABLES_ADMIN`, `SET GLOBAL` of `sql_mode`, `time_zone`, `transaction_isolation`, `max_execution_time` (3306) or `wait_timeout` sets the tenant's default for new sessions; any other variable fails with 1227. See [SET GLOBAL sets the tenant's defaults](../sql/overview.md#set-global-sets-the-tenants-defaults).
+`SET GLOBAL` never changes the server for other tenants. With `SYSTEM_VARIABLES_ADMIN`, `SET GLOBAL` of `sql_mode`, `time_zone`, `transaction_isolation`, `max_execution_time` (3306) or `wait_timeout` sets the tenant's default for new sessions; any other variable fails with 1227. See [SET GLOBAL sets the tenant's defaults](../sql/overview.md#set-global-sets-the-tenants-defaults).
 
-Setting any other session variable works, but the session then keeps one backend connection until it ends. That is correct, but it uses more backend connections. On 3306, `innodb_snapshot_isolation` starts `OFF`, so a `REPEATABLE READ` update never fails with 1020, as in MySQL.
+On 3306, `innodb_snapshot_isolation` starts `OFF`, so a `REPEATABLE READ` update never fails with 1020, as in MySQL.
 
 ## Drivers known to work
 
@@ -288,11 +289,10 @@ const [rows] = await conn.execute('SELECT * FROM orders WHERE id = ?', [1]);
 
 ## Behaviour to know about
 
-- **Connection ids are the gateway's.** `CONNECTION_ID()`, `SHOW PROCESSLIST` and `KILL` use them. A session's statements may run on different backend connections between transactions.
-- **Reads may go to replicas** that have caught up with your session's writes. You always read your own writes. See [Read routing](../performance/read-routing.md).
-- **Statements that can't run exactly across shards fail** with 39420 `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` instead of returning a partial answer.
-- **Tell SprigDB where the client runs.** Set the connection attribute `sprig_dc` to a data-centre id, or run `SET @sprig_dc = 'fra1'`. SprigDB counts the tenant's traffic per client data centre and uses it to move tenants toward their users (see [Data centres](../operate/data-centres.md)). The variable is the gateway's and never reaches MariaDB; an id that isn't registered answers OK with warning 39503 `ER_SPRIG_UNKNOWN_DC` and is ignored.
-- **Large statements** of `gateway.large_statement_bytes` (1 MiB) or more run on a separate thread, so they don't hold up other sessions.
+- **Connection ids are the gateway's.** `CONNECTION_ID()`, `SHOW PROCESSLIST` and `KILL` use them.
+- **Reads go to the node that leads the tenant's data**, unless the client asks to read from copies. See [Read routing](../performance/read-routing.md).
+- **Tell SprigDB where the client runs.** Set the connection attribute `sprig_dc` to a data-centre id, or run `SET @sprig_dc = 'fra1'`. SprigDB counts the tenant's traffic per client data centre (see [Data centres](../operate/data-centres.md)). The variable is the gateway's own; an id that isn't registered answers OK with warning 39503 `ER_SPRIG_UNKNOWN_DC` and is ignored.
+- **Large statements** of `gateway.large_statement_bytes` (128 KiB) or more run on a separate thread, so they don't hold up other sessions.
 - **A gateway that drains** (for an upgrade or a shutdown) answers the next command with 39000 and closes the connection. Reconnect; another gateway takes the session.
 
 ### Functional indexes and column dependencies on 3306
@@ -339,23 +339,21 @@ ALTER TABLE ranges RENAME COLUMN lo TO low;
 | 1227 | `ER_SPECIFIC_ACCESS_DENIED_ERROR` | Replication or server-administration commands; `SET GLOBAL` without `SYSTEM_VARIABLES_ADMIN`, or of a variable a tenant can't set | |
 | 1243 | `ER_UNKNOWN_STMT_HANDLER` | `EXECUTE` or `DEALLOCATE PREPARE` of a name the session hasn't prepared | `PREPARE` it first |
 | 1251 | `ER_NOT_SUPPORTED_AUTH_MODE` | A client without 4.1 authentication | Upgrade the client |
-| 1317 | `ER_QUERY_INTERRUPTED` | `KILL QUERY` stopped the statement; for a killed distributed `COMMIT`, its outcome is unknown | |
+| 1317 | `ER_QUERY_INTERRUPTED` | `KILL QUERY` stopped the statement | |
 | 3159 | `ER_SECURE_TRANSPORT_REQUIRED` | No TLS on a listener that requires it | Enable TLS in the client |
 | 3948 / 4166 | Local files disabled | `LOAD DATA LOCAL` without the client option, or with `sql.local_infile` off | Enable local files in the client |
 | 39000 | `ER_SPRIG_GATEWAY_DRAINING` | The gateway is shutting down | Reconnect |
 | 39001 | `ER_SPRIG_TENANT_CONNECTION_LIMIT` | The tenant has `limits.tenant_connections` connections on this gateway | Close idle connections or raise the limit |
 | 39004 | `ER_SPRIG_LISTENER_RETIRED` | The listener was disabled or made stricter | Reconnect with the new requirements |
-| 39010 | `ER_SPRIG_LOCAL_INFILE_REJECTED` | The backend asked for a file other than the one the statement named | |
 | 39011 | `ER_SPRIG_LONG_DATA_LIMIT` | More than `gateway.long_data_max_bytes` of long data for one statement | Send smaller values |
-| 39030 | `ER_SPRIG_BACKEND_UNAVAILABLE` | No MariaDB server is reachable for the data | Retry |
-| 39032 | `ER_SPRIG_OUTCOME_UNKNOWN` | The connection to MariaDB broke during `COMMIT` | Check whether the transaction applied before retrying |
-| 39033 | `ER_SPRIG_SESSION_STATE_LOST` | The MariaDB connection holding state SprigDB can't replay (temporary tables, `GET_LOCK` locks, an open transaction) was lost | Reconnect and rebuild the state |
-| 39034 | `ER_SPRIG_BACKEND_LOST` | The MariaDB connection broke after part of a result was sent | Discard the partial result and run the statement again |
+| 39110 | `ER_SPRIG_SHARD_MOVED` | The write reached a node that no longer leads the tenant's data | Retry |
 | 39300 | `ER_SPRIG_LOGIN_RATE_LIMITED` | Too many failed logins from your address | Wait `auth.ip_block_seconds` (300 s) |
 | 39301 | `ER_SPRIG_AUTH_UNAVAILABLE` | Logins can't be checked right now | Retry |
 | 39303 | `ER_SPRIG_TENANT_SUSPENDED` | The tenant is suspended | Ask the tenant's administrator |
 | 39306 | `ER_SPRIG_SESSION_REVOKED` | Your account was dropped or locked while connected | |
-| 39420 | `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE` | A statement can't run with exact semantics across shards | Rewrite it, or keep the data in one table group |
+| 39441 | `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` | The `COMMIT`'s outcome is unknown, and the connection closes | Check whether the transaction applied before retrying |
+| 39502 | `ER_SPRIG_SESSION_MOVED` | The node stopped serving the tenant and closed the session at a safe point | Reconnect through any node |
+| 39960 | `ER_SPRIG_NOT_ON_ENGINE` | The storage engine can't run that kind of statement yet; the message names it | Rewrite the statement |
 
 The full list is in [Error codes](../reference/errors.md). Some drivers show 39xxx numbers as negative; add 65536.
 

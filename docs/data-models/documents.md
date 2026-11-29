@@ -7,25 +7,13 @@ sidebar:
 
 # Documents
 
-SprigDB stores MongoDB collections as MariaDB tables and serves them to MongoDB drivers, `mongosh` and Compass on port 27017. Use documents when your data has a flexible shape, or when you already have code written against MongoDB. The same collections are readable from SQL and over HTTP.
+SprigDB stores MongoDB collections in its own storage engine and serves them to MongoDB drivers, `mongosh` and Compass on port 27017. Use documents when your data has a flexible shape, or when you already have code written against MongoDB. The same collections are readable from SQL and over HTTP.
 
 ## How documents are stored
 
-A MongoDB database is a SprigDB database: `shop` in a MongoDB connection string is the same `shop` you see from SQL. A collection is a table in that database, with one row per document:
+A MongoDB database is a SprigDB database: `shop` in a MongoDB connection string is the same `shop` you see from SQL. Each document is stored in the storage engine as the BSON the client sent, under an order-preserving key of its `_id`, so documents sort by `_id` in MongoDB's order. Secondary indexes are entries the engine keeps in the same transaction as the document, one entry per array element for a multikey field. Collections are numbered and their numbers are never reused, so a dropped and re-created collection never sees old data.
 
-| Column | Type | Holds |
-|---|---|---|
-| `_id` | `VARBINARY(1024)`, primary key | The document's `_id`, encoded so that byte order is MongoDB's sort order |
-| `_t` | `VARCHAR(255)` | Reserved; `NULL` |
-| `doc` | `JSON` | The whole document as JSON text, `_id` first, fields in the order you wrote them |
-| `_types` | `JSON` | The type map: the BSON type of each value that JSON can't express; `NULL` when there are none |
-| `_v` | `BIGINT UNSIGNED` | A version stamp of the last write, used for optimistic concurrency and the change feed |
-
-When you index a field, SprigDB adds hidden, generated columns for it (see [Indexes](#indexes)). They are `INVISIBLE`, so `SELECT *` doesn't show them.
-
-The table takes the collection's name when the name is at most 40 characters of `A-Z`, `a-z`, `0-9` and `_` and doesn't start with `_sprig`. Other names get a table called `c` followed by 16 hex digits. MariaDB sees only the table; drivers always see the collection name.
-
-A collection belongs to a table group, like any table, so it shares shards with the tables and keys that have the same distribution key. Its distribution key is `_id` by default. See [Shards and table groups](../concepts/shards-and-table-groups.md).
+From SQL, a collection reads as a table of three columns: `_id` (the `_id` as text), `doc` (the whole document as `JSON`) and `_types`, an invisible column with the BSON types JSON can't show. See [Use documents from SQL](#use-documents-from-sql).
 
 ### Types and the type map
 
@@ -170,7 +158,7 @@ db.events.updateOne(
 )
 ```
 
-Each document write is one MariaDB transaction. Updates read the document, apply the operators in the gateway and write it back only if its `_v` hasn't changed. If another writer got there first, the gateway retries; outside transactions a command that hits a deadlock or write conflict is run again up to `mongo.write_conflict_retries` times (default 5). After that the client gets 112 `WriteConflict`.
+Each document write is one transaction of the storage engine. Updates run MongoDB's update operators under the document's lock. Outside transactions, a command that hits a deadlock or write conflict is run again up to `mongo.write_conflict_retries` times (default 5). After that the client gets 112 `WriteConflict`.
 
 A duplicate `_id` or unique-index value fails with 11000 `DuplicateKey`, with `keyPattern` and `keyValue` as MongoDB gives them.
 
@@ -295,26 +283,25 @@ db.events.getIndexes()
 db.events.dropIndex("customer_id_1_at_-1")
 ```
 
-For each indexed path SprigDB adds three hidden generated columns over `doc`: the value's type class, its numeric value and its string value (the first 160 characters). It then creates one MariaDB index over those columns, in key order and direction, named `sprig_dix_<n>`. MariaDB keeps the columns and the index up to date on every write, and MariaDB's optimiser chooses among them. `listIndexes` shows the MongoDB name and options.
+Each index is a set of engine entries kept in the same transaction as each write. A read plans an index range from the filter, then checks every candidate document with the full filter, so an index never changes the answer. `listIndexes` shows the MongoDB name and options.
 
 | Key | What you get |
 |---|---|
-| `1`, `-1`, compound | A MariaDB index over the field columns |
-| `"hashed"` | Accepted; built as an ascending index, which serves equality |
-| `"text"` | A full-text index, one per collection; see [Search](search.md) |
-| `"2dsphere"` | A geospatial index on one path; see [Geospatial](geospatial.md) |
-| `createSearchIndexes` with `vectorSearch` | A vector index; see [Vectors](vectors.md) |
+| `1`, `-1`, compound | An index over the fields, in key order and direction |
+| `"hashed"` | An index of a field's hash; at most one hashed field per index |
+| Wildcard (`"$**"` or `"path.$**"`) | An index of every field below the path; a compound wildcard index fails with 39662 |
+| `"text"`, `"2dsphere"`, `"2d"`, `"geoHaystack"` | Not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
+| `createSearchIndexes` | Not on the storage engine yet |
 
 Rules and limits:
 
-- `unique: true` makes a unique MariaDB index. If existing documents break it, the build fails with 11000 `DuplicateKey`. Strings are compared by their first 160 characters, so two strings that share those characters count as duplicates.
-- A unique index with `partialFilterExpression` is unique only over the documents the filter matches, and a `sparse` unique index only over the documents that have one of its fields. The filter may use equality, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$exists: true`, `$type`, `$and` and `$or`. What MongoDB refuses in a partial filter (`$ne`, `$nin`, `$not`, `$exists: false`, `$regex`, `$nor`, or `sparse` together with a filter) fails with 67; on a unique index, a filter value of `null`, an ObjectId or a date fails with 39662. Where the filter's path crosses an array, fewer documents count as inside the index than on MongoDB, so a duplicate can get in. On a non-unique index, `sparse` and the filter are recorded only: the index holds every document.
+- `unique: true` makes a unique index. If existing documents break it, the build fails with 11000 `DuplicateKey`.
+- A unique index with `partialFilterExpression` is unique only over the documents the filter matches, and a `sparse` unique index only over the documents that have one of its fields. The filter may use equality, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$exists: true`, `$type`, `$and` and `$or`. What MongoDB refuses in a partial filter (`$ne`, `$nin`, `$not`, `$exists: false`, `$regex`, `$nor`, or `sparse` together with a filter) fails with 67; on a unique index, a filter value of `null`, an ObjectId or a date fails with 39662. Where the filter's path crosses an array, fewer documents count as inside the index than on MongoDB, so a duplicate can get in. On a non-unique index too, the index holds only the documents `sparse` or the filter include.
 - `collMod` with `index: {name, hidden: true | false}` hides an index from plans (not `_id`), and answers `hidden_old` and `hidden_new`; writes keep it current. `hidden: true` in `createIndexes` is recorded but doesn't hide the index.
 - An index created without a collation takes the collection's default collation.
 - `expireAfterSeconds` makes a TTL index: see [TTL indexes](#ttl-indexes).
-- Index paths can't start with `$` or contain a numeric part such as `items.0` (67 `CannotCreateIndex`). Other index types, such as `"2d"`, fail with 39662 `SprigDocFeatureUnsupported`.
+- Index paths can't start with `$` or contain a numeric part such as `items.0` (67 `CannotCreateIndex`).
 - A second index with the same name and a different key gives 86 `IndexKeySpecsConflict`; the same key under another name gives 85 `IndexOptionsConflict`.
-- `hint` on `find`, `count`, `distinct` and `aggregate` becomes MariaDB's `FORCE INDEX` on the collection's reads.
 
 ### TTL indexes
 
@@ -344,29 +331,19 @@ The rules for the index:
 
 How expiry runs:
 
-- One background job per data centre deletes the expired documents of the tenants homed there, every `doc.ttl_interval_seconds` (60). A document can therefore outlive its expiry by up to the interval, plus the time the pass takes, as in MongoDB.
-- Each pass works through every collection with a TTL index and every shard of it, round robin, in batches of `doc.multi_write_batch` (100) documents per transaction.
-- Each tenant's deletes are paced to at most `doc.ttl_tenant_deletes_per_second` (5,000), so one tenant's backlog doesn't swamp a cluster. A pass that runs long stops after a minute (or the interval, if longer) and the next pass carries on.
-- A document whose field was changed since the pass read it isn't deleted, so refreshing the date keeps it.
-- Deletes are ordinary deletes: change streams show them as `delete` events. They run while a tenant is suspended, and they follow shard moves safely: a shard is expired only where it is currently placed.
+- A sweeper on each node reads each TTL index's date entries older than its `expireAfterSeconds` and deletes their documents, every 60 seconds, as MongoDB's TTL monitor does. A document can therefore outlive its expiry by up to a minute, plus the time the pass takes.
+- Each document is checked again under its lock before it is deleted, so refreshing the date keeps it.
+- Deletes are ordinary deletes: change streams show them as `delete` events.
 
-| Setting | Type | Default | Scopes | Meaning |
-|---|---|---|---|---|
-| `doc.ttl_interval_seconds` | int, 1 to 86400 | 60 | dc, global | How often a pass runs (MongoDB's `ttlMonitorSleepSecs`) |
-| `doc.ttl_tenant_deletes_per_second` | int, 0 to 10000000 | 5000 | tenant, dc, global | Most TTL deletes per second for one tenant; 0 for no limit |
-| `doc.multi_write_batch` | int, 1 to 100000 | 100 | tenant, global | Documents per delete transaction |
-
-`sprig_doc_ttl_deleted_total` (by `cluster`) counts the documents deleted, and `sprig_doc_ttl_passes_total` the passes.
+The `doc.ttl_interval_seconds`, `doc.ttl_tenant_deletes_per_second` and `doc.multi_write_batch` settings and the `sprig_doc_ttl_*` metrics belong to the TTL job of SprigDB's earlier MariaDB-based layout.
 
 ### Arrays and multikey queries
 
-The field columns index scalar values. They don't index the elements of arrays, so there are no multikey indexes: a query on a field that has held an array anywhere in the collection reads candidates with `JSON_CONTAINS` and checks them in the gateway. Range conditions on such a field aren't pushed into SQL at all.
-
-SprigDB keeps a list of the paths that have held arrays. The first write that puts an array at a new path waits until every gateway in the data centre knows about it, so no gateway plans a query on that path as a plain scalar. The wait is at most `doc.path_publish_timeout_ms` (default 10,000 ms); past it the write fails with 39664 `SprigPathPublishTimeout` and nothing of it commits. Retry it. After 1,000 distinct array paths in one collection, SprigDB treats every path as one that may hold arrays.
+An index on a field that holds arrays has one entry per element (a multikey index), so a query on an element value reads only the matching documents. Every candidate is checked with the full filter.
 
 ### Automatic indexes
 
-[Automatic indexing](../concepts/automatic-indexing.md) also builds indexes for collections from the queries it sees, named `sprig_auto_<hex>` in MariaDB. `listIndexes` hides them unless you pass `showAutoIndexes: true`, and `dropIndexes: "*"` leaves them alone. A user index on the same key is created beside an automatic one without a conflict.
+On the storage engine, [automatic indexing](../concepts/automatic-indexing.md) works from SQL statements only, so it builds no indexes for collections yet. In the earlier MariaDB layout it did, naming them `sprig_auto_<hex>`; `listIndexes` hides such indexes unless you pass `showAutoIndexes: true`.
 
 ## Validation
 
@@ -405,7 +382,7 @@ s.getDatabase("shop").events.updateOne({ _id: 20 }, { $set: { t: 1 } })
 s.commitTransaction()
 ```
 
-A transaction is one MariaDB transaction on the gateway's session for it. Its outcome is written with its last writes, so a driver that retries `commitTransaction` on another gateway, after a network failure or a gateway restart, gets the true outcome: `ok` if it committed, 251 `NoSuchTransaction` with `TransientTransactionError` if it didn't.
+A transaction is one transaction of the storage engine, kept by the store by its `lsid`. Its outcome is written with its last writes, so a driver that retries `commitTransaction` on another gateway, after a network failure or a gateway restart, gets the true outcome: `ok` if it committed, 251 `NoSuchTransaction` with `TransientTransactionError` if it didn't.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -482,7 +459,7 @@ A capped collection keeps insertion order and deletes its oldest documents when 
 
 ## Use documents from SQL
 
-From a MySQL or MariaDB client, a collection is a table with the columns in [How documents are stored](#how-documents-are-stored). Read it with MariaDB's JSON functions:
+From a MySQL or MariaDB client, a collection is a table of `_id`, `doc` and an invisible `_types` (see [How documents are stored](#how-documents-are-stored)). Read it with the JSON functions:
 
 ```sql
 USE shop;
@@ -498,9 +475,9 @@ FROM events
 WHERE JSON_VALUE(doc, '$.customer_id') = 42;
 ```
 
-SQL reads run with MariaDB's semantics, not MongoDB's: `JSON_VALUE` on an array returns `NULL`, and types come from JSON, so read `_types` when the BSON type matters. Row-level security policies on a collection apply to SQL reads as well. To join collections with tables, see [Cross-model queries](cross-model-queries.md).
+SQL reads run with SQL's semantics, not MongoDB's: `JSON_VALUE` on an array returns `NULL`, and types come from JSON, so read `_types` when the BSON type matters. An equality on `_id` reads only the matching documents; other conditions read the collection. A collection has no SQL grants of its own: the session needs `SELECT` on the database. Row-level security policies on a collection apply to SQL reads as well. A MongoDB database is visible from SQL once the tenant has an SQL database of that name.
 
-Write documents through the MongoDB protocol or the REST call below, not with SQL `INSERT`, `UPDATE` or `DELETE`. SQL writes reach the table as they are: they don't encode `_id`, keep `_types` or the array paths up to date, or run validators. A procedure, function, trigger or event whose body writes a collection is refused when you create it, with 39602 `ER_SPRIG_NEEDS_GATEWAY`.
+SQL `INSERT`, `INSERT ... SELECT`, `REPLACE`, `UPDATE` and `DELETE` on a collection run through the document store's own write path, inside the SQL transaction: the `_id` key, index entries, unique checks and the validator are kept, a field an `UPDATE` leaves alone keeps its BSON type, and a table and a collection written in one transaction commit together.
 
 ## Use documents over REST
 
@@ -528,11 +505,11 @@ See [REST and gRPC](../connect/rest-and-grpc.md) and the [REST API reference](..
 
 | Command | What it does |
 |---|---|
-| `explain` | For `find`, `aggregate`, `count`, `distinct`, `update`, `delete` and `findAndModify`: MongoDB's `queryPlanner` and `executionStats`, built from MariaDB's plan, plus the SQL statements and their MariaDB plans under `sprig`. That is every command MongoDB explains, except `mapReduce`, which SprigDB doesn't offer. Other commands give 39662. See [Explain `findAndModify`](#explain-findandmodify) |
+| `explain` | For `find`, `aggregate`, `count`, `distinct`, `update`, `delete` and `findAndModify`: MongoDB's `queryPlanner` and `executionStats`. That is every command MongoDB explains, except `mapReduce`, which SprigDB doesn't offer. Other commands give 39662. See [Explain `findAndModify`](#explain-findandmodify) |
 | `sprigCreatePolicy`, `sprigDropPolicy`, `sprigRowSecurity` | Row-level security policies on a collection, with MongoDB filters; see [Row-level security](../security/row-level-security.md) |
 | `sprigCall` | Calls a logic function exposed to MongoDB: `db.runCommand({sprigCall: "quote", args: [7, 3]})`. Inside a transaction the call joins it; a failed validation answers 121. See [Logic](logic.md) |
 | `setQuerySettings`, `removeQuerySettings` | MongoDB's query settings, such as `reject` and `indexHints` |
-| `shardCollection`, `enableSharding` | Accepted and recorded as a hint only; SprigDB shards collections itself |
+| `shardCollection`, `enableSharding` | Answer `ok` and change nothing; collections aren't split into shards on the storage engine yet. The reply's `note` ("SprigDB shards collections itself") is left over from the earlier MariaDB layout and isn't true on the engine |
 
 ### Explain `findAndModify`
 
@@ -566,7 +543,7 @@ db.runCommand({
 | Open cursors | `mongo.max_cursors_per_tenant` (10,000 per tenant per gateway) | 39630 `SprigCursorLimit` |
 | Idle cursor lifetime | `mongo.cursor_timeout_ms` (10 minutes) | 43 `CursorNotFound` |
 
-The nesting limit is lower than MongoDB's 100 because MariaDB's JSON functions have their own. `allowDiskUse` is true by default (`doc.allow_disk_use_by_default`); spill files go to `doc.spill_dir`, within `doc.spill_max_bytes` per gateway and `doc.spill_tenant_max_bytes` per tenant. See [Settings](../reference/settings.md) and [Error codes](../reference/errors.md).
+`allowDiskUse` is true by default (`doc.allow_disk_use_by_default`); spill files go to `doc.spill_dir`, within `doc.spill_max_bytes` per gateway and `doc.spill_tenant_max_bytes` per tenant. See [Settings](../reference/settings.md) and [Error codes](../reference/errors.md).
 
 ## Not supported
 

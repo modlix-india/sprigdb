@@ -52,6 +52,7 @@ fn facts(planted: &[String]) -> Facts {
             bytes: 900_000_000,
             rows_before: None,
             bytes_before: None,
+            rows_from: String::new(),
         },
         Volume {
             db: "shop".into(),
@@ -60,6 +61,7 @@ fn facts(planted: &[String]) -> Facts {
             bytes: 12_000_000,
             rows_before: None,
             bytes_before: None,
+            rows_from: String::new(),
         },
     ];
     f.workload = Workload {
@@ -162,6 +164,7 @@ fn notable_movements_follow_fixed_thresholds() {
             bytes: 500_000_000,
             rows_before: None,
             bytes_before: None,
+            rows_from: String::new(),
         },
         Volume {
             db: "shop".into(),
@@ -170,6 +173,7 @@ fn notable_movements_follow_fixed_thresholds() {
             bytes: 11_900_000,
             rows_before: None,
             bytes_before: None,
+            rows_from: String::new(),
         },
     ]);
     let n = f.notable();
@@ -352,4 +356,74 @@ async fn one_digest_per_period_and_volumes_compare_with_the_last() {
     // The wording turn was stored and budgeted under the digest's user.
     let used = audit.usage_today(DIGEST_USER).await.unwrap();
     assert!(used.tenant > 0);
+}
+
+fn vol(table: &str, rows: u64, bytes: u64, from: &str) -> Volume {
+    Volume {
+        db: "shop".into(),
+        table: table.into(),
+        rows,
+        bytes,
+        rows_before: None,
+        bytes_before: None,
+        rows_from: from.into(),
+    }
+}
+
+#[test]
+fn unknown_and_lower_bound_rows_are_never_compared() {
+    let mut before = Facts::new(Cadence::Daily, 0, DAY);
+    before.volumes = vec![
+        vol("big", 2_000_000, 900_000_000, "stats"),
+        vol("loaded", 1_000, 50_000_000, "at_least"),
+        vol("steady", 50_000, 10_000_000, "stats"),
+    ];
+    let mut now = Facts::new(Cadence::Daily, DAY, 2 * DAY);
+    now.volumes = vec![
+        // The node couldn't read the rows this time: 0 means not known.
+        vol("big", 0, 900_000_000, "unknown"),
+        // Statistics taken since: a real count after a lower bound.
+        vol("loaded", 5_000_000, 52_000_000, "stats"),
+        vol("steady", 80_000, 10_000_000, "count"),
+    ];
+    now.compare_volumes(&before.volumes);
+    assert_eq!(now.volumes[0].rows_before, None, "never from an unknown");
+    assert_eq!(now.volumes[1].rows_before, None, "never from a lower bound");
+    assert_eq!(now.volumes[2].rows_before, Some(50_000));
+    assert_eq!(now.volumes[0].bytes_before, Some(900_000_000));
+    // Neither "big shrank 100%" nor "loaded grew 500,000%".
+    let moved: Vec<&str> = now
+        .volume_moves()
+        .iter()
+        .map(|v| v.table.as_str())
+        .collect();
+    assert_eq!(moved, ["steady"], "{moved:?}");
+    let text = now.text();
+    assert!(text.contains("shop.big: rows unknown"), "{text}");
+    assert!(
+        text.contains("shop.steady: about 80000 rows (+60%)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("at least 5080000 rows (1 tables' rows unknown)"),
+        "{text}"
+    );
+    // A lower bound reads as one.
+    let mut f = Facts::new(Cadence::Daily, 0, DAY);
+    f.volumes = vec![vol("loaded", 1_000, 50_000, "at_least")];
+    let text = f.text();
+    assert!(text.contains("shop.loaded: at least 1000 rows"), "{text}");
+    assert!(text.contains("1 tables, at least 1000 rows"), "{text}");
+    // Old digests (no label) compare as before.
+    let mut old = Facts::new(Cadence::Daily, 0, DAY);
+    old.volumes = vec![vol("t", 100_000, 1, "")];
+    let mut new = Facts::new(Cadence::Daily, DAY, 2 * DAY);
+    new.volumes = vec![vol("t", 200_000, 1, "stats")];
+    new.compare_volumes(&old.volumes);
+    assert_eq!(new.volumes[0].rows_before, Some(100_000));
+    let json = serde_json::to_value(&old.volumes[0]).unwrap();
+    assert!(
+        json.get("rows_from").is_none(),
+        "an empty label isn't stored"
+    );
 }

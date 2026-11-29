@@ -9,16 +9,32 @@ sidebar:
 
 SprigDB is one binary, `sprigdb`, in five roles. You upgrade it by replacing the binary (or image) and restarting processes one at a time. Gateways drain before they stop, controllers hand leadership over, and catalog changes are additive, so a careful rolling upgrade loses no acknowledged write and refuses few or none.
 
-This page covers the order, draining gateways, what each role does on restart, catalog format migrations, checking that live changes need no restart, and rolling back.
+This page covers rolling upgrades of storage-engine nodes, the order of the other roles, draining gateways, what each role does on restart, catalog format migrations, checking that live changes need no restart, and rolling back.
 
 ## Before you start
 
 - Read the release notes for any change to a stored format (tenant catalogs or etcd records). It decides how you can roll back.
-- Take a backup of MariaDB and etcd. See [Backups and moves](backups-and-moves.md).
+- Take a backup of each tenant (`sprigctl tenant backup`) and an etcd snapshot. See [Backups and moves](backups-and-moves.md).
 - Check that nothing is mid-flight that you'd rather not restart: `sprigctl job list` for mover jobs, `sprigctl txn list` for in-doubt distributed transactions.
 - Run at least two controllers and two gateways per data centre. With one of each, a restart is a short outage (see below).
 
 Check versions with `sprigdb --version` and `sprigctl --version`. `sprigctl dc show <dc>` shows the build of the current DC leader.
+
+## Storage-engine nodes
+
+`sprigctl node rollout` upgrades the nodes one at a time. For each node it drains it (the units it leads move to other voters), runs your restart command, waits for the node's health gate (ready, reporting the target version, its copies caught up) and undrains it. A node that fails its gate is restarted with your rollback command, and the rollout stops.
+
+```sh
+sprigctl node rollout --to 0.9.1 \
+    --restart-cmd 'ssh {gateway} sudo systemctl restart sprigdb-gateway' \
+    --rollback-cmd 'ssh {gateway} sudo /opt/sprigdb/rollback.sh'
+sprigctl node version              # the cluster version and each node's
+sprigctl node finalize 0.9.1       # once every node runs 0.9.1
+```
+
+While nodes of the old and the new version run side by side, the new binary keeps writing what the old one reads. A new log command, snapshot format or record version is used only once the data centre's **cluster version** reaches the version that introduced it: `sprigctl node finalize`, or `rollout --finalize` at the end. Until then any node can go back to the old binary. After it, a node whose binary is older than the cluster version refuses to start.
+
+On Kubernetes, the engine nodes' StatefulSet uses `OnDelete`, so a rollout replaces pods only as you (or `sprigctl node rollout`) delete them. See [Deploy on Kubernetes](deploy-kubernetes.md#storage-engine-nodes).
 
 ## The order
 
@@ -29,7 +45,7 @@ Within each data centre, one process at a time, each only after the previous one
 3. **Node agents**, on VMs where SprigDB fences MariaDB.
 4. **Gateways**, each drained first.
 
-Then the next data centre. The Ansible role (`deploy/ansible`) upgrades one host at a time and restarts its roles one by one; the Helm chart's pod disruption budgets allow one pod of each component down at a time. See [Deploying on VMs](deploy-vms.md) and [Deploying on Kubernetes](deploy-kubernetes.md).
+Then the next data centre. The Ansible role (`deploy/ansible`) upgrades one host at a time and restarts its roles one by one, but it was written for the earlier MariaDB layout and sets no engine variable, so it doesn't deploy storage-engine nodes yet; the Helm chart's pod disruption budgets allow one pod of each component down at a time. See [Deploying on VMs](deploy-vms.md) and [Deploying on Kubernetes](deploy-kubernetes.md).
 
 ## Draining a gateway
 
@@ -101,7 +117,7 @@ Throughout, the gateway's `/readyz?verbose` must keep the same process id and st
 
 ## Catalog format migrations
 
-Each tenant has a catalog schema, `t<id>_sprig`, whose tables belong to modules (the core, authentication, approvals, the advisor, and so on). Each module's migrations are numbered, and the number is the module's **format**. Migrations come in two phases:
+This section is about catalogs kept in MariaDB schemas, in SprigDB's earlier layout. Each such tenant has a catalog schema, `t<id>_sprig`, whose tables belong to modules (the core, authentication, approvals, the advisor, and so on). Each module's migrations are numbered, and the number is the module's **format**. Migrations come in two phases:
 
 - **Expand** is additive and idempotent: `CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, copies. A binary that reads the previous format still works afterwards.
 - **Contract** removes what older binaries need: drops and renames. After a contract to format F, only binaries that read F can use the catalog.

@@ -53,19 +53,12 @@ Over Bolt, a write to the default graph creates it if it doesn't exist yet (see 
 
 ### How a native graph is stored
 
-Each native graph is its own sharded table group, keyed by a numeric partition column, and starts with `sharding.min_shards` shards (1 by default). Each shard schema holds these tables, named after the graph's internal id:
+A native graph is stored directly in SprigDB's storage engine, in the tenant's range of keys, with no SQL tables:
 
-| Table | Holds | Primary key |
-|---|---|---|
-| `__sprig_gn_<id>` | Nodes: `id`, `part` (the distribution key, equal to `id`), `labels` (JSON list of label ids), `props` (JSON), `_types` | `id` |
-| `__sprig_ge_<id>` | Relationships, on their **source** node's shard: `src`, `type`, `dst`, `id`, `props` | `(src, type, dst, id)`, plus a key on `(dst, type, src)` |
-| `__sprig_gl_<id>` | One row per node and label, for label scans | `(label, id)` |
-| `__sprig_gm_<id>` | Mirrors of incoming relationships, on the **destination** node's shard | `(dst, type, src, id)` |
-| `__sprig_gu_<id>` | Uniqueness claims for constraints across shards | `(idx, k)` |
-
-Properties are JSON, with a `_types` entry for values JSON can't tell apart (a float `1.0`, a date, a byte array), so every value reads back with its original type. The graph's definition, labels, types and indexes are rows in the tenant's catalog schema.
-
-You never query these tables directly; they are listed so that you can recognise them in MariaDB and in plans.
+- **Nodes and relationships** are engine records. Each relationship also has out- and in-adjacency entries, written and deleted in the same transaction as the relationship, so a hop is one prefix seek per node and there is no asynchronous mirror. The far node's labels, and small relationship properties, are in the adjacency entry, so a hop that needs only them reads nothing else.
+- **Names** (labels, relationship types, property keys) get ids from the graph's dictionary; ids are never reused.
+- **Indexes and uniqueness constraints** are entries written in the element's own transaction, so they are exact at every snapshot.
+- The graph's definition and grants are records in the tenant's catalog.
 
 ## Create a graph over existing tables
 
@@ -176,12 +169,11 @@ The default graph is created on its first write, if its database exists. Reading
 
 ### Transactions and isolation
 
-- Each auto-commit statement is one transaction. An explicit transaction (`BEGIN` … `COMMIT`) holds its connections until it ends.
-- Bolt transactions run at `READ COMMITTED` by default, Neo4j's level. Set `bolt.isolation` to `repeatable_read` to change it.
-- A transaction that writes on one cluster commits locally. One that writes on several clusters commits with two-phase commit, so a graph split across clusters still commits atomically.
+- Each auto-commit statement is one engine transaction, and so is an explicit transaction (`BEGIN` … `COMMIT`).
+- Bolt transactions run at `READ COMMITTED`, Neo4j's level. No setting changes it yet.
 - Deleting a node that still has relationships is allowed inside a transaction, but the commit fails with `ER_SPRIG_GRAPH_NODE_HAS_RELATIONSHIPS` (39906) if any remain. Use `DETACH DELETE` to remove them together.
 - A transaction's `tx_timeout` bounds its lock waits and its run time, and `tx_metadata` is returned by `CALL tx.getMetaData()`.
-- If a shard moves while a statement runs, an auto-commit statement runs again on the new layout; an explicit transaction fails with `ER_SPRIG_SHARD_MAP_CHANGED` (39424), which drivers treat as transient and retry.
+- If the node stops leading the tenant's data during a transaction, it fails with a transient error, which drivers retry in managed transactions.
 
 ## Query with Cypher over REST
 
@@ -331,8 +323,8 @@ SHOW INDEXES YIELD name, type, labelsOrTypes, properties
 DROP CONSTRAINT person_email
 ```
 
-- Index kinds are range (the default) and text. Each indexed property becomes a virtual column of the node or relationship table with a MariaDB index, so equality and `IN` on an indexed property read the index instead of scanning a label.
-- Uniqueness holds across all of the graph's shards. A duplicate fails with MySQL error 1062, which Bolt reports as `Neo.ClientError.Schema.ConstraintValidationFailed`. A `MERGE` that races another on a constrained key matches the winner's node rather than creating a duplicate.
+- Index kinds are range (the default) and text. An index's entries are kept in each element's transaction, so equality and `IN` on an indexed property read the index instead of scanning a label.
+- Uniqueness holds across the whole graph. A duplicate fails with MySQL error 1062, which Bolt reports as `Neo.ClientError.Schema.ConstraintValidationFailed`. A `MERGE` that races another on a constrained key matches the winner's node rather than creating a duplicate.
 - `CREATE CONSTRAINT` fails if existing data already has duplicates.
 - A name clash, an equivalent index, or an index and a constraint on the same label and properties fail with 39908 and Neo4j's status code.
 - Index commands need the `INDEX` privilege. In an explicit transaction, an index command must be the first statement.
@@ -383,10 +375,12 @@ ORDER BY buyers DESC, product LIMIT 5
 
 ## Sharding
 
-A native graph is a sharded table group, so it splits, merges and moves between clusters like any other group, online. See [Shards and table groups](../concepts/shards-and-table-groups.md).
+On the storage engine a native graph is stored in the tenant's own unit (shard 1 of the tenant's keys), so it isn't split into shards: every hop reads one node's local entries, in both directions. The rest of this section, and the `graph.*` settings for shards, mirrors and traversal bursts, describe graphs of SprigDB's earlier MariaDB-based layout.
+
+In that layout a native graph is a sharded table group, so it splits, merges and moves between clusters like any other group, online. See [Shards and table groups](../concepts/shards-and-table-groups.md).
 
 - Each node's shard is chosen by a hash of its id. A relationship is stored on its source node's shard, so outgoing hops read one shard per node.
-- Incoming hops read the **mirror** of each relationship on its destination's shard. By default (`graph.mirror = async`) a background applier keeps mirrors from the change feed. A read waits up to `graph.mirror_max_wait_ms` (1,000 ms) for the mirrors to include everything the session has committed; if they don't, the read scans every shard instead. A lagging mirror makes a read slower, never wrong. With `graph.mirror = sync`, writers maintain mirrors in their own transaction.
+- Incoming hops read the **mirror** of each relationship on its destination's shard. A background applier keeps mirrors from the change feed, and a read waits for them to include everything the session has committed, or scans every shard instead. A lagging mirror makes a read slower, never wrong. (The `graph.mirror` and `graph.mirror_max_wait_ms` settings of that layout aren't registered in this release.)
 - Writes, the commit check and `DETACH DELETE` always use exact reads.
 - Every read step is planned by the same router as SQL. `EXPLAIN` and `PROFILE` list the graph's shards, clusters and the statements each step ran.
 - `elementId()` (`n:<graph>:<hash>:<id>`) carries the node's routing hash, so lookups by element id go straight to one shard.
@@ -431,8 +425,6 @@ Each graph statement runs within budgets. Exceeding one fails the statement with
 | `graph.batch_nodes` | int | `1000` | Frontier ids per shard statement |
 | `graph.local_burst_hops` | int | `4` | Hops one recursive CTE runs on a shard |
 | `graph.traversal_tier` | text | `auto` | How variable-length hops run: `auto` and `cte` use the per-shard recursive CTE bursts above; `gateway` reads one hop per level and joins it in the gateway, with no recursive CTE (slower, but useful when a backend's CTEs misbehave); `plugin` behaves as `auto` |
-| `graph.mirror` | text | `async` | Mirrors of incoming relationships: `async` or `sync` |
-| `graph.mirror_max_wait_ms` | int | `1000` | Wait for mirrors before scanning every shard |
 | `bolt.max_buffered_result_mb` | int | `64` | Size of a Bolt result that can't stream; more fails with 39918 |
 
 Most of these can be set per graph, database or tenant. See [Settings and scopes](../concepts/settings-and-scopes.md) and the [settings reference](../reference/settings.md).
@@ -468,7 +460,7 @@ Over Bolt, each error carries Neo4j's status code where one fits, so drivers cla
 - GQL's `WALK`, `ACYCLIC` and `SIMPLE` path modes (patterns match trails), and closed graph types.
 - `CALL { } IN TRANSACTIONS ... ON ERROR RETRY` and Cypher 25 features.
 - `POINT`, `FULLTEXT`, `VECTOR` and `LOOKUP` indexes, and existence, key and type constraints.
-- Partitioning a graph by property or community (`ALTER GRAPH`), and `graph.mirror = off`, which behaves as `sync`.
+- Partitioning a graph by property or community (`ALTER GRAPH`).
 - Writes to mapped graphs, mapped graphs over sharded tables or with composite keys, and mapped graphs over collections.
 - Bolt `bearer` logins (39915) and impersonation (39916).
 

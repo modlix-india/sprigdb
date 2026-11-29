@@ -689,6 +689,8 @@ impl Engine {
         };
         let o = self.statement(&sp, &mut tx, plan, &a, found_rows).await?;
         tx.finish().await?;
+        // The table's statistics, when its writes made them stale.
+        super::stats::wrote(tenant, &plan.table);
         Ok(o)
     }
 

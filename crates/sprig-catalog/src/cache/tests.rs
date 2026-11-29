@@ -929,6 +929,79 @@ async fn an_applied_write_reloads_while_the_snapshot_keeps_serving() {
     assert!(cache.cached(TenantId(81)).is_none());
 }
 
+/// SE645: a change committed through this node (a follower's own DDL)
+/// is read by every later read here, however fresh it asks for, while
+/// SE608 keeps serving the old snapshot during a reload otherwise. A
+/// reader whose own version no load reaches gets an error; another gets
+/// the cached snapshot once the wait runs out.
+#[tokio::test]
+async fn a_change_committed_here_is_read_by_every_later_read_here() {
+    let env = Env::new().await;
+    let cache = env.cache(
+        CacheConfig {
+            version_wait: Duration::from_millis(500),
+            load_timeout: Duration::from_secs(1),
+            ..CacheConfig::default()
+        },
+        None,
+    );
+    let v1 = env
+        .commit(T, |tx, v| tx.put_database(db(1, "a", v, DbState::Active)))
+        .await;
+    assert_eq!(cache.get(T, Freshness::Latest).await.unwrap().version, v1);
+    // A session here commits version N+1; the cache holds N.
+    let v2 = env
+        .commit(T, |tx, v| tx.put_database(db(2, "b", v, DbState::Active)))
+        .await;
+    cache.committed(T, v2, 0);
+    // Any later read here waits for it: none gets v1.
+    assert_eq!(cache.get(T, Freshness::ANY).await.unwrap().version, v2);
+    assert_eq!(cache.get(T, Freshness::Latest).await.unwrap().version, v2);
+    // Auth versions count too.
+    let a1 = cache.cached(T).unwrap().auth_version;
+    cache.committed(T, 0, a1);
+    assert_eq!(cache.get(T, Freshness::ANY).await.unwrap().version, v2);
+    // No load can reach the next one: the committing session's own read
+    // fails, another reader gets the snapshot after the wait.
+    env.mem().set_failing(true);
+    let v3 = env
+        .commit(T, |tx, v| tx.put_database(db(3, "c", v, DbState::Active)))
+        .await;
+    cache.committed(T, v3, 0);
+    let e = cache
+        .get(T, Freshness::Cached { min_version: v3 })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::CatalogUnavailable));
+    assert_eq!(cache.get(T, Freshness::ANY).await.unwrap().version, v2);
+    env.mem().set_failing(false);
+    assert_eq!(
+        cache
+            .get(T, Freshness::Cached { min_version: v3 })
+            .await
+            .unwrap()
+            .version,
+        v3
+    );
+    // A write another node committed and this one applied (a follower
+    // after the leader's DDL): the next read waits for the reload, whatever
+    // the directory has delivered; with the reload failing it gets the
+    // snapshot (SE608).
+    let v4 = env
+        .commit(T, |tx, v| tx.put_database(db(4, "d", v, DbState::Active)))
+        .await;
+    cache.applied(T);
+    assert_eq!(cache.get(T, Freshness::ANY).await.unwrap().version, v4);
+    env.mem().set_failing(true);
+    env.commit(T, |tx, v| tx.put_database(db(5, "e", v, DbState::Active)))
+        .await;
+    cache.applied(T);
+    assert_eq!(cache.get(T, Freshness::ANY).await.unwrap().version, v4);
+    env.mem().set_failing(false);
+    // A tenant not cached here: the next read loads it anyway.
+    cache.committed(TenantId(82), 7, 0);
+}
+
 #[tokio::test]
 async fn failed_loads_keep_serving_the_cached_snapshot() {
     let env = Env::new().await;

@@ -96,6 +96,7 @@ impl IncidentEnv for Env {
                     nodes: 3,
                     server: Some("11.8.2".into()),
                 }],
+                ..Topology::default()
             },
             n,
         ))

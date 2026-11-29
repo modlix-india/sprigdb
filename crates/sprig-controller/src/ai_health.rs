@@ -1485,7 +1485,7 @@ impl HealthLoop {
                     "{} ({}) in {} {}: {} in all",
                     r.code,
                     if r.code_name.is_empty() {
-                        "a MariaDB error"
+                        "a MariaDB-compatible error"
                     } else {
                         &r.code_name
                     },

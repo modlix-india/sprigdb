@@ -819,6 +819,13 @@ async fn retrieval_and_docs_on_an_engine_node() {
             .any(|h| h["text"].as_str().is_some_and(|x| x.contains("39420"))),
         || format!("{hits:?}"),
     );
+    ck.ok(
+        "a chunk naming the error code leads the hits",
+        hits.first()
+            .and_then(|h| h["text"].as_str())
+            .is_some_and(|x| x.contains("39420")),
+        || format!("{hits:?}"),
+    );
     let (code, body) = rest("GET", "/v1/docs/pages/reference/errors.md", who, pw, None);
     ck.ok(
         "a docs page is rebuilt from the local pack",

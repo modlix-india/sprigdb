@@ -13,7 +13,13 @@
 //! - **Routes** that Studio already serves (workload, the approvals inbox,
 //!   logic compile, the policy tester, automatic indexes) are called with
 //!   the same caller, so their own checks apply.
-//! - Results come back unreduced; the egress gate reduces them.
+//! - Results come back unreduced; the egress gate reduces them. Whether
+//!   a call's rows and values may go is decided per call
+//!   ([`GatewayHost::call_shares`]): by every database it reads (its
+//!   `db`, the databases its SQL names, and those its views and routines
+//!   read, [`super::reads`]), each with `ai.share_data` on, under the
+//!   surface's own value. Column statistics and value samples aren't read
+//!   at all when a call doesn't share.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -58,6 +64,9 @@ pub struct GatewayHost {
     core: Arc<Core>,
     caller: Caller,
     share_data: bool,
+    /// The tenant's catalog the request loaded, for each call's
+    /// `ai.share_data`; `None`: loaded per call.
+    cat: Option<Arc<sprig_catalog::TenantCatalog>>,
     /// The assistant the tools run for: the administration assistant's
     /// `decision_log` and `metrics_trend` read the DC's, the DBA's its
     /// tenant's.
@@ -179,6 +188,54 @@ fn safe(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
 
+/// The sizes of the tables a listing `r` names (its first `MAX_OBJECTS`
+/// rows), by their names as listed, from this node's engine.
+///
+/// # Errors
+/// 39110 when this node holds no replica of the tenant's unit; 39070
+/// without an engine.
+async fn listed_sizes(
+    tenant: sprig_common::ids::TenantId,
+    names: &[(String, u32)],
+    r: &ExecuteResponse,
+) -> Result<std::collections::HashMap<String, sprig_catalog::records::TableSize>> {
+    let listed: Vec<(String, u32)> = objects(r)
+        .iter()
+        .take(MAX_OBJECTS)
+        .filter_map(|m| {
+            let n = m.get("name").and_then(Value::as_str)?;
+            Some((n.to_owned(), object_for(n, names)?))
+        })
+        .collect();
+    let ids: Vec<u32> = listed.iter().map(|(_, o)| *o).collect();
+    let got = crate::tenant::catalog_records::EngineRecords::default()
+        .sizes(tenant.0, ids)
+        .await?;
+    Ok(got
+        .tables
+        .into_iter()
+        .filter_map(|t| {
+            let (n, _) = listed.iter().find(|(_, o)| *o == t.object)?;
+            Some((n.clone(), t))
+        })
+        .collect())
+}
+
+/// The object of table `name` among `names` (a database's tables as the
+/// catalog spells them): the table of exactly that name, else the one table
+/// whose name differs only in case (`lower_case_table_names`); `None` when
+/// none, or several (`T` and `t`), match.
+fn object_for(name: &str, names: &[(String, u32)]) -> Option<u32> {
+    if let Some((_, o)) = names.iter().find(|(n, _)| n == name) {
+        return Some(*o);
+    }
+    let mut folded = names.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
+    match (folded.next(), folded.next()) {
+        (Some((_, o)), None) => Some(*o),
+        _ => None,
+    }
+}
+
 impl GatewayHost {
     /// A host running as `caller`; `share_data` lets value statistics be
     /// computed at all (without it the gate would drop them anyway).
@@ -188,8 +245,110 @@ impl GatewayHost {
             core,
             caller,
             share_data,
+            cat: None,
             role: None,
         }
+    }
+
+    /// The same host reading each call's `ai.share_data` from `cat` (the
+    /// tenant catalog the request loaded).
+    #[must_use]
+    pub fn with_catalog(mut self, cat: Option<Arc<sprig_catalog::TenantCatalog>>) -> Self {
+        self.cat = cat;
+        self
+    }
+
+    /// What a call reads tenant values from, for its `ai.share_data`: its
+    /// database and a statement naming what it reads. `Ok(None)` for a
+    /// tool that sends no row values (schema, plans, counts); `Err` when
+    /// it can't be told.
+    async fn reads_of(&self, name: &str, input: &Value) -> Result<Option<(String, String)>> {
+        let (db, table) = (s(input, "db"), s(input, "table"));
+        let from = |db: &str, t: &str| format!("SELECT * FROM {}.{}", ident(db), ident(t));
+        Ok(match name {
+            "run_query" => Some((db.to_owned(), s(input, "sql").to_owned())),
+            // The tables `sensitive_columns` samples across a database are
+            // checked one by one as well.
+            "sensitive_columns" if table.is_empty() => Some((db.to_owned(), String::new())),
+            "column_stats" | "sensitive_columns" => Some((db.to_owned(), from(db, table))),
+            // Generated rows carry the parent tables' keys.
+            "generate_rows" => {
+                let fq = sprig_ai::tools::testdata::shape_queries(db, table)[2].clone();
+                let mut text = from(db, table);
+                for r in objects(&self.sql("-", fq).await?) {
+                    let part = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                    text.push_str(";\n");
+                    text.push_str(&from(&part("ref_db"), &part("ref_table")));
+                }
+                Some((db.to_owned(), text))
+            }
+            _ => None,
+        })
+    }
+
+    /// `ai.share_data` for one call: the surface's value, and on for every
+    /// database the call reads ([`Self::reads_of`], resolved through views
+    /// and routines). Off, never an error, when it can't be told: the
+    /// tenant's catalog can't be loaded, or a view or routine's sources
+    /// can't be read. Always off for the administration roles.
+    pub(crate) async fn call_shares(&self, name: &str, input: &Value) -> bool {
+        if !self.share_data || self.admin() {
+            return false;
+        }
+        match self.reads_of(name, input).await {
+            Ok(Some((db, text))) => self.text_shares(&db, &text).await,
+            Ok(None) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, tool = name, "a tool call's result is reduced: what it reads can't be told");
+                false
+            }
+        }
+    }
+
+    /// Whether `text`, run in `db`, reads only databases with
+    /// `ai.share_data` on.
+    async fn text_shares(&self, db: &str, text: &str) -> bool {
+        let cat = match &self.cat {
+            Some(c) => Some(Arc::clone(c)),
+            None => match self
+                .core
+                .studio
+                .settings_catalog(self.caller.principal.tenant)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(error = %e, "a tool call's result is reduced: no tenant catalog");
+                    return false;
+                }
+            },
+        };
+        let Some(cat) = cat else {
+            return self.caller.principal.tenant.is_none();
+        };
+        // The versions this gateway's sessions report (the SQL engine's
+        // HTTP sessions are MySQL's; MariaDB's for completeness).
+        let fs = self.core.engine.frontend.current();
+        let versions: Vec<u32> = [
+            sprig_proto_mysql::Persona::MySql84,
+            sprig_proto_mysql::Persona::MariaDb,
+        ]
+        .iter()
+        .filter_map(|p| sprig_sql::compat::vars::version_number(fs.version(*p)))
+        .collect();
+        let Some(dbs) = super::reads::databases_read(&cat, Some(db), text.as_bytes(), &versions)
+        else {
+            return false;
+        };
+        dbs.iter()
+            .all(|d| super::mcp::share_data_in(&self.core.studio, Some(&cat), Some(d)))
+    }
+
+    /// Whether reading table (or view) `db.table` reads only databases
+    /// with `ai.share_data` on.
+    pub(super) async fn table_shares(&self, db: &str, table: &str) -> bool {
+        self.text_shares(db, &format!("SELECT * FROM {}.{}", ident(db), ident(table)))
+            .await
     }
 
     /// The same host for `role`'s turns.
@@ -238,11 +397,18 @@ impl GatewayHost {
         r
     }
 
-    fn timeout(&self, db: &str) -> Duration {
-        Duration::from_millis(self.core.studio.tenant_get(
-            &sprig_studio::settings::STATEMENT_TIMEOUT_MS,
-            self.caller.principal.tenant,
-            Some(db),
+    /// `studio.statement_timeout_ms` for the caller's tenant at `db`, from
+    /// its catalog (39301 when that can't be loaded).
+    async fn timeout(&self, db: &str) -> Result<Duration> {
+        Ok(Duration::from_millis(
+            self.core
+                .studio
+                .tenant_get(
+                    &sprig_studio::settings::STATEMENT_TIMEOUT_MS,
+                    self.caller.principal.tenant,
+                    Some(db),
+                )
+                .await?,
         ))
     }
 
@@ -307,18 +473,34 @@ impl GatewayHost {
                 .collect();
             return Ok(ToolOutput::json(json!({"databases": names})));
         }
-        let r = self
-            .sql(
-                "-",
-                format!(
-                    "SELECT TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS approx_rows, \
-                     TABLE_COMMENT AS comment FROM information_schema.TABLES \
-                     WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME LIMIT {}",
-                    quote_literal(db),
-                    MAX_OBJECTS + 1
-                ),
+        // An engine database's sizes come from the engine's estimates
+        // (statistics and store sizes: nothing scanned), so its listing
+        // doesn't ask information_schema for TABLE_ROWS, which counts rows;
+        // sizes are read for the listed tables only.
+        let tables = self.engine_tables(db).await;
+        let list = |rows_col: &'static str| {
+            format!(
+                "SELECT TABLE_NAME AS name, TABLE_TYPE AS type, {rows_col}\
+                 TABLE_COMMENT AS comment FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME LIMIT {}",
+                quote_literal(db),
+                MAX_OBJECTS + 1
             )
+        };
+        let counted = "TABLE_ROWS AS approx_rows, ";
+        let mut r = self
+            .sql("-", list(if tables.is_some() { "" } else { counted }))
             .await?;
+        let mut sizes = std::collections::HashMap::new();
+        if let Some((tenant, names)) = &tables {
+            match listed_sizes(*tenant, names, &r).await {
+                Ok(s) => sizes = s,
+                Err(e) => {
+                    tracing::debug!(error = %e, "the catalog tool reads TABLE_ROWS: no sizes here");
+                    r = self.sql("-", list(counted)).await?;
+                }
+            }
+        }
         let mut objs: Vec<Value> = objects(&r)
             .into_iter()
             .map(|m| {
@@ -331,10 +513,27 @@ impl GatewayHost {
                 } else {
                     "table"
                 };
-                json!({
+                let mut o = json!({
                     "name": m.get("name"), "kind": kind,
                     "approx_rows": m.get("approx_rows"), "comment": m.get("comment"),
-                })
+                });
+                let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+                if let Some(t) = sizes.get(name) {
+                    o["approx_bytes"] = json!(t.data_bytes.saturating_add(t.index_bytes));
+                    match t.rows_from.as_str() {
+                        // 0 here means not known, never empty.
+                        "unknown" => {
+                            o["approx_rows"] = Value::Null;
+                            o["rows_unknown"] = json!(true);
+                        }
+                        "at_least" => {
+                            o["approx_rows"] = json!(t.rows);
+                            o["rows_at_least"] = json!(true);
+                        }
+                        _ => o["approx_rows"] = json!(t.rows),
+                    }
+                }
+                o
             })
             .collect();
         let more = objs.len() > MAX_OBJECTS;
@@ -343,6 +542,33 @@ impl GatewayHost {
             body: ToolBody::Json(json!({"db": db, "objects": objs, "more": more})),
             sources: vec![source("database", db, db)],
         })
+    }
+
+    /// The tables of database `db` by name with their object ids, when `db`
+    /// is an engine database of the caller's tenant; `None` otherwise, and
+    /// the listing reads `TABLE_ROWS` instead.
+    async fn engine_tables(
+        &self,
+        db: &str,
+    ) -> Option<(sprig_common::ids::TenantId, Vec<(String, u32)>)> {
+        let tenant = self.caller.principal.tenant?;
+        let cat = self.core.studio.load_tenant(Some(tenant)).await.ok()??;
+        let eng = crate::engine::catalog::of(&cat)?;
+        let d = cat.databases.iter().find(|d| d.name == db).or_else(|| {
+            cat.databases
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(db))
+        })?;
+        if !eng.dbs.contains(&d.db_id) {
+            return None;
+        }
+        let names = eng
+            .by_name
+            .iter()
+            .filter(|((dbid, _), _)| *dbid == d.db_id)
+            .filter_map(|((_, n), o)| Some((n.clone(), u32::try_from(o.0).ok()?)))
+            .collect();
+        Some((tenant, names))
     }
 
     async fn describe(&self, input: &Value) -> Result<ToolOutput> {
@@ -499,7 +725,7 @@ impl GatewayHost {
     async fn check_tile(&self, input: &Value) -> Result<ProposalCheck> {
         let (db, sql) = (s(input, "db"), s(input, "sql"));
         let caps = Caps {
-            timeout: Some(self.timeout(db)),
+            timeout: Some(self.timeout(db).await?),
             ..Caps::default()
         };
         self.read_only(db, format!("EXPLAIN {sql}"), caps)
@@ -523,7 +749,7 @@ impl GatewayHost {
         // and DELETE are only planned (EXPLAIN never runs them).
         let r = if sprig_ai::sql_guard::read_only(sql).is_ok() {
             let caps = Caps {
-                timeout: Some(self.timeout(db)),
+                timeout: Some(self.timeout(db).await?),
                 ..Caps::default()
             };
             self.read_only(db, text, caps).await?
@@ -653,7 +879,7 @@ impl GatewayHost {
     }
 
     #[allow(clippy::too_many_lines)] // the counts, then each column's values
-    async fn column_stats(&self, input: &Value) -> Result<ToolOutput> {
+    async fn column_stats(&self, input: &Value, shared: bool) -> Result<ToolOutput> {
         let (db, table) = (s(input, "db"), s(input, "table"));
         let wanted: Vec<&str> = input["cols"]
             .as_array()
@@ -710,13 +936,13 @@ impl GatewayHost {
             let c = ident(n);
             parts.push(format!("SUM({c} IS NULL)"));
             parts.push(format!("COUNT(DISTINCT {c})"));
-            if self.share_data {
+            if shared {
                 parts.push(format!("MIN({c})"));
                 parts.push(format!("MAX({c})"));
             }
         }
         let caps = Caps {
-            timeout: Some(self.timeout(db)),
+            timeout: Some(self.timeout(db).await?),
             ..Caps::default()
         };
         let r = self
@@ -731,7 +957,7 @@ impl GatewayHost {
             }
         };
         let count = num(row.first());
-        let per = if self.share_data { 4 } else { 2 };
+        let per = if shared { 4 } else { 2 };
         let mut stats = Vec::new();
         for (i, (n, ty)) in cols.iter().enumerate() {
             let at = 1 + i * per;
@@ -743,7 +969,7 @@ impl GatewayHost {
                 distinct: Some(num(row.get(at + 1))),
                 ..ColumnStats::default()
             };
-            if self.share_data {
+            if shared {
                 st.min = row.get(at + 2).cloned();
                 st.max = row.get(at + 3).cloned();
                 if i < TOP_COLUMNS {
@@ -795,7 +1021,7 @@ impl GatewayHost {
         let caps = Caps {
             max_rows: limit,
             max_bytes: 0,
-            timeout: Some(self.timeout(db)),
+            timeout: Some(self.timeout(db).await?),
         };
         let r = self.read_only(db, sql.to_owned(), caps).await?;
         Ok(ToolOutput {
@@ -838,6 +1064,17 @@ impl GatewayHost {
             )
         } else {
             let t = self.tenant_name()?;
+            // A decision names any database's objects (and its evidence
+            // their tables): only for a caller who sees every database,
+            // as `GET /v1/indexing/decisions/{id}`.
+            if super::super::workload::visible(&self.core, &self.caller)
+                .await?
+                .is_some()
+            {
+                return Err(tool_error(
+                    "the decision log names every database's objects, so it needs SPRIG_TENANT_ADMIN or a privilege on every database (*.*)",
+                ));
+            }
             if subject.parse::<u64>().is_ok() {
                 format!("/admin/v1/tenants/{t}/decisions/{subject}")
             } else {
@@ -978,7 +1215,24 @@ impl ToolHost for GatewayHost {
         }
     }
 
+    async fn shares_data(&self, spec: &ToolSpec, input: &Value) -> Result<bool> {
+        Ok(self.call_shares(spec.name, input).await)
+    }
+
     async fn call(&self, spec: &ToolSpec, input: &Value) -> Result<ToolOutput> {
+        Ok(self.call_sharing(spec, input).await?.0)
+    }
+
+    async fn call_sharing(&self, spec: &ToolSpec, input: &Value) -> Result<(ToolOutput, bool)> {
+        let shared = self.call_shares(spec.name, input).await;
+        Ok((self.run_tool(spec, input, shared).await?, shared))
+    }
+}
+
+impl GatewayHost {
+    /// Runs read tool `spec`; `shared` is the call's `ai.share_data`.
+    #[allow(clippy::too_many_lines)] // one arm per tool
+    async fn run_tool(&self, spec: &ToolSpec, input: &Value, shared: bool) -> Result<ToolOutput> {
         match spec.name {
             "search_docs" => self.search_docs(input).await,
             "catalog" => self.catalog(input).await,
@@ -1002,18 +1256,23 @@ impl ToolHost for GatewayHost {
             }
             "explain" => self.explain(input).await,
             "indexes" => self.indexes(input).await,
+            // Through Studio's route, as the caller: only the databases
+            // they may see (candidates, active indexes and recent drops).
             "auto_indexes" => {
-                let t = self.tenant_name()?;
+                self.tenant_name()?;
                 let db = s(input, "db");
-                let q = if db.is_empty() {
-                    String::new()
-                } else {
-                    format!("?db={}", super::pct(db))
-                };
-                Ok(ToolOutput::json(
-                    self.forward(&format!("/admin/v1/tenants/{t}/indexes{q}"))
-                        .await?,
-                ))
+                let mut q = "all=true".to_owned();
+                if !db.is_empty() {
+                    let _ = write!(q, "&db={}", super::pct(db));
+                }
+                let r = super::super::indexing::get_as(
+                    &self.core,
+                    &self.caller,
+                    "/v1/indexing/indexes",
+                    &q,
+                )
+                .await?;
+                Ok(ToolOutput::json(reply_json(r).await?))
             }
             "settings" => self.settings(input).await,
             "approvals" => {
@@ -1041,11 +1300,11 @@ impl ToolHost for GatewayHost {
                     sources: vec![source("approval", "approvals inbox", "/v1/recommendations")],
                 })
             }
-            "column_stats" => self.column_stats(input).await,
+            "column_stats" => self.column_stats(input, shared).await,
             "run_query" => self.run_query(input).await,
             "test_policy" if !s(input, "policy").trim().is_empty() => self.try_policy(input).await,
             "test_policy" => self.test_policy(input).await,
-            "sensitive_columns" => self.sensitive_columns(input).await,
+            "sensitive_columns" => self.sensitive_columns(input, shared).await,
             "compile_logic" => self.compile_logic(input).await,
             "decision_log" => self.decision_log(input).await,
             "check_ddl" => Ok(ToolOutput {
@@ -1186,5 +1445,24 @@ mod tests {
         assert_eq!(v[1]["automatic"], true);
         assert!(safe("fp_1a2b") && !safe("a/b") && !safe(""));
         assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn table_names_keep_their_case() {
+        let names = vec![
+            ("T".to_owned(), 1),
+            ("t".to_owned(), 2),
+            ("Orders".to_owned(), 3),
+        ];
+        assert_eq!(object_for("T", &names), Some(1));
+        assert_eq!(object_for("t", &names), Some(2));
+        assert_eq!(object_for("Orders", &names), Some(3));
+        // A listing in another case finds the one table it can be.
+        assert_eq!(object_for("orders", &names), Some(3));
+        assert_eq!(object_for("missing", &names), None);
+        // Two tables that differ only in case: no guess.
+        let names = vec![("Ab".to_owned(), 1), ("aB".to_owned(), 2)];
+        assert_eq!(object_for("ab", &names), None);
+        assert_eq!(object_for("aB", &names), Some(2));
     }
 }

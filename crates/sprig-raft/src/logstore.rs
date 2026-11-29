@@ -192,6 +192,50 @@ pub trait LogStore: Send + Sync {
     /// The log could not be read.
     fn recover(&self) -> Result<Vec<RecoveredGroup>, RaftError>;
 
+    /// [`LogStore::recover`], holding in memory only each group's entries
+    /// from `from(group)` on: `from` sees the group's hard state and
+    /// snapshot record (its `entries` may be empty: they are not read
+    /// yet) and answers the first index to keep. A store on disk reads
+    /// nothing below it, so a log far longer than what its state machine
+    /// still needs costs no memory at open. The default recovers
+    /// everything, then drops what `from` doesn't keep.
+    ///
+    /// # Errors
+    /// The log could not be read, or `from` failed.
+    fn recover_from(
+        &self,
+        from: &mut dyn FnMut(&RecoveredGroup) -> Result<u64, RaftError>,
+    ) -> Result<Vec<RecoveredGroup>, RaftError> {
+        let mut all = self.recover()?;
+        for g in &mut all {
+            if g.tombstone.is_none() {
+                let f = from(g)?;
+                g.entries.retain(|e| e.index >= f);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Calls `f` on each entry `from..to` of `group` the log holds, in
+    /// order, reading a bounded batch at a time (entries' notes are not put
+    /// back: for their indexes, terms and types). The default reads them
+    /// with [`LogStore::entries`].
+    ///
+    /// # Errors
+    /// The log could not be read, or `f` failed.
+    fn scan(
+        &self,
+        group: GroupId,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(&Entry) -> Result<(), RaftError>,
+    ) -> Result<(), RaftError> {
+        for e in self.entries(group, from, to)? {
+            f(&e)?;
+        }
+        Ok(())
+    }
+
     /// Simulation only: how long the next sync takes.
     fn sync_delay(&self) -> Duration {
         Duration::ZERO
@@ -814,7 +858,16 @@ impl LogStore for EngineLogStore {
     }
 
     fn recover(&self) -> Result<Vec<RecoveredGroup>, RaftError> {
-        on_fresh_thread(|| {
+        self.recover_from(&mut |_| Ok(0))
+    }
+
+    fn recover_from(
+        &self,
+        from: &mut dyn FnMut(&RecoveredGroup) -> Result<u64, RaftError>,
+    ) -> Result<Vec<RecoveredGroup>, RaftError> {
+        // The groups' records on a fresh thread (raft-engine's read cache);
+        // `from` runs here, between them (it may read the log itself).
+        let heads = on_fresh_thread(|| {
             let mut out = Vec::new();
             let mut groups = self.engine.raft_groups();
             groups.sort_unstable();
@@ -842,33 +895,82 @@ impl LogStore for EngineLogStore {
                     .get_message::<Snapshot>(g, KEY_SNAP)
                     .map_err(read)?
                     .unwrap_or_default();
-                let mut entries = Vec::new();
-                if let (Some(first), Some(last)) =
-                    (self.engine.first_index(g), self.engine.last_index(g))
-                {
-                    self.engine
-                        .fetch_entries_to::<EntryExt>(g, first, last + 1, None, &mut entries)
-                        .map_err(read)?;
-                }
-                let si = snapshot.get_metadata().index;
-                entries.retain(|e| e.index > si);
-                let mut hard_state = hard_state;
-                if let Some(cut) = self.put_back_recovered(g, &mut entries)? {
-                    // Never reported persisted: raft-rs re-fetches them.
-                    // The commit index learned with them may not pass the
-                    // log's end.
-                    hard_state.commit = hard_state.commit.min(cut - 1);
-                }
                 out.push(RecoveredGroup {
                     group: g,
                     hard_state,
                     snapshot,
-                    entries,
+                    entries: Vec::new(),
                     tombstone: None,
                 });
             }
             Ok(out)
-        })
+        })?;
+        let mut out = Vec::with_capacity(heads.len());
+        for mut rg in heads {
+            if rg.tombstone.is_some() {
+                out.push(rg);
+                continue;
+            }
+            let keep_from = from(&rg)?;
+            let g = rg.group;
+            let si = rg.snapshot.get_metadata().index;
+            let mut entries = on_fresh_thread(|| {
+                let mut entries = Vec::new();
+                if let (Some(first), Some(last)) =
+                    (self.engine.first_index(g), self.engine.last_index(g))
+                {
+                    let lo = first.max(keep_from).max(si + 1);
+                    if lo <= last {
+                        self.engine
+                            .fetch_entries_to::<EntryExt>(g, lo, last + 1, None, &mut entries)
+                            .map_err(|e| engine_err("read", &e))?;
+                    }
+                }
+                Ok(entries)
+            })?;
+            entries.retain(|e| e.index > si);
+            if let Some(cut) = self.put_back_recovered(g, &mut entries)? {
+                // Never reported persisted: raft-rs re-fetches them.
+                // The commit index learned with them may not pass the
+                // log's end.
+                rg.hard_state.commit = rg.hard_state.commit.min(cut - 1);
+            }
+            rg.entries = entries;
+            out.push(rg);
+        }
+        Ok(out)
+    }
+
+    fn scan(
+        &self,
+        group: GroupId,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(&Entry) -> Result<(), RaftError>,
+    ) -> Result<(), RaftError> {
+        let Some(first) = self.engine.first_index(group) else {
+            return Ok(());
+        };
+        let last = self.engine.last_index(group).unwrap_or(0);
+        let mut lo = from.max(first);
+        let hi = to.min(last + 1);
+        while lo < hi {
+            let batch = on_fresh_thread(|| {
+                let mut v = Vec::new();
+                self.engine
+                    .fetch_entries_to::<EntryExt>(group, lo, hi, Some(SCAN_BATCH), &mut v)
+                    .map_err(|e| engine_err("read", &e))?;
+                Ok(v)
+            })?;
+            let Some(next) = batch.last().map(|e| e.index + 1) else {
+                break;
+            };
+            for e in &batch {
+                f(e)?;
+            }
+            lo = next;
+        }
+        Ok(())
     }
 
     fn maintain(&self) {
@@ -887,6 +989,9 @@ impl LogStore for EngineLogStore {
         }
     }
 }
+
+/// The bytes one read of [`LogStore::scan`] holds at most (one entry more).
+const SCAN_BATCH: usize = 32 << 20;
 
 /// The encoded size of a message, for budgets and tests.
 #[must_use]

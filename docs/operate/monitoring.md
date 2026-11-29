@@ -62,7 +62,7 @@ Every request on every protocol is counted once in `sprig_gateway_statements_tot
 | `ok` | Succeeded |
 | `client` | The application caused the error: a syntax error, a duplicate key, a permission refusal |
 | `sprig` | SprigDB failed |
-| `backend` | MariaDB was unreachable or failed mid-statement (for example errors 1040, 1053, 2006, 2013) |
+| `backend` | A MariaDB backend of the earlier layout was unreachable or failed mid-statement (for example errors 1040, 1053, 2006, 2013) |
 
 Availability is the share of statements that aren't `sprig` or `backend`. Requests cancelled by `KILL` or a client hang-up aren't counted.
 
@@ -78,13 +78,15 @@ To keep the number of series bounded, a tenant gets its own `tenant` label value
 | Latency | `sprig_gateway_query_duration_seconds`, `sprig_gateway_overhead_seconds` | p99 over 1 s; overhead above 2 ms for more than 1% of statements |
 | Admission | `sprig_gateway_admission_wait_seconds`, `sprig_gateway_connections_rejected_total` | Requests queueing for admission; refused connections by `reason` |
 | Connections | `sprig_gateway_connections` (`listener`, `state`) | Approaching `gateway.max_connections` |
-| Backend pools | `sprig_backend_pool_connections`, `sprig_backend_pool_wait_seconds`, `sprig_backend_failures_total` | Pools exhausted, rising failures by `kind` |
-| Replication | `sprig_backend_replica_lag_seconds`, `sprig_backend_node_up`, `sprig_backend_writer_changes_total` | Lag above 30 s, nodes down, unexpected writer changes |
-| Clusters | `sprig_cluster_health_state`, `sprig_cluster_probe_failures_total`, `sprig_cluster_semi_sync_status` | A cluster with no writer (state 2), failing probes, semi-sync off |
+| Storage-engine nodes | `sprig_node_state`, `sprig_node_units`, `sprig_node_leaders`, `sprig_node_units_leaderless`, `sprig_node_units_under_replicated`, `sprig_node_replication_lag_entries`, `sprig_node_clock_offset_seconds` | Units with no leader or short of copies, a growing replication gap, a clock far from the others |
+| Leadership and copies | `sprig_node_sessions_moved_total`, `sprig_node_leader_transfers_total`, `sprig_node_rereplications_total`, `sprig_unit_follower_reads_total` | Sessions moved by leader changes, copies replaced after a dead node, reads served on copies |
+| Backend pools (MariaDB layout) | `sprig_backend_pool_connections`, `sprig_backend_pool_wait_seconds`, `sprig_backend_failures_total` | Pools exhausted, rising failures by `kind` |
+| Replication (MariaDB layout) | `sprig_backend_replica_lag_seconds`, `sprig_backend_node_up`, `sprig_backend_writer_changes_total` | Lag above 30 s, nodes down, unexpected writer changes |
+| Clusters (MariaDB layout) | `sprig_cluster_health_state`, `sprig_cluster_probe_failures_total`, `sprig_cluster_semi_sync_status` | A cluster with no writer (state 2), failing probes, semi-sync off |
 | Fencing | `sprig_gateway_fenced`, `sprig_gateway_fenced_writes_total`, `sprig_gateway_permit_remaining_seconds`, `sprig_agent_fenced` | A gateway or MariaDB node fenced outside a failover |
-| Failover | `sprig_controller_cluster_failovers_total`, `sprig_controller_failover_duration_seconds`, `sprig_controller_failover_loss_seconds` | Failovers, how long they took, the loss estimate |
+| Failover (MariaDB layout) | `sprig_controller_cluster_failovers_total`, `sprig_controller_failover_duration_seconds`, `sprig_controller_failover_loss_seconds` | Failovers, how long they took, the loss estimate |
 | Control plane | `sprig_controller_leader_changes_total`, `sprig_controller_loop_blocked`, `sprig_controller_jobs`, `sprig_meta_cache_staleness_seconds` | Leader churn, blocked loops, stuck jobs, metadata caches more than 2 s stale |
-| Data movement | `sprig_mover_catchup_lag_seconds`, `sprig_mover_copy_rows_total`, `sprig_mover_apply_rows_total` | Moves that stop making progress |
+| Data movement (MariaDB layout) | `sprig_mover_catchup_lag_seconds`, `sprig_mover_copy_rows_total`, `sprig_mover_apply_rows_total` | Moves that stop making progress |
 | Certificates | `sprig_gateway_cert_expiry_seconds` (`bundle`) | Under 14 days |
 | Audit | `sprig_audit_spool_bytes`, `sprig_audit_spool_max_bytes`, `sprig_audit_dropped_total` | A spool filling up |
 | Tracing | `sprig_telemetry_spans_dropped_total` | A collector that is down or too slow |
@@ -139,10 +141,10 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 
 | Alert | Severity | Fires when |
 |---|---|---|
-| `SprigReplicaLagHigh` | ticket | A replica is more than 30 s behind for 5 minutes; reads stop going to it |
-| `SprigReplicaLagCritical` | page | A replica is more than 5 minutes behind for 5 minutes |
-| `SprigClusterNoWriter` | page | A cluster has had no writer for 1 minute |
-| `SprigMoverStuck` | page | A move, split, merge, rekey or tenant migration has catch-up lag over 10 minutes, or copied and applied no rows for an hour, for 15 minutes |
+| `SprigReplicaLagHigh` | ticket | (MariaDB layout) A replica is more than 30 s behind for 5 minutes; reads stop going to it |
+| `SprigReplicaLagCritical` | page | (MariaDB layout) A replica is more than 5 minutes behind for 5 minutes |
+| `SprigClusterNoWriter` | page | (MariaDB layout) A cluster has had no writer for 1 minute |
+| `SprigMoverStuck` | page | (MariaDB layout) A move, split, merge, rekey or tenant migration has catch-up lag over 10 minutes, or copied and applied no rows for an hour, for 15 minutes |
 | `SprigMetaPropagationSlow` | ticket | Metadata caches are more than 2 s stale for 5 minutes |
 | `SprigSinkPaused` | ticket | A worker has had a paused sink for 5 minutes. The `reason` label is `failures` (39222: the destination kept failing) or `owner_privilege` (39229: the sink's owner lost `SELECT` on its source, or `SPRIG_FAN_IN` for a fan-in sink, or was locked or dropped). `SHOW SINKS` shows which sink and why; see [Sinks](../data-models/sinks.md#retries-dead-letters-and-pausing) |
 | `AuditSpoolFilling` | ticket | An audit spool is over half full for 10 minutes |
@@ -158,13 +160,17 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | `BackupMissed` | page | A cluster has no full backup younger than 26 hours |
 | `SprigTracesDropped` | ticket | More than 1,000 spans dropped in 15 minutes |
 | `SprigThrashing` | ticket | The balancer reverted one of its own moves in the last 6 hours |
+| `SprigUnitUnderReplicated` | page | Units have run short of copies for 15 minutes |
+| `SprigUnitLeaderless` | page | A node holds units with no known leader for 2 minutes |
+| `SprigClockOffsetHigh` | ticket | A node's clock is more than half the allowed offset from the others' for 2 minutes |
+| `SprigNodeDeclaredDead` | ticket | An engine node was declared dead; its units are being copied to other nodes |
 
 `BackupMissed` reads `sprig_backup_last_success_timestamp_seconds{cluster, kind}`, the time of each cluster's newest successful backup. SprigDB exports it in two places:
 
 - **Compose VM bundle.** `sprig-vm.sh backup` records each completed backup in etcd, and every controller reads the records once a minute and exports the metric.
 - **Kubernetes.** The leading SprigDB operator reads mariadb-operator's backup Jobs once a minute and exports it, with `kind="full"`, for each SprigCluster with `spec.backup`.
 
-With other backup tooling, export the metric yourself with a `cluster` label, or the alert stays silent.
+With other backup tooling, export the metric yourself with a `cluster` label, or the alert stays silent. The storage engine's own tenant backups (`sprigctl tenant backup`) don't export this metric yet, so `BackupMissed` doesn't watch them.
 
 ### Approvals (`sprig-approvals.rules.yaml`)
 
@@ -221,7 +227,7 @@ To keep them durably, give each process an audit spool with `[audit] spool_dir` 
 
 ## Tracing
 
-SprigDB traces each request across the layers it passes through, inside one process: the gateway's request span and its MariaDB round trips.
+SprigDB traces each request across the layers it passes through, inside one process.
 
 - **Head sampling.** A request is traced with probability `telemetry.trace_sample_ratio` (1%), or when an incoming W3C `traceparent` says it was sampled upstream.
 - **Tail sampling.** Every failed request, and every request slower than `telemetry.trace_slow_ms` (500 ms), is kept as well.

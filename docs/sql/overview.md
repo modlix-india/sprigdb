@@ -7,48 +7,45 @@ sidebar:
 
 # SQL overview and MySQL compatibility
 
-SprigDB speaks MySQL 8.4 on port 3306 and MariaDB on port 3307, and runs your SQL on MariaDB. Most applications, drivers, ORMs and tools work unchanged. This page says what works as on MySQL or MariaDB, what differs and why, and lists every statement SprigDB adds, with a link to its reference page.
+SprigDB speaks MySQL 8.4 on port 3306 and MariaDB on port 3307, and runs your SQL with its own planner on its own storage engine. Most applications, drivers, ORMs and tools work unchanged. This page says what works as on MySQL or MariaDB, what differs and why, and lists every statement SprigDB adds, with a link to its reference page.
 
 ## Two personas
 
 | Port | Persona | Use it for |
 |---|---|---|
-| 3306 | MySQL 8.4 | MySQL drivers, ORMs and tools. SprigDB makes MariaDB answer as MySQL 8.4 does |
-| 3307 | MariaDB | MariaDB drivers and tools; MariaDB's own SQL, unchanged |
+| 3306 | MySQL 8.4 | MySQL drivers, ORMs and tools. SprigDB answers as MySQL 8.4 does |
+| 3307 | MariaDB | MariaDB drivers and tools; MariaDB's own SQL and answers |
 
-Both see the same data. On 3306, SprigDB translates where MySQL and MariaDB differ:
+Both see the same data. Each port follows its server where MySQL and MariaDB differ:
 
 - **Server identity.** `VERSION()`, `@@version` and `@@version_comment` name MySQL on 3306 and MariaDB on 3307, so ORMs pick the right dialect. See [System variables](information-schema.md#system-variables).
 - **`sql_mode`.** MySQL 8.4's default and its modes, including `ONLY_FULL_GROUP_BY` with MySQL's rules for `GROUP BY` and `ORDER BY`.
 - **Queries.** `WITH ROLLUP` with `ORDER BY` and `GROUPING()`, `LATERAL` derived tables, MySQL-only functions, `CAST(… AS JSON)`, MySQL-only executable comments, and `max_execution_time`.
 - **DDL.** Functional key parts typed from the table's columns, MySQL's answers about long names and descending index parts, and `SHOW CREATE TABLE` in MySQL's spelling.
-- **Spatial.** SRID 4326 with MySQL's axis order, and `ORDER BY ST_Distance(…) LIMIT k` as a fast nearest-neighbour search.
-- **Metadata.** `information_schema` with MySQL 8.4's columns, `performance_schema` and `sys` for your tenant, and `EXPLAIN` with MySQL's columns and tree format. See [information_schema and SHOW](information-schema.md) and [EXPLAIN and workload](explain-and-workload.md).
+- **Metadata.** `information_schema` with MySQL 8.4's columns, `performance_schema` and `sys` for your tenant, and `EXPLAIN` with each server's columns, and `FORMAT=JSON`. See [information_schema and SHOW](information-schema.md) and [EXPLAIN and workload](explain-and-workload.md).
 - **Errors.** MySQL's error numbers and wording where they differ from MariaDB's, such as a duplicate key naming `table.PRIMARY`.
 
-The plans are always MariaDB's optimizer's.
+The plans are SprigDB's own planner's: a cost-based planner with each table's statistics, which `ANALYZE TABLE` refreshes and the node refreshes by itself after 10% of a table's rows change.
 
 ## What works unchanged
 
 Within one tenant, these behave as on a single MySQL or MariaDB server:
 
 - `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, upserts, joins, subqueries, CTEs (including recursive ones), window functions, set operations and JSON functions;
-- transactions, savepoints, `SELECT … FOR UPDATE`, locking reads and MariaDB's isolation levels;
+- transactions, savepoints, `SELECT … FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`, the four isolation levels, and InnoDB-style row, gap and next-key locks;
 - prepared statements: the binary protocol's, and SQL-level `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE` and `DEALLOCATE PREPARE` (see [SQL-level prepared statements](#sql-level-prepared-statements)); cursors, multi-statements, `LOAD DATA LOCAL INFILE` (when the client allows it and `sql.local_infile` is on), long data, bulk execute on 3307;
 - `CREATE`, `ALTER`, `DROP` and `RENAME` of databases, tables, views, indexes, sequences, procedures, functions, triggers and events; `TRUNCATE`; temporary tables;
 - users, roles and grants, with MySQL's statements (see [Tenants and accounts](tenants-and-accounts.md));
-- `GET_LOCK()` and the other user-level locks, scoped to your tenant;
+- `GET_LOCK()` and the other user-level locks, scoped to your tenant (`LOCK TABLES` on a table isn't: it fails with 39960; use a transaction);
 - `FLUSH TABLES` and `FLUSH PRIVILEGES` (accepted; there is nothing to flush).
 
-While your tables are unsharded, which is how every tenant starts, every statement runs on one MariaDB server with exactly MariaDB's semantics. The differences below appear only where SprigDB has to translate names or run a statement over several shards.
+A statement the storage engine can't run yet fails with 39960 `ER_SPRIG_NOT_ON_ENGINE`; the message names what it can't run, and nothing ran (an open transaction stays open). A statement no part of SprigDB can parse gets the server's own syntax error, 1064.
 
 ## What differs
 
-### Names are translated
+### Names are yours
 
-You name databases and tables as usual (`shop.orders`); MariaDB stores them under physical schema names (`t42_d1_g3_s1`). SprigDB translates schema names only, never table or column names, in every statement, result, `SHOW` output and error message. `DATABASE()` returns `shop`, `CURRENT_USER()` returns your own account, and you never see another tenant's names.
-
-A qualified name in a position SprigDB can't translate fails with 39051 `ER_SPRIG_NAME_REWRITE_UNSUPPORTED` rather than being sent unchanged. An unknown database fails with 1049. Tenant isolation doesn't depend on the rewrite: each tenant's MariaDB accounts are granted only its own schemas.
+You name databases and tables as usual (`shop.orders`), and the storage engine keeps them under those names, inside your tenant's own range of keys. `DATABASE()` returns `shop`, `CURRENT_USER()` returns your own account, and you never see another tenant's names.
 
 ### Reserved names
 
@@ -63,38 +60,19 @@ A qualified name in a position SprigDB can't translate fails with 39051 `ER_SPRI
 
 Internal objects are hidden from metadata and fail as missing (1146, 1054) if you name them. See [information_schema and SHOW](information-schema.md#what-is-hidden).
 
-### AUTO_INCREMENT across shards
+### Transactions
 
-On a sharded table, `AUTO_INCREMENT` values come from per-table ID blocks that all gateways share. They are unique across shards and follow `auto_increment_increment` and `auto_increment_offset`, but they aren't gap-free and aren't ordered across gateways. `LAST_INSERT_ID()` returns the statement's first value. See [Sharding](sharding.md#auto_increment).
+A transaction commits as one entry in the tenant's log: on one node at once, and on three or more nodes once a majority of the tenant's copies have it. A transaction that writes the data of several tenants (for example a parent and a child tenant) commits atomically across their units. If the outcome of a commit can't be known, because the leader stopped during it, the client gets 39441 `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` and the connection closes.
 
-### Foreign keys across table groups
+**Isolation.** Reads run at a consistent snapshot, with each port's isolation rules (`REPEATABLE READ` by default) and locking.
 
-A foreign key between tables on the same shard stays MariaDB's. A foreign key between table groups is kept by SprigDB: existing rows are checked when you add it (1452), and later writes are checked by the gateway. Actions it can't run across shards fail with 39462 `ER_SPRIG_FK_ACTION_NOT_DISTRIBUTED`. See [Sharding](sharding.md#foreign-keys-across-table-groups).
-
-### Statements that can't be distributed
-
-A statement on sharded tables runs on one shard when its conditions pin the distribution key, and otherwise on every shard, with the gateway merging, sorting and aggregating the results. A statement SprigDB can't run with exactly MariaDB's result fails with 39420 `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE`, never with a wrong answer. The message starts with a reason code, such as `window_function` or `key_change`. The reasons and the fixes are in [Sharding](sharding.md#how-statements-behave-on-sharded-tables); `EXPLAIN FORMAT=SPRIG` shows how a statement is distributed.
-
-### Transactions across shards
-
-| Transaction | Commit |
-|---|---|
-| Writes on one cluster | MariaDB's own commit, exactly as on one server |
-| Writes on several clusters | XA two-phase commit: every other cluster prepares, the last commits with SprigDB's decision record, then the prepared branches commit. A crash at any point is finished by SprigDB's resolver |
-| A cluster without XA | Decided by `txn.non_xa_policy`: `reject` (default) refuses the write that would add it, with 39440 `ER_SPRIG_CROSS_CLUSTER_WRITE_REJECTED`, before it runs; `best_effort` commits each cluster in turn (39442 `ER_SPRIG_PARTIAL_COMMIT` if only some commit); `sprig_2pc` uses SprigDB's own two-phase commit |
-
-A transaction may span at most `txn.max_branches` clusters (default 32; 39444). Each cluster prepares within `txn.prepare_timeout_ms`, and lock waits with two branches are capped by `txn.distributed_lock_wait_timeout_seconds`. If the outcome of a distributed commit can't be known, the client gets 39441 `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` and the connection closes; 39443 `ER_SPRIG_DTX_ROLLED_BACK` means the transaction was rolled back and can be retried.
-
-**Isolation.** Each shard gives MariaDB's isolation (`REPEATABLE READ` by default) and locking. A read that spans several shards reads each shard's own snapshot: shards aren't read at one common point in time. Keep data you must read consistently in one table group, which the sharding advisor does for tables that are used together.
-
-**Reads after writes.** A read after your write may go to a replica only once it has applied your write, so you always read your own writes.
+**Reads after writes.** Reads go to the node that leads the tenant's data unless the session asks for a copy, and a read on a copy is never older than the session's own writes; see [Read routing](../performance/read-routing.md).
 
 ### DDL
 
 Schema changes go through SprigDB's catalog, so every gateway sees a new definition at the same moment:
 
-- On a sharded table, a change runs on every shard, all or nothing: a shard that refuses it rolls back the shards already changed. A change that removed data and then fails on a shard is finished later by SprigDB (39480 `ER_SPRIG_DDL_FAILED`). If the shards already disagree on the table's definition, the change is refused with 39483 `ER_SPRIG_DDL_SHARD_DRIFT`.
-- One statement may not change tables of different table groups, or a sharded table and another database (39481 `ER_SPRIG_DDL_UNSUPPORTED`): run it once per table.
+- `ALTER TABLE` makes a new schema version of the table. Adding a unique index and changes that copy the table are built online, with only a short hold at the end, and an unfinished build resumes after a restart.
 - DDL inside a transaction commits it first, as in MySQL.
 - A DDL statement that names a table another DDL statement is still changing waits up to `catalog.ddl_wait_ms` (10000; tenant, data centre or global) for it, then fails with 39071 `ER_SPRIG_CATALOG_CONFLICT`, which is safe to retry.
 - Views and stored programs get your own account as `DEFINER` unless you name another account, which needs `SET_ANY_DEFINER`; see [Definers](tenants-and-accounts.md#definers).
@@ -102,13 +80,13 @@ Schema changes go through SprigDB's catalog, so every gateway sees a new definit
 
 ### Storage engines
 
-Every SprigDB table is InnoDB: Galera replicates only InnoDB, and tables are moved, copied and restored as InnoDB. A statement that asks for another engine is answered the way MySQL and MariaDB answer when that engine is turned off:
+Every table is stored in SprigDB's storage engine, and metadata shows it as `InnoDB`, the engine MySQL tools expect. A statement that asks for another engine is answered the way MySQL and MariaDB answer when that engine is turned off:
 
 | Engine asked for | `compat.engine_substitution = innodb` (default) | `= reject` |
 |---|---|---|
 | `MyISAM`, `MEMORY` (`HEAP`), `Aria`, `CSV`, `ARCHIVE` | `CREATE TABLE` makes an InnoDB table. On 3306: warnings 3161 (`Storage engine MyISAM is disabled (Table creation is disallowed).`) and 1266 (`Using storage engine InnoDB for table 't'`), as MySQL 8.4 does. On 3307: note 1266, as MariaDB does with `enforce_storage_engine=InnoDB` | The statement fails: 3161 on 3306, 1290 on 3307 |
 | `MRG_MYISAM`, `BLACKHOLE`, `FEDERATED`, `Columnstore`, `SPIDER`, `CONNECT`, `S3`, `SEQUENCE` and other engines that don't keep their rows in InnoDB | Always fails: 3161 on 3306, 1286 on 3307 | The same |
-| `InnoDB`, or a name neither server knows | Passed to MariaDB, which answers as usual (1286 for an unknown engine) | The same |
+| `InnoDB`, or a name neither server knows | Answered as the servers answer (1286 for an unknown engine) | The same |
 
 On 3306:
 
@@ -126,14 +104,13 @@ Warning	1266	Using storage engine InnoDB for table 'legacy_log'
 - `ALTER TABLE ... ENGINE=MyISAM` on 3306 leaves the table as it is, with MySQL's warning 1286 (`Unknown storage engine 'MyISAM'`); on 3307 it becomes `ENGINE=InnoDB` with note 1266.
 - A `CREATE TABLE` without `ENGINE` uses the session's `default_storage_engine`, with the same rules.
 - A partition's engine becomes InnoDB without a warning of its own.
-- Temporary tables keep the engine you name, since they are never replicated or moved.
 - `SHOW CREATE TABLE` and the catalog's DDL history show `ENGINE=InnoDB`.
 
 The session's `sql_mode` doesn't change this: substitution happens even with `NO_ENGINE_SUBSTITUTION`, which MySQL's default `sql_mode` includes. Set `compat.engine_substitution` (tenant or global) to `reject` when an application must not silently get InnoDB.
 
 ### SQL-level prepared statements
 
-`PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE` and `DEALLOCATE PREPARE` (or `DROP PREPARE`) work on every tenant. On a tenant whose tables are all unsharded, they go to MariaDB unchanged, and the session then keeps one backend connection until it ends, since SprigDB can't replay a statement MariaDB holds. Once a tenant has a sharded table, the gateway holds the statements itself, so they work across shards, clusters and moves:
+`PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE` and `DEALLOCATE PREPARE` (or `DROP PREPARE`) work on every tenant. The gateway holds the statements itself:
 
 ```sql test
 CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, total DECIMAL(10,2));
@@ -162,7 +139,7 @@ COUNT(*)
 How the gateway runs them:
 
 - **`PREPARE name FROM source`.** The source is a string literal, a user variable or any expression that gives the statement's text. The text is checked as a binary-protocol prepare would check it: names, privileges and the tables' metadata. So a mistake fails at `PREPARE`, as in MariaDB, and nothing is kept. Preparing a name that is in use first drops the old statement, even when the new one fails. Names aren't case-sensitive. Names bind in the database that is current at `PREPARE`, as in MariaDB, even if you `USE` another one before `EXECUTE`.
-- **`EXECUTE name [USING value, ...]`.** Each value can be a literal, a user variable or an expression. The gateway writes the values into the text and runs it as your own statement: it is planned again at each execution, with the shard layout of that moment, so a statement on `customer_id = ?` reaches one shard, and a shard move never leaves it stale. Privileges are checked again at each execution. The wrong number of values fails with 1210 (`Incorrect arguments to EXECUTE`).
+- **`EXECUTE name [USING value, ...]`.** Each value can be a literal, a user variable or an expression. The gateway writes the values into the text and runs it as your own statement: it is planned again at each execution, so a schema change never leaves it stale. Privileges are checked again at each execution. The wrong number of values fails with 1210 (`Incorrect arguments to EXECUTE`).
 - **`EXECUTE IMMEDIATE source [USING value, ...]`.** Prepares and runs the text once, with the same checks.
 - **`DEALLOCATE PREPARE name`.** Forgets the statement.
 - A name the session doesn't hold fails with 1243 (`Unknown prepared statement handler (name) given to EXECUTE`, or `... to DEALLOCATE PREPARE`).
@@ -177,12 +154,12 @@ Accounts belong to your tenant and are named without the tenant prefix inside SQ
 
 ### SET GLOBAL sets the tenant's defaults
 
-On one MariaDB server, `SET GLOBAL` changes the server for everyone. In SprigDB, a MariaDB server holds many tenants, so `SET GLOBAL` never reaches MariaDB. Instead, a user with `SYSTEM_VARIABLES_ADMIN` can set the tenant's defaults for five variables:
+On one MySQL or MariaDB server, `SET GLOBAL` changes the server for everyone. A SprigDB node serves many tenants, so `SET GLOBAL` never changes the node. Instead, a user with `SYSTEM_VARIABLES_ADMIN` can set the tenant's defaults for five variables:
 
 | Variable | Tenant setting | Values |
 |---|---|---|
 | `sql_mode` | `compat.global.sql_mode` | Modes of the port's persona, checked as `SET` checks them |
-| `time_zone` | `compat.global.time_zone` | A time zone MariaDB accepts, such as `'+01:00'` |
+| `time_zone` | `compat.global.time_zone` | A time zone the server accepts, such as `'+01:00'` |
 | `transaction_isolation` | `compat.global.transaction_isolation` | `READ-UNCOMMITTED`, `READ-COMMITTED`, `REPEATABLE-READ` or `SERIALIZABLE`, or `SET GLOBAL TRANSACTION ISOLATION LEVEL ...` |
 | `max_execution_time` | `compat.global.max_execution_time` | Milliseconds, 0 to 4294967295. 3306 only: on 3307 it fails with 1193, as MariaDB has no such variable |
 | `wait_timeout` | `compat.global.wait_timeout` | Seconds, 1 to 31536000 |
@@ -208,7 +185,7 @@ As on MySQL, a global value changes the sessions that start afterwards, not the 
 The rules:
 
 - Without `SYSTEM_VARIABLES_ADMIN`, `SET GLOBAL`, `SET PERSIST` and `@@global.` assignments fail with 1227 (`you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s)`).
-- Any other variable fails with 1227 even with the privilege, because it would change the MariaDB server for every tenant on it. The message lists the five variables a tenant can set.
+- Any other variable fails with 1227 even with the privilege, because it would change the node for every tenant on it. The message lists the five variables a tenant can set.
 - A value is checked before anything is stored: an unknown time zone fails with 1298, an unknown `sql_mode` or isolation level with 1231, a number out of range with 1231, and text for a number with 1232. An expression, such as `CONCAT('+0', '4:00')`, is evaluated first. If one assignment of a statement fails, none is stored.
 - Session assignments in the same statement (`SET GLOBAL time_zone = '+01:00', SESSION wait_timeout = 30`) still apply to your own session.
 - The defaults are the tenant's settings, so `SHOW SPRIG SETTINGS LIKE 'compat.global.%'` shows them, and every change is recorded with its user and the reason `SET GLOBAL`. They don't apply to other tenants.
@@ -227,9 +204,6 @@ The rules:
 | `GRANT \| REVOKE SPRIG_TENANT_ADMIN, SPRIG_SETTINGS_ADMIN, SPRIG_SINK_ADMIN, SPRIG_FAN_IN, BYPASS RLS, WATCH` | SprigDB's privileges | [Tenants and accounts](tenants-and-accounts.md#sprigdb-privileges) |
 | `GRANT \| REVOKE … ON GRAPH g NODES \| RELATIONSHIPS …` | Graph privileges | [Tenants and accounts](tenants-and-accounts.md#graph-privileges) |
 | `GRANT \| REVOKE USAGE ON [PLATFORM] CONNECTION` | Use of a sink connection | [Streams, queues and sinks](streams-queues-sinks.md#grant-and-revoke-usage-on-connection) |
-| **Sharding** | | |
-| `SPRIG PIN`, `SPRIG UNPIN` | Fix a table's place in the sharding design | [Sharding](sharding.md#sprig-pin) |
-| `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` | Pins; the advisor's design | [Sharding](sharding.md#sprig-show-advice) |
 | **Row-level security** | | |
 | `CREATE \| ALTER \| DROP POLICY` | Row policies | [Row-level security](row-level-security.md#create-policy) |
 | `ALTER TABLE … ENABLE \| DISABLE \| FORCE \| NO FORCE ROW LEVEL SECURITY`, `… SPRIG ROW LEVEL SECURITY ON \| OFF` | Switch row-level security | [Row-level security](row-level-security.md#enable-disable-and-force-row-level-security) |
@@ -272,7 +246,7 @@ The rules:
 | **Metadata, plans and workload** | | |
 | `SET @sprig_show_auto_indexes`, `SET @sprig_show_internal` | Show hidden indexes and objects | [information_schema and SHOW](information-schema.md#what-is-hidden) |
 | `information_schema.SPRIG_SETTINGS`, `information_schema.SPRIG_ROW_POLICIES` | SprigDB's views | [information_schema and SHOW](information-schema.md#sprigdbs-information_schema-views) |
-| `EXPLAIN FORMAT=SPRIG` | Distributed plans | [EXPLAIN and workload](explain-and-workload.md#explain-formatsprig) |
+| `EXPLAIN FORMAT=SPRIG` | Distributed plans (earlier MariaDB layout) | [EXPLAIN and workload](explain-and-workload.md#explain-formatsprig-mariadb-layout) |
 | `SHOW SPRIG RECOMMENDATIONS`, `SPRIG APPROVE \| IGNORE \| SNOOZE RECOMMENDATION` | Decide on recommendations | [EXPLAIN and workload](explain-and-workload.md#recommendations) |
 | **AI assistants** | | |
 | `ASK 'question' [IN DATABASE db] [ROLE data \| dba]` | A proposed query and its explanation, never run | [AI assistants](../tools/assistants.md#ask-in-sql) |
@@ -363,9 +337,8 @@ Graph errors are 39900 to 39909: `ER_SPRIG_GRAPH_SYNTAX`, `…_UNSUPPORTED`, `�
 ## Not supported in SQL
 
 - Creating, dropping, listing or switching tenants (`CREATE TENANT`, `SHOW TENANTS`, `USE TENANT`): use [sprigctl](../tools/sprigctl.md), the Admin API or Studio.
-- Declaring shard keys, table groups or reference tables in `CREATE TABLE`, and `SHOW SHARDS` or `SHOW TABLE GROUPS`: use pins, the advisor and `sprigctl shard`. See [Sharding](sharding.md).
-- Reference tables copied to every cluster: a `REFERENCE` pin leaves the table unsharded, on one cluster.
-- Splitting, merging or moving shards in SQL: `sprigctl shard split | merge | rekey`.
+- Declaring shard keys or table groups in `CREATE TABLE`, and `SHOW SHARDS`: an operator splits a table with `sprigctl shard split`. See [Shards and table groups](../concepts/shards-and-table-groups.md).
+- `LOCK TABLES` on tables (39960): use a transaction.
 - `RENAME USER`, `GRANT PROXY`, password hashes in `IDENTIFIED BY PASSWORD`, resource limits on accounts (1235).
 - `CREATE TYPE` (39710).
 - Cluster, data-centre and global settings in SQL: `sprigctl settings`.

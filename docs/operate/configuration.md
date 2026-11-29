@@ -72,6 +72,10 @@ Rules:
 - `[recovery]` has no environment override. Set it in the file.
 - Variables for any other section are ignored.
 
+The storage engine's settings aren't fields of `sprigdb.toml`: a gateway reads its `SPRIGDB_ENGINE_*` variables (and `SPRIGDB_BACKUP_*`) from the environment directly. See [Deploy on VMs](deploy-vms.md#storage-engine-nodes).
+
+`RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` size the embedding model's thread pools. When you don't set them, every role sets each to half the machine's cores (at least 1) at start, and logs the values as `embedding model threads`. See [Sizing](sizing.md#storage-engine-nodes).
+
 ## Sections and fields
 
 Paths may be relative; they are relative to the process's working directory. Run from a fixed directory, or use absolute paths.
@@ -116,7 +120,7 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 | `worker_threads` | integer | `0` | `SPRIGDB_GATEWAY_WORKER_THREADS` | Runtime threads; `0` means one per CPU. |
 | `login_mode` | `catalog` or `accounts_file` | `accounts_file` when `accounts_file` is set, else `catalog` | `SPRIGDB_GATEWAY_LOGIN_MODE` | Where logins come from. `catalog`: tenants and their users, with logical database names. `accounts_file`: a fixed list of logins on raw clusters, names unchanged (development and testing). |
 | `accounts_file` | path | none | `SPRIGDB_GATEWAY_ACCOUNTS_FILE` | In `accounts_file` mode, the TOML file of logins. Re-read within a second of a change. Missing means every login fails with 1045. |
-| `backends_file` | path | none | `SPRIGDB_GATEWAY_BACKENDS_FILE` | In `catalog` mode, the TOML file naming the MariaDB account tenant sessions run as: a `[per_user]` secret from which each user's own backend account password is derived, or a `[default]` account, or `[tenants.<name>]` entries. Read at start. A verified login with no matching entry fails with 39998. |
+| `backends_file` | path | none | `SPRIGDB_GATEWAY_BACKENDS_FILE` | Earlier MariaDB layout only. In `catalog` mode, the TOML file naming the MariaDB account tenant sessions run as: a `[per_user]` secret from which each user's own backend account password is derived, or a `[default]` account, or `[tenants.<name>]` entries. Read at start. A verified login with no matching entry fails with 39998. |
 | `listen_override` | table | `{}` | `SPRIGDB_GATEWAY_LISTEN_OVERRIDE` | Per listener name, an address that replaces the data centre's `listener.<name>.bind` for this process only, such as `{ mysql = "127.0.0.1:23306" }`. For a second gateway on one host. |
 | `workload_key_file` | path | none | `SPRIGDB_GATEWAY_WORKLOAD_KEY_FILE` | The file of versioned master secrets (`<version> <64 hex digits>` per line) that sealed query-parameter samples are encrypted under. Unset: no parameter samples are captured; statistics continue. Use the same file as the controllers. |
 | `workload_capture_off` | bool | `false` | `SPRIGDB_GATEWAY_WORKLOAD_CAPTURE_OFF` | Turns workload capture off on this gateway. A kill switch; automatic indexing then sees nothing from it. |
@@ -162,7 +166,7 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 
 ### `[agent]`
 
-The node agent runs beside a MariaDB node that SprigDB manages on a VM. See [Deploying on VMs](deploy-vms.md).
+The node agent runs beside a MariaDB node that SprigDB manages on a VM, in SprigDB's earlier MariaDB-based layout. Nodes on the storage engine don't use it.
 
 | Field | Type | Default | Environment | Meaning |
 |---|---|---|---|---|
@@ -173,7 +177,7 @@ The node agent runs beside a MariaDB node that SprigDB manages on a VM. See [Dep
 | `credentials` | text | the cluster's `sprig_ctl` reference | `SPRIGDB_AGENT_CREDENTIALS` | Secret reference of the account the agent fences with, `file:<path>#<table>`. It needs `READ_ONLY ADMIN` and `CONNECTION ADMIN`. |
 | `internal_addr` | socket address | none | `SPRIGDB_AGENT_INTERNAL_ADDR` | Where the agent's internal service listens: the backup stream and rebuild calls. Unset: the node can neither be rebuilt nor be a rebuild's source. |
 | `internal_advertise` | text | `http://` and the bound address | `SPRIGDB_AGENT_INTERNAL_ADVERTISE` | The URL other agents and workers reach the service at. |
-| `relay_addr` | socket address | none | `SPRIGDB_AGENT_RELAY_ADDR` | On a Galera node, where the relay for distributed transactions listens (port 7404 by convention); see [Shards and table groups](../concepts/shards-and-table-groups.md#the-relay-path). Needs `internal_addr` too. Unset: no relay on this node. |
+| `relay_addr` | socket address | none | `SPRIGDB_AGENT_RELAY_ADDR` | On a Galera node, where the relay for distributed transactions listens (port 7404 by convention). Needs `internal_addr` too. Unset: no relay on this node. |
 | `relay_advertise` | text | the bound address | `SPRIGDB_AGENT_RELAY_ADVERTISE` | The `host:port` gateways reach the relay at. |
 
 ### `[agent.rebuild]`

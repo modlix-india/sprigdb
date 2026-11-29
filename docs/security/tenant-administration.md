@@ -71,7 +71,7 @@ Bounds are limits an ancestor puts on a setting: a minimum, a maximum, an allowe
 
 ```sql test
 ALTER TENANT SPRIG SET BOUNDS (auto_index.max_per_table MAX 6,
-                               auto_index.mode ALLOWED ('on', 'recommend'));
+                               auto_index.mode ALLOWED ('recommend'));
 SHOW SPRIG SETTINGS LIKE 'auto_index.m%';
 ALTER TENANT SPRIG RESET BOUNDS (auto_index.max_per_table, auto_index.mode);
 ```
@@ -152,7 +152,7 @@ Both calls are audited, as `admin.tenant_suspended` and `admin.tenant_resumed`, 
 | Who | People who run the SprigDB platform | Users of a tenant with `SPRIG_TENANT_ADMIN` |
 | Account | A named operator in the platform's directory, not in any tenant | A user in the tenant's catalog |
 | Logs in with | `sprigctl login`, `sprig`, Studio operator mode | Any client, as `tenant.user` |
-| Reaches | Clusters, data centres, placement, jobs, every tenant's settings, tenant creation and deletion, failover | Their tenant and its descendants |
+| Reaches | Nodes and clusters, data centres, placement, jobs, every tenant's settings, tenant creation and deletion, failover | Their tenant and its descendants |
 | Second factor | Required by default (`operators.mfa_required`) | Optional (`auth.mfa_required`) |
 | Rights | Role `platform_operator` (everything) or `dc_operator` of named data centres | MySQL grants |
 

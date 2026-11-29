@@ -7,7 +7,7 @@ sidebar:
 
 # sprigctl
 
-`sprigctl` is the operator's command-line tool. It manages data centres, clusters, tenants, settings, automatic indexes, approvals, shards and moves, failover, logic, sinks and the rest of SprigDB through the controllers' Admin API. It never talks to etcd directly, except for the few platform-connection commands that say so.
+`sprigctl` is the operator's command-line tool. It manages data centres, storage-engine nodes and units, tenants, settings, automatic indexes, approvals, shards, backups, logic, sinks and the rest of SprigDB through the controllers' Admin API. It never talks to etcd directly, except for the few platform-connection commands that say so.
 
 This page explains how to connect and sign in, the conventions every command shares, and what each command group does, with examples. Every flag of every command is in the [sprigctl reference](../reference/sprigctl.md), generated from `sprigctl --help`.
 
@@ -114,15 +114,17 @@ The token is printed once. Save it in a file and pass it with `--token-file`.
 | Group | What it does |
 |---|---|
 | `dc` | Register, list, show, drain data centres; the latency matrix |
-| `cluster` | Register, probe, drain, retire MariaDB clusters; extract and rebuild nodes |
-| `tenant` | Create, list, show, delete tenants; users, export and import, settings, pins, moves between DCs, failover, standbys, residency |
+| `node` | Storage-engine nodes: list, show, drain, undrain, remove, restore; versions and rolling upgrades |
+| `unit` | Storage-engine units: list a gateway's units, move a copy, name a home, read copies, the balancer's view |
+| `ca` | The internal CA for the links between nodes |
+| `cluster` | Register, probe, drain, retire MariaDB clusters of the earlier layout; extract and rebuild nodes |
+| `tenant` | Create, list, show, delete tenants; users, export and import, backups and restore, settings, pins, residency; moves between DCs, failover and standbys of the earlier layout |
 | `settings` (alias `config`) | See and change settings at every scope |
-| `index` | Automatic indexes and their recommendations |
+| `index` | Automatic indexes, their events, and an operator's drop, pin, unpin and restore |
 | `recommendations` | The approvals inbox and its policies |
-| `explain` | Why an index was built, a decision, a tenant's placement |
-| `shard` | List, split, merge, re-key and move shards |
-| `job` | Mover jobs |
-| `advisor` | The sharding advisor |
+| `explain` | A decision, a tenant's placement |
+| `shard` | Split and merge a table's shards on the storage engine, and list them; `move` moves a tenant between MariaDB clusters of the earlier layout |
+| `job` | Mover jobs of the earlier layout |
 | `gateway` | The DC's gateways, and draining one |
 | `check` | Operational checks |
 | `logic` | Compile, deploy and roll back logic; logs and dead letters |
@@ -184,7 +186,7 @@ sprigctl tenant suspend acme --reason "invoice overdue"   # it and its subtree: 
 sprigctl tenant resume acme
 ```
 
-- `create` without `--cluster` homes the tenant in the least busy DC its parent's residency allows; with `--cluster`, on that cluster of the controller's DC.
+- `create` without `--cluster` homes the tenant in the least busy DC its parent's residency allows; with `--cluster`, on that cluster of the controller's DC. Least-busy homing counts MariaDB clusters only: on an engine-only deployment the tenant is homed in the DC of the controller you call (not built yet across engine-only DCs).
 - `user add` creates a user in the tenant's catalog; the user logs in as `acme.admin`. `--native` also stores a `mysql_native_password` verifier, used where the tenant's `auth.mysql_native_password` is on. Inside a tenant, administrators can also use `CREATE USER`; see [Accounts and logins](../security/accounts-and-logins.md).
 - `issuer` registers the OIDC providers and other JWT issuers whose tokens log in to the tenant, with the claim mappings that name accounts; `token-login` lets an account log in with their tokens. See [Logins with identity provider tokens](../security/external-tokens.md).
 - `delete` refuses a tenant with children (39362).
@@ -240,7 +242,7 @@ sprigctl settings set catalog.cache_max_mb 1024 --scope dc --dc fra1 --reason "b
 sprigctl settings set auto_index.mode recommend --scope object:acme.shop.orders
 sprigctl settings reset auto_index.mode --scope tenant:acme [--bounds | --all]
 sprigctl settings bounds auto_index.max_per_table --scope global --max 8
-sprigctl settings bounds auto_index.mode --scope tenant:acme --allowed off,recommend
+sprigctl settings bounds auto_index.mode --scope tenant:acme --allowed recommend
 sprigctl settings lock auto_index.mode --scope tenant:acme
 sprigctl settings unlock auto_index.mode --scope tenant:acme
 ```
@@ -250,21 +252,17 @@ sprigctl settings unlock auto_index.mode --scope tenant:acme
 ### index and explain
 
 ```sh
-sprigctl index list --tenant acme [--db shop] [--table orders] [--state active] [--recommended] [--all]
-sprigctl index show orders.sprig_auto_3f9a1c --tenant acme       # definition, evidence, validations, history
-sprigctl index recommendations --tenant acme
-sprigctl index approve orders.sprig_auto_3f9a1c --tenant acme --reason "checked the plan"
-sprigctl index reject orders.sprig_auto_3f9a1c --tenant acme --reason "write-heavy table"
-sprigctl index drop orders.sprig_auto_3f9a1c --tenant acme --yes
-sprigctl index pin orders.sprig_auto_3f9a1c --tenant acme        # freeze it in its state
-sprigctl index unpin orders.sprig_auto_3f9a1c --tenant acme
-sprigctl index restore shop.orders.idx_status --tenant acme      # bring back a retired or dropped index, pinned
-sprigctl explain query 9f1c2a7be03d4410 --tenant acme            # why an index was or wasn't built
+sprigctl index list --tenant acme [--all]                       # --all adds dropped, rejected and failed ones
+sprigctl index events --tenant acme [--kind dropped]             # candidates, builds, drops and deferrals of the last 30 days
+sprigctl index drop orders.sprig_auto_3f9a1c2b --tenant acme --reason "write-heavy table"
+sprigctl index pin orders.sprig_auto_3f9a1c2b --tenant acme      # keep it whatever the watch finds (alias freeze)
+sprigctl index unpin orders.sprig_auto_3f9a1c2b --tenant acme    # alias unfreeze
+sprigctl index restore orders.sprig_auto_3f9a1c2b --tenant acme  # build a dropped or failed index again, pinned
 sprigctl explain decision <id> --tenant acme
-sprigctl explain placement acme                                  # where its shards are and what the balancer plans
+sprigctl explain placement acme
 ```
 
-An index is named by its id from `index list`, by `[<db>.][<table>.]sprig_auto_<hex>`, or, for your own index, by `[<db>.][<table>.]<name>`. States are `validating`, `recommended`, `rolling_out`, `observing`, `active`, `retiring`, `dropping`, `dropped`, `rejected`, `failed` and `frozen`. See [Automatic indexing](../performance/automatic-indexing.md).
+An index is named by `sprig_auto_<hex>`, `table.name` or `db.table.name`. States are `recommended`, `building`, `observing`, `active`, `dropped`, `rejected` and `failed`. Recommendations are approved in the approvals inbox (`sprigctl recommendations`, below). See [Working with automatic indexes](../performance/automatic-indexing.md).
 
 ### recommendations
 
@@ -283,25 +281,31 @@ sprigctl recommendations policy --tenant acme [--db shop] [--object orders]
 
 Ids are `t<tenant>.<n>`, `dc.<dc>.<n>` or `g.<n>`. Levels are `table`, `database`, `tenant`, `dc` and `platform`. An approved item is applied on the deciding loop's next cycle, inside `--window` if given (RFC 3339, UTC, at most 30 days). See [Approvals](../concepts/approvals.md).
 
-### shard, job and advisor
+### shard and job
 
 ```sh
-sprigctl shard list acme
-sprigctl shard move acme --to fra1-c2 [--manual] [--verify full|off|sample:10] [--wait] [--pin]
-sprigctl shard move acme 3 4 --to fra1-c2 --wait                 # shard 4 of table group 3
-sprigctl shard split acme 3 4 [--at 0x9000000000000000 | --ways 3]
-sprigctl shard merge acme 3 6 7
-sprigctl shard rekey acme 3 --key customer_id [--member events=cust_id] [--shards 4] [--to fra1-c2]
-sprigctl job list [--tenant acme]
-sprigctl job show <id>
-sprigctl job cutover <id>          # let a --manual move cut over
-sprigctl job cancel <id>           # before its cutover commits
-sprigctl advisor run acme          # for a tenant without table groups
-sprigctl advisor show acme [run]
-sprigctl advisor apply acme <run>
+sprigctl --endpoint https://node1.example.com:8443 shard split 42 --object largest --ways 2
+sprigctl --endpoint https://node1.example.com:8443 shard split 42 --shard 3 --ways 4
+sprigctl --endpoint https://node1.example.com:8443 shard merge 42 3 4
+sprigctl --endpoint https://node1.example.com:8443 shard list 42
 ```
 
-See [Backups and moves](../operate/backups-and-moves.md) and the [sharding advisor](../performance/sharding-advisor.md).
+`split`, `merge` and `list` take the tenant's numeric id and run against the gateway that leads the tenant's unit; see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table).
+
+`sprigctl shard move <tenant> --to <cluster>` and the `job` commands (`list`, `show`, `cutover`, `cancel`) move tenants between MariaDB clusters of the earlier layout; see [Backups and moves](../operate/backups-and-moves.md).
+
+### node, unit and ca
+
+```sh
+sprigctl node list
+sprigctl node drain 2 --deadline 60
+sprigctl node rollout --to 0.9.1 --restart-cmd '<command>' --rollback-cmd '<command>'
+sprigctl unit move acme --from 2 --to 4
+sprigctl unit read-copies acme 2
+sprigctl ca show
+```
+
+See [Clusters](../operate/clusters.md#storage-engine-nodes) and [Upgrades](../operate/upgrades.md#storage-engine-nodes).
 
 ### gateway
 

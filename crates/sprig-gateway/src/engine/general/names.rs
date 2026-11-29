@@ -2487,6 +2487,34 @@ impl Catalog for PlanCatalog<'_> {
             .map_err(|(code, m)| sprig_exec::SqlError::new(code, "42S02", m))
     }
 
+    fn vector_distance(&self, schema: &str, name: &str, column: &str) -> Option<&'static str> {
+        // The table `table` resolves (an exact name first, then the one
+        // matching without case), so `T` and `t` keep their own indexes.
+        // An `IGNORED` index still gives its distance (MariaDB 11.8).
+        let same = |t: &&TableUse| t.db_name.eq_ignore_ascii_case(schema);
+        let exact = self
+            .g
+            .tables
+            .iter()
+            .filter(same)
+            .find(|t| t.def.name == name);
+        let t = if let Some(t) = exact {
+            t
+        } else {
+            let mut hits = self
+                .g
+                .tables
+                .iter()
+                .filter(same)
+                .filter(|t| t.def.name.eq_ignore_ascii_case(name));
+            let (Some(t), None) = (hits.next(), hits.next()) else {
+                return None;
+            };
+            t
+        };
+        crate::engine::table::vector_distance_of(&t.def, column)
+    }
+
     fn shared(&self) -> Option<Arc<dyn Catalog>> {
         Some(Arc::new(sprig_plan::catalog::Snapshot {
             tables: self
@@ -2496,6 +2524,22 @@ impl Catalog for PlanCatalog<'_> {
                 .map(|t| (t.db_name.clone(), t.def.name.clone(), Arc::clone(&t.plan)))
                 .collect(),
             default: self.g.current.clone(),
+            vectors: self
+                .g
+                .tables
+                .iter()
+                .flat_map(|t| {
+                    t.def.vectors.iter().filter_map(|k| {
+                        let c = t.def.columns.get(k.col)?;
+                        Some((
+                            t.db_name.clone(),
+                            t.def.name.clone(),
+                            c.name.clone(),
+                            k.distance.function(),
+                        ))
+                    })
+                })
+                .collect(),
         }))
     }
 }

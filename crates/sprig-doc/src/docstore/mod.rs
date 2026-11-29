@@ -33,6 +33,7 @@ pub mod pipeline;
 pub mod read;
 pub mod stats;
 pub mod ttl;
+pub mod vector;
 pub mod write;
 
 use std::collections::HashMap;
@@ -501,6 +502,8 @@ pub struct DocStore {
     /// Per tenant: how many times its collections were created, dropped
     /// or renamed here since start (the catalog follows them).
     generations: Mutex<HashMap<u64, u64>>,
+    /// The node's vector graphs over collections ([`vector::VectorHost`]).
+    vectors: std::sync::OnceLock<Arc<dyn vector::VectorHost>>,
 }
 
 impl std::fmt::Debug for DocStore {
@@ -529,6 +532,7 @@ impl DocStore {
             tenants: Mutex::new(std::collections::BTreeSet::new()),
             builds: build::Builds::default(),
             generations: Mutex::new(HashMap::new()),
+            vectors: std::sync::OnceLock::new(),
         }
     }
 
@@ -892,6 +896,9 @@ impl DocStore {
         t.commit().await?;
         self.bump_generation(tenant);
         self.cache().remove(&(tenant, name.clone()));
+        if !c.meta.search_indexes.is_empty() {
+            self.vector_graphs_changed(tenant, c.space.object, None);
+        }
         let all = c.space.all();
         self.delete_range(&all, &layout::after_prefix(&all)).await?;
         Ok(true)

@@ -65,8 +65,8 @@ also = ["troubleshooting/reading-errors.md"]
 
 [[question]]
 kind = "error-code"
-q = "driver shows a negative error number like -26116"
-contains = "-26116"
+q = "driver shows a negative error number like -25576"
+contains = "-25576"
 page = "troubleshooting/reading-errors.md"
 heading = "Negative error numbers"
 
@@ -332,7 +332,7 @@ heading = "Write pauses at cutover"
 kind = "troubleshooting"
 q = "my query is slow because it scatters to every shard"
 page = "troubleshooting/performance.md"
-also = ["performance/query-plans.md"]
+also = ["performance/query-plans.md", "performance/sharding-advisor.md", "sql/sharding.md"]
 
 [[question]]
 kind = "troubleshooting"

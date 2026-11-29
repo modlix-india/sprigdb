@@ -602,6 +602,15 @@ fn range_rows(b: &Bound, k: &stats::Known, key: KeyId, range: &KeyRange) -> Opti
 }
 
 impl Storage for TxStorage {
+    fn pending_writes(&self) -> bool {
+        self.inner
+            .tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .is_some_and(|tx| tx.engine_txn().state().has_writes)
+    }
+
     fn table_rows(&self, table: &PlanTable) -> u64 {
         self.inner
             .bound(table)

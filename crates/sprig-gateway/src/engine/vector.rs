@@ -1,0 +1,1525 @@
+//! Vector indexes of engine tables: an HNSW graph per (unit, table,
+//! column) kept as an apply-time index ([`super::applyidx`]), and the
+//! nearest-neighbour searches over it ([`Manager::nearest`], and
+//! [`StmtVectors`] for the planner's `ORDER BY VEC_DISTANCE_*(c, q)
+//! LIMIT k` path).
+//!
+//! ```text
+//! <engine dir>/vidx/u<unit>/v<object>/c<column id>-<metric, hex>-g<generation>/
+//!     def.json    what the index is of (so the node reopens it alone)
+//!     graph.bin   sprig_vector::hnsw, its trailer the log index it covers
+//! ```
+//!
+//! - **What is indexed.** A column holding little-endian `f32` values as a
+//!   binary string of `4n` bytes (what `VECTOR(n)` stores, and what
+//!   embedded columns and retrieval chunk tables hold today). A row whose
+//!   value is `NULL`, of another length, not finite, or a zero vector
+//!   under cosine stays out of the graph. The first vector fixes `n`.
+//! - **Readable at once, saved now and then.** Changes reach the graph in
+//!   the worker as they come (in batches); a commit makes them readable.
+//!   The file is written at most every [`SAVE_EVERY`] (and after a build),
+//!   so the index's log floor stays at the file's position
+//!   ([`IndexStore::durable`]); a restart loads the file and replays the
+//!   log from there.
+//! - **Removals** mark the key's node dead in the graph (walks still pass
+//!   through it). Past a fifth of the nodes dead, a thread builds the
+//!   graph again from the live ones while the worker goes on; the changes
+//!   made meanwhile are replayed onto it before it replaces the old one.
+//! - **Memory** is charged to the engine's apply-time index budget
+//!   (`Budgets::index`); an index that would pass it fails, and searches
+//!   of its table are exact.
+//! - **Searches** read the candidates' rows at the unit's latest commit
+//!   and rank them by the exact distance of their stored vectors, so a
+//!   stale graph can cost recall but never gives a wrong distance; the
+//!   list grows ×4 while too few candidates pass the caller's filter.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use sprig_common::{Result, SprigCode, SprigError};
+use sprig_engine::UnitId;
+use sprig_engine::txn::TxnOptions;
+use sprig_vector::Metric;
+use sprig_vector::hnsw::{Graph, Params};
+
+#[cfg(test)]
+use super::applyidx;
+use super::applyidx::{Dispatcher, Handle, IndexStore, Phase};
+use super::keys::{self, Space};
+use super::layout::{Layout, LayoutRecord};
+use super::row::{Datum, hidden_of};
+use super::store::Tx;
+use super::table::TableDef;
+
+/// The directory of the node's vector indexes, in the engine's.
+pub(crate) const ROOT: &str = "vidx";
+/// How often a changed graph is written to its file.
+pub(crate) const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// Changes held before they go into the graph.
+const APPLY_PENDING: usize = 256;
+/// Nodes before a graph with dead ones is worth building again.
+const COMPACT_MIN: usize = 1_000;
+/// The largest candidate list a search grows to (MongoDB's `limit` cap).
+pub(crate) const MAX_CANDIDATES: usize = 10_000;
+/// How long a reader waits for the index to cover the latest commit.
+const FRESH_WAIT: Duration = Duration::from_secs(2);
+/// A failed index is built again at most this often.
+const RETRY_FAILED: Duration = Duration::from_secs(60);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn hex(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        let _ = write!(o, "{b:02x}");
+    }
+    o
+}
+
+fn hex_bytes(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(o, "{x:02x}");
+    }
+    o
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .collect()
+}
+
+/// The distance an index ranks by, as its definition names it.
+fn metric_of(name: &str) -> Metric {
+    if name.eq_ignore_ascii_case("euclidean") {
+        Metric::Euclidean
+    } else {
+        Metric::Cosine
+    }
+}
+
+/// What one index is of: written beside its files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VecDef {
+    pub tenant: u64,
+    pub object: u32,
+    /// The row generation the index follows.
+    pub row_gen: u16,
+    /// The column, by permanent column id.
+    pub column: u32,
+    /// The column's name when the index was made (for messages).
+    pub column_name: String,
+    /// The index's name (`VECTOR INDEX` name; the column's for an index
+    /// the node made for its own searches).
+    pub name: String,
+    /// `cosine` or `euclidean`.
+    pub metric: String,
+    /// Links per node and level.
+    pub m: usize,
+    pub ef_construction: usize,
+    /// Declared by the table's definition (`false`: made for the node's
+    /// own searches, kept while its column exists).
+    pub declared: bool,
+    /// Raised at every rebuild.
+    pub generation: u64,
+    /// The table's layout record as a table whose columns never changed
+    /// has it (hex): how rows are read when the table has no record.
+    #[serde(default)]
+    pub first: String,
+}
+
+impl VecDef {
+    /// The same index (all but the generation).
+    fn same(&self, o: &Self) -> bool {
+        let strip = |d: &Self| Self {
+            generation: 0,
+            first: String::new(),
+            column_name: String::new(),
+            ..d.clone()
+        };
+        strip(self) == strip(o)
+    }
+
+    fn metric(&self) -> Metric {
+        metric_of(&self.metric)
+    }
+
+    fn unit(&self) -> UnitId {
+        sprig_engine::Engine::unit_of_tenant(self.tenant)
+    }
+
+    fn dir(&self, root: &Path) -> PathBuf {
+        root.join(format!("u{}", self.unit().0))
+            .join(format!("v{}", self.object))
+            .join(format!(
+                "c{}-{}-g{}",
+                self.column,
+                hex(&self.metric),
+                self.generation
+            ))
+    }
+
+    fn floor_name(&self) -> String {
+        format!(
+            "ai/vec/{}/{}/{}/{}/{}",
+            self.tenant, self.object, self.column, self.metric, self.generation
+        )
+    }
+
+    fn prefix(&self) -> Vec<u8> {
+        keys::rows_prefix(self.tenant, self.object, self.row_gen)
+    }
+}
+
+/// An index the definition (or the node) wants on a column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Want {
+    /// The column's position in the definition.
+    pub col: usize,
+    pub name: String,
+    pub metric: Metric,
+    pub m: Option<usize>,
+    pub declared: bool,
+}
+
+/// The vector indexes `def` declares. Empty until the definition carries
+/// `VECTOR INDEX` keys (the SQL surface adds them).
+fn declared(def: &TableDef) -> Vec<Want> {
+    def.vectors
+        .iter()
+        .map(|k| Want {
+            col: k.col,
+            name: k.name.clone(),
+            metric: match k.distance {
+                super::table::VecDistance::Euclidean => Metric::Euclidean,
+                super::table::VecDistance::Cosine => Metric::Cosine,
+            },
+            m: Some(usize::from(k.m)),
+            declared: true,
+        })
+        .collect()
+}
+
+/// Whether a declared key on column `col` under `metric` is `IGNORED`
+/// (kept up to date, never read by a plan).
+fn ignored(def: &TableDef, col: usize, metric: Metric) -> bool {
+    declared(def)
+        .iter()
+        .zip(&def.vectors)
+        .any(|(w, k)| w.col == col && w.metric == metric && k.ignored)
+}
+
+fn want_def(tenant: u64, object: u32, def: &TableDef, layout: &Layout, w: &Want) -> Option<VecDef> {
+    let cols = layout.current.columns();
+    let id = cols.get(w.col)?.id;
+    Some(VecDef {
+        tenant,
+        object,
+        row_gen: layout.row_gen,
+        column: id,
+        column_name: def.columns.get(w.col)?.name.clone(),
+        name: w.name.clone(),
+        metric: match w.metric {
+            Metric::Cosine => "cosine".into(),
+            Metric::Euclidean => "euclidean".into(),
+        },
+        // The declared M (MariaDB's default is 6, tuned for its own graph)
+        // is a floor: this graph keeps at least 16 links a level.
+        m: w.m.unwrap_or(0).max(sprig_vector::hnsw::DEFAULT_M),
+        ef_construction: sprig_vector::hnsw::DEFAULT_EF_CONSTRUCTION,
+        declared: w.declared,
+        generation: 0,
+        first: hex_bytes(&LayoutRecord::first(def).encode()),
+    })
+}
+
+/// How rows of one layout are read for an index.
+struct Extract {
+    layout: Layout,
+    /// The column's position in the layout's current list (`None`: the
+    /// column went; every row is left out).
+    col: Option<usize>,
+}
+
+fn extract_of(def: &VecDef, layout: Layout) -> Extract {
+    let col = layout
+        .current
+        .columns()
+        .iter()
+        .position(|c| c.id == def.column);
+    Extract { layout, col }
+}
+
+fn kind_layout(eng: &sprig_engine::Engine, def: &VecDef) -> Result<Option<Layout>> {
+    let mut tx = Tx::begin(eng, TxnOptions::default())?;
+    let raw = tx.get(&keys::layout_key(def.tenant, def.object))?;
+    drop(tx);
+    match raw {
+        None => Ok(None),
+        Some(raw) => LayoutRecord::decode(&raw)
+            .ok_or_else(|| SprigError::internal("engine: a table's layout record doesn't decode"))?
+            .layout(0)
+            .map(Some),
+    }
+}
+
+/// The `f32` values of a stored vector (`None`: not one).
+pub(crate) fn floats_of(d: &Datum) -> Option<Vec<f32>> {
+    let (Datum::Bytes(b) | Datum::Str(b)) = d else {
+        return None;
+    };
+    if b.is_empty() || b.len() % 4 != 0 {
+        return None;
+    }
+    let v: Vec<f32> = b
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    v.iter().all(|x| x.is_finite()).then_some(v)
+}
+
+/// A change waiting to go into the graph.
+type Change = (Vec<u8>, Option<Vec<f32>>);
+
+/// A rebuild without the dead nodes, running beside the worker.
+struct Compaction {
+    job: std::thread::JoinHandle<Graph>,
+    /// The changes made since its copy was taken, in order.
+    delta: Vec<Change>,
+}
+
+#[derive(Default)]
+struct KindState {
+    /// The graph changed since the file was written.
+    dirty: bool,
+    /// The log index the file covers.
+    saved: u64,
+    saved_at: Option<Instant>,
+    /// How long the last save took: a large graph is saved less often
+    /// (at most a twentieth of the time goes to saving).
+    save_took: Duration,
+    compaction: Option<Compaction>,
+    /// Bytes held from the index budget.
+    permit: Option<sprig_engine::budget::Permit>,
+}
+
+/// The kind of apply-time index of one vector index.
+pub(crate) struct VecKind {
+    eng: sprig_engine::Engine,
+    def: VecDef,
+    file: PathBuf,
+    ex: Mutex<Extract>,
+    /// `None` until the first vector (it fixes the dimensions).
+    graph: RwLock<Option<Graph>>,
+    pending: Mutex<Vec<Change>>,
+    state: Mutex<KindState>,
+    threads: usize,
+}
+
+impl std::fmt::Debug for VecKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VecKind")
+            .field("def", &self.def)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Threads a graph's inserts use: up to 4 (`SPRIG_VECTOR_BUILD_THREADS`
+/// sets it, for tests that need a build to take a while).
+fn build_threads() -> usize {
+    std::env::var("SPRIG_VECTOR_BUILD_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)))
+        .clamp(1, 64)
+}
+
+impl VecKind {
+    fn read_graph(&self) -> std::sync::RwLockReadGuard<'_, Option<Graph>> {
+        self.graph.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_graph(&self) -> std::sync::RwLockWriteGuard<'_, Option<Graph>> {
+        self.graph.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn decode(&self, row: &Bytes) -> Result<Vec<Datum>> {
+        let first = lock(&self.ex).layout.decode(row);
+        match first {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // A row of a column list this index hasn't seen.
+                let Some(l) = kind_layout(&self.eng, &self.def)? else {
+                    return Err(e);
+                };
+                let ex = extract_of(&self.def, l);
+                let v = ex.layout.decode(row)?;
+                *lock(&self.ex) = ex;
+                Ok(v)
+            }
+        }
+    }
+
+    /// The vector of a stored row.
+    fn vector_of(&self, row: &Bytes) -> Result<Option<Vec<f32>>> {
+        let vals = self.decode(row)?;
+        let col = lock(&self.ex).col;
+        Ok(col.and_then(|c| vals.get(c)).and_then(floats_of))
+    }
+
+    fn queue(&self, c: Change) -> Result<()> {
+        let full = {
+            let mut p = lock(&self.pending);
+            p.push(c);
+            p.len() >= APPLY_PENDING
+        };
+        if full { self.apply_pending() } else { Ok(()) }
+    }
+
+    /// Puts the waiting changes into the graph (the last change of each
+    /// key; removals first, then the new vectors in batches).
+    fn apply_pending(&self) -> Result<()> {
+        let changes = std::mem::take(&mut *lock(&self.pending));
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut st = lock(&self.state);
+        if let Some(c) = st.compaction.as_mut() {
+            c.delta.extend(changes.iter().cloned());
+        }
+        let mut last: HashMap<&[u8], usize> = HashMap::with_capacity(changes.len());
+        for (i, (k, _)) in changes.iter().enumerate() {
+            last.insert(k.as_slice(), i);
+        }
+        let mut ins: Vec<(&[u8], &[f32])> = Vec::new();
+        {
+            let mut g = self.write_graph();
+            for (i, (k, v)) in changes.iter().enumerate() {
+                if last.get(k.as_slice()) != Some(&i) {
+                    continue;
+                }
+                match v {
+                    Some(v) => ins.push((k, v)),
+                    None => {
+                        if let Some(g) = g.as_mut() {
+                            g.remove(k);
+                        }
+                    }
+                }
+            }
+            if g.is_none()
+                && let Some((_, v)) = ins.first()
+            {
+                *g = Some(Graph::new(Params {
+                    m: self.def.m,
+                    ef_construction: self.def.ef_construction,
+                    ..Params::new(v.len(), self.def.metric())
+                }));
+            }
+        }
+        // One batch per hold of the lock, so searches wait at most for
+        // one batch.
+        for part in ins.chunks(256) {
+            let mut g = self.write_graph();
+            if let Some(g) = g.as_mut() {
+                g.insert_batch(part, self.threads);
+            }
+        }
+        st.dirty = true;
+        self.charge(&mut st)
+    }
+
+    /// Charges the graph's size to the index budget.
+    fn charge(&self, st: &mut KindState) -> Result<()> {
+        let bytes = self.read_graph().as_ref().map_or(0, Graph::bytes) as u64;
+        let pool = &self.eng.budgets().index;
+        if st.permit.is_none() {
+            st.permit = Some(
+                pool.try_acquire(0)
+                    .ok_or_else(|| SprigError::internal("vector index: no budget"))?,
+            );
+        }
+        let Some(permit) = st.permit.as_mut() else {
+            return Ok(());
+        };
+        let held = permit.bytes();
+        if bytes > held {
+            if !permit.grow(bytes - held) {
+                let mut e = SprigError::new(
+                    SprigCode::MemoryLimit,
+                    format!(
+                        "the vector index on {} needs {} MB, more than the apply-time index \
+                         memory left ({} of {} MB used); searches of its table are exact",
+                        self.def.column_name,
+                        bytes >> 20,
+                        pool.used() >> 20,
+                        pool.limit() >> 20
+                    ),
+                );
+                e.retryable = false;
+                return Err(e);
+            }
+        } else if held > bytes {
+            permit.shrink(held - bytes);
+        }
+        Ok(())
+    }
+
+    /// Starts a rebuild without the dead nodes when they pass a fifth, or
+    /// puts a finished one in place.
+    fn maybe_compact(&self) {
+        let mut st = lock(&self.state);
+        if let Some(c) = st.compaction.as_ref()
+            && c.job.is_finished()
+        {
+            let Some(c) = st.compaction.take() else {
+                return;
+            };
+            let Ok(mut fresh) = c.job.join() else {
+                tracing::warn!(index = %self.def.name, "vector index rebuild failed; the old graph stays");
+                return;
+            };
+            let mut last: HashMap<&[u8], usize> = HashMap::new();
+            for (i, (k, _)) in c.delta.iter().enumerate() {
+                last.insert(k.as_slice(), i);
+            }
+            let mut ins: Vec<(&[u8], &[f32])> = Vec::new();
+            for (i, (k, v)) in c.delta.iter().enumerate() {
+                if last.get(k.as_slice()) != Some(&i) {
+                    continue;
+                }
+                match v {
+                    Some(v) => ins.push((k, v)),
+                    None => {
+                        fresh.remove(k);
+                    }
+                }
+            }
+            fresh.insert_batch(&ins, self.threads);
+            *self.write_graph() = Some(fresh);
+            st.dirty = true;
+            if let Err(e) = self.charge(&mut st) {
+                tracing::warn!(index = %self.def.name, error = %e, "vector index over budget after a rebuild");
+            }
+            tracing::info!(index = %self.def.name, "vector index rebuilt without its removed vectors");
+            return;
+        }
+        if st.compaction.is_some() {
+            return;
+        }
+        let items: Vec<(Arc<[u8]>, Vec<f32>)> = {
+            let g = self.read_graph();
+            let Some(g) = g.as_ref() else {
+                return;
+            };
+            if g.nodes() < COMPACT_MIN || g.dead() * 5 <= g.nodes() {
+                return;
+            }
+            g.live().map(|(k, v)| (Arc::clone(k), v.to_vec())).collect()
+        };
+        let p = self.read_graph().as_ref().map(Graph::params);
+        let Some(p) = p else {
+            return;
+        };
+        let threads = self.threads;
+        let job = std::thread::Builder::new()
+            .name("sprig-vec-rebuild".into())
+            .spawn(move || {
+                let mut g = Graph::new(p);
+                for part in items.chunks(65_536) {
+                    let refs: Vec<(&[u8], &[f32])> = part
+                        .iter()
+                        .map(|(k, v)| (k.as_ref(), v.as_slice()))
+                        .collect();
+                    g.insert_batch(&refs, threads);
+                }
+                g
+            });
+        match job {
+            Ok(job) => {
+                st.compaction = Some(Compaction {
+                    job,
+                    delta: Vec::new(),
+                });
+            }
+            Err(e) => {
+                tracing::warn!(index = %self.def.name, error = %e, "vector index rebuild not started");
+            }
+        }
+    }
+
+    /// Writes the graph's file as covering `applied`.
+    fn save(&self, applied: u64) -> Result<()> {
+        let g = self.read_graph();
+        let meta = applied.to_le_bytes();
+        match g.as_ref() {
+            Some(g) => g.save(&self.file, &meta),
+            None => Graph::new(Params::new(1, self.def.metric())).save(&self.file, &meta),
+        }
+        .map_err(|e| SprigError::internal(format!("vector index file: {e}")))
+    }
+
+    /// The `k` keys `search` finds nearest `q` in the graph (with the
+    /// graph's distance), nearest first.
+    fn search(&self, q: &[f32], k: usize, ef: usize) -> Vec<(Arc<[u8]>, f32)> {
+        self.read_graph()
+            .as_ref()
+            .map(|g| g.search(q, k, ef, None))
+            .unwrap_or_default()
+    }
+
+    /// Vectors in the graph, and its bytes.
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        self.read_graph()
+            .as_ref()
+            .map_or((0, 0), |g| (g.len(), g.bytes()))
+    }
+}
+
+impl IndexStore for VecKind {
+    fn upsert(&self, key: &[u8], row: &Bytes, _seq: u64) -> Result<()> {
+        let v = self.vector_of(row)?;
+        self.queue((key.to_vec(), v))
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        self.queue((key.to_vec(), None))
+    }
+
+    fn clear(&self) -> Result<()> {
+        lock(&self.pending).clear();
+        let mut st = lock(&self.state);
+        // A rebuild under way is of rows that went.
+        st.compaction = None;
+        if let Some(g) = self.write_graph().as_mut() {
+            g.clear();
+        }
+        st.dirty = true;
+        self.charge(&mut st)
+    }
+
+    fn commit(&self, _applied: u64) -> Result<()> {
+        self.apply_pending()?;
+        self.maybe_compact();
+        Ok(())
+    }
+
+    fn durable(&self, applied: u64) -> u64 {
+        let mut st = lock(&self.state);
+        // Nothing changed since the file was written: it covers `applied`
+        // too (a restart replays from the higher of its trailer and the
+        // floor).
+        if !st.dirty && st.saved_at.is_some() {
+            st.saved = st.saved.max(applied);
+            return applied;
+        }
+        let every = SAVE_EVERY.max(st.save_took * 20);
+        if st.saved_at.is_some_and(|t| t.elapsed() < every) {
+            return st.saved;
+        }
+        drop(st);
+        let t0 = Instant::now();
+        let r = self.save(applied);
+        let mut st = lock(&self.state);
+        st.save_took = t0.elapsed();
+        match r {
+            Ok(()) => {
+                if st.saved_at.is_none() {
+                    let (n, bytes) = self.sizes();
+                    tracing::info!(index = %self.def.name, tenant = self.def.tenant, vectors = n, bytes,
+                        "vector index built and saved");
+                }
+                st.dirty = false;
+                st.saved = applied;
+                st.saved_at = Some(Instant::now());
+                applied
+            }
+            Err(e) => {
+                tracing::warn!(index = %self.def.name, error = %e, "vector index not saved; the log keeps what it needs");
+                st.saved_at = Some(Instant::now());
+                st.saved
+            }
+        }
+    }
+}
+
+/// One index: its definition, graph and handle.
+pub(crate) struct VecIndex {
+    def: VecDef,
+    kind: Arc<VecKind>,
+    handle: Arc<Handle>,
+    dir: PathBuf,
+    made: Instant,
+}
+
+impl std::fmt::Debug for VecIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VecIndex")
+            .field("def", &self.def)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VecIndex {
+    /// The index's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.def.name
+    }
+
+    /// Where it is.
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> Phase {
+        self.handle.phase()
+    }
+
+    /// Vectors in the graph, and the bytes it holds.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        self.kind.sizes()
+    }
+}
+
+struct TableIdx {
+    /// The catalog version of the definition last synced (0: recovered
+    /// from disk, not checked yet).
+    version: u64,
+    indexes: Vec<Arc<VecIndex>>,
+}
+
+/// The node's vector indexes.
+pub(crate) struct Manager {
+    d: Arc<Dispatcher>,
+    root: PathBuf,
+    tables: Mutex<HashMap<(u64, u32), TableIdx>>,
+}
+
+impl std::fmt::Debug for Manager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Manager")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
+
+/// The node's manager, once the apply-time indexes started.
+pub(crate) fn manager() -> Option<&'static Arc<Manager>> {
+    MANAGER.get()
+}
+
+/// For the node's dispatcher, while it starts (before it replays the log):
+/// reopens the vector indexes on disk and says, per unit, the lowest entry
+/// they hold.
+pub(crate) fn recover_node(d: &Arc<Dispatcher>) -> Vec<(UnitId, u64)> {
+    if MANAGER.get().is_some() {
+        return Vec::new();
+    }
+    let m = Manager::new(d);
+    let lows = m.reopen_all();
+    let _ = MANAGER.set(m);
+    lows
+}
+
+fn remove_dir(dir: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %dir.display(), error = %e, "vector index files not removed");
+    }
+}
+
+/// Every vector index directory under `root` with its definition.
+fn on_disk(root: &Path) -> Vec<(VecDef, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(units) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for u in units.flatten() {
+        let Ok(objects) = std::fs::read_dir(u.path()) else {
+            continue;
+        };
+        for o in objects.flatten() {
+            if !o.file_name().to_string_lossy().starts_with('v') {
+                continue;
+            }
+            let Ok(idx) = std::fs::read_dir(o.path()) else {
+                continue;
+            };
+            for i in idx.flatten() {
+                let dir = i.path();
+                match std::fs::read(dir.join("def.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<VecDef>(&b).ok())
+                {
+                    Some(def) => out.push((def, dir)),
+                    None => remove_dir(&dir),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn kind_of(
+    eng: &sprig_engine::Engine,
+    def: &VecDef,
+    dir: &Path,
+    layout: Option<Layout>,
+    graph: Option<Graph>,
+    saved: u64,
+) -> Result<Arc<VecKind>> {
+    let layout = match layout {
+        Some(l) => l,
+        None => match kind_layout(eng, def)? {
+            Some(l) => l,
+            None => unhex(&def.first)
+                .and_then(|b| LayoutRecord::decode(&b))
+                .map(|r| r.layout(0))
+                .transpose()?
+                .ok_or_else(|| SprigError::internal("vector index: no row layout"))?,
+        },
+    };
+    let k = Arc::new(VecKind {
+        eng: eng.clone(),
+        def: def.clone(),
+        file: dir.join("graph.bin"),
+        ex: Mutex::new(extract_of(def, layout)),
+        graph: RwLock::new(graph),
+        pending: Mutex::new(Vec::new()),
+        state: Mutex::new(KindState {
+            saved,
+            saved_at: (saved > 0).then(Instant::now),
+            ..KindState::default()
+        }),
+        threads: build_threads(),
+    });
+    {
+        let mut st = lock(&k.state);
+        k.charge(&mut st)?;
+    }
+    Ok(k)
+}
+
+impl Manager {
+    fn new(d: &Arc<Dispatcher>) -> Arc<Self> {
+        Arc::new(Self {
+            d: Arc::clone(d),
+            // Not under `idx/`: full text reopens every directory there as
+            // one of its own and removes what it can't read.
+            root: d.engine().data_dir().join(ROOT),
+            tables: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A manager of `eng`'s vector indexes on a dispatcher of its own
+    /// (tests; the node's comes with the full-text one).
+    ///
+    /// # Errors
+    /// The observer couldn't start.
+    #[cfg(test)]
+    pub(crate) fn open_alone(eng: &sprig_engine::Engine) -> Result<Arc<Self>> {
+        let mut made = None;
+        applyidx::attach(eng, |d| {
+            let m = Self::new(d);
+            let lows = m.reopen_all();
+            made = Some(m);
+            lows
+        })?;
+        made.ok_or_else(|| SprigError::internal("vector indexes: no manager"))
+    }
+
+    /// Registers the indexes on disk; returns per unit the entry they hold.
+    fn reopen_all(self: &Arc<Self>) -> Vec<(UnitId, u64)> {
+        let eng = self.d.engine().clone();
+        let mut lows = Vec::new();
+        let mut t = lock(&self.tables);
+        for (def, dir) in on_disk(&self.root) {
+            let opened = (|| -> Result<Option<(Arc<VecKind>, u64)>> {
+                let Ok((g, meta)) = Graph::load(&dir.join("graph.bin")) else {
+                    return Ok(None);
+                };
+                let saved = <[u8; 8]>::try_from(meta.as_slice()).map_or(0, u64::from_le_bytes);
+                let floor = eng.log_floor_of(def.unit(), &def.floor_name()).unwrap_or(0);
+                let from = saved.max(floor);
+                if from < eng.last_applied_of(def.unit())
+                    && eng
+                        .log_first_index_of(def.unit())
+                        .is_none_or(|f| f > from + 1)
+                {
+                    let _ = eng.clear_log_floor(&def.floor_name());
+                    return Ok(None);
+                }
+                let graph = (!g.is_empty() || g.nodes() > 0).then_some(g);
+                Ok(Some((kind_of(&eng, &def, &dir, None, graph, from)?, from)))
+            })();
+            match opened {
+                Ok(Some((kind, from))) => {
+                    tracing::info!(index = %def.name, tenant = def.tenant, vectors = kind.sizes().0, from,
+                        "vector index reopened from its file");
+                    lows.push((def.unit(), from));
+                    let handle = self.d.register(
+                        def.floor_name(),
+                        def.unit(),
+                        def.prefix(),
+                        Arc::clone(&kind) as Arc<dyn IndexStore>,
+                        Some(from),
+                    );
+                    t.entry((def.tenant, def.object))
+                        .or_insert_with(|| TableIdx {
+                            version: 0,
+                            indexes: Vec::new(),
+                        })
+                        .indexes
+                        .push(Arc::new(VecIndex {
+                            def,
+                            kind,
+                            handle,
+                            dir,
+                            made: Instant::now(),
+                        }));
+                }
+                Ok(None) => {
+                    // Built again when next wanted.
+                    tracing::info!(dir = %dir.display(), "vector index file missing, damaged or too old; it is built again");
+                    let _ = eng.clear_log_floor(&def.floor_name());
+                    remove_dir(&dir);
+                }
+                Err(e) => {
+                    tracing::warn!(dir = %dir.display(), error = %e, "vector index not reopened; it is built again when used");
+                    remove_dir(&dir);
+                }
+            }
+        }
+        lows
+    }
+
+    fn drop_index(&self, ix: &VecIndex) {
+        self.d.drop_index(&ix.handle);
+        remove_dir(&ix.dir);
+    }
+
+    fn create(&self, def: VecDef, layout: Layout) -> Result<Arc<VecIndex>> {
+        let dir = def.dir(&self.root);
+        remove_dir(&dir);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| SprigError::internal(format!("vector index directory: {e}")))?;
+        let json = serde_json::to_vec_pretty(&def)
+            .map_err(|e| SprigError::internal(format!("vector index definition: {e}")))?;
+        std::fs::write(dir.join("def.json"), json)
+            .map_err(|e| SprigError::internal(format!("vector index definition: {e}")))?;
+        let kind = kind_of(self.d.engine(), &def, &dir, Some(layout), None, 0)?;
+        tracing::info!(index = %def.name, tenant = def.tenant, object = def.object,
+            generation = def.generation, "vector index build started");
+        let handle = self.d.register(
+            def.floor_name(),
+            def.unit(),
+            def.prefix(),
+            Arc::clone(&kind) as Arc<dyn IndexStore>,
+            None,
+        );
+        Ok(Arc::new(VecIndex {
+            def,
+            kind,
+            handle,
+            dir,
+            made: Instant::now(),
+        }))
+    }
+
+    /// Brings `def`'s vector indexes in line with what it declares, plus
+    /// `extra` and the node's own indexes on columns that still exist:
+    /// builds the missing ones (started, not waited for) and drops the
+    /// ones that went. Returns them.
+    ///
+    /// # Errors
+    /// An index couldn't be created.
+    pub(crate) fn sync_table(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        sp: &Space,
+        extra: Option<&Want>,
+    ) -> Result<Vec<Arc<VecIndex>>> {
+        let object = sp.object;
+        let mut tables = lock(&self.tables);
+        let mut wants = declared(def);
+        if let Some(w) = extra
+            && !wants.iter().any(|x| x.col == w.col && x.metric == w.metric)
+        {
+            wants.push(w.clone());
+        }
+        if let Some(t) = tables.get(&(tenant, object))
+            && t.version == def.version
+            && wants.iter().all(|w| {
+                t.indexes.iter().any(|x| {
+                    Some(x.def.column) == sp.layout.current.columns().get(w.col).map(|c| c.id)
+                        && x.def.metric() == w.metric
+                })
+            })
+        {
+            return Ok(t.indexes.clone());
+        }
+        let had = tables
+            .remove(&(tenant, object))
+            .map(|t| t.indexes)
+            .unwrap_or_default();
+        // The node's own indexes stay while their column is there.
+        for x in &had {
+            if !x.def.declared
+                && let Some(col) = sp
+                    .layout
+                    .current
+                    .columns()
+                    .iter()
+                    .position(|c| c.id == x.def.column)
+                && !wants
+                    .iter()
+                    .any(|w| w.col == col && w.metric == x.def.metric())
+            {
+                wants.push(Want {
+                    col,
+                    name: x.def.name.clone(),
+                    metric: x.def.metric(),
+                    m: Some(x.def.m),
+                    declared: false,
+                });
+            }
+        }
+        let mut used = vec![false; had.len()];
+        let mut out = Vec::with_capacity(wants.len());
+        for w in &wants {
+            let Some(mut want) = want_def(tenant, object, def, &sp.layout, w) else {
+                continue;
+            };
+            if let Some(i) = had.iter().enumerate().position(|(i, x)| {
+                !used[i]
+                    && x.def.same(&want)
+                    && match x.handle.phase() {
+                        Phase::Ready | Phase::Building => true,
+                        // A failed index is tried again now and then.
+                        Phase::Failed(_) => x.made.elapsed() < RETRY_FAILED,
+                        Phase::Stopped => false,
+                    }
+            }) {
+                used[i] = true;
+                *lock(&had[i].kind.ex) = extract_of(&had[i].def, (*sp.layout).clone());
+                out.push(Arc::clone(&had[i]));
+                continue;
+            }
+            want.generation = had
+                .iter()
+                .filter(|x| x.def.column == want.column && x.def.metric == want.metric)
+                .map(|x| x.def.generation + 1)
+                .max()
+                .unwrap_or(0);
+            out.push(self.create(want, (*sp.layout).clone())?);
+        }
+        for (i, x) in had.iter().enumerate() {
+            if !used[i] {
+                self.drop_index(x);
+            }
+        }
+        if !out.is_empty() {
+            tables.insert(
+                (tenant, object),
+                TableIdx {
+                    version: def.version,
+                    indexes: out.clone(),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// The node's own index on column `col` of `def` under `metric` (made
+    /// and built if missing), for its own searches.
+    ///
+    /// # Errors
+    /// It couldn't be created.
+    pub(crate) fn ensure_column(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        sp: &Space,
+        col: usize,
+        metric: Metric,
+    ) -> Result<Option<Arc<VecIndex>>> {
+        let name = def
+            .columns
+            .get(col)
+            .map(|c| c.name.clone())
+            .ok_or_else(|| SprigError::internal("vector index: no such column"))?;
+        let w = Want {
+            col,
+            name,
+            metric,
+            m: None,
+            declared: false,
+        };
+        let id = sp.layout.current.columns().get(col).map(|c| c.id);
+        Ok(self
+            .sync_table(tenant, def, sp, Some(&w))?
+            .into_iter()
+            .find(|x| Some(x.def.column) == id && x.def.metric() == metric))
+    }
+
+    /// The index on column `col` of `def` under `metric`, if there is one
+    /// (declared or the node's own).
+    ///
+    /// # Errors
+    /// The definitions couldn't be synced.
+    pub(crate) fn index_of(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        sp: &Space,
+        col: usize,
+        metric: Metric,
+    ) -> Result<Option<Arc<VecIndex>>> {
+        let id = sp.layout.current.columns().get(col).map(|c| c.id);
+        let has = lock(&self.tables)
+            .get(&(tenant, sp.object))
+            .is_some_and(|t| !t.indexes.is_empty());
+        if !has && declared(def).is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .sync_table(tenant, def, sp, None)?
+            .into_iter()
+            .find(|x| Some(x.def.column) == id && x.def.metric() == metric))
+    }
+
+    /// Stops every index's worker, keeping files and floors.
+    #[cfg(test)]
+    pub(crate) fn shutdown(&self) {
+        let tables = std::mem::take(&mut *lock(&self.tables));
+        for t in tables.into_values() {
+            for ix in t.indexes {
+                self.d.stop(&ix.handle);
+            }
+        }
+    }
+
+    /// Drops every index of `tenant`'s tables, with files and floors: the
+    /// tenant was deleted and its unit left this node.
+    pub(crate) fn forget_tenant(&self, tenant: u64) {
+        self.retain_tables(tenant, &|_| false);
+        remove_dir(&self.root.join(format!("u{tenant}")));
+    }
+
+    /// Drops every index of tables of `tenant` that `keep` doesn't name.
+    pub(crate) fn retain_tables(&self, tenant: u64, keep: &dyn Fn(u32) -> bool) {
+        let mut tables = lock(&self.tables);
+        let gone: Vec<(u64, u32)> = tables
+            .keys()
+            .filter(|(t, o)| *t == tenant && !keep(*o))
+            .copied()
+            .collect();
+        for k in gone {
+            if let Some(t) = tables.remove(&k) {
+                for ix in &t.indexes {
+                    self.drop_index(ix);
+                }
+            }
+        }
+    }
+
+    /// The `k` rows of `def` nearest `q` by column `col` under `metric`,
+    /// nearest first, at the unit's latest commit, that `keep` takes (it
+    /// sees the row key after its prefix and the row): exact distances of
+    /// the stored vectors; ties by row key. `None` when no index is ready
+    /// (none, building, failed, or not caught up with the latest commit
+    /// within 2 s): the caller searches exactly.
+    ///
+    /// # Errors
+    /// A read failed.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)] // the table, the column, the query and its bounds
+    pub(crate) fn nearest(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        sp: &Space,
+        col: usize,
+        metric: Metric,
+        q: &[f32],
+        k: usize,
+        ef: usize,
+        keep: Option<RowKeep<'_>>,
+    ) -> Result<Option<Nearest>> {
+        let Some(ix) = self.index_of(tenant, def, sp, col, metric)? else {
+            return Ok(None);
+        };
+        ix.nearest(&self.d, q, k, ef, keep)
+            .map(Some)
+            .or_else(|e| {
+                if e.code() == Some(SprigCode::SearchUnavailable) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            })
+            .map(Option::flatten)
+    }
+}
+
+/// A search's filter: the candidate's row key (after its prefix) and row.
+pub(crate) type RowKeep<'a> = &'a dyn Fn(&[u8], &[Datum]) -> bool;
+
+/// One row a search found.
+#[derive(Debug, Clone)]
+pub(crate) struct Hit {
+    /// The row key after its prefix.
+    pub key: Vec<u8>,
+    /// The exact distance of its stored vector.
+    pub distance: f64,
+    /// The row.
+    pub row: Vec<Datum>,
+}
+
+/// A search's rows.
+#[derive(Debug, Clone)]
+pub(crate) struct Nearest {
+    /// Nearest first.
+    pub hits: Vec<Hit>,
+}
+
+impl VecIndex {
+    /// See [`Manager::nearest`]. `None` when it isn't ready.
+    fn nearest(
+        &self,
+        d: &Dispatcher,
+        q: &[f32],
+        k: usize,
+        ef: usize,
+        keep: Option<RowKeep<'_>>,
+    ) -> Result<Option<Nearest>> {
+        match self.handle.phase() {
+            Phase::Ready => {}
+            Phase::Building | Phase::Failed(_) | Phase::Stopped => return Ok(None),
+        }
+        // A table split into shard units keeps rows the graph (which follows
+        // the tenant's own unit) never sees: exact.
+        if self
+            .kind
+            .eng
+            .object_map(self.def.tenant, self.def.object)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let catch_up = || self.handle.sync(d, d.target(self.def.unit()), FRESH_WAIT);
+        let on_runtime = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let caught = if on_runtime {
+            tokio::task::block_in_place(catch_up)
+        } else {
+            catch_up()
+        };
+        match caught {
+            Ok(()) => {}
+            // Still behind the latest commit (a burst of writes): this
+            // search is exact; the graph is an optimisation, never a
+            // reason for a statement to fail.
+            Err(e) if e.code() == Some(SprigCode::SearchWaitTimeout) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let metric = self.def.metric();
+        let prefix = self.def.prefix();
+        let mut want = k.clamp(1, MAX_CANDIDATES);
+        let mut read: HashMap<Arc<[u8]>, Option<Hit>> = HashMap::new();
+        let mut tx = Tx::begin(self.kind.eng_ref(), TxnOptions::default())?;
+        loop {
+            let found = self.kind.search(q, want, ef.max(want));
+            let full = found.len() >= want;
+            let mut full_key = prefix.clone();
+            for (key, _) in &found {
+                if read.contains_key(key) {
+                    continue;
+                }
+                full_key.truncate(prefix.len());
+                full_key.extend_from_slice(key);
+                let hit = match tx.get(&full_key)? {
+                    None => None,
+                    Some(raw) => {
+                        let row = self.kind.decode(&raw)?;
+                        let col = lock(&self.kind.ex).col;
+                        col.and_then(|c| row.get(c))
+                            .and_then(floats_of)
+                            .filter(|v| v.len() == q.len())
+                            .map(|v| sprig_vector::brute::distance(metric, q, &v))
+                            .filter(|d| d.is_finite())
+                            .and_then(|distance| {
+                                keep.is_none_or(|f| f(key, &row)).then(|| Hit {
+                                    key: key.to_vec(),
+                                    distance,
+                                    row,
+                                })
+                            })
+                    }
+                };
+                read.insert(Arc::clone(key), hit);
+            }
+            let passing = read.values().filter(|h| h.is_some()).count();
+            if passing >= k || !full || want >= MAX_CANDIDATES {
+                let mut hits: Vec<Hit> = read.into_values().flatten().collect();
+                hits.sort_by(|a, b| {
+                    a.distance
+                        .total_cmp(&b.distance)
+                        .then_with(|| a.key.cmp(&b.key))
+                });
+                hits.truncate(k);
+                return Ok(Some(Nearest { hits }));
+            }
+            want = (want * 4).min(MAX_CANDIDATES);
+        }
+    }
+
+    /// The primary key values of a row this index found.
+    pub(crate) fn pk_of(&self, def: &TableDef, hit: &Hit) -> Result<Vec<Datum>> {
+        if def.hidden {
+            let mut full = self.def.prefix();
+            full.extend_from_slice(&hit.key);
+            return Ok(vec![hidden_of(&full)?]);
+        }
+        Ok(def
+            .pk
+            .iter()
+            .map(|&p| hit.row.get(p).cloned().unwrap_or(Datum::Null))
+            .collect())
+    }
+}
+
+impl VecKind {
+    fn eng_ref(&self) -> &sprig_engine::Engine {
+        &self.eng
+    }
+}
+
+/// Brings the vector indexes of `tenant`'s engine tables in line with the
+/// catalog `cat` after a DDL statement (drops those of tables that went),
+/// and waits for the builds it started, as the servers build a key before
+/// they answer.
+pub(crate) async fn after_ddl(tenant: u64, cat: &super::catalog::EngineCatalog) {
+    let Some(m) = manager() else {
+        return;
+    };
+    let Ok(eng) = super::engine() else {
+        return;
+    };
+    let mut with: Vec<u32> = Vec::new();
+    let mut builds = Vec::new();
+    for (obj, parsed) in &cat.tables {
+        let Ok(def) = parsed.as_ref().as_ref() else {
+            continue;
+        };
+        let Ok(object) = u32::try_from(obj.0) else {
+            continue;
+        };
+        with.push(object);
+        let has = lock(&m.tables).contains_key(&(tenant, object));
+        if declared(def).is_empty() && !has {
+            continue;
+        }
+        let sp = match eng.space(tenant, def).await {
+            Ok(sp) => sp,
+            Err(e) => {
+                tracing::warn!(tenant, object, error = %e, "vector indexes not checked after a DDL statement");
+                continue;
+            }
+        };
+        match m.sync_table(tenant, def, &sp, None) {
+            Ok(ixs) => builds.extend(ixs),
+            Err(e) => tracing::warn!(tenant, object, error = %e, "vector index not built"),
+        }
+    }
+    m.retain_tables(tenant, &|o| with.contains(&o));
+    for ix in builds {
+        if ix.handle.phase() == Phase::Building {
+            let h = Arc::clone(&ix.handle);
+            let _ =
+                tokio::task::spawn_blocking(move || h.wait_built(Duration::from_secs(3600))).await;
+        }
+    }
+}
+
+/// The node's own searches of a table it keeps (retrieval's chunk
+/// tables): the `k` rows of `db.table` nearest `q` by the vector column
+/// `column` under `metric`, at the unit's latest commit, with exact
+/// distances, and the table's column names (the rows' order). The index is
+/// made the first time (built from the rows while the caller goes on):
+/// `None` until it is ready, on a replica that doesn't lead the table's
+/// unit, and for a table or column the engine catalog doesn't have, so the
+/// caller scans exactly.
+///
+/// # Errors
+/// The index didn't catch up in time (39826, retryable), or a read failed.
+#[allow(clippy::too_many_arguments)] // the table, the column, the query and its bounds
+pub(crate) async fn nearest_in(
+    tenant: u64,
+    cat: &sprig_catalog::TenantCatalog,
+    db: sprig_common::ids::DbId,
+    table: &str,
+    column: &str,
+    metric: Metric,
+    q: &[f32],
+    k: usize,
+    ef: usize,
+) -> Result<Option<(Nearest, Vec<String>)>> {
+    let Some(m) = manager() else {
+        return Ok(None);
+    };
+    let Some(ec) = super::catalog::of(cat) else {
+        return Ok(None);
+    };
+    let Some(parsed) = ec.table(db, table, false) else {
+        return Ok(None);
+    };
+    let Ok(def) = parsed.as_ref().as_ref() else {
+        return Ok(None);
+    };
+    let Some(col) = def.column(column) else {
+        return Ok(None);
+    };
+    // A replica that doesn't lead the unit may be behind it.
+    if crate::node_engine::engine_raft().is_some()
+        && m.d
+            .engine()
+            .leader_epoch(sprig_engine::Engine::unit_of_tenant(tenant))
+            == 0
+    {
+        return Ok(None);
+    }
+    let sp = super::engine()?.space(tenant, def).await?;
+    let Some(ix) = m.ensure_column(tenant, def, &sp, col, metric)? else {
+        return Ok(None);
+    };
+    let names = def.columns.iter().map(|c| c.name.clone()).collect();
+    match ix.nearest(&m.d, q, k, ef, None) {
+        Err(e) if e.code() == Some(SprigCode::SearchUnavailable) => Ok(None),
+        Err(e) => Err(e),
+        Ok(r) => Ok(r.map(|n| (n, names))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The planner's searches.
+
+/// A table a statement reads that has vector indexes.
+#[derive(Debug, Clone)]
+pub(crate) struct StmtTable {
+    /// The planner's database and table names.
+    pub schema: String,
+    pub name: String,
+    /// The tenant whose keyspace holds it.
+    pub tenant: u64,
+    pub def: Arc<TableDef>,
+    pub sp: Space,
+}
+
+/// The vector searches of one statement ([`sprig_exec::VectorIndexes`]).
+#[derive(Debug)]
+pub(crate) struct StmtVectors {
+    m: Arc<Manager>,
+    tables: Vec<StmtTable>,
+}
+
+impl StmtVectors {
+    /// The searches of a statement reading `tables`; `None` when none of
+    /// them has a vector index.
+    pub(crate) fn new(m: &Arc<Manager>, tables: Vec<StmtTable>) -> Option<Arc<Self>> {
+        let idx = lock(&m.tables);
+        let tables: Vec<StmtTable> = tables
+            .into_iter()
+            .filter(|t| !declared(&t.def).is_empty() || idx.contains_key(&(t.tenant, t.sp.object)))
+            .collect();
+        drop(idx);
+        (!tables.is_empty()).then(|| {
+            Arc::new(Self {
+                m: Arc::clone(m),
+                tables,
+            })
+        })
+    }
+}
+
+fn sql_err(e: &SprigError) -> sprig_exec::SqlError {
+    let p = e.protocol();
+    let state = match &p.sqlstate {
+        b"42000" => "42000",
+        b"40001" => "40001",
+        _ => "HY000",
+    };
+    sprig_exec::SqlError::new(p.mysql_errno, state, e.message.clone())
+}
+
+impl sprig_exec::VectorIndexes for StmtVectors {
+    fn nearest(
+        &self,
+        spec: &sprig_exec::VecSpec,
+        q: &[f32],
+        want: usize,
+        ef: usize,
+    ) -> std::result::Result<Option<sprig_exec::VecHits>, sprig_exec::SqlError> {
+        let Some(t) = self
+            .tables
+            .iter()
+            .find(|t| t.schema == spec.schema && t.name == spec.table)
+        else {
+            return Ok(None);
+        };
+        let Some(col) = t.def.column(&spec.column) else {
+            return Ok(None);
+        };
+        if ignored(
+            &t.def,
+            col,
+            match spec.metric {
+                sprig_exec::VecMetric::Cosine => Metric::Cosine,
+                sprig_exec::VecMetric::Euclidean => Metric::Euclidean,
+            },
+        ) {
+            return Ok(None);
+        }
+        let metric = match spec.metric {
+            sprig_exec::VecMetric::Cosine => Metric::Cosine,
+            sprig_exec::VecMetric::Euclidean => Metric::Euclidean,
+        };
+        let Some(ix) = self
+            .m
+            .index_of(t.tenant, &t.def, &t.sp, col, metric)
+            .map_err(|e| sql_err(&e))?
+        else {
+            return Ok(None);
+        };
+        let Some(found) = ix
+            .nearest(&self.m.d, q, want, ef, None)
+            .map_err(|e| sql_err(&e))?
+        else {
+            return Ok(None);
+        };
+        let mut keys = Vec::with_capacity(found.hits.len());
+        for h in &found.hits {
+            keys.push(ix.pk_of(&t.def, h).map_err(|e| sql_err(&e))?);
+        }
+        Ok(Some(sprig_exec::VecHits {
+            index: ix.name().to_owned(),
+            more: found.hits.len() >= want,
+            keys,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

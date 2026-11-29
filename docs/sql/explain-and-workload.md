@@ -18,17 +18,14 @@ ANALYZE [FORMAT = JSON] statement            -- MariaDB persona
 EXPLAIN table_name                           -- same as DESCRIBE table_name
 ```
 
-The plans are MariaDB's optimizer's. SprigDB shapes them like the persona's server, and runs `EXPLAIN` of a statement through the same path as the statement: names are mapped, row-level security policies are added, and searches are resolved. So the plan you see is the plan of what really runs.
+The plans are SprigDB's own planner's. SprigDB shapes them like the persona's server, and runs `EXPLAIN` of a statement through the same path as the statement: row-level security policies are added first, so the plan you see is the plan of what really runs.
 
 | Form | MySQL persona (3306) | MariaDB persona (3307) |
 |---|---|---|
-| `EXPLAIN` (traditional) | MySQL 8.4's twelve columns: `id`, `select_type`, `table`, `partitions` (always `NULL`), `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`. It runs as MariaDB's `EXPLAIN EXTENDED` | MariaDB's ten columns |
-| `EXPLAIN FORMAT=JSON` | MariaDB's JSON (`query_block` with MariaDB's members) | The same |
-| `EXPLAIN FORMAT=TREE` | MySQL's tree: one `EXPLAIN` column, one line per iterator (`-> Table scan on t`, `-> Filter: (…)`, `-> Nested loop inner join`, `-> Sort: …`, `-> Limit: n row(s)`), indented four spaces per level | Not available, as in MariaDB |
-| `EXPLAIN ANALYZE` | Runs the statement (as MariaDB's `ANALYZE FORMAT=JSON`) and prints the tree with `actual time`, `rows` and `loops` | Use `ANALYZE` |
-| `EXPLAIN FORMAT=SPRIG` | SprigDB's distributed plan; see below | The same |
-
-In tree output, `cost` is MariaDB's cost unit, not MySQL's, and `rows` is MariaDB's estimate. MariaDB's plans name no aggregation, so MySQL's `Group aggregate` lines don't appear.
+| `EXPLAIN` (traditional) | MySQL 8.4's columns: one row per table access, in the order the tables are read | MariaDB's columns |
+| `EXPLAIN FORMAT=JSON` | The plan as MySQL's JSON document | The plan as MariaDB's JSON document |
+| `EXPLAIN ANALYZE` | Runs the statement and shows the plan with what it measured | Use `ANALYZE` |
+| `EXPLAIN FORMAT=TREE` | Not on the storage engine yet: 39960 `ER_SPRIG_NOT_ON_ENGINE` | Not available, as in MariaDB |
 
 ```sql test
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR(100), country CHAR(2));
@@ -41,17 +38,18 @@ EXPLAIN FORMAT=JSON SELECT * FROM orders WHERE customer_id = 1;
 ```
 
 ```sql test
-EXPLAIN FORMAT=TREE SELECT * FROM orders WHERE customer_id = 1 ORDER BY total DESC LIMIT 1;
 EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE total > 20;
 ```
 
-`FORMAT=JSON` and `ANALYZE` are passed to MariaDB as you wrote them, on both ports and on sharded tables. `EXPLAIN ANALYZE` runs the statement, so on a sharded table it accepts reads only: `EXPLAIN ANALYZE` of an `INSERT`, `UPDATE` or `DELETE` there fails with 39420 `ER_SPRIG_STATEMENT_NOT_DISTRIBUTABLE`.
+`EXPLAIN ANALYZE` and `ANALYZE` run the statement, so they read and write as the statement would.
 
-### EXPLAIN of searches
+### EXPLAIN of full-text searches
 
-`EXPLAIN` of a statement with `MATCH … AGAINST` or `sprig_search()` returns MariaDB's plan of the rewritten statement, then one `SEARCH` row per search: the index, its partitions, the consistency, the parsed query, and the hit count and time. In `FORMAT=JSON` or `TREE`, the searches are in one `{"sprig_search_scans": [...]}` row. The hit count and time are left out when a row-level security policy binds you on the indexed object. See [Search and vectors](search-and-vectors.md#explain-of-searches).
+`EXPLAIN` of a statement with `MATCH … AGAINST` on a table's `FULLTEXT` key shows its plan. `sprig_search()` isn't on the storage engine yet.
 
-## EXPLAIN FORMAT=SPRIG
+## EXPLAIN FORMAT=SPRIG (MariaDB layout)
+
+This section describes the router of SprigDB's earlier MariaDB-based layout, which ran statements across shards on MariaDB clusters. Tables on the storage engine aren't routed: use `EXPLAIN`.
 
 ```sql
 EXPLAIN FORMAT=SPRIG statement
@@ -103,7 +101,7 @@ id  parent  operator   target              detail
 
 ## Workload fingerprints
 
-SprigDB records every statement it runs, per tenant, as a **fingerprint**: the statement's normalized text and an id. Automatic indexing, the sharding advisor and the recommendations all learn from these.
+SprigDB records every statement it runs, per tenant, as a **fingerprint**: the statement's normalized text and an id. Automatic indexing and the recommendations learn from these.
 
 Normalization:
 
@@ -130,7 +128,7 @@ On the MySQL persona, `performance_schema.events_statements_summary_by_digest` h
 | `SUM_ROWS_SENT` | Rows returned |
 | `SUM_ROWS_EXAMINED` | Only of the probed executions |
 | `QUERY_SAMPLE_TEXT` | Always `NULL`: SprigDB keeps no plain statement text |
-| Lock time, temporary tables, sorts, index use, memory, warnings | `0`: MariaDB can't give them per statement |
+| Lock time, temporary tables, sorts, index use, memory, warnings | `0`: not counted per statement |
 
 As in MySQL, the table holds at most 10,000 rows (the most recently seen fingerprints), and `DIGEST_TEXT` is cut at 1,024 bytes. The totals run from when this gateway first counted the fingerprint, or from your last `TRUNCATE` of the table. The `sys` views `statement_analysis` and `statements_with_errors_or_warnings` (and their `x$` forms) read the same rows.
 
@@ -150,21 +148,19 @@ TRUNCATE TABLE performance_schema.events_statements_summary_by_digest;
 
 Fingerprints are also in Studio's workload views and the REST API; see [Workload](../performance/workload.md).
 
-### sprigctl explain
-
-`sprigctl explain` tells you why SprigDB did something:
+### Why SprigDB did something
 
 | Command | Explains |
 |---|---|
-| `sprigctl explain query <fingerprint>` | Why an index was or wasn't built for a query shape (the fingerprint is the 16-hex-digit `DIGEST`) |
-| `sprigctl explain decision` | A recorded decision, such as the `DECISION_ID` of `SPRIG SHOW ADVICE` |
+| `GET /v1/indexing/queries/{fingerprint}` | Why an index was or wasn't built for a query shape |
+| `sprigctl explain decision` | A recorded decision |
 | `sprigctl explain placement` | Why a tenant's data is where it is |
 
 See [sprigctl](../tools/sprigctl.md).
 
 ## Recommendations
 
-Every automatic loop (automatic indexing, the sharding advisor, the balancer, failover and others) can act on its own, wait for approval, or only recommend, depending on its mode setting (`auto_index.mode`, `advisor.mode`, `sharding.mode`, …). Items waiting for a person are **recommendations**. In SQL you list them and decide. See [Approvals](../concepts/approvals.md).
+Automatic indexing can act on its own or only recommend, depending on `auto_index.mode`; recommendations wait in the approvals inbox. (In SprigDB's earlier MariaDB-based layout, the sharding advisor, the balancer and failover raised recommendations too.) Items waiting for a person are **recommendations**. In SQL you list them and decide. See [Approvals](../concepts/approvals.md).
 
 ### SHOW SPRIG RECOMMENDATIONS
 

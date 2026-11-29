@@ -216,7 +216,10 @@ pub(crate) fn check(
         }
     }
     let usable = p.keys.iter().any(|k| {
-        if matches!(k.kind, KeyKind::Fulltext | KeyKind::Spatial) {
+        if matches!(
+            k.kind,
+            KeyKind::Fulltext | KeyKind::Spatial | KeyKind::Vector
+        ) {
             return false;
         }
         let exact = k.parts.len() == pcols.len();

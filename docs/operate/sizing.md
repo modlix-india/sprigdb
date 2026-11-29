@@ -7,30 +7,28 @@ sidebar:
 
 # Sizing
 
-How many gateways, controllers and workers to run, how to size MariaDB, and how many tenants fit on a cluster. SprigDB doesn't publish fixed capacity numbers: they depend on your statements, your data and your hardware. This page gives the limits SprigDB enforces, the defaults its deployments ship with, and the rules for working out the rest. Measure with your own workload, using the metrics in [Monitoring](monitoring.md), before you commit to a size.
+How to size SprigDB's storage-engine nodes, controllers and workers. SprigDB doesn't publish fixed capacity numbers: they depend on your statements, your data and your hardware. This page gives the limits SprigDB enforces, the defaults its deployments ship with, and the rules for working out the rest. Measure with your own workload, using the metrics in [Monitoring](monitoring.md), before you commit to a size.
 
-## A starting point
+## Storage-engine nodes
 
-SprigDB's three-VM layout is sized for VMs of 4 vCPU and 16 GB each, with every role on every VM:
+A node (`sprigdb gateway`) runs every client listener and holds the data of the units placed on it, so its CPU grows with statements per second and its disk with the data.
 
-| Process | Memory |
-|---|---|
-| MariaDB | 8 GB, with a 5 GB buffer pool |
-| Gateway | 3 GB |
-| Controller | 1 GB |
-| Worker | 1 GB |
-| etcd | 512 MB |
-| Agent | 256 MB |
+- **Run one node, or three and more.** With three or more, each tenant's data has three voters, and a node can stop without an outage.
+- **Give it local NVMe.** The engine directory (`SPRIGDB_ENGINE_DIR`) holds RocksDB, the commit log, stream segments and the change log (seven days of it, at most 1 GiB per unit by default), plus the backups when `backup.location` is left empty.
+- **Size the engine's memory** with `SPRIGDB_ENGINE_MB` (default 1,024 MiB): its caches and buffers. The gateway's own work, sessions and catalogs, is budgeted separately by `gateway.memory_limit_mb` (below).
+- **Spread failure domains.** With `SPRIGDB_ENGINE_PLACEMENT=on`, a unit's three voters sit in distinct domains (`SPRIGDB_ENGINE_FAILURE_DOMAIN`), so you need at least three.
+- **Leave cores for statements while the embedding model runs.** The bundled embedding model (bge-small) is the limit for embedded columns, retrieval indexes and docs search, and it uses every core it is given. At start, `sprigdb` sets `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` to half the machine's cores (at least 1), each only when you haven't set it yourself, and logs the values as `embedding model threads` (with `var`, `value` and `defaulted`). Measured on 8 cores, half the cores kept the same embedding speed (22 to 36 rows a second for rows of about 50 words) with a third less CPU, and point reads stayed at their idle latency during a backfill. Set either variable to give the model more or fewer cores.
 
-The Helm chart's defaults for one data centre are 3 etcd members, 3 controllers, 3 to 30 gateways (autoscaled at 60% CPU), 2 workers and 2 operator replicas, with MariaDB clusters of 3 nodes and 500 GB per node.
+The Helm chart's engine nodes default to 5 nodes of 8 CPUs and 64 GiB, with `node.engineMb` 4096 and a 1 TiB `local-nvme` volume each. See [Deploy on Kubernetes](deploy-kubernetes.md#storage-engine-nodes).
+
+The sections on MariaDB further down apply only to SprigDB's earlier MariaDB-based layout.
 
 ## Gateways
 
-Gateways are stateless and hold no data, so you scale them by adding more. Each one runs every client listener, logs users in, translates, routes and merges results; their work grows with statements per second, not with data size.
+Each gateway runs every client listener, logs users in, plans and runs statements. Its CPU work grows with statements per second.
 
 - **Run at least two per data centre**, behind a load balancer that checks `/readyz`, so one can restart or drain without an outage. The Helm chart starts with three.
 - **Scale on CPU.** Statement handling is CPU-bound. The chart's autoscaler targets 60% CPU, leaving room for a gateway's share when another drains.
-- **Watch the overhead.** `sprig_gateway_overhead_seconds` is the time a statement spends in the gateway, not counting MariaDB. If its p99 climbs while MariaDB's time doesn't, add gateways.
 
 Per-gateway limits:
 
@@ -49,7 +47,7 @@ A statement that waits longer than `limits.queue_timeout_ms` (5 seconds) for adm
 
 ### Connections to MariaDB
 
-Each gateway keeps its own pools of connections to each MariaDB node: at most `backend.max_conns_per_account_node` (32) per backend account and node, and at most as many again for the extra branches of distributed transactions, and at most `backend.max_conns_per_node` (256) per node across all its pools. In the default `transaction` pool mode, a client connection holds a backend connection only for the duration of a transaction, so thousands of client connections share a few hundred backend ones.
+In the earlier layout, each gateway keeps its own pools of connections to each MariaDB node: at most `backend.max_conns_per_account_node` (32) per backend account and node, and at most as many again for the extra branches of distributed transactions, and at most `backend.max_conns_per_node` (256) per node across all its pools. In the default `transaction` pool mode, a client connection holds a backend connection only for the duration of a transaction, so thousands of client connections share a few hundred backend ones.
 
 Size each MariaDB node's `max_connections` for the worst case:
 
@@ -61,7 +59,7 @@ For example, 6 gateways at the default 256 need at least 1,536, plus a few dozen
 
 ## Controllers
 
-Each data centre has one leading controller. It runs the DC's loops: probing clusters, placement, the balancer, failover and the job scheduler. The other controllers stand by, take over within the leader lease, and serve write permits to gateways and agents.
+Each data centre has one leading controller. It runs the DC's loops: tenant creation and placement, node health, the balancer and the job scheduler. The other controllers stand by, take over within the leader lease, and serve write permits to gateways and agents.
 
 - **Run three per data centre.** Two survive one failure; three survive one failure during an upgrade. Adding more doesn't add throughput, because only the leader does the work.
 - **Give each 1 GB** to start. Memory grows with the number of tenants and clusters in the DC.
@@ -71,21 +69,23 @@ With a single controller, restarting it fences writes for a few seconds (39501),
 
 ## Workers
 
-Workers run background jobs: moving, splitting and merging shards, building and validating indexes, search indexing, asynchronous triggers and schedules, sinks and the change feed's consumers.
+Workers run work that leaves the data: sinks to outside systems, scheduled jobs that only call out, and the jobs that ask a node to run after-commit triggers. On the storage engine, automatic indexes, embedded columns and retrieval indexes are built inside the node that leads the tenant's data, not on workers.
 
 - **Run at least two per data centre**, so jobs continue while one restarts.
-- **Add workers** when jobs queue (`sprig_controller_jobs` with `state="queued"` stays high) or when search indexing and triggers fall behind the change feed.
-- Data movement is bounded by settings, not by worker count: `balancer.max_concurrent_moves_per_dc` (4 moves at once per DC), `mover.max_copies_per_cluster` (2 copies reading or writing one cluster) and `mover.copy_max_rows_per_sec` (50,000 rows per second per job). The mover also pauses copying when a cluster is busy (`mover.throttle_threads_running`, 64), its p99 rises 20% over its baseline, or a replica lags 2 seconds.
+- **Add workers** when jobs queue (`sprig_controller_jobs` with `state="queued"` stays high).
+- In the earlier MariaDB layout, data movement is bounded by settings, not by worker count: `balancer.max_concurrent_moves_per_dc` (4 moves at once per DC), `mover.max_copies_per_cluster` (2 copies reading or writing one cluster) and `mover.copy_max_rows_per_sec` (50,000 rows per second per job). The mover also pauses copying when a cluster is busy (`mover.throttle_threads_running`, 64), its p99 rises 20% over its baseline, or a replica lags 2 seconds.
 
 ## etcd
 
-etcd holds SprigDB's metadata: cluster records, shard maps, leases, settings and jobs. It stays small, but it is on the path of every lease renewal.
+etcd holds SprigDB's metadata: node records, unit descriptors, leases, settings and jobs, but no tenant data. It stays small, but it is on the path of every lease renewal.
 
 - **Three members per data centre** (five for more failure tolerance), on SSDs, in different zones. Writes continue while a majority is up.
 - **512 MB of memory** per member is enough for the layouts SprigDB ships.
 - **Compact and defragment.** Keep one hour of revisions (`--auto-compaction-mode=periodic --auto-compaction-retention=1h`) and defragment daily; every deployment SprigDB ships does both. Without them the database grows with every write. The `EtcdDbLarge` alert fires above 512 MiB.
 
 ## MariaDB
+
+This section and the next are about the earlier MariaDB layout.
 
 ### Memory
 
@@ -123,9 +123,9 @@ Budget about 12 KiB per table definition and 8 KiB per open table: 20 KiB per ta
 
 `table_definition_cache`, `table_open_cache` and `stored_program_cache` change live with `SET GLOBAL`. Setting `table_open_cache` closes every open table, so change it rarely and only by a worthwhile amount (20% or more). `innodb_open_files` and `open_files_limit` are read-only on 11.8 and 12.3: set them in the server's configuration file and restart. SprigDB's own nodes start with `open_files_limit = 524288` and `table_open_cache_instances = 8`.
 
-## Tenants per cluster
+## Tenants per MariaDB cluster
 
-There is no fixed number of tenants per cluster. What fills a cluster first is usually its table count, then its storage, then its load. Each tenant brings:
+This section is about the earlier MariaDB layout. There is no fixed number of tenants per cluster. What fills a cluster first is usually its table count, then its storage, then its load. Each tenant brings:
 
 - a catalog schema, with a few dozen tables of its own;
 - one schema per shard of each table group, holding its tables, collections, key-value namespaces and the side tables of its queues, streams and sinks.

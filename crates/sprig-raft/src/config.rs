@@ -107,6 +107,46 @@ pub struct RaftConfig {
     /// 16 MiB). A single message larger than this goes in a frame of its
     /// own. Far below the transport's frame limit (1 GiB).
     pub max_frame_bytes: usize,
+    /// The most bytes of committed entries one ready hands the apply step
+    /// (raft-rs's `max_committed_size_per_ready`; at least one entry):
+    /// a replica far behind its commit index applies in steps of this
+    /// size instead of loading the whole gap at once.
+    pub max_apply_bytes: u64,
+    /// Read once, when the node opens: the highest index of each group's
+    /// log that observers of the state machine no longer need (their log
+    /// floors). A durable state machine's group is trimmed at open to what
+    /// its store holds, but never above this ([`RecoveryCap`]). `None`: no
+    /// observer holds any floor.
+    pub recovery_cap: Option<RecoveryCap>,
+    /// The most bytes of log a group keeps below where it could trim, for
+    /// replicas a little behind: a leader keeps what its slowest replica
+    /// lacks up to this much (beyond it, that replica gets a snapshot), and
+    /// a group trimmed at open keeps this much below the store's applied
+    /// index (it may lead next).
+    pub retain_log_bytes: u64,
+}
+
+/// [`RaftConfig::recovery_cap`]: `None` for a group means no cap.
+#[derive(Clone)]
+pub struct RecoveryCap(pub Arc<dyn Fn(crate::GroupId) -> Option<u64> + Send + Sync>);
+
+impl RecoveryCap {
+    /// A cap from `f`.
+    pub fn new(f: impl Fn(crate::GroupId) -> Option<u64> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// The cap on `group`'s trim at open.
+    #[must_use]
+    pub fn of(&self, group: crate::GroupId) -> Option<u64> {
+        (self.0)(group)
+    }
+}
+
+impl std::fmt::Debug for RecoveryCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryCap")
+    }
 }
 
 impl Default for RaftConfig {
@@ -134,6 +174,9 @@ impl Default for RaftConfig {
             restore_off_driver: false,
             whole_snapshot_peers: Vec::new(),
             max_frame_bytes: 64 << 20,
+            max_apply_bytes: 64 << 20,
+            recovery_cap: None,
+            retain_log_bytes: 64 << 20,
         }
     }
 }

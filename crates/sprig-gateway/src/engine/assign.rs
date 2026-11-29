@@ -22,6 +22,7 @@
 //! | `ENUM`, `SET` | text that is no member, a number that is no index or mask: 1265, storing `''` (the empty set keeps the members that matched) |
 //! | `BIT(n)` | a number or bytes of more than `n` bits: 1406 (strict), or all ones with 1264 |
 //! | `JSON` | text that is no JSON document: 4025 |
+//! | `VECTOR(n)` | a number, date or time: 4078; bytes that are no n `f32` values with finite squares: 1292, storing the zero vector |
 //! | any `NOT NULL` column | `NULL`: 1048, an error in either mode for a single row |
 //!
 //! Messages are MariaDB's; the MySQL port's error mapping rewords them as
@@ -256,6 +257,9 @@ pub(crate) fn store(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
             format!("Column '{}' cannot be null", c.name),
         ));
     }
+    if let Some(n) = c.vector {
+        return vector(cx, c, d, n);
+    }
     match c.ty {
         ColType::Int { .. } => integer(cx, c, &d),
         ColType::Decimal { precision, scale } => decimal(cx, c, &d, precision, scale),
@@ -317,6 +321,97 @@ fn fixed(cx: &mut Store<'_>, c: &Column, f: sprig_engine::row::Fbt, d: &Datum) -
     })
 }
 
+/// A `VECTOR(n)` column (MariaDB 11.8's rules): a string of n
+/// little-endian `f32` values, each finite with a finite square. A number,
+/// date or time is 4078 (in strict mode; else a warning, then the value's
+/// text is checked as bytes); anything else that is no such vector is
+/// 1292, storing the zero vector outside strict mode.
+fn vector(cx: &mut Store<'_>, c: &Column, d: Datum, n: u32) -> Result<Datum> {
+    let b = match d {
+        Datum::Str(s) | Datum::Bytes(s) | Datum::Json(s) => s,
+        // An `ENUM` or `SET` value is checked as its text (1292), as
+        // MariaDB does.
+        Datum::Enum(_) | Datum::Set(_) => text_of(&d),
+        other => {
+            let from = match other {
+                Datum::Int(_) | Datum::UInt(_) => "int",
+                Datum::Bit(_) => "bit",
+                Datum::Year(_) => "year",
+                Datum::Decimal(_) => "decimal",
+                Datum::Float(_) | Datum::Double(_) => "double",
+                Datum::Date(_) => "date",
+                Datum::Time(_) => "time",
+                Datum::Timestamp(_) => "timestamp",
+                _ => "datetime",
+            };
+            let m = vector_cast_text(cx, c, from);
+            cx.warn(4078, *b"HY000", m)?;
+            text_of(&other)
+        }
+    };
+    if sprig_exec::vector::valid_vector(&b, n) {
+        return Ok(Datum::Bytes(b));
+    }
+    let m = format!(
+        "Incorrect vector value: '{}' for column `{}`.`{}`.`{}` at row {}",
+        escaped_bytes(&b),
+        String::from_utf8_lossy(cx.db),
+        cx.table,
+        c.name,
+        cx.row
+    );
+    cx.warn(1292, *b"22007", m)?;
+    Ok(Datum::Bytes(Bytes::from(vec![0u8; n as usize * 4])))
+}
+
+/// A `VECTOR(m)` value copied into a `VECTOR(n)` column (`ALTER TABLE ...
+/// MODIFY`), as MariaDB 11.8 copies it: zero values added when n is
+/// larger; cut to n values with 1265 when smaller (the statement's error
+/// in strict mode).
+///
+/// # Errors
+/// 1265 in strict mode.
+pub(crate) fn resize_vector(cx: &mut Store<'_>, c: &Column, b: &Bytes, n: u32) -> Result<Datum> {
+    let want = n as usize * 4;
+    if b.len() <= want {
+        let mut v = b.to_vec();
+        v.resize(want, 0);
+        return Ok(Datum::Bytes(Bytes::from(v)));
+    }
+    cx.truncated(c)?;
+    Ok(Datum::Bytes(b.slice(..want)))
+}
+
+/// `Cannot cast 'from' as 'vector' in assignment of ...`.
+fn vector_cast_text(cx: &Store<'_>, c: &Column, from: &str) -> String {
+    format!(
+        "Cannot cast '{from}' as 'vector' in assignment of `{}`.`{}`.`{}`",
+        String::from_utf8_lossy(cx.db),
+        cx.table,
+        c.name
+    )
+}
+
+/// Bytes as MariaDB quotes a value in a message: printable ASCII as it
+/// is, other bytes as `\xHH`; past 128 characters, the first 125 and
+/// `...`.
+pub(crate) fn escaped_bytes(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(b.len() + 8);
+    for &x in b {
+        if (0x20..0x7f).contains(&x) {
+            s.push(char::from(x));
+        } else {
+            let _ = write!(s, "\\x{x:02X}");
+        }
+    }
+    if s.len() > 128 {
+        s.truncate(125);
+        s.push_str("...");
+    }
+    s
+}
+
 /// 4078 `Cannot cast 'from' as 'uuid' in assignment of ...`.
 fn cast_error(cx: &Store<'_>, c: &Column, f: sprig_engine::row::Fbt, from: &str) -> SprigError {
     SprigError::standard(
@@ -353,6 +448,17 @@ fn fbt_takes(f: sprig_engine::row::Fbt, from: &str) -> bool {
 /// # Errors
 /// 4078 in strict mode.
 pub(crate) fn check_source(cx: &mut Store<'_>, c: &Column, from: Option<&str>) -> Result<()> {
+    // A `VECTOR` column takes strings only (in strict mode the statement
+    // fails before any row; else each row warns as it is stored).
+    if c.vector.is_some()
+        && let Some(from) = from
+    {
+        if cx.env.strict {
+            let m = vector_cast_text(cx, c, from);
+            return Err(SprigError::standard(4078, *b"HY000", m));
+        }
+        return Ok(());
+    }
     let (ColType::Fbt(f), Some(from)) = (c.ty, from) else {
         return Ok(());
     };

@@ -15,7 +15,7 @@ Applications connect to SprigDB with the clients they already use: MySQL and Mar
 |---|---|---|---|---|---|
 | [MySQL 8.4](mysql-and-mariadb.md) | 3306 | yes | required | `caching_sha2_password`; `mysql_native_password` when the tenant allows it; `mysql_clear_password` over TLS; identity provider tokens | Everything, through SQL |
 | [MariaDB](mysql-and-mariadb.md) | 3307 | yes | required | As 3306 | Everything, through SQL |
-| [MongoDB](mongodb.md) | 27017 | no | required | SCRAM-SHA-256, MONGODB-OIDC | Collections, with search and vector indexes |
+| [MongoDB](mongodb.md) | 27017 | no | required | SCRAM-SHA-256, MONGODB-OIDC | Collections and their indexes |
 | [Redis](redis.md) | 6379 | no | required | `AUTH` and `HELLO ... AUTH` with a password or an identity provider token | Key-value namespaces |
 | [Bolt](bolt-and-cypher.md) | 7687 | no | required | `basic` | Graphs, in Cypher |
 | [Kafka](kafka.md) | 9092 | no | required | SASL SCRAM-SHA-512, SCRAM-SHA-256, PLAIN | Event streams, and change topics of tables |

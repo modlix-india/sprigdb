@@ -9,15 +9,15 @@ sidebar:
 
 This walk-through creates a tenant with an administrator, a database with tables, an application user with only the rights it needs, and a tenant-wide setting. It takes about ten minutes on the stack from the [Quick start](quick-start.md), and every step works the same on a production deployment.
 
-On the quick-start stack, the tenants `acme` and `globex` already exist. To follow along there, pick a new name, such as `initech`, and use it wherever this page says `acme`.
+On the quick-start stack, the tenant `acme` already exists if you made it there. To follow along, pick a new name, such as `initech`, and use it wherever this page says `acme`.
 
 ## What you need
 
 - A running SprigDB: the [Quick start](quick-start.md) stack, or a deployment you operate.
-- `sprigctl`, pointed at the controller's Admin API. On the quick-start stack, `gateway-dev.sh up` builds it at `target/debug/sprigctl`, and its default endpoint, `http://127.0.0.1:7480`, is the local controller. Elsewhere, pass `--endpoint` and `--token-file`, or set `SPRIGCTL_ENDPOINT` and `SPRIGCTL_TOKEN_FILE`.
+- `sprigctl`, pointed at the controller's Admin API. Its default endpoint is `http://127.0.0.1:7480`. On the quick-start stack the controller listens on port 45080: run `tools/live/stack.sh ctl <arguments>`, which passes that endpoint, or `target/debug/sprigctl --endpoint http://127.0.0.1:45080`. Elsewhere, pass `--endpoint` and `--token-file`, or set `SPRIGCTL_ENDPOINT` and `SPRIGCTL_TOKEN_FILE`.
 - A MySQL or MariaDB client.
 
-The local ports below are the quick-start's: the gateway's MySQL listener on 13306. On a production deployment it's 3306.
+The local ports below are the quick-start's: the gateway's MySQL listener on 45106. On a production deployment it's 3306.
 
 ## 1. Create the tenant
 
@@ -28,7 +28,7 @@ sprigctl tenant create acme
 sprigctl tenant show acme
 ```
 
-The name must be a lowercase DNS label: 2 to 63 letters, digits and hyphens, starting with a letter. `tenant create` returns once the tenant is `active`. SprigDB has picked a cluster for the tenant's catalog, the active cluster with the fewest tenants, unless you named one with `--cluster`.
+The name must be a lowercase DNS label: 2 to 63 letters, digits and hyphens, starting with a letter. `tenant create` returns once the tenant is `active`. The tenant's data, its catalog included, lives in the nodes' storage engine as one placement unit. On a deployment of three or more nodes, that unit is copied to other nodes over Raft; see [Clusters and data centres](../concepts/clusters-and-data-centres.md).
 
 The new tenant has no databases and no users yet.
 
@@ -45,7 +45,7 @@ Use a strong password and keep it in a secret store. Passwords set later in SQL 
 ## 3. Connect as the administrator
 
 ```sh
-mysql -h 127.0.0.1 -P 13306 -u acme.admin -p \
+mysql -h 127.0.0.1 -P 45106 -u acme.admin -p \
       --ssl-mode=VERIFY_IDENTITY --ssl-ca=deploy/compose/gateway-certs/ca.pem
 ```
 
@@ -90,7 +90,7 @@ Ana	2	60.50
 Ben	1	7.25
 ```
 
-This is a plain MariaDB schema underneath. SprigDB stores `shop` as schemas it names itself, such as `t42_d1_g1_s0`, but you only ever see `shop`. When the tables grow, SprigDB shards them without any change to this SQL; see [Shards and table groups](../concepts/shards-and-table-groups.md).
+SprigDB stores `shop` in its own storage engine. Every key it writes starts with the tenant, so one tenant's rows never mix with another's. When a table grows, an operator can split it into shards without any change to this SQL; see [Shards and table groups](../concepts/shards-and-table-groups.md).
 
 ## 5. Create an application user
 
@@ -129,7 +129,7 @@ See [Tenants and accounts](../sql/tenants-and-accounts.md) for every account sta
 ## 6. Connect as the application
 
 ```sh
-mysql -h 127.0.0.1 -P 13306 -u acme.app -p \
+mysql -h 127.0.0.1 -P 45106 -u acme.app -p \
       --ssl-mode=VERIFY_IDENTITY --ssl-ca=deploy/compose/gateway-certs/ca.pem shop
 ```
 
@@ -139,7 +139,7 @@ UPDATE orders SET status = 'paid' WHERE id = 2;
 DROP TABLE orders;   -- fails with 1142
 ```
 
-The reads and the update work. The `DROP` fails with error 1142 (`DROP command denied`), because `app` holds no `DROP` privilege. MariaDB itself enforces that: `app`'s statements run as its own MariaDB account, granted only on `acme`'s schemas.
+The reads and the update work. The `DROP` fails with error 1142 (`DROP command denied`), because `app` holds no `DROP` privilege. SprigDB checks every statement against the tenant's grants before it runs, as MySQL does.
 
 From code, use the same login name and password with your driver; see [Connect from code](connect-from-code.md).
 
@@ -160,7 +160,7 @@ SHOW SPRIG SETTINGS LIKE 'auth.password_history';
 A table can override the tenant. Here, `orders` waits for approval before an index is built on it:
 
 ```sql test
-ALTER TABLE orders SPRIG SET (auto_index.mode = 'approve');
+ALTER TABLE orders SPRIG SET (auto_index.mode = 'recommend');
 SELECT SETTING_NAME, VALUE, SOURCE_SCOPE
 FROM information_schema.SPRIG_SETTINGS
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
@@ -169,7 +169,7 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
 
 ```text output
 SETTING_NAME	VALUE	SOURCE_SCOPE
-auto_index.mode	approve	object
+auto_index.mode	recommend	object
 ```
 
 An operator can set the same tenant-scope value with `sprigctl`, and also settings marked operator-only:

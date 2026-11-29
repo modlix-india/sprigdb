@@ -23,6 +23,19 @@
 //! from it; nothing is written, so it is read-only by construction. This
 //! is how docs work on engine nodes, which have no MariaDB cluster.
 //!
+//! **The pack this binary was built for.** The build compiles in the
+//! SHA-256 of the pack its source tree builds (`docs/pack.sha256`,
+//! [`sprig_docs::pack::pinned`]). A pack with another SHA-256 is refused
+//! or served flagged, as `docs.pack_mismatch` says ([`admit`]): by
+//! default a release build refuses it (`docs.pack.refused`; a copy read
+//! before keeps serving, else searches answer from a cluster or 39989)
+//! and a debug build serves it with `docs.pack.unverified`. The gauge
+//! `sprig_docs_pack_verified` is 1 only while the pack served is the one
+//! compiled in. A pack with the pinned contents and model but other bytes
+//! (built on another machine) counts as that pack. A change of
+//! `docs.pack_mismatch` applies within a minute. A binary built without
+//! the file serves any pack whose own checksum holds.
+//!
 //! **Clusters (MariaDB deployments only).** Without a local pack, or for
 //! another release than the local one, reads go to the clusters the
 //! controller loaded. Every read goes through `sprig_docs_r`, the docs-reader
@@ -76,6 +89,73 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
+/// How a pack that may be served compares with the one this binary was
+/// built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admitted {
+    /// It is that pack (its bytes, or its contents and model).
+    Verified,
+    /// The binary has no pack compiled in.
+    Unpinned,
+    /// Another pack, served because `docs.pack_mismatch` allows it.
+    Mismatched,
+}
+
+/// Whether a pack read from `path` may be served, given the pack this
+/// binary was built for (`pin`) and whether a mismatch is refused
+/// (`refuse`). A mismatched pack that is served is logged as
+/// `docs.pack.unverified`.
+///
+/// # Errors
+/// The refusal's message (another pack and `refuse` on), for the log and
+/// for 39989.
+pub fn admit(
+    path: &std::path::Path,
+    ix: &DocsIndex,
+    pin: Option<&sprig_docs::pack::Pinned>,
+    refuse: bool,
+) -> std::result::Result<Admitted, String> {
+    use sprig_docs::pack::{PinCheck, check_pin, hex};
+    match check_pin(pin, ix.sha256(), ix.model_sha256(), || ix.content_sha256()) {
+        PinCheck::Match => Ok(Admitted::Verified),
+        PinCheck::SameContent => {
+            tracing::info!(pack = %path.display(), sha256 = %hex(ix.sha256()),
+                "the docs pack has this build's pages and model; its bytes differ \
+                 (built on another machine)");
+            Ok(Admitted::Verified)
+        }
+        PinCheck::Unpinned => {
+            if ix.version() != env!("CARGO_PKG_VERSION") {
+                tracing::warn!(pack = %path.display(), version = ix.version(),
+                    "the docs pack describes another release than this binary's");
+            }
+            Ok(Admitted::Unpinned)
+        }
+        PinCheck::Mismatch => {
+            let got = hex(ix.sha256());
+            let got_content = hex(&ix.content_sha256());
+            let expected = pin.map_or("", |p| p.version);
+            let want = pin
+                .and_then(|p| p.content)
+                .map_or_else(|| "unknown".to_owned(), |(c, _)| hex(&c));
+            if refuse {
+                return Err(format!(
+                    "the docs pack {} (release {}, SHA-256 {got}, contents {got_content}) isn't \
+                     the one this build was made for (release {expected}, contents {want}); \
+                     install the pack built with this release, or set docs.pack_mismatch = serve",
+                    path.display(),
+                    ix.version()
+                ));
+            }
+            tracing::warn!(event = "docs.pack.unverified", pack = %path.display(),
+                version = ix.version(), sha256 = %got, contents = %got_content,
+                expected_contents = %want, expected_version = expected,
+                "serving a docs pack that isn't the one this build was made for");
+            Ok(Admitted::Mismatched)
+        }
+    }
+}
+
 static SERVICE: OnceLock<Arc<DocsService>> = OnceLock::new();
 
 /// Makes `svc` the process's docs service (once; later calls are ignored).
@@ -121,6 +201,12 @@ pub struct DocsService {
     /// The file last read (or tried): its path, length and change time,
     /// and when it was looked at.
     local_file: Mutex<Option<LocalFile>>,
+    /// Why the last pack read was refused (not the pack this binary was
+    /// built for); `None` once a pack is served.
+    refused: Mutex<Option<String>>,
+    /// The pack served isn't the one this binary was built for
+    /// (`docs.pack_mismatch` let it in).
+    mismatched: AtomicBool,
 }
 
 /// The local pack's path, its length and change time, and when it was
@@ -172,6 +258,8 @@ impl DocsService {
             degraded: AtomicBool::new(false),
             local: RwLock::new(None),
             local_file: Mutex::new(None),
+            refused: Mutex::new(None),
+            mismatched: AtomicBool::new(false),
         })
     }
 
@@ -225,7 +313,17 @@ impl DocsService {
                 Some((p, stamp, at)) if *p == path => {
                     *at = Instant::now();
                     let now = file_stamp(&path);
-                    if now == *stamp && (current.is_some() || now.is_none()) {
+                    // A refused pack is looked at again each time, so a
+                    // change of docs.pack_mismatch applies within a minute.
+                    if now == *stamp && (current.is_some() || now.is_none()) && !self.refused() {
+                        // A mismatched pack served before stops once the
+                        // setting refuses it.
+                        if current.is_some()
+                            && self.mismatched.load(Ordering::Relaxed)
+                            && self.refuses_mismatch()
+                        {
+                            return self.stop_serving(&path);
+                        }
                         return current;
                     }
                     *stamp = now;
@@ -263,12 +361,49 @@ impl DocsService {
         let started = Instant::now();
         match DocsIndex::load(path) {
             Ok(ix) => {
-                let ix = Arc::new(ix);
                 let sha = sprig_docs::pack::hex(ix.sha256());
-                if ix.version() != env!("CARGO_PKG_VERSION") {
-                    tracing::warn!(pack = %path.display(), version = ix.version(),
-                        "the docs pack describes another release than this binary's");
-                }
+                let admitted = match admit(
+                    path,
+                    &ix,
+                    sprig_docs::pack::pinned().as_ref(),
+                    self.refuses_mismatch(),
+                ) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        metrics::counter!("sprig_docs_pack_refused_total").increment(1);
+                        // A copy served before is kept only when it is this
+                        // build's pack: a mismatched one let in earlier is
+                        // refused now too.
+                        let current = if self.mismatched.swap(false, Ordering::Relaxed) {
+                            *self.local.write().unwrap_or_else(PoisonError::into_inner) = None;
+                            None
+                        } else {
+                            current
+                        };
+                        let mut last = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                        if last.as_deref() == Some(why.as_str()) {
+                            tracing::debug!(event = "docs.pack.refused", pack = %path.display(),
+                                sha256 = %sha, "{why}");
+                        } else {
+                            tracing::error!(event = "docs.pack.refused", pack = %path.display(),
+                                sha256 = %sha, version = ix.version(), kept = current.is_some(),
+                                "{why}");
+                        }
+                        *last = Some(why);
+                        return current;
+                    }
+                };
+                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                self.mismatched
+                    .store(admitted == Admitted::Mismatched, Ordering::Relaxed);
+                let ix = Arc::new(ix);
+                metrics::gauge!("sprig_docs_pack_verified").set(
+                    if admitted == Admitted::Verified {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
                 tracing::info!(event = "docs.pack.loaded", pack = %path.display(),
                     version = ix.version(), sha256 = %sha, chunks = ix.chunks().len(),
                     seconds = started.elapsed().as_secs_f64(), "docs pack read into memory");
@@ -290,6 +425,45 @@ impl DocsService {
                 current
             }
         }
+    }
+
+    /// `docs.pack_mismatch`, `auto` deciding by this build.
+    fn refuses_mismatch(&self) -> bool {
+        keys::refuses_mismatch(&self.get(&keys::PACK_MISMATCH), !cfg!(debug_assertions))
+    }
+
+    /// Stops serving the local pack, a mismatched one that
+    /// `docs.pack_mismatch` now refuses.
+    fn stop_serving(&self, path: &std::path::Path) -> Option<Arc<DocsIndex>> {
+        let why = format!(
+            "the docs pack {} isn't the one this build was made for, and docs.pack_mismatch \
+             now refuses it; install the pack built with this release, or set \
+             docs.pack_mismatch = serve",
+            path.display()
+        );
+        metrics::counter!("sprig_docs_pack_refused_total").increment(1);
+        tracing::error!(event = "docs.pack.refused", pack = %path.display(), kept = false, "{why}");
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        self.mismatched.store(false, Ordering::Relaxed);
+        *self.local.write().unwrap_or_else(PoisonError::into_inner) = None;
+        None
+    }
+
+    /// Whether the last pack read was refused.
+    fn refused(&self) -> bool {
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Why the local pack was refused, if it was.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The local pack when it is the release asked for (any, for `None`).
@@ -558,10 +732,100 @@ impl DocsService {
                 });
             }
         }
-        Err(match (version, last) {
-            (Some(v), _) => unavailable(format!("release {v} isn't loaded on any cluster")),
-            (None, Some(e)) => unavailable(format!("no cluster has them loaded (last error: {e})")),
-            (None, None) => unavailable("no cluster has them loaded yet"),
+        // A refused local pack is the reason that matters on a node with no
+        // cluster copy.
+        Err(match (version, last, self.refusal()) {
+            (Some(v), _, _) => unavailable(format!("release {v} isn't loaded on any cluster")),
+            (None, _, Some(why)) => unavailable(why),
+            (None, Some(e), None) => {
+                unavailable(format!("no cluster has them loaded (last error: {e})"))
+            }
+            (None, None, None) => unavailable("no cluster has them loaded yet"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sprig_docs::pack::{DIM, Pack, Pinned, chunk_pages};
+
+    fn index(version: &str) -> DocsIndex {
+        let page = sprig_docs::page::parse_page(
+            "guides/a.md",
+            "---\ntitle: A\naudience: [user]\n---\n\n# A\n\nError 39420 means the plan scatters.\n",
+        )
+        .unwrap();
+        let mut chunks = chunk_pages(version, &[page]);
+        for c in &mut chunks {
+            c.set_embedding(&vec![0.05; DIM]);
+        }
+        let bytes = Pack {
+            version: version.into(),
+            model_id: "test".into(),
+            model_sha256: [0; 32],
+            chunks,
+        }
+        .to_bytes()
+        .unwrap();
+        DocsIndex::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn a_pack_is_served_only_when_it_is_the_one_compiled_in() {
+        let path = std::path::Path::new("/x/sprig-docs-0.0.1.pack");
+        let ix = index("0.0.1");
+        let this = Pinned {
+            version: "0.0.1",
+            sha256: Some(*ix.sha256()),
+            content: None,
+        };
+        let other = Pinned {
+            version: "0.0.1",
+            sha256: Some([9; 32]),
+            content: Some(([8; 32], *ix.model_sha256())),
+        };
+        // The same pages and model built elsewhere (other bytes): served,
+        // verified.
+        let elsewhere = Pinned {
+            content: Some((ix.content_sha256(), *ix.model_sha256())),
+            ..other
+        };
+        assert_eq!(
+            admit(path, &ix, Some(&elsewhere), true),
+            Ok(Admitted::Verified)
+        );
+        // The pack the binary was built for: served and verified, whatever
+        // docs.pack_mismatch says.
+        assert_eq!(admit(path, &ix, Some(&this), true), Ok(Admitted::Verified));
+        assert_eq!(admit(path, &ix, Some(&this), false), Ok(Admitted::Verified));
+        // Another pack: refused (release builds by default), or served
+        // flagged.
+        let why = admit(path, &ix, Some(&other), true).unwrap_err();
+        assert!(why.contains(&sprig_docs::pack::hex(ix.sha256())), "{why}");
+        assert!(why.contains(&"08".repeat(32)), "{why}");
+        assert!(why.contains("docs.pack_mismatch = serve"), "{why}");
+        assert_eq!(
+            admit(path, &ix, Some(&other), false),
+            Ok(Admitted::Mismatched)
+        );
+        // No pack compiled in: any good pack is served, unverified, even
+        // one of another release.
+        assert_eq!(admit(path, &ix, None, true), Ok(Admitted::Unpinned));
+        assert_eq!(
+            admit(path, &index("9.9.9"), None, true),
+            Ok(Admitted::Unpinned)
+        );
+    }
+
+    #[test]
+    fn the_build_decides_what_auto_does() {
+        // auto: a debug build serves a mismatched pack, a release build
+        // refuses it.
+        let release = !cfg!(debug_assertions);
+        assert_eq!(
+            keys::refuses_mismatch(&keys::PACK_MISMATCH.default, release),
+            release
+        );
     }
 }

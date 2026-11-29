@@ -7,9 +7,20 @@ sidebar:
 
 # Failover
 
-SprigDB fails over at two levels. **Cluster failover** replaces a lost writer inside one MariaDB cluster, run by the DC leader. **DC failover** moves the tenants of a lost data centre to their standbys in another one, decided by the global leader. Both promote only within each tenant's recovery point objective (RPO), and both fence the old writer first, so two writers never accept the same tenant's writes.
+On SprigDB's storage engine, failover is Raft's: each tenant's data is one placement unit, replicated to three or more nodes, and the unit's voters elect a new leader when its leader stops. This page explains that first, then leases and fencing, and then the cluster and data-centre failover of SprigDB's earlier MariaDB-based layout.
 
-This page explains leases and fencing, what happens for each topology, how DC failover is decided, how to fail over by hand with `sprigctl tenant failover`, standbys, recovery, and what clients see.
+## Failover on the storage engine
+
+- **A leader that stops.** The unit's other voters elect a new leader, usually within a few seconds. A write commits only once a majority of the voters have it, so a commit that was acknowledged is never lost by a failover.
+- **Reads on a leader** are served only while its leader lease holds, so a cut-off old leader can't answer reads with stale data.
+- **Sessions** of the tenant on the old leader close at a safe point with 39502 `ER_SPRIG_SESSION_MOVED`; clients reconnect through any node, which hands them to the new leader. Kafka clients follow `NOT_LEADER_OR_FOLLOWER` and Metadata, and a write that reaches a node that no longer leads fails with the retryable 39110.
+- **A commit whose outcome is unknown** (the leader stopped between accepting it and answering) closes the connection with 39441 `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN`: check whether the transaction applied before retrying.
+- **A node gone for good.** After `replication.dead_node_minutes` (5) the node is marked `dead`, and the leader of each of its units makes a new copy on another node. `sprigctl node remove` does that at once, and `sprigctl node restore` undoes it. See [Clusters](clusters.md#storage-engine-nodes).
+- **A planned stop.** `sprigctl node drain` hands the units a node leads to other voters before you stop it, and a node stopped with `SIGTERM` does the same by itself.
+
+A unit with no majority of its voters up takes no writes until enough of them return. Supported shapes are one node (no failover), or three and more.
+
+Data-centre failover, standbys in other data centres and the `failover.*` settings below other than the leases belong to the earlier MariaDB layout: they aren't built on the storage engine yet.
 
 ## Leases and fencing
 
@@ -27,7 +38,7 @@ Permits end `failover.fence_lead_ms` (3000) **before** etcd could expire the DC 
 
 `failover.self_fence = false` turns self-fencing off for a DC, and with it automatic DC failover, because the global leader can no longer prove the lost DC stopped writing.
 
-## Cluster failover
+## Cluster failover (MariaDB layout)
 
 The DC leader's `cluster_failover` loop checks every primary-and-replicas and Galera cluster every 500 ms.
 
@@ -82,7 +93,7 @@ sprigctl cluster rebuild fra1-c1 n1 [--from n3]
 
 `sprigctl tenant failover <tenant> --errant` shows the diverged-transaction reports of a tenant's DC failovers.
 
-## DC failover
+## DC failover (MariaDB layout)
 
 ### The automatic decision
 
@@ -152,7 +163,7 @@ The failover is refused with 39505 `ER_SPRIG_FAILOVER_REFUSED` when:
 
 With two sites this is the only way to fail a DC over.
 
-## Standbys
+## Standbys (MariaDB layout)
 
 A standby is a copy of a tenant in another DC, kept current from the home cluster's binlog. DC failover can only promote a tenant that has one.
 
@@ -188,19 +199,23 @@ Tenants don't move back on their own because their old home returned. Automatic 
 
 | Event | Error | Retry | What to do |
 |---|---|---|---|
-| A cluster has no writer, during failover | 39100 `ER_SPRIG_CLUSTER_UNAVAILABLE` | yes | Retry with backoff; a primary-and-replicas failover usually completes in seconds |
+| The tenant's leader node stopped, or leadership moved | 39502 `ER_SPRIG_SESSION_MOVED` | yes | Reconnect through any node |
+| A write reached a node that no longer leads the tenant's data | 39110 `ER_SPRIG_SHARD_MOVED` | yes | Retry |
+| The leader stopped during `COMMIT` | 39441 `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` | no | Check whether the transaction applied, then repeat what is missing |
+| A MariaDB cluster has no writer, during failover | 39100 `ER_SPRIG_CLUSTER_UNAVAILABLE` | yes | Retry with backoff |
 | The home DC lost its lease | 39501 `ER_SPRIG_DC_FENCED` | yes | Reads continue. Writes resume when the DC renews its lease, or after promotion elsewhere |
 | A node fenced by its agent | MariaDB 1290 (read-only) | yes | Retry; the agent clears it once it holds its permit and the writer lease |
 | A write reached a fenced copy after recovery | 39530 `ER_SPRIG_RECOVERY_FENCED` | yes | Retry; the gateway re-routes |
 | A returning DC admits connections in steps | 39531 `ER_SPRIG_ADMISSION_BACKOFF` | yes | Retry after the delay in the message |
-| A tenant moved DC under a session with temporary tables, locks or XA | 39502 `ER_SPRIG_SESSION_MOVED` | yes | Reconnect |
 
 Sessions connected to the old writer are killed when it is fenced, so drivers see a dropped connection. Use a pool that reconnects, and retry transactions.
 
 ## Watching failovers
 
 ```sh
-sprigctl cluster show fra1-c1      # health, nodes and the current writer
+sprigctl node list                 # engine nodes and their states
+sprigctl unit list --leading       # on a gateway: the units it leads
+sprigctl cluster show fra1-c1      # a MariaDB cluster: health, nodes and the current writer
 sprigctl dc list                   # suspect, failed and returning DCs
 sprigctl tenant failover acme --errant
 ```

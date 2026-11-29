@@ -182,7 +182,7 @@ groups:
         labels: { severity: page }
         annotations:
           summary: Units have run short of copies for 15 minutes
-          runbook: "sprigctl node list shows dead or removed nodes and how many units each held; each unit's leader replaces the lost copy on an active node in another failure domain (logs: unit.rereplicate). If none is usable, add a node or restore one (sprigctl node restore <id>); a unit that lost two of three copies needs sprigctl unit recover"
+          runbook: "sprigctl node list shows dead or removed nodes and how many units each held; each unit's leader replaces the lost copy on an active node in another failure domain (logs: unit.rereplicate). If none is usable, add a node or restore one (sprigctl node restore <id>); a unit that lost two of three copies has no majority and can't elect a leader: restart one of the lost nodes with its data directory intact (forced recovery from a single copy is not built yet)"
       - alert: SprigUnitLeaderless
         expr: max by (instance) (sprig_node_units_leaderless) > 0
         for: 2m

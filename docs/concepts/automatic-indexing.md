@@ -7,103 +7,82 @@ sidebar:
 
 # Automatic indexing
 
-SprigDB creates secondary indexes from the statements it sees, proves each one on a copy of your data, builds it online shard by shard, and drops it again if it stops helping. Read this page to understand how it decides, what the indexes look like, and how to keep control. The day-to-day work, with every setting, is in [Working with automatic indexes](../performance/automatic-indexing.md).
+SprigDB creates secondary indexes from the statements it sees, proves each one by planning the statements with and without it, builds it online, and drops it again if it stops helping. Read this page to understand how it decides, what the indexes look like, and how to keep control. The day-to-day work is in [Working with automatic indexes](../performance/automatic-indexing.md).
 
 ## What it does, in one picture
 
 ```text
-workload ─► qualify ─► design ─► cost gates ─► budget ─► validate ─► roll out ─► observe ─► active
-                                                            │                       │
-                                       approve / recommend stops here     retire if it doesn't help
+workload ─► qualify ─► design ─► what-if plans ─► cost rule ─► dampers ─► build ─► observe ─► active
+                                                                  │                    │
+                                            mode recommend stops here: approvals   drop if unused or no gain
 ```
 
-The controller in each data centre runs one evaluation per tenant every `auto_index.eval_interval_minutes` (60). Builds and validations run on workers.
+The node that leads a tenant's data runs one evaluation of that tenant every `auto_index.eval_interval_minutes` (60), one tenant at a time, so a node builds one index at a time. While the tenant's data has no leader (an election is running), its evaluation waits.
 
 ## How it decides
 
 Every gateway records each statement's **fingerprint** (its shape with the literal values removed), how often it runs, its latency, and how many rows it examined and returned. See [Workload](../performance/workload.md).
 
-An evaluation reads the last `auto_index.window_hours` (24) of that workload. A fingerprint qualifies for a table when one of three triggers holds:
+An evaluation reads the last `auto_index.window_hours` (24) of that workload. Only SQL `SELECT`, `UPDATE` and `DELETE` patterns count. A pattern qualifies when one of three triggers holds:
 
 | Trigger | Condition (defaults) |
 |---|---|
 | Slow | At least `auto_index.min_runs` (50) runs with a p95 above `auto_index.p95_threshold_ms` (100 ms) |
-| Heavy | Among the tenant's `auto_index.top_n` (10) fingerprints by total time, examining more than `auto_index.min_examined_per_returned` (100) rows per row returned |
-| Large scan | At least `auto_index.scan_min_runs` (5) runs that each examined `auto_index.scan_min_examined` (1,000,000) rows and returned at most 1 % of them, from at least two sessions |
+| Heavy | Among the tenant's `auto_index.top_n` (10) patterns by total time, examining more than `auto_index.min_examined_per_returned` (100) rows per row returned |
+| Large scan | At least 5 runs that scanned a large table, from at least two sessions |
 
-The large-scan trigger catches a full scan of a big table within minutes, without waiting for 50 runs.
-
-Statements you run from Studio don't count, unless `auto_index.include_studio` is on, so exploring data doesn't build indexes.
+Statements you run from Studio don't count, unless `auto_index.include_studio` is on, so exploring data doesn't build indexes. Once a pattern has been judged, it waits `auto_index.cooldown_hours` (24) before it is judged again.
 
 ## How an index is designed
 
-For each qualifying fingerprint and each table it reads, SprigDB builds candidate indexes from the statement's predicates and the column statistics MariaDB keeps:
+For each qualifying pattern and each table it reads, SprigDB builds candidate indexes from the statement's conditions and the number of distinct values in each column, estimated from a sample of the table:
 
-1. **Equality columns first**, most selective first: `=`, `IS NULL`, `IN` lists of up to 32 values, and the table's join columns.
-2. **Then one range column**, the most selective: `<`, `BETWEEN`, `LIKE 'abc%'`, `IS NOT NULL`, longer `IN` lists.
-3. **Then the `ORDER BY` or `GROUP BY` columns**, when they can be read in index order, so a sort or grouping needs no extra pass.
-4. **Covering columns**, up to `auto_index.max_cover_columns` (3), when the statement reads many rows and the extra columns let it skip the table lookup.
+1. **Equality columns first**, most distinct values first: `=`, `IS NULL`, short `IN` lists, and the table's side of each join.
+2. **Then one range column**, the one with the most distinct values: `<`, `BETWEEN`, `LIKE 'abc%'`, `IS NOT NULL`, longer `IN` lists.
+3. **Then the `ORDER BY` or `GROUP BY` columns**, when every one of them is the table's, so a sort or grouping needs no extra pass. A uniformly descending `ORDER BY` gets an ascending index: a backward scan serves it.
+4. **A covering variant** with up to three more of the selected columns, so the statement can skip the row lookup.
 
-Some rules that follow from how InnoDB works:
+A candidate is skipped when an existing index already starts with its columns, when it starts with the primary key's columns, or when it would need a `BLOB`, `TEXT`, `JSON` or geometry column as a key part.
 
-- An `ORDER BY` of the primary key after equalities needs no extra column, since secondary index entries end with the primary key.
-- `ORDER BY … DESC` gets an ascending index; a backward scan serves it. Only mixed directions get descending parts.
-- `BLOB`, `TEXT`, `JSON` and geometry columns are never key columns.
-- A candidate that would still read more than 20 % of the table, and gives no useful order, is dropped.
-- A key is never longer than `auto_index.max_key_bytes` (512).
+A predicate that wraps its column in a function, such as `WHERE LOWER(email) = …`, or a `LIKE '%text'`, can't use such an index, and SprigDB doesn't try.
 
-Candidates for the same table are merged where one index can serve several statements, and checked against the indexes that already exist. If an existing index already serves the statement, nothing is built.
+## Proving it
 
-A predicate that wraps its column in a function, such as `WHERE LOWER(email) = …`, or a `LIKE '%text'`, can't use a B-tree index, and SprigDB doesn't try. `sprigctl explain query <fingerprint>` tells you when that is the reason.
+Each candidate is checked with **what-if plans**: up to `auto_index.replay_samples` (20) recent statements of the pattern, with their own parameter values where workload capture kept samples, are planned without the candidate and with it as a hypothetical index. An `UPDATE` or `DELETE` is planned as the `SELECT` of the rows it would touch. Nothing runs against your data.
 
-## The cost gates and budgets
+The candidate is accepted only if:
 
-Each candidate is priced: the time it would save per hour (its benefit) against the time it adds to writes (its write cost) and its size. It is built only if:
+- the plans with it actually read it;
+- no statement's rows examined grows by more than `auto_index.max_regression_pct` (10 %);
+- the median rows examined falls by at least `auto_index.min_improvement_pct` (30 %).
 
-- its net benefit is at least `auto_index.min_net_ms_per_hour` (100 ms per hour);
-- its benefit is at least `auto_index.min_benefit_ratio` (2) times its write cost;
-- its build would finish within `auto_index.max_build_hours` (6) and pay for itself within `auto_index.payback_hours` (24).
+The best accepted candidate of each pattern is kept, and a shorter one is merged into a longer one on the same table.
 
-Each table has a budget: at most `auto_index.max_per_table` (5) automatic indexes and `auto_index.max_storage_pct` (20 %) extra storage. Each tenant gets at most `auto_index.max_new_per_day` (5) new indexes a day. A better candidate can replace a weaker automatic index when the budget is full.
+## The cost rule and dampers
 
-## Validation on a replica
+An accepted candidate is built only if the time it saves per hour, less the cost of keeping it up to date on writes (`auto_index.maintenance_cost_ms` per index entry change), is at least `auto_index.min_net_ms_per_hour` (100 ms per hour).
 
-Before an index reaches your writers, SprigDB proves it:
+Then the dampers apply: at most `auto_index.max_per_table` (5) automatic indexes on a table, and at most `auto_index.max_new_per_day` (5) new indexes per tenant a day. A definition that was dropped or rejected isn't proposed again for `auto_index.recreate_block_days` (14), so SprigDB never builds and drops the same index in a loop.
 
-1. It builds the index on a **validation node**: a replica taken out for the build, with binary logging off, or a desynced Galera node (three or more nodes). The capability profile says which a cluster offers; see [Clusters and data centres](clusters-and-data-centres.md).
-2. It replays sampled real statements with and without the index: the target statements, and up to 20 other statements on the same table to catch regressions.
-3. It accepts the index only if the target statements' p95 improves by at least `auto_index.min_improvement_pct` (30 %) and no replayed statement gets more than `auto_index.max_regression_pct` (10 %) slower.
-4. It drops the index from the validation node again.
+## Building
 
-On a cluster with no validation node, SprigDB uses a stricter estimate (`auto_index.estimate_margin`), checked with `EXPLAIN`, then builds on one shard first as a canary and watches it for `auto_index.canary_hours` (24).
+The index is built online, through the same DDL path as your own `ALTER TABLE`:
 
-## Rollout
+1. it is added as an `IGNORED` index with no entries: from then on every write keeps it, but no plan reads it;
+2. a backfill fills it from the existing rows, `auto_index.build_batch_rows` (1,024) rows per transaction, with `auto_index.build_pause_ms` (5 ms) between batches, so the table is never held;
+3. it is made visible with `ALTER INDEX ... NOT IGNORED`, a change of metadata only.
 
-An accepted index is built **shard by shard**, on each shard's writer, as an online `ALTER TABLE … ADD INDEX …, ALGORITHM=INPLACE, LOCK=NONE`:
-
-- Builds run in the build window (`auto_index.build_window`: by default the least busy four hours of the past week), at most `auto_index.max_builds_per_cluster` (1) at a time per cluster, with `auto_index.rollout_pause_minutes` (10) between shards.
-- A build stops if a replica falls more than `auto_index.abort_replica_lag_seconds` (300) behind.
-- **Your DDL always wins.** If you alter the table during a build, the build is killed and retried later. A build that would make client statements queue behind its lock is killed within about a second.
-- No build runs on a shard that is being moved.
-- On Galera, small tables are built in total order; larger ones are only recommended.
+A build cut short, by a crash or a definition change, leaves an `IGNORED` index that writes keep; the next evaluation finds it and runs the backfill again.
 
 ## Observation and dropping
 
-After the build, the index is watched for `auto_index.observe_days` (7). It is kept if its target statements improved and nothing else got slower. Later, an index that serves less than `auto_index.min_usage_ratio` (5 %) of a table's reads, and saves no more than it costs, is retired.
+After the build, the index is watched for `auto_index.observe_days` (7). At the end of that period it is dropped if no plan has read it, or if none of the patterns it was built for got at least `auto_index.min_improvement_pct` faster at p95. Otherwise it becomes `active`. An active index that no plan reads for `auto_index.observe_days` is dropped as unused. A pinned index is never dropped.
 
-Retiring is cautious and reversible:
-
-1. The index is made `IGNORED` on every shard, which is instant: the optimizer stops using it, but it still exists.
-2. If any statement it served gets slower, it is made visible again.
-3. Only after `auto_index.usage_sample_reads` (100,000) reads with no regression is it dropped.
-
-A definition that was dropped as harmful, removed by a person, or rejected by validation isn't proposed again for `auto_index.recreate_block_days` (14), so SprigDB never builds and drops the same index in a loop.
-
-The same usage rule can apply to indexes you created yourself: `auto_index.retire_user_indexes` (`on` by default, or `recommend` or `off`). A retired user index can be brought back with `sprigctl index restore`.
+Usage is counted by the plans that read the index, and saved every minute, so a restart forgets at most a minute of it.
 
 ## The hidden `sprig_auto_*` indexes
 
-Every automatic index is named `sprig_auto_` followed by eight hex digits, such as `sprig_auto_3f9a01c2`. They are ordinary MariaDB secondary indexes, but they are **hidden** from `SHOW INDEX`, `SHOW CREATE TABLE` and `information_schema.STATISTICS`, so your schema tools and migrations never see indexes they didn't create. To see them in a session:
+Every automatic index is named `sprig_auto_` followed by eight hex digits, such as `sprig_auto_3f9a01c2`. They are ordinary secondary indexes of the table, but they are **hidden** from `SHOW INDEX`, `SHOW CREATE TABLE` and `information_schema.STATISTICS`, so your schema tools and migrations never see indexes they didn't create. To see them in a session:
 
 ```sql test
 CREATE TABLE orders (
@@ -122,21 +101,20 @@ The name prefix is reserved. Creating or renaming an index to a `sprig_auto_` na
 CREATE INDEX sprig_auto_0000abcd ON orders (status);
 ```
 
-MariaDB allows 64 indexes per table. If your own DDL would pass that limit, SprigDB first drops its lowest-value automatic indexes on the table, so your statement never fails because of them. An automatic index that one of your indexes equals or extends is dropped as superseded.
+An automatic index on a table that no live record explains is dropped by the next evaluation.
 
 ## Modes
 
-`auto_index.mode` chooses how far automatic indexing goes. Set it for the tenant, a database or a single table:
+`auto_index.enabled` (`true`) turns evaluation on or off, and `auto_index.mode` chooses what happens to an accepted index. Set them for the tenant, a database or a single table:
 
-| Mode | Does |
+| Setting | Does |
 |---|---|
-| `on` (default) | Designs, validates, builds and drops indexes on its own |
-| `approve` | Validates, then stops at `recommended` and raises an item in the approvals inbox; approving it starts the rollout |
-| `recommend` | Validates, then stops at `recommended` for you to review in Studio or with `sprigctl index` |
-| `off` | Proposes nothing new; existing automatic indexes stay |
+| `auto_index.mode = 'auto'` (default) | Builds accepted indexes on its own, one at a time |
+| `auto_index.mode = 'recommend'` | Sends each accepted index to the approvals inbox as an `index.create` item, and builds it once approved. A recommendation unanswered for `auto_index.recommend_ttl_days` (14) is rejected |
+| `auto_index.enabled = false` | Proposes nothing new; existing automatic indexes stay |
 
 ```sql test
-ALTER TABLE orders SPRIG SET (auto_index.mode = 'approve');
+ALTER TABLE orders SPRIG SET (auto_index.mode = 'recommend');
 SELECT SETTING_NAME, VALUE, SOURCE_SCOPE
 FROM information_schema.SPRIG_SETTINGS
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
@@ -145,25 +123,22 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
 
 ```text output
 SETTING_NAME	VALUE	SOURCE_SCOPE
-auto_index.mode	approve	object
+auto_index.mode	recommend	object
 ```
 
-Some indexes stop at `recommended` whatever the mode: a large-scan candidate on a table above `auto_index.scan_recommend_above_gb` (100 GB), and an index that can't be built safely (a large table on Galera). Approximate-nearest-neighbour vector indexes have their own mode, `auto_index.vector_ann` (`recommend` by default).
-
-See [Approvals](approvals.md) for how modes work across every automatic decision, and [Settings and scopes](settings-and-scopes.md) for how a table's value overrides its database's.
+See [Approvals](approvals.md) for the inbox, and [Settings and scopes](settings-and-scopes.md) for how a table's value overrides its database's.
 
 ## Where to see what it did
 
 | Where | What |
 |---|---|
-| Studio, **Performance › Automatic indexing** | Indexes with their state, benefit and size; recommendations; fingerprints; "explain a query". Select an index for its evidence: DDL, benefit and write cost, per-shard rollout, validations, history |
-| `sprigctl index` | `list`, `show`, `recommendations`, `approve`, `reject`, `pin`, `unpin`, `drop`, `restore` |
-| `sprigctl explain query <fingerprint>` | Why an index was or wasn't built for a statement |
-| REST | `GET /v1/indexing/indexes`, `GET /v1/indexing/recommendations`, `GET /v1/indexing/queries/{fingerprint}:explain` |
-| SQL, in approve mode | `SHOW SPRIG RECOMMENDATIONS`, `SPRIG APPROVE RECOMMENDATION` |
-| Metrics | `sprig_advisor_autoindex_*`: runs, candidates, build times, drops by reason, churn |
+| Studio, **Performance › Automatic indexing** | Indexes with their state; recommendations; "explain a query" |
+| `sprigctl index` | `list`, `events` (candidates, builds, drops and deferrals of the last 30 days), and an operator's `drop`, `pin`, `unpin` and `restore` |
+| `sprigctl recommendations` | The approvals inbox: `list`, `show`, `approve`, `ignore` and the rest |
+| REST | `GET /v1/indexing/indexes`, `GET /v1/indexing/recommendations`, `GET /v1/indexing/queries/{fingerprint}` |
+| Metrics | `sprig_advisor_autoindex_runs_total`, `_candidates_total`, `_build_seconds`, `_drops_total` (by `reason`) |
 
-Every decision is recorded with its evidence: the fingerprints, the selectivities (never values from your data), the cost estimate and the validation results.
+Every decision is recorded with its evidence: the fingerprints, the plans' rows examined (never values from your data) and the cost estimate.
 
 ## Related
 

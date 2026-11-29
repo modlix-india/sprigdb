@@ -738,6 +738,154 @@ const COLS: &[(&str, &str, u16, u32, u8, u16)] = &[
     ("SEQUENCES", "MAXIMUM_VALUE", 63, 22, 0xf6, 0x1001),
     ("SEQUENCES", "INCREMENT", 63, 21, 0x08, 0x1001),
     ("SEQUENCES", "CYCLE_OPTION", 224, 12, 0xfd, 0x1001),
+    // The privilege, role, variable and status tables (SE642): built from
+    // the session (`SessionFacts`).
+    ("USER_PRIVILEGES", "GRANTEE", 224, 1540, 0xfd, 0x1001),
+    ("USER_PRIVILEGES", "TABLE_CATALOG", 224, 2048, 0xfd, 0x1001),
+    ("USER_PRIVILEGES", "PRIVILEGE_TYPE", 224, 256, 0xfd, 0x1001),
+    ("USER_PRIVILEGES", "IS_GRANTABLE", 224, 12, 0xfd, 0x1001),
+    ("SCHEMA_PRIVILEGES", "GRANTEE", 224, 1540, 0xfd, 0x1001),
+    (
+        "SCHEMA_PRIVILEGES",
+        "TABLE_CATALOG",
+        224,
+        2048,
+        0xfd,
+        0x1001,
+    ),
+    ("SCHEMA_PRIVILEGES", "TABLE_SCHEMA", 224, 256, 0xfd, 0x1001),
+    (
+        "SCHEMA_PRIVILEGES",
+        "PRIVILEGE_TYPE",
+        224,
+        256,
+        0xfd,
+        0x1001,
+    ),
+    ("SCHEMA_PRIVILEGES", "IS_GRANTABLE", 224, 12, 0xfd, 0x1001),
+    ("TABLE_PRIVILEGES", "GRANTEE", 224, 1540, 0xfd, 0x1001),
+    ("TABLE_PRIVILEGES", "TABLE_CATALOG", 224, 2048, 0xfd, 0x1001),
+    ("TABLE_PRIVILEGES", "TABLE_SCHEMA", 224, 256, 0xfd, 0x1001),
+    ("TABLE_PRIVILEGES", "TABLE_NAME", 224, 256, 0xfd, 0x1001),
+    ("TABLE_PRIVILEGES", "PRIVILEGE_TYPE", 224, 256, 0xfd, 0x1001),
+    ("TABLE_PRIVILEGES", "IS_GRANTABLE", 224, 12, 0xfd, 0x1001),
+    ("COLUMN_PRIVILEGES", "GRANTEE", 224, 1540, 0xfd, 0x1001),
+    (
+        "COLUMN_PRIVILEGES",
+        "TABLE_CATALOG",
+        224,
+        2048,
+        0xfd,
+        0x1001,
+    ),
+    ("COLUMN_PRIVILEGES", "TABLE_SCHEMA", 224, 256, 0xfd, 0x1001),
+    ("COLUMN_PRIVILEGES", "TABLE_NAME", 224, 256, 0xfd, 0x1001),
+    ("COLUMN_PRIVILEGES", "COLUMN_NAME", 224, 256, 0xfd, 0x1001),
+    (
+        "COLUMN_PRIVILEGES",
+        "PRIVILEGE_TYPE",
+        224,
+        256,
+        0xfd,
+        0x1001,
+    ),
+    ("COLUMN_PRIVILEGES", "IS_GRANTABLE", 224, 12, 0xfd, 0x1001),
+    ("APPLICABLE_ROLES", "GRANTEE", 224, 1540, 0xfd, 0x1001),
+    ("APPLICABLE_ROLES", "ROLE_NAME", 224, 512, 0xfd, 0x1001),
+    ("APPLICABLE_ROLES", "IS_GRANTABLE", 224, 12, 0xfd, 0x1001),
+    ("APPLICABLE_ROLES", "IS_DEFAULT", 224, 12, 0xfd, 0x1000),
+    ("ENABLED_ROLES", "ROLE_NAME", 224, 512, 0xfd, 0x1000),
+    ("SESSION_VARIABLES", "VARIABLE_NAME", 224, 256, 0xfd, 0x1001),
+    (
+        "SESSION_VARIABLES",
+        "VARIABLE_VALUE",
+        224,
+        16384,
+        0xfd,
+        0x1001,
+    ),
+    ("GLOBAL_VARIABLES", "VARIABLE_NAME", 224, 256, 0xfd, 0x1001),
+    (
+        "GLOBAL_VARIABLES",
+        "VARIABLE_VALUE",
+        224,
+        16384,
+        0xfd,
+        0x1001,
+    ),
+    ("SYSTEM_VARIABLES", "VARIABLE_NAME", 224, 256, 0xfd, 0x1001),
+    ("SYSTEM_VARIABLES", "SESSION_VALUE", 224, 8192, 0xfd, 0x1000),
+    ("SYSTEM_VARIABLES", "GLOBAL_VALUE", 224, 8192, 0xfd, 0x1000),
+    (
+        "SYSTEM_VARIABLES",
+        "GLOBAL_VALUE_ORIGIN",
+        224,
+        256,
+        0xfd,
+        0x1001,
+    ),
+    ("SYSTEM_VARIABLES", "DEFAULT_VALUE", 224, 8192, 0xfd, 0x1000),
+    ("SYSTEM_VARIABLES", "VARIABLE_SCOPE", 224, 256, 0xfd, 0x1001),
+    ("SYSTEM_VARIABLES", "VARIABLE_TYPE", 224, 256, 0xfd, 0x1001),
+    (
+        "SYSTEM_VARIABLES",
+        "VARIABLE_COMMENT",
+        224,
+        8192,
+        0xfd,
+        0x1001,
+    ),
+    (
+        "SYSTEM_VARIABLES",
+        "NUMERIC_MIN_VALUE",
+        224,
+        84,
+        0xfd,
+        0x1000,
+    ),
+    (
+        "SYSTEM_VARIABLES",
+        "NUMERIC_MAX_VALUE",
+        224,
+        84,
+        0xfd,
+        0x1000,
+    ),
+    (
+        "SYSTEM_VARIABLES",
+        "NUMERIC_BLOCK_SIZE",
+        224,
+        84,
+        0xfd,
+        0x1000,
+    ),
+    (
+        "SYSTEM_VARIABLES",
+        "ENUM_VALUE_LIST",
+        224,
+        16384,
+        0xfc,
+        0x1010,
+    ),
+    ("SYSTEM_VARIABLES", "READ_ONLY", 224, 12, 0xfd, 0x1001),
+    (
+        "SYSTEM_VARIABLES",
+        "COMMAND_LINE_ARGUMENT",
+        224,
+        256,
+        0xfd,
+        0x1000,
+    ),
+    (
+        "SYSTEM_VARIABLES",
+        "GLOBAL_VALUE_PATH",
+        224,
+        8192,
+        0xfd,
+        0x1000,
+    ),
+    ("SESSION_STATUS", "VARIABLE_NAME", 224, 256, 0xfd, 0x1001),
+    ("SESSION_STATUS", "VARIABLE_VALUE", 224, 16384, 0xfd, 0x1001),
 ];
 
 /// The tables built here.
@@ -761,7 +909,7 @@ pub(crate) const TABLES: [&str; 14] = [
 /// Tables built only for a tenant without MariaDB (another tenant's
 /// backend answers them as before): those that name no schema, from the
 /// engine's own facts (`super::infoschema_static`), and `SEQUENCES`.
-pub(crate) const EXTRA_TABLES: [&str; 12] = [
+pub(crate) const EXTRA_TABLES: [&str; 22] = [
     "CHARACTER_SETS",
     "COLLATIONS",
     "COLLATION_CHARACTER_SET_APPLICABILITY",
@@ -774,6 +922,31 @@ pub(crate) const EXTRA_TABLES: [&str; 12] = [
     "PROFILING",
     "SPATIAL_REF_SYS",
     "SEQUENCES",
+    "USER_PRIVILEGES",
+    "SCHEMA_PRIVILEGES",
+    "TABLE_PRIVILEGES",
+    "COLUMN_PRIVILEGES",
+    "APPLICABLE_ROLES",
+    "ENABLED_ROLES",
+    "SESSION_VARIABLES",
+    "GLOBAL_VARIABLES",
+    "SYSTEM_VARIABLES",
+    "SESSION_STATUS",
+];
+
+/// The tables of [`EXTRA_TABLES`] whose rows come from the session
+/// ([`SessionFacts`]): its grants and roles, variables and status.
+pub(crate) const SESSION_TABLES: [&str; 10] = [
+    "USER_PRIVILEGES",
+    "SCHEMA_PRIVILEGES",
+    "TABLE_PRIVILEGES",
+    "COLUMN_PRIVILEGES",
+    "APPLICABLE_ROLES",
+    "ENABLED_ROLES",
+    "SESSION_VARIABLES",
+    "GLOBAL_VARIABLES",
+    "SYSTEM_VARIABLES",
+    "SESSION_STATUS",
 ];
 
 /// MariaDB's tables that MySQL 8.4 doesn't have: the MySQL port answers
@@ -988,7 +1161,7 @@ fn lengths(c: &define::Col) -> (V, V) {
     let n = u64::from(c.ty.len);
     match c.ty.base.as_str() {
         "char" | "varchar" => (V::U(n), V::U(n * mb)),
-        "binary" | "varbinary" => (V::U(n), V::U(n)),
+        "binary" | "varbinary" | "vector" => (V::U(n), V::U(n)),
         "tinytext" => (V::U(255 / mb), V::U(255)),
         "text" => (V::U(65_535 / mb), V::U(65_535)),
         "mediumtext" => (V::U(16_777_215 / mb), V::U(16_777_215)),
@@ -1221,6 +1394,7 @@ pub(crate) fn utc_datetime(secs: u64) -> String {
 
 /// Adds every row one table contributes to the in-memory tables.
 #[allow(clippy::too_many_lines)] // one block per table built
+#[allow(clippy::too_many_arguments)] // a table's facts
 fn add_table(
     db: &mut MemDb,
     schema: &str,
@@ -1229,6 +1403,7 @@ fn add_table(
     created: Option<String>,
     rows: Option<u64>,
     part_rows: Option<&Vec<u64>>,
+    temporary: Option<&str>,
 ) {
     let mut put = |t: &str, vals: HashMap<&str, V>| {
         if let Err(e) = db.insert(t, row_of(t, &vals)) {
@@ -1242,8 +1417,17 @@ fn add_table(
     };
     let mut v = HashMap::new();
     base(&mut v);
-    v.insert("TABLE_TYPE", s("BASE TABLE"));
-    v.insert("ENGINE", s("InnoDB"));
+    // A session's temporary table (the MariaDB port lists them, SE643):
+    // `TEMPORARY`, with the engine it was created with.
+    v.insert(
+        "TABLE_TYPE",
+        s(if temporary.is_some() {
+            "TEMPORARY"
+        } else {
+            "BASE TABLE"
+        }),
+    );
+    v.insert("ENGINE", s(temporary.unwrap_or("InnoDB")));
     v.insert("VERSION", V::U(10));
     v.insert("ROW_FORMAT", s("Dynamic"));
     // InnoDB's figures for a table in one page: the average row is the
@@ -1274,7 +1458,7 @@ fn add_table(
     v.insert("CREATE_OPTIONS", s(""));
     v.insert("TABLE_COMMENT", s(def.comment.clone().unwrap_or_default()));
     v.insert("MAX_INDEX_LENGTH", V::U(0));
-    v.insert("TEMPORARY", s("N"));
+    v.insert("TEMPORARY", s(if temporary.is_some() { "Y" } else { "N" }));
     // An unpartitioned table: one row with no partition, as the servers
     // list it; a partitioned one: a row per partition.
     let mut p = HashMap::new();
@@ -1399,13 +1583,19 @@ fn add_table(
             v.insert("SEQ_IN_INDEX", V::U(i as u64 + 1));
             v.insert("COLUMN_NAME", s(p.col.clone()));
             v.insert("COLLATION", s(if p.desc { "D" } else { "A" }));
-            v.insert("CARDINALITY", V::U(0));
+            // MariaDB counts no cardinality for a vector key.
+            let vector = k.kind == KeyKind::Vector;
+            v.insert("CARDINALITY", if vector { V::N } else { V::U(0) });
             v.insert("SUB_PART", p.len.map_or(V::N, |l| V::U(u64::from(l))));
             let nullable = def.col(&p.col).is_some_and(|ci| !def.cols[ci].not_null);
             v.insert("NULLABLE", s(if nullable { "YES" } else { "" }));
             v.insert(
                 "INDEX_TYPE",
-                s(k.using.clone().unwrap_or_else(|| "BTREE".into())),
+                s(if vector {
+                    "VECTOR".into()
+                } else {
+                    k.using.clone().unwrap_or_else(|| "BTREE".into())
+                }),
             );
             v.insert("COMMENT", s(""));
             v.insert("INDEX_COMMENT", s(k.comment.clone().unwrap_or_default()));
@@ -1603,6 +1793,283 @@ fn add_static(db: &mut MemDb) {
         t.insert("AUTH_SRID", V::I(auth_srid));
         t.insert("SRTEXT", s(text));
         put(db, "SPATIAL_REF_SYS", &t);
+    }
+}
+
+/// The usable collations (`binary` and every one the engine resolves) and
+/// their character sets, from `COLLATION_CHARACTER_SET_APPLICABILITY`.
+fn usable() -> (HashSet<&'static str>, HashSet<&'static str>) {
+    use super::infoschema_static as st;
+    let mut charsets = HashSet::new();
+    let mut collations = HashSet::new();
+    for &(coll, cs, full, _, _) in st::CCSA {
+        if full == "binary" || collation_named(full).is_some() {
+            charsets.insert(cs);
+            collations.insert(coll);
+        }
+    }
+    (charsets, collations)
+}
+
+/// `SHOW CHARACTER SET`'s rows (SE641): name, default collation,
+/// description, `Maxlen`, by name; on 3306 utf8mb4's default is MySQL's.
+pub(crate) fn charset_rows(mysql: bool) -> Vec<(&'static str, String, &'static str, u64)> {
+    use super::infoschema_static as st;
+    let (charsets, _) = usable();
+    let mut rows: Vec<_> = st::CHARACTER_SETS
+        .iter()
+        .filter(|c| charsets.contains(c.0))
+        .map(|&(name, def, desc, max)| {
+            let def = if mysql && name == "utf8mb4" {
+                sprig_sql::compat::collation::MYSQL_DEFAULT
+            } else {
+                def
+            };
+            (name, def.to_owned(), desc, max)
+        })
+        .collect();
+    rows.sort_by_key(|r| r.0);
+    rows
+}
+
+/// One `SHOW COLLATION` row (SE641).
+#[derive(Debug, Clone)]
+pub(crate) struct CollationRow {
+    pub name: &'static str,
+    pub charset: Option<&'static str>,
+    pub id: Option<u64>,
+    pub default: Option<String>,
+    pub compiled: &'static str,
+    pub sortlen: u64,
+    /// MySQL's `Pad_attribute` (3306 only).
+    pub pad: &'static str,
+}
+
+/// `SHOW COLLATION`'s rows, by name: the engine's collations; on 3306
+/// only MySQL 8.4's names, utf8mb4's default MySQL's, with
+/// `Pad_attribute` (as 3306's `information_schema.COLLATIONS` view).
+pub(crate) fn collation_rows(mysql: bool) -> Vec<CollationRow> {
+    use super::infoschema_static as st;
+    let (_, collations) = usable();
+    let mut rows: Vec<CollationRow> = st::COLLATIONS
+        .iter()
+        .filter(|c| collations.contains(c.0))
+        .filter(|c| !mysql || sprig_sql::compat::collation::MYSQL84_NAMES.contains(&c.0))
+        .map(|&(name, cs, id, def, compiled, sortlen, _)| {
+            let default = if mysql && cs == Some("utf8mb4") {
+                Some(if name == sprig_sql::compat::collation::MYSQL_DEFAULT {
+                    "Yes".to_owned()
+                } else {
+                    String::new()
+                })
+            } else {
+                def.map(str::to_owned)
+            };
+            CollationRow {
+                name,
+                charset: cs,
+                id,
+                default,
+                compiled,
+                sortlen,
+                pad: if name.contains("0900") {
+                    "NO PAD"
+                } else {
+                    "PAD SPACE"
+                },
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| r.name);
+    rows
+}
+
+/// `SHOW ENGINES`'s one row (SE641): the engine as `InnoDB DEFAULT`, with
+/// the port's server's comment for it.
+pub(crate) fn engine_row(
+    mysql: bool,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    let (e, support, comment, txn, xa, sp) = super::infoschema_static::ENGINE;
+    let comment = if mysql {
+        "Supports transactions, row-level locking, and foreign keys"
+    } else {
+        comment
+    };
+    (e, support, comment, txn, xa, sp)
+}
+
+/// What the session tables of an engine-only tenant read (SE642): the
+/// session's variables and status, and its grants and roles; the `SHOW
+/// VARIABLES` and `SHOW STATUS` answers read the same (SE641).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionFacts {
+    /// Every variable the gateway answers for: name (lower case), the
+    /// session's value, the global value, as `SHOW VARIABLES` shows them.
+    pub vars: Vec<(String, String, String)>,
+    /// The session's status rows: name (as `SHOW STATUS` writes it), value.
+    pub status: Vec<(String, String)>,
+    /// The account: name, host.
+    pub account: (String, String),
+    /// Its own grants and roles; `None` for an operator.
+    pub privileges: Option<sprig_auth::authz::show::PrivilegeRows>,
+    /// Its active roles: name, host.
+    pub enabled: Vec<(String, String)>,
+    /// The tenant's databases' names.
+    pub db_names: HashMap<DbId, String>,
+}
+
+fn yes(b: bool) -> V {
+    s(if b { "YES" } else { "NO" })
+}
+
+/// `'name'@'host'`, as the privilege tables write a grantee.
+fn grantee(name: &str, host: &str) -> String {
+    format!(
+        "'{}'@'{}'",
+        name.replace('\'', "\\'"),
+        host.replace('\'', "\\'")
+    )
+}
+
+/// The rows of the session tables that name no schema: variables, status,
+/// the account's global privileges and its roles. On the MySQL port no
+/// active role is no row (MariaDB shows one `NULL`).
+fn add_session(db: &mut MemDb, f: &SessionFacts, mysql: bool) {
+    for (name, session, global) in &f.vars {
+        let up = name.to_ascii_uppercase();
+        put(
+            db,
+            "SESSION_VARIABLES",
+            &HashMap::from([
+                ("VARIABLE_NAME", s(up.clone())),
+                ("VARIABLE_VALUE", s(session.clone())),
+            ]),
+        );
+        put(
+            db,
+            "GLOBAL_VARIABLES",
+            &HashMap::from([
+                ("VARIABLE_NAME", s(up.clone())),
+                ("VARIABLE_VALUE", s(global.clone())),
+            ]),
+        );
+        let mut t = HashMap::new();
+        t.insert("VARIABLE_NAME", s(up));
+        t.insert("SESSION_VALUE", s(session.clone()));
+        t.insert("GLOBAL_VALUE", s(global.clone()));
+        t.insert("GLOBAL_VALUE_ORIGIN", s("COMPILE-TIME"));
+        t.insert("DEFAULT_VALUE", s(global.clone()));
+        t.insert("VARIABLE_SCOPE", s("SESSION"));
+        t.insert("VARIABLE_TYPE", s(variable_type(session)));
+        t.insert("VARIABLE_COMMENT", s(""));
+        t.insert("READ_ONLY", s("NO"));
+        put(db, "SYSTEM_VARIABLES", &t);
+    }
+    for (name, value) in &f.status {
+        put(
+            db,
+            "SESSION_STATUS",
+            &HashMap::from([
+                ("VARIABLE_NAME", s(name.to_ascii_uppercase())),
+                ("VARIABLE_VALUE", s(value.clone())),
+            ]),
+        );
+    }
+    let (user, host) = (&f.account.0, &f.account.1);
+    let g = grantee(user, host);
+    if let Some(p) = &f.privileges {
+        for (privilege, grantable) in &p.global {
+            let mut t = HashMap::new();
+            t.insert("GRANTEE", s(g.clone()));
+            t.insert("TABLE_CATALOG", s("def"));
+            t.insert("PRIVILEGE_TYPE", s(*privilege));
+            t.insert("IS_GRANTABLE", yes(*grantable));
+            put(db, "USER_PRIVILEGES", &t);
+        }
+        for (holder, role, admin, default) in &p.roles {
+            let mut t = HashMap::new();
+            let held_by = if holder.name == *user && holder.host == *host {
+                format!("{}@{}", holder.name, holder.host)
+            } else {
+                holder.name.clone()
+            };
+            t.insert("GRANTEE", s(held_by));
+            t.insert("ROLE_NAME", s(role.name.clone()));
+            t.insert("IS_GRANTABLE", yes(*admin));
+            t.insert("IS_DEFAULT", yes(*default));
+            put(db, "APPLICABLE_ROLES", &t);
+        }
+    }
+    if f.enabled.is_empty() {
+        if !mysql {
+            put(db, "ENABLED_ROLES", &HashMap::from([("ROLE_NAME", V::N)]));
+        }
+    } else {
+        for (role, _) in &f.enabled {
+            put(
+                db,
+                "ENABLED_ROLES",
+                &HashMap::from([("ROLE_NAME", s(role.clone()))]),
+            );
+        }
+    }
+}
+
+/// MariaDB's `VARIABLE_TYPE` for a value, as near as the value tells.
+fn variable_type(v: &str) -> &'static str {
+    if v.eq_ignore_ascii_case("ON") || v.eq_ignore_ascii_case("OFF") {
+        "BOOLEAN"
+    } else if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        "BIGINT UNSIGNED"
+    } else {
+        "VARCHAR"
+    }
+}
+
+/// The account's privilege rows on database `name`, under its schema
+/// `schema` (the name layer maps it back).
+fn add_privileges_on(db: &mut MemDb, schema: &str, name: &str, f: &SessionFacts) {
+    let Some(p) = &f.privileges else {
+        return;
+    };
+    let g = grantee(&f.account.0, &f.account.1);
+    let here = |d: &String| d == name;
+    for (_, privilege, grantable) in p.schema.iter().filter(|r| here(&r.0)) {
+        let mut t = HashMap::new();
+        t.insert("GRANTEE", s(g.clone()));
+        t.insert("TABLE_CATALOG", s("def"));
+        t.insert("TABLE_SCHEMA", s(schema));
+        t.insert("PRIVILEGE_TYPE", s(*privilege));
+        t.insert("IS_GRANTABLE", yes(*grantable));
+        put(db, "SCHEMA_PRIVILEGES", &t);
+    }
+    for (_, table, privilege, grantable) in p.table.iter().filter(|r| here(&r.0)) {
+        let mut t = HashMap::new();
+        t.insert("GRANTEE", s(g.clone()));
+        t.insert("TABLE_CATALOG", s("def"));
+        t.insert("TABLE_SCHEMA", s(schema));
+        t.insert("TABLE_NAME", s(table.clone()));
+        t.insert("PRIVILEGE_TYPE", s(*privilege));
+        t.insert("IS_GRANTABLE", yes(*grantable));
+        put(db, "TABLE_PRIVILEGES", &t);
+    }
+    for (_, table, column, privilege, grantable) in p.column.iter().filter(|r| here(&r.0)) {
+        let mut t = HashMap::new();
+        t.insert("GRANTEE", s(g.clone()));
+        t.insert("TABLE_CATALOG", s("def"));
+        t.insert("TABLE_SCHEMA", s(schema));
+        t.insert("TABLE_NAME", s(table.clone()));
+        t.insert("COLUMN_NAME", s(column.clone()));
+        t.insert("PRIVILEGE_TYPE", s(*privilege));
+        t.insert("IS_GRANTABLE", yes(*grantable));
+        put(db, "COLUMN_PRIVILEGES", &t);
     }
 }
 
@@ -2295,6 +2762,13 @@ pub(crate) fn filter_answer(answer: Answer, filter: &str) -> Option<Answer> {
 /// What the engine needs to answer: the tables' definitions per database
 /// and their counters.
 pub(crate) struct Source<'a> {
+    /// The session's grants, roles, variables and status, for the tables
+    /// of [`SESSION_TABLES`] (a tenant without MariaDB); `None`: those
+    /// tables have no rows.
+    pub session: Option<&'a SessionFacts>,
+    /// The session's temporary tables in `eng` (the MariaDB port lists
+    /// them): object, the engine each was created with (SE643).
+    pub temps: &'a HashMap<u64, &'static str>,
     pub eng: &'a EngineCatalog,
     pub tenant: u64,
     /// The next `AUTO_INCREMENT` value per table object.
@@ -2639,10 +3113,19 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
             db.create_table(plan_def(t));
         }
         add_static(&mut db);
+        if let Some(f) = src.session {
+            add_session(&mut db, f, mysql);
+        }
     }
     for (schema, dbid) in schemas_named(sql, src.tenant) {
         if !src.eng.dbs.contains(&dbid) {
             continue;
+        }
+        if extra
+            && let Some(f) = src.session
+            && let Some(name) = f.db_names.get(&dbid)
+        {
+            add_privileges_on(&mut db, &schema, name, f);
         }
         let mut objs: Vec<(&String, &sprig_common::ids::ObjectId)> = src
             .eng
@@ -2677,6 +3160,7 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
                 created,
                 src.rows.get(&o.0).copied(),
                 src.part_rows.get(&o.0),
+                src.temps.get(&o.0).copied(),
             );
         }
         let mut views: Vec<_> = src
@@ -2922,6 +3406,8 @@ mod tests {
         eng.texts.insert(ObjectId(20), Arc::from(text));
         let counters = HashMap::new();
         let src = Source {
+            session: None,
+            temps: &HashMap::new(),
             eng: &eng,
             tenant: 7,
             counters: &counters,
@@ -2940,6 +3426,8 @@ mod tests {
         let eng = EngineCatalog::default();
         let counters = HashMap::new();
         let src = Source {
+            session: None,
+            temps: &HashMap::new(),
             eng: &eng,
             tenant: 7,
             counters: &counters,
@@ -3006,6 +3494,8 @@ mod tests {
         eng.texts.insert(ObjectId(21), Arc::from(text));
         let counters = HashMap::new();
         let src = Source {
+            session: None,
+            temps: &HashMap::new(),
             eng: &eng,
             tenant: 7,
             counters: &counters,
@@ -3043,6 +3533,8 @@ mod tests {
         eng.texts.insert(ObjectId(20), Arc::from(text));
         let counters = HashMap::new();
         let src = Source {
+            session: None,
+            temps: &HashMap::new(),
             eng: &eng,
             tenant: 61_306_000_000,
             counters: &counters,
@@ -3075,6 +3567,8 @@ mod tests {
             (true, vec!["PRIMARY", "ka", "sprig_auto_00c0ffee"], "MUL"),
         ] {
             let src = Source {
+                session: None,
+                temps: &HashMap::new(),
                 eng: &eng,
                 tenant: 7,
                 counters: &counters,

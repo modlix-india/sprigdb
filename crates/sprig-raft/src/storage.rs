@@ -155,6 +155,15 @@ impl GroupStorage {
         self.wanted.replace(false)
     }
 
+    /// Payload bytes of the entries in `(low, high]` this log holds.
+    pub(crate) fn bytes_between(&self, low: u64, high: u64) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| e.index > low && e.index <= high)
+            .map(|e| e.data.len() as u64)
+            .sum()
+    }
+
     /// Bytes held in memory, roughly (for the idle-cost figures).
     pub(crate) fn mem_bytes(&self) -> usize {
         self.entries

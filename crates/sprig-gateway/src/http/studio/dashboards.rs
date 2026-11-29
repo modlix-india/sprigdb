@@ -112,13 +112,15 @@ impl TileRunner for Runner {
     async fn run(&self, db: &str, sql: &str) -> Result<ResultSet> {
         let scope = (db != "-").then_some(db);
         let st = &self.core.studio;
-        let tenant = self.caller.principal.tenant;
+        // The tenant's caps from its catalog, never this gateway's.
+        let cat = st.settings_catalog(self.caller.principal.tenant).await?;
+        let cat = cat.as_deref();
         let caps = Caps {
-            max_rows: st.tenant_get(&sprig_studio::settings::MAX_RESULT_ROWS, tenant, scope),
+            max_rows: st.tenant_get_in(&sprig_studio::settings::MAX_RESULT_ROWS, cat, scope),
             max_bytes: 0,
-            timeout: Some(Duration::from_millis(st.tenant_get(
+            timeout: Some(Duration::from_millis(st.tenant_get_in(
                 &sprig_studio::settings::STATEMENT_TIMEOUT_MS,
-                tenant,
+                cat,
                 scope,
             ))),
         };

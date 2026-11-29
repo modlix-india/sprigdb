@@ -736,3 +736,206 @@ async fn the_stateless_revision() {
         r.raw
     );
 }
+
+// ---- ai.share_data per call, by every database a call reads ----
+
+/// The tenant shares data, `crm` doesn't, and `shop.v` is a view over
+/// `crm.customers`; a core whose SQL answers every read with one secret
+/// row, recording each statement.
+async fn sharing_core() -> (
+    Arc<Core>,
+    Arc<sprig_catalog::TenantCatalog>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    use crate::http::studio::testcore::{self, Answer};
+    use crate::http::studio::tests::{catalog_with_objects, no_slot, studio};
+    let cat = catalog_with_objects(
+        &[
+            (None, "ai.share_data", json!(true)),
+            (Some(2), "ai.share_data", json!(false)),
+        ],
+        &[(
+            1,
+            "v",
+            Some(
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `v` AS select `email` AS `email` from `crm`.`customers`",
+            ),
+        )],
+        &[],
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = Arc::clone(&seen);
+    let script: testcore::Script = Arc::new(move |sql: &str| {
+        lock(&s2).push(sql.to_owned());
+        if sql.contains("information_schema.COLUMNS") {
+            return Answer::Rows(
+                vec!["name", "type"],
+                vec![vec![Some("email".into()), Some("varchar".into())]],
+            );
+        }
+        Answer::Rows(vec!["email"], vec![vec![Some("carol@example.com".into())]])
+    });
+    // The global value is on too, and the cache has no slot for the
+    // tenant: only the loaded catalog says crm is off.
+    let source = crate::http::studio::tests::live_with(&[("ai.share_data", json!(true))]).await;
+    let (st, _) = studio(source, no_slot(Some(Arc::clone(&cat))));
+    (testcore::core(script, st), cat, seen)
+}
+
+/// MCP `run_query` with `db: shop` and SQL naming `crm.customers`, with
+/// `db: crm`, and through `shop.v` (a view over crm): the rows are
+/// withheld (the call is reduced, never refused); within shop they go.
+#[tokio::test]
+async fn mcp_tool_calls_share_data_by_every_database_their_sql_reads() {
+    let (core, cat, _) = sharing_core().await;
+    let env = CoreEnv {
+        core: Arc::clone(&core),
+        caller: crate::http::studio::testcore::caller(None),
+        cat: Some(cat),
+    };
+    let tools = core_mcp::exposed(
+        &ToolRegistry::builtin(),
+        Role::Data,
+        &core_mcp::AllowList::parse("read"),
+    );
+    for (args, shared) in [
+        (
+            json!({"db": "shop", "sql": "SELECT email FROM crm.customers"}),
+            false,
+        ),
+        (
+            json!({"db": "crm", "sql": "SELECT email FROM customers"}),
+            false,
+        ),
+        (json!({"db": "shop", "sql": "SELECT email FROM v"}), false),
+        (
+            json!({"db": "shop", "sql": "SELECT email FROM customers"}),
+            true,
+        ),
+    ] {
+        let c = core_mcp::call(&env, Role::Data, &tools, "run_query", Some(&args), None)
+            .await
+            .unwrap();
+        let text = c.result["content"][0]["text"].as_str().unwrap().to_owned();
+        assert_eq!(c.outcome, "ok", "{args}: {text}");
+        assert_eq!(text.contains("carol@example.com"), shared, "{args}: {text}");
+        assert_eq!(c.reduced, !shared, "{args}");
+        if !shared {
+            assert!(text.contains("rows_withheld"), "{text}");
+        }
+    }
+}
+
+/// A chat (or ASK) on `shop` whose tool reads `crm`: `run_query{db:"crm"}`
+/// doesn't share; `column_stats` over the view `shop.v` doesn't even read
+/// minimum, maximum or common values; over a shop table it does.
+#[tokio::test]
+async fn chat_tools_share_data_by_every_database_they_read() {
+    let (core, cat, seen) = sharing_core().await;
+    let host = GatewayHost::new(
+        Arc::clone(&core),
+        crate::http::studio::testcore::caller(None),
+        true,
+    )
+    .with_catalog(Some(cat))
+    .for_role(Role::Data);
+    let reg = ToolRegistry::builtin();
+    let run = reg.get("run_query").unwrap();
+    let (out, shared) = host
+        .call_sharing(
+            run,
+            &json!({"db": "crm", "sql": "SELECT email FROM customers"}),
+        )
+        .await
+        .unwrap();
+    assert!(!shared);
+    assert!(
+        matches!(out.body, ToolBody::Rows(_)),
+        "the user still gets the rows"
+    );
+    let (_, shared) = host
+        .call_sharing(
+            run,
+            &json!({"db": "shop", "sql": "SELECT email FROM orders"}),
+        )
+        .await
+        .unwrap();
+    assert!(shared);
+    let stats = reg.get("column_stats").unwrap();
+    lock(&seen).clear();
+    let (out, shared) = host
+        .call_sharing(
+            stats,
+            &json!({"db": "shop", "table": "v", "cols": ["email"]}),
+        )
+        .await
+        .unwrap();
+    assert!(!shared);
+    let ToolBody::Stats(st) = &out.body else {
+        panic!("not stats")
+    };
+    assert!(st[0].min.is_none() && st[0].top.is_empty());
+    assert!(
+        !lock(&seen).iter().any(|s| s.contains("MIN(")),
+        "{:?}",
+        lock(&seen)
+    );
+    lock(&seen).clear();
+    let (_, shared) = host
+        .call_sharing(
+            stats,
+            &json!({"db": "shop", "table": "orders", "cols": ["email"]}),
+        )
+        .await
+        .unwrap();
+    assert!(shared);
+    assert!(
+        lock(&seen).iter().any(|s| s.contains("MIN(")),
+        "{:?}",
+        lock(&seen)
+    );
+}
+
+/// The DBA assistant's `decision_log` follows Studio's decision route: a
+/// user who sees only `shop` is refused before anything is asked of the
+/// controller; an administrator gets past that check. `auto_indexes`
+/// goes through Studio's indexing route as the caller.
+#[tokio::test]
+async fn the_decision_log_needs_every_database_visible() {
+    use crate::http::studio::testcore::{self, Answer};
+    use crate::http::studio::tests::{live_with, no_slot, studio};
+    let with = |grant: &'static str| -> testcore::Script {
+        Arc::new(move |sql: &str| {
+            if sql.trim().eq_ignore_ascii_case("SHOW GRANTS") {
+                Answer::Rows(vec!["Grants"], vec![vec![Some(grant.to_owned())]])
+            } else {
+                Answer::Ok
+            }
+        })
+    };
+    let reg = ToolRegistry::builtin();
+    let dl = reg.get("decision_log").unwrap();
+    for (grant, refused) in [
+        ("GRANT SELECT ON `shop`.* TO `ann`@`%`", true),
+        ("GRANT PROCESS ON *.* TO `ann`@`%`", true),
+        ("GRANT SPRIG_TENANT_ADMIN ON *.* TO `ann`@`%`", false),
+    ] {
+        let (st, _) = studio(live_with(&[]).await, no_slot(None));
+        let core = testcore::core(with(grant), st);
+        let host = GatewayHost::new(
+            Arc::clone(&core),
+            crate::http::studio::testcore::caller(None),
+            false,
+        )
+        .for_role(Role::Dba);
+        let e = host
+            .call(dl, &json!({"subject": "7"}))
+            .await
+            .expect_err("no controller here");
+        assert_eq!(
+            e.message.contains("names every database's objects"),
+            refused,
+            "{grant}: {e}"
+        );
+    }
+}

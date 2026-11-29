@@ -648,6 +648,20 @@ impl SortedStore for RocksStore {
             .unwrap_or(0)
     }
 
+    fn approx_size_all(&self, cf: Cf, range: &KeyRange) -> u64 {
+        let end = range.end.clone().unwrap_or_else(|| vec![0xFF; 32]);
+        self.db
+            .get_approximate_sizes_cf_with_flags(
+                self.cf(cf),
+                rust_rocksdb::SizeApproximationFlags::INCLUDE_FILES
+                    | rust_rocksdb::SizeApproximationFlags::INCLUDE_MEMTABLE,
+                &[rust_rocksdb::Range::new(&range.start, &end)],
+            )
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0)
+    }
+
     fn stats(&self) -> StoreStats {
         let mut s = StoreStats {
             block_cache_bytes: self.cache.get_usage() as u64,

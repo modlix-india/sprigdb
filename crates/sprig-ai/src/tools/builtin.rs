@@ -162,7 +162,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "catalog",
-            "List the databases the user can see or, with db, that database's tables, views and collections with their kinds and approximate sizes. Call it to find what exists before writing a query.",
+            "List the databases the user can see or, with db, that database's tables, views and collections with their kinds and approximate sizes (rows, and bytes on engine databases). Call it to find what exists before writing a query.",
             obj(&[("db", db())], &[]),
             Read,
             DBA_DATA,
@@ -378,7 +378,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "migration_check",
-            "Check a schema coming from MySQL, MariaDB or MongoDB against SprigDB, deterministically: what won't work and why, what SprigDB changes on the way in, suggested table groups and distribution keys (as SPRIG PIN statements), and an import plan. Pass the whole schema the user gave you in schema, unchanged. Explain the report; don't change its findings.",
+            "Check a schema coming from MySQL, MariaDB or MongoDB against SprigDB, deterministically: what won't work and why, what SprigDB changes on the way in, the tables that belong together along their foreign keys (for understanding: nothing places tables in SQL on the storage engine), and an import plan. Pass the whole schema the user gave you in schema, unchanged. Explain the report; don't change its findings.",
             obj(
                 &[
                     (

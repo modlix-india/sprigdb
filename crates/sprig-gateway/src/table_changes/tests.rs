@@ -21,6 +21,10 @@ const ITEMS: &str = "CREATE TABLE `items` (\n  `id` int(11) NOT NULL,\n  `name` 
 
 const OTHER: &str = "CREATE TABLE `other` (\n  `id` int(11) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
 
+/// A table with an embedded column `emb` and a new generation's shadow, as
+/// the embedded-column DDL makes them.
+const DOCS: &str = "CREATE TABLE `docs` (\n  `id` int(11) NOT NULL,\n  `body` varchar(40) DEFAULT NULL,\n  `emb` varbinary(8) DEFAULT NULL,\n  `_sprig_emb_emb_src` varchar(40) DEFAULT NULL INVISIBLE,\n  `_sprig_emb_emb_hash` binary(4) DEFAULT NULL INVISIBLE,\n  `_sprig_emb_emb_g2` varbinary(8) DEFAULT NULL INVISIBLE,\n  `_sprig_emb_emb_g2_hash` binary(4) DEFAULT NULL INVISIBLE,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+
 struct Fake(HashMap<String, Arc<Parsed>>);
 
 impl Names for Fake {
@@ -75,6 +79,10 @@ fn bed(tag: &str) -> Bed {
     t.insert(
         "other".to_owned(),
         Arc::new(table::parse(ObjectId(11), 1, DB, OTHER)),
+    );
+    t.insert(
+        "docs".to_owned(),
+        Arc::new(table::parse(ObjectId(12), 1, DB, DOCS)),
     );
     Bed {
         eng: crate::engine::Engine::new(inner),
@@ -212,6 +220,114 @@ async fn a_start_time_leaves_out_earlier_changes() {
     assert_eq!(ev[0].key, json!({"id": 2}));
 }
 
+/// Wall-clock milliseconds, as a "changes since T" reader's T is taken.
+fn wall_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// Bulk multi-row inserts as fast as they go: every change's commit time
+/// is at or below the wall clock when its statement was acknowledged, so a
+/// reader that starts from a later wall-clock time (a retrieval index or an
+/// embedded column created after the load) sees none of them.
+#[tokio::test]
+async fn bulk_inserts_commit_at_or_below_the_wall_clock() {
+    const ROWS: usize = 500;
+    const STATEMENTS: usize = 40;
+    let b = bed("bulk");
+    let mut acked = Vec::with_capacity(STATEMENTS);
+    for s in 0..STATEMENTS {
+        let vals: Vec<String> = (0..ROWS)
+            .map(|i| {
+                let id = s * ROWS + i;
+                format!("({id}, 'n{id}', {id}, NULL)")
+            })
+            .collect();
+        b.sql(&format!("INSERT INTO items VALUES {}", vals.join(", ")))
+            .await;
+        acked.push(wall_ms());
+    }
+    let since = wall_ms() + 1;
+    let (all, _) = b.events(None, 0, ROWS * STATEMENTS, "bulk-all").await;
+    assert_eq!(all.len(), ROWS * STATEMENTS);
+    let mut ahead = 0usize;
+    let mut worst = i64::MIN;
+    for (i, e) in all.iter().enumerate() {
+        let lead = e.ts_ms - acked[i / ROWS];
+        worst = worst.max(lead);
+        if lead > 0 {
+            ahead += 1;
+        }
+    }
+    assert_eq!(
+        ahead, 0,
+        "{ahead} changes stamped after their acknowledgement (worst +{worst} ms)"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (late, _) = b.events(None, since, 1, "bulk-late").await;
+    assert!(
+        late.is_empty(),
+        "{} changes after a later start time",
+        late.len()
+    );
+}
+
+/// A reader that starts at a time and then goes on from each token (as the
+/// retrieval job, the embedding runner and the orphan sweep do) gets the
+/// changes at or after that time only: the log's margin before it never
+/// comes through a token, however small the pages.
+#[tokio::test]
+async fn a_read_from_a_time_then_its_tokens_leaves_the_margin_out() {
+    let b = bed("margin");
+    for s in 0..10 {
+        let vals: Vec<String> = (0..200)
+            .map(|i| {
+                let id = s * 200 + i;
+                format!("({id}, 'old{id}', {id}, NULL)")
+            })
+            .collect();
+        b.sql(&format!("INSERT INTO items VALUES {}", vals.join(", ")))
+            .await;
+    }
+    // Every old change is in the log before the start time is taken.
+    let (old, _) = b.events(None, 0, 2000, "margin-all").await;
+    assert_eq!(old.len(), 2000);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let since = wall_ms();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    b.sql("INSERT INTO items VALUES (5000, 'new', 1, NULL), (5001, 'new', 2, NULL)")
+        .await;
+    let w = b.watched();
+    let mut token: Option<String> = None;
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let r = read(
+            &b.eng,
+            &b.log,
+            TENANT.0,
+            &w,
+            token.as_deref(),
+            if token.is_none() { since } else { 0 },
+            1024,
+            Duration::ZERO,
+            "margin-reader",
+        )
+        .await
+        .unwrap();
+        got.extend(r.events.iter().map(|e| e.key.clone()));
+        token = Some(r.next);
+        if r.at_end {
+            break;
+        }
+    }
+    assert_eq!(got, vec![json!({"id": 5000}), json!({"id": 5001})]);
+}
+
 #[test]
 fn decimals_and_tokens() {
     assert_eq!(decimal("1.50"), json!(1.5));
@@ -232,4 +348,73 @@ fn delete_keys_decode_from_the_row_key() {
     let sp = crate::engine::keys::Space::plain(TENANT.0, 10, vec![], false, &def);
     let k = crate::engine::keys::row_key(&sp, &def, &[Datum::Int(42)]).unwrap();
     assert_eq!(key_of_bytes(&def, false, &k), json!({"id": 42}));
+}
+
+#[tokio::test]
+async fn an_embedded_columns_fill_isnt_a_change_and_its_hidden_columns_are_left_out() {
+    let b = bed("embed");
+    let def = match &*b.names.0["docs"] {
+        Ok(d) => Arc::clone(d),
+        Err(e) => panic!("{e}"),
+    };
+    let w = HashMap::from([(
+        12,
+        Watched {
+            def,
+            db: "shop".into(),
+        },
+    )]);
+    b.sql("INSERT INTO docs (id, body) VALUES (1, 'one')").await;
+    // The fill of the current generation, then of a new one's shadow.
+    b.sql("UPDATE docs SET emb = X'01', _sprig_emb_emb_hash = X'0A0B0C0D' WHERE id = 1")
+        .await;
+    b.sql("UPDATE docs SET _sprig_emb_emb_g2 = X'02', _sprig_emb_emb_g2_hash = X'0A0B0C0E' WHERE id = 1")
+        .await;
+    // A user's change, and a user writing the vector alone.
+    b.sql("UPDATE docs SET body = 'uno' WHERE id = 1").await;
+    b.sql("UPDATE docs SET emb = X'03' WHERE id = 1").await;
+    let mut out = Vec::new();
+    let mut tk: Option<String> = None;
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while out.len() < 3 && std::time::Instant::now() < until {
+        let r = read(
+            &b.eng,
+            &b.log,
+            TENANT.0,
+            &w,
+            tk.as_deref(),
+            0,
+            PAGE_BYTES,
+            Duration::from_millis(200),
+            "e1",
+        )
+        .await
+        .unwrap();
+        out.extend(r.events);
+        tk = Some(r.next);
+    }
+    let ops: Vec<&str> = out.iter().map(|e| e.op).collect();
+    assert_eq!(ops, ["c", "u", "u"], "{out:#?}");
+    assert_eq!(
+        out[0].after,
+        Some(json!({"id": 1, "body": "one", "emb": null}))
+    );
+    assert_eq!(
+        out[1].before,
+        Some(json!({"id": 1, "body": "one", "emb": "AQ=="}))
+    );
+    assert_eq!(
+        out[1].after,
+        Some(json!({"id": 1, "body": "uno", "emb": "AQ=="}))
+    );
+    assert_eq!(
+        out[2].after,
+        Some(json!({"id": 1, "body": "uno", "emb": "Aw=="}))
+    );
+    assert!(
+        !out[1].envelope.to_string().contains("_sprig_emb_"),
+        "{}",
+        out[1].envelope
+    );
+    assert!(embedding_hidden("_SPRIG_EMB_x_src") && !embedding_hidden("_sprig_live"));
 }

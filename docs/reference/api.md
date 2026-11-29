@@ -9,7 +9,7 @@ source: the gateway's OpenAPI document (/v1/openapi.json)
 
 The gateway's REST API, as `/v1/openapi.json` describes it on every gateway. Requests authenticate with `Authorization: Bearer <token or API key>` (or HTTP Basic where allowed) and act with the caller's own rights. Statements stream as NDJSON from `POST /v1/databases/{database}/sql:query`. The same services are available over gRPC.
 
-114 operations in 30 services.
+113 operations in 30 services.
 
 ## sprig.admin.v1.Recommendations
 
@@ -152,11 +152,10 @@ The gateway's REST API, as `/v1/openapi.json` describes it on every gateway. Req
 | Method | Path | Operation | Description |
 |---|---|---|---|
 | GET | `/v1/indexing/decisions/{id}` | `Indexing.GetDecision` | A decision-log entry |
-| GET | `/v1/indexing/indexes` | `Indexing.ListIndexes` | The caller's tenant's automatic indexes |
-| GET | `/v1/indexing/indexes/{index}` | `Indexing.GetIndex` | One index with its evidence and history |
-| POST | `/v1/indexing/indexes/{index}` | `Indexing.Act` | index:approve\|apply\|reject\|dismiss\|pin\|freeze\|unpin\|unfreeze\|drop, for users who could create the index |
-| GET | `/v1/indexing/queries/{fingerprint}` | `Indexing.ExplainQuery` | fingerprint:explain |
-| GET | `/v1/indexing/recommendations` | `Indexing.ListRecommendations` | Recommendations awaiting approval |
+| GET | `/v1/indexing/indexes` | `Indexing.ListIndexes` | The caller's tenant's automatic indexes (the ended ones with all=true or their state), the loop's events of the last 30 days and pending requests, limited to db and table |
+| GET | `/v1/indexing/indexes/{index}` | `Indexing.GetIndex` | One index (name, table.name or db.table.name) with its events and pending requests |
+| POST | `/v1/indexing/indexes/{index}` | `Indexing.Act` | index:drop\|pin\|freeze\|unpin\|unfreeze\|restore, for users who could create the index; 202 with the request the tenant's loop applies within a minute |
+| GET | `/v1/indexing/recommendations` | `Indexing.ListRecommendations` | Indexes in state recommended; each names its request in the approvals inbox (approval), where it is approved or dismissed |
 
 ## sprig.v1.KeyValue
 

@@ -5,7 +5,7 @@ audience: [user, dba, operator]
 
 # SprigDB documentation
 
-SprigDB is a multi-tenant database gateway over MariaDB. Applications connect to it as they would to MySQL 8.4, MariaDB, MongoDB, Redis or a graph database. SprigDB shards, places and moves their data automatically across clusters and data centres, and creates indexes from the queries it sees.
+SprigDB is a multi-tenant database with its own storage engine. Applications connect to it as they would to MySQL 8.4, MariaDB, MongoDB, Redis, Kafka, RabbitMQ or a graph database, and every protocol reads and writes the same data. SprigDB replicates each tenant's data over Raft, places it on its nodes, and creates indexes from the queries it sees.
 
 These pages document the release they ship with. The same pages are:
 - browsable on the website;
@@ -33,7 +33,7 @@ Every page's front matter names its audience:
 | `data-models/` | Documents, key-value, vectors, search, graphs, geospatial, streams, queues, sinks, logic, inheritance |
 | `performance/` | Automatic indexing, plans, workload, sharding advice |
 | `security/` | Accounts, grants, row-level security, TLS, API keys, residency |
-| `operate/` | Deploying, clusters, data centres, failover, backups, upgrades, monitoring |
+| `operate/` | Deploying, nodes and clusters, data centres, failover, backups, upgrades, monitoring |
 | `tools/` | Studio, `sprig`, `sprigctl`, searching the docs and the AI assistants |
 | `troubleshooting/` | By symptom |
 | `reference/` | Settings, error codes, metrics, the REST API and the command-line tools, **generated from the code**. Never edit these by hand |
@@ -62,21 +62,30 @@ deploy/compose/gateway-dev.sh up
 docs/tests/run-examples.py            # every page; or name pages
 ```
 
-Each page runs in a fresh database as `acme.app`. A failing example names its page and line. The `pdf/` and `tests/` folders are tooling and are skipped.
+By default the runner logs in to the MariaDB development stack's gateway (`127.0.0.1:13306` as `acme.app`). To run the examples on the engine-only stack of the [Quick start](get-started/quick-start.md), set its address and login: `SPRIG_PORT=45106 SPRIG_USER=acme.app SPRIG_PASSWORD=sprig-live-app docs/tests/run-examples.py`.
 
-## Building the docs pack
 
 The docs pack is these pages cut into chunks, each with its exact identifiers (error codes, error names, SQLSTATEs, setting keys) and an embedding from a small local model, BAAI/bge-small-en-v1.5. It lets Studio, the assistants and users search the docs offline. Building it twice from the same pages and model gives the same bytes.
 
 ```sh
 scripts/fetch-embed-model.sh            # the model, pinned and checked, into target/models/
 cargo run --release -p sprig-docs-gen --no-default-features --bin docs-pack -- \
-    --model target/models/bge-small-en-v1.5 [--version 0.9.0] [--check-repro]
+    --model target/models/bge-small-en-v1.5 [--version 0.9.0] [--check-repro] [--write-hash]
 cargo run --release -p sprig-docs-gen --no-default-features --bin docs-pack -- \
     eval --model target/models/bge-small-en-v1.5
 ```
 
-The pack goes to `target/docs/sprig-docs-<version>.pack`; the tool prints its chunk count, size and SHA-256. `eval` runs the questions in `tests/retrieval-golden.toml` through keyword, vector and hybrid search and reports recall@5 for each. Set `SPRIG_EMBED_MODEL_DIR` to the model directory to run the model's tests in `sprig-embed`.
+The pack goes to `target/docs/sprig-docs-<version>.pack`; the tool prints its chunk count, size and SHA-256.
+
+`docs/pack.sha256` names the pack these pages build: the SHA-256 of its contents without the embeddings, the model's digest, and the SHA-256 of the last pack built from these exact pages (empty when none was). The `sprigdb` binary compiles it in and checks the pack it serves against it (see [Docs search](tools/docs-search.md)). After any change under `docs/`, refresh it and check it in:
+
+```sh
+cargo run -p sprig-docs-gen --no-default-features --bin docs-pack -- hash
+```
+
+It needs no model and takes a few seconds. A test (`the_checked_in_pack_hash_is_current` in `sprig-docs-gen`) fails while the file is stale. `--write-hash` on a pack build also records that pack's SHA-256. `docs-pack verify --no-model` does the test's check from the command line, and `docs-pack verify --model <dir>` builds the pack and also says whether its bytes are the recorded ones.
+
+A node checks a pack's contents and model, not only its bytes, because the pack is reproducible on one machine but not across machines: a build on another CPU or operating system rounds a few embedding values differently (between this laptop and the Linux build VM, 4,967 of about a million values differed by one step of half precision). At build time, `SPRIG_DOCS_PACK_SHA256=<hex>` sets the recorded pack SHA-256 (for a release that builds its pack elsewhere), and `none` compiles nothing in.
 
 ## Building the website and the PDF
 

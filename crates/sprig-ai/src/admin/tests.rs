@@ -527,6 +527,7 @@ fn topology() -> crate::incidents::Topology {
             nodes: 3,
             server: None,
         }],
+        ..crate::incidents::Topology::default()
     }
 }
 

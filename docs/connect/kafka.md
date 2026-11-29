@@ -161,7 +161,7 @@ const kafka = new Kafka({
 | Fetch | 4 to 13 | yes; long poll, both isolation levels; no fetch sessions (clients fall back to full fetches) |
 | ListOffsets | 1 to 7 | yes; earliest, latest and by timestamp |
 | Metadata | 0 to 12 | yes |
-| OffsetCommit, OffsetFetch | 0 to 8 | yes; offsets are stored in MariaDB |
+| OffsetCommit, OffsetFetch | 0 to 8 | yes; offsets are records in SprigDB's storage engine |
 | FindCoordinator | 0 to 4 | Group coordinators only |
 | JoinGroup, SyncGroup, Heartbeat, LeaveGroup | 0 to 9, 0 to 5, 0 to 4, 0 to 5 | Kafka's classic group protocol, with static membership |
 | DescribeGroups, ListGroups, DeleteGroups | 0 to 5, 0 to 5, 0 to 2 | yes |
@@ -179,11 +179,11 @@ A request for an API or version that isn't served closes the connection, as a Ka
 
 ## How it differs from a Kafka cluster
 
-- **Every acknowledged record is committed in MariaDB.** `acks=1` and `acks=all` mean the same. `acks=0` is refused, because SprigDB always acknowledges after the commit and such a producer reads no answer.
+- **Every acknowledged record is committed in SprigDB's storage engine**, on a majority of the tenant's copies where it is replicated. `acks=1` and `acks=all` mean the same. `acks=0` is refused, because SprigDB always acknowledges after the commit and such a producer reads no answer.
 - **No Kafka transactions.** Exactly-once processing works differently: consume, write to tables and commit the offset in one SQL transaction. See [Event streams](../data-models/streams.md#exactly-once-consume-and-write).
 - **`read_committed` and `read_uncommitted` read the same records**, since the log holds only committed records.
-- **Replication factor and segment settings are ignored.** MariaDB replicates the log; tools that send `min.insync.replicas` or `segment.*` keep working.
-- **One replica per partition** appears in Metadata.
+- **Replication factor and segment settings are ignored.** SprigDB replicates the log with the tenant's data over Raft; tools that send `min.insync.replicas` or `segment.*` keep working.
+- **One replica per partition** appears in Metadata: the gateway that leads the tenant's data. A write sent to another gateway gets `NOT_LEADER_OR_FOLLOWER`, and the client asks Metadata again.
 - **Records can also come from SQL.** `INSERT` into a stream, or a publish inside a SQL transaction, appears to Kafka consumers once the transaction commits. Keys partition the same way as Kafka's default partitioner, so SQL and Kafka producers put a key on the same partition.
 
 ## Errors you may see
@@ -201,7 +201,7 @@ SprigDB answers with Kafka's error codes. Where a SprigDB error lies behind one,
 | `TOPIC_AUTHORIZATION_FAILED` | Topic administration without the SQL privileges it needs |
 | `POLICY_VIOLATION` | Deleting a change topic |
 | `INVALID_CONFIG` | A topic config SprigDB doesn't know |
-| `MESSAGE_TOO_LARGE` | A record over `stream.max_message_bytes` (39944) |
+| `MESSAGE_TOO_LARGE` | A record over the stream's largest record, 1 MiB or its `max.message.bytes` (39944) |
 | `INVALID_RECORD` | A keyless record on a compacted stream (39955), or a batch SprigDB doesn't accept |
 | `UNSUPPORTED_COMPRESSION_TYPE` | An unknown compression codec |
 | `INVALID_REQUIRED_ACKS` | `acks` other than 0, 1 or -1 |
@@ -209,7 +209,7 @@ SprigDB answers with Kafka's error codes. Where a SprigDB error lies behind one,
 | `REQUEST_TIMED_OUT` | Offsets weren't assigned within `stream.produce_wait_ms` (39946); the records are committed, and an idempotent retry returns their offsets |
 | `OFFSET_OUT_OF_RANGE` | A fetch offset outside the log (39947) |
 | `NOT_COORDINATOR` | The group's coordinator moved to another gateway; the client finds it again |
-| `KAFKA_STORAGE_ERROR` | A retryable SprigDB error, such as MariaDB being unreachable |
+| `KAFKA_STORAGE_ERROR` | A retryable SprigDB error, such as the node's storage engine being unavailable |
 | Connection closed | `acks=0` (39950), an API before logging in, or an API or version that isn't served |
 
 ## Related

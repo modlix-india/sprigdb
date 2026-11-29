@@ -237,7 +237,9 @@ pub(crate) struct Raw {
 /// Reads the next changes of `tables` (by object number) of `tenant`
 /// after `token` (or from `from_ms`, see [`start`]): one page of the log
 /// of at most `max_bytes`, waiting up to `wait` for one when the log has
-/// nothing new. Changes committed before `from_ms` are left out.
+/// nothing new. Changes committed before `from_ms` are left out, and the
+/// token after a read from `from_ms` is past every page of the log's
+/// margin before it (a read resumed from the token never gives them).
 /// `consumer` keys the reader kept open between requests (empty: none
 /// kept).
 ///
@@ -321,7 +323,15 @@ pub(crate) async fn read_from(
             }
         }
         let next = Token::at(tenant, page.cts, page.pos, true).to_hex();
-        let done = !events.is_empty() || !page.at_end || tokio::time::Instant::now() >= until;
+        // A start time places the read a segment or two before it
+        // ([`ChangeLog::place_at`]); the token handed back carries no start
+        // time, so a read resumed from it would give the rest of that
+        // margin as changes. Pages still wholly before the start time are
+        // read on until the first change at or after it, or the end.
+        let before_start = from_cts > 0 && events.is_empty() && page.cts < from_cts;
+        let done = !events.is_empty()
+            || (!page.at_end && !before_start)
+            || (page.at_end && tokio::time::Instant::now() >= until);
         if done {
             put_reader(tenant, consumer, reader);
             return Ok(Batch {
@@ -330,6 +340,9 @@ pub(crate) async fn read_from(
                 pos: page.pos,
                 at_end: page.at_end,
             });
+        }
+        if !page.at_end {
+            continue;
         }
         // Nothing new: wait for the next apply, or the deadline.
         if tokio::time::timeout_at(until, watch.changed())
@@ -450,6 +463,13 @@ pub(crate) async fn event(
         // still a delete, keyed from the row's key.
         (_, None) => "d",
     };
+    // An embedded column's fill (only its vector and hidden columns
+    // changed) isn't a change of the row's data: left out for every reader.
+    if let (Some(b), Some(a)) = (&before, &after)
+        && embedding_fill(def, b, a)
+    {
+        return Ok(None);
+    }
     let key_of = match after.as_ref().or(before.as_ref()) {
         Some(v) => key_json(def, v),
         None => key_of_bytes(def, sp.first_format, key),
@@ -487,13 +507,56 @@ pub(crate) async fn event(
     }))
 }
 
-/// A row as a JSON object of its columns.
+/// A row as a JSON object of its columns, an embedded column's hidden
+/// columns (`_sprig_emb_*`) left out.
 fn row_json(def: &TableDef, row: &[Datum]) -> J {
     let mut m = Map::new();
     for (c, v) in def.columns.iter().zip(row) {
+        if embedding_hidden(&c.name) {
+            continue;
+        }
         m.insert(c.name.clone(), value_json(c, v));
     }
     J::Object(m)
+}
+
+/// The prefix of an embedded column's hidden columns (its source, its hash
+/// and each new generation's shadow columns).
+const EMBEDDING_HIDDEN: &str = "_sprig_emb_";
+
+/// Whether `name` is one of an embedded column's hidden columns.
+fn embedding_hidden(name: &str) -> bool {
+    name.len() >= EMBEDDING_HIDDEN.len()
+        && name.as_bytes()[..EMBEDDING_HIDDEN.len()]
+            .eq_ignore_ascii_case(EMBEDDING_HIDDEN.as_bytes())
+}
+
+/// Whether the update from `before` to `after` is an embedded column's
+/// fill: it changed only embedded vectors (columns the table keeps a
+/// `_sprig_emb_<c>_hash` for) and hidden `_sprig_emb_*` columns, a hidden
+/// hash among them. Clients can't write the hidden columns, and the
+/// filling write sets nothing else, so a client's write is never taken
+/// for one.
+fn embedding_fill(def: &TableDef, before: &[Datum], after: &[Datum]) -> bool {
+    let is_vector = |name: &str| {
+        let hash = format!("{EMBEDDING_HIDDEN}{name}_hash");
+        def.columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&hash))
+    };
+    let mut hash_changed = false;
+    for (i, c) in def.columns.iter().enumerate() {
+        if before.get(i) == after.get(i) {
+            continue;
+        }
+        if embedding_hidden(&c.name) {
+            let n = c.name.to_ascii_lowercase();
+            hash_changed |= n.ends_with("_hash");
+        } else if !is_vector(&c.name) {
+            return false;
+        }
+    }
+    hash_changed
 }
 
 /// The primary key of `row` as a JSON object (`_rowid` for a table keyed

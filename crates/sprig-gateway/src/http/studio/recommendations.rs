@@ -45,16 +45,13 @@ pub fn claims(lines: &[String]) -> (bool, Vec<GrantClaim>) {
             .find(" TO ")
             .unwrap_or(after.len());
         let target = after[..to_at].trim();
-        let unq = |s: &str| s.trim().trim_matches('`').replace("``", "`");
-        let (db, table) = match target
-            .split_once("`.`")
-            .map(|(a, b)| (format!("{a}`"), format!("`{b}")))
-        {
-            Some((a, b)) => (unq(&a), unq(&b)),
-            None => match target.split_once('.') {
-                Some((a, b)) => (unq(a), unq(b)),
-                None => (unq(target), "*".into()),
-            },
+        // `*` unquoted is the wildcard; a database or table named `*`
+        // can't be told from it in a claim, so it makes none.
+        let (db, table) = match super::grants::target(target) {
+            (None, _) => ("*".to_owned(), "*".to_owned()),
+            (Some(d), _) if d == "*" => continue,
+            (Some(_), Some(t)) if t == "*" => continue,
+            (Some(d), t) => (d, t.unwrap_or_else(|| "*".to_owned())),
         };
         if db == "*" && (all || privs.contains(&"SPRIG_TENANT_ADMIN")) {
             admin = true;

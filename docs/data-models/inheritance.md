@@ -80,11 +80,11 @@ id	name	colour
 - A key other than the primary key fails with `ER_SPRIG_INHERIT_STATEMENT_UNSUPPORTED` (39891), as does making a table inheritable twice.
 - Every `UNIQUE` key of the table becomes unique per level, so a child can hold its own row with a value its parent also uses. Uniqueness across the merged view isn't enforced.
 - `ALTER TABLE t DROP SPRIG INHERITABLE` makes it an ordinary table again. It fails with 39891 while other spaces hold rows in it (`SPRIG RESET` them or `DROP SPACE ... CASCADE` first), and with `ER_SPRIG_INHERITED_OBJECT_IN_USE` (39895) while a share reaches it.
-- Making a table inheritable needs `ALTER` on it. MariaDB copies the table once to add the layer columns.
+- Making a table inheritable needs `ALTER` on it. The table is rewritten once to add the layer columns.
 
 ### How it is stored
 
-An inheritable table is one MariaDB table holding every level's rows. Three invisible columns tell the levels apart:
+An inheritable table is one table holding every level's rows. Three invisible columns tell the levels apart:
 
 | Column | Meaning |
 |---|---|
@@ -241,8 +241,8 @@ SprigDB builds each child's merged view in one of two ways, chosen per share whe
 
 | Mode | How | When |
 |---|---|---|
-| Read-through | MariaDB computes the view at query time from the levels' rows | Levels in one tenant, or tenants on the same cluster and unsharded |
-| Materialized | A background worker keeps a copy of the parent's shared rows in the child's schema, from the [change feed](../concepts/change-feed.md); the child reads the copy | Long chains, and child tenants on other clusters |
+| Read-through | The view is computed at query time from the levels' rows; on the storage engine a parent's share is read in the same process | Levels in one tenant, or a parent tenant's share (in the earlier MariaDB layout, only tenants on the same cluster and unsharded) |
+| Materialized | A copy of the parent's shared rows in the child's database, which the node hosting the tenants keeps up to date from the [change feed](../concepts/change-feed.md), per changed key; the child reads the copy | Long chains |
 
 `inherit.merge` decides: `auto` (default) keeps a share read-through unless it would make more than `inherit.read_through_max_depth` (4) read-through levels since the nearest materialized one, and then materializes it; `materialized` always copies; `read_through` refuses the deep case (39883); `federated` refuses new shares (`ER_SPRIG_SHARE_RESIDENCY_CONFLICT`, 39889). A share keeps the mode it was created with.
 
@@ -258,7 +258,7 @@ A materialized copy changes a few tens of milliseconds after its source, typical
 | `SHOW INHERITABLE TABLES` | `Table`, `Key`, `Origin` (the tenant at the top of its tree), `Levels_up`, `Own_columns` (columns this tenant added), `Group`, `Shares` |
 | `SPRIG CHECK IDS t` | Ids held by more than one tenant of the tree |
 | `SPRIG CHECK REFERENCES t [WHERE e]` | What refuses a delete of those rows |
-| `EXPLAIN SELECT ...` | The merged view's plan; in a tenant that reads its parent through a share, MariaDB refuses it (1345) |
+| `EXPLAIN SELECT ...` | The merged view's plan; in a tenant that reads its parent through a share, it is refused (1345) |
 
 ```sql test
 SHOW INHERITABLE TABLES;
@@ -412,7 +412,7 @@ ALTER INHERITED kind [db.]name [FOR TENANT t | FOR SUBTREE [t]]
 
 | Kind | What a member can change |
 |---|---|
-| Stream | `stream.retention_hours`, `stream.retention_bytes`, `stream.max_message_bytes`, `stream.compaction_lag_minutes`, `stream.tombstone_hours` |
+| Stream | `stream.retention_hours`, `stream.retention_bytes`, `stream.max_message_bytes`, `stream.tombstone_hours`: keys of the instance's override, not registered settings (partitions and cleanup are the definition's) |
 | Queue | `x-message-ttl`, `x-expires`, `x-max-length`, `x-max-length-bytes`, `x-overflow`, `x-delivery-limit`, `x-dead-letter-exchange`, `x-dead-letter-routing-key`, `x-consumer-timeout` (written with `_` or `-`) |
 | Trigger | Its body (`REPLACE LANGUAGE ... AS ...`); `DISABLE` and `ENABLE` |
 | Binding | `DISABLE` and `ENABLE`; an AMQP `queue.unbind` in the member does the same |
@@ -490,10 +490,10 @@ Set them with `SPRIG SET` at the scopes each allows; see [Settings](../sql/setti
 ## Limits and sharding behaviour
 
 - **Tables only.** Inheritable objects are SQL tables. Collections and key-value namespaces can't be inheritable yet.
-- **Unsharded tables for read-through across tenants.** Read-through between tenants needs both databases on the same cluster and unsharded; other placements need materialized shares (39889 otherwise).
+- **Read-through across tenants in the earlier layout.** On MariaDB clusters, read-through between tenants needed both databases on the same cluster and unsharded; other placements needed materialized shares (39889 otherwise).
 - **Reads cost more per level.** Each read-through level adds a little to every query on the table, so a point read several levels down takes longer than on a plain table. Materialized shares stop the chain at the copy. A single-table `SELECT` with `key = value` or `key IN (...)` pushes the key into every level.
 - **Instances live in members.** A member's instances use the member's shards, quotas and residency, and move with the member. `CREATE SINK`, `ALTER SINK` and `DROP SINK ... FOR EACH TENANT` reach members homed in other data centres too: the gateway calls a gateway in each member's home data centre (counted in `sprig_inherit_remote_calls_total`), so the sink's instances are created, changed and dropped wherever its members live.
-- **Members in other data centres.** Every `FOR EACH TENANT` statement reaches members homed in other data centres, not only sinks. The gateway asks a gateway in each member's home data centre to act on the members it indexes, and the instances stay where the members live:
+- **Members in other data centres.** On the storage engine, broadcasts (`INSERT ... FOR ALL TENANTS`) to members homed in another data centre aren't built yet. Otherwise, every `FOR EACH TENANT` statement reaches members homed in other data centres, not only sinks. The gateway asks a gateway in each member's home data centre to act on the members it indexes, and the instances stay where the members live:
   - `DROP TRIGGER` removes the instances there too, and its note ("N instance(s) removed") counts them;
   - an override `FOR TENANT` or `FOR SUBTREE` applies there at once ("applied to N instance(s)");
   - `SHOW INHERITED DEFINITIONS` counts those members;

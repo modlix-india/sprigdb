@@ -187,7 +187,52 @@ fn topology() -> Topology {
                 server: None,
             },
         ],
+        ..Topology::default()
     }
+}
+
+/// Engine nodes and units, and MariaDB clusters only where some exist.
+#[test]
+fn the_topology_names_engine_nodes_and_units() {
+    let engine = Topology {
+        dcs: 1,
+        gateways: 3,
+        workers: 1,
+        nodes: [("active".to_owned(), 2), ("draining".to_owned(), 1)].into(),
+        units: [(3, 40), (1, 1)].into(),
+        clusters: Vec::new(),
+    };
+    assert_eq!(
+        engine.summary(),
+        "Topology: 1 DC; this DC has 3 gateways, 1 worker, 3 engine nodes (2 active, 1 draining) and 41 units (1 of 1 voter, 40 of 3 voters)."
+    );
+    assert!(engine.servers().is_empty());
+    let one = Topology {
+        dcs: 1,
+        gateways: 1,
+        workers: 0,
+        ..Topology::default()
+    };
+    assert_eq!(
+        one.summary(),
+        "Topology: 1 DC; this DC has 1 gateway, 0 workers and no replicated engine nodes."
+    );
+    let mixed = Topology {
+        clusters: vec![ClusterShape {
+            kind: "galera".into(),
+            nodes: 3,
+            server: Some("11.8.2".into()),
+        }],
+        ..engine
+    };
+    assert_eq!(
+        mixed.summary(),
+        "Topology: 1 DC; this DC has 3 gateways, 1 worker, 3 engine nodes (2 active, 1 draining), 41 units (1 of 1 voter, 40 of 3 voters) and 1 MariaDB cluster (1 galera of 3 nodes)."
+    );
+    // The serialized shape of an older record (no nodes or units) still reads.
+    let old: Topology =
+        serde_json::from_str(r#"{"dcs":1,"gateways":2,"workers":1,"clusters":[]}"#).unwrap();
+    assert!(old.nodes.is_empty() && old.units.is_empty());
 }
 
 #[test]
@@ -209,14 +254,16 @@ fn the_intake_text_has_the_eval_sets_shape() {
     assert_eq!(lines[2], "New fingerprint.");
     assert_eq!(
         lines[3],
-        "Topology: 2 DCs; this DC has 6 gateways, 1 worker and 3 clusters (1 galera of 3 nodes, 2 primary_replica of 3 nodes)."
+        "Topology: 2 DCs; this DC has 6 gateways, 1 worker and 3 MariaDB clusters (1 galera of 3 nodes, 2 primary_replica of 3 nodes)."
     );
     assert_eq!(lines[4], "Versions: SprigDB 0.9.0; MariaDB 11.8.2.");
     // The scrubber leaves it as it is: no names, no values.
     let s = Names::new().scrubber();
     assert_eq!(s.text(&text), text);
     let m = IncidentRecord::new(1205, "gateway", "mysql.query", t0);
-    assert!(brief::intake(&m, Why::Rising, &topology(), t0).contains("(a MariaDB error)"));
+    assert!(
+        brief::intake(&m, Why::Rising, &topology(), t0).contains("(a MariaDB-compatible error)")
+    );
 }
 
 #[test]

@@ -6,7 +6,8 @@
 //!   the last whole day (daily) or week (weekly, Monday to Monday), UTC
 //!   a digest for it exists -> nothing
 //!   facts from the tenant's catalog records (schema versions, the workload
-//!     store, the approvals inbox); table sizes aren't read (noted as missing)
+//!     store, the approvals inbox); table sizes from a node holding the
+//!     tenant's unit (`RecordStore::table_sizes`, estimates: nothing scanned)
 //!   sprig_ai::digest::build: values stripped unless ai.share_data, worded by
 //!     ai.model.data (else ai.model.dba) within the tenant's budgets, stored in
 //!     the catalog records with its conversation; facts alone when it can't be worded
@@ -158,8 +159,9 @@ fn ms_of(t: std::time::SystemTime) -> i64 {
 /// Fills `facts` from `tenant`'s catalog records: schema changes in the
 /// period (the object and the statement's verb, never its text), the
 /// workload store's totals and slowest statements, and the
-/// recommendations waiting (automatic index proposals among them). Only names, counts and
-/// times are read. Table sizes aren't: they are noted as missing.
+/// recommendations waiting (automatic index proposals among them), and
+/// every table's approximate size ([`volumes`]). Only names, counts, times
+/// and sizes are read.
 ///
 /// # Errors
 /// The records' (39070 when the engine node can't be reached).
@@ -272,10 +274,75 @@ pub async fn gather(
     waiting.truncate(digest::MAX_WAITING);
     facts.waiting = waiting;
     drop(tx);
-    facts
-        .missing
-        .push("table sizes (not read for engine tables yet)".to_owned());
+    volumes(records, tenant, dbs, objects, facts).await;
     Ok(())
+}
+
+/// Fills `facts.volumes` with every table's approximate size, from a node
+/// holding the tenant's unit (`RecordStore::table_sizes`: the planner
+/// statistics' row counts and the store's byte estimates, each count with
+/// where it comes from, so an unknown count or a lower bound is never read
+/// as a count). Hidden tables (`__sprig_...`) are left out, and past
+/// `MAX_SIZED_TABLES` tables the rest are noted as missing. When sizes
+/// can't be read, "table sizes" goes under missing with the reason.
+pub async fn volumes(
+    records: &dyn RecordStore,
+    tenant: TenantId,
+    dbs: &BTreeMap<u32, String>,
+    objects: &BTreeMap<u64, (u32, String, String)>,
+    facts: &mut Facts,
+) {
+    let mut tables: BTreeMap<u32, (&String, &String)> = objects
+        .iter()
+        .filter(|(_, (_, name, kind))| kind == "table" && !name.starts_with("__sprig_"))
+        .filter_map(|(id, (db, name, _))| Some((u32::try_from(*id).ok()?, (dbs.get(db)?, name))))
+        .collect();
+    if tables.is_empty() {
+        return;
+    }
+    // One request reads at most MAX_SIZED_TABLES tables: the rest are
+    // said to be missing.
+    let max = sprig_catalog::records::MAX_SIZED_TABLES;
+    if tables.len() > max {
+        let more = tables.len() - max;
+        tables = tables.into_iter().take(max).collect();
+        facts.missing.push(format!(
+            "table sizes of {more} more tables (only the first {max} are read)"
+        ));
+    }
+    let ids: Vec<u32> = tables.keys().copied().collect();
+    match records.table_sizes(tenant, &ids).await {
+        Ok(Some(sizes)) => {
+            for t in sizes.tables {
+                let Some((db, table)) = tables.get(&t.object) else {
+                    continue;
+                };
+                facts.volumes.push(digest::Volume {
+                    db: (*db).clone(),
+                    table: (*table).clone(),
+                    rows: t.rows,
+                    bytes: t.data_bytes.saturating_add(t.index_bytes),
+                    rows_before: None,
+                    bytes_before: None,
+                    rows_from: t.rows_from,
+                });
+            }
+            tracing::debug!(
+                tenant = %tenant,
+                tables = facts.volumes.len(),
+                node = sizes.node,
+                leader = sizes.leader,
+                "AI digest: table sizes read"
+            );
+        }
+        Ok(None) => facts
+            .missing
+            .push("table sizes (this catalog store can't read them)".to_owned()),
+        Err(e) => {
+            tracing::debug!(tenant = %tenant, error = %e, "AI digest: table sizes not read");
+            facts.missing.push(format!("table sizes ({})", e.message));
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -420,5 +487,145 @@ impl Reconciler for DigestLoop {
             tracing::info!(tenant = %key, digest = d.id, status = d.status.as_str(), "AI digest built");
         }
         Ok(Outcome::RequeueAfter(CHECK_INTERVAL))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use sprig_catalog::records::{RecordTx, TableSize, TableSizes};
+
+    /// Records that only answer sizes (or refuse them).
+    struct Sizes(Option<std::result::Result<TableSizes, String>>);
+
+    #[async_trait::async_trait]
+    impl RecordStore for Sizes {
+        async fn begin(&self, _: TenantId) -> Result<Box<dyn RecordTx>> {
+            Err(sprig_catalog::records::unavailable("no records here"))
+        }
+        async fn table_sizes(&self, _: TenantId, objects: &[u32]) -> Result<Option<TableSizes>> {
+            match &self.0 {
+                None => Ok(None),
+                Some(Err(why)) => Err(sprig_catalog::records::unavailable(why)),
+                Some(Ok(s)) => {
+                    // Only what was asked for.
+                    let mut s = s.clone();
+                    s.tables.retain(|t| objects.contains(&t.object));
+                    Ok(Some(s))
+                }
+            }
+        }
+    }
+
+    fn size(object: u32, rows: u64, bytes: u64) -> TableSize {
+        TableSize {
+            object,
+            rows,
+            rows_from: "stats".to_owned(),
+            stats_at_ms: 1,
+            data_bytes: bytes,
+            index_bytes: 10,
+        }
+    }
+
+    type Objects = BTreeMap<u64, (u32, String, String)>;
+
+    fn names() -> (BTreeMap<u32, String>, Objects) {
+        let dbs = BTreeMap::from([(1, "shop".to_owned())]);
+        let objects = BTreeMap::from([
+            (11, (1, "orders".to_owned(), "table".to_owned())),
+            (12, (1, "recent".to_owned(), "view".to_owned())),
+            (13, (1, "__sprig_rx_4".to_owned(), "table".to_owned())),
+            (14, (9, "elsewhere".to_owned(), "table".to_owned())),
+            (15, (1, "items".to_owned(), "table".to_owned())),
+        ]);
+        (dbs, objects)
+    }
+
+    #[tokio::test]
+    async fn sizes_fill_the_volumes() {
+        let (dbs, objects) = names();
+        let rec = Sizes(Some(Ok(TableSizes {
+            node: 2,
+            leader: false,
+            tables: vec![size(11, 2_000_000, 900), size(13, 5, 5), size(15, 40, 100)],
+        })));
+        let mut facts = Facts::new(Cadence::Daily, 0, 86_400_000);
+        volumes(&rec, TenantId(7), &dbs, &objects, &mut facts).await;
+        let got: Vec<(&str, &str, u64, u64)> = facts
+            .volumes
+            .iter()
+            .map(|v| (v.db.as_str(), v.table.as_str(), v.rows, v.bytes))
+            .collect();
+        // The view, the hidden table and the table of an unknown database
+        // are never asked for.
+        assert_eq!(
+            got,
+            vec![
+                ("shop", "orders", 2_000_000, 910),
+                ("shop", "items", 40, 110)
+            ]
+        );
+        assert!(facts.missing.is_empty(), "{:?}", facts.missing);
+        // The next digest compares against these.
+        let mut next = Facts::new(Cadence::Daily, 86_400_000, 2 * 86_400_000);
+        next.volumes = facts.volumes.clone();
+        next.volumes[0].rows = 3_000_000;
+        next.compare_volumes(&facts.volumes);
+        assert_eq!(next.volumes[0].rows_before, Some(2_000_000));
+    }
+
+    #[tokio::test]
+    async fn labels_are_kept_and_too_many_tables_are_noted() {
+        let (dbs, mut objects) = names();
+        let mut t = size(15, 0, 100);
+        t.rows_from = "unknown".to_owned();
+        let rec = Sizes(Some(Ok(TableSizes {
+            node: 1,
+            leader: true,
+            tables: vec![t],
+        })));
+        let mut facts = Facts::new(Cadence::Daily, 0, 1);
+        volumes(&rec, TenantId(7), &dbs, &objects, &mut facts).await;
+        assert_eq!(facts.volumes.len(), 1);
+        assert_eq!(facts.volumes[0].rows_from, "unknown");
+        assert_eq!(facts.volumes[0].rows_text(), "rows unknown");
+        assert!(facts.missing.is_empty(), "{:?}", facts.missing);
+        // 10,002 tables: the first 10,000 are asked for, the rest noted.
+        let max = sprig_catalog::records::MAX_SIZED_TABLES as u64;
+        for id in 100..100 + max {
+            objects.insert(id, (1, format!("t{id}"), "table".to_owned()));
+        }
+        let mut facts = Facts::new(Cadence::Daily, 0, 1);
+        volumes(&rec, TenantId(7), &dbs, &objects, &mut facts).await;
+        assert_eq!(
+            facts.missing,
+            vec!["table sizes of 2 more tables (only the first 10000 are read)".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_sizes_are_noted_as_missing() {
+        let (dbs, objects) = names();
+        let mut facts = Facts::new(Cadence::Weekly, 0, 1);
+        volumes(&Sizes(None), TenantId(7), &dbs, &objects, &mut facts).await;
+        assert!(facts.volumes.is_empty());
+        assert_eq!(facts.missing.len(), 1);
+        assert!(
+            facts.missing[0].starts_with("table sizes"),
+            "{:?}",
+            facts.missing
+        );
+        let mut facts = Facts::new(Cadence::Weekly, 0, 1);
+        let down = Sizes(Some(Err("no engine node answered".to_owned())));
+        volumes(&down, TenantId(7), &dbs, &objects, &mut facts).await;
+        assert!(facts.volumes.is_empty());
+        assert!(
+            facts.missing[0].contains("no engine node answered"),
+            "{:?}",
+            facts.missing
+        );
     }
 }

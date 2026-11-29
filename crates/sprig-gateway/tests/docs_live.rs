@@ -348,7 +348,9 @@ async fn sql_reads_and_refuses_writes() {
         .query_drop("SELECT * FROM sprig_docs.chunks JOIN docs_live_t.t LIMIT 1")
         .await
         .expect_err("join");
-    assert_eq!(code(&err), 1142, "{err}");
+    // 1142 on a MariaDB cluster's copy; an engine node's in-memory table
+    // refuses any second table reference with 1041.
+    assert!(matches!(code(&err), 1041 | 1142), "{err}");
     c.query_drop("DROP DATABASE docs_live_t").await.unwrap();
     // The session goes on.
     let one: u64 = c.query_first("SELECT 1").await.unwrap().unwrap();

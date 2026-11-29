@@ -7,7 +7,7 @@ audience: [operator]
 
 How to build SprigDB from source, run its roles and the local environment, and run the tests.
 
-You need the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it on first use) and, for the local environment, Docker with Compose v2.
+You need the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it on first use), `protoc` and `libclang` for the build, and Docker for etcd and the reference servers.
 
 ## Build and test
 
@@ -33,6 +33,8 @@ The server is one binary; the role is a subcommand (`gateway`, `controller`, `wo
 SPRIGDB_NODE_DC=dc-a SPRIGDB_TELEMETRY_LOG_FORMAT=pretty cargo run -p sprigdb -- gateway
 curl localhost:9180/readyz
 ```
+
+A gateway is a storage-engine node: it opens its engine in `SPRIGDB_ENGINE_DIR` (default `/var/lib/sprigdb/engine`; point it at a directory you own when you run it by hand) the first time a tenant needs it. See [Deploy on VMs](deploy-vms.md#storage-engine-nodes) for the engine's variables.
 
 Configuration comes from `sprigdb.toml` (`--config`, or `./sprigdb.toml` if present) with `SPRIGDB_<SECTION>_<FIELD>` environment overrides. A minimal file:
 
@@ -68,9 +70,9 @@ sprigctl settings describe catalog.cache_max_mb      # type, default, scopes, ha
 sprigctl settings get auto_index.max_per_table --tenant acme --db shop --object orders
                                                      # effective value, where it comes from, each scope's row and bounds
 sprigctl settings set catalog.cache_max_mb 1024 --scope dc --reason "bigger caches"
-sprigctl settings set auto_index.mode on --scope object --tenant acme --db shop --object orders
+sprigctl settings set auto_index.mode auto --scope object --tenant acme --db shop --object orders
 sprigctl settings bounds auto_index.max_per_table --scope global --max 8    # parts not named are kept
-sprigctl settings bounds auto_index.mode --scope tenant --tenant acme --allowed off,recommend
+sprigctl settings bounds auto_index.mode --scope tenant --tenant acme --allowed recommend
 sprigctl settings lock auto_index.mode --scope tenant --tenant acme         # unlock undoes it
 sprigctl settings reset auto_index.mode --scope tenant --tenant acme [--bounds | --all]
 sprigctl tenant settings acme [--all]                # the tenant's own rows; --all adds its ancestors' copies
@@ -117,7 +119,9 @@ cargo test -p sprigctl --test m01_done_when -- --ignored --nocapture
 
 ## Local environment
 
-`deploy/compose/` runs etcd and MariaDB with the binlog settings SprigDB requires. Pick a topology with a profile:
+For an engine-only stack (etcd, a controller and one to five gateways, no MariaDB), use `tools/live/stack.sh`; see the [Quick start](../get-started/quick-start.md) and [Deploy with Docker Compose](deploy-compose.md#engine-only-stack).
+
+`deploy/compose/` runs etcd and MariaDB for SprigDB's earlier MariaDB-based layout and for the tests that still use it. Pick a topology with a profile:
 
 ```sh
 cd deploy/compose
@@ -202,4 +206,4 @@ export SPRIG_TEST_DOCKER=1        # tests that start their own Compose projects
 cargo test --workspace -- --ignored
 ```
 
-A list holds the writer first. With `SPRIG_TEST_DOCKER=1`, clock-skew tests start throwaway MariaDB containers with `libfaketime` preloaded, from an image (`sprigdb-mariadb-faketime:<tag>`) they build once, which needs the network; the shared Compose servers' clocks are never skewed (faultd can't move one container's wall clock, see `sprig_testkit::faults::faketime`). `SPRIG_TEST_ENV_FILE=deploy/compose/env.3dc.toml` describes the three-DC layout instead (`sprig_testkit::Env`). `SPRIG_TEST_STRICT=1` turns a skip into a failure, as in CI; `SPRIG_TEST_KEEP=1` leaves Compose projects that tests start running after the test. CI runs in stages: S0 (format, lint, unit tests, `cargo deny`) on every push, S1 (integration tests against Compose) on pull requests and `main`, and S2 (the three-DC layout on MariaDB 11.8 and 12.3) nightly or on demand.
+A list holds the writer first. With `SPRIG_TEST_DOCKER=1`, clock-skew tests start throwaway MariaDB containers with `libfaketime` preloaded, from an image (`sprigdb-mariadb-faketime:<tag>`) they build once, which needs the network; the shared Compose servers' clocks are never skewed (faultd can't move one container's wall clock, see `sprig_testkit::faults::faketime`). `SPRIG_TEST_ENV_FILE=deploy/compose/env.3dc.toml` describes the three-DC layout instead (`sprig_testkit::Env`). `SPRIG_TEST_STRICT=1` turns a skip into a failure, as in CI; `SPRIG_TEST_KEEP=1` leaves Compose projects that tests start running after the test. CI runs in stages (`.github/workflows/ci.yml`): S0 (format, no design-book references, clippy, the workspace tests, the generated reference pages, `cargo deny`, Compose files, alert rules, dashboards and Studio's checks) on every push and pull request; S1's simulations and fuzz smoke on pull requests, `main`, weekly and on demand; S1's live suites, on the engine-only stack (`tools/live`) and on the MariaDB Compose stack, on demand and weekly; and S2, the three-DC MariaDB layout, weekly and on demand.

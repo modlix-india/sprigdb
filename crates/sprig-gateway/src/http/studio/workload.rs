@@ -68,21 +68,35 @@ pub(super) async fn visible(
         .into_iter()
         .filter_map(|row| row.into_iter().next().flatten())
         .collect();
-    let privs = grants::Privileges::of(&lines);
-    // `GRANT USAGE ON *.*` (every account has it) grants nothing.
-    let global = |l: &String| l.contains(" ON *.* ") && !l.starts_with("GRANT USAGE ON ");
-    if privs.tenant_admin || lines.iter().any(global) {
-        return Ok(None);
+    Ok(visible_in(&lines))
+}
+
+/// [`visible`] from the caller's `SHOW GRANTS` lines: `None` (every
+/// database) for a tenant administrator or a `*.*` grant of a privilege on
+/// databases' objects ([`grants::grant_parts`], [`grants::is_object_privilege`]:
+/// `SELECT`, `INDEX`, `ALL` and the like, not `PROCESS`, `CREATE USER` or
+/// `USAGE`), else the databases an object privilege names, in lower case.
+/// Names are read as `SHOW GRANTS` quotes them, so a backquoted name may
+/// hold a dot.
+pub(super) fn visible_in(lines: &[String]) -> Option<Vec<String>> {
+    if grants::Privileges::of(lines).tenant_admin {
+        return None;
     }
-    let mut dbs = Vec::new();
-    for l in lines.iter().filter(|l| !l.starts_with("GRANT USAGE ON ")) {
-        if let Some((_, rest)) = l.split_once(" ON ")
-            && let Some((db, _)) = rest.split_once('.')
-        {
-            dbs.push(db.trim_matches('`').replace("``", "`").to_lowercase());
+    let mut dbs: Vec<String> = Vec::new();
+    for l in lines {
+        let Some((privs, db, _)) = grants::grant_parts(l) else {
+            continue;
+        };
+        if !privs.iter().any(|p| grants::is_object_privilege(p)) {
+            continue;
+        }
+        // `*.*`: every database.
+        let db = db?.to_lowercase();
+        if !dbs.contains(&db) {
+            dbs.push(db);
         }
     }
-    Ok(Some(dbs))
+    Some(dbs)
 }
 
 fn caller_label(w: &FpWindowStats) -> Value {
@@ -268,4 +282,45 @@ pub(super) async fn series(
         200,
         &json!({ "id": id, "text": &*row.text, "days": days, "buckets": buckets }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_in;
+
+    fn seen(lines: &[&str]) -> Option<Vec<String>> {
+        visible_in(&lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>())
+    }
+
+    /// Every database only for a tenant administrator or a privilege on
+    /// objects granted on `*.*`; a server-wide one (PROCESS, CREATE USER)
+    /// or USAGE shows nothing. A backquoted database name keeps its dots,
+    /// and a column or routine grant names its database.
+    #[test]
+    fn what_a_user_sees() {
+        assert_eq!(seen(&["GRANT SPRIG_TENANT_ADMIN ON *.* TO `a`@`%`"]), None);
+        assert_eq!(seen(&["GRANT SELECT ON *.* TO `a`@`%`"]), None);
+        assert_eq!(seen(&["GRANT ALL PRIVILEGES ON *.* TO `a`@`%`"]), None);
+        assert_eq!(
+            seen(&[
+                "GRANT PROCESS, CREATE USER, SPRIG_SETTINGS_ADMIN ON *.* TO `a`@`%`",
+                "GRANT USAGE ON *.* TO `a`@`%`",
+            ]),
+            Some(vec![])
+        );
+        assert_eq!(
+            seen(&[
+                "GRANT USAGE ON *.* TO `a`@`%`",
+                "GRANT SELECT ON `my.shop`.* TO `a`@`%`",
+                "GRANT SELECT (`id`, `name`) ON `Crm`.`leads` TO `a`@`%`",
+                "GRANT EXECUTE ON PROCEDURE `ops`.`p` TO `a`@`%`",
+                "GRANT `dev` TO `a`@`%`",
+            ]),
+            Some(vec![
+                "my.shop".to_owned(),
+                "crm".to_owned(),
+                "ops".to_owned()
+            ])
+        );
+    }
 }

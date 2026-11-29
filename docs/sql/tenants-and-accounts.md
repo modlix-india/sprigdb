@@ -37,7 +37,7 @@ An account is `name` or `name@host`, as in MySQL:
 | `'app'@'10.0.%'` | `app` connecting from `10.0.*` addresses |
 | `CURRENT_USER` or `CURRENT_USER()` | The session's own account |
 
-Names and hosts are at most 255 characters. Accounts live in SprigDB's catalog, not in MariaDB's `mysql.user`; SprigDB derives the MariaDB grants it needs from them. Every change applies on every gateway from the next statement after it commits.
+Names and hosts are at most 255 characters. Accounts live in the tenant's catalog, in SprigDB's storage engine. Every change applies on every gateway from the next statement after it commits.
 
 Account changes are audited. While the audit spool is full, every statement on this page except `SHOW GRANTS`, `SHOW CREATE USER`, `SET ROLE` and `FLUSH PRIVILEGES` fails with 39970 `ER_SPRIG_AUDIT_UNAVAILABLE`.
 
@@ -420,7 +420,7 @@ Both forms work on both ports. Setting another account's default roles needs `CR
 SHOW GRANTS [FOR account [USING role [, role] ...]]
 ```
 
-Shows grants with logical names: databases and tables as you named them, never MariaDB's physical schemas.
+Shows grants with the databases and tables as you named them.
 
 | Clause | Meaning |
 |---|---|
@@ -495,7 +495,7 @@ DROP ROLE reporting;
 
 ## Definers
 
-MariaDB runs triggers, events, and `SQL SECURITY DEFINER` routines and views with their definer's rights. Without a `DEFINER` clause, or with `DEFINER = CURRENT_USER`, every view and stored program you create gets your own account as its definer.
+Triggers, events, and `SQL SECURITY DEFINER` routines and views run with their definer's rights. Without a `DEFINER` clause, or with `DEFINER = CURRENT_USER`, every view and stored program you create gets your own account as its definer.
 
 A `DEFINER = …` clause on `CREATE` or `ALTER` of a view, procedure, function, trigger or event that names another account, such as one a dump file carries, works as on MySQL 8.4:
 
@@ -516,7 +516,7 @@ CREATE DEFINER = 'reporter'@'%' PROCEDURE shop.order_count()
 
 A caller with only `EXECUTE` on the procedure counts the orders with `reporter`'s `SELECT`. If `reporter` later loses that privilege, the call fails. `SET_ANY_DEFINER` therefore lets its holder run code with any account's rights in the tenant: grant it only to administrators and to the accounts that restore dumps.
 
-If MariaDB records a definer other than the one SprigDB asked for, SprigDB drops the object and the statement fails with 39367 `ER_SPRIG_DEFINER_REFUSED`. Code in `LANGUAGE kirun`, `javascript` or `lua` doesn't take a `DEFINER` clause; see [Logic in SQL](logic.md). See also [Grants and roles](../security/grants-and-roles.md).
+Code in `LANGUAGE kirun`, `javascript` or `lua` doesn't take a `DEFINER` clause; see [Logic in SQL](logic.md). See also [Grants and roles](../security/grants-and-roles.md).
 
 ## Errors
 

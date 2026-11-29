@@ -38,16 +38,18 @@ use sprig_ai::functions::{
 };
 use sprig_ai::provider::{Provider, Usage};
 use sprig_ai::settings::Lookup;
+use sprig_catalog::TenantCatalog;
 use sprig_common::ids::{TenantId, UserId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::resultset::{ColumnFlags, column_type as ct};
 use sprig_proto_mysql::{ColumnDef, Persona, StatusFlags};
-use sprig_settings::{Setting, SettingCtx};
+use sprig_settings::Setting;
 use sprig_sql::ai_fn::{self, Plan};
 
 use super::PassSession;
 use super::tenant::Step;
+use crate::http::studio::SettingsCatalogs;
 use crate::pipeline::{EndOfRows, ExecCtx, ResultSink, RowFormat, RowValues};
 use crate::tenant::TenantServices;
 use crate::tenant::session::LocalWarning;
@@ -65,28 +67,102 @@ const TEXT_LENGTH: u32 = 16_777_215;
 /// The binary collation.
 const BINARY: u16 = 63;
 
-/// The tenant's values, at a database's scope when one is given.
+/// The tenant's values from its catalog `cat`, at a database's scope when
+/// one is given. Always over the tenant's catalog ([`settings_catalog`]):
+/// never this gateway's scopes in its place.
 struct ExecLookup<'a> {
-    svc: &'a TenantServices,
-    tenant: TenantId,
+    settings: &'a sprig_settings::Settings,
+    dc: &'a sprig_common::ids::DcId,
+    cat: &'a TenantCatalog,
     db: Option<&'a str>,
 }
 
 impl ExecLookup<'_> {
     fn get<T: sprig_settings::SettingValue>(&self, s: &'static Setting<T>) -> T {
-        if let Some(cat) = self.svc.cache.cached(self.tenant) {
-            let mut ctx = cat.setting_ctx(&self.svc.dc);
-            if let Some(d) = self
-                .db
-                .filter(|d| !d.is_empty())
-                .and_then(|d| cat.database(&d.to_lowercase()).or_else(|| cat.database(d)))
-            {
-                ctx = ctx.with_db(d.db_id);
-            }
-            return self.svc.settings.get(s, &ctx, Some(&cat.settings));
+        let cat = self.cat;
+        let mut ctx = cat.setting_ctx(self.dc);
+        if let Some(d) = self
+            .db
+            .filter(|d| !d.is_empty())
+            .and_then(|d| known_db(cat, d))
+        {
+            ctx = ctx.with_db(d.db_id);
         }
-        let ctx = SettingCtx::process(&self.svc.dc).for_tenant(self.tenant, &[]);
-        self.svc.settings.get(s, &ctx, None)
+        self.settings.get(s, &ctx, Some(&cat.settings))
+    }
+}
+
+fn known_db<'c>(
+    cat: &'c TenantCatalog,
+    name: &str,
+) -> Option<&'c Arc<sprig_catalog::store::DatabaseRow>> {
+    cat.database(&name.to_lowercase())
+        .or_else(|| cat.database(name))
+}
+
+/// The tenant's catalog for its `ai.*` settings: the snapshot this gateway
+/// has cached (the freshest it holds), else the one the session installed,
+/// else one loaded at the directory's latest versions. A cache miss is
+/// never taken for "the tenant set nothing": this gateway's scopes alone
+/// would read `ai.functions.enabled` as off for a tenant that turned it on,
+/// or a global `ai.share_data` over a tenant's or database's off.
+///
+/// # Errors
+/// 39301 when there is no snapshot and the load fails.
+async fn settings_catalog(
+    catalogs: &dyn SettingsCatalogs,
+    session: Option<&Arc<TenantCatalog>>,
+    tenant: TenantId,
+) -> Result<Arc<TenantCatalog>> {
+    if let Some(c) = catalogs.cached(tenant).or_else(|| session.cloned()) {
+        return Ok(c);
+    }
+    catalogs.load(tenant).await.map_err(|e| {
+        SprigError::new(
+            SprigCode::AuthUnavailable,
+            format!("the tenant's AI settings are unavailable on this gateway; retry ({e})"),
+        )
+    })
+}
+
+/// The databases a statement reads, for its `ai.share_data`: the MongoDB
+/// engine's hinted one; else
+/// [`databases_read`](crate::http::studio::ai::reads::databases_read) from the session's
+/// current database. `None` when they can't all be found.
+fn statement_dbs(
+    hint: Option<&str>,
+    current: Option<&str>,
+    text: &[u8],
+    cat: &TenantCatalog,
+    version: u32,
+) -> Option<Vec<String>> {
+    if let Some(h) = hint {
+        return Some(vec![h.to_owned()]);
+    }
+    crate::http::studio::ai::reads::databases_read(cat, current, text, &[version])
+}
+
+/// `ai.share_data` for a statement reading `dbs`: on only when it is on
+/// for every one of them (the tenant's value when it names none).
+fn share_data_for(
+    settings: &sprig_settings::Settings,
+    dc: &sprig_common::ids::DcId,
+    cat: &TenantCatalog,
+    dbs: &[String],
+) -> bool {
+    let at = |db: Option<&str>| {
+        ExecLookup {
+            settings,
+            dc,
+            cat,
+            db,
+        }
+        .flag(&sprig_ai::settings::SHARE_DATA)
+    };
+    if dbs.is_empty() {
+        at(None)
+    } else {
+        dbs.iter().all(|d| at(Some(d)))
     }
 }
 
@@ -291,40 +367,30 @@ impl PassSession {
         if format == RowFormat::Binary {
             return self.fail(out, &prepared_refused()).await.map(Some);
         }
-        // The databases the statement reads.
-        let mut dbs: Vec<String> = Vec::new();
-        if let Some(h) = &plan.hint_db {
-            dbs.push(h.clone());
-        } else {
-            if let Some(cur) = self.current_logical() {
-                dbs.push(cur);
-            }
-            if let Some(cat) = svc.cache.cached(tenant) {
-                for q in &plan.qualifiers {
-                    if (cat.database(&q.to_lowercase()).is_some() || cat.database(q).is_some())
-                        && !dbs.iter().any(|d| d.eq_ignore_ascii_case(q))
-                    {
-                        dbs.push(q.clone());
-                    }
-                }
-            }
-        }
-        let tenant_scope = ExecLookup {
-            svc: &svc,
-            tenant,
-            db: None,
+        // The tenant's settings, from its catalog.
+        let session_cat = self.tenant.as_deref().and_then(|t| t.catalog().cloned());
+        let cat = match settings_catalog(&*svc, session_cat.as_ref(), tenant).await {
+            Ok(c) => c,
+            Err(e) => return self.fail(out, &e).await.map(Some),
         };
-        let share_data = if dbs.is_empty() {
-            tenant_scope.flag(&sprig_ai::settings::SHARE_DATA)
-        } else {
-            dbs.iter().all(|d| {
-                ExecLookup {
-                    svc: &svc,
-                    tenant,
-                    db: Some(d),
-                }
-                .flag(&sprig_ai::settings::SHARE_DATA)
-            })
+        // The databases the statement reads.
+        // Off when they can't all be told (a view or routine whose sources
+        // can't be read).
+        let dbs = statement_dbs(
+            plan.hint_db.as_deref(),
+            self.current_logical().as_deref(),
+            text,
+            &cat,
+            lex.version,
+        );
+        let share_data = dbs
+            .as_deref()
+            .is_some_and(|d| share_data_for(&svc.settings, &svc.dc, &cat, d));
+        let tenant_scope = ExecLookup {
+            settings: &svc.settings,
+            dc: &svc.dc,
+            cat: &cat,
+            db: None,
         };
         let settings = FnSettings::read(&tenant_scope, share_data);
         let env = GatewayEnv {
@@ -480,6 +546,158 @@ impl PassSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::studio::StudioSource;
+    use crate::http::studio::tests::{catalog_with, live_with, no_slot};
+    use serde_json::json;
+
+    async fn settings_with(
+        global: &[(&str, serde_json::Value)],
+    ) -> (sprig_settings::Settings, sprig_common::ids::DcId) {
+        match live_with(global).await {
+            StudioSource::Live { live, dc } => (sprig_settings::Settings::new(live), dc),
+            StudioSource::Fixed(..) => unreachable!(),
+        }
+    }
+
+    /// A statement over two databases shares data only when both allow it:
+    /// `crm`'s off is honoured though the tenant's and the global value are
+    /// on, and a qualifier naming no database (a table) adds nothing.
+    #[tokio::test]
+    async fn every_database_a_statement_names_must_share_data() {
+        let (settings, dc) = settings_with(&[("ai.share_data", json!(true))]).await;
+        let cat = crate::http::studio::tests::catalog_with_objects(
+            &[
+                (None, "ai.share_data", json!(true)),
+                (Some(2), "ai.share_data", json!(false)),
+            ],
+            &[],
+            &[],
+        );
+        let q = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let dbs = statement_dbs(
+            None,
+            Some("shop"),
+            b"SELECT AI_SUMMARIZE(o.notes) FROM CRM.notes o JOIN shop.orders USING (id)",
+            &cat,
+            80408,
+        )
+        .unwrap();
+        assert_eq!(dbs, q(&["shop", "crm"]));
+        assert!(!share_data_for(&settings, &dc, &cat, &dbs));
+        assert!(share_data_for(&settings, &dc, &cat, &q(&["shop"])));
+        assert!(share_data_for(&settings, &dc, &cat, &[]));
+        let dbs = statement_dbs(Some("crm"), Some("shop"), b"SELECT 1", &cat, 80408).unwrap();
+        assert_eq!(dbs, q(&["crm"]));
+        assert!(!share_data_for(&settings, &dc, &cat, &dbs));
+        // Databases the engine doesn't hold (here: a catalog without the
+        // engine's module) can't have their views followed: unresolved.
+        let plain = catalog_with(&[]);
+        assert_eq!(
+            statement_dbs(None, Some("shop"), b"SELECT * FROM v", &plain, 80408),
+            None
+        );
+        assert_eq!(statement_dbs(None, None, b"SELECT 1", &plain, 80408), Some(vec![]));
+    }
+
+    /// A view or stored function over another database counts that
+    /// database (`shop.v AS SELECT ... FROM crm.customers`, `shop.f` reading
+    /// crm), to any depth; one whose sources can't be read (a view the
+    /// engine can't load, a routine running dynamic SQL) makes the whole
+    /// statement unresolved, which its caller takes as sharing off.
+    #[tokio::test]
+    async fn views_and_routines_count_the_databases_they_read() {
+        use crate::http::studio::ai::reads::databases_read;
+        use crate::http::studio::tests::catalog_with_objects;
+        let q = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let cat = catalog_with_objects(
+            &[(Some(2), "ai.share_data", json!(false))],
+            &[
+                (
+                    1,
+                    "v",
+                    Some(
+                        "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `v` AS select `notes` AS `notes` from `crm`.`customers`",
+                    ),
+                ),
+                (
+                    1,
+                    "w",
+                    Some(
+                        "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `w` AS select `notes` AS `notes` from `v`",
+                    ),
+                ),
+                (
+                    1,
+                    "local_v",
+                    Some(
+                        "CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `local_v` AS select `id` AS `id` from `orders`",
+                    ),
+                ),
+                (1, "broken", None),
+            ],
+            &[
+                (
+                    1,
+                    "f",
+                    "CREATE DEFINER=`app`@`%` FUNCTION `f`(i INT) RETURNS TEXT READS SQL DATA RETURN (SELECT notes FROM crm.customers WHERE id = i)",
+                ),
+                (
+                    1,
+                    "g",
+                    "CREATE DEFINER=`app`@`%` FUNCTION `g`(i INT) RETURNS INT READS SQL DATA RETURN i + 1",
+                ),
+                (
+                    1,
+                    "p",
+                    "CREATE DEFINER=`app`@`%` PROCEDURE `p`() BEGIN PREPARE s FROM @q; EXECUTE s; END",
+                ),
+            ],
+        );
+        let read = |sql: &str| databases_read(&cat, Some("shop"), sql.as_bytes(), &[80408]);
+        assert_eq!(
+            read("SELECT AI_SUMMARIZE(notes) FROM v"),
+            Some(q(&["shop", "crm"]))
+        );
+        assert_eq!(read("SELECT * FROM shop.w"), Some(q(&["shop", "crm"])));
+        assert_eq!(read("SELECT * FROM local_v"), Some(q(&["shop"])));
+        assert_eq!(
+            read("SELECT AI_SUMMARIZE(shop.f(id)) FROM orders"),
+            Some(q(&["shop", "crm"]))
+        );
+        assert_eq!(read("SELECT g(id) FROM orders"), Some(q(&["shop"])));
+        assert_eq!(read("SELECT * FROM broken"), None);
+        assert_eq!(read("CALL p()"), None);
+        // From another current database, `v` is crm's name, not shop's view.
+        assert_eq!(
+            databases_read(&cat, Some("crm"), b"SELECT * FROM v", &[80408]),
+            Some(q(&["crm"]))
+        );
+    }
+
+    /// With no cache slot the tenant's catalog is the session's, else a
+    /// loaded one; with neither the statement is refused (39301), never
+    /// answered with this gateway's `ai.functions.enabled` or
+    /// `ai.share_data` (global on, the tenant's off).
+    #[tokio::test]
+    async fn ai_settings_never_fall_back_to_the_gateway() {
+        let (settings, dc) = settings_with(&[("ai.share_data", json!(true))]).await;
+        let t = TenantId(7);
+        let cat = catalog_with(&[(None, "ai.share_data", json!(false))]);
+        let slot = no_slot(Some(Arc::clone(&cat)));
+        let got = settings_catalog(&slot, None, t).await.unwrap();
+        assert!(
+            !share_data_for(&settings, &dc, &got, &[]),
+            "the tenant's off"
+        );
+        let empty = no_slot(None);
+        let got = settings_catalog(&empty, Some(&cat), t).await.unwrap();
+        assert!(Arc::ptr_eq(&got, &cat), "the session's snapshot");
+        assert_eq!(empty.loads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let Err(e) = settings_catalog(&empty, None, t).await else {
+            panic!("not refused")
+        };
+        assert_eq!(e.code(), Some(SprigCode::AuthUnavailable), "{e}");
+    }
 
     #[test]
     fn values_become_literals_and_columns_are_typed() {

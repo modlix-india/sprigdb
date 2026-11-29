@@ -7,7 +7,7 @@ sidebar:
 
 # Settings and scopes
 
-SprigDB's behaviour is set by named settings, such as `auto_index.mode` or `reads.max_replica_lag_ms`, and each setting can take a different value for the whole platform, a data centre, a cluster, a tenant, a database or a single table. Read this page to understand how a value is chosen, how a wider scope limits narrower ones, and where to read and change settings.
+SprigDB's behaviour is set by named settings, such as `auto_index.mode` or `reads.read_from`, and each setting can take a different value for the whole platform, a data centre, a cluster, a tenant, a database or a single table. Read this page to understand how a value is chosen, how a wider scope limits narrower ones, and where to read and change settings.
 
 ## Settings
 
@@ -32,7 +32,7 @@ object        a table, collection, key-value namespace or search index
   database
     tenant
       each ancestor tenant, nearest first
-        cluster
+        cluster (a MariaDB cluster of the earlier layout)
           data centre
             global
               built-in default
@@ -131,7 +131,7 @@ Operators see the whole chain, one line per scope, with the bounds at each:
 
 ```sh
 sprigctl settings get auto_index.max_per_table --tenant acme --db shop --object orders
-sprigctl settings get reads.max_replica_lag_ms --scope cluster:fra1-c2
+sprigctl settings get reads.nearest_max_lag_ms --scope dc:fra1
 sprigctl settings describe auto_index.mode       # type, default, scopes, hard bounds
 sprigctl settings list --prefix auto_index.
 sprigctl settings list --operator-only
@@ -150,13 +150,13 @@ Tenant users change the object, database and tenant scopes in SQL:
 
 ```sql
 ALTER TABLE orders SPRIG SET (auto_index.mode = 'recommend');
-ALTER DATABASE shop SPRIG SET (reads.routing = 'writer');
+ALTER DATABASE shop SPRIG SET (reads.read_from = 'nearest');
 ALTER TENANT SPRIG SET (auth.password_history = 5);
 SPRIG SET auto_index.mode = 'recommend';           -- the tenant scope, short form
 ALTER TENANT `acme-eu` SPRIG SET (auth.password_lock_minutes = 30); -- a descendant tenant
 
 ALTER TABLE orders SPRIG RESET (auto_index.mode);  -- inherit again
-ALTER TENANT SPRIG SET BOUNDS (auto_index.mode ALLOWED ('on', 'recommend'));
+ALTER TENANT SPRIG SET BOUNDS (auto_index.mode ALLOWED ('recommend'));
 ALTER TENANT SPRIG SET BOUNDS (doc.wildcard_index LOCKED);
 ```
 
@@ -175,7 +175,7 @@ A statement that names several keys writes them in order and stops at the first 
 Operators set every scope, with a reason that is audited:
 
 ```sh
-sprigctl settings set reads.max_replica_lag_ms 500 --scope cluster:fra1-c2 --reason "slow replica"
+sprigctl settings set reads.nearest_max_lag_ms 2000 --scope dc:fra1 --reason "fresher copy reads"
 sprigctl settings set auto_index.mode recommend --scope tenant:acme
 sprigctl settings set auto_index.max_per_table 8 --scope object:acme.shop.orders
 sprigctl settings reset auto_index.mode --scope tenant:acme
@@ -192,7 +192,7 @@ In **Settings**, choose the scope, select **Set** on a row, enter the value, and
 
 ## Operator-only settings
 
-Settings marked "operator only" in the reference control shared resources: the clusters, the data centre, failover, the mover and the balancer. Examples: `cluster.probe_interval_seconds`, `sharding.split_size_gb`, `failover.mode`, `limits.tenant_connections`.
+Settings marked "operator only" in the reference control shared resources: the nodes, the data centre, failover and the balancer. Examples: `replication.dead_node_minutes`, `failover.mode`, `limits.tenant_connections`.
 
 - A tenant session can read them with `SHOW SPRIG SETTINGS`, but setting one fails with 1227, even at the tenant scope.
 - Operators set them with `sprigctl settings`, at any scope the setting accepts, including a single tenant.

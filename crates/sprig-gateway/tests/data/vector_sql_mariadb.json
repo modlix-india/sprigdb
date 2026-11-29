@@ -1,0 +1,6506 @@
+{
+"server": "mariadb:11.8 (11.8.9)",
+"fixture": [
+"CREATE TABLE fx (id INT PRIMARY KEY, v VECTOR(3), b VARBINARY(12), s VARCHAR(20), t TEXT, d DOUBLE)",
+"INSERT INTO fx VALUES (1, VEC_FromText('[1,2,3]'), VEC_FromText('[1,2,3]'), 'abcd', 'abcd', 1.5), (2, NULL, x'00', '[1,2,3]', NULL, NULL), (3, VEC_FromText('[0.1,0.2,0.3]'), x'0000c07f0000803f0000803f', NULL, NULL, 2)",
+"CREATE TABLE gx (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) DISTANCE=cosine)",
+"INSERT INTO gx VALUES (1, VEC_FromText('[1,0]')), (2, VEC_FromText('[0,1]')), (3, VEC_FromText('[1,1]')), (4, VEC_FromText('[0.5,0.25]')), (5, VEC_FromText('[-1,2]'))",
+"CREATE TABLE ge (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v))",
+"INSERT INTO ge SELECT * FROM gx",
+"CREATE TABLE gn (id INT PRIMARY KEY, v VECTOR(2))"
+],
+"cases": [
+{
+"id": 1,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(''))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 2,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(' '))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 3,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('1'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 1 for '1'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 4,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('abc'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 1"
+]
+]
+},
+{
+"id": 5,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('['))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 1 for '['. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 6,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[1'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 7,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 8,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,2'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[1,2'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 9,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,x]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 4"
+]
+]
+},
+{
+"id": 10,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[x]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[x]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 11,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[.5]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[.5]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 12,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[5.]'))",
+"rows": [
+[
+"0000A040"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 13,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[\"1\"]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[\"1\"]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 14,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[true]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 5 for '[true]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 15,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[null]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 5 for '[null]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 16,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[[1]]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[[1]]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 17,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[{}]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[{}]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 18,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1 2]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[1 2]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 19,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 4"
+]
+]
+},
+{
+"id": 20,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[,1]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[,1]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 21,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[]'))",
+"rows": [
+[
+""
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 22,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[ ]'))",
+"rows": [
+[
+""
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 23,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1]x'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 24,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1] ]'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 25,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('{}'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 1 for '{}'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 26,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('\"a\"'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '\"a\"'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 27,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('true'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for 'true'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 28,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('null'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for 'null'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 29,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-]'))",
+"rows": [
+[
+"00000000"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 30,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-1]'))",
+"rows": [
+[
+"000080BF"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 31,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[--1]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[--1]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 32,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e]'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 33,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e+]'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 34,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e+2]'))",
+"rows": [
+[
+"0000C842"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 35,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[01]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[01]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 36,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1.]'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 37,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1.e2]'))",
+"rows": [
+[
+"0000C842"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 38,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[0.5e-2]'))",
+"rows": [
+[
+"0AD7A33B"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 39,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,2,]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 6"
+]
+]
+},
+{
+"id": 40,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1;2]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[1;2]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 41,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(' [1]'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 42,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1E400]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 6 for '[1E400]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 43,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-1e39]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Truncated incorrect vector value: '[-1e39]'"
+]
+]
+},
+{
+"id": 44,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e-400]'))",
+"rows": [
+[
+"00000000"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 45,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[0x1]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[0x1]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 46,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[Infinity]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[Infinity]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 47,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[NaN]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 2 for '[NaN]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 48,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,\"a\"]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 6 for '[1,\"a\"]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 49,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,[2]]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[1,[2]]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 50,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,true]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 7 for '[1,true]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 51,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,null]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 7 for '[1,null]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 52,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,{\"a\":1}]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[1,{\"a\":1}]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 53,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[2,,3]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 4"
+]
+]
+},
+{
+"id": 54,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1 ,2]'))",
+"rows": [
+[
+"0000803F00000040"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 55,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('x[1]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 1"
+]
+]
+},
+{
+"id": 56,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1]]'))",
+"rows": [
+[
+"0000803F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 57,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-0.0]'))",
+"rows": [
+[
+"00000080"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 58,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e5]'))",
+"rows": [
+[
+"0050C347"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 59,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1E-5]'))",
+"rows": [
+[
+"ACC52737"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 60,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[12345678901234567890]'))",
+"rows": [
+[
+"AA542B5F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 61,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 2"
+]
+]
+},
+{
+"id": 62,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1.5'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[1.5'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 63,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 3"
+]
+]
+},
+{
+"id": 64,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,2 '))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 5 for '[1,2 '. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 65,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1 '))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[1 '. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 66,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[\"a'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 67,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[t'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 68,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[tru]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 4"
+]
+]
+},
+{
+"id": 69,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[nul'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 70,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1,-]'))",
+"rows": [
+[
+"0000803F00000000"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 71,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[ 1, 2, 3 ]'))",
+"rows": [
+[
+"0000803F0000004000004040"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 72,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[0]'))",
+"rows": [
+[
+"00000000"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 73,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-0]'))",
+"rows": [
+[
+"00000080"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 74,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[00]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[00]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 75,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[0.]'))",
+"rows": [
+[
+"00000000"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 76,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[-.5]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 3 for '[-.5]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 77,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e1.5]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 5 for '[1e1.5]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 78,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1ee1]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 4 for '[1ee1]'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 79,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e19]'))",
+"rows": [
+[
+"23C70A5F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 80,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e20]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Truncated incorrect vector value: '[1e20]'"
+]
+]
+},
+{
+"id": 81,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1.84467435e19]'))",
+"rows": [
+[
+"FFFF7F5F"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 82,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1.8446744e19]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Truncated incorrect vector value: '[1.8446744e19]'"
+]
+]
+},
+{
+"id": 83,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e39, x]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 8"
+]
+]
+},
+{
+"id": 84,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText('[1e39, 1'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 8 for '[1e39, 1'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 85,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(concat('[', repeat('1,', 100), 'x]')))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4038,
+"Syntax error in JSON text in argument 1 to function 'VEC_FromText' at position 202"
+]
+]
+},
+{
+"id": 86,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(concat('[', repeat('1,', 62), '1e39]')))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Truncated incorrect vector value: '[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,...'"
+]
+]
+},
+{
+"id": 87,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(concat('[', repeat('1,', 100), '1 2]')))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 204 for '[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 88,
+"setup": "",
+"sql": "SELECT HEX(VEC_FromText(1)), HEX(VEC_FromText(NULL)), HEX(VEC_FromText(x'5b315d'))",
+"rows": [
+[
+null,
+null,
+"0000803F"
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4204,
+"Invalid vector format at offset: 1 for '1'. Must be a valid JSON array of numbers."
+]
+]
+},
+{
+"id": 89,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.17549435e-38]'))",
+"rows": [
+[
+"[1.17549e-38]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 90,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-7]'))",
+"rows": [
+[
+"[0.0000001]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 91,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.0001]'))",
+"rows": [
+[
+"[0.0001]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 92,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[123456]'))",
+"rows": [
+[
+"[123456]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 93,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1234567]'))",
+"rows": [
+[
+"[1234570]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 94,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e6]'))",
+"rows": [
+[
+"[1000000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 95,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[100]'))",
+"rows": [
+[
+"[100]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 96,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0]'))",
+"rows": [
+[
+"[0]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 97,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-0]'))",
+"rows": [
+[
+"[0]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 98,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.1]'))",
+"rows": [
+[
+"[0.1]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 99,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.3]'))",
+"rows": [
+[
+"[0.3]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 100,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[3e-7]'))",
+"rows": [
+[
+"[0.0000003]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 101,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.5e-5]'))",
+"rows": [
+[
+"[0.000015]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 102,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.00012345678]'))",
+"rows": [
+[
+"[0.000123457]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 103,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[123.456789]'))",
+"rows": [
+[
+"[123.457]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 104,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-45]'))",
+"rows": [
+[
+"[1.4013e-45]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 105,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[16777217]'))",
+"rows": [
+[
+"[16777200]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 106,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.333333333]'))",
+"rows": [
+[
+"[0.333333]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 107,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[2.5e10]'))",
+"rows": [
+[
+"[25000000000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 108,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e15]'))",
+"rows": [
+[
+"[1e15]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 109,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[9.99999e5]'))",
+"rows": [
+[
+"[999999]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 110,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[999999.5]'))",
+"rows": [
+[
+"[1000000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 111,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-2.25]'))",
+"rows": [
+[
+"[-2.25]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 112,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.0000001]'))",
+"rows": [
+[
+"[1]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 113,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[123456789012]'))",
+"rows": [
+[
+"[123457000000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 114,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[12345678901]'))",
+"rows": [
+[
+"[12345700000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 115,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.00000012345]'))",
+"rows": [
+[
+"[1.2345e-7]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 116,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.000001234567]'))",
+"rows": [
+[
+"[1.23457e-6]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 117,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-0.000001234567]'))",
+"rows": [
+[
+"[-1.23457e-6]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 118,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e11]'))",
+"rows": [
+[
+"[100000000000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 119,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e12]'))",
+"rows": [
+[
+"[1e12]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 120,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.5e14]'))",
+"rows": [
+[
+"[1.5e14]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 121,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-1.5e14]'))",
+"rows": [
+[
+"[-1.5e14]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 122,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-8]'))",
+"rows": [
+[
+"[0.00000001]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 123,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.5e-8]'))",
+"rows": [
+[
+"[0.000000015]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 124,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-10]'))",
+"rows": [
+[
+"[0.0000000001]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 125,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-14]'))",
+"rows": [
+[
+"[1e-14]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 126,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.5]'))",
+"rows": [
+[
+"[0.5]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 127,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-5]'))",
+"rows": [
+[
+"[0.00001]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 128,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[123456.7]'))",
+"rows": [
+[
+"[123457]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 129,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[99999.95]'))",
+"rows": [
+[
+"[100000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 130,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-1e11]'))",
+"rows": [
+[
+"[-1e11]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 131,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-123456789012]'))",
+"rows": [
+[
+"[-1.23457e11]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 132,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.23457e-5]'))",
+"rows": [
+[
+"[0.0000123457]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 133,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-1.23457e-5]'))",
+"rows": [
+[
+"[-1.23457e-5]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 134,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-0.0000000001]'))",
+"rows": [
+[
+"[-1e-10]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 135,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.00000000012]'))",
+"rows": [
+[
+"[1.2e-10]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 136,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.5e-10]'))",
+"rows": [
+[
+"[1.5e-10]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 137,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.23456e11]'))",
+"rows": [
+[
+"[123456000000]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 138,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[9.999999e11]'))",
+"rows": [
+[
+"[1e12]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 139,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.1234567]'))",
+"rows": [
+[
+"[0.123457]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 140,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-1.17549435e-38]'))",
+"rows": [
+[
+"[-1.17549e-38]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 141,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-40]'))",
+"rows": [
+[
+"[9.99995e-41]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 142,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[-1.5e-44]'))",
+"rows": [
+[
+"[-1.54143e-44]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 143,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1234565]'))",
+"rows": [
+[
+"[1234560]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 144,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1234575]'))",
+"rows": [
+[
+"[1234580]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 145,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.000123455]'))",
+"rows": [
+[
+"[0.000123455]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 146,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[33554435]'))",
+"rows": [
+[
+"[33554400]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 147,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[3.14159265]'))",
+"rows": [
+[
+"[3.14159]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 148,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[2.718281828]'))",
+"rows": [
+[
+"[2.71828]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 149,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[6.02214076e23]'))",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Truncated incorrect vector value: '[6.02214076e23]'"
+]
+]
+},
+{
+"id": 150,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1.602e-19]'))",
+"rows": [
+[
+"[1.602e-19]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 151,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[42]'))",
+"rows": [
+[
+"[42]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 152,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[7.5]'))",
+"rows": [
+[
+"[7.5]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 153,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[65504]'))",
+"rows": [
+[
+"[65504]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 154,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[1e-3]'))",
+"rows": [
+[
+"[0.001]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 155,
+"setup": "",
+"sql": "SELECT VEC_ToText(VEC_FromText('[0.01]'))",
+"rows": [
+[
+"[0.01]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 156,
+"setup": "",
+"sql": "SELECT VEC_ToText(x'0000c07f'), VEC_ToText(x'0000807f'), VEC_ToText(x'000080ff')",
+"rows": [
+[
+"[NaN]",
+"[Inf]",
+"[-Inf]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 157,
+"setup": "",
+"sql": "SELECT VEC_ToText(x'00')",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4203,
+"Invalid binary vector format. Must use IEEE standard float representation in little-endian format. Use VEC_FromText() to generate it."
+]
+]
+},
+{
+"id": 158,
+"setup": "",
+"sql": "SELECT VEC_ToText(x'0000803f00')",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4203,
+"Invalid binary vector format. Must use IEEE standard float representation in little-endian format. Use VEC_FromText() to generate it."
+]
+]
+},
+{
+"id": 159,
+"setup": "",
+"sql": "SELECT VEC_ToText(x''), VEC_ToText(NULL)",
+"rows": [
+[
+"[]",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 160,
+"setup": "",
+"sql": "SELECT VEC_ToText('')",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type varchar for operation 'VEC_ToText'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type varchar for operation 'VEC_ToText'"
+]
+]
+},
+{
+"id": 161,
+"setup": "",
+"sql": "SELECT VEC_ToText(1)",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type int for operation 'VEC_ToText'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type int for operation 'VEC_ToText'"
+]
+]
+},
+{
+"id": 162,
+"setup": "",
+"sql": "SELECT VEC_ToText(b), VEC_ToText(v) FROM fx ORDER BY id",
+"rows": [
+[
+"[1,2,3]",
+"[1,2,3]"
+],
+[
+null,
+null
+],
+[
+"[NaN,1,1]",
+"[0.1,0.2,0.3]"
+]
+],
+"error": null,
+"warnings": [
+[
+"Warning",
+4203,
+"Invalid binary vector format. Must use IEEE standard float representation in little-endian format. Use VEC_FromText() to generate it."
+]
+]
+},
+{
+"id": 163,
+"setup": "",
+"sql": "SELECT VEC_ToText(s) FROM fx",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type varchar for operation 'VEC_ToText'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type varchar for operation 'VEC_ToText'"
+]
+]
+},
+{
+"id": 164,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1,2,3]'), VEC_FromText('[4,5,6]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1,2,3]'), VEC_FromText('[4,5,6]')) c",
+"rows": [
+[
+"5.196152422706632",
+"0.025368153802923787"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 165,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[0.1,0.2,0.3]'), VEC_FromText('[0.4,0.5,0.7]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[0.1,0.2,0.3]'), VEC_FromText('[0.4,0.5,0.7]')) c",
+"rows": [
+[
+"0.5830951853956858",
+"0.013986687293147892"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 166,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[0,0,0]'), VEC_FromText('[1,2,3]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[0,0,0]'), VEC_FromText('[1,2,3]')) c",
+"rows": [
+[
+"3.7416573867739413",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 167,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[0,0,0]'), VEC_FromText('[0,0,0]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[0,0,0]'), VEC_FromText('[0,0,0]')) c",
+"rows": [
+[
+"0",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 168,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1,2]'), VEC_FromText('[1,2,3]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1,2]'), VEC_FromText('[1,2,3]')) c",
+"rows": [
+[
+null,
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 169,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[]'), VEC_FromText('[]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[]'), VEC_FromText('[]')) c",
+"rows": [
+[
+"0",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 170,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1,1]'), VEC_FromText('[1,1]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1,1]'), VEC_FromText('[1,1]')) c",
+"rows": [
+[
+"0",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 171,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[0.3,0.7,0.1]'), VEC_FromText('[0.3,0.7,0.1]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[0.3,0.7,0.1]'), VEC_FromText('[0.3,0.7,0.1]')) c",
+"rows": [
+[
+"0",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 172,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1,0]'), VEC_FromText('[-1,0]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1,0]'), VEC_FromText('[-1,0]')) c",
+"rows": [
+[
+"2",
+"2"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 173,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1.5]'), VEC_FromText('[1.25]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1.5]'), VEC_FromText('[1.25]')) c",
+"rows": [
+[
+"0.25",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 174,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[0.1]'), VEC_FromText('[0.4]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[0.1]'), VEC_FromText('[0.4]')) c",
+"rows": [
+[
+"0.30000001192092896",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 175,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[0.1,0.2]'), VEC_FromText('[0.4,0.5]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[0.1,0.2]'), VEC_FromText('[0.4,0.5]')) c",
+"rows": [
+[
+"0.4242640855706679",
+"0.02219760385000913"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 176,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1,2,3]'), VEC_FromText('[1,2,4]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1,2,3]'), VEC_FromText('[1,2,4]')) c",
+"rows": [
+[
+"1",
+"0.00853986601633272"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 177,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1e19, 1e19]'), VEC_FromText('[-1e19, 1e19]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1e19, 1e19]'), VEC_FromText('[-1e19, 1e19]')) c",
+"rows": [
+[
+"1.9999999961012896e19",
+"1"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 178,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1e-30]'), VEC_FromText('[1]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[1e-30]'), VEC_FromText('[1]')) c",
+"rows": [
+[
+"1",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 179,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[3.5,-2.25,7,0.125]'), VEC_FromText('[-1,4,0.5,9]')) e, VEC_DISTANCE_COSINE(VEC_FromText('[3.5,-2.25,7,0.125]'), VEC_FromText('[-1,4,0.5,9]')) c",
+"rows": [
+[
+"13.428630793941727",
+"1.0975518304021714"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 180,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(x'00', VEC_FromText('[1]')), VEC_DISTANCE_COSINE(x'000000', x'0000803f')",
+"rows": [
+[
+null,
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 181,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(NULL, VEC_FromText('[1]')), VEC_DISTANCE_COSINE(VEC_FromText('[1]'), NULL), VEC_DISTANCE_EUCLIDEAN(NULL, NULL)",
+"rows": [
+[
+null,
+null,
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 182,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(x'0000c07f', VEC_FromText('[5]')), VEC_DISTANCE_EUCLIDEAN(x'0000807f', VEC_FromText('[5]')), VEC_DISTANCE_COSINE(x'0000c07f', VEC_FromText('[5]'))",
+"rows": [
+[
+"0",
+"0",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 183,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(x'0000c07f0000803f', x'0000803f0000803f')",
+"rows": [
+[
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 184,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN('abcd', 'abce')",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type varchar for operation 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type varchar for operation 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 185,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(1, 2)",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type int for operation 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type int for operation 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 186,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(1.5, x'0000803f')",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type decimal for operation 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type decimal for operation 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 187,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_COSINE(_binary'abcdefgh', VEC_FromText('[1,2]'))",
+"rows": [
+[
+"1"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 188,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(cast('abcdefgh' as binary), VEC_FromText('[1,2]'))",
+"rows": [
+[
+"4.371054213754811e24"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 189,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE_EUCLIDEAN(v, VEC_FromText('[1,1,1]')), VEC_DISTANCE_COSINE(b, VEC_FromText('[1,1,1]')) FROM fx ORDER BY id",
+"rows": [
+[
+"1",
+"2.23606797749979",
+"0.07417990022744858"
+],
+[
+"2",
+null,
+null
+],
+[
+"3",
+"1.3928388131685743",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 190,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(s, v) FROM fx",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type varchar for operation 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type varchar for operation 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 191,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(t, v) FROM fx",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type blob for operation 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type blob for operation 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 192,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(d, v) FROM fx",
+"rows": null,
+"error": [
+4079,
+"Illegal parameter data type double for operation 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+4079,
+"Illegal parameter data type double for operation 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 193,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(VEC_FromText('[1]'))",
+"rows": null,
+"error": [
+1582,
+"Incorrect parameter count in the call to native function 'VEC_DISTANCE_EUCLIDEAN'"
+],
+"warnings": [
+[
+"Error",
+1582,
+"Incorrect parameter count in the call to native function 'VEC_DISTANCE_EUCLIDEAN'"
+]
+]
+},
+{
+"id": 194,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE_COSINE(b, CASE id WHEN 1 THEN X'0000803f0000004000004040' ELSE X'000000000000803f00000000' END) FROM fx ORDER BY id",
+"rows": [
+[
+"1",
+"0"
+],
+[
+"2",
+null
+],
+[
+"3",
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 195,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_COSINE(COALESCE(NULL, X'0000803f'), IF(1, X'0000803f', X'00000040'))",
+"rows": [
+[
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 196,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE_EUCLIDEAN(CONCAT(X'0000803f', X'00000040'), b) FROM fx WHERE id = 2",
+"rows": [
+[
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 197,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(VEC_FromText('[1,0.1]'), VEC_FromText('[1,0.1]'))",
+"rows": null,
+"error": [
+4206,
+"Cannot determine distance type for VEC_DISTANCE, index is not found"
+],
+"warnings": [
+[
+"Error",
+4206,
+"Cannot determine distance type for VEC_DISTANCE, index is not found"
+]
+]
+},
+{
+"id": 198,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(v, v) FROM gn",
+"rows": null,
+"error": [
+4206,
+"Cannot determine distance type for VEC_DISTANCE, index is not found"
+],
+"warnings": [
+[
+"Error",
+4206,
+"Cannot determine distance type for VEC_DISTANCE, index is not found"
+]
+]
+},
+{
+"id": 199,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE(v, VEC_FromText('[1,0.1]')) d FROM gx ORDER BY id",
+"rows": [
+[
+"1",
+"0.004962810138670504"
+],
+[
+"2",
+"0.9004962795311461"
+],
+[
+"3",
+"0.2260427000194305"
+],
+[
+"4",
+"0.06551226473538219"
+],
+[
+"5",
+"1.3559953261410616"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 200,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE(VEC_FromText('[1,0.1]'), v) d FROM ge ORDER BY id",
+"rows": [
+[
+"1",
+"0.10000000149011612"
+],
+[
+"2",
+"1.345362388758009"
+],
+[
+"3",
+"0.8999999761581421"
+],
+[
+"4",
+"0.5220153271582544"
+],
+[
+"5",
+"2.7586228284056777"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 201,
+"setup": "",
+"sql": "SELECT id FROM ge ORDER BY VEC_DISTANCE_EUCLIDEAN(v, VEC_FromText('[0.9,0.2]')) LIMIT 3",
+"rows": [
+[
+"1"
+],
+[
+"4"
+],
+[
+"3"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 202,
+"setup": "",
+"sql": "SELECT id FROM gx ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[0.9,0.2]')) LIMIT 3",
+"rows": [
+[
+"1"
+],
+[
+"4"
+],
+[
+"3"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 203,
+"setup": "",
+"sql": "SELECT id FROM gx ORDER BY VEC_DISTANCE(v, VEC_FromText('[0.9,0.2]')) LIMIT 2",
+"rows": [
+[
+"1"
+],
+[
+"4"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 204,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM gx WHERE id > 2 ORDER BY 2 LIMIT 2",
+"rows": [
+[
+"4",
+"0.10557280900008414"
+],
+[
+"3",
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 205,
+"setup": "",
+"sql": "CREATE TABLE t1 (id INT PRIMARY KEY, v VECTOR(3))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 206,
+"setup": "",
+"sql": "SHOW CREATE TABLE t1",
+"rows": [
+[
+"t1",
+"CREATE TABLE `t1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) DEFAULT NULL,\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 207,
+"setup": "",
+"sql": "CREATE TABLE t2 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 208,
+"setup": "",
+"sql": "SHOW CREATE TABLE t2",
+"rows": [
+[
+"t2",
+"CREATE TABLE `t2` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 209,
+"setup": "",
+"sql": "CREATE TABLE t3 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX iv (v) m=8 distance=cosine)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 210,
+"setup": "",
+"sql": "SHOW CREATE TABLE t3",
+"rows": [
+[
+"t3",
+"CREATE TABLE `t3` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `iv` (`v`) `m`='8' `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 211,
+"setup": "",
+"sql": "CREATE TABLE t4 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR KEY (v) distance=euclidean m=200)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 212,
+"setup": "",
+"sql": "SHOW CREATE TABLE t4",
+"rows": [
+[
+"t4",
+"CREATE TABLE `t4` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`) `distance`='euclidean' `m`='200'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 213,
+"setup": "",
+"sql": "CREATE TABLE t5 (id INT PRIMARY KEY, v VECTOR(3), VECTOR INDEX (v))",
+"rows": null,
+"error": [
+1252,
+"All parts of a VECTOR index must be NOT NULL"
+],
+"warnings": [
+[
+"Error",
+1252,
+"All parts of a VECTOR index must be NOT NULL"
+]
+]
+},
+{
+"id": 214,
+"setup": "",
+"sql": "SHOW CREATE TABLE t5",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t5' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t5' doesn't exist"
+]
+]
+},
+{
+"id": 215,
+"setup": "",
+"sql": "CREATE TABLE t6 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, w VECTOR(3) NOT NULL, VECTOR INDEX (v), VECTOR INDEX(w))",
+"rows": null,
+"error": [
+1235,
+"This version of MariaDB doesn't yet support 'multiple VECTOR indexes'"
+],
+"warnings": [
+[
+"Error",
+1235,
+"This version of MariaDB doesn't yet support 'multiple VECTOR indexes'"
+]
+]
+},
+{
+"id": 216,
+"setup": "",
+"sql": "SHOW CREATE TABLE t6",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t6' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t6' doesn't exist"
+]
+]
+},
+{
+"id": 217,
+"setup": "",
+"sql": "CREATE TABLE t7 (id INT PRIMARY KEY, v VARBINARY(12) NOT NULL, VECTOR INDEX (v))",
+"rows": null,
+"error": [
+1210,
+"Incorrect arguments to VECTOR INDEX"
+],
+"warnings": [
+[
+"Error",
+1210,
+"Incorrect arguments to VECTOR INDEX"
+]
+]
+},
+{
+"id": 218,
+"setup": "",
+"sql": "SHOW CREATE TABLE t7",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t7' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t7' doesn't exist"
+]
+]
+},
+{
+"id": 219,
+"setup": "",
+"sql": "CREATE TABLE t8 (id INT PRIMARY KEY, v VECTOR(0))",
+"rows": null,
+"error": [
+1063,
+"Incorrect column specifier for column 'v'"
+],
+"warnings": [
+[
+"Error",
+1063,
+"Incorrect column specifier for column 'v'"
+]
+]
+},
+{
+"id": 220,
+"setup": "",
+"sql": "SHOW CREATE TABLE t8",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t8' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t8' doesn't exist"
+]
+]
+},
+{
+"id": 221,
+"setup": "",
+"sql": "CREATE TABLE t9 (id INT PRIMARY KEY, v VECTOR(16384))",
+"rows": null,
+"error": [
+1074,
+"Column length too big for column 'v' (max = 16383); use BLOB or TEXT instead"
+],
+"warnings": [
+[
+"Error",
+1074,
+"Column length too big for column 'v' (max = 16383); use BLOB or TEXT instead"
+]
+]
+},
+{
+"id": 222,
+"setup": "",
+"sql": "SHOW CREATE TABLE t9",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t9' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t9' doesn't exist"
+]
+]
+},
+{
+"id": 223,
+"setup": "",
+"sql": "CREATE TABLE t10 (id INT PRIMARY KEY, v VECTOR)",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ')' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ')' at line 1"
+],
+[
+"Error",
+1063,
+"Incorrect column specifier for column 'v'"
+]
+]
+},
+{
+"id": 224,
+"setup": "",
+"sql": "SHOW CREATE TABLE t10",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t10' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t10' doesn't exist"
+]
+]
+},
+{
+"id": 225,
+"setup": "",
+"sql": "CREATE TABLE t11 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v, id))",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ' id))' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ' id))' at line 1"
+]
+]
+},
+{
+"id": 226,
+"setup": "",
+"sql": "SHOW CREATE TABLE t11",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t11' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t11' doesn't exist"
+]
+]
+},
+{
+"id": 227,
+"setup": "",
+"sql": "CREATE TABLE t12 (v VECTOR(3) NOT NULL, VECTOR INDEX (v))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 228,
+"setup": "",
+"sql": "SHOW CREATE TABLE t12",
+"rows": [
+[
+"t12",
+"CREATE TABLE `t12` (\\n  `v` vector(3) NOT NULL,\\n  VECTOR KEY `v` (`v`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 229,
+"setup": "",
+"sql": "CREATE TABLE t13 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) M=2)",
+"rows": null,
+"error": [
+1912,
+"Incorrect value '2' for option 'm'"
+],
+"warnings": [
+[
+"Error",
+1912,
+"Incorrect value '2' for option 'm'"
+]
+]
+},
+{
+"id": 230,
+"setup": "",
+"sql": "SHOW CREATE TABLE t13",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t13' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t13' doesn't exist"
+]
+]
+},
+{
+"id": 231,
+"setup": "",
+"sql": "CREATE TABLE t14 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) m=3)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 232,
+"setup": "",
+"sql": "SHOW CREATE TABLE t14",
+"rows": [
+[
+"t14",
+"CREATE TABLE `t14` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`) `m`='3'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 233,
+"setup": "",
+"sql": "CREATE TABLE t15 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) distance=dot)",
+"rows": null,
+"error": [
+1912,
+"Incorrect value 'dot' for option 'distance'"
+],
+"warnings": [
+[
+"Error",
+1912,
+"Incorrect value 'dot' for option 'distance'"
+]
+]
+},
+{
+"id": 234,
+"setup": "",
+"sql": "SHOW CREATE TABLE t15",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t15' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t15' doesn't exist"
+]
+]
+},
+{
+"id": 235,
+"setup": "",
+"sql": "CREATE TABLE t16 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, UNIQUE VECTOR INDEX (v))",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'VECTOR INDEX (v))' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'VECTOR INDEX (v))' at line 1"
+]
+]
+},
+{
+"id": 236,
+"setup": "",
+"sql": "SHOW CREATE TABLE t16",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t16' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t16' doesn't exist"
+]
+]
+},
+{
+"id": 237,
+"setup": "",
+"sql": "CREATE TABLE t17 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL DEFAULT x'000000000000000000000000')",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 238,
+"setup": "",
+"sql": "SHOW CREATE TABLE t17",
+"rows": [
+[
+"t17",
+"CREATE TABLE `t17` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL DEFAULT x'000000000000000000000000',\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 239,
+"setup": "",
+"sql": "CREATE TABLE t18 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) M=5 Distance=COSINE)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 240,
+"setup": "",
+"sql": "SHOW CREATE TABLE t18",
+"rows": [
+[
+"t18",
+"CREATE TABLE `t18` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`) `M`='5' `Distance`='COSINE'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 241,
+"setup": "",
+"sql": "CREATE TABLE t19 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) foo=1)",
+"rows": null,
+"error": [
+1911,
+"Unknown option 'foo'"
+],
+"warnings": [
+[
+"Error",
+1911,
+"Unknown option 'foo'"
+]
+]
+},
+{
+"id": 242,
+"setup": "",
+"sql": "SHOW CREATE TABLE t19",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t19' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t19' doesn't exist"
+]
+]
+},
+{
+"id": 243,
+"setup": "",
+"sql": "CREATE TABLE t20 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) COMMENT 'hi' m=4)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 244,
+"setup": "",
+"sql": "SHOW CREATE TABLE t20",
+"rows": [
+[
+"t20",
+"CREATE TABLE `t20` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`) COMMENT 'hi' `m`='4'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 245,
+"setup": "",
+"sql": "CREATE TABLE t21 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) m='12')",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 246,
+"setup": "",
+"sql": "SHOW CREATE TABLE t21",
+"rows": [
+[
+"t21",
+"CREATE TABLE `t21` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`) `m`='12'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 247,
+"setup": "",
+"sql": "CREATE TABLE t22 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) USING hnsw)",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'USING hnsw)' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'USING hnsw)' at line 1"
+]
+]
+},
+{
+"id": 248,
+"setup": "",
+"sql": "SHOW CREATE TABLE t22",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t22' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t22' doesn't exist"
+]
+]
+},
+{
+"id": 249,
+"setup": "",
+"sql": "CREATE TABLE t23 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v(2)))",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '(2)))' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '(2)))' at line 1"
+]
+]
+},
+{
+"id": 250,
+"setup": "",
+"sql": "SHOW CREATE TABLE t23",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t23' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t23' doesn't exist"
+]
+]
+},
+{
+"id": 251,
+"setup": "",
+"sql": "CREATE TABLE t24 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v DESC))",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'DESC))' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'DESC))' at line 1"
+]
+]
+},
+{
+"id": 252,
+"setup": "",
+"sql": "SHOW CREATE TABLE t24",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t24' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t24' doesn't exist"
+]
+]
+},
+{
+"id": 253,
+"setup": "",
+"sql": "CREATE TABLE t25 (id INT PRIMARY KEY, v VECTOR(2) DEFAULT x'00')",
+"rows": null,
+"error": [
+1067,
+"Invalid default value for 'v'"
+],
+"warnings": [
+[
+"Warning",
+1292,
+"Incorrect vector value: '\\\\x00' for column ``.``.`v` at row 0"
+],
+[
+"Error",
+1067,
+"Invalid default value for 'v'"
+]
+]
+},
+{
+"id": 254,
+"setup": "",
+"sql": "SHOW CREATE TABLE t25",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t25' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t25' doesn't exist"
+]
+]
+},
+{
+"id": 255,
+"setup": "",
+"sql": "CREATE TABLE t26 (id INT PRIMARY KEY, v VECTOR(2) DEFAULT (VEC_FromText('[1,2]')))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 256,
+"setup": "",
+"sql": "SHOW CREATE TABLE t26",
+"rows": [
+[
+"t26",
+"CREATE TABLE `t26` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(2) DEFAULT VEC_FromText('[1,2]'),\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 257,
+"setup": "",
+"sql": "CREATE TABLE t27 (id INT PRIMARY KEY, v VECTOR(2) DEFAULT 'abcdefgh')",
+"rows": null,
+"error": [
+1067,
+"Invalid default value for 'v'"
+],
+"warnings": [
+[
+"Warning",
+1292,
+"Incorrect vector value: 'abcdefgh' for column ``.``.`v` at row 0"
+],
+[
+"Error",
+1067,
+"Invalid default value for 'v'"
+]
+]
+},
+{
+"id": 258,
+"setup": "",
+"sql": "SHOW CREATE TABLE t27",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t27' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t27' doesn't exist"
+]
+]
+},
+{
+"id": 259,
+"setup": "",
+"sql": "CREATE TABLE t28 (id INT PRIMARY KEY, v VECTOR(2) CHARACTER SET utf8mb4)",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'CHARACTER SET utf8mb4)' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'CHARACTER SET utf8mb4)' at line 1"
+]
+]
+},
+{
+"id": 260,
+"setup": "",
+"sql": "SHOW CREATE TABLE t28",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t28' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t28' doesn't exist"
+]
+]
+},
+{
+"id": 261,
+"setup": "",
+"sql": "CREATE TABLE t29 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, ft TEXT, FULLTEXT KEY (ft), KEY k(id), VECTOR INDEX (v) distance=cosine m=5 M=6)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 262,
+"setup": "",
+"sql": "SHOW CREATE TABLE t29",
+"rows": [
+[
+"t29",
+"CREATE TABLE `t29` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(2) NOT NULL,\\n  `ft` text DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  KEY `k` (`id`),\\n  FULLTEXT KEY `ft` (`ft`),\\n  VECTOR KEY `v` (`v`) `distance`='cosine' `M`='6'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 263,
+"setup": "",
+"sql": "CREATE TABLE t30 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) M=1.5)",
+"rows": null,
+"error": [
+1064,
+"Only integers allowed as number here near '1.5)' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"Only integers allowed as number here near '1.5)' at line 1"
+]
+]
+},
+{
+"id": 264,
+"setup": "",
+"sql": "SHOW CREATE TABLE t30",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t30' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t30' doesn't exist"
+]
+]
+},
+{
+"id": 265,
+"setup": "",
+"sql": "CREATE TABLE t31 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) M='abc')",
+"rows": null,
+"error": [
+1912,
+"Incorrect value 'abc' for option 'm'"
+],
+"warnings": [
+[
+"Error",
+1912,
+"Incorrect value 'abc' for option 'm'"
+]
+]
+},
+{
+"id": 266,
+"setup": "",
+"sql": "SHOW CREATE TABLE t31",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t31' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t31' doesn't exist"
+]
+]
+},
+{
+"id": 267,
+"setup": "",
+"sql": "CREATE TABLE t32 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) m=1 foo=1)",
+"rows": null,
+"error": [
+1912,
+"Incorrect value '1' for option 'm'"
+],
+"warnings": [
+[
+"Error",
+1912,
+"Incorrect value '1' for option 'm'"
+]
+]
+},
+{
+"id": 268,
+"setup": "",
+"sql": "SHOW CREATE TABLE t32",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t32' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t32' doesn't exist"
+]
+]
+},
+{
+"id": 269,
+"setup": "",
+"sql": "CREATE TABLE t33 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) distance=cosine distance=euclidean)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 270,
+"setup": "",
+"sql": "SHOW CREATE TABLE t33",
+"rows": [
+[
+"t33",
+"CREATE TABLE `t33` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(2) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`) `distance`='euclidean'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 271,
+"setup": "",
+"sql": "CREATE TABLE t34 (id INT, v VECTOR(2), VECTOR INDEX (v) m=1)",
+"rows": null,
+"error": [
+1912,
+"Incorrect value '1' for option 'm'"
+],
+"warnings": [
+[
+"Error",
+1912,
+"Incorrect value '1' for option 'm'"
+]
+]
+},
+{
+"id": 272,
+"setup": "",
+"sql": "SHOW CREATE TABLE t34",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t34' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t34' doesn't exist"
+]
+]
+},
+{
+"id": 273,
+"setup": "",
+"sql": "CREATE TABLE t35 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) m=4 COMMENT 'c' IGNORED distance=cosine)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 274,
+"setup": "",
+"sql": "SHOW CREATE TABLE t35",
+"rows": [
+[
+"t35",
+"CREATE TABLE `t35` (\\n  `id` int(11) DEFAULT NULL,\\n  `v` vector(2) NOT NULL,\\n  VECTOR KEY `v` (`v`) COMMENT 'c' IGNORED `m`='4' `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 275,
+"setup": "",
+"sql": "CREATE TABLE t36 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) m=-1)",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '-1)' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '-1)' at line 1"
+]
+]
+},
+{
+"id": 276,
+"setup": "",
+"sql": "SHOW CREATE TABLE t36",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t36' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t36' doesn't exist"
+]
+]
+},
+{
+"id": 277,
+"setup": "",
+"sql": "CREATE TABLE t37 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) m 8)",
+"rows": null,
+"error": [
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '8)' at line 1"
+],
+"warnings": [
+[
+"Error",
+1064,
+"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '8)' at line 1"
+]
+]
+},
+{
+"id": 278,
+"setup": "",
+"sql": "SHOW CREATE TABLE t37",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t37' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t37' doesn't exist"
+]
+]
+},
+{
+"id": 279,
+"setup": "",
+"sql": "CREATE TABLE t38 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) distance=\"cosine\")",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 280,
+"setup": "",
+"sql": "SHOW CREATE TABLE t38",
+"rows": [
+[
+"t38",
+"CREATE TABLE `t38` (\\n  `id` int(11) DEFAULT NULL,\\n  `v` vector(2) NOT NULL,\\n  VECTOR KEY `v` (`v`) `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 281,
+"setup": "",
+"sql": "CREATE TABLE t39 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) m=default)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 282,
+"setup": "",
+"sql": "SHOW CREATE TABLE t39",
+"rows": [
+[
+"t39",
+"CREATE TABLE `t39` (\\n  `id` int(11) DEFAULT NULL,\\n  `v` vector(2) NOT NULL,\\n  VECTOR KEY `v` (`v`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 283,
+"setup": "",
+"sql": "CREATE TABLE t40 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) M=08)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 284,
+"setup": "",
+"sql": "SHOW CREATE TABLE t40",
+"rows": [
+[
+"t40",
+"CREATE TABLE `t40` (\\n  `id` int(11) DEFAULT NULL,\\n  `v` vector(2) NOT NULL,\\n  VECTOR KEY `v` (`v`) `M`='8'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 285,
+"setup": "",
+"sql": "CREATE TABLE t41 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v)) PARTITION BY HASH(id) PARTITIONS 2",
+"rows": null,
+"error": [
+1506,
+"Partitioned tables do not support VECTOR"
+],
+"warnings": [
+[
+"Error",
+1506,
+"Partitioned tables do not support VECTOR"
+]
+]
+},
+{
+"id": 286,
+"setup": "",
+"sql": "SHOW CREATE TABLE t41",
+"rows": null,
+"error": [
+1146,
+"Table 'vecdiff.t41' doesn't exist"
+],
+"warnings": [
+[
+"Error",
+1146,
+"Table 'vecdiff.t41' doesn't exist"
+]
+]
+},
+{
+"id": 287,
+"setup": "",
+"sql": "CREATE TABLE t42 (id INT PRIMARY KEY, v VECTOR(1) DEFAULT x'0000803F', w VECTOR(1) DEFAULT (VEC_FROMTEXT('[1]')), x VECTOR(1) DEFAULT (vec_fromtext(concat('[1', ']'))), t VARCHAR(10) DEFAULT (vec_totext(x'0000803f')), d DOUBLE DEFAULT (vec_distance_cosine(x'0000803f', x'0000803f')))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 288,
+"setup": "",
+"sql": "SHOW CREATE TABLE t42",
+"rows": [
+[
+"t42",
+"CREATE TABLE `t42` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(1) DEFAULT x'0000803f',\\n  `w` vector(1) DEFAULT VEC_FromText('[1]'),\\n  `x` vector(1) DEFAULT VEC_FromText(concat('[1',']')),\\n  `t` varchar(10) DEFAULT VEC_ToText(X'0000803f'),\\n  `d` double DEFAULT VEC_DISTANCE_COSINE(X'0000803f',X'0000803f'),\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 289,
+"setup": "",
+"sql": "CREATE TABLE t43 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v) IGNORED)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 290,
+"setup": "",
+"sql": "SHOW CREATE TABLE t43",
+"rows": [
+[
+"t43",
+"CREATE TABLE `t43` (\\n  `id` int(11) DEFAULT NULL,\\n  `v` vector(2) NOT NULL,\\n  VECTOR KEY `v` (`v`) IGNORED\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 291,
+"setup": "",
+"sql": "CREATE TABLE t44 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, UNIQUE KEY (v), KEY k2 (v))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 292,
+"setup": "",
+"sql": "SHOW CREATE TABLE t44",
+"rows": [
+[
+"t44",
+"CREATE TABLE `t44` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(2) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  UNIQUE KEY `v` (`v`),\\n  KEY `k2` (`v`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 293,
+"setup": "",
+"sql": "CREATE TABLE t45 (id INT PRIMARY KEY, v vector(2) NOT NULL, vector key iv (v) distance=cosine)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 294,
+"setup": "",
+"sql": "SHOW CREATE TABLE t45",
+"rows": [
+[
+"t45",
+"CREATE TABLE `t45` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(2) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `iv` (`v`) `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 295,
+"setup": "",
+"sql": "CREATE TABLE t46 LIKE t3",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 296,
+"setup": "",
+"sql": "SHOW CREATE TABLE t46",
+"rows": [
+[
+"t46",
+"CREATE TABLE `t46` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `iv` (`v`) `m`='8' `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 297,
+"setup": "",
+"sql": "SELECT table_name, column_name, data_type, column_type, character_maximum_length, character_octet_length, numeric_precision, character_set_name, collation_name, column_default, is_nullable, column_key FROM information_schema.COLUMNS WHERE table_schema = DATABASE() AND table_name IN ('t1','t3','t17','t42') ORDER BY table_name, ordinal_position",
+"rows": [
+[
+"t1",
+"id",
+"int",
+"int(11)",
+null,
+null,
+"10",
+null,
+null,
+null,
+"NO",
+"PRI"
+],
+[
+"t1",
+"v",
+"vector",
+"vector(3)",
+"12",
+"12",
+null,
+null,
+null,
+null,
+"YES",
+""
+],
+[
+"t17",
+"id",
+"int",
+"int(11)",
+null,
+null,
+"10",
+null,
+null,
+null,
+"NO",
+"PRI"
+],
+[
+"t17",
+"v",
+"vector",
+"vector(3)",
+"12",
+"12",
+null,
+null,
+null,
+"x'000000000000000000000000'",
+"NO",
+""
+],
+[
+"t3",
+"id",
+"int",
+"int(11)",
+null,
+null,
+"10",
+null,
+null,
+null,
+"NO",
+"PRI"
+],
+[
+"t3",
+"v",
+"vector",
+"vector(3)",
+"12",
+"12",
+null,
+null,
+null,
+null,
+"NO",
+"MUL"
+],
+[
+"t42",
+"id",
+"int",
+"int(11)",
+null,
+null,
+"10",
+null,
+null,
+null,
+"NO",
+"PRI"
+],
+[
+"t42",
+"v",
+"vector",
+"vector(1)",
+"4",
+"4",
+null,
+null,
+null,
+"x'0000803f'",
+"YES",
+""
+],
+[
+"t42",
+"w",
+"vector",
+"vector(1)",
+"4",
+"4",
+null,
+null,
+null,
+"VEC_FromText('[1]')",
+"YES",
+""
+],
+[
+"t42",
+"x",
+"vector",
+"vector(1)",
+"4",
+"4",
+null,
+null,
+null,
+"VEC_FromText(concat('[1',']'))",
+"YES",
+""
+],
+[
+"t42",
+"t",
+"varchar",
+"varchar(10)",
+"10",
+"40",
+null,
+"utf8mb4",
+"utf8mb4_uca1400_ai_ci",
+"VEC_ToText(X'0000803f')",
+"YES",
+""
+],
+[
+"t42",
+"d",
+"double",
+"double",
+null,
+null,
+"22",
+null,
+null,
+"VEC_DISTANCE_COSINE(X'0000803f',X'0000803f')",
+"YES",
+""
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 298,
+"setup": "",
+"sql": "SELECT table_name, index_name, non_unique, seq_in_index, column_name, collation, cardinality, sub_part, packed, nullable, index_type, comment, index_comment, ignored FROM information_schema.STATISTICS WHERE table_schema = DATABASE() AND table_name IN ('t3','t20','t35') ORDER BY table_name, index_name",
+"rows": [
+[
+"t20",
+"PRIMARY",
+"0",
+"1",
+"id",
+"A",
+"0",
+null,
+null,
+"",
+"BTREE",
+"",
+"",
+"NO"
+],
+[
+"t20",
+"v",
+"1",
+"1",
+"v",
+"A",
+null,
+null,
+null,
+"",
+"VECTOR",
+"",
+"hi",
+"NO"
+],
+[
+"t3",
+"iv",
+"1",
+"1",
+"v",
+"A",
+null,
+null,
+null,
+"",
+"VECTOR",
+"",
+"",
+"NO"
+],
+[
+"t3",
+"PRIMARY",
+"0",
+"1",
+"id",
+"A",
+"0",
+null,
+null,
+"",
+"BTREE",
+"",
+"",
+"NO"
+],
+[
+"t35",
+"v",
+"1",
+"1",
+"v",
+"A",
+null,
+null,
+null,
+"",
+"VECTOR",
+"",
+"c",
+"YES"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 299,
+"setup": "",
+"sql": "SHOW INDEX FROM t3",
+"rows": [
+[
+"t3",
+"0",
+"PRIMARY",
+"1",
+"id",
+"A",
+"0",
+null,
+null,
+"",
+"BTREE",
+"",
+"",
+"NO"
+],
+[
+"t3",
+"1",
+"iv",
+"1",
+"v",
+"A",
+null,
+null,
+null,
+"",
+"VECTOR",
+"",
+"",
+"NO"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 300,
+"setup": "",
+"sql": "SHOW COLUMNS FROM t3",
+"rows": [
+[
+"id",
+"int(11)",
+"NO",
+"PRI",
+null,
+""
+],
+[
+"v",
+"vector(3)",
+"NO",
+"MUL",
+null,
+""
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 301,
+"setup": "",
+"sql": "SHOW FULL COLUMNS FROM t17",
+"rows": [
+[
+"id",
+"int(11)",
+null,
+"NO",
+"PRI",
+null,
+"",
+"select,insert,update,references",
+""
+],
+[
+"v",
+"vector(3)",
+null,
+"NO",
+"",
+"x'000000000000000000000000'",
+"",
+"select,insert,update,references",
+""
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 302,
+"setup": "",
+"sql": "DESCRIBE t42",
+"rows": [
+[
+"id",
+"int(11)",
+"NO",
+"PRI",
+null,
+""
+],
+[
+"v",
+"vector(1)",
+"YES",
+"",
+"x'0000803f'",
+""
+],
+[
+"w",
+"vector(1)",
+"YES",
+"",
+"VEC_FromText('[1]')",
+""
+],
+[
+"x",
+"vector(1)",
+"YES",
+"",
+"VEC_FromText(concat('[1',']'))",
+""
+],
+[
+"t",
+"varchar(10)",
+"YES",
+"",
+"VEC_ToText(X'0000803f')",
+""
+],
+[
+"d",
+"double",
+"YES",
+"",
+"VEC_DISTANCE_COSINE(X'0000803f',X'0000803f')",
+""
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 303,
+"setup": "",
+"sql": "CREATE TABLE a1 (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, w VECTOR(3) NOT NULL, b VARBINARY(8))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 304,
+"setup": "",
+"sql": "ALTER TABLE a1 ADD VECTOR INDEX (v)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 305,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(3) NOT NULL,\\n  `b` varbinary(8) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `v` (`v`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 306,
+"setup": "",
+"sql": "ALTER TABLE a1 ADD VECTOR INDEX (w)",
+"rows": null,
+"error": [
+1235,
+"This version of MariaDB doesn't yet support 'multiple VECTOR indexes'"
+],
+"warnings": [
+[
+"Error",
+1235,
+"This version of MariaDB doesn't yet support 'multiple VECTOR indexes'"
+]
+]
+},
+{
+"id": 307,
+"setup": "",
+"sql": "ALTER TABLE a1 DROP INDEX v, ADD VECTOR INDEX (w) distance=cosine",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 308,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(3) NOT NULL,\\n  `b` varbinary(8) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `w` (`w`) `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 309,
+"setup": "",
+"sql": "ALTER TABLE a1 RENAME INDEX w TO w2",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 310,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(3) NOT NULL,\\n  `b` varbinary(8) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `w2` (`w`) `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 311,
+"setup": "",
+"sql": "ALTER TABLE a1 MODIFY w VECTOR(3) NULL",
+"rows": null,
+"error": [
+1252,
+"All parts of a VECTOR index must be NOT NULL"
+],
+"warnings": [
+[
+"Error",
+1252,
+"All parts of a VECTOR index must be NOT NULL"
+]
+]
+},
+{
+"id": 312,
+"setup": "",
+"sql": "ALTER TABLE a1 MODIFY w VARBINARY(12) NOT NULL",
+"rows": null,
+"error": [
+1210,
+"Incorrect arguments to VECTOR INDEX"
+],
+"warnings": [
+[
+"Error",
+1210,
+"Incorrect arguments to VECTOR INDEX"
+]
+]
+},
+{
+"id": 313,
+"setup": "",
+"sql": "ALTER TABLE a1 MODIFY w VECTOR(4) NOT NULL",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 314,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(4) NOT NULL,\\n  `b` varbinary(8) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `w2` (`w`) `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 315,
+"setup": "",
+"sql": "ALTER TABLE a1 DROP INDEX w2",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 316,
+"setup": "",
+"sql": "CREATE VECTOR INDEX iv ON a1 (v) m=5 distance=cosine",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 317,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(4) NOT NULL,\\n  `b` varbinary(8) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `iv` (`v`) `m`='5' `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 318,
+"setup": "",
+"sql": "CREATE INDEX iv2 ON a1 (v)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 319,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(4) NOT NULL,\\n  `b` varbinary(8) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  KEY `iv2` (`v`),\\n  VECTOR KEY `iv` (`v`) `m`='5' `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 320,
+"setup": "",
+"sql": "DROP INDEX iv2 ON a1",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 321,
+"setup": "",
+"sql": "ALTER TABLE a1 MODIFY b VECTOR(2)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 322,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `v` vector(3) NOT NULL,\\n  `w` vector(4) NOT NULL,\\n  `b` vector(2) DEFAULT NULL,\\n  PRIMARY KEY (`id`),\\n  VECTOR KEY `iv` (`v`) `m`='5' `distance`='cosine'\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 323,
+"setup": "",
+"sql": "ALTER TABLE a1 DROP COLUMN v",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 324,
+"setup": "",
+"sql": "SHOW CREATE TABLE a1",
+"rows": [
+[
+"a1",
+"CREATE TABLE `a1` (\\n  `id` int(11) NOT NULL,\\n  `w` vector(4) NOT NULL,\\n  `b` vector(2) DEFAULT NULL,\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 325,
+"setup": "",
+"sql": "SHOW INDEX FROM a1",
+"rows": [
+[
+"a1",
+"0",
+"PRIMARY",
+"1",
+"id",
+"A",
+"0",
+null,
+null,
+"",
+"BTREE",
+"",
+"",
+"NO"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 326,
+"setup": "",
+"sql": "CREATE TABLE w1 (id INT PRIMARY KEY, v VECTOR(2), s VARCHAR(20), b VARBINARY(8), d DOUBLE)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 327,
+"setup": "",
+"sql": "INSERT INTO w1 VALUES (1, NULL, 'abcdefgh', VEC_FromText('[1,2]'), 1.5)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 328,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (2, 1.5)",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'decimal' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'decimal' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+]
+]
+},
+{
+"id": 329,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (3, NOW())",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'timestamp' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'timestamp' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+]
+]
+},
+{
+"id": 330,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (4, 1e0)",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'double' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'double' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+]
+]
+},
+{
+"id": 331,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) SELECT 5, b FROM w1 WHERE id = 1",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 332,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) SELECT 6, s FROM w1 WHERE id = 1",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'abcdefgh' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'abcdefgh' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 333,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) SELECT 7, d FROM w1 WHERE id = 1",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'double' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'double' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+]
+]
+},
+{
+"id": 334,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (8, 'a')",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'a' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'a' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 335,
+"setup": "",
+"sql": "UPDATE w1 SET v = 5 WHERE id = 99",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'int' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'int' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+]
+]
+},
+{
+"id": 336,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (9, VEC_FromText('[1,2,3]'))",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '\\x00\\x00\\x80?\\x00\\x00\\x00@\\x00\\x00@@' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00\\\\x80?\\\\x00\\\\x00\\\\x00@\\\\x00\\\\x00@@' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 337,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (10, x'0000805f00000000')",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '\\x00\\x00\\x80_\\x00\\x00\\x00\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00\\\\x80_\\\\x00\\\\x00\\\\x00\\\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 338,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (11, x'0000807f00000000')",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '\\x00\\x00\\x80\\x7F\\x00\\x00\\x00\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00\\\\x80\\\\x7F\\\\x00\\\\x00\\\\x00\\\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 339,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (12, x'0000c07f00000000')",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '\\x00\\x00\\xC0\\x7F\\x00\\x00\\x00\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00\\\\xC0\\\\x7F\\\\x00\\\\x00\\\\x00\\\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 340,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (13, VEC_FromText('[1e19, 0]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 341,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (14, VEC_FromText('[1,'))",
+"rows": null,
+"error": [
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+],
+"warnings": [
+[
+"Error",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 342,
+"setup": "",
+"sql": "INSERT INTO w1 (id, b) VALUES (15, VEC_FromText('[1,'))",
+"rows": null,
+"error": [
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+],
+"warnings": [
+[
+"Error",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 343,
+"setup": "",
+"sql": "INSERT INTO w1 (id, b) VALUES (16, VEC_ToText(x'00'))",
+"rows": null,
+"error": [
+4203,
+"Invalid binary vector format. Must use IEEE standard float representation in little-endian format. Use VEC_FromText() to generate it."
+],
+"warnings": [
+[
+"Error",
+4203,
+"Invalid binary vector format. Must use IEEE standard float representation in little-endian format. Use VEC_FromText() to generate it."
+]
+]
+},
+{
+"id": 344,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (17, 'abcdefghijkl')",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'abcdefghijkl' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'abcdefghijkl' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 345,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (18, '[1,2]')",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '[1,2]' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '[1,2]' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 346,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (19, x'0000803f00000040')",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 347,
+"setup": "SET sql_mode=''",
+"sql": "INSERT INTO w1 (id, v) VALUES (20, 12)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+4078,
+"Cannot cast 'int' as 'vector' in assignment of `vecdiff`.`w1`.`v`"
+],
+[
+"Warning",
+1292,
+"Incorrect vector value: '12' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 348,
+"setup": "SET sql_mode=''",
+"sql": "INSERT INTO w1 (id, v) VALUES (21, VEC_FromText('[1,2,3]'))",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00\\\\x80?\\\\x00\\\\x00\\\\x00@\\\\x00\\\\x00@@' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 349,
+"setup": "SET sql_mode=''",
+"sql": "INSERT INTO w1 (id, v) VALUES (22, x'00')",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Incorrect vector value: '\\\\x00' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 350,
+"setup": "SET sql_mode=''",
+"sql": "INSERT INTO w1 (id, v) VALUES (23, VEC_FromText('[1,'))",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+4037,
+"Unexpected end of JSON text in argument 1 to function 'VEC_FromText'"
+]
+]
+},
+{
+"id": 351,
+"setup": "",
+"sql": "UPDATE w1 SET v = VEC_FromText('[3,4]') WHERE id = 1",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 352,
+"setup": "",
+"sql": "UPDATE w1 SET v = VEC_FromText('[3]') WHERE id = 1",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '\\x00\\x00@@' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00@@' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 353,
+"setup": "",
+"sql": "UPDATE w1 SET v = b WHERE id = 1",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 354,
+"setup": "",
+"sql": "INSERT INTO w1 (id, v) VALUES (24, repeat('a', 300))",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...' for column `vecdiff`.`w1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...' for column `vecdiff`.`w1`.`v` at row 1"
+]
+]
+},
+{
+"id": 355,
+"setup": "",
+"sql": "SELECT id, HEX(v), VEC_ToText(v), LENGTH(v) FROM w1 ORDER BY id",
+"rows": [
+[
+"1",
+"0000803F00000040",
+"[1,2]",
+"8"
+],
+[
+"5",
+"0000803F00000040",
+"[1,2]",
+"8"
+],
+[
+"13",
+"23C70A5F00000000",
+"[1e19,0]",
+"8"
+],
+[
+"19",
+"0000803F00000040",
+"[1,2]",
+"8"
+],
+[
+"20",
+"0000000000000000",
+"[0,0]",
+"8"
+],
+[
+"21",
+"0000000000000000",
+"[0,0]",
+"8"
+],
+[
+"22",
+"0000000000000000",
+"[0,0]",
+"8"
+],
+[
+"23",
+null,
+null,
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 356,
+"setup": "",
+"sql": "SELECT id FROM w1 WHERE v = VEC_FromText('[1,2]') ORDER BY id",
+"rows": [
+[
+"1"
+],
+[
+"5"
+],
+[
+"19"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 357,
+"setup": "",
+"sql": "SELECT VEC_ToText(v) FROM w1 ORDER BY v, id",
+"rows": [
+[
+null
+],
+[
+"[0,0]"
+],
+[
+"[0,0]"
+],
+[
+"[0,0]"
+],
+[
+"[1,2]"
+],
+[
+"[1,2]"
+],
+[
+"[1,2]"
+],
+[
+"[1e19,0]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 358,
+"setup": "",
+"sql": "CREATE TABLE w2 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) DISTANCE=cosine)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 359,
+"setup": "",
+"sql": "INSERT INTO w2 VALUES (1, VEC_FromText('[1,0]')), (2, VEC_FromText('[0,1]')), (3, VEC_FromText('[1,1]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 360,
+"setup": "",
+"sql": "INSERT INTO w2 VALUES (4, NULL)",
+"rows": null,
+"error": [
+1048,
+"Column 'v' cannot be null"
+],
+"warnings": [
+[
+"Error",
+1048,
+"Column 'v' cannot be null"
+]
+]
+},
+{
+"id": 361,
+"setup": "",
+"sql": "UPDATE w2 SET v = VEC_FromText('[5,5]') WHERE id = 3",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 362,
+"setup": "",
+"sql": "REPLACE INTO w2 VALUES (2, VEC_FromText('[2,1]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 363,
+"setup": "",
+"sql": "DELETE FROM w2 WHERE id = 1",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 364,
+"setup": "",
+"sql": "SELECT id, VEC_ToText(v) FROM w2 ORDER BY id",
+"rows": [
+[
+"2",
+"[2,1]"
+],
+[
+"3",
+"[5,5]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 365,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM w2 ORDER BY id",
+"rows": [
+[
+"2",
+"0.10557280900008414"
+],
+[
+"3",
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 366,
+"setup": "",
+"sql": "TRUNCATE TABLE w2",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 367,
+"setup": "",
+"sql": "SELECT COUNT(*) FROM w2",
+"rows": [
+[
+"0"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 368,
+"setup": "",
+"sql": "CREATE TABLE m1 (id INT PRIMARY KEY, b VARBINARY(8))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 369,
+"setup": "",
+"sql": "INSERT INTO m1 VALUES (1, 'abc'), (2, x'0000c07f0000c07f'), (3, x'0000803f00000040'), (4, NULL)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 370,
+"setup": "",
+"sql": "ALTER TABLE m1 MODIFY b VECTOR(2)",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'abc' for column `vecdiff`.`m1`.`b` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'abc' for column `vecdiff`.`m1`.`b` at row 1"
+]
+]
+},
+{
+"id": 371,
+"setup": "",
+"sql": "SELECT id, HEX(b) FROM m1 ORDER BY id",
+"rows": [
+[
+"1",
+"616263"
+],
+[
+"2",
+"0000C07F0000C07F"
+],
+[
+"3",
+"0000803F00000040"
+],
+[
+"4",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 372,
+"setup": "SET sql_mode=''",
+"sql": "ALTER TABLE m1 MODIFY b VECTOR(2)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1292,
+"Incorrect vector value: 'abc' for column `vecdiff`.`m1`.`b` at row 1"
+],
+[
+"Warning",
+1292,
+"Incorrect vector value: '\\\\x00\\\\x00\\\\xC0\\\\x7F\\\\x00\\\\x00\\\\xC0\\\\x7F' for column `vecdiff`.`m1`.`b` at row 2"
+]
+]
+},
+{
+"id": 373,
+"setup": "",
+"sql": "SELECT id, HEX(b) FROM m1 ORDER BY id",
+"rows": [
+[
+"1",
+"0000000000000000"
+],
+[
+"2",
+"0000000000000000"
+],
+[
+"3",
+"0000803F00000040"
+],
+[
+"4",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 374,
+"setup": "",
+"sql": "CREATE TABLE m2 (id INT PRIMARY KEY, v VECTOR(3))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 375,
+"setup": "",
+"sql": "INSERT INTO m2 VALUES (1, VEC_FromText('[1,2,3]')), (2, NULL)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 376,
+"setup": "",
+"sql": "ALTER TABLE m2 MODIFY v VECTOR(4)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 377,
+"setup": "",
+"sql": "SELECT id, HEX(v) FROM m2 ORDER BY id",
+"rows": [
+[
+"1",
+"0000803F000000400000404000000000"
+],
+[
+"2",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 378,
+"setup": "",
+"sql": "ALTER TABLE m2 MODIFY v VECTOR(2)",
+"rows": null,
+"error": [
+1265,
+"Data truncated for column 'v' at row 1"
+],
+"warnings": [
+[
+"Error",
+1265,
+"Data truncated for column 'v' at row 1"
+]
+]
+},
+{
+"id": 379,
+"setup": "",
+"sql": "SELECT id, HEX(v) FROM m2 ORDER BY id",
+"rows": [
+[
+"1",
+"0000803F000000400000404000000000"
+],
+[
+"2",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 380,
+"setup": "SET sql_mode=''",
+"sql": "ALTER TABLE m2 MODIFY v VECTOR(2)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1265,
+"Data truncated for column 'v' at row 1"
+]
+]
+},
+{
+"id": 381,
+"setup": "",
+"sql": "SELECT id, HEX(v) FROM m2 ORDER BY id",
+"rows": [
+[
+"1",
+"0000803F00000040"
+],
+[
+"2",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 382,
+"setup": "",
+"sql": "CREATE TABLE m3 (id INT PRIMARY KEY, v VECTOR(2))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 383,
+"setup": "",
+"sql": "INSERT INTO m3 VALUES (1, VEC_FromText('[1,2]')), (2, NULL)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 384,
+"setup": "",
+"sql": "ALTER TABLE m3 MODIFY v VECTOR(2) NOT NULL",
+"rows": null,
+"error": [
+1265,
+"Data truncated for column 'v' at row 2"
+],
+"warnings": [
+[
+"Error",
+1265,
+"Data truncated for column 'v' at row 2"
+],
+[
+"Error",
+1138,
+"Invalid use of NULL value"
+]
+]
+},
+{
+"id": 385,
+"setup": "",
+"sql": "SELECT id, HEX(v) FROM m3 ORDER BY id",
+"rows": [
+[
+"1",
+"0000803F00000040"
+],
+[
+"2",
+null
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 386,
+"setup": "",
+"sql": "CREATE TABLE m4 (id INT PRIMARY KEY, v VECTOR(2))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 387,
+"setup": "",
+"sql": "INSERT INTO m4 VALUES (1, VEC_FromText('[1,2]')), (2, VEC_FromText('[3,4]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 388,
+"setup": "",
+"sql": "ALTER TABLE m4 MODIFY v VECTOR(2) NOT NULL",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 389,
+"setup": "",
+"sql": "ALTER TABLE m4 ADD VECTOR INDEX (v) DISTANCE=cosine",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 390,
+"setup": "",
+"sql": "SELECT id, HEX(v), VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM m4 ORDER BY id",
+"rows": [
+[
+"1",
+"0000803F00000040",
+"0.5527864045000421"
+],
+[
+"2",
+"0000404000008040",
+"0.4"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 391,
+"setup": "",
+"sql": "CREATE TABLE d1 (id INT PRIMARY KEY)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 392,
+"setup": "",
+"sql": "INSERT INTO d1 VALUES (1), (2)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 393,
+"setup": "",
+"sql": "ALTER TABLE d1 ADD COLUMN emb VECTOR(3) NOT NULL",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 394,
+"setup": "",
+"sql": "SELECT id, HEX(emb), VEC_ToText(emb) FROM d1 ORDER BY id",
+"rows": [
+[
+"1",
+"000000000000000000000000",
+"[0,0,0]"
+],
+[
+"2",
+"000000000000000000000000",
+"[0,0,0]"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 395,
+"setup": "",
+"sql": "ALTER TABLE d1 ADD VECTOR INDEX (emb)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 396,
+"setup": "",
+"sql": "SELECT id, VEC_DISTANCE(emb, VEC_FromText('[1,1,1]')) FROM d1 ORDER BY id",
+"rows": [
+[
+"1",
+"1.7320508075688772"
+],
+[
+"2",
+"1.7320508075688772"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 397,
+"setup": "",
+"sql": "CREATE TABLE d2 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, w INT)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 398,
+"setup": "",
+"sql": "INSERT IGNORE INTO d2 (id, w) VALUES (1, 5)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1364,
+"Field 'v' doesn't have a default value"
+]
+]
+},
+{
+"id": 399,
+"setup": "",
+"sql": "INSERT INTO d2 (id, w) VALUES (2, 5)",
+"rows": null,
+"error": [
+1364,
+"Field 'v' doesn't have a default value"
+],
+"warnings": [
+[
+"Error",
+1364,
+"Field 'v' doesn't have a default value"
+]
+]
+},
+{
+"id": 400,
+"setup": "SET sql_mode=''",
+"sql": "INSERT INTO d2 (id, w) VALUES (3, 5)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1364,
+"Field 'v' doesn't have a default value"
+]
+]
+},
+{
+"id": 401,
+"setup": "SET sql_mode=''",
+"sql": "INSERT INTO d2 VALUES (4, NULL, 1), (5, NULL, 2)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1048,
+"Column 'v' cannot be null"
+],
+[
+"Warning",
+1048,
+"Column 'v' cannot be null"
+]
+]
+},
+{
+"id": 402,
+"setup": "",
+"sql": "INSERT IGNORE INTO d2 VALUES (6, NULL, 1)",
+"rows": [],
+"error": null,
+"warnings": [
+[
+"Warning",
+1048,
+"Column 'v' cannot be null"
+]
+]
+},
+{
+"id": 403,
+"setup": "",
+"sql": "SELECT id, HEX(v) FROM d2 ORDER BY id",
+"rows": [
+[
+"1",
+"0000000000000000"
+],
+[
+"3",
+"0000000000000000"
+],
+[
+"4",
+"0000000000000000"
+],
+[
+"5",
+"0000000000000000"
+],
+[
+"6",
+"0000000000000000"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 404,
+"setup": "",
+"sql": "CREATE TABLE d3 (id INT, v VECTOR(2) NOT NULL, VECTOR INDEX (v))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 405,
+"setup": "",
+"sql": "ALTER TABLE d3 PARTITION BY HASH(id) PARTITIONS 2",
+"rows": null,
+"error": [
+1506,
+"Partitioned tables do not support VECTOR"
+],
+"warnings": [
+[
+"Error",
+1506,
+"Partitioned tables do not support VECTOR"
+]
+]
+},
+{
+"id": 406,
+"setup": "",
+"sql": "CREATE TABLE d4 (id INT, v VECTOR(2) NOT NULL) PARTITION BY HASH(id) PARTITIONS 2",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 407,
+"setup": "",
+"sql": "ALTER TABLE d4 ADD VECTOR INDEX (v)",
+"rows": null,
+"error": [
+1506,
+"Partitioned tables do not support VECTOR"
+],
+"warnings": [
+[
+"Error",
+1506,
+"Partitioned tables do not support VECTOR"
+]
+]
+},
+{
+"id": 408,
+"setup": "",
+"sql": "CREATE VECTOR INDEX iv ON d4 (v)",
+"rows": null,
+"error": [
+1506,
+"Partitioned tables do not support VECTOR"
+],
+"warnings": [
+[
+"Error",
+1506,
+"Partitioned tables do not support VECTOR"
+]
+]
+},
+{
+"id": 409,
+"setup": "",
+"sql": "SHOW CREATE TABLE d4",
+"rows": [
+[
+"d4",
+"CREATE TABLE `d4` (\\n  `id` int(11) DEFAULT NULL,\\n  `v` vector(2) NOT NULL\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci\\n PARTITION BY HASH (`id`)\\nPARTITIONS 2"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 410,
+"setup": "",
+"sql": "CREATE TABLE g1 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) DISTANCE=cosine IGNORED)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 411,
+"setup": "",
+"sql": "INSERT INTO g1 VALUES (1, VEC_FromText('[1,1]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 412,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM g1",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 413,
+"setup": "",
+"sql": "CREATE TABLE G2 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v) DISTANCE=cosine)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 414,
+"setup": "",
+"sql": "CREATE TABLE g2 (id INT PRIMARY KEY, v VECTOR(2) NOT NULL, VECTOR INDEX (v))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 415,
+"setup": "",
+"sql": "INSERT INTO G2 VALUES (1, VEC_FromText('[1,1]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 416,
+"setup": "",
+"sql": "INSERT INTO g2 VALUES (1, VEC_FromText('[1,1]'))",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 417,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM G2",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 418,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM g2",
+"rows": [
+[
+"1"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 419,
+"setup": "",
+"sql": "CREATE VIEW vg AS SELECT id, v AS w FROM G2",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 420,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(w, VEC_FromText('[1,0]')) FROM vg",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 421,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(x.w, VEC_FromText('[1,0]')) FROM (SELECT w FROM vg) x",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 422,
+"setup": "",
+"sql": "SELECT VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM (SELECT v FROM G2) x",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 423,
+"setup": "",
+"sql": "WITH c AS (SELECT v FROM G2) SELECT VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM c",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 424,
+"setup": "",
+"sql": "WITH RECURSIVE r(n, v) AS (SELECT 1, v FROM G2 UNION ALL SELECT n + 1, v FROM r WHERE n < 2) SELECT n, VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM r",
+"rows": null,
+"error": [
+4206,
+"Cannot determine distance type for VEC_DISTANCE, index is not found"
+],
+"warnings": [
+[
+"Error",
+4206,
+"Cannot determine distance type for VEC_DISTANCE, index is not found"
+]
+]
+},
+{
+"id": 425,
+"setup": "",
+"sql": "SELECT (SELECT VEC_DISTANCE(v, VEC_FromText('[1,0]')) FROM G2 WHERE G2.id = g2.id) FROM g2",
+"rows": [
+[
+"0.29289321881345254"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 426,
+"setup": "",
+"sql": "SELECT id FROM g2 WHERE id IN (SELECT id FROM G2 WHERE VEC_DISTANCE(v, VEC_FromText('[1,0]')) < 0.5)",
+"rows": [
+[
+"1"
+]
+],
+"error": null,
+"warnings": []
+},
+{
+"id": 427,
+"setup": "",
+"sql": "UPDATE g2 SET id = id WHERE VEC_DISTANCE(v, VEC_FromText('[1,0]')) > 0.5",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 428,
+"setup": "",
+"sql": "CREATE TABLE e1 (id INT PRIMARY KEY, v VECTOR(2), e ENUM('a','b'), s SET('x','y'), b BIT(8), y YEAR, j JSON)",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 429,
+"setup": "",
+"sql": "INSERT INTO e1 (id, e, s, b, y, j) VALUES (1, 'a', 'x', 1, 2020, '[1]')",
+"rows": [],
+"error": null,
+"warnings": []
+},
+{
+"id": 430,
+"setup": "",
+"sql": "INSERT INTO e1 (id, v) SELECT 2, e FROM e1 WHERE id = 1",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'a' for column `vecdiff`.`e1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'a' for column `vecdiff`.`e1`.`v` at row 1"
+]
+]
+},
+{
+"id": 431,
+"setup": "",
+"sql": "INSERT INTO e1 (id, v) SELECT 3, s FROM e1 WHERE id = 1",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: 'x' for column `vecdiff`.`e1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: 'x' for column `vecdiff`.`e1`.`v` at row 1"
+]
+]
+},
+{
+"id": 432,
+"setup": "",
+"sql": "INSERT INTO e1 (id, v) SELECT 4, b FROM e1 WHERE id = 1",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'bit' as 'vector' in assignment of `vecdiff`.`e1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'bit' as 'vector' in assignment of `vecdiff`.`e1`.`v`"
+]
+]
+},
+{
+"id": 433,
+"setup": "",
+"sql": "INSERT INTO e1 (id, v) SELECT 5, y FROM e1 WHERE id = 1",
+"rows": null,
+"error": [
+4078,
+"Cannot cast 'year' as 'vector' in assignment of `vecdiff`.`e1`.`v`"
+],
+"warnings": [
+[
+"Error",
+4078,
+"Cannot cast 'year' as 'vector' in assignment of `vecdiff`.`e1`.`v`"
+]
+]
+},
+{
+"id": 434,
+"setup": "",
+"sql": "INSERT INTO e1 (id, v) SELECT 6, j FROM e1 WHERE id = 1",
+"rows": null,
+"error": [
+1292,
+"Incorrect vector value: '[1]' for column `vecdiff`.`e1`.`v` at row 1"
+],
+"warnings": [
+[
+"Error",
+1292,
+"Incorrect vector value: '[1]' for column `vecdiff`.`e1`.`v` at row 1"
+]
+]
+}
+]
+}

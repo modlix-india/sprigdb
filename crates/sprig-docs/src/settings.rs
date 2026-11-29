@@ -48,6 +48,31 @@ pub static PACK_PATH: Setting<Cow<'static, str>> = Setting {
 };
 sprig_settings::register!(PACK_PATH);
 
+/// `docs.pack_mismatch`.
+pub static PACK_MISMATCH: Setting<Cow<'static, str>> = Setting {
+    key: "docs.pack_mismatch",
+    default: Cow::Borrowed("auto"),
+    scopes: Scopes::PROCESS,
+    hard: HardBounds::one_of(&["auto", "refuse", "serve"]),
+    apply: Apply::Live,
+    operator_only: true,
+    owner: OWNER,
+    doc: "What a node does with a docs pack whose SHA-256 isn't the one compiled into its binary (docs/pack.sha256 at build time): refuse (docs search answers from elsewhere or 39989), serve (with the docs.pack.unverified warning and sprig_docs_pack_verified 0), or auto: refuse in a release build, serve in a debug build",
+};
+sprig_settings::register!(PACK_MISMATCH);
+
+/// Whether a node refuses a pack that isn't the one its binary was built
+/// for: `docs.pack_mismatch`'s value, `auto` deciding by the build
+/// (`release`: an optimised build without debug assertions).
+#[must_use]
+pub fn refuses_mismatch(value: &str, release: bool) -> bool {
+    match value.trim() {
+        "refuse" => true,
+        "serve" => false,
+        _ => release,
+    }
+}
+
 /// `docs.search_limit`.
 pub static SEARCH_LIMIT: Setting<u64> = Setting {
     key: "docs.search_limit",
@@ -114,4 +139,18 @@ pub const DEFAULT_MODEL_DIR: &str = "models/bge-small-en-v1.5";
 pub fn next_to_binary(name: &str) -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mismatched_pack_is_refused_in_release_builds_by_default() {
+        assert_eq!(PACK_MISMATCH.default, "auto");
+        assert!(refuses_mismatch("auto", true));
+        assert!(!refuses_mismatch("auto", false));
+        assert!(refuses_mismatch("refuse", false));
+        assert!(!refuses_mismatch("serve", true));
+    }
 }

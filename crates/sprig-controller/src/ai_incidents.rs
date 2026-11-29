@@ -241,6 +241,28 @@ impl IncidentEnv for ControllerEnv {
                 });
             }
         }
+        // The storage engine's nodes by state and its units by voters: the
+        // same registry `sprigctl node list` and `sprigctl unit balance`
+        // read. A store error leaves them out rather than fail the brief.
+        if let Ok(nodes) = sprig_catalog::units::nodes(&*self.dc_store).await {
+            for n in &nodes {
+                *t.nodes.entry(n.state.clone()).or_default() += 1;
+                names.add(NameKind::Host, &n.gateway_id);
+                names.add(NameKind::Address, &n.addr);
+                if !n.raft_addr.is_empty() {
+                    names.add(NameKind::Address, &n.raft_addr);
+                }
+                if !n.failure_domain.is_empty() {
+                    names.add(NameKind::Host, &n.failure_domain);
+                }
+            }
+        }
+        if let Ok(units) = sprig_catalog::units::list(&*self.dc_store).await {
+            for d in &units {
+                let voters = u32::try_from(d.voters.len()).unwrap_or(u32::MAX);
+                *t.units.entry(voters).or_default() += 1;
+            }
+        }
         t.gateways = self.ids("gateways/", "gateway_id", &mut names).await?;
         t.workers = self.ids("workers/", "worker_id", &mut names).await?;
         self.ids(intake::PREFIX, "process", &mut names).await?;

@@ -74,6 +74,9 @@ const BORN: &[u8] = b"born";
 const SPLIT_CMD: &[u8] = b"split-cmd";
 /// How long a proposal waits on a fenced span before it gives up.
 const FENCE_WAIT: Duration = Duration::from_secs(10);
+/// The longest a cutover keeps its fence closed while commits across units
+/// prepared on the source finish.
+const FENCE_HOLD: Duration = Duration::from_secs(2);
 
 /// The unit of shard `shard` of `tenant`: `None` for the shards that stay
 /// in the tenant's unit, and for tenants or shards too large to number.
@@ -730,6 +733,9 @@ struct Gate {
 struct GateState {
     inflight: usize,
     fenced: bool,
+    /// When the fence closed: a fence held this long with no cutover on its
+    /// way (its job runner gone) no longer holds writes back.
+    fenced_at: Option<Instant>,
 }
 
 /// What a proposal holds while it is queued (counted in its source's gate).
@@ -1306,6 +1312,24 @@ impl Shards {
                 if s.spec.job != *job || s.phase != Phase::Building {
                     return Ok(Vec::new());
                 }
+                // A commit across units still prepared here would write the
+                // span after it retired: the cutover waits (the job proposes
+                // it again), every replica deciding alike from its store.
+                let pr = KeyRange::prefix(&keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE));
+                let mut it = store.iter(Cf::Data, IterOpts::range(&pr));
+                it.seek(&pr.start);
+                let prepared = it.valid();
+                it.status()?.expect_ready()?;
+                drop(it);
+                if prepared {
+                    tracing::info!(
+                        unit = unit.0,
+                        job = *job,
+                        "shards: a cutover waits for a commit across units prepared on its source"
+                    );
+                    self.unfence(unit);
+                    return Ok(Vec::new());
+                }
                 let mut st = (*s).clone();
                 st.phase = Phase::Retired;
                 st.cut_ts = max_ts;
@@ -1419,7 +1443,10 @@ impl Shards {
 
     fn unfence(&self, unit: UnitId) {
         if let Some(g) = self.gate(unit) {
-            lock(&g.st).fenced = false;
+            let mut st = lock(&g.st);
+            st.fenced = false;
+            st.fenced_at = None;
+            drop(st);
             g.cv.notify_all();
         }
     }
@@ -1448,9 +1475,14 @@ impl Shards {
         if states.is_empty() || command_of(unit, payload).is_some() {
             return Ok(Admitted(None));
         }
+        // A commit across units that prepared here before the fence closed
+        // finishes, whatever the fence: the cutover waits for it.
+        if finishes_prepare(unit, payload) {
+            return Ok(Admitted(None));
+        }
         let mut building = false;
         for s in &states {
-            if !writes_span(s, payload) {
+            if !writes_span(s, unit, payload) {
                 continue;
             }
             if s.phase == Phase::Retired {
@@ -1465,6 +1497,11 @@ impl Shards {
             return Ok(Admitted(None));
         };
         let mut st = lock(&g.st);
+        if st.fenced && st.fenced_at.is_some_and(|t| t.elapsed() > FENCE_HOLD * 3) {
+            // Nobody carried this cutover through: writes go on.
+            st.fenced = false;
+            st.fenced_at = None;
+        }
         if st.fenced {
             return Err(SprigError::new(
                 SprigCode::ShardMoved,
@@ -1522,6 +1559,7 @@ impl Shards {
         &self,
         unit: UnitId,
         job: u64,
+        prepared: &dyn Fn() -> bool,
         propose: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let s = self.building(unit).ok_or_else(|| not_building(unit))?;
@@ -1531,6 +1569,9 @@ impl Shards {
         let g = self.gate(unit).ok_or_else(|| not_building(unit))?;
         let mut st = lock(&g.st);
         st.fenced = true;
+        if st.fenced_at.is_none() {
+            st.fenced_at = Some(Instant::now());
+        }
         let deadline = Instant::now() + FENCE_WAIT;
         while st.inflight > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1547,9 +1588,36 @@ impl Shards {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
         }
+        // Commits across units prepared on the source finish first (their
+        // finishing entries pass the fence; new ones are refused).
+        let hold = st.fenced_at.map_or(Instant::now(), |t| t + FENCE_HOLD);
+        while prepared() {
+            if self.no_wait.load(Ordering::Acquire) {
+                // A stepped engine: the fence stays closed, the job tries
+                // again on its next pass.
+                return Err(SprigError::new(
+                    SprigCode::ShardBusy,
+                    "a commit across units is still prepared on the shard",
+                ));
+            }
+            if Instant::now() >= hold {
+                st.fenced = false;
+                st.fenced_at = None;
+                g.cv.notify_all();
+                return Err(SprigError::new(
+                    SprigCode::ShardBusy,
+                    "commits across units on the shard kept it from cutting over; it is tried again",
+                ));
+            }
+            st =
+                g.cv.wait_timeout(st, Duration::from_millis(2))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+        }
         let r = propose();
         if r.is_err() {
             st.fenced = false;
+            st.fenced_at = None;
             g.cv.notify_all();
         }
         r
@@ -1648,7 +1716,14 @@ impl crate::Engine {
         init_index: u64,
         durability: crate::Durability,
     ) -> Result<crate::log::Ticket> {
-        self.shards().fenced_propose(unit, job, || {
+        let store = Arc::clone(self.store());
+        let prepared = move || {
+            let pr = KeyRange::prefix(&keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE));
+            let mut it = store.iter(Cf::Data, IterOpts::range(&pr));
+            it.seek(&pr.start);
+            it.valid()
+        };
+        self.shards().fenced_propose(unit, job, &prepared, || {
             // Every write into the span was given its timestamp before the
             // fence closed: a timestamp from the clock now is above them all.
             let cmd = SplitCmd::Cutover {
@@ -1803,12 +1878,37 @@ fn moved(s: &SourceState) -> SprigError {
 }
 
 /// Whether a payload writes into `s`'s span.
-fn writes_span(s: &SourceState, payload: &[u8]) -> bool {
+/// Whether a payload finishes a commit across units on `unit` (it deletes
+/// one of the unit's prepare records): it may write the span while a
+/// cutover waits for exactly that.
+fn finishes_prepare(unit: UnitId, payload: &[u8]) -> bool {
     let mut b = StoreBatch::new();
     if crate::log::payload::decode_into(payload, &mut b).is_err() {
         return false;
     }
+    let tp = keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE);
+    b.ops()
+        .iter()
+        .any(|o| matches!(o, BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(&tp)))
+}
+
+/// Whether a payload of `unit` writes into `s`'s span: directly, or by a
+/// prepare record (a commit across units) whose writes land there when it
+/// finishes.
+fn writes_span(s: &SourceState, unit: UnitId, payload: &[u8]) -> bool {
+    let mut b = StoreBatch::new();
+    if crate::log::payload::decode_into(payload, &mut b).is_err() {
+        return false;
+    }
+    let tp = keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE);
     b.ops().iter().any(|o| match o {
+        BatchOp::Put {
+            cf: Cf::Data,
+            key,
+            value,
+        } if key.starts_with(&tp) => crate::txn::prepared_write_keys(value)
+            .iter()
+            .any(|k| s.spec.in_span(s.shard, k)),
         BatchOp::Put {
             cf: Cf::Data, key, ..
         }

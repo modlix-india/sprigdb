@@ -7,8 +7,8 @@
 //! stops answering for that long for a stuck process, aborted the gateway.
 //! One client must never be able to do that.
 //!
-//! So a request at least `gateway.large_statement_bytes` long (1 MiB) runs
-//! on a blocking thread: [`run`] calls `tokio::task::block_in_place`,
+//! So a request at least `gateway.large_statement_bytes` long (128 KiB)
+//! runs on a blocking thread: [`run`] calls `tokio::task::block_in_place`,
 //! which hands the worker's queue to another thread, and drives the
 //! request's future to its end on the session's own thread. Everything the
 //! request does (its CPU work, its backend I/O, `KILL QUERY` and the client
@@ -47,7 +47,11 @@ use tokio::sync::Semaphore;
 /// `gateway.large_statement_bytes`.
 pub static LARGE_STATEMENT_BYTES: Setting<u64> = Setting {
     key: "gateway.large_statement_bytes",
-    default: 1_048_576,
+    // 128 KiB: a bulk load's multi-row INSERT (sysbench's prepare sends
+    // about 512 KiB each) runs on a blocking thread from its first poll.
+    // At 1 MiB those statements held runtime workers 1-4 s per poll under
+    // a memory cap, long enough to stall the node's other work.
+    default: 131_072,
     scopes: Scopes::PROCESS,
     hard: HardBounds::range(16_384, 1 << 30),
     apply: Apply::NewSessions,
@@ -73,7 +77,7 @@ pub fn is_large(size: usize, threshold: usize) -> bool {
 }
 
 /// The threshold the last [`run`] was given, for [`cpu`].
-static THRESHOLD: AtomicUsize = AtomicUsize::new(1_048_576);
+static THRESHOLD: AtomicUsize = AtomicUsize::new(131_072);
 
 fn multi_thread() -> bool {
     Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread)
@@ -703,6 +707,55 @@ mod tests {
             }
         });
         assert!(late.is_empty(), "simple requests waited {late:?}");
+    }
+
+    /// SE620: a bulk load's multi-row INSERT (sysbench's prepare: about
+    /// 512 KiB per statement; 300 KiB here) at the default threshold runs
+    /// on a blocking thread from its first poll. Two such statements, each
+    /// one 800 ms poll that doesn't yield, on a two-worker runtime leave a
+    /// ticker free. At the old 1 MiB default they went through the stall
+    /// guard, which only sheds after a first poll: both workers were held
+    /// for the whole 800 ms (OCI M5, 28 Nov: polls of 1-4 s under a 4 GiB
+    /// cap, then the permit loop fenced the node).
+    #[test]
+    fn bulk_insert_sized_requests_leave_the_workers_free() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let threshold = usize::try_from(LARGE_STATEMENT_BYTES.default).unwrap();
+        rt.block_on(async move {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let s2 = Arc::clone(&stop);
+            let ticker = tokio::spawn(async move {
+                let mut worst = Duration::ZERO;
+                let mut last = Instant::now();
+                while !s2.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    worst = worst.max(last.elapsed());
+                    last = Instant::now();
+                }
+                worst
+            });
+            let bulk: Vec<_> = (0..2)
+                .map(|_| {
+                    tokio::spawn(run(300 * 1024, threshold, async {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        spin(Duration::from_millis(800));
+                    }))
+                })
+                .collect();
+            for b in bulk {
+                b.await.unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            let worst = ticker.await.unwrap();
+            assert!(
+                worst < Duration::from_millis(300),
+                "ticker stalled {worst:?}"
+            );
+        });
     }
 
     struct Victim(std::sync::atomic::AtomicBool);

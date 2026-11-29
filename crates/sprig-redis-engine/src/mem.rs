@@ -39,6 +39,22 @@ pub struct MemUnit {
     /// Commits still to refuse as retryable, as an engine refuses a
     /// transaction whose unit's leadership changed (tests of retries).
     fail_commits: Arc<AtomicUsize>,
+    /// The next commit stops here before its writes apply (tests of what
+    /// others see meanwhile).
+    pause: Pause,
+}
+
+/// A commit held before its writes apply: it tells `reached`, then waits
+/// for `go`.
+type Pause = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+
+/// The two ends of [`MemUnit::pause_next_commit`].
+#[derive(Debug)]
+pub struct CommitPause {
+    /// Receives once the commit has stopped, before its writes apply.
+    pub reached: std::sync::mpsc::Receiver<()>,
+    /// Lets it go on.
+    pub go: std::sync::mpsc::Sender<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,6 +76,17 @@ impl MemUnit {
     /// Makes the next `n` commits fail as retryable, changing nothing.
     pub fn fail_next_commits(&self, n: usize) {
         self.fail_commits.store(n, Ordering::Release);
+    }
+
+    /// Stops the next commit before its writes apply, until
+    /// [`CommitPause::go`] is sent. The commit blocks its thread: use a
+    /// runtime with more than one worker.
+    #[must_use]
+    pub fn pause_next_commit(&self) -> CommitPause {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *lock(&self.pause) = Some((reached_tx, go_rx));
+        CommitPause { reached, go }
     }
 
     /// Takes the notes committed so far: (tenant, note).
@@ -88,6 +115,7 @@ pub struct MemBatch {
     notes: Vec<(u64, Vec<u8>)>,
     committed_notes: Notes,
     fail_commits: Arc<AtomicUsize>,
+    pause: Pause,
 }
 
 impl Unit for MemUnit {
@@ -107,6 +135,7 @@ impl Unit for MemUnit {
             notes: Vec::new(),
             committed_notes: Arc::clone(&self.notes),
             fail_commits: Arc::clone(&self.fail_commits),
+            pause: Arc::clone(&self.pause),
         })
     }
 
@@ -225,6 +254,11 @@ impl Batch for MemBatch {
             return Err(StoreError::retry(
                 "the data's leader changed (a test's refused commit)",
             ));
+        }
+        let pause = lock(&self.pause).take();
+        if let Some((reached, go)) = pause {
+            let _ = reached.send(());
+            let _ = go.recv();
         }
         lock(&self.committed_notes).append(&mut self.notes);
         let writes = std::mem::take(&mut self.writes);

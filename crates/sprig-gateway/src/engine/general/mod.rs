@@ -729,6 +729,27 @@ impl Engine {
                 crate::engine::fulltext::StmtSearch::new(m, tables)
             })
         };
+        // `ORDER BY VEC_DISTANCE_*(c, q) LIMIT k` over the tables' vector
+        // indexes.
+        let vectors = if dry {
+            None
+        } else {
+            crate::engine::vector::manager().and_then(|m| {
+                let tables = g
+                    .tables
+                    .iter()
+                    .zip(&spaces)
+                    .map(|(t, sp)| crate::engine::vector::StmtTable {
+                        schema: t.plan.schema.clone(),
+                        name: t.plan.name.clone(),
+                        tenant: t.tenant.unwrap_or(a.tenant),
+                        def: Arc::clone(&t.def),
+                        sp: sp.clone(),
+                    })
+                    .collect();
+                crate::engine::vector::StmtVectors::new(m, tables)
+            })
+        };
         let bounds: Vec<Bound> = g
             .tables
             .iter()
@@ -765,6 +786,9 @@ impl Engine {
         let mut session = a.seed.now();
         if let Some(f) = fulltext {
             session.info.fulltext = Some(f as Arc<dyn sprig_exec::FullText>);
+        }
+        if let Some(v) = vectors {
+            session.info.vectors = Some(v as Arc<dyn sprig_exec::VectorIndexes>);
         }
         let run = || -> std::result::Result<Rows, SqlError> {
             let mut planner = Planner::new(&catalog, storage.shared(), &session);

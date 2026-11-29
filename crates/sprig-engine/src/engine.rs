@@ -1092,7 +1092,23 @@ impl Engine {
             return Ok(0);
         }
         let store = &self.inner.store;
-        // Per unit, the lowest floor any observer holds on it.
+        let caps = self.log_caps();
+        let flush = || store.flush_all();
+        let mut n = self
+            .inner
+            .log
+            .checkpoint_capped(&flush, &|u| caps.get(&u).copied())?;
+        if let Some(r) = self.inner.router.replicated_log() {
+            n += r.checkpoint(&flush, &|u| caps.get(&u).copied())?;
+        }
+        self.inner.checkpoints.fetch_add(1, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    /// Per unit, the lowest log floor any observer holds on it: the
+    /// highest index a trim of the unit's log may reach.
+    #[must_use]
+    pub fn log_caps(&self) -> std::collections::HashMap<UnitId, u64> {
         let mut caps: std::collections::HashMap<UnitId, u64> = std::collections::HashMap::new();
         for ((u, _), f) in self
             .inner
@@ -1104,16 +1120,7 @@ impl Engine {
             let c = caps.entry(*u).or_insert(*f);
             *c = (*c).min(*f);
         }
-        let flush = || store.flush_all();
-        let mut n = self
-            .inner
-            .log
-            .checkpoint_capped(&flush, &|u| caps.get(&u).copied())?;
-        if let Some(r) = self.inner.router.replicated_log() {
-            n += r.checkpoint(&flush, &|u| caps.get(&u).copied())?;
-        }
-        self.inner.checkpoints.fetch_add(1, Ordering::Relaxed);
-        Ok(n)
+        caps
     }
 
     /// An observer's log floor on the node unit ([`crate::observe`]), if
@@ -1675,7 +1682,15 @@ fn spawn_checkpointer(engine: &Engine) -> Result<JoinHandle<()>> {
                         .router
                         .replicated_log()
                         .map_or(0, |r| r.applied().iter().map(|(_, a)| *a).sum::<u64>());
-                let bytes = stats.bytes;
+                // Bytes written to the local log and appended to the
+                // replicated units' logs: a bulk load of a few large
+                // entries trims long before it reaches the entry count.
+                let bytes = stats.bytes
+                    + engine
+                        .inner
+                        .router
+                        .replicated_log()
+                        .map_or(0, |r| r.bytes_appended());
                 let due = applied.saturating_sub(last_applied) >= every
                     || (every_bytes > 0 && bytes.saturating_sub(last_bytes) >= every_bytes)
                     || (applied > last_applied && last_time.elapsed() >= interval);

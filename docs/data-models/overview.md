@@ -7,34 +7,34 @@ sidebar:
 
 # Data models
 
-SprigDB holds tables, documents, key-value data, vectors, search indexes, graphs, geospatial data, analytic models, event streams and queues in one store, for one tenant, under one set of logins and privileges. This page shows which protocol reaches which model, and helps you choose a model for a job.
+SprigDB holds tables, documents, key-value data, vectors, full-text indexes, graphs, geospatial data, analytic models, event streams and queues in one store, for one tenant, under one set of logins and privileges. This page shows which protocol reaches which model, and helps you choose a model for a job.
 
 ## One store for every model
 
-Every model is rows in MariaDB. SprigDB doesn't run a separate document store, cache or message broker beside it:
+Every model is stored in SprigDB's own storage engine, in the tenant's range of keys. SprigDB doesn't run a separate document store, cache or message broker beside it:
 
-| Model | What MariaDB holds |
+| Model | What the engine holds |
 |---|---|
-| [Tables](../sql/overview.md) | Your tables, as you created them |
-| [Documents](documents.md) | One table per collection: `_id`, the document as `doc` (JSON), and `_types`, which keeps the BSON types JSON can't express |
-| [Key-value](key-value.md) | One key table per namespace, plus element tables for hashes, lists, sets and sorted sets |
-| [Vectors](vectors.md) | `VECTOR(n)` columns with MariaDB's HNSW `VECTOR INDEX`; standalone vector indexes are tables too |
-| [Full-text search](search.md) | The source rows stay in MariaDB; the search index is kept outside it and can always be rebuilt from it |
-| [Graphs](graphs.md) | Node and relationship tables, or a mapping over your existing tables |
-| [Geospatial](geospatial.md) | MariaDB geometry columns and `SPATIAL` indexes, GeoJSON inside documents, or sorted sets for Redis GEO |
-| [Analytics](analytics.md) | Nothing extra: a model describes your existing tables, and queries run on them |
-| [Event streams](streams.md) | An outbox and a partitioned log per stream |
-| [Queues](queues.md) | Messages, queue state, an outbox and dead letters |
+| [Tables](../sql/overview.md) | Your tables, as you created them: rows, indexes, and `FULLTEXT` indexes kept as each commit applies |
+| [Documents](documents.md) | Each document as BSON under its `_id`, with its index entries |
+| [Key-value](key-value.md) | Each Redis database's keys, with their elements and expiry entries |
+| [Vectors](vectors.md) | Vectors as binary strings of 32-bit floats, and embedded columns; distances are exact scans (no vector index yet) |
+| [Full-text search](search.md) | `FULLTEXT` keys of tables |
+| [Graphs](graphs.md) | Nodes and relationships, or a mapping over your existing tables |
+| [Geospatial](geospatial.md) | Redis GEO data as sorted sets; geometry columns (no spatial functions or index yet) |
+| [Analytics](analytics.md) | Nothing extra: a model describes your existing tables, and queries run on them as SQL |
+| [Event streams](streams.md) | A partitioned log per stream, in segment files beside the engine |
+| [Queues](queues.md) | Messages and queue state |
 | [Sinks](sinks.md) | Connections, sink definitions, progress and dead letters in the tenant's catalog |
-| [Logic](logic.md) | Routines compiled into MariaDB, or source kept in the catalog for the gateway's engine |
+| [Logic](logic.md) | Source and versions in the catalog, run by the engine tier |
 | [Data inheritance](inheritance.md) | Each tenant's own rows, plus merged views of what it inherits |
 
 What follows from this:
 
-- **One copy, one backup, one failover.** Every model is replicated, backed up and failed over with the rest of the tenant's data. See [How SprigDB works](../concepts/overview.md).
-- **Models share shards.** Collections, key-value namespaces and tables belong to [table groups](../concepts/shards-and-table-groups.md) like any table. Objects in one group with the same distribution key live on the same shard, so they join and commit together inside one MariaDB server.
-- **Models share privileges.** MongoDB commands, Redis commands and REST calls run as SQL statements through the caller's own session, so the same grants decide what a user can do from every protocol. [Row-level security](../security/row-level-security.md) policies on a collection or namespace apply to its MongoDB, Redis and REST reads as well as to SQL.
-- **Models meet in one statement.** SQL can join tables with collections, key-value data, search results, graph patterns and stream records. See [Cross-model queries](cross-model-queries.md).
+- **One copy, one failover.** Every model is replicated and failed over with the rest of the tenant's data. See [How SprigDB works](../concepts/overview.md).
+- **Models commit together.** A tenant's tables, collections, Redis databases, streams and queues are in one placement unit, so one transaction can write several of them and they commit together.
+- **Models share privileges.** The same grants decide what a user can do from every protocol. [Row-level security](../security/row-level-security.md) policies on a collection apply to its MongoDB reads as well as to SQL.
+- **Models meet in one statement.** SQL can read tables, collections, Redis databases, streams and queues in one statement, at one snapshot. See [Cross-model queries](cross-model-queries.md).
 
 ## Which protocol reaches which model
 
@@ -44,12 +44,12 @@ Each protocol has its own listener. MySQL (3306), MariaDB (3307) and HTTP (8080,
 |---|---|---|---|---|---|---|---|
 | Tables | Read and write | No | No | Through a mapped graph | Change topics | Change exchanges | `sql:execute`, `sql:query` |
 | Documents | Read (JSON functions) | Read and write | No | No | No | No | MongoDB commands with `"language": "mongo"` |
-| Key-value | Read (key tables and views) | No | Read and write (Redis databases) | No | No | No | `KeyValue` API (namespaces) |
-| Vectors | `VECTOR` columns, `VEC_DISTANCE_*` | `$vectorSearch` | No | No | No | No | `Vectors` API |
-| Full-text search | `MATCH ... AGAINST`, `sprig_search()` | `$text`, `$search`, `$searchMeta` | `FT.*` commands, on hashes | No | No | No | `Search.Query` |
+| Key-value | Read (the Redis databases' read-only tables) | No | Read and write (Redis databases) | No | No | No | `KeyValue` API (namespaces) |
+| Vectors | `VEC_DISTANCE_*` over binary strings, embedded columns | No (`$vectorSearch` not on the engine yet) | No | No | No | No | No |
+| Full-text search | `MATCH ... AGAINST` | No (not on the engine yet) | No (not on the engine yet) | No | No | No | No |
 | Graphs | `CREATE GRAPH`, `GRAPH_TABLE` | No | No | Cypher | No | No | `"language": "cypher"` or `"gql"` |
-| Geospatial | Spatial types and functions | `2dsphere`, `$near`, `$geoWithin`, `$geoIntersects`, `$geoNear` | `GEO*` commands | No | No | No | `KeyValue.GeoSearch` |
-| Analytics | Analytic reads across shards | No | No | No | No | No | `Analytics` API |
+| Geospatial | Geometry columns (no spatial functions yet) | No (`2dsphere` not on the engine yet) | `GEO*` commands | No | No | No | No |
+| Analytics | Analytic queries over your tables | No | No | No | No | No | `Analytics` API |
 | Event streams | `CREATE STREAM`, publish with `INSERT`, read with `SELECT` | No | No | No | Produce and consume | No | Through `sql:execute`; `Streams.ListGroups` |
 | Queues | `sprig.mq_*` calls | No | No | No | No | Publish and consume | Through `sql:execute`; `Mq.GetTopology` |
 | Sinks | `CREATE CONNECTION`, `CREATE SINK` | No | No | No | No | No | Tests and dead letters |
@@ -75,14 +75,14 @@ Start with the protocol your application or library already speaks: SprigDB acce
 
 | You need to | Use | Why |
 |---|---|---|
-| Keep records with a fixed shape, with constraints and joins | [Tables](../sql/overview.md) | MariaDB's full SQL, foreign keys and transactions |
+| Keep records with a fixed shape, with constraints and joins | [Tables](../sql/overview.md) | MySQL's and MariaDB's SQL, foreign keys and transactions |
 | Keep records whose shape varies, from MongoDB drivers | [Documents](documents.md) | Fields can differ per document; queries, aggregation and indexes on any field |
 | Read and write values by key, fast, with expiry | [Key-value](key-value.md) | One primary-key lookup per command; Redis data types and TTLs |
 | Find items similar to a vector (semantic search, recommendations) | [Vectors](vectors.md) | HNSW indexes, with filters and exact re-ranking |
 | Find text by words, ranked by relevance, with facets and highlights | [Full-text search](search.md) | Analyzers, scoring and facets that SQL `LIKE` can't give |
 | Follow relationships of any depth (friends of friends, supply chains) | [Graphs](graphs.md) | Cypher patterns and variable-length paths |
 | Find things near a place, or inside an area | [Geospatial](geospatial.md) | Spatial indexes and distance on a sphere |
-| Report totals by region and month across many shards | [Analytics](analytics.md) | Facts, dimensions and measures, with subtotals, computed exactly across shards |
+| Report totals by region and month | [Analytics](analytics.md) | Facts, dimensions and measures, with subtotals |
 | Record events that many readers replay at their own pace | [Event streams](streams.md) | A Kafka-compatible log with partitions, offsets and retention |
 | Hand each piece of work to exactly one worker | [Queues](queues.md) | Exchanges, acknowledgements, retries and dead letters |
 | Send every change or event to another system | [Sinks](sinks.md) | Webhooks, Kafka, S3 and databases, with retries and no code to run |

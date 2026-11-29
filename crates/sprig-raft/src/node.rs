@@ -33,7 +33,7 @@ use sprig_engine::log::Durability;
 use crate::config::RaftConfig;
 use crate::error::RaftError;
 use crate::lease::Lease;
-use crate::logstore::{GroupWrite, LogStore, SnapshotWrite, WriteBatch};
+use crate::logstore::{GroupWrite, LogStore, RecoveredGroup, SnapshotWrite, WriteBatch};
 use crate::slot::Slot;
 use crate::sm::{StateMachine, StateMachineFactory};
 use crate::storage::GroupStorage;
@@ -189,6 +189,8 @@ struct Counters {
     snapshots_built: AtomicU64,
     snapshot_bytes_sent: AtomicU64,
     snapshot_bytes_received: AtomicU64,
+    /// Payload bytes of entries appended to groups' logs.
+    appended_bytes: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -284,6 +286,10 @@ struct Group {
     applied: u64,
     applied_term: u64,
     applied_conf: ConfState,
+    /// The index `applied_conf` holds from: the last membership change
+    /// applied, or the snapshot point. The log may be trimmed at any
+    /// applied index from here on with `applied_conf` as its membership.
+    conf_index: u64,
     pending: VecDeque<Pending>,
     /// `ReadIndex` requests waiting for the leader to confirm, by context.
     reads: BTreeMap<u64, ReadReq>,
@@ -304,6 +310,13 @@ struct Group {
     /// The snapshot (file id, index) already restored off the driver, whose
     /// message was just stepped: its ready installs it without restoring.
     prerestored: Option<(u64, u64)>,
+}
+
+/// [`Node::prepare_group`]'s answer.
+struct Prepared {
+    sm: Box<dyn StateMachine>,
+    skip_until: u64,
+    trim: Option<Snapshot>,
 }
 
 impl Group {
@@ -483,6 +496,11 @@ struct Collected {
     removed: bool,
 }
 
+/// The payload bytes of `entries`.
+fn payload_bytes(entries: &[Entry]) -> u64 {
+    entries.iter().map(|e| e.data.len() as u64).sum()
+}
+
 fn is_conf(e: &Entry) -> bool {
     matches!(
         e.get_entry_type(),
@@ -589,62 +607,216 @@ impl Node {
             dropping: Mutex::new(BTreeSet::new()),
         });
         let node = Node { inner };
-        for rg in node.inner.store.recover()? {
+        // Each group's state machine is created while the log is read, so
+        // a durable one's group holds in memory only what its store lacks:
+        // the log below the store's applied index (and the observers' cap)
+        // is trimmed at open, as the next checkpoint would.
+        let store = Arc::clone(&node.inner.store);
+        let mut prepared: BTreeMap<GroupId, Prepared> = BTreeMap::new();
+        let recovered =
+            store.recover_from(&mut |rg: &RecoveredGroup| -> Result<u64, RaftError> {
+                let p = node.prepare_group(rg)?;
+                let from = p.trim.as_ref().map_or(0, |t| t.get_metadata().index + 1);
+                prepared.insert(rg.group, p);
+                Ok(from)
+            })?;
+        for rg in recovered {
             if let Some(t) = rg.tombstone {
                 lock(&node.inner.tombstones).insert(rg.group, t);
                 continue;
             }
-            let mut sm = node.inner.machines.create(rg.group);
-            let meta = rg.snapshot.get_metadata().clone();
-            let skip_until = if sm.durable() {
-                let applied = sm.applied_index();
-                // A snapshot installed just before a crash: its record is
-                // durable, but the state machine may not have made the
-                // restore durable. The record still holds the data (a
-                // checkpoint's record has none, and comes only after the
-                // state machine made everything up to it durable). A
-                // snapshot restored from a file was made durable before its
-                // record was written; the store's index can be below the
-                // snapshot's only by entries without data.
-                if applied < meta.index && crate::snapfile::parse_token(&rg.snapshot.data).is_some()
-                {
-                    meta.index
-                } else if applied < meta.index
-                    && !rg.snapshot.data.is_empty()
-                    && (meta.index, meta.term) != (INIT_INDEX, INIT_TERM)
-                {
-                    // (The group's creation record holds the empty state
-                    // the group started from: a store that lost its
-                    // unflushed applies since replays them from the log,
-                    // and restoring that record would only hand the
-                    // state's other parts, the stream log's, an empty
-                    // unit in place of what they kept.)
-                    sm.restore(meta.index, &rg.snapshot.data)?;
-                    meta.index
-                } else {
-                    applied
-                }
-            } else {
-                if meta.index > 0 {
-                    sm.restore(meta.index, &rg.snapshot.data)?;
-                }
-                0
+            let Some(p) = prepared.remove(&rg.group) else {
+                return Err(RaftError::Storage(format!(
+                    "group {}: recovered without being prepared",
+                    rg.group
+                )));
             };
-            let storage = GroupStorage::recovered(rg.hard_state, &rg.snapshot, rg.entries);
+            let snapshot = p.trim.as_ref().unwrap_or(&rg.snapshot);
+            let meta = snapshot.get_metadata().clone();
+            let storage = GroupStorage::recovered(rg.hard_state, snapshot, rg.entries);
             node.insert_group(
                 rg.group,
                 storage,
-                sm,
-                skip_until,
+                p.sm,
+                p.skip_until,
                 meta.index,
                 meta.term,
                 meta.get_conf_state().clone(),
             )?;
+            if let Some(snap) = p.trim {
+                lock(&node.inner.inbox).writes.push(GroupWrite {
+                    group: rg.group,
+                    snapshot: Some(SnapshotWrite::Checkpoint(snap)),
+                    ..GroupWrite::default()
+                });
+            }
         }
         // Recovered groups may have committed entries to apply again.
         let ids: Vec<GroupId> = node.read_groups().keys().copied().collect();
         lock(&node.inner.inbox).dirty.extend(ids);
         Ok(node)
+    }
+
+    /// At open, for one recovered group: its state machine, the index up
+    /// to which its entries were applied before the restart, and for a
+    /// durable state machine whose store holds more than the log's
+    /// snapshot point, the checkpoint record the log is trimmed to.
+    fn prepare_group(&self, rg: &RecoveredGroup) -> Result<Prepared, RaftError> {
+        let mut sm = self.inner.machines.create(rg.group);
+        let meta = rg.snapshot.get_metadata();
+        if !sm.durable() {
+            if meta.index > 0 {
+                sm.restore(meta.index, &rg.snapshot.data)?;
+            }
+            return Ok(Prepared {
+                sm,
+                skip_until: 0,
+                trim: None,
+            });
+        }
+        let applied = sm.applied_index();
+        // A snapshot installed just before a crash: its record is
+        // durable, but the state machine may not have made the
+        // restore durable. The record still holds the data (a
+        // checkpoint's record has none, and comes only after the
+        // state machine made everything up to it durable). A
+        // snapshot restored from a file was made durable before its
+        // record was written; the store's index can be below the
+        // snapshot's only by entries without data.
+        let skip_until =
+            if applied < meta.index && crate::snapfile::parse_token(&rg.snapshot.data).is_some() {
+                meta.index
+            } else if applied < meta.index
+                && !rg.snapshot.data.is_empty()
+                && (meta.index, meta.term) != (INIT_INDEX, INIT_TERM)
+            {
+                // (The group's creation record holds the empty state
+                // the group started from: a store that lost its
+                // unflushed applies since replays them from the log,
+                // and restoring that record would only hand the
+                // state's other parts, the stream log's, an empty
+                // unit in place of what they kept.)
+                sm.restore(meta.index, &rg.snapshot.data)?;
+                meta.index
+            } else {
+                applied
+            };
+        // The store holds everything up to `skip_until`; raft-rs may not
+        // start above its commit index, nor the trim pass an observer's
+        // floor.
+        let mut point = skip_until.min(rg.hard_state.commit);
+        if let Some(c) = self
+            .inner
+            .cfg
+            .recovery_cap
+            .as_ref()
+            .and_then(|c| c.of(rg.group))
+        {
+            point = point.min(c);
+        }
+        let trim = if point > meta.index {
+            self.trim_record(rg, point)?
+        } else {
+            None
+        };
+        Ok(Prepared {
+            sm,
+            skip_until,
+            trim,
+        })
+    }
+
+    /// The checkpoint record of `rg`'s log at `point` (above its snapshot
+    /// point): the entry's term and the membership after the changes up to
+    /// it, read a bounded batch at a time. `None` when the log doesn't hold
+    /// the entry, or the membership there no longer has this node (its
+    /// removal is replayed instead).
+    fn trim_record(&self, rg: &RecoveredGroup, point: u64) -> Result<Option<Snapshot>, RaftError> {
+        let meta = rg.snapshot.get_metadata();
+        // The last `retain_log_bytes` up to `point` stay: a replica that
+        // stopped a little behind this one catches up from them if this
+        // one leads next. `base` is the entry just below them.
+        let mut window: VecDeque<(u64, u64, usize)> = VecDeque::new();
+        let retain = usize::try_from(self.inner.cfg.retain_log_bytes).unwrap_or(usize::MAX);
+        let mut held = 0usize;
+        let mut base: Option<(u64, u64)> = None;
+        let mut changes: Vec<Entry> = Vec::new();
+        let mut visit = |e: &Entry| -> Result<(), RaftError> {
+            if e.index > point {
+                return Ok(());
+            }
+            window.push_back((e.index, e.term, e.data.len()));
+            held += e.data.len();
+            while held > retain && window.len() > 1 {
+                if let Some((i, t, len)) = window.pop_front() {
+                    held -= len;
+                    base = Some((i, t));
+                }
+            }
+            if is_conf(e) {
+                changes.push(e.clone());
+            }
+            Ok(())
+        };
+        if rg.entries.is_empty() {
+            self.inner
+                .store
+                .scan(rg.group, meta.index + 1, point + 1, &mut visit)?;
+        } else {
+            for e in rg
+                .entries
+                .iter()
+                .filter(|e| e.index > meta.index && e.index <= point)
+            {
+                visit(e)?;
+            }
+        }
+        // The whole log up to `point` fits in the tail: nothing to trim.
+        let Some((point, term)) = base else {
+            return Ok(None);
+        };
+        changes.retain(|e| e.index <= point);
+        let cs = self.conf_after(meta.get_conf_state(), &changes)?;
+        if !cs.voters.is_empty() && !in_conf(&cs, self.inner.id) {
+            return Ok(None);
+        }
+        let mut snap = Snapshot::default();
+        let mut m = SnapshotMetadata::default();
+        m.index = point;
+        m.term = term;
+        m.set_conf_state(cs);
+        snap.set_metadata(m);
+        Ok(Some(snap))
+    }
+
+    /// The membership `start` becomes after the changes `changes` (as the
+    /// apply step would apply them: one that fails leaves it as it was).
+    fn conf_after(&self, start: &ConfState, changes: &[Entry]) -> Result<ConfState, RaftError> {
+        if changes.is_empty() {
+            return Ok(start.clone());
+        }
+        let store = raft::storage::MemStorage::new_with_conf_state(start.clone());
+        let cfg = raft::Config {
+            id: self.inner.id,
+            ..raft::Config::default()
+        };
+        let mut raw = RawNode::new(&cfg, store, &self.inner.logger)?;
+        let mut cs = start.clone();
+        for e in changes {
+            let next = if e.get_entry_type() == EntryType::EntryConfChange {
+                ConfChange::parse_from_bytes(&e.data)
+                    .map_err(|x| RaftError::Raft(x.to_string()))
+                    .and_then(|cc| raw.apply_conf_change(&cc).map_err(RaftError::from))
+            } else {
+                ConfChangeV2::parse_from_bytes(&e.data)
+                    .map_err(|x| RaftError::Raft(x.to_string()))
+                    .and_then(|cc| raw.apply_conf_change(&cc).map_err(RaftError::from))
+            };
+            if let Ok(n) = next {
+                cs = n;
+            }
+        }
+        Ok(cs)
     }
 
     fn read_groups(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<GroupId, Arc<Cell>>> {
@@ -670,6 +842,7 @@ impl Node {
             applied,
             max_size_per_msg: c.max_size_per_msg,
             max_inflight_msgs: c.max_inflight_msgs,
+            max_committed_size_per_ready: c.max_apply_bytes.max(1),
             check_quorum: true,
             pre_vote: true,
             read_only_option: ReadOnlyOption::Safe,
@@ -717,6 +890,7 @@ impl Node {
                 applied,
                 applied_term,
                 applied_conf,
+                conf_index: applied,
                 pending: VecDeque::new(),
                 reads: BTreeMap::new(),
                 waiting: Vec::new(),
@@ -1369,22 +1543,60 @@ impl Node {
     }
 
     /// For a durable state machine whose store has made everything up to
-    /// `up_to` durable: trims the group's log up to there (only when that
-    /// is still its applied index, so the recorded configuration is right).
-    /// Returns whether it trimmed.
+    /// `up_to` durable: trims the group's log up to there. `up_to` may be
+    /// below the applied index (entries went on applying while the store
+    /// was flushed), as long as no membership change was applied above it,
+    /// so the recorded configuration is right; otherwise a later
+    /// checkpoint trims. Returns whether it trimmed.
     #[must_use]
     pub fn compact_durable(&self, group: GroupId, up_to: u64) -> bool {
         let Some(cell) = self.cell(group) else {
             return false;
         };
         let mut g = lock(&cell.g);
-        if !g.sm.durable() || g.applied != up_to || up_to <= g.raw.store().snapshot_index() {
+        let mut up_to = up_to;
+        // A leader keeps the entries a lagging replica still needs (one
+        // that was stopped a moment, or missed the last few), as long as
+        // they come to at most `retain_log_bytes`: past that the
+        // replica gets a snapshot. Trimming them sent a replica that missed
+        // a single entry the whole unit as a snapshot (OCI: 28.9 GB, built
+        // for 7 minutes while sessions ran).
+        if g.raw.raft.state == StateRole::Leader {
+            let me = self.inner.id;
+            let lowest = g
+                .raw
+                .raft
+                .prs()
+                .iter()
+                .filter(|(id, _)| **id != me)
+                .map(|(_, p)| p.matched)
+                .min();
+            if let Some(low) = lowest
+                && low < up_to
+                && g.raw.store().bytes_between(low, up_to) <= self.inner.cfg.retain_log_bytes
+            {
+                up_to = low;
+            }
+        }
+        if !g.sm.durable()
+            || up_to > g.applied
+            || up_to < g.conf_index
+            || up_to <= g.raw.store().snapshot_index()
+        {
             return false;
         }
+        let term = if up_to == g.applied {
+            g.applied_term
+        } else {
+            match g.raw.store().term_at(up_to) {
+                Some(t) => t,
+                None => return false,
+            }
+        };
         let mut snap = Snapshot::default();
         let mut meta = SnapshotMetadata::default();
-        meta.index = g.applied;
-        meta.term = g.applied_term;
+        meta.index = up_to;
+        meta.term = term;
         meta.set_conf_state(g.applied_conf.clone());
         snap.set_metadata(meta);
         g.raw.mut_store().trim(&snap);
@@ -1467,6 +1679,13 @@ impl Node {
             snapshot_bytes_sent: ld(&c.snapshot_bytes_sent),
             snapshot_bytes_received: ld(&c.snapshot_bytes_received),
         }
+    }
+
+    /// Payload bytes of entries appended to this node's group logs since
+    /// it opened (a running total: checkpoints by bytes compare two).
+    #[must_use]
+    pub fn appended_bytes(&self) -> u64 {
+        self.inner.counters.appended_bytes.load(Ordering::Relaxed)
     }
 
     /// Bytes of log entries and cached snapshots held in memory.
@@ -2637,6 +2856,7 @@ impl Node {
             g.applied = meta.index;
             g.applied_term = meta.term;
             g.applied_conf = meta.get_conf_state().clone();
+            g.conf_index = meta.index;
             g.skip_until = 0;
             self.note_peers(&g.applied_conf);
             // The log was replaced: whatever this replica proposed may or
@@ -2649,6 +2869,7 @@ impl Node {
         let entries = rd.take_entries();
         if let Some(first) = entries.first().map(|e| e.index) {
             g.raw.mut_store().append(&entries);
+            bump(&self.inner.counters.appended_bytes, payload_bytes(&entries));
             // Proposals another leader's entries replaced never commit.
             let mut lost = None;
             for p in &g.pending {
@@ -3370,6 +3591,7 @@ impl Node {
                         removed = (!cs.voters.is_empty() && !in_conf(&cs, self.inner.id))
                             .then_some(e.index);
                         g.applied_conf = cs;
+                        g.conf_index = e.index;
                         // The next lease is judged on the new members.
                         g.unpublish_lease();
                     }

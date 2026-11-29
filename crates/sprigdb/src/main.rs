@@ -110,7 +110,37 @@ fn docs_settings() -> ExitCode {
     }
 }
 
+/// The embedding model's thread pools (rayon's, and candle's element-wise
+/// steps), read from these variables when the model first runs.
+const MODEL_THREAD_VARS: [&str; 2] = ["RAYON_NUM_THREADS", "CANDLE_NUM_THREADS"];
+
+/// Bounds the embedding model's threads to half the cores unless the
+/// operator set the variable (AI83): measured on 8 cores, half kept the
+/// embedding speed with a third less CPU and left point reads at their idle
+/// latency. Returns each variable, its value and whether it was defaulted.
+fn default_model_threads() -> Vec<(&'static str, String, bool)> {
+    let half = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+    MODEL_THREAD_VARS
+        .into_iter()
+        .map(|k| match std::env::var(k) {
+            Ok(v) if !v.trim().is_empty() => (k, v, false),
+            _ => {
+                let v = half.to_string();
+                // SAFETY: called first thing in `main`, before the tokio
+                // runtime, tracing or any other thread exists, so nothing
+                // reads or writes the environment at the same time.
+                #[allow(unsafe_code)]
+                unsafe {
+                    std::env::set_var(k, &v);
+                }
+                (k, v, true)
+            }
+        })
+        .collect()
+}
+
 fn main() -> ExitCode {
+    let model_threads = default_model_threads();
     let cli = Cli::parse();
     let Some(role) = cli.role.role() else {
         return docs_settings();
@@ -125,6 +155,9 @@ fn main() -> ExitCode {
     if let Err(e) = telemetry::init_tracing(&config.telemetry) {
         eprintln!("sprigdb {role}: {e}");
         return ExitCode::FAILURE;
+    }
+    for (var, value, defaulted) in &model_threads {
+        tracing::info!(%role, var, value = %value, defaulted, "embedding model threads");
     }
     let runtime = match build_runtime(config.runtime(role).worker_threads) {
         Ok(rt) => rt,

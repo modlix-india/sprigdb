@@ -800,9 +800,11 @@ impl Agent {
                 Err(e) => fail(&e.message, false),
             };
         }
-        match tokio::time::timeout(TOOL_TIMEOUT, host.call(&spec, input)).await {
-            Ok(Ok(out)) => {
-                let g = gate.tool_result(&spec, &out);
+        // The host decides sharing per call, by every database the call
+        // reads; the conversation's value is the ceiling.
+        match tokio::time::timeout(TOOL_TIMEOUT, host.call_sharing(&spec, input)).await {
+            Ok(Ok((out, shared))) => {
+                let g = gate.tool_result_sharing(&spec, &out, shared);
                 if g.reduced {
                     crate::metrics::egress_reduced(role);
                 }

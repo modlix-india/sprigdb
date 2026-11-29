@@ -209,11 +209,33 @@ impl<U: Unit> Uids<U> {
 /// while it still holds its keys, one counter per key it locks (keys share
 /// 65,536 counters by hash, so an unrelated write can make an `EXEC` fail,
 /// rarely, as a retry would). A flush bumps every key at once.
+///
+/// Each counter also counts the batches between their bump and the end of
+/// their commit (the low [`IN_FLIGHT_BITS`] bits). A `WATCH` that reads a
+/// counter with a write in flight gets [`BUSY`], which no `EXEC` accepts:
+/// the write's value may not be readable yet, so the client's `GET` after
+/// the `WATCH` may still see the old one (SE640). Bumping after the commit
+/// instead would leave the other window: the engine releases a batch's
+/// locks at its commit, so an `EXEC` could check the counter before the
+/// bump lands.
 pub struct Versions {
     slots: Box<[AtomicU64]>,
     flushes: AtomicU64,
     hasher: RandomState,
 }
+
+/// The low bits of a [`Versions`] counter: batches between their bump and
+/// the end of their commit.
+const IN_FLIGHT_BITS: u32 = 20;
+const IN_FLIGHT: u64 = (1 << IN_FLIGHT_BITS) - 1;
+/// One write: the version part goes up by one, the in-flight part too.
+const ONE_WRITE: u64 = (1 << IN_FLIGHT_BITS) + 1;
+/// The token of a key read while a write to it was in flight: never equal
+/// to a counter's token, so the `EXEC` that checks it fails.
+const BUSY: u64 = u64::MAX;
+/// How many times a `WATCH` lets a write in flight finish before it settles
+/// for [`BUSY`].
+const WATCH_SETTLE: usize = 64;
 
 impl std::fmt::Debug for Versions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -232,26 +254,61 @@ impl Versions {
         })
     }
 
-    fn slot(&self, meta: &[u8]) -> &AtomicU64 {
-        let i = usize::try_from(self.hasher.hash_one(meta) % self.slots.len() as u64).unwrap_or(0);
-        &self.slots[i]
+    fn slot_index(&self, meta: &[u8]) -> usize {
+        usize::try_from(self.hasher.hash_one(meta) % self.slots.len() as u64).unwrap_or(0)
     }
 
-    /// What `EXEC` compares for the key with metadata entry `meta`.
+    /// What `EXEC` compares for the key with metadata entry `meta`:
+    /// [`BUSY`] while a write to it (or a flush) is between its bump and
+    /// the end of its commit.
     fn token(&self, meta: &[u8]) -> u64 {
-        self.slot(meta)
-            .load(Ordering::Acquire)
-            .wrapping_add(self.flushes.load(Ordering::Acquire))
+        let s = self.slots[self.slot_index(meta)].load(Ordering::Acquire);
+        let f = self.flushes.load(Ordering::Acquire);
+        if s & IN_FLIGHT != 0 || f & IN_FLIGHT != 0 {
+            return BUSY;
+        }
+        (s >> IN_FLIGHT_BITS).wrapping_add(f >> IN_FLIGHT_BITS)
     }
 
-    fn bump(&self, metas: &[Bytes]) {
-        for m in metas {
-            self.slot(m).fetch_add(1, Ordering::AcqRel);
+    /// Whether a key watched with `watched` is unchanged now.
+    fn holds(&self, meta: &[u8], watched: u64) -> bool {
+        watched != BUSY && self.token(meta) == watched
+    }
+
+    /// Bumps the counters of `metas` (and every key's, for a flush) and
+    /// marks the writes in flight until the guard drops, which the batch
+    /// does once its commit returned (or failed).
+    fn writing(&self, metas: &[Bytes], flush: bool) -> Writing<'_> {
+        let slots: Vec<usize> = metas.iter().map(|m| self.slot_index(m)).collect();
+        for &i in &slots {
+            self.slots[i].fetch_add(ONE_WRITE, Ordering::AcqRel);
+        }
+        if flush {
+            self.flushes.fetch_add(ONE_WRITE, Ordering::AcqRel);
+        }
+        Writing {
+            v: self,
+            slots,
+            flush,
         }
     }
+}
 
-    fn flushed(&self) {
-        self.flushes.fetch_add(1, Ordering::AcqRel);
+/// Writes in flight (see [`Versions::writing`]).
+struct Writing<'a> {
+    v: &'a Versions,
+    slots: Vec<usize>,
+    flush: bool,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        for &i in &self.slots {
+            self.v.slots[i].fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.flush {
+            self.v.flushes.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -560,8 +617,7 @@ impl<U: Unit> EngineDb<U> {
             let Some(space) = self.all.get(w.db as usize) else {
                 return Ok(None);
             };
-            if self.versions.token(&space.meta(&w.key)) != w.token
-                || w.exp.is_some_and(|e| e <= now)
+            if !self.versions.holds(&space.meta(&w.key), w.token) || w.exp.is_some_and(|e| e <= now)
             {
                 return Ok(None);
             }
@@ -612,12 +668,14 @@ impl<U: Unit> EngineDb<U> {
         let mut touched = std::mem::take(&mut cx.touched);
         touched.sort_unstable();
         touched.dedup();
-        self.versions.bump(&touched);
-        if names.iter().any(|n| n.starts_with("flush")) {
-            self.versions.flushed();
-        }
+        // In flight from the bump until the commit returned: the writes
+        // are readable then (SE640).
+        let writing = self
+            .versions
+            .writing(&touched, names.iter().any(|n| n.starts_with("flush")));
         crate::notify::add_note(&mut b, self.space.tenant, &events)?;
         let ticket = b.commit()?;
+        drop(writing);
         self.waiters.wake(&touched);
         self.direct(misses);
         Ok(Some((replies, ticket)))
@@ -700,7 +758,15 @@ impl<U: Unit> EngineDb<U> {
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
             let meta = self.space.meta(k);
-            let token = self.versions.token(&meta);
+            // A write in flight: let it finish, else the EXEC fails.
+            let mut token = self.versions.token(&meta);
+            for _ in 0..WATCH_SETTLE {
+                if token != BUSY {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                token = self.versions.token(&meta);
+            }
             let exp = b
                 .as_mut()
                 .and_then(|b| b.get(&meta).ok().flatten())
@@ -1127,6 +1193,53 @@ mod retry_tests {
         s.split(' ')
             .map(|a| Bytes::copy_from_slice(a.as_bytes()))
             .collect()
+    }
+
+    /// A `WATCH` and a `GET` made while another client's write to the key
+    /// is between its version bump and the end of its commit: the `GET`
+    /// may read the old value, so the `EXEC` that follows must fail; one
+    /// made after the commit passes (SE640: `watched_counter_loses_nothing`
+    /// lost an update this way).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_watch_during_another_commit_fails_its_exec() {
+        let unit = Arc::new(MemUnit::new());
+        let d = db(&unit);
+        let set1 = cmd("SET ctr 1");
+        d.run_batch(&[&set1[..]]).await;
+        let pause = unit.pause_next_commit();
+        let writer = {
+            let d = Arc::clone(&d);
+            tokio::spawn(async move {
+                let set2 = cmd("SET ctr 2");
+                d.exec_watched(&[&set2[..]], &[], false).await
+            })
+        };
+        let reached = pause.reached;
+        tokio::task::spawn_blocking(move || reached.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // The writer has bumped and holds its commit: watch, then read.
+        let watched = d.watch_keys(&[Bytes::from_static(b"ctr")]).await;
+        let get = cmd("GET ctr");
+        let seen = d.run_batch(&[&get[..]]).await;
+        assert_eq!(seen, vec![Frame::Bulk(Bytes::from_static(b"1"))]);
+        pause.go.send(()).unwrap();
+        assert!(writer.await.unwrap().is_some());
+        // INCR as the client would: 1 + 1 over a value that is 2 now.
+        let set = cmd("SET ctr 2");
+        assert_eq!(d.exec_watched(&[&set[..]], &watched, false).await, None);
+        // Watched after the commit: the EXEC runs.
+        let watched = d.watch_keys(&[Bytes::from_static(b"ctr")]).await;
+        let set3 = cmd("SET ctr 3");
+        assert_eq!(
+            d.exec_watched(&[&set3[..]], &watched, false).await,
+            Some(vec![Frame::ok()])
+        );
+        assert_eq!(
+            d.run_batch(&[&get[..]]).await,
+            vec![Frame::Bulk(Bytes::from_static(b"3"))]
+        );
     }
 
     /// A one-key round whose commit is refused as retryable (a leader

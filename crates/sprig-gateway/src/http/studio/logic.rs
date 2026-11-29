@@ -83,13 +83,10 @@ pub fn access_of(lines: &[String], db: &str) -> Access {
         let privs = &rest[..on_at];
         let on = &l["GRANT ".len() + on_at + 4..];
         let target = on.split(" TO ").next().unwrap_or("").trim();
-        let target_db = target
-            .split_once('.')
-            .map_or(target, |(d, _)| d)
-            .trim_matches('`')
-            .replace("``", "`")
-            .to_lowercase();
-        let applies = target_db == "*" || target_db == db;
+        let applies = match super::grants::target(target).0 {
+            None => true,
+            Some(d) => d.to_lowercase() == db,
+        };
         if !applies {
             continue;
         }

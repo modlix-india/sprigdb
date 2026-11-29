@@ -1635,12 +1635,39 @@ impl Generated {
     /// counts and notes. It holds no generated value.
     #[must_use]
     pub fn summary(&self, t: &GenTable, statements: usize, bytes: usize) -> Value {
+        self.summary_sharing(t, statements, bytes, true)
+    }
+
+    /// [`Self::summary`] for a call whose database doesn't share data
+    /// (`values_shared` false): a unique integer column's sequence is
+    /// described without its start, which is the table's largest value
+    /// plus one ("a sequence after the current maximum"), as
+    /// `column_stats` withholds the maximum.
+    #[must_use]
+    pub fn summary_sharing(
+        &self,
+        t: &GenTable,
+        statements: usize,
+        bytes: usize,
+        values_shared: bool,
+    ) -> Value {
+        let how = |c: &str, how: &str| -> String {
+            let from_data = t
+                .columns
+                .iter()
+                .any(|x| x.name == c && x.max_existing.is_some());
+            if !values_shared && from_data && how.starts_with("a sequence from ") {
+                "a sequence after the current maximum".to_owned()
+            } else {
+                how.to_owned()
+            }
+        };
         json!({
             "table": format!("{}.{}", t.db, t.table),
             "rows": self.rows.len(),
             "statements": statements,
             "bytes": bytes,
-            "columns": self.plan.iter().map(|(c, how)| json!({"column": c, "values": how})).collect::<Vec<_>>(),
+            "columns": self.plan.iter().map(|(c, h)| json!({"column": c, "values": how(c, h)})).collect::<Vec<_>>(),
             "skipped": self.skipped.iter().map(|(c, why)| json!({"column": c, "why": why})).collect::<Vec<_>>(),
             "checks_applied": self.checks_used.len(),
             "checks_not_understood": self.checks_unknown.len(),

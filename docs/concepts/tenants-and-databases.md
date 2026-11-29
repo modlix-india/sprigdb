@@ -16,9 +16,9 @@ A **tenant** is one customer, team or application: whoever owns a set of databas
 Each tenant has:
 
 - a **name**, such as `acme`, which users type in their login;
-- a numeric **id**, such as `42`, which appears in the physical MariaDB names (`t42_…`) and is never reused, even after the tenant is deleted;
-- a **catalog**, the MariaDB schema `t<id>_sprig`, which holds its databases, objects, settings, users and grants;
-- a **home data centre**, where its catalog lives (see [Clusters and data centres](clusters-and-data-centres.md));
+- a numeric **id**, such as `42`, which is the first part of every key of the tenant's data and is never reused, even after the tenant is deleted;
+- a **catalog**: records in the tenant's own data, which hold its databases, objects, settings, users and grants;
+- a **home data centre**, whose control plane holds its directory entry and the descriptor of its data's unit (see [Clusters and data centres](clusters-and-data-centres.md));
 - a **state**, described in [Tenant states](#tenant-states).
 
 ### Tenant names
@@ -58,11 +58,11 @@ The tree is at most `tenant.max_depth` levels deep (default 64, with the root at
 Tenants are created by an operator with [`sprigctl`](../tools/sprigctl.md), through the Admin API. There is no SQL statement that creates, lists, switches or drops a tenant.
 
 ```sh
-# A root tenant; the controller picks the least busy active cluster
+# A root tenant
 sprigctl tenant create acme
 
-# A child tenant, with its catalog on a chosen cluster
-sprigctl tenant create acme-eu --under acme --cluster dc-a-c1
+# A child tenant
+sprigctl tenant create acme-eu --under acme
 
 sprigctl tenant list
 sprigctl tenant show acme
@@ -71,8 +71,8 @@ sprigctl tenant show acme
 `sprigctl tenant create` returns once the tenant is `active`. Behind it, the controller of the home data centre:
 
 1. allocates the id and records the tenant in the directory, in state `creating`;
-2. picks a cluster for the catalog: the one you named with `--cluster`, or else the active cluster in the data centre that holds the fewest catalogs;
-3. creates the catalog schema `t<id>_sprig` and its tables;
+2. with engine placement on, places the tenant's unit on three ready nodes, before anything is written to it;
+3. writes the tenant's catalog records;
 4. copies the ancestors' settings into the new catalog;
 5. marks the tenant `active`.
 
@@ -86,7 +86,7 @@ A user created this way holds `ALL PRIVILEGES` and `SPRIG_TENANT_ADMIN` on `*.*`
 
 If creation hasn't finished after `catalog.bootstrap_timeout_minutes` (default 30), the tenant becomes `failed`, and an operator can delete it.
 
-Operators can limit the ids a deployment hands out with the global settings `tenant.id_min` and `tenant.id_max`, so that several deployments sharing MariaDB servers never use the same id. When the range is used up, creation fails with 39080.
+Operators can limit the ids a deployment hands out with the global settings `tenant.id_min` and `tenant.id_max`, so that several deployments never use the same id. When the range is used up, creation fails with 39080.
 
 ### Tenant states
 
@@ -100,7 +100,7 @@ Operators can limit the ids a deployment hands out with the global settings `ten
 | `deleting` | Deleted; cleanup is running | Refused |
 | `failed` | Creation gave up after `catalog.bootstrap_timeout_minutes` | Refused |
 
-`sprigctl tenant show` prints the state, the tenant's ancestry, its catalog cluster and its catalog versions.
+`sprigctl tenant show` prints the tenant's id, state, ancestry and catalog versions. (`--cluster` on `tenant create`, and the catalog cluster that `tenant show` prints, belong to the earlier MariaDB layout; a data centre with no MariaDB cluster shows `engine-only`.)
 
 ## Logins
 
@@ -170,30 +170,9 @@ SHOW DATABASES;
 
 ### What a database is underneath
 
-A logical database is not one MariaDB schema. Its objects are grouped into table groups, each table group is cut into shards, and each shard is one MariaDB schema on one cluster:
+A database is a set of objects in SprigDB's storage engine: tables, views, collections, Redis databases, graphs, streams and queues. Every key of an object starts with the tenant's id, then the shard, then the object's number, so the names you give are the only names there are. Errors, `SHOW CREATE TABLE`, `information_schema` and `SHOW GRANTS` all show them.
 
-```text
-tenant acme (id 42)
-├── t42_sprig              the catalog
-└── database shop (id 1)
-    ├── t42_d1_g3_s0       table group 3, shard 0
-    ├── t42_d1_g3_s1       table group 3, shard 1
-    └── t42_d1             tables that aren't sharded
-```
-
-The physical names follow one pattern:
-
-| Physical name | What it is |
-|---|---|
-| `t<tenant>_sprig` | The tenant's catalog |
-| `t<tenant>_d<db>_g<group>_s<shard>` | One shard of one table group of a database |
-| `t<tenant>_d<db>` | The database's tables that aren't sharded (every table, until the first split) |
-| `t<tenant>_u<user>` | The MariaDB account of one SprigDB user |
-| `t<tenant>_r<role>` | The MariaDB role of one SprigDB role |
-
-SprigDB rewrites schema names in both directions, so you never see a physical name: errors, `SHOW CREATE TABLE`, `information_schema` and `SHOW GRANTS` all use your logical names. Table, column and index names are never changed. A new database starts with one shard per table group; see [Shards and table groups](shards-and-table-groups.md) for how it grows.
-
-`DROP DATABASE` removes all of it: the database's own schemas and every shard of its table groups, on whichever clusters they are, and the groups themselves. See [Dropping a database](shards-and-table-groups.md#dropping-a-database).
+`DROP DATABASE` removes the database and every object in it.
 
 ### Reserved names
 
@@ -210,28 +189,24 @@ Reserved prefixes match in any letter case.
 
 ### The catalog
 
-Each tenant's catalog `t<id>_sprig` records:
+Each tenant's catalog records:
 
 - its databases and every object in them: tables, views, collections, key-value namespaces, search indexes and the rest;
 - its settings at tenant, database and object scope, plus read-only copies of its ancestors' tenant-scope settings;
 - its users, password verifiers, roles and grants;
-- its workload statistics, which feed automatic indexing and the sharding advisor.
+- its workload statistics, which feed automatic indexing.
 
 Every gateway keeps a cached snapshot of each active tenant's catalog and reloads it when the catalog's version changes. A DDL statement, setting change or account change commits to the catalog first and then reaches every gateway, so the next statement on any gateway sees it.
 
-If the catalog's cluster can't be reached, statements that change the catalog fail with 39070 `ER_SPRIG_CATALOG_UNAVAILABLE`, while queries keep running from the cached snapshot.
+If a gateway can't read the tenant's catalog, statements that change the catalog fail with 39070 `ER_SPRIG_CATALOG_UNAVAILABLE`, while queries keep running from the cached snapshot.
 
 ## Isolation
 
-Isolation between tenants is enforced by MariaDB, not only by the gateway:
+Isolation between tenants comes from where the data is and how every request is checked:
 
-- Each SprigDB user runs its statements as its own MariaDB account, `t<tenant>_u<user>`.
-- The gateway derives that account's MariaDB grants from the user's SprigDB grants, on the tenant's own schemas only.
-- Database DDL (`CREATE DATABASE`, `DROP DATABASE`) runs as a separate provisioning account, so no tenant account ever holds a server-wide privilege.
-
-So even a statement that slipped past the gateway's checks couldn't read another tenant's schema: MariaDB would refuse it.
-
-Per-user backend accounts are set by the `[per_user]` table of the gateway's backends file, which the Compose and VM deployments configure. A gateway configured instead with one backend account per tenant, or one shared by every tenant, isolates only as far as that account's MariaDB grants go; see [Configuration](../operate/configuration.md).
+- A tenant's data is one contiguous range of keys, starting with its id. Requests reach the engine only for the tenant of their login; the Redis path refuses, at the call, any key outside the tenant's range.
+- Every statement is checked against the tenant's own users, roles and grants before it runs.
+- With engine placement on, a node holds only the tenants' units placed on it.
 
 Inside the tenant, SQL works as in MySQL. `GRANT … ON *.*` means "every database of this tenant", never the whole server. `PROCESS` shows only the tenant's own sessions, and `CONNECTION_ADMIN` lets you kill only them. Privileges that make sense only for a whole server, such as `SUPER`, `FILE` or `RELOAD`, are dropped from a `GRANT` with warning 39350 `ER_SPRIG_PRIVILEGE_DROPPED`.
 
@@ -242,8 +217,7 @@ Inside the tenant, SQL works as in MySQL. `GRANT … ON *.*` means "every databa
 - create, change and drop users and roles, and grant any privilege;
 - create and drop databases, and change any object;
 - set and reset settings at tenant, database and object scope, and set bounds and locks for the subtree;
-- see and act on recommendations waiting for approval (see [Approvals](approvals.md));
-- see the sharding advisor's runs, which cover every database.
+- see and act on recommendations waiting for approval (see [Approvals](approvals.md)).
 
 `ALL PRIVILEGES ON *.*` doesn't include `SPRIG_TENANT_ADMIN`; grant it by name:
 
@@ -251,7 +225,7 @@ Inside the tenant, SQL works as in MySQL. `GRANT … ON *.*` means "every databa
 GRANT SPRIG_TENANT_ADMIN ON *.* TO ops;
 ```
 
-A tenant administrator can't create or delete tenants, register clusters, move tenants between data centres, or change settings an operator marked operator-only. Those are operator tasks in `sprigctl`. See [Tenant administration](../security/tenant-administration.md).
+A tenant administrator can't create or delete tenants, manage nodes, or change settings an operator marked operator-only. Those are operator tasks in `sprigctl`. See [Tenant administration](../security/tenant-administration.md).
 
 ## Suspension
 
@@ -266,7 +240,7 @@ A suspended tenant keeps its data, but nobody can use it:
 
 - Logins to the tenant, and to every tenant below it, fail with 39303 `ER_SPRIG_TENANT_SUSPENDED` on every protocol (HTTP answers 403). The error comes only after a correct password, so it doesn't reveal the tenant to someone without credentials.
 - Open sessions of the tenant and its descendants get `ER_SPRIG_SESSION_REVOKED` (39306) at their next statement, while `auth.close_sessions_on_revoke` is on (the default).
-- Its triggers, sinks and scheduled runs wait until it is resumed. Housekeeping goes on, so the data stays as the tenant left it: shard moves, index builds, search copies, key-value expiry and document TTL expiry keep running.
+- Its triggers, sinks and scheduled runs wait until it is resumed. Housekeeping goes on, so the data stays as the tenant left it: index builds, key-value expiry and document TTL expiry keep running.
 - A suspended tenant can't take new child tenants: creating one fails with 39303.
 
 Gateways read the tenant directory with a one-second cache, so a suspension reaches every login within about a second.
@@ -290,13 +264,13 @@ sprigctl tenant export acme-eu --to ./acme-eu-export \
 
 The tenant becomes `deleting`, and no one can log in. Cleanup then runs in the background:
 
-1. The tenant's shard moves and other mover jobs end.
-2. Its databases are dropped.
-3. Its schemas and MariaDB accounts are removed from every cluster in the data centre.
-4. The catalog schema is dropped.
-5. The directory entry and the name are removed. The name can then be used again.
+1. Its databases are dropped.
+2. Its catalog and its keys in the data centre's control plane are removed.
+3. The directory entry and the name are removed. The name can then be used again.
 
 `sprigctl tenant list` shows the tenant until cleanup has finished.
+
+The tenant's backups stay: the backup service takes no more of a tenant whose keys are gone, but keeps the ones it has. What cleanup does to the tenant's unit on the storage-engine nodes (its copies and its change log) hasn't been verified yet.
 
 ## Not supported yet
 

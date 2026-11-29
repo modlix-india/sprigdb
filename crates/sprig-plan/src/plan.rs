@@ -648,6 +648,11 @@ struct Path {
     /// A full-text search's rows: the `FULLTEXT` index's name. The ranges
     /// are the rows' primary keys, best first, in no key order.
     ft: Option<String>,
+    /// A vector index's nearest rows: the index's name. The ranges are the
+    /// rows' primary keys, nearest first, in no key order; the block's own
+    /// sort ranks them by their exact distance. With the key length and the
+    /// rows `EXPLAIN` shows.
+    vec: Option<(String, usize, u64)>,
 }
 
 impl Path {
@@ -829,6 +834,25 @@ fn dedup_exact(outer: &ExprType, inner: &ExprType) -> bool {
     }
 }
 
+/// The first bare `MATCH` among a table's conditions: the one its
+/// full-text path searches ([`Cx::fulltext_path`] takes the same).
+fn first_match<'e>(table: &TableDef, local: &'e [Expr]) -> Option<&'e Expr> {
+    local.iter().find(|c| match c {
+        Expr::Func(name, args) if name == sprig_exec::FtSpec::FUNCTION => {
+            sprig_exec::FtSpec::of_call(args)
+                .is_some_and(|s| s.schema == table.schema && s.table == table.name)
+        }
+        _ => false,
+    })
+}
+
+/// The rows a block's `LIMIT` needs, offset included.
+fn limit_rows_of(block: &Block) -> Option<usize> {
+    block
+        .limit
+        .map(|l| usize::try_from(l.saturating_add(block.offset)).unwrap_or(usize::MAX))
+}
+
 fn sort_cost(rows: f64, top: Option<f64>) -> f64 {
     let n = rows.max(1.0);
     let depth = top.map_or(n, |t| t.min(n)) + 2.0;
@@ -851,14 +875,34 @@ fn pick_path(
     unsorted: &dyn Fn(f64) -> f64,
 ) -> Option<(usize, bool)> {
     let mut best: Option<(usize, Option<bool>, f64)> = None;
-    for (p, path) in info.paths.iter().enumerate() {
-        let served = if path.empty() {
+    let served_of = |path: &Path| {
+        if path.empty() {
             Some(false)
-        } else if path.ft.is_some() {
+        } else if path.ft.is_some() || path.vec.is_some() {
             None
         } else {
             Cx::order_served(table, path.key, path.const_parts(), const_cols, want)
-        };
+        }
+    };
+    let all_served: Vec<Option<bool>> = info.paths.iter().map(served_of).collect();
+    for (p, path) in info.paths.iter().enumerate() {
+        let served = all_served[p];
+        // A whole key read in order is never better than ranges of the
+        // same key read in the same order: they hold a part of its
+        // entries. (With a LIMIT the whole read's estimate assumes the
+        // wanted rows spread evenly over the key, when the ranges say they
+        // start further on.)
+        if path.full
+            && served.is_some()
+            && info.paths.iter().enumerate().any(|(q, other)| {
+                !other.full
+                    && other.ft.is_none()
+                    && other.key == path.key
+                    && all_served[q] == served
+            })
+        {
+            continue;
+        }
         let out = (path.kept.iter().map(|c| info.shares[*c]).product::<f64>() * path.rows).max(1.0);
         let cost = match (served, early) {
             (Some(_), Some(l)) if single => path.cost * (l / out).min(1.0) + SEEK,
@@ -1263,6 +1307,20 @@ impl<'a> Cx<'a> {
         needed: &BTreeSet<usize>,
         possible: &mut Vec<String>,
     ) -> Vec<Path> {
+        self.table_paths_with(base, table, local, needed, possible, None)
+    }
+
+    /// [`Self::table_paths`]; `ft_page`: the full-text search needs to
+    /// give only its first rows (`ORDER BY MATCH ... DESC LIMIT n`).
+    fn table_paths_with(
+        &self,
+        base: usize,
+        table: &Arc<TableDef>,
+        local: &[Expr],
+        needed: &BTreeSet<usize>,
+        possible: &mut Vec<String>,
+        ft_page: Option<usize>,
+    ) -> Vec<Path> {
         let n = self.storage.table_rows(table) as f64;
         let all: Vec<usize> = (0..local.len()).collect();
         let mut paths = vec![Path {
@@ -1275,6 +1333,7 @@ impl<'a> Cx<'a> {
             covering: false,
             kept: all.clone(),
             ft: None,
+            vec: None,
         }];
         let eval = |e: &Expr| self.eval_const(e);
         // Keys of columns, then keys over values inside JSON columns (read
@@ -1329,6 +1388,13 @@ impl<'a> Cx<'a> {
                                         && !set.cut
                                         && part <= set.min_level
                                 });
+                            // So is one over several parts (keyset
+                            // pagination's `k > a OR (k = a AND c > b)`)
+                            // whose tree holds exactly its rows, when no
+                            // range left a deeper part out: the ranges are
+                            // inside the tree.
+                            let exact = exact
+                                || trees[*i].as_ref().is_some_and(|t| t.is_exact() && !set.cut);
                             !exact && !set.is_empty()
                         })
                         .collect();
@@ -1342,6 +1408,7 @@ impl<'a> Cx<'a> {
                         covering,
                         kept,
                         ft: None,
+                        vec: None,
                     });
                 }
                 None if covering => paths.push(Path {
@@ -1354,11 +1421,12 @@ impl<'a> Cx<'a> {
                     covering: true,
                     kept: all.clone(),
                     ft: None,
+                    vec: None,
                 }),
                 None => {}
             }
         }
-        if let Some(p) = self.fulltext_path(table, local, &all, possible) {
+        if let Some(p) = self.fulltext_path(table, local, &all, possible, ft_page) {
             paths.push(p);
         }
         paths
@@ -1374,6 +1442,7 @@ impl<'a> Cx<'a> {
         local: &[Expr],
         all: &[usize],
         possible: &mut Vec<String>,
+        page: Option<usize>,
     ) -> Option<Path> {
         table.primary.as_ref()?;
         let ft = self.session.info.fulltext.clone()?;
@@ -1393,7 +1462,11 @@ impl<'a> Cx<'a> {
                 return None;
             }
             let q = sprig_exec::value_text(&q, &ty, self.session.persona)?;
-            let (index, keys) = ft.hits(&spec, &q).ok()??;
+            let found = match page {
+                Some(n) => ft.top_hits(&spec, &q, n),
+                None => ft.hits(&spec, &q),
+            };
+            let (index, keys) = found.ok()??;
             if !possible.contains(&index) {
                 possible.push(index.clone());
             }
@@ -1408,9 +1481,153 @@ impl<'a> Cx<'a> {
                 covering: false,
                 kept: all.to_vec(),
                 ft: Some(index),
+                vec: None,
             });
         }
         None
+    }
+
+    /// The rows a vector index finds nearest for a block of one stored
+    /// table ordered by `VEC_DISTANCE_EUCLIDEAN(c, q)` or
+    /// `VEC_DISTANCE_COSINE(c, q)` (ascending, `q` a constant) with a
+    /// `LIMIT`: point reads of the rows' primary keys, which the block's own
+    /// sort then ranks by their exact distance. The table's own conditions
+    /// are checked here on each candidate (read through storage, at the
+    /// statement's view), and the list grows ×4 until enough pass; when
+    /// the index can't give enough (or there is none, or the transaction
+    /// changed rows not yet committed), every row is read instead.
+    #[allow(clippy::too_many_lines)] // the shape checks, then the growing list
+    fn vector_path(
+        &self,
+        block: &Block,
+        base: usize,
+        table: &Arc<TableDef>,
+        local: &[Expr],
+        possible: &mut Vec<String>,
+    ) -> Result<Option<Path>> {
+        const MAX_CANDIDATES: usize = 10_000;
+        const DEFAULT_EF: usize = 128;
+        let Some(vs) = self.session.info.vectors.clone() else {
+            return Ok(None);
+        };
+        if block.grouped
+            || block.distinct
+            || !block.semis.is_empty()
+            || !block.applies.is_empty()
+            || !block.windows.is_empty()
+            || table.primary.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(need) = block
+            .limit
+            .and_then(|l| usize::try_from(l.saturating_add(block.offset)).ok())
+            .filter(|n| (1..=MAX_CANDIDATES).contains(n))
+        else {
+            return Ok(None);
+        };
+        let Some((Expr::Func(name, args), false)) = block.order_by.first() else {
+            return Ok(None);
+        };
+        let Some(metric) = sprig_exec::VecMetric::of_function(name) else {
+            return Ok(None);
+        };
+        let [a, b] = args.as_slice() else {
+            return Ok(None);
+        };
+        let ((Expr::Column(c), q) | (q, Expr::Column(c))) = (a, b) else {
+            return Ok(None);
+        };
+        let width = table.columns.len();
+        let Some(col) = c.slot.checked_sub(base).filter(|x| *x < width) else {
+            return Ok(None);
+        };
+        if !exprs::is_const(q) || self.storage.pending_writes() {
+            return Ok(None);
+        }
+        let Some((Value::Bytes(qb) | Value::Str(qb), _)) = self.eval_const(q) else {
+            return Ok(None);
+        };
+        if qb.is_empty() || qb.len() % 4 != 0 {
+            return Ok(None);
+        }
+        let qv: Vec<f32> = qb
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        if qv.iter().any(|x| !x.is_finite()) {
+            return Ok(None);
+        }
+        // The table's own conditions, checked on the candidates.
+        let mut checks = Vec::with_capacity(local.len());
+        for e in local {
+            if exprs::slots(e)
+                .iter()
+                .any(|s| *s < base || *s >= base + width)
+            {
+                return Ok(None);
+            }
+            match compile(e, &self.session) {
+                Ok(c) => checks.push(c),
+                Err(_) => return Ok(None),
+            }
+        }
+        let spec = sprig_exec::VecSpec {
+            schema: table.schema.clone(),
+            table: table.name.clone(),
+            column: table.columns[col].name.clone(),
+            metric,
+        };
+        let mut want = need;
+        loop {
+            let Some(hits) = vs.nearest(&spec, &qv, want, DEFAULT_EF.max(want * 2))? else {
+                return Ok(None);
+            };
+            let keys = if checks.is_empty() {
+                hits.keys
+            } else {
+                let counters = Counters::new();
+                let mut ctx = Ctx::new(&self.session);
+                let mut pass = Vec::with_capacity(need);
+                for k in hits.keys {
+                    let Some(row) = self.storage.get(table, &k, &counters)? else {
+                        continue;
+                    };
+                    let mut full = vec![Value::Null; base];
+                    full.extend(row);
+                    if checks
+                        .iter()
+                        .all(|c| matches!(c.eval_bool(&mut ctx, &full), Ok(true)))
+                    {
+                        pass.push(k);
+                    }
+                }
+                pass
+            };
+            if keys.len() >= need || !hits.more {
+                if !possible.contains(&hits.index) {
+                    possible.push(hits.index.clone());
+                }
+                let rows = keys.len() as f64;
+                let rows_shown = keys.len();
+                return Ok(Some(Path {
+                    key: KeyId::Primary,
+                    ranges: keys.into_iter().map(KeyRange::point).collect(),
+                    full: false,
+                    set: None,
+                    rows,
+                    cost: rows * ROW,
+                    covering: false,
+                    kept: (0..local.len()).collect(),
+                    ft: None,
+                    vec: Some((hits.index, qv.len() * 4 + 2, need.min(rows_shown) as u64)),
+                }));
+            }
+            if want >= MAX_CANDIDATES {
+                return Ok(None);
+            }
+            want = (want * 4).min(MAX_CANDIDATES);
+        }
     }
 
     /// The share of `table`'s rows each condition of `local` keeps: from
@@ -1784,6 +2001,27 @@ impl<'a> Cx<'a> {
             exprs::collect_slots(e, &mut used);
         }
 
+        // `ORDER BY MATCH ... DESC LIMIT n` over one table whose only
+        // condition is that `MATCH`: the search gives just the page's rows
+        // (see the full-text order below, which then always reads them).
+        let ft_page = (n == 1
+            && !block.grouped
+            && !block.distinct
+            && block.windows.is_empty()
+            && block.semis.is_empty()
+            && block.applies.is_empty()
+            && late.is_empty()
+            && self.options.order_by_index)
+            .then_some(())
+            .and(limit_rows_of(&block))
+            .and_then(|rows| match block.order_by.as_slice() {
+                [(e @ Expr::Func(name, _), true)] if name == sprig_exec::FtSpec::FUNCTION => {
+                    Some((e.clone(), rows))
+                }
+                _ => None,
+            });
+        let mut ft_paged = false;
+
         // Each item on its own.
         let mut infos: Vec<RelInfo> = Vec::with_capacity(n);
         for (i, rel) in rels.iter().enumerate() {
@@ -1820,11 +2058,18 @@ impl<'a> Cx<'a> {
                 RelKind::Table(t) => self.local_shares(rel.base, t, &local),
                 _ => local.iter().map(selectivity).collect(),
             };
-            let (paths, table_rows) = match &rel.kind {
-                RelKind::Table(t) => (
-                    self.table_paths(rel.base, t, &local, &needed, &mut possible),
-                    self.storage.table_rows(t) as f64,
-                ),
+            let (mut paths, table_rows) = match &rel.kind {
+                RelKind::Table(t) => {
+                    let page = ft_page
+                        .as_ref()
+                        .filter(|(e, _)| local.len() == 1 && first_match(t, &local) == Some(e))
+                        .map(|(_, rows)| *rows);
+                    ft_paged |= page.is_some();
+                    (
+                        self.table_paths_with(rel.base, t, &local, &needed, &mut possible, page),
+                        self.storage.table_rows(t) as f64,
+                    )
+                }
                 RelKind::JsonTable(_) => (
                     vec![Path {
                         key: KeyId::Primary,
@@ -1836,6 +2081,7 @@ impl<'a> Cx<'a> {
                         covering: false,
                         kept: (0..local.len()).collect(),
                         ft: None,
+                        vec: None,
                     }],
                     10.0,
                 ),
@@ -1853,11 +2099,18 @@ impl<'a> Cx<'a> {
                             covering: false,
                             kept: (0..local.len()).collect(),
                             ft: None,
+                            vec: None,
                         }],
                         rows,
                     )
                 }
             };
+            if n == 1
+                && let RelKind::Table(t) = &rel.kind
+                && let Some(p) = self.vector_path(&block, rel.base, t, &local, &mut possible)?
+            {
+                paths.push(p);
+            }
             let mut best = 0;
             for (p, path) in paths.iter().enumerate() {
                 if path.cost + EPS < paths[best].cost {
@@ -1904,9 +2157,16 @@ impl<'a> Cx<'a> {
             rel.map(|r| (r, cols))
         };
         let mut sorted_by_index = false;
+        // The order is the full-text search's own (best first).
+        let mut ft_top = false;
         let mut streaming = false;
         let mut reverse = false;
         let mut min_max: Option<Path> = None;
+        // Rows a vector index found, which the sort below ranks exactly:
+        // the servers show no sort for them.
+        let by_vector = steps
+            .first()
+            .is_some_and(|f| infos[f.rel].paths[infos[f.rel].best].vec.is_some());
         if let Some(first) = steps.first() {
             let r = first.rel;
             if let RelKind::Table(table) = &rels[r].kind {
@@ -1979,6 +2239,7 @@ impl<'a> Cx<'a> {
                                             covering: false,
                                             kept: kept.clone(),
                                             ft: None,
+                                            vec: None,
                                         });
                                     }
                                 }
@@ -2000,6 +2261,44 @@ impl<'a> Cx<'a> {
                             }
                         }
                     }
+                }
+
+                // `ORDER BY MATCH ... DESC LIMIT n` with the same `MATCH` as
+                // a condition: the full-text path reads the rows the search
+                // finds best first, which is that order (equal scores in
+                // the search's order, as the sort keeps them), so the read
+                // stops after the page instead of reading and sorting every
+                // row the search finds.
+                if ft_paged {
+                    let Some(p) = infos[r].paths.iter().position(|p| p.ft.is_some()) else {
+                        return Err(SqlError::new(
+                            1105,
+                            "HY000",
+                            "the full-text search's page has no access path",
+                        ));
+                    };
+                    infos[r].best = p;
+                    reverse = false;
+                    sorted_by_index = true;
+                    ft_top = true;
+                } else if !sorted_by_index
+                    && n == 1
+                    && !block.grouped
+                    && !block.distinct
+                    && block.windows.is_empty()
+                    && block.semis.is_empty()
+                    && block.applies.is_empty()
+                    && late.is_empty()
+                    && limit_rows.is_some()
+                    && self.options.order_by_index
+                    && let [(by, true)] = block.order_by.as_slice()
+                    && let Some(p) = infos[r].paths.iter().position(|p| p.ft.is_some())
+                    && first_match(table, &infos[r].local) == Some(by)
+                {
+                    infos[r].best = p;
+                    reverse = false;
+                    sorted_by_index = true;
+                    ft_top = true;
                 }
 
                 // MIN or MAX of a key column, read off the key's edge.
@@ -2116,6 +2415,9 @@ impl<'a> Cx<'a> {
                                 index,
                                 cx.session.persona == sprig_exec::Persona::MariaDb,
                             );
+                        }
+                        if let Some((index, key_len, shown)) = &path.vec {
+                            crate::explain::describe_vector(row, index, *key_len, *shown);
                         }
                         let scan = ScanSource {
                             storage: cx.storage.clone(),
@@ -2769,12 +3071,14 @@ impl<'a> Cx<'a> {
                         desc: *desc,
                     });
                 }
-                filesort = true;
+                filesort = !by_vector;
                 source = match top {
                     Some(t) => Box::new(Sort::top_n(source, keys, t, self.memory.clone())),
                     None => Box::new(Sort::new(source, keys, self.memory.clone())),
                 };
             }
+            // `EXPLAIN` says what the servers say: they sort these rows.
+            filesort |= ft_top;
             if block.limit.is_some() || block.offset > 0 {
                 source = Box::new(Limit::new(
                     source,

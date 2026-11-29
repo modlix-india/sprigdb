@@ -62,7 +62,7 @@ rows writable    = the same over WITH CHECK; a policy without WITH CHECK uses it
 - `INSERT` and the new row of an `UPDATE` must pass `WITH CHECK`, else the statement fails with 39363 `ER_SPRIG_RLS_CHECK_FAILED`.
 - A table with security enabled and no policies shows no rows to bound users.
 
-SprigDB applies policies twice. The gateway rewrites each statement so every reference to a protected table carries its condition, before the statement is planned and routed to shards. Inside MariaDB, `rls.backend_enforcement` adds a second layer: `views` (the default) gives bound users access to the table only through a filtering view and checks writes with triggers; `triggers` keeps only the write checks; `off` relies on the gateway alone.
+SprigDB applies policies twice. The gateway rewrites each statement so every reference to a protected table carries its condition, before the statement is planned. Then the storage engine checks each written row version against the policies' `WITH CHECK`, failing the write with 39363. (`rls.backend_enforcement` chose MariaDB's part in the earlier MariaDB layout; it doesn't apply on the engine.)
 
 ## CREATE POLICY
 
@@ -243,7 +243,7 @@ ALTER TABLE [db_name.]table_name SPRIG ROW LEVEL SECURITY {ON | OFF}
 | `FORCE` | Policies apply to users with `ALTER` on the table too |
 | `NO FORCE` | Users with `ALTER` see every row again |
 
-`BYPASS RLS` exempts its holder even from a `FORCE`d table. These forms change only security; they don't run DDL in MariaDB other than the checks SprigDB installs.
+`BYPASS RLS` exempts its holder even from a `FORCE`d table. These forms change only security; they change no table definition.
 
 **Privileges:** `ALTER` on the table.
 
@@ -398,7 +398,7 @@ DROP TABLE drafts;
 
 A statement prepared before its table got policies fails with 39366 when it is executed afterwards. Statements that clients prepare through the protocol (`COM_STMT_PREPARE`, as most drivers do) aren't affected: the gateway prepares them again with the policies.
 
-`LOAD DATA` without `REPLACE` is checked by MariaDB's triggers. `DESCRIBE`, `SHOW CREATE TABLE`, other `SHOW` statements, other DDL and transaction statements are unaffected. A statement that names `@sprig_rls` (SprigDB's internal session context) fails with 39050 `ER_SPRIG_RESERVED_NAME`.
+`LOAD DATA` without `REPLACE` is checked by the engine's write checks. `DESCRIBE`, `SHOW CREATE TABLE`, other `SHOW` statements, other DDL and transaction statements are unaffected. A statement that names `@sprig_rls` (SprigDB's internal session context) fails with 39050 `ER_SPRIG_RESERVED_NAME`.
 
 ## Errors
 

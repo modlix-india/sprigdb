@@ -420,7 +420,7 @@ fn a_write_during_the_cutover_waits_then_is_refused() {
     copy_all(&e, tu, 4, 1 << 20);
     // Hold the fence closed (as if the cutover's commit were slow): a
     // writer blocks until the fence lifts.
-    let r = e.shards().fenced_propose(tu, 4, || Ok(()));
+    let r = e.shards().fenced_propose(tu, 4, &|| false, || Ok(()));
     assert!(r.is_ok());
     assert!(e.cutover_pending(tu));
     let e2 = e.clone();

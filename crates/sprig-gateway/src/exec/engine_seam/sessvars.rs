@@ -760,6 +760,89 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    /// The text `SHOW VARIABLES` shows for `name` (`global`: its global
+    /// value), from the same sources as [`VarSource::sysvar`], which reads
+    /// it as a literal; `None` for a variable the gateway doesn't know.
+    fn text(&self, name: &str, global: bool) -> Option<String> {
+        if let Some(v) = self.persona_vars.value_at(name, global) {
+            return Some(v.into_owned());
+        }
+        if !global {
+            if self.persona == Persona::MySql84
+                && name == "cte_max_recursion_depth"
+                && let Some(v) = self.vars.get("max_recursive_iterations")
+            {
+                return Some(v.clone());
+            }
+            if let Some(v) = self.gateway_vars.get(name).or_else(|| self.vars.get(name)) {
+                if name == "character_set_results" && v == "NULL" {
+                    return Some(String::new());
+                }
+                if self.persona == Persona::MySql84
+                    && name.starts_with("collation_")
+                    && v.eq_ignore_ascii_case("utf8mb4_uca1400_ai_ci")
+                {
+                    return Some("utf8mb4_0900_ai_ci".to_owned());
+                }
+                return Some(shown(kind_of(name), v));
+            }
+            if HANDSHAKE_VARS.contains(&name) {
+                return self.handshake_value(name);
+            }
+        } else if HANDSHAKE_VARS.contains(&name) {
+            let v = if name == "collation_connection" {
+                default_of(self.persona, "collation_server")?.1
+            } else {
+                "utf8mb4"
+            };
+            return Some(v.to_owned());
+        }
+        default_of(self.persona, name).map(|(_, v)| v.to_owned())
+    }
+
+    /// Every variable the gateway answers for, by name: (name, the
+    /// session's text, the global text), for `SHOW VARIABLES` and
+    /// `information_schema`'s variable tables on an engine-only tenant
+    /// (SE641, SE642).
+    fn rows(&self) -> Vec<(String, String, String)> {
+        let mut names: std::collections::BTreeSet<String> = DEFAULTS
+            .iter()
+            .filter(|d| default_of(self.persona, d.0).is_some())
+            .map(|d| d.0.to_owned())
+            .collect();
+        names.extend(
+            self.persona_vars
+                .show_rows()
+                .into_iter()
+                .map(|(n, _)| n.to_owned()),
+        );
+        names.extend(self.vars.keys().cloned());
+        names.extend(self.gateway_vars.keys().cloned());
+        names.extend(HANDSHAKE_VARS.iter().map(|n| (*n).to_owned()));
+        names
+            .retain(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        names
+            .into_iter()
+            .filter_map(|n| {
+                let session = self.text(&n, false)?;
+                let global = self.text(&n, true).unwrap_or_else(|| session.clone());
+                Some((n, session, global))
+            })
+            .collect()
+    }
+}
+
+/// A switch as `SHOW VARIABLES` writes it (`ON`/`OFF`), other values as
+/// they are.
+fn shown(kind: Kind, v: &str) -> String {
+    match kind {
+        Kind::Bool if v == "1" || v.eq_ignore_ascii_case("ON") => "ON".to_owned(),
+        Kind::Bool if v == "0" || v.eq_ignore_ascii_case("OFF") => "OFF".to_owned(),
+        _ => v.to_owned(),
+    }
+}
+
 impl VarSource for Snapshot {
     fn sysvar(&self, name: &str, global: bool) -> Option<String> {
         let kind = kind_of(name);
@@ -1106,6 +1189,16 @@ impl PassSession {
             users: v.user_vars.clone(),
             handshake,
         }
+    }
+
+    /// The variables `SHOW VARIABLES` and `information_schema`'s variable
+    /// tables list on an engine-only tenant: (name, session value, global
+    /// value), by name (SE641).
+    pub(in crate::exec) fn variable_rows(
+        &mut self,
+        cx: &ExecCtx<'_>,
+    ) -> Vec<(String, String, String)> {
+        self.var_snapshot(cx).rows()
     }
 
     /// User variable `name`'s value as text; `None` when it is `NULL` or
@@ -1497,5 +1590,58 @@ mod tests {
             default_of(Persona::MariaDb, "lock_wait_timeout"),
             Some((Kind::Num, "86400"))
         );
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn snap(persona: Persona) -> Snapshot {
+        let mut vars = BTreeMap::new();
+        vars.insert("sql_mode".to_owned(), "ANSI_QUOTES".to_owned());
+        vars.insert("autocommit".to_owned(), "0".to_owned());
+        Snapshot {
+            persona,
+            nbe: false,
+            persona_vars: sprig_sql::compat::vars::PersonaVars::new(persona, "11.8.9-MariaDB"),
+            vars,
+            gateway_vars: BTreeMap::new(),
+            users: BTreeMap::new(),
+            handshake: 45,
+        }
+    }
+
+    /// `SHOW VARIABLES` shows what `SELECT @@x` reads: each row's session
+    /// text is the literal's text, switches as `ON`/`OFF`; a session value
+    /// shows over the server's, the global value stays the server's (SE641).
+    #[test]
+    fn show_variables_rows_read_as_selects_read_them() {
+        for persona in [Persona::MariaDb, Persona::MySql84] {
+            let s = snap(persona);
+            let rows = s.rows();
+            assert!(rows.len() > 50, "{persona:?}: {}", rows.len());
+            for (name, session, _) in &rows {
+                if name == "character_set_results" {
+                    continue;
+                }
+                let lit = s.sysvar(name, false).unwrap();
+                assert_eq!(
+                    lit,
+                    literal(kind_of(name), session, false),
+                    "{persona:?} {name}"
+                );
+            }
+            let get = |n: &str| rows.iter().find(|r| r.0 == n).cloned().unwrap();
+            assert_eq!(
+                get("autocommit"),
+                ("autocommit".into(), "OFF".into(), "ON".into())
+            );
+            assert_eq!(get("sql_mode").1, "ANSI_QUOTES");
+            assert!(get("version").1.starts_with("11.8.9"));
+            assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "sorted by name");
+        }
     }
 }

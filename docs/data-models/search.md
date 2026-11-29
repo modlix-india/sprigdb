@@ -7,11 +7,38 @@ sidebar:
 
 # Full-text search
 
-A search index finds rows, documents or key-value entries by the words they contain, ranks them by relevance, and can highlight the matching words and count matches by category (facets). You create one on a SQL table, a MongoDB collection or a key-value namespace, and query it from SQL (`MATCH ... AGAINST` and `sprig_search()`), from MongoDB (`$text`, `$search` and `$searchMeta`), from Redis (`FT.SEARCH` and `FT.AGGREGATE`) or over REST and gRPC.
+This page covers finding rows by the words they contain and ranking them by relevance.
 
-## How search indexes are stored
+## Full-text search on the storage engine
 
-Search indexes are the one structure SprigDB keeps outside MariaDB. Each index is a set of Tantivy files on local disk, built from your data and kept up to date from the [change feed](../concepts/change-feed.md). MariaDB stays the source of truth: an index can always be rebuilt from it, and every search reads the matching rows back from MariaDB through your session, so what you get back is current and passes your privileges and row policies.
+On SprigDB's storage engine, full-text search is MySQL's and MariaDB's: a `FULLTEXT` key on a table, and `MATCH ... AGAINST` in SQL, answered as InnoDB answers it, on both ports.
+
+```sql
+CREATE TABLE articles (
+  id    BIGINT PRIMARY KEY,
+  title VARCHAR(200),
+  body  TEXT,
+  FULLTEXT KEY ft_body (title, body)
+);
+SELECT id, MATCH(title, body) AGAINST ('running shoes') AS score
+FROM articles
+WHERE MATCH(title, body) AGAINST ('running shoes')
+ORDER BY score DESC LIMIT 10;
+SELECT id FROM articles WHERE MATCH(title, body) AGAINST ('+trail -road "grippy sole"' IN BOOLEAN MODE);
+```
+
+- **The index.** Each `FULLTEXT` key is an index that every copy of the tenant's data keeps as it applies each commit, on the node's disk. It is part of the table's definition: `CREATE FULLTEXT INDEX`, `ALTER TABLE ... ADD FULLTEXT` and `DROP INDEX` work as on MySQL, and a definition change (other columns, another collation) builds the index again.
+- **Words.** A word is a run of letters, digits and `_`. Words shorter than 3 or longer than 84 characters, and stop words, aren't indexed. Words compare by the first column's collation, so `_ai_ci` folds case and accents.
+- **Modes.** Natural-language mode (the default) and `IN BOOLEAN MODE`, with `+`, `-`, `>`, `<`, `~`, `*` prefixes, `"phrases"` and `"a b" @n` proximity. Syntax InnoDB rejects gets error 1064.
+- **Relevance** is InnoDB's: a sum of `tf × idf²` over the query's words.
+- **Freshness.** `MATCH` sees every commit up to the statement's start, never the statement's own uncommitted changes, as InnoDB.
+- **Privileges and row-level security** apply as to any read of the table.
+
+Not on the storage engine yet: search indexes (`CREATE SEARCH INDEX`), `sprig_search()`, custom analyzers, facets and highlights, MongoDB's `$text`, `$search` and `$searchMeta` (39662 on an engine collection), Redis `FT.*`, and the search API over REST and gRPC. The rest of this page describes those as they work for SprigDB's earlier MariaDB-based layout.
+
+## How search indexes are stored (MariaDB layout)
+
+In the earlier layout, search indexes are the one structure SprigDB keeps outside MariaDB. Each index is a set of Tantivy files on local disk, built from your data and kept up to date from the [change feed](../concepts/change-feed.md). MariaDB stays the source of truth: an index can always be rebuilt from it, and every search reads the matching rows back from MariaDB through your session, so what you get back is current and passes your privileges and row policies.
 
 | Part | Where it lives |
 |---|---|

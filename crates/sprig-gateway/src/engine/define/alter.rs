@@ -88,6 +88,8 @@ fn create_index(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
         KeyKind::Fulltext
     } else if p.eat("SPATIAL") {
         KeyKind::Spatial
+    } else if p.eat("VECTOR") {
+        KeyKind::Vector
     } else {
         KeyKind::Plain
     };
@@ -216,6 +218,7 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
                 || p.is("CONSTRAINT")
                 || p.is("FULLTEXT")
                 || p.is("SPATIAL")
+                || (p.is("VECTOR") && (p.is_at(1, "INDEX") || p.is_at(1, "KEY")))
             {
                 // `ADD INDEX IF NOT EXISTS name`.
                 let save = p.i;
@@ -842,6 +845,7 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
     {
         super::partition::check(s, d, cx.mysql)?;
     }
+    super::no_vector_partitions(d)?;
     Ok(())
 }
 

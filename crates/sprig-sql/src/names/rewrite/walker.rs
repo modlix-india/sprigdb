@@ -1673,6 +1673,9 @@ impl Walker<'_, '_> {
             } else if self.at(b"TEMPORARY") {
                 m.temporary = true;
                 self.i += 1;
+            } else if self.at(b"VECTOR") && self.kw(self.i + 1, b"INDEX") {
+                // MariaDB's `CREATE VECTOR INDEX`.
+                self.i += 1;
             } else if self.kw_any(
                 self.i,
                 &[

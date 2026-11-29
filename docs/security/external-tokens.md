@@ -323,7 +323,7 @@ A login that a gateway hands to another data centre because of the tenant's [res
 | An array or an object | Its JSON text, as a string |
 | Missing | `NULL` |
 
-Because a number arrives as text, `org_id = SPRIG_CLAIM('org')` compares as MariaDB compares a column with a string, and a boolean claim is tested with `SPRIG_CLAIM('admin') = '1'`. Policies and the session's own queries bind claims the same way, so they always agree.
+Because a number arrives as text, `org_id = SPRIG_CLAIM('org')` compares as SQL compares a column with a string, and a boolean claim is tested with `SPRIG_CLAIM('admin') = '1'`. Policies and the session's own queries bind claims the same way, so they always agree.
 
 `SPRIG_CLAIM` works in any query (`SELECT SPRIG_CLAIM('org')`) and in row-level security policies; see [Row-level security](row-level-security.md). This policy shows each token only its own organisation's rows:
 

@@ -589,7 +589,7 @@ fn all_engine(cat: &TenantCatalog) -> bool {
 /// and MySQL 8.4 (`InnoDB`, `MyISAM`, `MEMORY`, `CSV`, `ARCHIVE`,
 /// `BLACKHOLE`, `MRG_MYISAM`). A table created under one is still made as
 /// the engine substitution rules say.
-fn storage_engine(written: &str, mysql: bool) -> Option<&'static str> {
+pub(super) fn storage_engine(written: &str, mysql: bool) -> Option<&'static str> {
     let both: &[(&str, &'static str)] = &[
         ("innodb", "InnoDB"),
         ("myisam", "MyISAM"),

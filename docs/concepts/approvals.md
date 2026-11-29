@@ -7,7 +7,7 @@ sidebar:
 
 # Approvals
 
-Every automatic decision SprigDB makes, such as building an index, splitting a shard or moving a tenant, can act on its own, wait for a person to approve it, only recommend, or stay off. Read this page to choose a mode for each kind of decision, and to learn how held decisions reach the right people and what they can do with them.
+Every automatic decision SprigDB makes, such as building an index, can act on its own, wait for a person to approve it, only recommend, or stay off. Read this page to choose a mode for each kind of decision, and to learn how held decisions reach the right people and what they can do with them.
 
 ## Modes
 
@@ -26,7 +26,7 @@ Modes are ordinary settings, so they resolve through [scopes](settings-and-scope
 
 ```sql test
 CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status VARCHAR(20));
-ALTER TABLE orders SPRIG SET (auto_index.mode = 'approve');
+ALTER TABLE orders SPRIG SET (auto_index.mode = 'recommend');
 SHOW SPRIG RECOMMENDATIONS FOR TABLE orders;
 ```
 
@@ -54,7 +54,9 @@ SHOW SPRIG RECOMMENDATIONS FOR TABLE orders;
 
 A kind's **family** is the part before the dot (`index`, `shard`, `advisor`, …). Filters and settings that take a list of kinds accept families too.
 
-The mode settings of the advisor, sharding, the balancer, migration, standbys and failover are operator-only. Tenant users set `auto_index.mode`, `vector.auto_ann` and `graph.auto_partition`, at the tenant, a database or a table. Each setting's default is in the [settings reference](../reference/settings.md); `auto_index.mode`, `sharding.mode` and `advisor.mode` default to `on`, `balancer.mode`, `migration.mode` and `failover.mode` to `auto`.
+On the storage engine, automatic indexing is the loop that raises recommendations today: `auto_index.mode` takes `auto` or `recommend`, and with `recommend` each accepted index waits in the inbox as an `index.create` item. The unit balancer logs its moves as decisions only when `balancer.mode` is anything but `auto`. The other kinds in the table belong to SprigDB's earlier MariaDB-based layout (shards on MariaDB clusters, the sharding advisor, moves between clusters and data centres, standbys and cluster failover) and aren't raised for tenants on the engine.
+
+The mode settings of the advisor, sharding, the balancer, migration, standbys and failover are operator-only. Tenant users set `auto_index.mode`, `vector.auto_ann` and `graph.auto_partition`, at the tenant, a database or a table. Each setting's default is in the [settings reference](../reference/settings.md); `auto_index.mode`, `balancer.mode`, `migration.mode` and `failover.mode` default to `auto`.
 
 ## Levels and who approves
 
@@ -70,7 +72,7 @@ Every recommendation sits at a **level**, which says who owns it:
 
 Platform operators may act on anything. A user who can see an item but not act on it, for example someone with `SELECT` on the table, sees it in the inbox as view-only.
 
-A new recommendation's level is, by default, the scope its mode was set at: if `auto_index.mode = 'approve'` is set on `orders`, its index recommendations sit at the table level and the table's owners decide. A kind never sits below its narrowest level (see the table of kinds). `approvals.start_level` fixes a level instead: `table`, `database`, `tenant`, `dc` or `platform`.
+A new recommendation's level is, by default, the scope its mode was set at: if `auto_index.mode = 'recommend'` is set on `orders`, its index recommendations sit at the table level and the table's owners decide. A kind never sits below its narrowest level (see the table of kinds). `approvals.start_level` fixes a level instead: `table`, `database`, `tenant`, `dc` or `platform`.
 
 ## The life of a recommendation
 

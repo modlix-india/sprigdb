@@ -88,6 +88,38 @@ impl Layout {
             })?;
         record::decode_as(writer, &self.current, raw)
     }
+
+    /// Those of `positions` (columns of the current list) that the column
+    /// list a stored row was written under doesn't have: the columns added
+    /// since. Empty for a row of the current list.
+    ///
+    /// # Errors
+    /// The row carries a version the layout doesn't know.
+    pub(crate) fn lacks(&self, raw: &Bytes, positions: &[usize]) -> Result<Vec<usize>> {
+        if self.older.is_empty() || positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let v = record::peek_header(raw)?.schema_version;
+        if v == self.current.version() {
+            return Ok(Vec::new());
+        }
+        let writer = self
+            .older
+            .iter()
+            .find(|s| s.version() == v)
+            .ok_or_else(|| {
+                SprigError::internal("engine: a stored row carries an unknown column list")
+            })?;
+        let cur = self.current.columns();
+        Ok(positions
+            .iter()
+            .copied()
+            .filter(|&p| {
+                cur.get(p)
+                    .is_some_and(|c| !writer.columns().iter().any(|w| w.id == c.id))
+            })
+            .collect())
+    }
 }
 
 /// One column of a version.

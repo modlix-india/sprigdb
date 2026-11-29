@@ -76,5 +76,16 @@ pub use func::jsontable::{JsonTable, JtColumn, JtOnMiss};
 pub use func::misc::{SessionInfo, take_set_insert_id};
 pub use func::sequence::Sequences;
 pub use func::uservar::UserVars;
+pub use func::vecsearch::{VecHits, VecMetric, VecSpec, VectorIndexes};
 pub use session::{Ctx, Persona, Session, SqlMode};
 pub use types::{ExprType, FieldType, Kind, Meta};
+
+/// MariaDB's `VECTOR` values: the check a `VECTOR(n)` column's values pass,
+/// the two distances and the text of a value, as the `VEC_*` functions
+/// compute them.
+pub mod vector {
+    pub use crate::func::aivec::{
+        MAX_DIM, bytes_of, cosine, euclidean, floats, to_text, valid_value, valid_vector,
+        value_text,
+    };
+}

@@ -12,6 +12,51 @@ service CatalogPeer {
   // the first message is `begin`; each later one is answered by one reply,
   // in order. The stream ending before `commit` rolls the transaction back.
   rpc Txn(stream CatalogOp) returns (stream CatalogReply);
+  // Approximate sizes of one tenant's tables, read-only: counts and bytes
+  // from this node's copy of the tenant's unit (any replica answers, a
+  // follower too; one holding no replica answers 39110). Never a key or a
+  // value of the tables.
+  rpc TableSizes(TableSizesRequest) returns (TableSizesReply);
+}
+
+message TableSizesRequest {
+  uint64 tenant = 1;
+  // The tables' object ids (at most 10,000; repeats are answered once).
+  repeated uint32 objects = 2;
+}
+
+message TableSize {
+  uint32 object = 1;
+  // Estimated rows (see rows_from).
+  uint64 rows = 2;
+  // Where `rows` comes from; every value is approximate: "stats" (the
+  // planner statistics' count when taken), "stats+writes" (plus this
+  // node's own row writes since; not given until writes are counted per
+  // table at commit), "count" (a table too small for statistics, counted),
+  // "at_least" (no statistics; `rows` is a lower bound), "unknown" (`rows`
+  // 0 means not known, never empty: this copy can't read now, or the
+  // request's budget was spent).
+  string rows_from = 3;
+  // When the statistics were taken (ms since the epoch; 0: none).
+  uint64 stats_at_ms = 4;
+  // Approximate bytes of the rows, and of the indexes and other entries,
+  // as stored (compressed, old versions not collected yet included).
+  uint64 data_bytes = 5;
+  uint64 index_bytes = 6;
+}
+
+message TableSizesReply {
+  // 0 on success, else the SprigDB error code (39110: no replica here).
+  uint32 error_code = 1;
+  string error_message = 2;
+  // The answering node's Raft id (0: a one-node engine) and whether it
+  // leads the tenant's unit.
+  uint64 node = 3;
+  bool leader = 4;
+  // One per distinct id asked, in the order asked, except object 0 and the
+  // unversioned objects (queues, Redis); a table with no key here is 0 rows
+  // ("count") and 0 bytes.
+  repeated TableSize tables = 5;
 }
 
 message CatalogOp {

@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-716 settings in 60 groups.
+717 settings in 60 groups.
 
 ## `advisor`
 
@@ -393,6 +393,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `docs.enabled` | bool | `true` | dc, global (operator only) | - | live | Serve docs search from the docs pack (the REST call, pages and the sprig_docs database); each node reads the pack into memory |
 | `docs.keep_versions` | int | `2` | dc, global (operator only) | 1 to 20 | live | Releases of the docs kept on each MariaDB cluster, the running one included (2: current and previous, for a rollback); engine nodes serve their own release from memory |
 | `docs.model_dir` | text | `` | dc, global (operator only) | - | live | The embedding model's directory (config.json, tokenizer.json, model.safetensors); empty: models/bge-small-en-v1.5 next to the sprigdb binary |
+| `docs.pack_mismatch` | text | `auto` | dc, global (operator only) | auto, refuse, serve | live | What a node does with a docs pack whose SHA-256 isn't the one compiled into its binary (docs/pack.sha256 at build time): refuse (docs search answers from elsewhere or 39989), serve (with the docs.pack.unverified warning and sprig_docs_pack_verified 0), or auto: refuse in a release build, serve in a debug build |
 | `docs.pack_path` | text | `` | dc, global (operator only) | - | live | The docs pack each node reads (and a controller with MariaDB clusters loads); empty: sprig-docs-<version>.pack next to the sprigdb binary |
 | `docs.search_limit` | int | `8` | dc, global (operator only) | 1 to 50 | live | Hits a docs search returns when the request gives no limit (at most 50 either way) |
 
@@ -429,7 +430,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `gateway.drain_lb_delay_seconds` | int | `10` | dc, global | 0 to 3600 | live | Readiness off to listeners closed, when the gateway drains |
 | `gateway.drain_timeout_seconds` | int | `30` | dc, global | 0 to 86400 | live | Longest wait for busy sessions when the gateway drains |
 | `gateway.handshake_timeout_ms` | int | `10000` | dc, global | 100 to 600000 | rebind | Longest connection phase: PROXY header, TLS handshake and login |
-| `gateway.large_statement_bytes` | int | `1048576` | dc, global | 16384 to 1073741824 | new sessions | Requests this big or bigger run on a blocking thread |
+| `gateway.large_statement_bytes` | int | `131072` | dc, global | 16384 to 1073741824 | new sessions | Requests this big or bigger run on a blocking thread |
 | `gateway.lease_ttl_seconds` | int | `10` | dc, global | 2 to 300 | new sessions | Registration lease; used at the next registration |
 | `gateway.long_data_max_bytes` | int | `67108864` | tenant, dc, global | 0 to 1073741824 | live | Buffered long data per prepared statement; more fails the execute with 39011 |
 | `gateway.mariadb_server_version` | text | `11.8.3-MariaDB-SprigDB` | dc, global | - | new sessions | Greeting on mariadb; no newer than the oldest backend |

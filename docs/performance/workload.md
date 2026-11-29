@@ -11,20 +11,19 @@ Every gateway records the statements it runs, grouped by shape, with their count
 
 ## What is captured
 
-For each tenant session, the gateway records every statement that reaches MariaDB:
+For each tenant session, the gateway records every statement it runs:
 
 - the statement's **fingerprint**, its normalized text and the database it ran in;
 - counts: runs, errors, rows returned and rows affected;
 - latency, measured from sending the statement to the end of its result, kept as a histogram, so p50, p95 and maximum are available;
-- for **watched** fingerprints, rows examined, read from MariaDB's `Handler_read_*` counters before and after a sample of runs;
-- for watched fingerprints, a few encrypted **parameter samples**, so automatic indexing can replay real statements on a replica;
-- **transaction footprints**: which table groups each write transaction touched together, for the sharding advisor;
-- for statements on sharded tables, how many shards each run's plan visits. A run that visits every shard of its group counts as a scatter; a read narrowed by a lookup index counts as one shard. Rows examined and clusters aren't recorded for these statements yet.
+- for **watched** fingerprints, rows examined, for a sample of runs;
+- for watched fingerprints, a few encrypted **parameter samples**, so automatic indexing can plan real statements with and without a candidate index;
+- in the earlier MariaDB layout, transaction footprints for the sharding advisor, and how many shards each run's plan visited.
 
 What is not captured:
 
 - no plain statement text with values. Normalized text has every literal replaced by `?`, and parameter samples are encrypted;
-- statements the gateway answers itself (DDL that goes through the catalog, settings statements, statements answered locally), which never reach MariaDB;
+- statements the gateway answers itself without planning them: DDL that goes through the catalog, settings statements, statements answered locally;
 - sessions that log in through the interim accounts file rather than a tenant.
 
 Statements of a client's multi-statement packet are counted, but never probed for rows examined.
@@ -37,7 +36,7 @@ Statements of a client's multi-statement packet are counted, but never probed fo
 | `mongo` | MongoDB query shapes |
 | `txn` | Transaction footprints |
 
-Automatic indexing reads `sql` and `mongo` fingerprints. Statements run from Studio are kept apart (caller `studio`) so you can tell them from your applications' statements.
+Automatic indexing reads `sql` fingerprints only: on the storage engine, MongoDB, Redis and Cypher statements get no automatic indexes yet. Statements run from Studio are kept apart (caller `studio`) so you can tell them from your applications' statements.
 
 ## Fingerprints
 
@@ -148,9 +147,9 @@ Differences from MySQL:
 
 - `DIGEST` is the 16-hex-digit fingerprint, not a 64-digit SHA-256.
 - The rows are **this gateway's** counts since it first saw each statement, or since you last ran `TRUNCATE` on the table. With several gateways, each shows its own share; use the Studio view or the REST API for the whole tenant.
-- Times are in picoseconds and include the network between the gateway and MariaDB.
+- Times are in picoseconds.
 - `SUM_ROWS_EXAMINED` adds up only probed runs. The `QUANTILE_*` columns are histogram bucket bounds.
-- Counters MariaDB can't give per statement (lock time, temporary tables, sorts, index use, memory, warnings) are 0, and `QUERY_SAMPLE_TEXT` is `NULL`.
+- Counters not kept per statement (lock time, temporary tables, sorts, index use, memory, warnings) are 0, and `QUERY_SAMPLE_TEXT` is `NULL`.
 - You see digests of the databases you may see, plus statements run with no current database.
 
 ### For MongoDB clients
@@ -159,7 +158,7 @@ The `$queryStats` aggregation stage lists MongoDB query shapes, including the sh
 
 ### For operators
 
-`sprigctl explain query <fingerprint> --tenant acme` explains what automatic indexing decided for a fingerprint. See [Working with automatic indexes](automatic-indexing.md#find-out-why-an-index-wasnt-built).
+`GET /v1/indexing/queries/{fingerprint}` explains what automatic indexing decided for a fingerprint; see [Working with automatic indexes](automatic-indexing.md).
 
 ## Watched fingerprints and slow statements
 

@@ -38,7 +38,8 @@
 //! order, except a commit across units, whose part lands when it is
 //! resolved.
 //!
-//! **Retention** drops whole segments older than `retention_ms`; a reader
+//! **Retention** drops whole segments older than `retention_ms`, and the
+//! oldest ones while a unit holds more than `retention_bytes`; a reader
 //! whose position is below the oldest record kept gets "history lost".
 
 pub mod record;
@@ -82,7 +83,16 @@ pub struct ChangeConfig {
     pub retention_ms: i64,
     /// How often retention runs.
     pub maintain_every: Duration,
+    /// A unit's rolled segments go, oldest first, while its files hold
+    /// more than this many bytes (0: no limit). Like a MongoDB oplog's
+    /// size: without it a bulk load kept a full second copy of every row
+    /// for the whole of `retention_ms`, on every replica, and every unit
+    /// snapshot shipped it.
+    pub retention_bytes: u64,
 }
+
+/// [`ChangeConfig::retention_bytes`]'s default: 1 GiB per unit.
+pub const RETENTION_BYTES: u64 = 1 << 30;
 
 impl Default for ChangeConfig {
     fn default() -> Self {
@@ -92,6 +102,7 @@ impl Default for ChangeConfig {
             flush_every: Duration::from_secs(1),
             retention_ms: 168 * 3_600_000,
             maintain_every: Duration::from_secs(60),
+            retention_bytes: RETENTION_BYTES,
         }
     }
 }
@@ -1125,16 +1136,18 @@ impl ChangeLog {
         raise(floors)
     }
 
-    /// Drops whole segments past retention (never a unit's last one).
+    /// Drops whole segments past retention, by age or by the unit's bytes
+    /// (never a unit's last one).
     ///
     /// # Errors
     /// The manifest could not be written.
     pub fn maintain(&self) -> Result<()> {
         let keep = self.inner.cfg.retention_ms;
-        if keep < 0 {
+        let max_bytes = self.inner.cfg.retention_bytes;
+        if keep < 0 && max_bytes == 0 {
             return Ok(());
         }
-        let cut = now_ms() - keep;
+        let cut = if keep < 0 { i64::MIN } else { now_ms() - keep };
         let units: Vec<Unit> = self
             .inner
             .units
@@ -1146,8 +1159,12 @@ impl ChangeLog {
         let mut gone = Vec::new();
         for st in units {
             let mut s = lock(&st);
-            while s.segs.len() > 1 && s.segs[1].created_ms < cut {
+            let mut held: u64 = s.segs.iter().map(|g| g.len).sum();
+            while s.segs.len() > 1
+                && (s.segs[1].created_ms < cut || (max_bytes > 0 && held > max_bytes))
+            {
                 let g = s.segs.remove(0);
+                held = held.saturating_sub(g.len);
                 s.lost_before = s.lost_before.max(s.segs[0].base);
                 s.dirty = true;
                 gone.push(g.path);
@@ -1569,24 +1586,37 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
                 .map_err(|e| io_err("snapshot", &e))?;
             return Ok(());
         };
-        let s = lock(&st);
+        // What the files hold now, taken under the unit's lock; the bytes
+        // are copied after it is let go. Segments only grow at their end
+        // (each is read up to its length here), and one that retention
+        // removes meanwhile stays readable through its open file. Holding
+        // the lock for the copy held the unit's apply step, and with it the
+        // Raft driver, for as long as gigabytes took to copy.
+        let (applied, max_cts, lost_before, segs) = {
+            let s = lock(&st);
+            let segs: Vec<(u64, u64, i64, Arc<File>)> = s
+                .segs
+                .iter()
+                .map(|g| (g.base, g.len, g.created_ms, Arc::clone(&g.file)))
+                .collect();
+            (s.applied, s.max_cts, s.lost_before, segs)
+        };
         let w = |out: &mut dyn io::Write, b: &[u8]| {
             out.write_all(b).map_err(|e| io_err("snapshot", &e))
         };
-        w(out, &(s.segs.len() as u64).to_be_bytes())?;
-        w(out, &s.applied.to_be_bytes())?;
-        w(out, &s.max_cts.to_be_bytes())?;
-        w(out, &s.lost_before.to_be_bytes())?;
-        for g in &s.segs {
-            w(out, &g.base.to_be_bytes())?;
-            w(out, &g.len.to_be_bytes())?;
-            w(out, &g.created_ms.to_be_bytes())?;
+        w(out, &(segs.len() as u64).to_be_bytes())?;
+        w(out, &applied.to_be_bytes())?;
+        w(out, &max_cts.to_be_bytes())?;
+        w(out, &lost_before.to_be_bytes())?;
+        let mut buf = vec![0u8; 1 << 20];
+        for (base, len, created_ms, file) in &segs {
+            w(out, &base.to_be_bytes())?;
+            w(out, &len.to_be_bytes())?;
+            w(out, &created_ms.to_be_bytes())?;
             let mut at = 0u64;
-            let mut buf = vec![0u8; 1 << 20];
-            while at < g.len {
-                let n = usize::try_from((g.len - at).min(buf.len() as u64)).unwrap_or(0);
-                g.file
-                    .read_exact_at(&mut buf[..n], at)
+            while at < *len {
+                let n = usize::try_from((len - at).min(buf.len() as u64)).unwrap_or(0);
+                file.read_exact_at(&mut buf[..n], at)
                     .map_err(|e| io_err("snapshot", &e))?;
                 w(out, &buf[..n])?;
                 at += n as u64;

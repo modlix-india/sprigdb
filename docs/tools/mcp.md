@@ -13,7 +13,7 @@ The assistants' rules hold here too:
 
 - **Every tool runs as you.** The agent signs in with your API key or token, and your grants, row-level security and caps apply unchanged. The server has no rights of its own.
 - **Nothing changes.** Read tools only read, inside read-only transactions. Proposal tools return the proposed statement to the agent, which shows it to you; you run it yourself, or accept it by its id.
-- **The same egress rules.** With `ai.share_data` off, query results reach the agent as columns and a row count, without rows.
+- **The same egress rules.** Rows and values reach the agent only when `ai.share_data` is on for every database a tool call reads; otherwise query results reach the agent as columns and a row count, without rows.
 - **Every call is audited.**
 
 The endpoint is `/v1/mcp` on the gateway's HTTP listeners (8080 and 8443).
@@ -114,7 +114,7 @@ The [same gate](assistants.md#what-leaves-sprigdb) as the chat applies, with the
 | off (default) | names and types of tables and columns, plans, counts, null counts and distinct estimates, docs | rows and query results (the agent gets the columns and the row count), minimum, maximum and common values |
 | on | the above, plus results: at most 200 rows and 64 KiB per tool result | secrets |
 
-`ai.share_data` is read at the database a tool call names, so it can be on for one database only.
+`ai.share_data` is read for each tool call, at every database it reads: the tool's `db`, the databases its SQL names, and the databases the views and stored routines it uses read. It must be on for all of them; otherwise the result is reduced as above, never refused, and the same holds when SprigDB can't tell what the call reads. So sharing can be on for one database only. `column_stats` reads no minimum, maximum or common values from a table whose sharing is off, and `generate_rows` returns its generated statements only when the table's database and its parent tables' databases share.
 
 ## Audit
 

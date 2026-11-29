@@ -14,6 +14,7 @@ pub(crate) mod sequence;
 mod string;
 mod strtail;
 pub(crate) mod uservar;
+pub(crate) mod vecsearch;
 
 pub(crate) use string::latin1_as_utf8;
 

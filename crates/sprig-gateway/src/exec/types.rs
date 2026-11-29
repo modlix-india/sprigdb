@@ -234,10 +234,12 @@ impl PassSession {
                 Ok(Some(step))
             }
             Ok(Handled::Forward { sql, meta }) => {
-                if let Some(ts) = self.tenant.as_deref_mut() {
+                let was = self.tenant.as_deref_mut().map(|ts| {
+                    let w = (ts.types.internal, ts.types.typed_plan);
                     ts.types.internal = true;
                     ts.types.typed_plan = true;
-                }
+                    w
+                });
                 let mut sink = MetaSink {
                     inner: out,
                     meta,
@@ -245,9 +247,9 @@ impl PassSession {
                 };
                 let text = Bytes::from(sql.into_bytes());
                 let r = Box::pin(self.tenant_text(cx, &text, attrs, more, format, &mut sink)).await;
-                if let Some(ts) = self.tenant.as_deref_mut() {
-                    ts.types.internal = false;
-                    ts.types.typed_plan = false;
+                if let (Some(ts), Some((internal, typed))) = (self.tenant.as_deref_mut(), was) {
+                    ts.types.internal = internal;
+                    ts.types.typed_plan = typed;
                 }
                 r.map(Some)
             }

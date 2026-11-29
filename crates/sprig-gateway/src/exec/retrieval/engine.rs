@@ -81,8 +81,9 @@ pub(super) fn candidate(keys: &[rx::KeyColumn], r: &[Option<Vec<u8>>]) -> Candid
 }
 
 /// The cosine distance of two unit vectors (1 − their dot product); 2 for
-/// vectors of different lengths.
-pub(crate) fn distance(a: &[f32], b: &[f32]) -> f64 {
+/// vectors of different lengths ([`distance_bytes`] is the scan's form).
+#[cfg(test)]
+fn distance(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 2.0;
     }
@@ -93,8 +94,25 @@ pub(crate) fn distance(a: &[f32], b: &[f32]) -> f64 {
 /// A chunk by its distance: (distance, the row's key as text, `chunk_no`).
 type Near = (f64, Vec<Option<String>>, u32);
 
+/// The cosine distance (1 − the dot product) of `q` and a stored unit
+/// vector (little-endian `f32` bytes), without decoding it into a vector
+/// of its own; 2 for vectors of different lengths.
+fn distance_bytes(b: &[u8], q: &[f32]) -> f64 {
+    if !b.len().is_multiple_of(4) || b.len() / 4 != q.len() || q.is_empty() {
+        return 2.0;
+    }
+    let dot: f32 = b
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .zip(q)
+        .map(|(x, y)| x * y)
+        .sum();
+    1.0 - f64::from(dot)
+}
+
 /// The `k` chunks of `rows` (key columns, `chunk_no`, `embedding`) nearest
-/// `q`, nearest first; ties by key and number.
+/// `q`, nearest first; ties by key and number. Only the rows within the
+/// `k` nearest distances get their key made into text.
 fn top_near(
     keys: &[rx::KeyColumn],
     rows: &[Vec<Option<Vec<u8>>>],
@@ -102,23 +120,37 @@ fn top_near(
     k: usize,
 ) -> Vec<Near> {
     let nk = keys.len();
-    let mut all: Vec<Near> = rows
+    let mut d: Vec<(f64, usize)> = rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
+            let x = r
+                .get(nk + 1)
+                .and_then(Option::as_deref)
+                .map_or(2.0, |b| distance_bytes(b, q));
+            (x, i)
+        })
+        .collect();
+    // The k-th distance: every row at it or nearer may be in the result
+    // (ties are broken by key below).
+    if k > 0 && d.len() > k {
+        d.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
+        let edge = d[k - 1].0;
+        d.retain(|x| x.0.total_cmp(&edge).is_le());
+    }
+    let mut all: Vec<Near> = d
+        .into_iter()
+        .map(|(x, i)| {
+            let r = &rows[i];
             let key: Vec<Option<String>> = (0..nk)
-                .map(|i| keys[i].text(r.get(i).and_then(Option::as_deref)))
+                .map(|j| keys[j].text(r.get(j).and_then(Option::as_deref)))
                 .collect();
             let no = r
                 .get(nk)
                 .and_then(Option::as_ref)
                 .and_then(|b| std::str::from_utf8(b).ok()?.parse().ok())
                 .unwrap_or(0);
-            let d = r
-                .get(nk + 1)
-                .and_then(Option::as_deref)
-                .and_then(rx::vector_of)
-                .map_or(2.0, |v| distance(&v, q));
-            (d, key, no)
+            (x, key, no)
         })
         .collect();
     let cmp = |a: &Near, b: &Near| {
@@ -181,7 +213,10 @@ fn keyset_after(keys: &[rx::KeyColumn], r: &[Option<Vec<u8>>], nbe: bool) -> Str
         and.push(format!("{} > {}", cols[i].0, cols[i].1));
         ors.push(format!("({})", and.join(" AND ")));
     }
-    ors.join(" OR ")
+    // The first column's bound said on its own as well: the planner reads
+    // the disjunction alone as a scan of the whole key in order (each page
+    // from the table's start, ~2.5x slower per page at 100k chunks).
+    format!("{} >= {} AND ({})", cols[0].0, cols[0].1, ors.join(" OR "))
 }
 
 /// What a search over an engine chunk table needs from the statement.
@@ -329,6 +364,77 @@ impl PassSession {
         Ok(())
     }
 
+    /// The `MAX_CANDIDATES` chunks nearest `q` from the vector index on the
+    /// chunk table's embeddings, ranked as the exact scan ranks them (from
+    /// the stored vectors); `None` (the caller scans) while the index is
+    /// being built, on a replica, for a key column type it doesn't carry,
+    /// and on any error.
+    async fn rx_graph_nearest(
+        &mut self,
+        keys: &[rx::KeyColumn],
+        ix: &RetrievalIndex,
+        q: &[f32],
+    ) -> Option<Vec<Near>> {
+        let tenant = self.tenant.as_deref()?.tenant.0;
+        let (cat, _) = self.rx_catalog().await.ok()?;
+        let found = crate::engine::vector::nearest_in(
+            tenant,
+            &cat,
+            DbId(ix.db_id),
+            &rx::table_name(ix.id),
+            "embedding",
+            sprig_vector::Metric::Cosine,
+            q,
+            MAX_CANDIDATES,
+            MAX_CANDIDATES,
+        )
+        .await;
+        let (found, names) = match found {
+            Ok(Some(f)) => f,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(index = ix.id, error = %e, "retrieval: the vector index failed; exact scan");
+                return None;
+            }
+        };
+        let pos = |n: &str| names.iter().position(|c| c == n);
+        let kpos: Vec<usize> = keys
+            .iter()
+            .map(|k| pos(&rx::key_column(&k.name)))
+            .collect::<Option<_>>()?;
+        let (no_at, emb_at) = (pos("chunk_no")?, pos("embedding")?);
+        let raw = |d: &crate::engine::row::Datum| -> Option<Option<Vec<u8>>> {
+            use crate::engine::row::Datum;
+            Some(match d {
+                Datum::Null => None,
+                Datum::Int(i) => Some(i.to_string().into_bytes()),
+                Datum::UInt(u) => Some(u.to_string().into_bytes()),
+                Datum::Str(b) | Datum::Bytes(b) => Some(b.to_vec()),
+                _ => return None,
+            })
+        };
+        let mut out: Vec<Near> = Vec::with_capacity(found.hits.len());
+        for h in &found.hits {
+            let mut key = Vec::with_capacity(kpos.len());
+            for (k, &p) in keys.iter().zip(&kpos) {
+                key.push(k.text(raw(h.row.get(p)?)?.as_deref()));
+            }
+            let no = match h.row.get(no_at)? {
+                crate::engine::row::Datum::Int(i) => u32::try_from(*i).ok()?,
+                crate::engine::row::Datum::UInt(u) => u32::try_from(*u).ok()?,
+                _ => return None,
+            };
+            let d = match h.row.get(emb_at)? {
+                crate::engine::row::Datum::Bytes(b) | crate::engine::row::Datum::Str(b) => {
+                    distance_bytes(b, q)
+                }
+                _ => 2.0,
+            };
+            out.push((d, key, no));
+        }
+        Some(keep_nearest(out, MAX_CANDIDATES))
+    }
+
     /// One `RETRIEVE()`'s search over an engine chunk table (see the
     /// module docs).
     #[allow(clippy::too_many_lines)] // the two lists, the check, the fusion
@@ -369,59 +475,70 @@ impl PassSession {
         // `max_scan` chunks; a larger index answers without a vector list).
         let mut nearest: Option<Vec<Near>> = None;
         let mut vector_skipped = None;
-        // The index's size decides, whatever the caller may see: its chunk
-        // count as the job keeps it (counted here for an index older than
-        // the count).
-        let total = match ix
-            .progress
-            .get("chunks")
-            .and_then(serde_json::Value::as_u64)
-        {
-            Some(n) => n,
-            None if s.q_vec.is_some() => self
-                .rx_internal_rows(cx, wire, &format!("SELECT COUNT(*) FROM {t}"))
-                .await?
-                .first()
-                .and_then(|r| r.first())
-                .and_then(Option::as_ref)
-                .and_then(|b| std::str::from_utf8(b).ok()?.parse().ok())
-                .unwrap_or(0),
-            None => 0,
+        // The vector index's nearest chunks (the node's own graph on the
+        // chunk table's embeddings) when the call has no chunk filter and
+        // the graph is built; otherwise, and on any trouble, the exact scan.
+        let graph = match (&s.q_vec, &s.chunk_filter) {
+            (Some(q), None) => self.rx_graph_nearest(&keys, &ix, q).await,
+            _ => None,
         };
-        if s.q_vec.is_some() && total > s.max_scan {
-            vector_skipped = Some(s.max_scan);
-        } else if let Some(q) = &s.q_vec {
-            // Pages in key order, so at most a page of vectors is held.
-            let mut best: Vec<Near> = Vec::new();
-            let mut after: Option<String> = None;
-            loop {
-                let mut conds: Vec<String> =
-                    s.chunk_filter.iter().map(|f| format!("({f})")).collect();
-                if let Some(a) = &after {
-                    conds.push(format!("({a})"));
+        if let Some(g) = graph {
+            nearest = Some(g);
+        } else {
+            // The index's size decides, whatever the caller may see: its chunk
+            // count as the job keeps it (counted here for an index older than
+            // the count).
+            let total = match ix
+                .progress
+                .get("chunks")
+                .and_then(serde_json::Value::as_u64)
+            {
+                Some(n) => n,
+                None if s.q_vec.is_some() => self
+                    .rx_internal_rows(cx, wire, &format!("SELECT COUNT(*) FROM {t}"))
+                    .await?
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(Option::as_ref)
+                    .and_then(|b| std::str::from_utf8(b).ok()?.parse().ok())
+                    .unwrap_or(0),
+                None => 0,
+            };
+            if s.q_vec.is_some() && total > s.max_scan {
+                vector_skipped = Some(s.max_scan);
+            } else if let Some(q) = &s.q_vec {
+                // Pages in key order, so at most a page of vectors is held.
+                let mut best: Vec<Near> = Vec::new();
+                let mut after: Option<String> = None;
+                loop {
+                    let mut conds: Vec<String> =
+                        s.chunk_filter.iter().map(|f| format!("({f})")).collect();
+                    if let Some(a) = &after {
+                        conds.push(format!("({a})"));
+                    }
+                    let wh = if conds.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {}", conds.join(" AND "))
+                    };
+                    let rows = self
+                        .rx_internal_rows(
+                            cx,
+                            wire,
+                            &format!(
+                                "SELECT {kc}, `chunk_no`, `embedding` FROM {t}{wh} \
+                                 ORDER BY {kc}, `chunk_no` LIMIT {SCAN_PAGE}"
+                            ),
+                        )
+                        .await?;
+                    best.extend(top_near(&keys, &rows, q, MAX_CANDIDATES));
+                    best = keep_nearest(best, MAX_CANDIDATES);
+                    if rows.len() < SCAN_PAGE {
+                        nearest = Some(best);
+                        break;
+                    }
+                    after = rows.last().map(|r| keyset_after(&keys, r, s.nbe));
                 }
-                let wh = if conds.is_empty() {
-                    String::new()
-                } else {
-                    format!(" WHERE {}", conds.join(" AND "))
-                };
-                let rows = self
-                    .rx_internal_rows(
-                        cx,
-                        wire,
-                        &format!(
-                            "SELECT {kc}, `chunk_no`, `embedding` FROM {t}{wh} \
-                             ORDER BY {kc}, `chunk_no` LIMIT {SCAN_PAGE}"
-                        ),
-                    )
-                    .await?;
-                best.extend(top_near(&keys, &rows, q, MAX_CANDIDATES));
-                best = keep_nearest(best, MAX_CANDIDATES);
-                if rows.len() < SCAN_PAGE {
-                    nearest = Some(best);
-                    break;
-                }
-                after = rows.last().map(|r| keyset_after(&keys, r, s.nbe));
             }
         }
         let mut per_list = s.per_list.max(1);
@@ -646,8 +763,45 @@ mod tests {
         ];
         assert_eq!(
             keyset_after(&keys, &r, false),
-            "(`k_id` > 7) OR (`k_id` = 7 AND `k_b` > X'ab01') OR (`k_id` = 7 AND `k_b` = X'ab01' AND `chunk_no` > 3)"
+            "`k_id` >= 7 AND ((`k_id` > 7) OR (`k_id` = 7 AND `k_b` > X'ab01') OR (`k_id` = 7 AND `k_b` = X'ab01' AND `chunk_no` > 3))"
         );
+        // The scan's ranking: nearest first, ties by key, the same
+        // distances as the decoded vectors give.
+        let v = |x: [f32; 2]| x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let row = |id: &str, no: &str, e: Option<Vec<u8>>| {
+            vec![
+                Some(id.as_bytes().to_vec()),
+                Some(vec![1, 2]),
+                Some(no.as_bytes().to_vec()),
+                e,
+            ]
+        };
+        let rows = vec![
+            row("3", "0", Some(v([0.6, 0.8]))),
+            row("1", "0", Some(v([1.0, 0.0]))),
+            row("2", "1", Some(v([0.6, 0.8]))),
+            row("2", "0", Some(v([0.0, 1.0]))),
+            row("4", "0", None),
+            row("5", "0", Some(vec![1, 2, 3])),
+        ];
+        let q = [1.0f32, 0.0];
+        assert!((distance_bytes(&v([0.6, 0.8]), &q) - distance(&[0.6, 0.8], &q)).abs() < 1e-12);
+        assert!((distance_bytes(&[1, 2, 3], &q) - 2.0).abs() < 1e-12);
+        assert!((distance_bytes(&v([1.0, 0.0])[..4], &q) - 2.0).abs() < 1e-12);
+        let ids = |n: Vec<Near>| -> Vec<(String, u32)> {
+            n.into_iter()
+                .map(|(_, k, no)| (k[0].clone().unwrap(), no))
+                .collect()
+        };
+        assert_eq!(
+            ids(top_near(&keys, &rows, &q, 2)),
+            [("1".into(), 0), ("2".into(), 1)]
+        );
+        assert_eq!(
+            ids(top_near(&keys, &rows, &q, 3)),
+            [("1".into(), 0), ("2".into(), 1), ("3".into(), 0)]
+        );
+        assert_eq!(top_near(&keys, &rows, &q, 10).len(), 6);
         let c = candidate(&keys, &r);
         assert_eq!(c.key, vec![Some("7".into()), Some("ab01".into())]);
         assert_eq!(c.chunk_no, 3);

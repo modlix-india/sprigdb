@@ -129,45 +129,167 @@ pub fn not_impersonating(authorization: Option<&str>, what: &str) -> Result<(), 
     }
 }
 
+/// `auth.mfa_required` for `tenant` (`all`, `admins` or `off`), from the
+/// tenant's catalog: a gateway that hasn't cached the tenant loads it, and
+/// refuses rather than read this gateway's own value in its place, so a
+/// tenant that requires a second factor never gets a password-only login.
+///
+/// # Errors
+/// 39301 when the tenant's catalog can't be loaded.
+pub(super) async fn mfa_rule(
+    st: &super::StudioState,
+    tenant: Option<TenantId>,
+) -> Result<String, SprigError> {
+    Ok(st
+        .tenant_get(&sprig_auth::settings::MFA_REQUIRED, tenant, None)
+        .await?
+        .into_owned())
+}
+
 /// Whether `auth.mfa_required` covers `caller` (`admins`: holders of
-/// `SPRIG_TENANT_ADMIN`).
-async fn required(core: &Arc<Core>, caller: &Caller) -> bool {
-    let v = core.studio.tenant_get(
-        &sprig_auth::settings::MFA_REQUIRED,
-        caller.principal.tenant,
-        None,
-    );
-    match v.as_ref() {
-        "all" => true,
-        "admins" => privileges(core, caller).await.tenant_admin,
-        _ => false,
+/// `SPRIG_TENANT_ADMIN`, or of `ALL` on `*.*`).
+///
+/// Under `admins` the tenant's catalog (the one the rule was read from)
+/// decides, from the privileges the user could hold in a session (every
+/// granted role counted, [`catalog_admin`]): no statement runs, so a tenant user
+/// who fills the tenant's admission can't keep administrators out. Only
+/// a catalog without the authorization module, or a login without a user
+/// id, falls back to `SHOW GRANTS`.
+///
+/// # Errors
+/// 39301 when the tenant's catalog can't be loaded, or, under `admins`
+/// with the fallback, when the caller's grants can't be read (fails
+/// closed: the request is refused, never answered as if the caller held no
+/// grants).
+pub(super) async fn required(core: &Arc<Core>, caller: &Caller) -> Result<bool, SprigError> {
+    let cat = core
+        .studio
+        .settings_catalog(caller.principal.tenant)
+        .await?;
+    let rule = core
+        .studio
+        .tenant_get_in(&sprig_auth::settings::MFA_REQUIRED, cat.as_deref(), None)
+        .into_owned();
+    if rule == "admins"
+        && let (Some(cat), Some(uid)) = (cat.as_deref(), caller.principal.user_id)
+        && let Some(admin) = catalog_admin(cat, uid)
+    {
+        return Ok(admin);
     }
+    rule_covers(&rule, || privileges(core, caller)).await
 }
 
-async fn privileges(core: &Arc<Core>, caller: &Caller) -> grants::Privileges {
-    let lines: Vec<String> = match run_sql(core, caller, "-", "SHOW GRANTS".to_owned()).await {
-        Ok(r) => rows_of(&r)
-            .into_iter()
-            .filter_map(|row| row.into_iter().next().flatten())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    grants::Privileges::of(&lines)
+/// Whether `user` can administer the tenant by `cat`'s authorization rows:
+/// `SPRIG_TENANT_ADMIN` or every privilege of `ALL` on `*.*`, held directly
+/// or through any role granted to the user, transitively (every role a
+/// session could activate, at login or with `SET ROLE`). `None` when
+/// the catalog has no authorization module. A catalog whose module isn't
+/// migrated grants everything, so its users count as administrators.
+pub(super) fn catalog_admin(cat: &sprig_catalog::TenantCatalog, user: UserId) -> Option<bool> {
+    use sprig_auth::authz::{AuthzState, CompiledPrivileges, privilege::ALL_TENANT};
+    let st = AuthzState::of(cat)?;
+    // Every role the user could hold: granted ones, and through them
+    // others (compile closes the list), whether active at login
+    // (`auth.activate_all_roles_on_login`) or by `SET ROLE` later.
+    let c = CompiledPrivileges::compile(st, user, &st.granted_roles(user));
+    Some(c.everything || c.tenant_admin() || c.tenant.contains(ALL_TENANT))
 }
 
-fn challenge_seconds(core: &Arc<Core>, tenant: Option<TenantId>) -> u64 {
+/// [`required`] for `rule`, asking `grants` for the caller's privileges
+/// only under `admins`.
+///
+/// # Errors
+/// What `grants` failed with, as [`grants_unavailable`].
+pub(super) async fn rule_covers<F, Fut>(rule: &str, grants: F) -> Result<bool, SprigError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<grants::Privileges, SprigError>>,
+{
+    Ok(match rule {
+        "all" => true,
+        "admins" => grants().await?.tenant_admin,
+        _ => false,
+    })
+}
+
+/// `auth.impersonation` and `auth.impersonation_max_minutes` for the
+/// impersonated user's tenant, from its catalog: `None` when it's off,
+/// else the longest session in minutes.
+///
+/// # Errors
+/// 39301 when the tenant's catalog can't be loaded (fails closed).
+pub(super) async fn impersonation_limit(
+    st: &super::StudioState,
+    tenant: Option<TenantId>,
+) -> Result<Option<u64>, SprigError> {
+    let cat = st.settings_catalog(tenant).await?;
+    let on = st.tenant_get_in(&sprig_auth::settings::IMPERSONATION, cat.as_deref(), None);
+    if on.as_ref() != "on" {
+        return Ok(None);
+    }
+    Ok(Some(st.tenant_get_in(
+        &sprig_auth::settings::IMPERSONATION_MAX_MINUTES,
+        cat.as_deref(),
+        None,
+    )))
+}
+
+/// The caller's privileges, from its `SHOW GRANTS`.
+///
+/// # Errors
+/// 39301 ([`grants_unavailable`]) when the grants can't be read: the
+/// statement failed (admission limits, a backend error, a lost leader) or
+/// answered no grant line (every account has at least `USAGE`). Never
+/// "no grants": a check of administration rights fails closed.
+async fn privileges(core: &Arc<Core>, caller: &Caller) -> Result<grants::Privileges, SprigError> {
+    let r = run_sql(core, caller, "-", "SHOW GRANTS".to_owned())
+        .await
+        .map_err(|e| grants_unavailable(&e))?;
+    privileges_of(&r)
+}
+
+/// [`privileges`] from a `SHOW GRANTS` reply.
+///
+/// # Errors
+/// As [`privileges`], for a reply without a grant line.
+pub(super) fn privileges_of(
+    r: &sprig_api::proto::v1::ExecuteResponse,
+) -> Result<grants::Privileges, SprigError> {
+    let lines: Vec<String> = rows_of(r)
+        .into_iter()
+        .filter_map(|row| row.into_iter().next().flatten())
+        .collect();
+    if lines.is_empty() {
+        return Err(grants_unavailable(&"SHOW GRANTS answered no grant"));
+    }
+    Ok(grants::Privileges::of(&lines))
+}
+
+/// 39301: the caller's grants couldn't be read, so a sign-in or an
+/// impersonation that depends on them is refused; the client retries.
+pub(super) fn grants_unavailable(why: &dyn std::fmt::Display) -> SprigError {
+    SprigError::new(
+        SprigCode::AuthUnavailable,
+        format!(
+            "your privileges can't be read right now, so what this sign-in or request needs (a second factor, administration rights) can't be checked; retry ({why})"
+        ),
+    )
+}
+
+async fn challenge_seconds(core: &Arc<Core>, tenant: Option<TenantId>) -> Result<u64, SprigError> {
     core.studio
         .tenant_get(&sprig_auth::settings::MFA_CHALLENGE_SECONDS, tenant, None)
+        .await
 }
 
-fn sign(
+async fn sign(
     core: &Arc<Core>,
     kind: &str,
     caller: &Caller,
     client: &str,
 ) -> Result<(String, u64), SprigError> {
     let (t, u) = ids(caller)?;
-    let ttl = challenge_seconds(core, Some(t));
+    let ttl = challenge_seconds(core, Some(t)).await?;
     let ticket = core.studio.tokens.sign_ticket(&json!({
         "kind": kind,
         "ten": caller.principal.tenant_name,
@@ -221,14 +343,14 @@ pub(super) async fn after_password(
         return Ok(None);
     };
     if store.has_active(t, u).await? {
-        let (ticket, ttl) = sign(core, "mfa", caller, client)?;
+        let (ticket, ttl) = sign(core, "mfa", caller, client).await?;
         return Ok(Some(json_response(
             200,
             &json!({ "challenge": ticket, "methods": ["totp", "recovery"], "expires_in": ttl }),
         )));
     }
-    if required(core, caller).await {
-        let (ticket, ttl) = sign(core, "enrol", caller, client)?;
+    if required(core, caller).await? {
+        let (ticket, ttl) = sign(core, "enrol", caller, client).await?;
         tracing::info!(target: "sprig_audit", event = "auth.login_failed", reason = "mfa_enrolment_required",
             user = %caller.principal.user, "a second factor must be enrolled first");
         return Ok(Some(json_response(
@@ -267,7 +389,7 @@ async fn sign_in(
         now,
     )
     .await?;
-    let limits = core.studio.limits_for(p.tenant);
+    let limits = core.studio.limits_for(p.tenant).await?;
     let issued = core
         .studio
         .tokens
@@ -429,7 +551,7 @@ pub(super) async fn factors(
         let left = list.iter().filter(|f| f.kind == "recovery").count();
         return Ok(json_response(
             200,
-            &json!({ "factors": shown, "recovery_left": left, "required": required(core, &caller).await }),
+            &json!({ "factors": shown, "recovery_left": left, "required": required(core, &caller).await? }),
         ));
     }
     let hdrs = Hdrs::of(&req);
@@ -520,7 +642,7 @@ pub(super) async fn factors(
                 (tid, uid)
             } else {
                 // An administrator's reset.
-                let p = privileges(core, &caller).await;
+                let p = privileges(core, &caller).await?;
                 if !(p.tenant_admin || p.create_user) {
                     return Err(SprigError::standard(
                         1227,
@@ -614,7 +736,7 @@ pub(super) async fn impersonate(
         return Err(imp_denied("impersonation needs a reason"));
     }
     // An administrator over the tenant: the caller's own or a descendant.
-    let privs = privileges(core, &caller).await;
+    let privs = privileges(core, &caller).await?;
     if !privs.tenant_admin {
         return Err(imp_denied(
             "impersonation needs SPRIG_TENANT_ADMIN over the user's tenant",
@@ -637,19 +759,11 @@ pub(super) async fn impersonate(
         .and_then(|s| s.parse().ok())
         .map(TenantId);
     // auth.impersonation at the user's tenant (an ancestor may lock it off).
-    let on = core
-        .studio
-        .tenant_get(&sprig_auth::settings::IMPERSONATION, target_tid, None);
-    if on.as_ref() != "on" {
+    let Some(max) = impersonation_limit(&core.studio, target_tid).await? else {
         return Err(imp_denied(format!(
             "auth.impersonation is off for tenant {target_tenant}"
         )));
-    }
-    let max = core.studio.tenant_get(
-        &sprig_auth::settings::IMPERSONATION_MAX_MINUTES,
-        target_tid,
-        None,
-    );
+    };
     let minutes = b["minutes"].as_u64().unwrap_or(max.min(15));
     if minutes == 0 || minutes > max {
         return Err(imp_denied(format!(
@@ -657,7 +771,11 @@ pub(super) async fn impersonate(
         )));
     }
     // A second factor first, when one is required of the caller.
-    if required(core, &caller).await && !s.claims.amr.iter().any(|m| m == "otp" || m == "rec") {
+    // The grants read above decide `admins`: no second read that could
+    // fail differently.
+    let rule = mfa_rule(&core.studio, caller.principal.tenant).await?;
+    let stepped_up = s.claims.amr.iter().any(|m| m == "otp" || m == "rec");
+    if rule_covers(&rule, || async { Ok(privs.clone()) }).await? && !stepped_up {
         return Err(SprigError::new(
             SprigCode::MfaRequired,
             "impersonation needs a session signed in with a second factor (auth.mfa_required)",
@@ -687,7 +805,7 @@ pub(super) async fn impersonate(
             principal: target.clone(),
             ..caller.clone()
         };
-        if privileges(core, &tc).await.tenant_admin {
+        if privileges(core, &tc).await?.tenant_admin {
             return Err(imp_denied(format!(
                 "{user} administers your tenant: administrators can't be impersonated"
             )));

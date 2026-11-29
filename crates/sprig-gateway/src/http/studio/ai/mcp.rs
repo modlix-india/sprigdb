@@ -938,9 +938,8 @@ impl Backend for CoreBackend<'_> {
         let cat = self.core.studio.load_tenant(Some(tenant)).await?;
         let settings = McpSettings::read(&GatewayLookup {
             st: &self.core.studio,
-            tenant: Some(tenant),
             db: None,
-            cat,
+            cat: cat.clone(),
         });
         Ok(Signed {
             who: Who {
@@ -952,6 +951,7 @@ impl Backend for CoreBackend<'_> {
             env: Arc::new(CoreEnv {
                 core: Arc::clone(self.core),
                 caller,
+                cat,
             }),
         })
     }
@@ -966,30 +966,45 @@ impl Backend for CoreBackend<'_> {
     }
 }
 
+/// `ai.share_data` for a tenant (its catalog `cat`) and database `db`.
+/// Without a catalog (no tenant) it's off: tenant data never leaves on
+/// this gateway's own scopes.
+pub(crate) fn share_data_in(
+    st: &crate::http::studio::StudioState,
+    cat: Option<&Arc<sprig_catalog::TenantCatalog>>,
+    db: Option<&str>,
+) -> bool {
+    cat.is_some_and(|cat| {
+        GatewayLookup {
+            st,
+            db,
+            cat: Some(Arc::clone(cat)),
+        }
+        .flag(&SHARE_DATA)
+    })
+}
+
 /// Tools as one caller, through the gateway.
 struct CoreEnv {
     core: Arc<Core>,
     caller: Caller,
+    /// The tenant's catalog `sign_in` loaded (one per request): every tool
+    /// call's `ai.share_data` is read from it, never from this gateway's
+    /// scopes for a tenant its cache dropped.
+    cat: Option<Arc<sprig_catalog::TenantCatalog>>,
 }
 
 #[async_trait]
 impl McpEnv for CoreEnv {
     fn share_data(&self, db: Option<&str>) -> bool {
-        GatewayLookup {
-            st: &self.core.studio,
-            tenant: self.caller.principal.tenant,
-            db,
-            cat: None,
-        }
-        .flag(&SHARE_DATA)
+        share_data_in(&self.core.studio, self.cat.as_ref(), db)
     }
 
     fn host(&self, share_data: bool) -> Arc<dyn ToolHost> {
-        Arc::new(GatewayHost::new(
-            Arc::clone(&self.core),
-            self.caller.clone(),
-            share_data,
-        ))
+        Arc::new(
+            GatewayHost::new(Arc::clone(&self.core), self.caller.clone(), share_data)
+                .with_catalog(self.cat.clone()),
+        )
     }
 
     async fn file_glossary(&self, p: &Proposal) -> sprig_common::Result<()> {

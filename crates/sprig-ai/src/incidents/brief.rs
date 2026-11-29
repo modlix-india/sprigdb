@@ -9,12 +9,19 @@
 //! Incident fingerprint 3f09a1c2b7de: code 39100 (ER_SPRIG_CLUSTER_UNAVAILABLE), component controller, span loop.balancer.
 //! Count: 12 in the last hour; 7-day baseline 0.2 per hour. 40 since first seen 3 hours ago, from 2 processes.
 //! New fingerprint.
-//! Topology: 1 DC; this DC has 2 gateways, 1 worker and 2 clusters (1 primary_replica of 3 nodes, 1 galera of 3 nodes).
-//! Versions: SprigDB 0.9.0; MariaDB 11.8.2.
+//! Topology: 1 DC; this DC has 3 gateways, 1 worker, 3 engine nodes (3 active) and 40 units (40 of 3 voters).
+//! Versions: SprigDB 0.9.0.
 //! ```
 //!
-//! Every name that could appear (DCs, clusters, nodes and their
-//! addresses, processes, tenants) is registered with the egress gate's
+//! The engine part counts the DC's storage-engine nodes by state and its
+//! units by voters. MariaDB clusters (the earlier layout) are named, with
+//! their kinds and server versions, only where the DC still has some in
+//! service, as in `... 3 engine nodes (3 active), 40 units (40 of 3 voters)
+//! and 1 MariaDB cluster (1 galera of 3 nodes).` and `Versions: SprigDB
+//! 0.9.0; MariaDB 11.8.2.`
+//!
+//! Every name that could appear (DCs, nodes and their addresses, MariaDB
+//! clusters, processes, tenants) is registered with the egress gate's
 //! scrubber before the text leaves ([`Names`]), so even a name that found
 //! its way into a span becomes a placeholder. Counts of a million or more
 //! are written with separators, so the scrubber doesn't take them for
@@ -32,7 +39,7 @@ use crate::egress::{NameKind, Scrubber};
 pub const TRIAGE_RULES: &str = "\
 You read one incident from SprigDB's error intake: an error code, where it happened, counts against its 7-day baseline, versions and the topology. No data, no names.
 - noise: expected application behaviour at about its usual rate (syntax errors, duplicate keys, missing tables, lock waits, failed or throttled logins), or a limit doing its job at its usual rate.
-- needs_advice: a fault in SprigDB or its servers (clusters, catalogs, backends, pools, replication, jobs), a rate well above its baseline, anything about data safety or an internal error, or anything new that SprigDB itself raised.
+- needs_advice: a fault in SprigDB or its servers (engine nodes and units, replication, catalogs, MariaDB clusters where there are any, pools, jobs), a rate well above its baseline, anything about data safety or an internal error, or anything new that SprigDB itself raised.
 Answer with exactly one word: noise or needs_advice.";
 
 /// What the advice turn is told, after the administration prompt.
@@ -57,11 +64,20 @@ pub struct Topology {
     pub gateways: u32,
     /// Workers registered in this DC.
     pub workers: u32,
-    /// This DC's clusters in service.
+    /// This DC's storage-engine nodes by registry state (`active`,
+    /// `draining`, `dead`, `removed`); empty when no node replicates.
+    #[serde(default)]
+    pub nodes: BTreeMap<String, u32>,
+    /// This DC's engine units by number of voters.
+    #[serde(default)]
+    pub units: BTreeMap<u32, u32>,
+    /// This DC's MariaDB clusters in service (the earlier layout; none on
+    /// an engine-only deployment).
+    #[serde(default)]
     pub clusters: Vec<ClusterShape>,
 }
 
-/// One cluster's shape.
+/// One MariaDB cluster's shape.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClusterShape {
     /// `primary_replica`, `galera`, `single_node` or `external`.
@@ -80,34 +96,59 @@ impl Topology {
     /// `Topology: ...` (module docs).
     #[must_use]
     pub fn summary(&self) -> String {
-        let mut shapes: BTreeMap<(&str, u32), u32> = BTreeMap::new();
-        for c in &self.clusters {
-            *shapes.entry((c.kind.as_str(), c.nodes)).or_default() += 1;
-        }
-        let shapes: Vec<String> = shapes
-            .iter()
-            .map(|((kind, nodes), n)| format!("{n} {kind} of {}", plural(*nodes, "node", "nodes")))
-            .collect();
-        let n = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
-        let clusters = if shapes.is_empty() {
-            plural(n, "cluster", "clusters")
-        } else {
-            format!(
-                "{} ({})",
-                plural(n, "cluster", "clusters"),
-                shapes.join(", ")
-            )
-        };
-        format!(
-            "Topology: {}; this DC has {}, {} and {}.",
-            plural(self.dcs.max(1), "DC", "DCs"),
+        let mut parts = vec![
             plural(self.gateways, "gateway", "gateways"),
             plural(self.workers, "worker", "workers"),
-            clusters
+        ];
+        let nodes: u32 = self.nodes.values().sum();
+        if nodes > 0 {
+            let states: Vec<String> = self.nodes.iter().map(|(s, n)| format!("{n} {s}")).collect();
+            parts.push(format!(
+                "{} ({})",
+                plural(nodes, "engine node", "engine nodes"),
+                states.join(", ")
+            ));
+            let units: u32 = self.units.values().sum();
+            let voters: Vec<String> = self
+                .units
+                .iter()
+                .map(|(v, n)| format!("{n} of {}", plural(*v, "voter", "voters")))
+                .collect();
+            parts.push(if voters.is_empty() {
+                plural(units, "unit", "units")
+            } else {
+                format!("{} ({})", plural(units, "unit", "units"), voters.join(", "))
+            });
+        } else if self.clusters.is_empty() {
+            parts.push("no replicated engine nodes".to_owned());
+        }
+        if !self.clusters.is_empty() {
+            let mut shapes: BTreeMap<(&str, u32), u32> = BTreeMap::new();
+            for c in &self.clusters {
+                *shapes.entry((c.kind.as_str(), c.nodes)).or_default() += 1;
+            }
+            let shapes: Vec<String> = shapes
+                .iter()
+                .map(|((kind, nodes), n)| {
+                    format!("{n} {kind} of {}", plural(*nodes, "node", "nodes"))
+                })
+                .collect();
+            let n = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
+            parts.push(format!(
+                "{} ({})",
+                plural(n, "MariaDB cluster", "MariaDB clusters"),
+                shapes.join(", ")
+            ));
+        }
+        let last = parts.pop().unwrap_or_default();
+        format!(
+            "Topology: {}; this DC has {} and {last}.",
+            plural(self.dcs.max(1), "DC", "DCs"),
+            parts.join(", ")
         )
     }
 
-    /// The server versions, lowest first.
+    /// The MariaDB clusters' server versions, lowest first.
     #[must_use]
     pub fn servers(&self) -> Vec<String> {
         let mut v: Vec<String> = self
@@ -238,7 +279,7 @@ pub fn intake(rec: &IncidentRecord, why: Why, topology: &Topology, now_ms: u64) 
         if rec.code == 0 {
             "no code".to_owned()
         } else {
-            "a MariaDB error".to_owned()
+            "a MariaDB-compatible error".to_owned()
         }
     } else {
         rec.code_name.clone()

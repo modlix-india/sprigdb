@@ -310,7 +310,6 @@ function Tenants() {
             <th scope="col">State</th>
             <th scope="col">Home DC</th>
             <th scope="col">Children</th>
-            <th scope="col">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -325,13 +324,6 @@ function Tenants() {
               <td>{t.state}</td>
               <td>{t.home_dc}</td>
               <td>{t.child_count}</td>
-              <td>
-                <Action
-                  label="Run the sharding advisor"
-                  target={t.name}
-                  run={(reason) => ops(`tenants/${encodeURIComponent(t.name)}/advisor:run`, { body: { reason } })}
-                />
-              </td>
             </tr>
           ))}
         </tbody>

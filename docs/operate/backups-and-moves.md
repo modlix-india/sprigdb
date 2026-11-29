@@ -7,15 +7,51 @@ sidebar:
 
 # Backups and moves
 
-This page covers copying a tenant out and back in with `sprigctl tenant export` and `import`, moving tenants and shards between clusters online, and backing up the two things SprigDB's state lives in: MariaDB and etcd.
+This page covers backing up a tenant on SprigDB's storage engine and restoring it to a moment, copying a tenant out and back in with `sprigctl tenant export` and `import`, and backing up etcd and the secrets.
 
 | You want to | Use |
 |---|---|
+| A backup of a tenant, and restore to any moment of the last `backup.pitr_days` (restore to a moment not built yet on replicated nodes) | `sprigctl tenant backup`, `backups` and `restore` |
 | A portable copy of one tenant, or to clone it into another | `sprigctl tenant export` and `import` |
-| Move a tenant or a shard to another cluster, online | `sprigctl shard move` |
-| Move a tenant to another data centre, online | `sprigctl tenant move` ([Data centres](data-centres.md)) |
-| Recover from losing a cluster's data | A MariaDB backup with the matching etcd snapshot |
+| Move one copy of a tenant's data to another node | `sprigctl unit move` ([Clusters](clusters.md#units)) |
 | Recover the control plane | An etcd snapshot |
+
+## Back up a tenant
+
+Every node backs up the tenants whose data its engine holds:
+
+- a **daily backup** of each tenant, after `backup.daily_hour` (02:00 UTC), at one point of the tenant's commit log, cut into content-named chunks: chunks that didn't change since the last backup are referenced, not copied;
+- a **continuous archive** of every tenant's commit log, in closed segments.
+
+Everything is sealed with the tenant's key, and the backups read the engine at most `backup.rate_mb_per_sec` (32 MiB/s), so live commits keep their latency.
+
+```sh
+sprigctl --endpoint https://node1.example.com:8443 tenant backup acme      # a backup now
+sprigctl --endpoint https://node1.example.com:8443 tenant backups acme     # the tenant's backups
+sprigctl --endpoint https://node1.example.com:8443 tenant restore acme --to 2026-11-23T10:15:00Z --as acme-restored
+sprigctl --endpoint https://node1.example.com:8443 tenant backup-check acme --to -2h
+```
+
+These commands go to the gateway whose engine holds the tenant (`--endpoint`), which passes tenant lookups and creation on to the controller.
+
+- `restore` creates a new tenant (`--as`, default `<tenant>-restored`) and restores into it the tenant as it stood at `--to`: the newest backup at or before that moment, plus the archived changes up to it. The original tenant isn't touched.
+- `backup-check` rebuilds the tenant as of a moment in a scratch engine on the gateway and prints its checksum, without creating anything.
+- A time is `now`, an RFC 3339 time (`2026-11-23T15:45:00+05:30`), milliseconds since the epoch, or a duration ago (`-30s`, `-15m`, `-2h`, `-1d`).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `backup.enabled` | `true` | Back up the tenant: the daily backup and the continuous archive |
+| `backup.location` | empty | Where backups go: an absolute path, `file:///path`, or `s3://bucket/prefix?endpoint=URL&region=R`. Empty: `<engine dir>/backups` |
+| `backup.pitr_days` | `7` | Any moment in this many past days can be restored |
+| `backup.daily_keep_days` | `30` | Daily backups are kept this many days |
+| `backup.daily_hour` | `2` | The hour (UTC) after which each day's backups are taken |
+| `backup.rate_mb_per_sec` | `32` | How fast a backup reads the engine (0: no limit) |
+
+All are operator-only. On the node, `SPRIGDB_BACKUP_KEY_FILE` names the installation's backup key (default `<engine dir>/backup.key`, made on first use), `SPRIGDB_BACKUP_LOCATION` the default location, and `SPRIGDB_BACKUP=off` turns the service off.
+
+**Keep a copy of the backup key off the node.** Backups can't be read without it.
+
+**Not yet on replicated nodes:** the continuous archive, and so restore to a moment, runs only on a node that isn't one of several Raft replicas. On replicated nodes, `sprigctl tenant backup` still takes a backup on demand. The daily backup isn't coordinated between replicas yet: every node that holds a copy of the tenant takes its own, so with the default location (`<engine dir>/backups` on each node) a three-node cluster keeps three daily backups of each tenant.
 
 ## Export a tenant
 
@@ -94,7 +130,9 @@ sprigctl tenant import /backups/acme-2026-11-13 --into acme --verify-only \
     --gateway gw.fra1.internal:3306 --user acme.admin
 ```
 
-## Move a tenant or a shard to another cluster
+## Move a tenant or a shard to another MariaDB cluster
+
+This section and the next belong to SprigDB's earlier MariaDB-based layout. Tenants on the storage engine don't use the mover; their data moves between nodes with `sprigctl unit move`, and a large table splits with `sprigctl shard split` ([Shards and table groups](../concepts/shards-and-table-groups.md)).
 
 The mover copies data between clusters while clients keep writing, then switches ownership in a short write hold.
 
@@ -177,7 +215,7 @@ Each runs as a mover job, online, and shows in `sprigctl job list`. The balancer
 
 ## Back up MariaDB
 
-SprigDB keeps every tenant's data in ordinary MariaDB schemas, so back up each cluster with MariaDB's own tools. `mariadb-backup` takes a consistent physical copy of a running server:
+For tenants on MariaDB clusters of the earlier layout, back up each cluster with MariaDB's own tools. `mariadb-backup` takes a consistent physical copy of a running server:
 
 ```sh
 mariadb-backup --backup --stream=xbstream --user=backup --password='s3cret-Passw0rd' \
@@ -203,7 +241,7 @@ Point-in-time restore from archived binlogs isn't supported yet.
 
 ## Back up etcd
 
-etcd holds the control plane: tenants and their homes, shard maps, cluster records, settings at global, dc and cluster scope, operators, and jobs. It holds no secrets: credentials are referenced, never stored.
+etcd holds the control plane: tenants and their homes, the units' descriptors and the node records, settings at global, dc and cluster scope, operators, and jobs. Tenants' data isn't in etcd. It holds no secrets: credentials are referenced, never stored.
 
 ```sh
 etcdctl --endpoints https://etcd-fra1-0:2379 \
@@ -219,15 +257,16 @@ Keep etcd small: the Ansible role and the Helm chart set up periodic auto-compac
 
 Restored data is useless without the files that open it. Keep a copy of these, separately from the data backups and off the hosts:
 
+- each node's backup key (`SPRIGDB_BACKUP_KEY_FILE`);
 - the credential files the cluster records reference (`sprig_ctl`, `sprig_repl`);
 - the gateways' `backends_file` and its secret;
 - `workload_key_file`, which sealed query samples are encrypted under;
 - `[recovery] extract_key_file`, which diverged-transaction extracts are sealed under;
 - Admin API and service tokens, and the TLS CA and keys.
 
-## Restore
+## Restore a MariaDB data centre
 
-A restore puts back the data and the control plane as of one moment. Everything written after it is gone.
+For the earlier layout, a restore puts back the data and the control plane as of one moment. Everything written after it is gone.
 
 1. Stop SprigDB's processes in the affected data centre.
 2. Restore each MariaDB node (`mariadb-backup --prepare`, then `--copy-back` or `--move-back` into an empty data directory).

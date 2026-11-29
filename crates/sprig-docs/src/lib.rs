@@ -12,7 +12,9 @@
 //!   - [`chunk`] cuts a page into chunks and finds exact identifiers;
 //!   - [`split`] cuts any text into chunks, as retrieval indexes do with
 //!     their tables' rows;
-//!   - [`pack`] is the reproducible pack file, written and verified;
+//!   - [`pack`] is the reproducible pack file, written and verified, and
+//!     the pack this binary was built for ([`pack::pinned`]);
+//!   - [`pinfile`] is `docs/pack.sha256`, which names that pack;
 //!   - [`search`] is in-process BM25, cosine and reciprocal-rank fusion;
 //!   - [`index`] is one release's pack in memory, as every node serves
 //!     docs search from it;
@@ -27,6 +29,7 @@ pub mod index;
 pub mod metrics_scan;
 pub mod pack;
 pub mod page;
+pub mod pinfile;
 pub mod reference;
 pub mod search;
 pub mod settings;

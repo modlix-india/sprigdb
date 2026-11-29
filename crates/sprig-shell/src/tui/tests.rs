@@ -326,12 +326,12 @@ fn dashboard_sessions() {
     );
     a.on_key(key(KeyCode::Char('3')));
     a.on_msg(Msg::Dash(Panel {
-        view: "clusters".into(),
+        view: "nodes".into(),
         note: Some("operators only: add admin_url (and admin_token_file) to the profile".into()),
         ..Panel::default()
     }));
     a.dash.polled = None;
-    golden("dash_clusters.txt", &screen(&mut a, 100, 16));
+    golden("dash_nodes.txt", &screen(&mut a, 100, 16));
 }
 
 #[test]

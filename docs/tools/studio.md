@@ -489,8 +489,8 @@ Operator mode is for platform operators. It opens at `/studio/ops/` and has its 
 | Page | Shows |
 |---|---|
 | Data centers | Each DC's kind, state, epoch and whether it votes in the global tier, and measured latency between DCs |
-| Clusters | Each cluster's id, name, DC, topology, state, nodes and server version |
-| Tenants and placement | Each tenant's id, state, home DC and children; a tenant's shards with their cluster, size, load and pinning, and the clusters it could use with how full they are; **Run the sharding advisor** |
+| Clusters | Each MariaDB cluster's id, name, DC, topology, state, nodes and server version (the earlier MariaDB-based layout). The storage engine's nodes and units aren't on a page yet: use `sprigctl node list` and `sprigctl unit balance`, or the `nodes` and `units` views of `sprig top` |
+| Tenants and placement | Each tenant's id, state, home DC and children; a tenant's shards with their cluster, size, load and pinning, and the clusters it could use with how full they are (the earlier MariaDB layout); **Run the sharding advisor**, which isn't built on the storage engine: the controller has no advisor route in this release |
 | Moves and splits | The mover's jobs with rows copied, catch-up lag and cutover holds; **Cancel** |
 | Jobs | Every job with its owner, attempts, start and error |
 | Failovers | The failover records |

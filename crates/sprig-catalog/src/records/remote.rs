@@ -16,6 +16,12 @@
 //! every replicated gateway when the unit has no descriptor), following
 //! hints, for up to 15 s. A DC whose engines don't replicate must have
 //! exactly one ready gateway: none, or several, is 39070 (retryable).
+//!
+//! **Table sizes** ([`RecordStore::table_sizes`], `CatalogPeer.TableSizes`)
+//! go to the same nodes in the same order, but any replica of the unit
+//! answers from its own copy (the leader first); a node with no replica
+//! answers 39110 and the next is asked; a node of a build without the call
+//! (`Unimplemented`, a rolling upgrade) ends it at once with `None`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,14 +30,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sprig_api::proto::internal::catalog_op::Op;
 use sprig_api::proto::internal::catalog_peer_client::CatalogPeerClient;
-use sprig_api::proto::internal::{CatalogEntry, CatalogOp, CatalogReply, CatalogScan};
+use sprig_api::proto::internal::{
+    CatalogEntry, CatalogOp, CatalogReply, CatalogScan, TableSizesRequest,
+};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{ListOpts, MetaStore, Record, Versioned};
 use tokio::sync::mpsc;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-use super::{RecordStore, RecordTx, unavailable};
+use super::{RecordStore, RecordTx, TableSize, TableSizes, unavailable};
 use crate::units::UnitDescriptor;
 
 /// The variable naming the engine node's peer listener.
@@ -424,6 +432,95 @@ impl RecordStore for RemoteRecords {
             fresh = true;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    async fn table_sizes(&self, tenant: TenantId, objects: &[u32]) -> Result<Option<TableSizes>> {
+        // Any replica of the unit answers (sizes are read from its own
+        // copy), so the order `begin` uses is only a preference: a node
+        // holding no replica answers 39110 and the next is asked.
+        let deadline = Instant::now() + FIND_LEADER;
+        let mut fresh = false;
+        loop {
+            let targets = self.targets(tenant.0, fresh).await?;
+            let mut last: Option<SprigError> = None;
+            for t in &targets {
+                match self.sizes_at(t, tenant, objects).await {
+                    Ok(s) => return Ok(s),
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            Some(SprigCode::ShardMoved | SprigCode::CatalogUnavailable)
+                        ) =>
+                    {
+                        last = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let only_one = targets.len() == 1 && targets[0].raft.is_none();
+            if only_one || Instant::now() >= deadline {
+                return Err(last.unwrap_or_else(|| unavailable("no engine node answered")));
+            }
+            fresh = true;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl RemoteRecords {
+    /// `tenant`'s table sizes from the node at `t`.
+    /// `None` when the node is of a build without `TableSizes` (a rolling
+    /// upgrade): said at once, not retried.
+    async fn sizes_at(
+        &self,
+        t: &Target,
+        tenant: TenantId,
+        objects: &[u32],
+    ) -> Result<Option<TableSizes>> {
+        let mut client = self.client(t)?;
+        let req = TableSizesRequest {
+            tenant: tenant.0,
+            objects: objects.to_vec(),
+        };
+        let r = match tokio::time::timeout(OP_TIMEOUT, client.table_sizes(req)).await {
+            Ok(Ok(r)) => r.into_inner(),
+            Ok(Err(s)) if s.code() == tonic::Code::Unimplemented => return Ok(None),
+            Ok(Err(s)) => {
+                self.forget(t);
+                return Err(unavailable(format!(
+                    "engine node {}: {}",
+                    t.addr,
+                    s.message()
+                )));
+            }
+            Err(_) => {
+                self.forget(t);
+                return Err(unavailable(format!("engine node {} didn't answer", t.addr)));
+            }
+        };
+        if r.error_code != 0 {
+            let code = u16::try_from(r.error_code)
+                .ok()
+                .and_then(SprigCode::from_number)
+                .unwrap_or(SprigCode::Internal);
+            return Err(SprigError::new(code, r.error_message));
+        }
+        Ok(Some(TableSizes {
+            node: r.node,
+            leader: r.leader,
+            tables: r
+                .tables
+                .into_iter()
+                .map(|s| TableSize {
+                    object: s.object,
+                    rows: s.rows,
+                    rows_from: s.rows_from,
+                    stats_at_ms: s.stats_at_ms,
+                    data_bytes: s.data_bytes,
+                    index_bytes: s.index_bytes,
+                })
+                .collect(),
+        }))
     }
 }
 

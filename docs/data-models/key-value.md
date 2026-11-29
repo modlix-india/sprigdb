@@ -7,7 +7,21 @@ sidebar:
 
 # Key-value
 
-SprigDB stores keys and their values in MariaDB tables and serves them over the Redis protocol, a REST and gRPC key-value API, and SQL. Use it for sessions, caches, counters, leaderboards and queues of work that your application already writes with a Redis client, without running a separate Redis server.
+SprigDB stores keys and their values and serves them over the Redis protocol, a REST and gRPC key-value API, and SQL. Use it for sessions, caches, counters, leaderboards and queues of work that your application already writes with a Redis client, without running a separate Redis server.
+
+## Redis databases on the storage engine
+
+On SprigDB's storage engine, each Redis database (`SELECT n`) is stored by the engine's own Redis store, in the tenant's range of keys: each key has a metadata entry (its type, and a small hash or list inline), element entries, and an expiry entry.
+
+- **A batch, one commit.** The commands a client pipelines run as one engine transaction with one commit, and each reply goes out only once that commit is durable. A command that fails its own check (`WRONGTYPE`, a value that isn't an integer) changes nothing, and the rest of the batch still applies, as in Redis.
+- **Hot keys.** Batches that all write one key queue on it and run in turn as one transaction, so many clients on one counter share a lock hand-off and a log sync.
+- **Linearizable per key.** Writes of a key run one after another; reads take no lock and see the latest version queued for commit.
+- **Expiry** is lazy, as in Redis: a key whose time has passed reads as absent at once, and the next write of it removes it. A sweeper deletes the keys nobody touches, to give their space back.
+- **Transactions and scripts.** `MULTI`/`EXEC` and Lua scripts commit once, whatever keys they touch: a tenant's Redis databases are all in its own unit.
+- **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. A write to one fails with 39729. They need `SELECT` on the table's name or on the database.
+- **Not on the storage engine yet:** search indexes on Redis databases (`FT.*`), and sharding.
+
+The rest of this page describes namespaces as MariaDB tables, the layout of SprigDB's earlier MariaDB-based design, and the REST and gRPC key-value API, which hasn't been verified on the storage engine yet. Where a section says MariaDB, it applies to that layout.
 
 ## Namespaces and Redis databases
 

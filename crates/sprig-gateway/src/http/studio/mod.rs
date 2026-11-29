@@ -150,6 +150,42 @@ pub enum StudioSource {
     },
 }
 
+/// Where [`StudioState`] reads tenants' catalogs for their settings.
+#[async_trait::async_trait]
+pub trait SettingsCatalogs: Send + Sync {
+    /// The snapshot cached for `tenant`, if any.
+    fn cached(
+        &self,
+        tenant: sprig_common::ids::TenantId,
+    ) -> Option<Arc<sprig_catalog::TenantCatalog>>;
+    /// `tenant`'s catalog at the directory's latest versions.
+    ///
+    /// # Errors
+    /// The load's.
+    async fn load(
+        &self,
+        tenant: sprig_common::ids::TenantId,
+    ) -> Result<Arc<sprig_catalog::TenantCatalog>, SprigError>;
+}
+
+#[async_trait::async_trait]
+impl SettingsCatalogs for crate::tenant::TenantServices {
+    fn cached(
+        &self,
+        tenant: sprig_common::ids::TenantId,
+    ) -> Option<Arc<sprig_catalog::TenantCatalog>> {
+        self.cache.cached(tenant)
+    }
+    async fn load(
+        &self,
+        tenant: sprig_common::ids::TenantId,
+    ) -> Result<Arc<sprig_catalog::TenantCatalog>, SprigError> {
+        self.cache
+            .get(tenant, sprig_catalog::Freshness::Latest)
+            .await
+    }
+}
+
 /// What Studio's routes share.
 pub struct StudioState {
     /// Token sessions: signing, verifying, refreshing.
@@ -162,6 +198,9 @@ pub struct StudioState {
     global: Option<Arc<dyn MetaStore>>,
     /// Tenant services: the catalog writer for API keys.
     tenants: Option<Arc<crate::tenant::TenantServices>>,
+    /// Where tenants' catalogs for setting reads come from: the tenant
+    /// services' cache (a test's own in its place).
+    catalogs: Option<Arc<dyn SettingsCatalogs>>,
     /// Open cursors.
     pub cursors: Arc<cursors::CursorRegistry>,
     /// Second factors in the tenant catalogs.
@@ -218,11 +257,20 @@ impl StudioState {
             login,
             global,
             tenants: None,
+            catalogs: None,
             cursors: Arc::default(),
             factors: None,
             factor_keys: None,
             operator_token: None,
         }
+    }
+
+    /// With `catalogs` for tenants' settings in place of the tenant
+    /// services' cache (tests).
+    #[must_use]
+    pub fn with_catalogs(mut self, catalogs: Arc<dyn SettingsCatalogs>) -> Self {
+        self.catalogs = Some(catalogs);
+        self
     }
 
     /// With the tenant services (API keys, and token sessions in the tenant
@@ -237,6 +285,7 @@ impl StudioState {
             self.tokens = Arc::new(Tokens::new(Arc::clone(self.tokens.keys()), store));
             self.factors = Some(sprig_auth::mfa::FactorStore::new(t.auth.clone()));
         }
+        self.catalogs = tenants.clone().map(|t| -> Arc<dyn SettingsCatalogs> { t });
         self.tenants = tenants;
         self
     }
@@ -356,50 +405,80 @@ impl StudioState {
 
     /// The session limits for `tenant`'s users: `studio.session_*` and
     /// `auth.token_ttl_seconds`, `auth.refresh_ttl_hours` resolved through
-    /// the tenant tree.
+    /// the tenant tree ([`Self::settings_catalog`]).
+    ///
+    /// # Errors
+    /// 39301 when the tenant's catalog can't be loaded.
+    pub async fn limits_for(
+        &self,
+        tenant: Option<sprig_common::ids::TenantId>,
+    ) -> Result<Limits, SprigError> {
+        let cat = self.settings_catalog(tenant).await?;
+        Ok(self.limits_in(cat.as_deref()))
+    }
+
+    /// [`Self::limits_for`] over the catalog `cat`.
     #[must_use]
-    pub fn limits_for(&self, tenant: Option<sprig_common::ids::TenantId>) -> Limits {
+    pub fn limits_in(&self, cat: Option<&sprig_catalog::TenantCatalog>) -> Limits {
         if let StudioSource::Fixed(_, l) = &self.source {
             return *l;
         }
-        let idle = self.tenant_get(&sprig_studio::settings::SESSION_IDLE_MINUTES, tenant, None);
+        let idle = self.tenant_get_in(&sprig_studio::settings::SESSION_IDLE_MINUTES, cat, None);
         let max_h = self
-            .tenant_get(&sprig_studio::settings::SESSION_MAX_HOURS, tenant, None)
-            .min(self.tenant_get(&REFRESH_TTL_HOURS, tenant, None));
+            .tenant_get_in(&sprig_studio::settings::SESSION_MAX_HOURS, cat, None)
+            .min(self.tenant_get_in(&REFRESH_TTL_HOURS, cat, None));
         Limits {
             idle: Duration::from_secs(idle * 60),
             max_age: Duration::from_secs(max_h * 3600),
-            access_ttl: Duration::from_secs(self.tenant_get(&TOKEN_TTL_SECONDS, tenant, None)),
+            access_ttl: Duration::from_secs(self.tenant_get_in(&TOKEN_TTL_SECONDS, cat, None)),
         }
     }
 
-    /// [`StudioState::limits_for`] the tenant a refresh token names.
-    async fn limits_for_refresh(&self, token: &str) -> Limits {
-        let name = sprig_auth::token::parse_refresh(token).map(|(t, _)| t.to_owned());
-        let tid = match (name, &self.login) {
-            (Some(n), Some(login)) => match login.source() {
+    /// [`StudioState::limits_for`] the tenant a refresh token names (`-`:
+    /// none, a login without a tenant).
+    ///
+    /// # Errors
+    /// 39301 when the tenant can't be looked up or its catalog loaded;
+    /// 1045 when the token is malformed or its tenant no longer exists
+    /// (renamed or dropped), never this gateway's own limits in place of
+    /// the tenant's.
+    async fn limits_for_refresh(&self, token: &str) -> Result<Limits, SprigError> {
+        let tid = match &self.login {
+            Some(login) => match login.source() {
                 LoginSource::Catalog(cl) => {
-                    cl.tenants().lookup(&n).await.ok().flatten().map(|t| t.id)
+                    let Some((name, _)) = sprig_auth::token::parse_refresh(token) else {
+                        return Err(session::denied("the refresh token is not valid; sign in"));
+                    };
+                    if name == "-" {
+                        None
+                    } else {
+                        let t = cl
+                            .tenants()
+                            .lookup(name)
+                            .await
+                            .map_err(|e| settings_unavailable(&e))?;
+                        Some(refresh_tenant(name, t.map(|t| t.id))?)
+                    }
                 }
                 LoginSource::File(_) => None,
             },
-            _ => None,
+            None => None,
         };
-        self.limits_for(tid)
+        self.limits_for(tid).await
     }
 
     /// The `studio.*` values for the browser (`WhoAmI`'s `studio`): this
-    /// gateway's for the process keys, `tenant`'s for the keys that accept
-    /// tenant scope.
+    /// gateway's for the process keys, the tenant's (its catalog `cat`) for
+    /// the keys that accept tenant scope.
     #[must_use]
     pub fn client_for(
         &self,
         cfg: &StudioConfig,
-        tenant: Option<sprig_common::ids::TenantId>,
+        cat: Option<&sprig_catalog::TenantCatalog>,
     ) -> Value {
         use sprig_studio::settings as k;
         let mut v = cfg.client.clone();
-        let n = |s: &'static Setting<u64>| json!(self.tenant_get(s, tenant, None));
+        let n = |s: &'static Setting<u64>| json!(self.tenant_get_in(s, cat, None));
         v["session_idle_minutes"] = n(&k::SESSION_IDLE_MINUTES);
         v["session_max_hours"] = n(&k::SESSION_MAX_HOURS);
         v["max_result_rows"] = n(&k::MAX_RESULT_ROWS);
@@ -408,10 +487,10 @@ impl StudioState {
         v["import_max_mb"] = n(&k::IMPORT_MAX_MB);
         v["feed_view_max_events"] = n(&k::FEED_VIEW_MAX_EVENTS);
         v["graph_max_elements"] = n(&k::GRAPH_MAX_ELEMENTS);
-        v["persist_drafts"] = json!(self.tenant_get(&k::PERSIST_DRAFTS, tenant, None));
+        v["persist_drafts"] = json!(self.tenant_get_in(&k::PERSIST_DRAFTS, cat, None));
         v["history_max"] = n(&k::HISTORY_MAX);
-        v["confirm_writes"] = json!(self.tenant_get(&k::CONFIRM_WRITES, tenant, None).as_ref());
-        v["view_as"] = json!(self.tenant_get(&k::VIEW_AS, tenant, None).as_ref());
+        v["confirm_writes"] = json!(self.tenant_get_in(&k::CONFIRM_WRITES, cat, None).as_ref());
+        v["view_as"] = json!(self.tenant_get_in(&k::VIEW_AS, cat, None).as_ref());
         v
     }
 
@@ -427,40 +506,69 @@ impl StudioState {
     /// `None` without a tenant.
     ///
     /// # Errors
-    /// The cache's: 39070 when the catalog can't be loaded and nothing
-    /// fresh is cached, 39072 for an unknown tenant.
+    /// 39301 when the catalog can't be loaded and nothing fresh is cached.
     pub async fn load_tenant(
         &self,
         tenant: Option<sprig_common::ids::TenantId>,
     ) -> Result<Option<Arc<sprig_catalog::TenantCatalog>>, SprigError> {
-        match (&self.tenants, tenant) {
-            (Some(svc), Some(tid)) => Ok(Some(
-                svc.cache.get(tid, sprig_catalog::Freshness::Latest).await?,
+        match (&self.catalogs, tenant) {
+            (Some(c), Some(tid)) => Ok(Some(
+                c.load(tid).await.map_err(|e| settings_unavailable(&e))?,
             )),
             _ => Ok(None),
         }
     }
 
-    /// A `studio.*` value for `tenant` (and its database `db`), from the
-    /// tenant's catalog settings and its ancestors', then dc and global. Falls
-    /// back to this gateway's scopes when the tenant isn't in this gateway's
-    /// cache (see [`Self::load_tenant`]).
-    pub fn tenant_get<T: sprig_settings::SettingValue>(
+    /// `tenant`'s catalog for a read of its settings: the snapshot this
+    /// gateway has cached, else one loaded as [`Self::load_tenant`] does.
+    /// A cache miss is never taken for "the tenant set nothing": without
+    /// the tenant's catalog a tenant-scoped key would resolve from this
+    /// gateway's scopes alone (a global value over the tenant's own, a
+    /// password-only login where the tenant requires a second factor), so a
+    /// failed load refuses instead. `None` without a tenant, or on a gateway
+    /// without tenant catalogs (whose keys all resolve from its own scopes).
+    ///
+    /// # Errors
+    /// 39301 when the catalog can't be loaded.
+    pub async fn settings_catalog(
+        &self,
+        tenant: Option<sprig_common::ids::TenantId>,
+    ) -> Result<Option<Arc<sprig_catalog::TenantCatalog>>, SprigError> {
+        if let (Some(c), Some(tid)) = (&self.catalogs, tenant)
+            && let Some(cat) = c.cached(tid)
+        {
+            return Ok(Some(cat));
+        }
+        self.load_tenant(tenant).await
+    }
+
+    /// A `studio.*` (or `auth.*`, `ai.*`) value for `tenant` (and its
+    /// database `db`): the tenant's catalog settings and its ancestors', then
+    /// dc and global; this gateway's scopes only when there is no tenant
+    /// (see [`Self::settings_catalog`]).
+    ///
+    /// # Errors
+    /// 39301 when the tenant's catalog can't be loaded.
+    pub async fn tenant_get<T: sprig_settings::SettingValue>(
         &self,
         setting: &'static Setting<T>,
         tenant: Option<sprig_common::ids::TenantId>,
         db: Option<&str>,
-    ) -> T {
-        let cached = match (&self.tenants, tenant) {
-            (Some(svc), Some(tid)) => svc.cache.cached(tid),
-            _ => None,
-        };
-        self.tenant_get_in(setting, cached.as_deref(), db)
+    ) -> Result<T, SprigError> {
+        let cat = self.settings_catalog(tenant).await?;
+        Ok(self.tenant_get_in(setting, cat.as_deref(), db))
+    }
+
+    /// A key this gateway resolves from its own scopes (the operator keys:
+    /// process, dc and global; no tenant).
+    pub fn process_get<T: sprig_settings::SettingValue>(&self, setting: &'static Setting<T>) -> T {
+        self.tenant_get_in(setting, None, None)
     }
 
     /// [`Self::tenant_get`] over the catalog `cat` (one
-    /// [`Self::load_tenant`] returned), never re-read from the cache; this
-    /// gateway's scopes without one.
+    /// [`Self::settings_catalog`] or [`Self::load_tenant`] returned), never
+    /// re-read from the cache. `None` only for a caller without a tenant (or
+    /// a gateway without tenant catalogs): this gateway's scopes.
     pub fn tenant_get_in<T: sprig_settings::SettingValue>(
         &self,
         setting: &'static Setting<T>,
@@ -487,19 +595,34 @@ impl StudioState {
     /// more than `studio.max_result_rows`, `studio.max_result_mb` and
     /// `studio.statement_timeout_ms` at the tenant's and database's scopes,
     /// so a modified browser gains nothing.
-    #[must_use]
-    pub fn caps_for(&self, caller: &Caller, database: &str, asked: Caps) -> Caps {
+    ///
+    /// # Errors
+    /// 39301 when a Studio session's tenant catalog can't be loaded.
+    pub async fn caps_for(
+        &self,
+        caller: &Caller,
+        database: &str,
+        asked: Caps,
+    ) -> Result<Caps, SprigError> {
         if session_client(caller.authorization.as_deref()).as_deref() != Some("studio") {
-            return asked;
+            return Ok(asked);
         }
-        let t = caller.principal.tenant;
-        let rows = self.tenant_get(&sprig_studio::settings::MAX_RESULT_ROWS, t, Some(database));
-        let mb = self.tenant_get(&sprig_studio::settings::MAX_RESULT_MB, t, None);
-        let ms = self.tenant_get(
-            &sprig_studio::settings::STATEMENT_TIMEOUT_MS,
-            t,
-            Some(database),
-        );
+        let cat = self.settings_catalog(caller.principal.tenant).await?;
+        Ok(self.caps_in(cat.as_deref(), database, asked))
+    }
+
+    /// [`Self::caps_for`] a Studio session, over its tenant's catalog `cat`.
+    #[must_use]
+    pub fn caps_in(
+        &self,
+        cat: Option<&sprig_catalog::TenantCatalog>,
+        database: &str,
+        asked: Caps,
+    ) -> Caps {
+        use sprig_studio::settings as k;
+        let rows = self.tenant_get_in(&k::MAX_RESULT_ROWS, cat, Some(database));
+        let mb = self.tenant_get_in(&k::MAX_RESULT_MB, cat, None);
+        let ms = self.tenant_get_in(&k::STATEMENT_TIMEOUT_MS, cat, Some(database));
         Caps {
             max_rows: Caps::clamp(asked.max_rows, rows),
             max_bytes: Caps::clamp(asked.max_bytes, mb.saturating_mul(1 << 20)),
@@ -1104,7 +1227,7 @@ async fn login(
     if let Some(r) = mfa::after_password(core, &caller, client).await? {
         return Ok(r);
     }
-    let limits = st.limits_for(caller.principal.tenant);
+    let limits = st.limits_for(caller.principal.tenant).await?;
     let issued = st
         .tokens
         .login(caller.principal, client, limits, SystemTime::now())
@@ -1162,8 +1285,17 @@ async fn refresh(
     if token.is_empty() {
         return Err(session::denied("no refresh token; sign in"));
     }
-    let limits = st.limits_for_refresh(&token).await;
-    let issued = match st.tokens.refresh(&token, limits, SystemTime::now()).await {
+    let (max_age, issued) = match st.limits_for_refresh(&token).await {
+        Ok(limits) => (
+            limits.max_age.as_secs(),
+            st.tokens.refresh(&token, limits, SystemTime::now()).await,
+        ),
+        // A transient 39301 keeps the cookie; a token whose tenant is gone
+        // ends like a refused refresh.
+        Err(e) if e.protocol().mysql_errno != 1045 => return Err(e),
+        Err(e) => (0, Err(e)),
+    };
+    let issued = match issued {
         Ok(i) => i,
         Err(e) => {
             if let Some(end) = EndReason::of_refusal(&e) {
@@ -1186,7 +1318,7 @@ async fn refresh(
     });
     if from_cookie.is_some() {
         let mut r = json_response(200, &out);
-        let c = set_cookie(secure, &issued.refresh_token, limits.max_age.as_secs());
+        let c = set_cookie(secure, &issued.refresh_token, max_age);
         if let Ok(v) = HeaderValue::from_str(&c) {
             r.headers_mut().append(header::SET_COOKIE, v);
         }
@@ -1279,16 +1411,26 @@ async fn whoami(
     };
     let privs = grants::Privileges::of(&grants);
     let tenants = tenant_tree(core, p, privs.tenant_admin).await;
-    let limits = core.studio.limits_for(p.tenant);
+    // The tenant's settings from its catalog, never this gateway's scopes
+    // for a tenant it hasn't cached.
+    let cat = core.studio.settings_catalog(p.tenant).await?;
+    let limits = core.studio.limits_in(cat.as_deref());
     let platform_roles = ops::roles(core, &caller);
-    let ai = ai::whoami_json(&core.studio, p.tenant, !platform_roles.is_empty());
+    let ai = ai::whoami_json(
+        &core.studio,
+        p.tenant,
+        cat.as_ref(),
+        !platform_roles.is_empty(),
+    );
     // What Studio's workspaces look at; a display summary, checked nowhere.
     let capabilities =
         grants::Capabilities::of(&grants, &privs, platform_roles.contains(&"operator"));
     let default_workspace = sprig_studio::settings::default_workspace(
-        &core
-            .studio
-            .tenant_get(&sprig_studio::settings::DEFAULT_WORKSPACE, p.tenant, None),
+        &core.studio.tenant_get_in(
+            &sprig_studio::settings::DEFAULT_WORKSPACE,
+            cat.as_deref(),
+            None,
+        ),
         &p.user,
         &grants::roles_of(&grants),
     );
@@ -1324,7 +1466,7 @@ async fn whoami(
             "default": default_workspace,
         },
         "platform_roles": platform_roles,
-        "studio": core.studio.client_for(cfg, p.tenant),
+        "studio": core.studio.client_for(cfg, cat.as_deref()),
         "ai": ai,
         "gateway": {
             "id": core.engine.gateway_id,
@@ -1505,6 +1647,33 @@ async fn set_password(
     ))
 }
 
+/// The tenant a refresh token names, looked up: 1045 when it no longer
+/// exists (renamed or dropped), so a refresh never falls back to this
+/// gateway's limits.
+///
+/// # Errors
+/// 1045.
+fn refresh_tenant(
+    name: &str,
+    found: Option<sprig_common::ids::TenantId>,
+) -> Result<sprig_common::ids::TenantId, SprigError> {
+    found.ok_or_else(|| {
+        session::denied(&format!(
+            "tenant {name} no longer exists (renamed or dropped); sign in again"
+        ))
+    })
+}
+
+/// 39301 for a tenant whose catalog (and so its settings) couldn't be
+/// read: a tenant-scoped setting is never resolved from this gateway's
+/// scopes in its place.
+fn settings_unavailable(e: &impl std::fmt::Display) -> SprigError {
+    SprigError::new(
+        SprigCode::AuthUnavailable,
+        format!("the tenant's settings are unavailable on this gateway; retry ({e})"),
+    )
+}
+
 /// `setting` as `cat`'s tenant sees it in `dc` (and in its database `db`,
 /// when the catalog knows it): the tenant's and its ancestors' values over
 /// `settings`' dc and global ones.
@@ -1546,4 +1715,6 @@ fn passthrough(status: u16, body: Bytes) -> Response<Body> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod testcore;
+#[cfg(test)]
+pub(crate) mod tests;

@@ -205,6 +205,12 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// The statement's transaction holds changes not yet committed (an
+    /// index kept from commits doesn't see them).
+    fn pending_writes(&self) -> bool {
+        false
+    }
+
     /// The row with this complete primary key.
     fn get(&self, table: &TableDef, key: &[Value], counters: &Counters) -> Result<Option<Row>>;
 

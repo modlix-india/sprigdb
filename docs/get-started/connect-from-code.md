@@ -15,7 +15,7 @@ Your application connects to SprigDB with the driver it already uses for MySQL o
 2. **Use TLS.** Both MySQL listeners require it by default, and the first login of a user needs it (see [below](#the-caching_sha2_password-note)).
 3. **Pick a port.** 3306 behaves as MySQL 8.4 and 3307 as MariaDB 11.8, with the same data behind both. Use 3306 with MySQL drivers and 3307 with MariaDB drivers, or whichever dialect your SQL is written in. See [MySQL and MariaDB](../connect/mysql-and-mariadb.md).
 
-The examples use the host `db.example.com`, the database `shop`, a CA certificate in `ca.pem`, and read the password from the environment. On the [Quick start](quick-start.md) stack, use `127.0.0.1`, ports 13306 and 13307, and `deploy/compose/gateway-certs/ca.pem`.
+The examples use the host `db.example.com`, the database `shop`, a CA certificate in `ca.pem`, and read the password from the environment. On the [Quick start](quick-start.md) stack, use `127.0.0.1`, ports 45106 and 45107, and `deploy/compose/gateway-certs/ca.pem`.
 
 ## Tested drivers
 
@@ -266,7 +266,7 @@ SET @sprig_dc = 'fra1';
 
 MongoDB clients name it at the end of `appName` (`appName=orders~fra1`), and Redis clients at the end of the client name (`CLIENT SETNAME orders~fra1`).
 
-SprigDB uses it to move a tenant's data toward its traffic. It never affects access, or which copy serves a read. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#naming-the-clients-dc).
+SprigDB counts each tenant's traffic by the client's data centre (`sprigctl tenant traffic`). It never affects access, or which copy serves a read. Moving a tenant's data toward its traffic isn't built on the storage engine yet: a tenant's data stays in the data centre where it was created. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#naming-the-clients-dc).
 
 ## Errors to handle
 
@@ -275,10 +275,8 @@ Most errors are MySQL's or MariaDB's own. These SprigDB errors are worth handlin
 | Code | Name | What to do |
 |---|---|---|
 | 39000 | `ER_SPRIG_GATEWAY_DRAINING` | The gateway is shutting down; reconnect, and another gateway takes the session |
-| 39030 | `ER_SPRIG_BACKEND_UNAVAILABLE` | No MariaDB server was reachable; retry |
-| 39110 | `ER_SPRIG_SHARD_MOVED` | A shard moved during the statement; retry |
-| 39424 | `ER_SPRIG_SHARD_MAP_CHANGED` | The shard map changed during the statement; retry |
-| 39443 | `ER_SPRIG_DTX_ROLLED_BACK` | A distributed transaction was rolled back; retry the transaction |
+| 39502 | `ER_SPRIG_SESSION_MOVED` | The node stopped serving the tenant, for example because another node now leads its data, and closed the session at a safe point; reconnect through any node |
+| 39110 | `ER_SPRIG_SHARD_MOVED` | The write reached a node that doesn't lead the tenant's data any more (a leadership change or a split); retry |
 | 39441 | `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` | The commit's outcome is unknown and the connection closes; check before retrying |
 
 Some drivers show 39xxx codes as negative numbers: add 65536. The full list is in [Error codes](../reference/errors.md).

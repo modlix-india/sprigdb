@@ -143,7 +143,7 @@ async fn snapshot_read(
 }
 
 /// Commands the store answers.
-const DATA: [&str; 22] = [
+const DATA: [&str; 25] = [
     "collStats",
     "find",
     "insert",
@@ -166,6 +166,9 @@ const DATA: [&str; 22] = [
     "renameCollection",
     "explain",
     "dbStats",
+    "createSearchIndexes",
+    "updateSearchIndex",
+    "dropSearchIndex",
 ];
 
 /// The privilege a command needs.
@@ -175,8 +178,10 @@ fn action_of(name: &str) -> Action {
         "update" | "findAndModify" | "findandmodify" | "collMod" => Action::Update,
         "delete" => Action::Delete,
         "create" | "renameCollection" => Action::Create,
-        "drop" | "dropDatabase" | "dropIndexes" | "deleteIndexes" => Action::Drop,
-        "createIndexes" => Action::Index,
+        "drop" | "dropDatabase" | "dropIndexes" | "deleteIndexes" | "dropSearchIndex" => {
+            Action::Drop
+        }
+        "createIndexes" | "createSearchIndexes" | "updateSearchIndex" => Action::Index,
         _ => Action::Select,
     }
 }
@@ -465,7 +470,14 @@ fn guarded_refusal(
                 return refuse("explain", coll);
             }
         }
-        "collStats" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "collMod" => {
+        "collStats"
+        | "createIndexes"
+        | "dropIndexes"
+        | "deleteIndexes"
+        | "collMod"
+        | "createSearchIndexes"
+        | "updateSearchIndex"
+        | "dropSearchIndex" => {
             let coll = named(name)?;
             if binds(db, &coll) {
                 return refuse(name, &coll);

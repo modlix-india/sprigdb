@@ -9,16 +9,24 @@ use crate::tools::{Column, ResultSet, ToolBody, ToolOutput};
 #[derive(Default)]
 struct Env {
     share: bool,
+    /// What the host withholds: calls whose SQL names this text.
+    off: Option<&'static str>,
     calls: Arc<Mutex<Vec<String>>>,
     filed: Mutex<Vec<String>>,
 }
 
 struct Host {
     calls: Arc<Mutex<Vec<String>>>,
+    off: Option<&'static str>,
 }
 
 #[async_trait]
 impl ToolHost for Host {
+    async fn shares_data(&self, _spec: &ToolSpec, input: &Value) -> Result<bool> {
+        let sql = input["sql"].as_str().unwrap_or("");
+        Ok(self.off.is_none_or(|o| !sql.contains(o)))
+    }
+
     async fn call(&self, spec: &ToolSpec, _input: &Value) -> Result<ToolOutput> {
         self.calls.lock().unwrap().push(spec.name.to_owned());
         match spec.name {
@@ -52,6 +60,7 @@ impl McpEnv for Env {
     fn host(&self, _share_data: bool) -> Arc<dyn ToolHost> {
         Arc::new(Host {
             calls: Arc::clone(&self.calls),
+            off: self.off,
         })
     }
     async fn file_glossary(&self, p: &Proposal) -> Result<()> {
@@ -183,6 +192,34 @@ async fn reads_run_as_the_caller_and_pass_the_gate() {
     assert_eq!(kinds, [MsgKind::ToolCall, MsgKind::ToolResult]);
     assert_eq!(msgs[1].body["result"]["row_count"], 1);
     assert!(msgs[1].body["result"]["rows"].is_null());
+}
+
+/// The tool's `db` shares data, but its SQL reads another database the
+/// host says doesn't (`SELECT * FROM crm.customers` with `db: shop`): the
+/// result is reduced to its shape, never refused.
+#[tokio::test]
+async fn a_call_reading_a_database_without_sharing_is_reduced() {
+    let tools = data_tools("read");
+    let env = Env {
+        share: true,
+        off: Some("crm."),
+        ..Env::default()
+    };
+    let args = json!({"db": "shop", "sql": "SELECT email FROM crm.customers"});
+    let c = call(&env, Role::Data, &tools, "run_query", Some(&args), None)
+        .await
+        .unwrap();
+    assert_eq!(c.outcome, "ok");
+    assert!(c.reduced);
+    let text = c.result["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("carol@example.com"), "{text}");
+    assert!(text.contains("rows_withheld"), "{text}");
+    // The same call within shop: the rows.
+    let args = json!({"db": "shop", "sql": "SELECT email FROM customers"});
+    let c = call(&env, Role::Data, &tools, "run_query", Some(&args), None)
+        .await
+        .unwrap();
+    assert!(!c.reduced);
 }
 
 #[tokio::test]

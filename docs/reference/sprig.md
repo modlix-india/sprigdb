@@ -440,7 +440,7 @@ Options:
       --json
       --url <url>            Gateway URL (overrides the profile)
   -u, --user <user>          Login name
-      --view <view>          [possible values: sessions, fingerprints, clusters, shards, dcs, messaging]
+      --view <view>          [possible values: sessions, fingerprints, nodes, units, dcs, messaging]
   -d, --database <database>  Database (USE)
       --tenant <tenant>      Tenant to act in (USE TENANT)
   -o, --format <format>      Output [default: table on a terminal, else tsv] [possible values: table, json, ndjson, csv, tsv]
@@ -633,18 +633,21 @@ Commands:
   cluster          MariaDB clusters
   tenant           Tenants
   settings         See and change settings at every scope [alias: config]
-  index            Automatic indexes and recommendations
   recommendations  Recommendations held for approval, and their policies
-  explain          Explain a query fingerprint, a decision or a tenant's placement
+  index            Automatic indexes and the decisions behind them
+  explain          Explain a decision or a tenant's placement
   shard            Shards
   job              Mover jobs
-  advisor          The sharding advisor
   gateway          Gateways of the DC
+  unit             Storage engine units held by the gateway at --endpoint
+  node             Storage engine nodes: states, drains, removal, versions, rolling upgrades
   check            Operational checks
   logic            Logic functions
   space            Spaces and shares
   inherit          Inherited tables, shares, tree-wide ids and the references that refuse deletes
   txn              In-doubt distributed transactions
+  catalog          Tenant catalogs' schema migrations
+  ca               The internal CA: node certificates for the links between nodes
   ai               The AI assistants: providers, and the administration agent's incidents, health checks, write-ups and upgrade checks
   sink             Sinks: list, show, pause, resume, reset, dead letters, connections
   graph            Graphs

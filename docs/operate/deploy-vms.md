@@ -7,7 +7,37 @@ sidebar:
 
 # Deploy on VMs
 
-On virtual or physical machines, SprigDB runs as ordinary processes: the `sprigdb` binary under systemd, one unit per role, next to etcd and MariaDB servers you install. A SprigDB **agent** beside each MariaDB node keeps the node read-only unless it is the cluster's writer, so a node cut off from SprigDB can't accept writes. This page covers the native layout. For SprigDB in containers on VMs, see [Deploy with Docker Compose](deploy-compose.md#the-vm-bundle), which is the most complete VM deployment SprigDB ships.
+On virtual or physical machines, SprigDB runs as ordinary processes: the `sprigdb` binary under systemd, one unit per role, next to etcd. Each `sprigdb gateway` is a storage-engine node that keeps its data on the machine's own disk.
+
+## Storage-engine nodes
+
+A node is `sprigdb gateway` with its engine settings in the environment (they aren't in `sprigdb.toml`). Its data goes to `SPRIGDB_ENGINE_DIR`, by default `/var/lib/sprigdb/engine`, which the packaged unit's `StateDirectory=sprigdb` makes writable. Put the settings in a drop-in, `systemctl edit sprigdb-gateway`:
+
+```ini
+[Service]
+Environment=SPRIGDB_ENGINE_MB=16384
+Environment=SPRIGDB_ENGINE_RAFT_ID=1
+Environment=SPRIGDB_ENGINE_RAFT_PEERS=1=10.0.0.11:7404,2=10.0.0.12:7404,3=10.0.0.13:7404
+Environment=SPRIGDB_ENGINE_FAILURE_DOMAIN=rack-a
+Environment=SPRIGDB_ENGINE_PLACEMENT=on
+Environment=SPRIGDB_ENGINE_RAFT_TLS_DIR=/etc/sprigdb/raft-tls
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SPRIGDB_ENGINE_DIR` | `/var/lib/sprigdb/engine` | RocksDB, the commit log, stream segments and the change log |
+| `SPRIGDB_ENGINE_MB` | `1024` | The engine's memory, in MiB |
+| `SPRIGDB_ENGINE_RAFT_ID`, `SPRIGDB_ENGINE_RAFT_PEERS` | unset | Both set: this node is one replica of several. `PEERS` lists every member, this one included. Unset: one node |
+| `SPRIGDB_ENGINE_RAFT_LISTEN` | this node's entry in the peers | The Raft listener's address |
+| `SPRIGDB_ENGINE_FAILURE_DOMAIN` | a domain of its own | The node's rack or zone |
+| `SPRIGDB_ENGINE_PLACEMENT` | `off` | `on`: each tenant's unit on three nodes; every node must use the same value |
+| `SPRIGDB_ENGINE_RAFT_TLS_DIR` | unset | `ca.pem`, `node.pem` and `node-key.pem` for mutual TLS between nodes; the certificate names the node `node-<raft id>`. `sprigctl ca dev-certs` makes development ones |
+| `SPRIGDB_ENGINE_RAFT_TLS_ISSUED` | unset | `on`: the node makes its own key and gets a 30-day certificate from the controller's internal CA (`sprigctl ca init`), renewed without a restart |
+| `SPRIGDB_ENGINE_INSECURE_CLUSTER` | unset | `true` lets a replicated node start without Raft TLS: development and tests only |
+
+Run one node or three and more. Give the nodes local NVMe disks, and run NTP on every host. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#nodes) for how nodes replicate, and [Clusters](clusters.md) for draining, removing and upgrading them.
+
+The packages, systemd units and Ansible role below were written for SprigDB's earlier MariaDB-based layout. They install the roles and etcd, but they don't set any engine variable, and they install a SprigDB **agent** beside each MariaDB node, which engine nodes don't need. The rest of this page describes that layout.
 
 ## What's provided
 

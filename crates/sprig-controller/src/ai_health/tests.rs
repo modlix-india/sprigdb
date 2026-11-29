@@ -97,6 +97,7 @@ impl IncidentEnv for Env {
                     nodes: 3,
                     server: None,
                 }],
+                ..Topology::default()
             },
             n,
         ))

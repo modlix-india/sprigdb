@@ -81,6 +81,11 @@ pub enum State {
     /// Stopped on an error that isn't transient; resumed by a new
     /// declaration or by the job once the cause is gone.
     Failed,
+    /// Engine tables: the record is written and the `ALTER TABLE` adding
+    /// its columns is running (or was abandoned); the runner makes it
+    /// `backfilling` once the table has the columns, and removes it when
+    /// they never come.
+    Declaring,
 }
 
 impl State {
@@ -92,6 +97,7 @@ impl State {
             State::Ready => "ready",
             State::Reembedding => "reembedding",
             State::Failed => "failed",
+            State::Declaring => "declaring",
         }
     }
 
@@ -100,6 +106,7 @@ impl State {
             "ready" => State::Ready,
             "reembedding" => State::Reembedding,
             "failed" => State::Failed,
+            "declaring" => State::Declaring,
             _ => State::Backfilling,
         }
     }
@@ -608,6 +615,92 @@ pub struct EngineColumn {
     pub last_error: Option<String>,
     /// Who declared it: the runner reads and writes as this user.
     pub created_by: u32,
+    /// The generation readers see (1 at the declaration; each new model,
+    /// source or token cap that is cut over raises it).
+    #[serde(default = "first_generation")]
+    pub generation: u32,
+    /// A new generation being filled in shadow columns, until its cutover.
+    #[serde(default)]
+    pub pending: Option<EngineGeneration>,
+}
+
+fn first_generation() -> u32 {
+    1
+}
+
+/// A new generation of an engine table's embedded column
+/// ([`EngineColumn::pending`]): declared by `ALTER TABLE ... MODIFY`,
+/// filled by the runner in the hidden shadow columns `_sprig_emb_<c>_g<n>`
+/// and `_hash` (and `_src` when the source changed), then cut over by one
+/// `ALTER TABLE` that renames them into place. Until then readers see the
+/// current generation; a generation that fails never replaces it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineGeneration {
+    /// Its number (higher than the current one's).
+    pub generation: u32,
+    /// Its source expression as declared.
+    pub source: String,
+    /// Whether the source differs from the current one (the shadow has a
+    /// source column of its own).
+    pub new_source: bool,
+    /// Its model.
+    pub model: ModelRef,
+    /// The alias as declared.
+    pub alias: String,
+    /// `WITH (max_input_tokens = n)`.
+    #[serde(default)]
+    pub max_input_tokens: Option<u32>,
+    /// Who declared it: the runner fills it, and cuts it over, as this
+    /// user, who becomes the column's declarer at the cutover.
+    pub created_by: u32,
+    /// When it was declared (ms since the epoch).
+    pub since_ms: i64,
+    /// `Backfilling` while it is filled and checked, `Failed` after an
+    /// error that isn't transient (tried again every minute).
+    pub state: State,
+    /// Every row was visited once.
+    #[serde(default)]
+    pub backfilled: bool,
+    /// The backfill's last primary key: one SQL literal per key column.
+    #[serde(default)]
+    pub backfill_after: Option<Vec<String>>,
+    /// Rows embedded into it so far.
+    #[serde(default)]
+    pub rows_embedded: u64,
+    /// Rows passed over.
+    #[serde(default)]
+    pub rows_failed: u64,
+    /// Why it failed, or why a row was last passed over.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// The cutover's `ALTER TABLE` may have run: when the shadow columns
+    /// are gone, it did, and the record is finished from it.
+    #[serde(default)]
+    pub cutover: bool,
+}
+
+impl EngineColumn {
+    /// The column after `p`'s cutover: `p`'s declaration, generation,
+    /// declarer and counts, `ready`, the same change-log place.
+    #[must_use]
+    pub fn cut_over(&self, p: &EngineGeneration) -> Self {
+        Self {
+            source: p.source.clone(),
+            model: p.model.clone(),
+            alias: p.alias.clone(),
+            max_input_tokens: p.max_input_tokens,
+            state: State::Ready,
+            backfilled: true,
+            backfill_after: None,
+            rows_embedded: p.rows_embedded,
+            rows_failed: p.rows_failed,
+            last_error: None,
+            created_by: p.created_by,
+            generation: p.generation,
+            pending: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// The rows of [`ENGINE_COLUMNS`].
@@ -758,6 +851,8 @@ mod engine_tests {
             rows_failed: 0,
             last_error: None,
             created_by: 3,
+            generation: 1,
+            pending: None,
         }
     }
 
@@ -780,5 +875,53 @@ mod engine_tests {
         s.delete(&mut *tx, a).await.unwrap();
         assert_eq!(s.all(&mut *tx).await.unwrap().len(), 1);
         tx.commit().await.unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::many_single_char_names)]
+    fn older_records_are_generation_one_and_a_cutover_takes_the_new_one() {
+        // A record written before generations existed.
+        let mut v = serde_json::to_value(col(10, "emb")).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("generation");
+        o.remove("pending");
+        let old: EngineColumn = serde_json::from_value(v).unwrap();
+        assert_eq!((old.generation, old.pending.is_none()), (1, true));
+        let mut c = col(10, "emb");
+        c.token = Some("t9".into());
+        c.rows_embedded = 40;
+        let p = EngineGeneration {
+            generation: 2,
+            source: "CONCAT(title, body)".into(),
+            new_source: true,
+            model: ModelRef::local(),
+            alias: "local:bge-small".into(),
+            max_input_tokens: Some(64),
+            created_by: 7,
+            since_ms: 9,
+            state: State::Backfilling,
+            backfilled: true,
+            backfill_after: Some(vec!["3".into()]),
+            rows_embedded: 12,
+            rows_failed: 1,
+            last_error: Some("a row".into()),
+            cutover: true,
+        };
+        c.pending = Some(p.clone());
+        let n = c.cut_over(&p);
+        assert_eq!(n.generation, 2);
+        assert_eq!(n.source, "CONCAT(title, body)");
+        assert_eq!(n.max_input_tokens, Some(64));
+        assert_eq!((n.created_by, n.rows_embedded, n.rows_failed), (7, 12, 1));
+        assert_eq!(n.state, State::Ready);
+        assert!(n.backfilled && n.backfill_after.is_none() && n.last_error.is_none());
+        assert!(n.pending.is_none());
+        // The change-log place and the identity stay.
+        assert_eq!(
+            (n.token.as_deref(), n.id, n.object_id),
+            (Some("t9"), c.id, 10)
+        );
+        let back: EngineColumn = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
     }
 }

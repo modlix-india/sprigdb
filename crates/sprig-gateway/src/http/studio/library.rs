@@ -533,7 +533,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn context(core: &Arc<Core>, caller: &Caller) -> Result<Ctx, SprigError> {
+async fn context(core: &Arc<Core>, caller: &Caller) -> Result<Ctx, SprigError> {
     let (Some(svc), Some(tid), Some(user)) = (
         &core.studio.tenants,
         caller.principal.tenant,
@@ -543,7 +543,8 @@ fn context(core: &Arc<Core>, caller: &Caller) -> Result<Ctx, SprigError> {
     };
     let history_max = core
         .studio
-        .tenant_get(&sprig_studio::settings::HISTORY_MAX, Some(tid), None);
+        .tenant_get(&sprig_studio::settings::HISTORY_MAX, Some(tid), None)
+        .await?;
     Ok(Ctx {
         records: Arc::clone(&svc.writers),
         tenant: tid,
@@ -685,7 +686,7 @@ async fn set_pref(c: &Ctx, name: &str, value: Option<&str>) -> Result<(), SprigE
 /// none, for logins without a tenant user, and when the tenant's catalog
 /// records can't answer: Studio then picks the default.
 pub(super) async fn workspace_pref(core: &Arc<Core>, caller: &Caller) -> Option<String> {
-    let c = context(core, caller).ok()?;
+    let c = context(core, caller).await.ok()?;
     let mut tx = c.begin().await.ok()?;
     let v: Option<PrefRec> = PREFS
         .get(&mut *tx, &c.named(PREF_WORKSPACE))
@@ -725,7 +726,7 @@ pub(super) async fn route(
     };
     match (method.as_str(), path.as_str()) {
         ("GET", "/v1/library") => {
-            let c = context(core, &caller)?;
+            let c = context(core, &caller).await?;
             let n = query_u64(&query, "history")
                 .unwrap_or(100)
                 .min(c.history_max);
@@ -733,7 +734,7 @@ pub(super) async fn route(
         }
         ("POST", "/v1/library/saved") => {
             let r = save_req(&body)?;
-            let c = context(core, &caller)?;
+            let c = context(core, &caller).await?;
             save(&c, &r).await?;
             Ok(json_response(
                 200,
@@ -749,24 +750,24 @@ pub(super) async fn route(
             if name.is_empty() {
                 return Err(invalid("name is empty"));
             }
-            let c = context(core, &caller)?;
+            let c = context(core, &caller).await?;
             let deleted = delete(&c, name).await?;
             Ok(json_response(200, &json!({"deleted": deleted})))
         }
         ("POST", "/v1/library/history") => {
             let r = run_req(&body)?;
-            let c = context(core, &caller)?;
+            let c = context(core, &caller).await?;
             let recorded = record(&c, &r).await?;
             Ok(json_response(200, &json!({"recorded": recorded})))
         }
         ("POST", "/v1/library/history:clear") => {
-            let c = context(core, &caller)?;
+            let c = context(core, &caller).await?;
             clear(&c).await?;
             Ok(json_response(200, &json!({})))
         }
         ("POST", "/v1/library/prefs") => {
             let workspace = prefs_req(&body)?;
-            let c = context(core, &caller)?;
+            let c = context(core, &caller).await?;
             set_pref(&c, PREF_WORKSPACE, workspace.as_deref()).await?;
             Ok(json_response(200, &json!({ "workspace": workspace })))
         }

@@ -38,8 +38,16 @@ fn unquote(s: &str) -> String {
     }
 }
 
-/// The `ON` target of a grant: `(db, table)`, `*` for wildcards.
-fn target(on: &str) -> (String, String) {
+/// One part of a grant's `ON` target: `None` for the wildcard `*`, else
+/// the name. Read before unquoting: `` `*` `` is a database (or table)
+/// named `*`, never the wildcard.
+fn part(s: &str) -> Option<String> {
+    let t = s.trim();
+    (t != "*").then(|| unquote(t))
+}
+
+/// The `ON` target of a grant: `(db, table)`, `None` for a wildcard.
+pub(crate) fn target(on: &str) -> (Option<String>, Option<String>) {
     // `db`.`t`, `db`.*, *.* (a backquoted name may hold a dot).
     let mut in_q = false;
     let mut split = None;
@@ -54,9 +62,81 @@ fn target(on: &str) -> (String, String) {
         }
     }
     match split {
-        Some(i) => (unquote(&on[..i]), unquote(&on[i + 1..])),
-        None => (unquote(on), "*".to_owned()),
+        Some(i) => (part(&on[..i]), part(&on[i + 1..])),
+        None => (part(on), None),
     }
+}
+
+/// A `SHOW GRANTS` line's privilege names (upper case, column lists
+/// dropped) and its `ON` target `(db, table)`, `None` for a wildcard;
+/// `None` for a line that grants a role or isn't a grant.
+#[must_use]
+pub fn grant_parts(line: &str) -> Option<(Vec<String>, Option<String>, Option<String>)> {
+    let u = line.trim();
+    let rest = u
+        .strip_prefix("GRANT ")
+        .or_else(|| u.strip_prefix("grant "))?;
+    let upper = rest.to_ascii_uppercase();
+    let on_at = upper.find(" ON ")?;
+    let names = privilege_names(&upper[..on_at]);
+    let after = &rest[on_at + 4..];
+    // The target ends at ` TO ` outside backquotes.
+    let mut in_q = false;
+    let mut end = after.len();
+    let b = after.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'`' {
+            in_q = !in_q;
+        } else if !in_q && after[i..].len() >= 4 && after[i..i + 4].eq_ignore_ascii_case(" TO ") {
+            end = i;
+            break;
+        }
+    }
+    let on = after[..end].trim();
+    // `PROCEDURE db.p`, `FUNCTION db.f`: routine grants.
+    let on = ["PROCEDURE ", "FUNCTION ", "TABLE "]
+        .iter()
+        .find_map(|k| {
+            on.get(..k.len())
+                .filter(|p| p.eq_ignore_ascii_case(k))
+                .map(|_| on[k.len()..].trim())
+        })
+        .unwrap_or(on);
+    let (db, table) = target(on);
+    Some((names, db, table))
+}
+
+/// Whether privilege `name` (upper case) acts on databases' objects, so
+/// holding it somewhere shows that place's workload and indexes. `USAGE`,
+/// `PROXY` and the server-wide ones (`PROCESS`, `CREATE USER`, `RELOAD`,
+/// `SUPER`, `SPRIG_SETTINGS_ADMIN`, ...) don't.
+#[must_use]
+pub fn is_object_privilege(name: &str) -> bool {
+    matches!(
+        name,
+        "ALL"
+            | "ALL PRIVILEGES"
+            | "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "CREATE"
+            | "DROP"
+            | "REFERENCES"
+            | "INDEX"
+            | "ALTER"
+            | "CREATE TEMPORARY TABLES"
+            | "LOCK TABLES"
+            | "EXECUTE"
+            | "CREATE VIEW"
+            | "SHOW VIEW"
+            | "CREATE ROUTINE"
+            | "ALTER ROUTINE"
+            | "EVENT"
+            | "TRIGGER"
+            | "DELETE HISTORY"
+            | "SPRIG_TENANT_ADMIN"
+    )
 }
 
 impl Privileges {
@@ -90,7 +170,7 @@ impl Privileges {
             let list: Vec<&str> = privs.split(',').map(str::trim).collect();
             let all = list.iter().any(|x| *x == "ALL" || *x == "ALL PRIVILEGES");
             let has = |name: &str| all || list.contains(&name);
-            if db == "*" {
+            let Some(db) = db else {
                 if has("SPRIG_TENANT_ADMIN") || all {
                     p.tenant_admin = true;
                 }
@@ -103,7 +183,9 @@ impl Privileges {
                 if has("INDEX") || has("ALTER") {
                     p.index_all = true;
                 }
-            } else if table == "*" && (has("INDEX") || has("ALTER")) && !p.index_dbs.contains(&db) {
+                continue;
+            };
+            if table.is_none() && (has("INDEX") || has("ALTER")) && !p.index_dbs.contains(&db) {
                 p.index_dbs.push(db);
             }
         }
@@ -385,6 +467,39 @@ mod tests {
             "GRANT ALTER ON `we.ird``db`.* TO `a`@`%`",
         ]);
         assert_eq!(p.index_dbs, ["we.ird`db"]);
-        assert_eq!(target("`a`.`b.c`"), ("a".to_owned(), "b.c".to_owned()));
+        assert_eq!(
+            target("`a`.`b.c`"),
+            (Some("a".to_owned()), Some("b.c".to_owned()))
+        );
+    }
+
+    /// A database named `*` is a database, not the wildcard: ALL on it
+    /// makes no tenant administrator, and it shows only itself.
+    #[test]
+    fn a_database_named_star_is_not_the_wildcard() {
+        assert_eq!(target("*.*"), (None, None));
+        assert_eq!(target("`*`.*"), (Some("*".to_owned()), None));
+        assert_eq!(
+            target("`*`.`*`"),
+            (Some("*".to_owned()), Some("*".to_owned()))
+        );
+        let p = of(&["GRANT ALL PRIVILEGES ON `*`.* TO `dev`@`%`"]);
+        assert!(!p.tenant_admin && !p.index_all, "{p:?}");
+        assert_eq!(p.index_dbs, ["*"]);
+        assert_eq!(
+            super::super::workload::visible_in(&[
+                "GRANT ALL PRIVILEGES ON `*`.* TO `dev`@`%`".to_owned()
+            ]),
+            Some(vec!["*".to_owned()])
+        );
+        let (admin, claims) = super::super::recommendations::claims(&[
+            "GRANT ALL PRIVILEGES ON `*`.* TO `dev`@`%`".to_owned(),
+        ]);
+        assert!(!admin && claims.is_empty(), "{}", claims.len());
+        let a = super::super::logic::access_of(
+            &["GRANT ALL PRIVILEGES ON `*`.* TO `dev`@`%`".to_owned()],
+            "shop",
+        );
+        assert!(!a.list && !a.routines);
     }
 }

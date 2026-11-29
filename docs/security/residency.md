@@ -105,7 +105,7 @@ Each path that could put a tenant's data in another data centre checks the allow
 | Path | Check |
 |---|---|
 | Moving the tenant's home to another data centre | The target must be allowed, at the start and again at commit (`ER_SPRIG_TENANT_MOVE_REFUSED`, 39550) |
-| Placement and the balancer | No cluster in a data centre outside the set |
+| Placement and the balancer | No node or cluster in a data centre outside the set |
 | Standbys | No standby is created outside the set, and existing ones there are dropped |
 | Automatic data-centre failover | Standbys outside the set are never promoted |
 | Manual failover | The target must be allowed (`ER_SPRIG_FAILOVER_REFUSED`, 39505) |
@@ -134,6 +134,8 @@ A controller in each data centre runs a residency loop for the tenants homed the
 3. start a move of the tenant's home if it is outside the set, whatever `migration.mode` says;
 4. pause change-feed subscriptions read in data centres outside the set;
 5. move shards off clusters in data centres that left the set, through the balancer.
+
+Steps 2, 3 and 5 move data between data centres or MariaDB clusters, which isn't built on SprigDB's storage engine yet: a tenant on the engine keeps its data in its home data centre, so choose the home with the residency in mind when you create the tenant.
 
 `sprigctl tenant residency <tenant>` shows the state:
 

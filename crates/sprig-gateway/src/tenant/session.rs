@@ -515,6 +515,9 @@ impl TenantSession {
     pub fn changed(&mut self, version: Option<u64>) {
         if let Some(v) = version {
             self.last_change = self.last_change.max(v);
+            // Every later read on this node reads it too, the other
+            // sessions' included (SE645).
+            self.svc.cache.committed(self.tenant, v, 0);
         }
     }
 

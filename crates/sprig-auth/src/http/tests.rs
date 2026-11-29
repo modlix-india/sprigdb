@@ -176,6 +176,72 @@ async fn refusals_map_to_statuses() {
     check(Some(&basic("acme.alice", "pw")), 503, 39301).await;
 }
 
+/// SE608's open `bad_credentials` line (SE644): a follower applies a
+/// `DROP USER` of another account while a correct password logs in. The
+/// new snapshot keeps the account and its verifiers (fast and full path
+/// accept), a catalog that can't be read answers 39301 audited as
+/// `unavailable`, and only a wrong password is audited as `bad_credentials`
+/// (catalog, full path): the lines the AI session saw were its MCP test's
+/// two `not-the-password` requests, two in every run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correct_password_is_never_bad_credentials_while_another_user_drops() {
+    let w = world(FixedPolicy::default());
+    let h = HttpAuth::new(Arc::clone(&w.svc));
+    let alice = basic("acme.alice", "pw");
+    h.authenticate(&req(&alice)).await.unwrap();
+    // The follower applies `DROP USER locked`: a new snapshot.
+    {
+        let mut map = w.catalogs.map.lock().unwrap();
+        let mut dropped = crate::cache::tests::row(2, "locked", "%", 2);
+        dropped.state = crate::store::UserState::Dropped;
+        let auth = TenantAuth::of(&map[&ACME])
+            .unwrap()
+            .apply(vec![dropped], &[], Vec::new());
+        map.insert(ACME, snapshot(ACME, auth, 9));
+    }
+    // alice again (the fast cache), dual for the first time (full path).
+    h.authenticate(&req(&alice)).await.unwrap();
+    let dual = basic("acme.dual", "pw");
+    h.authenticate(&req(&dual)).await.unwrap();
+    // The dropped account is refused.
+    let e = h
+        .authenticate(&req(&basic("acme.locked", "pw")))
+        .await
+        .unwrap_err();
+    assert_eq!((e.status, e.error.code), (401, 1045));
+    // The catalog unreadable for a moment (a cold load that fails): 39301.
+    w.catalogs
+        .fail
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let e = h.authenticate(&req(&alice)).await.unwrap_err();
+    assert_eq!((e.status, e.error.code), (503, 39301));
+    w.catalogs
+        .fail
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // The MCP test's request.
+    let e = h
+        .authenticate(&req(&basic("acme.alice", "not-the-password")))
+        .await
+        .unwrap_err();
+    assert_eq!((e.status, e.error.code), (401, 1045));
+    let failed: Vec<(Option<&str>, Option<&str>)> = w
+        .audit
+        .events()
+        .iter()
+        .filter(|e| e.event == crate::audit::events::LOGIN_FAILED)
+        .map(|e| (e.mechanism, e.reason))
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            (Some("full"), Some("bad_credentials")),
+            (Some("full"), Some("unavailable")),
+            (Some("full"), Some("bad_credentials")),
+        ],
+        "only the dropped account and the wrong password are bad_credentials"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_keys() {
     let w = world(FixedPolicy::default());

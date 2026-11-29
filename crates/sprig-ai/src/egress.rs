@@ -201,6 +201,20 @@ impl EgressGate {
         }
     }
 
+    /// [`Self::tool_result`] for a call whose host decided `shared`
+    /// ([`crate::ToolHost::shares_data`]): rows and values go out only when
+    /// both the policy and `shared` allow them; else the result is reduced
+    /// as with sharing off.
+    #[must_use]
+    pub fn tool_result_sharing(&self, spec: &ToolSpec, out: &ToolOutput, shared: bool) -> Gated {
+        if shared || !self.policy.share_data {
+            return self.tool_result(spec, out);
+        }
+        let mut off = self.clone();
+        off.policy.share_data = false;
+        off.tool_result(spec, out)
+    }
+
     /// A read tool's result, reduced as the policy says, then wrapped.
     #[must_use]
     pub fn tool_result(&self, spec: &ToolSpec, out: &ToolOutput) -> Gated {

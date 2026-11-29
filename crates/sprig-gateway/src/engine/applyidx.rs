@@ -95,6 +95,13 @@ pub(crate) trait IndexStore: Send + Sync + 'static {
     /// # Errors
     /// The index failed.
     fn commit(&self, applied: u64) -> Result<()>;
+    /// The log index the index's files cover now that its readable state
+    /// covers `applied` (the log floor stops there): an index that writes
+    /// its files less often than it commits (a vector graph saved every
+    /// minute) answers its last saved position, and may save now.
+    fn durable(&self, applied: u64) -> u64 {
+        applied
+    }
 }
 
 /// Where an index is.
@@ -682,8 +689,10 @@ impl Worker {
         Ok(n)
     }
 
-    /// Raises the log floor to `applied`, which the files cover.
+    /// Raises the log floor to what the files cover once the index covers
+    /// `applied`.
     fn floor(&self, applied: u64) {
+        let applied = self.store.durable(applied);
         if let Some(d) = self.d.upgrade()
             && let Err(e) = d
                 .eng

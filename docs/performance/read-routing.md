@@ -7,128 +7,74 @@ sidebar:
 
 # Read routing
 
-When a shard's cluster has replicas, or is a Galera cluster, the gateway sends plain reads to copies other than the writer, so reads scale with the cluster and the writer keeps its capacity for writes. It does this without giving up read-your-writes: a read that follows your own write goes only to a copy that already has that write. This page explains which reads leave the writer, how read-your-writes works with GTIDs, the staleness limits, and how to keep reads on the writer.
+Every tenant's data has one leader node, and by default every read goes there. Where a tenant's data is replicated on three or more nodes, a client can ask to read from a copy instead, so the leader keeps its capacity for writes. A read from a copy is never older than the session's own writes. This page explains how to ask for copies, how fresh their answers are, and the settings.
 
-## What can leave the writer
+## Where reads go
 
-A statement is a **plain read** when it starts with `SELECT`, `WITH`, `VALUES`, `TABLE`, `DESCRIBE` or `EXPLAIN`, and has:
+| How a session reads | Asked for by | Served by |
+|---|---|---|
+| `leader` (the default) | nothing | The node leading the tenant's unit: an exact read |
+| `follower` | the connection attribute `sprig_read_from = follower` | A node holding a copy. Exact: as fresh as the leader, through a read barrier per read view |
+| `nearest` | the connection attribute `sprig_read_from = nearest`, or a database named `<db>@replica` | A node holding a copy. Bounded: at most `sprig_max_lag_ms` (connection attribute) or `reads.nearest_max_lag_ms` (5,000 ms) behind the leader |
 
-- no locking clause (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`);
-- no `INTO`;
-- no user-variable assignment;
-- no call of a function with side effects or session effects, such as `GET_LOCK()`, `NEXTVAL()`, `SETVAL()`, `SLEEP()`, `BENCHMARK()`, `FOUND_ROWS()` or `ROW_COUNT()`.
+A session that asks for copies at login is a **reader session**. It's read-only: its statements run as in a `READ ONLY` transaction, so a write fails with the server's read-only error.
 
-Anything else, and anything the gateway doesn't recognize, is treated as a write and runs on the writer.
+A session on the leader can send its reads to a copy too, one at a time:
 
-A plain read still stays on the writer while the session is pinned to its connection, that is, while any of these hold:
+```sql
+-- One statement:
+SELECT /*+ READ_FROM(follower) */ status, COUNT(*) FROM orders GROUP BY status;
+SELECT /*+ READ_FROM(nearest, MAX_LAG = 2000) */ * FROM products WHERE id = 7;
 
-| Session state | Why it stays on the writer |
+-- Every later read of this session:
+SET sprig.read_from = nearest;
+```
+
+The tenant's `reads.read_from` (`leader`, `follower` or `nearest`) sets the default for its SQL sessions. The leader session keeps one connection to a copy for these reads. If no copy can be reached, the read runs on the leader, which is never older than a copy.
+
+On a reader session, `/*+ READ_FROM(leader) */` gives the answer the leader would give, without moving the session.
+
+## Other protocols
+
+| Protocol | How to read from a copy |
 |---|---|
-| A transaction is open (including after `SET TRANSACTION`, waiting for the next one) | The rest of the transaction runs there |
-| `autocommit = 0` | Every statement opens a transaction |
-| Temporary tables exist | They live on that connection |
-| `LOCK TABLES` is in force, or `GET_LOCK()` locks are held | Locks belong to the connection |
-| Server-side cursors or `HANDLER ... OPEN` are open | They belong to the connection |
-| A client `XA` transaction | It belongs to the connection |
-| `backend.pool_mode = session` | Every session keeps one connection |
-| The session set `wsrep_sync_wait` to a non-zero value | It asked for causal reads across gateways, which the writer gives |
-
-The topology decides the rest:
-
-| Cluster | Plain reads go to |
-|---|---|
-| Single node, or an external cluster | The writer |
-| Primary with replicas | A healthy replica that is within the lag limit and has the session's writes; otherwise the writer |
-| Galera | The least-loaded synced node within the lag limit that has the session's writes; reads spread over equally loaded nodes |
-
-A statement across several shards applies the same rule on each shard's cluster. Reads always go to the tenant's home data centre, wherever the gateway is: a gateway in another data centre sends them to the home data centre's clusters.
+| MongoDB | The read preference `secondary` or `secondaryPreferred` on `find`, `aggregate` (without `$out` or `$merge`), `count` and `distinct`, outside transactions; `maxStalenessSeconds` bounds the lag. `primary`, `primaryPreferred` and `nearest` read the leader |
+| Bolt | A `neo4j://` driver's read transactions, sent to the readers its routing table names |
+| Redis | `READONLY` before `AUTH`: reads at most `reads.nearest_max_lag_ms` old, never older than the connection's token (`SPRIG.TOKEN`) |
 
 ## Read-your-writes
 
-After each commit, the gateway learns the commit's GTID from MariaDB's session tracking. That position becomes the **causal target** of later plain reads:
+Every session carries a **token**: the hybrid-clock timestamp of its last commit. A read on a copy waits until the copy holds the token, so you always read your own writes.
 
-- with `reads.causal_scope = tenant_gateway` (the default), the target is every commit by the same tenant through this gateway, so another session of your application on the same gateway also sees the write;
-- with `reads.causal_scope = session`, the target is the session's own last commit only.
+- The token is the user variable `@sprig_read_token`. Read it on the session that wrote, and `SET @sprig_read_token = '<n>'` on a reader session on another connection: its later reads are at least that fresh.
+- MongoDB's causally consistent sessions do the same with `afterClusterTime`, and Bolt drivers with bookmarks.
 
-A read with a causal target goes to a copy whose position covers it:
+A bounded read is served from what the copy holds when the copy has the token and is within the bound. Otherwise it waits up to `reads.follower_wait_ms` (100 ms) for the copy to catch up, and then asks the leader for a read barrier.
 
-1. **A replica that already has it.** The gateway polls every replica's `@@gtid_slave_pos`, and every writer's and Galera node's `@@gtid_binlog_pos`, every `reads.replica_position_poll_ms` (250 ms). A replica whose last polled position covers the target serves the read with no wait.
-2. **A replica that should have it soon.** On a primary-and-replica cluster that supports it, a replica less than `reads.gtid_wait_timeout_ms` (100 ms) behind serves the read after waiting for the position with `MASTER_GTID_WAIT`, bounded by the same timeout. If the wait times out, the statement reruns on the writer. You never see the timeout.
-3. **The writer**, when no replica qualifies.
+## Extra read copies
 
-On Galera, a node that the polls show has the write serves the read at once. When only the writer is known to have it, `reads.galera_unconfirmed` decides: with `check` (the default), the read goes to the least-loaded node within the lag limit after a sync check bounded by `reads.galera_sync_wait_timeout_ms` (300 ms); a check that fails or times out reruns the statement on the writer. With `writer`, such reads stay on the writer.
+A tenant can have read-only copies beyond its voters: non-voting learners that receive every change and serve reader sessions, without slowing commits.
 
-A read with no causal target (nothing written yet) goes to any healthy copy within the lag limit.
-
-### Across gateways
-
-Read-your-writes covers commits made through the same gateway. If your application writes through one gateway and reads through another, for example behind a load balancer without session affinity, the second gateway doesn't know about the first one's commit. Your options:
-
-- keep a client's connections on one gateway (connections are long-lived, so this is the usual case with connection pools);
-- run the read inside a transaction, or with `reads.routing = writer` for the tables that need it;
-- on Galera, set `wsrep_sync_wait` in the session, which keeps its plain reads on the writer.
-
-## Staleness limits
-
-| Setting | Type | Default | Scopes | Meaning |
-|---|---|---|---|---|
-| `reads.max_replica_lag_ms` | int | 1000 | cluster, dc, global | A replica further behind gets no reads |
-| `reads.max_galera_lag_ms` | int | 1000 | cluster, dc, global | A Galera node further behind the most advanced node gets no reads until it catches up |
-| `reads.gtid_wait_timeout_ms` | int | 100 | object to global | How long a read may wait for a replica to catch up before it reruns on the writer (0: never wait) |
-| `reads.galera_sync_wait_timeout_ms` | int | 300 | cluster, dc, global | Sync check before a Galera read whose write isn't confirmed on the node |
-| `reads.galera_unconfirmed` | text | `check` | cluster, dc, global | `check` or `writer`, for a Galera read whose write no polled position shows yet |
-| `reads.replica_position_poll_ms` | int | 250 | cluster, dc, global | How often positions are polled |
-| `reads.causal_scope` | text | `tenant_gateway` | cluster, dc, global | `session` or `tenant_gateway` |
-| `reads.routing` | text | `auto` | object, database, tenant, global | `auto`, or `writer` to keep every read on the writer |
-
-"Object to global" means object, database, tenant, cluster, data centre and global. Operators set the cluster, data-centre and global values with `sprigctl settings set`; a tenant can't change them. Lowering `reads.max_replica_lag_ms` sends more reads to the writer; raising it lets reads without a causal target see older data. A read with a causal target is never served stale, whatever the lag limit.
-
-## Keep reads on the writer
-
-Some reads must see the latest committed data from every gateway, such as a balance check before a payment. Keep them on the writer for one table, one database or the whole tenant:
-
-```sql test
-CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance DECIMAL(12,2) NOT NULL);
-ALTER TABLE accounts SPRIG SET (reads.routing = 'writer');
-SHOW SPRIG SETTINGS LIKE 'reads.routing' FOR TABLE accounts;
+```sh
+sprigctl unit read-copies acme 2
 ```
 
-```sql
--- Every read in database shop.
-ALTER DATABASE shop SPRIG SET (reads.routing = 'writer');
+This sets the tenant's `placement.read_copies` (0 to 16). The unit's leader adds or removes learners to match.
 
--- Every read of the tenant (needs SPRIG_SETTINGS_ADMIN).
-SPRIG SET reads.routing = 'writer';
-```
+## Settings
 
-To keep one statement on the writer without changing settings, run it inside a transaction:
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `reads.read_from` | text | `leader` | Where the tenant's SQL sessions read unless they ask otherwise: `leader`, `follower` or `nearest` |
+| `reads.nearest_max_lag_ms` | int | 5000 | The bound of `nearest` reads that name none, and of MongoDB secondary reads without `maxStalenessSeconds` |
+| `reads.follower_wait_ms` | int | 100 | How long a bounded read on a copy waits for the copy to catch up before it asks the leader |
+| `placement.read_copies` | int | 0 | Extra read-only copies of each of the tenant's units |
 
-```sql test
-START TRANSACTION READ ONLY;
-SELECT balance FROM accounts WHERE id = 1;
-COMMIT;
-```
+The other `reads.*` settings in the [settings reference](../reference/settings.md) (`reads.routing`, `reads.causal_scope`, `reads.max_replica_lag_ms`, `reads.gtid_wait_timeout_ms` and the Galera ones) belong to the earlier MariaDB layout and don't affect tenants on the storage engine.
 
-Remove the override with `ALTER TABLE accounts SPRIG RESET (reads.routing);`.
+## Reads during failover
 
-## Reads during moves and failover
-
-While a shard is being cut over to another cluster, or a tenant moves to another data centre, statements wait for the cutover (up to its hold) rather than run against a copy that isn't caught up; a statement still waiting when the hold's deadline passes fails with error 1205 and can be retried. During a data-centre failover, every statement of the tenant, reads included, waits until the new home has caught up.
-
-After a tenant or a shard moves to a cluster with replicas, its reads go only to replicas that have applied the moved rows. The move records the new writer's position when it finishes, and every plain read of the tenant on that cluster waits for that position, as a read after your own write does, whatever `reads.causal_scope` says. Until a replica catches up, the tenant's reads there go to the writer or wait briefly for a replica that is nearly there; after that, replicas serve them again. This covers SQL and MongoDB reads, on sessions opened before or after the move. Moves between data centres are covered by the hold described above instead.
-
-A replica that falls behind or stops is skipped by the next read, and a read that fails on a replica before sending anything is retried elsewhere. See [Failover](../operate/failover.md) and [Backups and moves](../operate/backups-and-moves.md).
-
-## Watch read routing
-
-| Metric | Labels | Meaning |
-|---|---|---|
-| `sprig_backend_reads_total` | `cluster`, `target`, `causal` | Plain reads by where they went (`writer`, `replica`, `galera`, `galera_unconfirmed`) and whether they had a causal target |
-| `sprig_backend_gtid_wait_seconds` | `cluster` | Time reads waited for a replica to catch up |
-| `sprig_backend_gtid_wait_timeouts_total` | `cluster` | Waits that timed out and reran on the writer |
-| `sprig_backend_replica_lag_seconds` | `cluster`, `node` | Each replica's lag |
-
-Many `writer` reads with `causal="yes"` and many wait timeouts mean replicas lag behind your write rate: add replica capacity, or raise `reads.gtid_wait_timeout_ms` slightly. See [Monitoring](../operate/monitoring.md).
+A leader serves reads only while its lease holds. When a leader stops, the unit's new leader serves the next reads; sessions on the old leader close at a safe point with 39502 and reconnect.
 
 ## Related
 

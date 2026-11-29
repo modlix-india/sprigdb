@@ -484,6 +484,27 @@ impl FtSnapshot {
             .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
     }
 
+    /// The `_seq` of each of `docs` (a document's age; 0 where it can't be
+    /// read), in the same order: cheaper than [`Self::hits`], which reads
+    /// the keys too.
+    #[must_use]
+    pub fn seqs(&self, docs: &[DocId]) -> Vec<u64> {
+        let segs = self.searcher.segment_readers();
+        let cols: Vec<_> = segs
+            .iter()
+            .map(|r| r.fast_fields().u64("_seq").ok())
+            .collect();
+        docs.iter()
+            .map(|&d| {
+                let (seg, doc) = split(d);
+                cols.get(seg)
+                    .and_then(Option::as_ref)
+                    .and_then(|c| c.first(doc))
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
     /// The hits of `ranked` (documents and scores), with their keys.
     #[must_use]
     pub fn hits(&self, ranked: &[(DocId, f32)]) -> Vec<Hit> {

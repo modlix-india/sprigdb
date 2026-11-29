@@ -318,6 +318,136 @@ impl Pack {
     }
 }
 
+impl Pack {
+    /// The SHA-256 of the pack without its embeddings ([`content_sha256`]).
+    #[must_use]
+    pub fn content_sha256(&self) -> [u8; 32] {
+        content_sha256(
+            &self.version,
+            &self.model_id,
+            &self.model_sha256,
+            &self.chunks,
+        )
+    }
+}
+
+/// The SHA-256 of a pack without its embeddings: the version, the model's
+/// id and digest, and every chunk (in `chunk_id` order) with its embedding
+/// left out. The pages and the model's identity give it without running
+/// the model, so a test can tell that `docs/` changed since
+/// `docs/pack.sha256` was written. It is also the same for two builds of
+/// one pack on machines whose floating point rounds a few embedding values
+/// differently.
+#[must_use]
+pub fn content_sha256(
+    version: &str,
+    model_id: &str,
+    model_sha256: &[u8; 32],
+    chunks: &[Chunk],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"SPRIGDOC-content\0");
+    for s in [version, model_id] {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(model_sha256);
+    let mut sorted: Vec<&Chunk> = chunks.iter().collect();
+    sorted.sort_by_key(|c| c.chunk_id);
+    h.update((sorted.len() as u64).to_le_bytes());
+    let mut buf = Vec::new();
+    for c in sorted {
+        let bare = Chunk {
+            embedding: Vec::new(),
+            ..c.clone()
+        };
+        buf.clear();
+        // Writing CBOR into a Vec doesn't fail.
+        let _ = ciborium::into_writer(&bare, &mut buf);
+        h.update((buf.len() as u64).to_le_bytes());
+        h.update(&buf);
+    }
+    h.finalize().into()
+}
+
+/// The docs pack this binary was built for: `docs/pack.sha256` at build
+/// time (see `build.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pinned {
+    /// The release the pack describes (empty when unknown).
+    pub version: &'static str,
+    /// The trailing SHA-256 of a pack built from these docs, when one was.
+    pub sha256: Option<[u8; 32]>,
+    /// [`content_sha256`] and the model's digest: any pack with these
+    /// contents and this model is this build's pack, whichever machine
+    /// built it.
+    pub content: Option<([u8; 32], [u8; 32])>,
+}
+
+/// Lower-case or upper-case hexadecimal of 32 bytes.
+#[must_use]
+pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in b.chunks_exact(2).enumerate() {
+        let d = |c: u8| char::from(c).to_digit(16);
+        out[i] = u8::try_from(d(pair[0])? * 16 + d(pair[1])?).ok()?;
+    }
+    Some(out)
+}
+
+/// The pack compiled into this binary, if any: none when the build had
+/// no `docs/pack.sha256` (or `SPRIG_DOCS_PACK_SHA256=none`).
+#[must_use]
+pub fn pinned() -> Option<Pinned> {
+    let p = Pinned {
+        version: env!("SPRIG_DOCS_PIN_VERSION"),
+        sha256: parse_hex32(env!("SPRIG_DOCS_PIN_PACK")),
+        content: parse_hex32(env!("SPRIG_DOCS_PIN_CONTENT"))
+            .zip(parse_hex32(env!("SPRIG_DOCS_PIN_MODEL_SHA256"))),
+    };
+    (p.sha256.is_some() || p.content.is_some()).then_some(p)
+}
+
+/// How a pack compares with the one a binary was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinCheck {
+    /// It is the pack the binary was built for, byte for byte.
+    Match,
+    /// Its bytes differ, but its contents (pages, chunks, version) and its
+    /// model are the ones the binary was built for: the same pack built on
+    /// another machine, whose floating point rounds a few embedding values
+    /// differently.
+    SameContent,
+    /// The binary has no pack compiled in: any good pack is served.
+    Unpinned,
+    /// Another pack than the one the binary was built for: other
+    /// contents, or another model.
+    Mismatch,
+}
+
+/// Compares a pack (its trailing SHA-256, its model's digest, and its
+/// [`content_sha256`], computed only when the bytes differ) with `pin`.
+#[must_use]
+pub fn check_pin(
+    pin: Option<&Pinned>,
+    sha256: &[u8; 32],
+    model_sha256: &[u8; 32],
+    content: impl FnOnce() -> [u8; 32],
+) -> PinCheck {
+    match pin {
+        None => PinCheck::Unpinned,
+        Some(p) if p.sha256 == Some(*sha256) => PinCheck::Match,
+        Some(p) => match p.content {
+            Some((c, m)) if m == *model_sha256 && c == content() => PinCheck::SameContent,
+            _ => PinCheck::Mismatch,
+        },
+    }
+}
+
 /// The SHA-256 a pack ends with: the hash of everything before it.
 #[must_use]
 pub fn pack_sha256(bytes: &[u8]) -> Option<[u8; 32]> {
@@ -546,5 +676,98 @@ mod tests {
                 x
             })
         );
+    }
+
+    #[test]
+    fn the_content_digest_leaves_the_embeddings_out() {
+        let a = sample();
+        let d = a.content_sha256();
+        assert_eq!(d, sample().content_sha256());
+        // Other embeddings, and another chunk order: the same contents.
+        let mut b = a.clone();
+        for c in &mut b.chunks {
+            c.set_embedding(&vec![0.5; DIM]);
+        }
+        b.chunks.reverse();
+        assert_eq!(b.content_sha256(), d);
+        assert_ne!(b.to_bytes().unwrap(), a.to_bytes().unwrap());
+        // A changed text, version or model is another content.
+        let mut c = a.clone();
+        c.chunks[0].text.push('!');
+        assert_ne!(c.content_sha256(), d);
+        let mut c = a.clone();
+        c.version = "1.2.4".into();
+        assert_ne!(c.content_sha256(), d);
+        let mut c = a.clone();
+        c.model_sha256 = [8; 32];
+        assert_ne!(c.content_sha256(), d);
+    }
+
+    #[test]
+    fn a_pack_is_checked_against_the_pinned_hash() {
+        let p = sample();
+        let bytes = p.to_bytes().unwrap();
+        let sha = pack_sha256(&bytes).unwrap();
+        let content = p.content_sha256();
+        let pin = Pinned {
+            version: "1.2.3",
+            sha256: Some(sha),
+            content: Some((content, p.model_sha256)),
+        };
+        let same = || content;
+        assert_eq!(
+            check_pin(Some(&pin), &sha, &p.model_sha256, same),
+            PinCheck::Match
+        );
+        // Other bytes: the same contents and model (another machine's
+        // build), or another pack.
+        let other = [1u8; 32];
+        assert_eq!(
+            check_pin(Some(&pin), &other, &p.model_sha256, same),
+            PinCheck::SameContent
+        );
+        assert_eq!(
+            check_pin(Some(&pin), &other, &p.model_sha256, || [2; 32]),
+            PinCheck::Mismatch
+        );
+        assert_eq!(
+            check_pin(Some(&pin), &other, &[9; 32], same),
+            PinCheck::Mismatch
+        );
+        let bytes_only = Pinned {
+            content: None,
+            ..pin
+        };
+        assert_eq!(
+            check_pin(Some(&bytes_only), &other, &p.model_sha256, same),
+            PinCheck::Mismatch
+        );
+        // No pack recorded (the docs changed since one was built): the
+        // contents and model decide.
+        let contents_only = Pinned {
+            sha256: None,
+            ..pin
+        };
+        assert_eq!(
+            check_pin(Some(&contents_only), &sha, &p.model_sha256, same),
+            PinCheck::SameContent
+        );
+        assert_eq!(
+            check_pin(Some(&contents_only), &sha, &p.model_sha256, || [3; 32]),
+            PinCheck::Mismatch
+        );
+        // No pack compiled in (a build without docs/pack.sha256).
+        assert_eq!(
+            check_pin(None, &sha, &p.model_sha256, same),
+            PinCheck::Unpinned
+        );
+        // Hexadecimal both ways.
+        assert_eq!(parse_hex32(&hex(&sha)), Some(sha));
+        assert_eq!(parse_hex32(&hex(&sha).to_uppercase()), Some(sha));
+        assert_eq!(parse_hex32("ab"), None);
+        assert_eq!(parse_hex32(&"g".repeat(64)), None);
+        // What this build compiled in reads back as a pin, or as none.
+        let compiled = env!("SPRIG_DOCS_PIN_CONTENT");
+        assert_eq!(pinned().is_some(), !compiled.is_empty());
     }
 }

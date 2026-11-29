@@ -584,20 +584,26 @@ async fn header(
     }
 }
 
-/// The page size and fetch wait for `caller` at `database`.
-fn limits(core: &Arc<Core>, caller: &Caller, database: &str, asked: u64) -> (usize, Duration) {
+/// The page size and fetch wait for `caller` at `database`, over the
+/// caller's tenant catalog `cat` ([`super::StudioState::settings_catalog`]).
+fn limits(
+    st: &super::StudioState,
+    cat: Option<&sprig_catalog::TenantCatalog>,
+    caller: &Caller,
+    database: &str,
+    asked: u64,
+) -> (usize, Duration) {
     use sprig_studio::settings as k;
-    let st = &core.studio;
-    let t = caller.principal.tenant;
     let studio = session_client(caller.authorization.as_deref()).as_deref() == Some("studio");
     let max = if studio {
-        st.tenant_get(&k::MAX_RESULT_ROWS, t, Some(database))
+        st.tenant_get_in(&k::MAX_RESULT_ROWS, cat, Some(database))
     } else {
         API_PAGE_MAX
     };
     let asked = if asked == 0 { DEFAULT_PAGE } else { asked };
     let page = usize::try_from(Caps::clamp(asked, max)).unwrap_or(usize::MAX);
-    let wait = Duration::from_millis(st.tenant_get(&k::STATEMENT_TIMEOUT_MS, t, Some(database)));
+    let wait =
+        Duration::from_millis(st.tenant_get_in(&k::STATEMENT_TIMEOUT_MS, cat, Some(database)));
     (page.max(1), wait)
 }
 
@@ -633,11 +639,12 @@ pub async fn open(
     if sql.trim().is_empty() {
         return Err(invalid("sql is required"));
     }
-    let (page, wait) = limits(core, caller, database, num(body, "page_rows"));
     let st = &core.studio;
-    let t = caller.principal.tenant;
-    let idle = Duration::from_secs(st.tenant_get(&k::CURSOR_IDLE_SECONDS, t, None));
-    let max_open = usize::try_from(st.tenant_get(&k::CURSOR_MAX_OPEN, t, None)).unwrap_or(4);
+    let cat = st.settings_catalog(caller.principal.tenant).await?;
+    let cat = cat.as_deref();
+    let (page, wait) = limits(st, cat, caller, database, num(body, "page_rows"));
+    let idle = Duration::from_secs(st.tenant_get_in(&k::CURSOR_IDLE_SECONDS, cat, None));
+    let max_open = usize::try_from(st.tenant_get_in(&k::CURSOR_MAX_OPEN, cat, None)).unwrap_or(4);
     let (tx, mut rx) = mpsc::channel(CHANNEL_DEPTH);
     let engine = Arc::clone(&core.engine);
     let c2 = caller.clone();
@@ -672,7 +679,7 @@ pub async fn open(
             (
                 &core.engine.dc,
                 &core.engine.gateway_id,
-                t,
+                caller.principal.tenant,
                 &caller.principal.user,
             ),
             rx,
@@ -710,7 +717,8 @@ pub async fn local(
     }
     // The page size is the database's; a cursor doesn't keep its
     // database, so the tenant's value applies.
-    let (page, wait) = limits(core, caller, "-", num(body, "rows"));
+    let cat = core.studio.settings_catalog(t).await?;
+    let (page, wait) = limits(&core.studio, cat.as_deref(), caller, "-", num(body, "rows"));
     let p = reg.fetch(h, t, u, page, wait).await?;
     Ok(page_json(&p))
 }

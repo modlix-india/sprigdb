@@ -112,6 +112,57 @@ pub trait RecordStore: Send + Sync + 'static {
     /// # Errors
     /// 39070 when the store can't be reached.
     async fn begin(&self, tenant: TenantId) -> Result<Box<dyn RecordTx>>;
+
+    /// Approximate sizes of `tenant`'s tables `objects` (read-only: counts
+    /// and bytes, never a key or value), from a node holding the tenant's
+    /// unit. `None` where the store can't read sizes (the default), or the
+    /// node is of a build without them.
+    ///
+    /// # Errors
+    /// 39070 when no node holding the unit answered.
+    async fn table_sizes(&self, tenant: TenantId, objects: &[u32]) -> Result<Option<TableSizes>> {
+        let _ = (tenant, objects);
+        Ok(None)
+    }
+}
+
+/// Most tables one [`RecordStore::table_sizes`] call reads.
+pub const MAX_SIZED_TABLES: usize = 10_000;
+
+/// One table's approximate size ([`RecordStore::table_sizes`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct TableSize {
+    /// The table's object id.
+    pub object: u32,
+    /// Estimated rows (see `rows_from`).
+    pub rows: u64,
+    /// Where `rows` comes from; every value is approximate: `stats` (the
+    /// planner statistics' count when they were taken), `stats+writes`
+    /// (plus the answering node's own row writes since: not given until
+    /// the engine counts writes per table at commit), `count` (too small
+    /// for statistics: counted), `at_least` (no statistics: a lower bound),
+    /// `unknown` (`rows` is 0 meaning not known, never empty: the node
+    /// can't read now, or the request's budget was spent).
+    pub rows_from: String,
+    /// When the statistics were taken, ms since the epoch (0: none).
+    pub stats_at_ms: u64,
+    /// Approximate bytes of the rows as stored.
+    pub data_bytes: u64,
+    /// Approximate bytes of the indexes and other entries.
+    pub index_bytes: u64,
+}
+
+/// The sizes of a tenant's tables and who answered.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+pub struct TableSizes {
+    /// The answering node's Raft id (0: a one-node engine).
+    pub node: u64,
+    /// Whether it leads the tenant's unit.
+    pub leader: bool,
+    /// One per distinct table id asked for, in the order asked, except
+    /// object 0 and the unversioned objects (queues, Redis databases); a
+    /// table with no key on the node is 0 rows (`count`) and 0 bytes.
+    pub tables: Vec<TableSize>,
 }
 
 // ---- keys ----

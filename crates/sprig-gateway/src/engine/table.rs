@@ -220,6 +220,10 @@ pub(crate) struct Column {
     /// `INVISIBLE`: left out of `SELECT *` and of an `INSERT` without a
     /// column list (both servers).
     pub invisible: bool,
+    /// A `VECTOR(n)` column: its dimensions. Its type is `VARBINARY(4n)`
+    /// (n little-endian `f32` values), and every value it stores passes
+    /// MariaDB's check (`sprig_exec::vector::valid_vector`).
+    pub vector: Option<u32>,
 }
 
 impl Column {
@@ -234,8 +238,12 @@ impl Column {
 
     /// What the column holds when a statement gives it nothing and it has
     /// no `DEFAULT`: zero, the empty string, the zero date, an `ENUM`'s
-    /// first member.
+    /// first member, a `VECTOR(n)`'s zero vector.
     pub(crate) fn implicit_default(&self) -> Datum {
+        // A `VECTOR(n)` column: the zero vector (MariaDB 11.8).
+        if let Some(n) = self.vector {
+            return Datum::Bytes(Bytes::from(vec![0u8; n as usize * 4]));
+        }
         implicit_default(self.ty)
     }
 }
@@ -457,6 +465,63 @@ pub(crate) struct TableDef {
     /// The `FULLTEXT` keys: no entries in the keyspace, an apply-time
     /// full-text index each (`super::fulltext`).
     pub fulltext: Vec<FtKey>,
+    /// The `VECTOR` keys (at most one on MariaDB's rules): no entries in the
+    /// keyspace; the graph of each is built from the rows by the
+    /// apply-time framework.
+    pub vectors: Vec<VecKey>,
+}
+
+/// A vector index's distance (MariaDB's `DISTANCE` option).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum VecDistance {
+    /// `euclidean` (MariaDB's default, `mhnsw_default_distance`).
+    Euclidean,
+    /// `cosine`.
+    Cosine,
+}
+
+impl VecDistance {
+    /// The `VEC_DISTANCE_*` function computing it.
+    pub(crate) fn function(self) -> &'static str {
+        match self {
+            VecDistance::Euclidean => "VEC_DISTANCE_EUCLIDEAN",
+            VecDistance::Cosine => "VEC_DISTANCE_COSINE",
+        }
+    }
+}
+
+/// The distance function (`VEC_DISTANCE_*`) of the vector index on column
+/// `column` of `def`, `IGNORED` or not (MariaDB 11.8 resolves
+/// `VEC_DISTANCE` through an ignored index too).
+pub(crate) fn vector_distance_of(def: &TableDef, column: &str) -> Option<&'static str> {
+    def.vectors
+        .iter()
+        .find(|k| {
+            def.columns
+                .get(k.col)
+                .is_some_and(|c| c.name.eq_ignore_ascii_case(column))
+        })
+        .map(|k| k.distance.function())
+}
+
+/// MariaDB's default `M` of a vector index (`mhnsw_default_m`).
+pub(crate) const VEC_DEFAULT_M: u8 = 6;
+
+/// A `VECTOR` key of a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VecKey {
+    /// The key's name.
+    pub name: String,
+    /// Its column's position in the definition (a `VECTOR(n)` column).
+    pub col: usize,
+    /// The column's dimensions.
+    pub dims: u32,
+    /// `DISTANCE`.
+    pub distance: VecDistance,
+    /// `M`: 3 to 200, [`VEC_DEFAULT_M`] when not given.
+    pub m: u8,
+    /// MariaDB's `IGNORED`: kept up to date, never read by a plan.
+    pub ignored: bool,
 }
 
 /// A `FULLTEXT` key of a table.
@@ -847,11 +912,16 @@ fn raw_fk(p: &mut P, name: String) -> Option<RawFk> {
 fn sql_of(toks: &[Tok]) -> String {
     let mut s = String::new();
     let mut spaced = false;
+    let mut prev: Option<&Tok> = None;
     for t in toks {
         let wordy = !matches!(t, Tok::Punct(_));
+        // A hexadecimal or bit literal (`X'..'`, `b'..'`) stays one token.
+        let literal =
+            matches!(t, Tok::Str(_)) && matches!(prev, Some(Tok::Word(w)) if w == "X" || w == "B");
+        prev = Some(t);
         // A space unless both this token and the one before are symbols
         // (`<>`, `>=`, `((`).
-        if !s.is_empty() && (wordy || spaced) {
+        if !s.is_empty() && (wordy || spaced) && !literal {
             s.push(' ');
         }
         match t {
@@ -947,6 +1017,9 @@ pub(crate) type SeqLookup<'a> =
 struct WithSequences<'a> {
     inner: &'a sprig_plan::mem::MemDb,
     seqs: Option<&'a SeqLookup<'a>>,
+    /// The table the expression is of: its vector index answers
+    /// `VEC_DISTANCE`.
+    def: &'a TableDef,
 }
 
 impl sprig_plan::catalog::Catalog for WithSequences<'_> {
@@ -955,6 +1028,12 @@ impl sprig_plan::catalog::Catalog for WithSequences<'_> {
     }
     fn default_schema(&self) -> Option<String> {
         Some(String::new())
+    }
+    fn vector_distance(&self, _schema: &str, name: &str, column: &str) -> Option<&'static str> {
+        if name != self.def.name {
+            return None;
+        }
+        vector_distance_of(self.def, column)
     }
     fn sequence(
         &self,
@@ -1023,7 +1102,11 @@ fn exec_expr_with(
         let session = sprig_exec::Session::new(persona);
         let db = sprig_plan::mem::MemDb::new("");
         let storage: Arc<dyn sprig_plan::access::Storage> = Arc::new(db.clone());
-        let cat = WithSequences { inner: &db, seqs };
+        let cat = WithSequences {
+            inner: &db,
+            seqs,
+            def,
+        };
         let planner = sprig_plan::Planner::new(&cat, storage, &session);
         let (x, read) = match planner.scalar(&table, e) {
             Ok(r) => r,
@@ -1110,6 +1193,8 @@ enum Base {
     Enum(Vec<String>),
     Set(Vec<String>),
     Fbt(Fbt),
+    /// `VECTOR(n)`: stored as `VARBINARY(4n)`.
+    Vector(u32),
 }
 
 /// A `DEFAULT` as the text states it.
@@ -1120,6 +1205,10 @@ enum RawDefault {
     Now,
     Expr(String),
 }
+
+/// A `VECTOR` key as the definition text states it: name, column,
+/// `IGNORED`, options (lower-case name, value).
+type RawVecKey = (String, String, bool, Vec<(String, String)>);
 
 /// A column as the definition text states it.
 #[allow(clippy::struct_excessive_bools)] // a column definition's independent attributes
@@ -1226,6 +1315,7 @@ fn base_type(word: &str, args: Option<&[Tok]>) -> std::result::Result<(Base, u32
         "UUID" => (Base::Fbt(Fbt::Uuid), 0),
         "INET4" => (Base::Fbt(Fbt::Inet4), 0),
         "INET6" => (Base::Fbt(Fbt::Inet6), 0),
+        "VECTOR" => (Base::Vector(n(0).ok_or("VECTOR dimensions")?), 0),
         other => return Err(format!("column type {other}")),
     })
 }
@@ -1334,6 +1424,8 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
     let mut pk: Vec<RawPart> = Vec::new();
     let mut keys: Vec<(String, Vec<RawPart>, bool, bool)> = Vec::new();
     let mut fts: Vec<(String, Vec<RawPart>, Option<String>)> = Vec::new();
+    // `VECTOR` keys: name, column, ignored, options (lower-case name, value).
+    let mut vecs: Vec<RawVecKey> = Vec::new();
     // `CHECK` constraints: the column they were declared on, their name,
     // their expression.
     let mut raw_checks: Vec<(Option<usize>, Option<String>, String)> = Vec::new();
@@ -1574,7 +1666,43 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                 }
                 fts.push((n, l, parser));
             }
-            Some(Tok::Word(w)) if w == "SPATIAL" || w == "VECTOR" => {
+            Some(Tok::Word(w)) if w == "VECTOR" => {
+                p.i += 1;
+                if !p.word("KEY") {
+                    let _ = p.word("INDEX");
+                }
+                let Some(n) = p.ident() else {
+                    return bad("a vector index name");
+                };
+                let Some(l) = p.key_parts() else {
+                    return bad("vector index parts");
+                };
+                let [part] = l.as_slice() else {
+                    return bad("vector index parts");
+                };
+                let col = part.name.clone();
+                let mut ignored = false;
+                let mut opts = Vec::new();
+                loop {
+                    if p.word("COMMENT") {
+                        if !matches!(p.next(), Some(Tok::Str(_))) {
+                            return bad("an index comment");
+                        }
+                    } else if p.word("IGNORED") {
+                        ignored = true;
+                    } else if let Some(Tok::Ident(o)) = p.peek().cloned() {
+                        p.i += 1;
+                        let (true, Some(Tok::Str(v))) = (p.punct('='), p.next()) else {
+                            return bad("a vector index option");
+                        };
+                        opts.push((o.to_ascii_lowercase(), v));
+                    } else {
+                        break;
+                    }
+                }
+                vecs.push((n, col, ignored, opts));
+            }
+            Some(Tok::Word(w)) if w == "SPATIAL" => {
                 return bad(&format!("a {} index", w.to_ascii_lowercase()));
             }
             Some(Tok::Word(w)) if w == "CONSTRAINT" => {
@@ -1759,6 +1887,9 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                 members: u8::try_from(m.len()).unwrap_or(0),
             },
             Base::Fbt(f) => ColType::Fbt(*f),
+            Base::Vector(n) => ColType::VarBinary {
+                bytes: n.saturating_mul(4),
+            },
         };
         if ty.validate().is_err() {
             return bad(&format!("the type of column {}", rc.name));
@@ -1805,6 +1936,10 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             flags: 0,
             generated: None,
             invisible: rc.invisible,
+            vector: match rc.base {
+                Base::Vector(n) => Some(n),
+                _ => None,
+            },
         });
     }
     // Defaults, in each column's stored form (expressions are compiled
@@ -2030,6 +2165,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
         fks: Vec::new(),
         partition: None,
         fulltext: Vec::new(),
+        vectors: Vec::new(),
     };
     def.index_sigs = super::indexes::sigs(&def);
     for (n, l, parser) in fts {
@@ -2045,6 +2181,36 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             cols,
             parser,
         });
+    }
+    for (name, col, ignored, opts) in vecs {
+        let Some(i) = def.column(&col) else {
+            return bad("a vector index column");
+        };
+        let Some(dims) = def.columns[i].vector else {
+            return bad("a vector index on a column that isn't VECTOR");
+        };
+        let mut key = VecKey {
+            name,
+            col: i,
+            dims,
+            distance: VecDistance::Euclidean,
+            m: VEC_DEFAULT_M,
+            ignored,
+        };
+        for (o, v) in opts {
+            match o.as_str() {
+                "m" => match v.trim().parse::<u8>() {
+                    Ok(m) if (3..=200).contains(&m) => key.m = m,
+                    _ => return bad("a vector index's M"),
+                },
+                "distance" if v.trim().eq_ignore_ascii_case("cosine") => {
+                    key.distance = VecDistance::Cosine;
+                }
+                "distance" if v.trim().eq_ignore_ascii_case("euclidean") => {}
+                _ => return bad("a vector index option"),
+            }
+        }
+        def.vectors.push(key);
     }
     for f in raw_fks {
         let mut cols = Vec::with_capacity(f.cols.len());
@@ -2259,12 +2425,8 @@ pub(crate) fn check_create(text: &str) -> std::result::Result<(), String> {
             _ => None,
         };
         match word(0) {
-            Some("SPATIAL" | "VECTOR") => {
-                return Err(format!(
-                    "a {} index",
-                    word(0).unwrap_or_default().to_ascii_lowercase()
-                ));
-            }
+            Some("SPATIAL") => return Err("a spatial index".into()),
+            Some("VECTOR") if matches!(word(1), Some("INDEX" | "KEY")) => continue,
             // Foreign keys are enforced by the engine.
             Some("FOREIGN" | "CONSTRAINT" | "CHECK") => continue,
             Some("PERIOD") => return Err("an application-time period".into()),
@@ -2292,8 +2454,9 @@ pub(crate) fn check_create(text: &str) -> std::result::Result<(), String> {
                 "ENUM" | "SET" => Some(Family::Members),
                 "JSON" => Some(Family::Json),
                 "UUID" | "INET4" | "INET6" => Some(Family::Fixed),
+                "VECTOR" => Some(Family::Binary),
                 "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT"
-                | "MULTILINESTRING" | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "VECTOR" => {
+                | "MULTILINESTRING" | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" => {
                     return Err(format!("column type {ty}"));
                 }
                 // `CHAR`, `CHARACTER [VARYING]`, `CHAR BYTE`, `LONG [VARBINARY]`,
@@ -2496,6 +2659,33 @@ mod tests {
     }
 
     #[test]
+    fn vector_columns_and_keys_read() {
+        let s = "CREATE TABLE `t` (\n  `id` int(11) NOT NULL,\n  `v` vector(3) NOT NULL,\n  `w` vector(2) DEFAULT x'0000803f00000040',\n  PRIMARY KEY (`id`),\n  VECTOR KEY `iv` (`v`) COMMENT 'c' `M`='8' `distance`='COSINE'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let t = parse(ObjectId(1), 1, DbId(1), s).unwrap();
+        assert_eq!(t.columns[1].vector, Some(3));
+        assert_eq!(t.columns[1].ty, ColType::VarBinary { bytes: 12 });
+        assert_eq!(t.columns[0].vector, None);
+        assert_eq!(
+            t.vectors,
+            vec![VecKey {
+                name: "iv".into(),
+                col: 1,
+                dims: 3,
+                distance: VecDistance::Cosine,
+                m: 8,
+                ignored: false,
+            }]
+        );
+        assert!(t.indexes.is_empty());
+        let s = "CREATE TABLE `t` (\n  `v` vector(3) NOT NULL,\n  VECTOR KEY `v` (`v`) IGNORED\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let t = parse(ObjectId(1), 1, DbId(1), s).unwrap();
+        assert_eq!(t.vectors[0].distance, VecDistance::Euclidean);
+        assert_eq!(t.vectors[0].m, VEC_DEFAULT_M);
+        assert!(t.vectors[0].ignored);
+        assert!(t.hidden);
+    }
+
+    #[test]
     fn key_parts_keep_prefixes_and_directions() {
         let s = "CREATE TABLE `t` (\n  `a` int(11) NOT NULL,\n  `n` varchar(40) DEFAULT NULL,\n  `o` char(4) NOT NULL DEFAULT 'x',\n  PRIMARY KEY (`a`),\n  KEY `ix` (`n`(4),`o` DESC)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
         let t = parse(ObjectId(1), 1, DbId(1), s).unwrap();
@@ -2565,7 +2755,13 @@ mod tests {
         let e = check_create("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY)").unwrap_err();
         assert!(e.contains("GEOMETRY"), "{e}");
         assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, u UUID)").is_ok());
-        assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3))").is_err());
+        assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3))").is_ok());
+        assert!(
+            check_create(
+                "CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3) NOT NULL, VECTOR INDEX (v) M=8)"
+            )
+            .is_ok()
+        );
         assert!(
             check_create("CREATE TABLE t (id INT PRIMARY KEY, p INT REFERENCES o (id))").is_err()
         );

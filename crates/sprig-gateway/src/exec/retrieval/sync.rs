@@ -65,6 +65,11 @@ const FILL_ROWS: usize = 64;
 const ROUND: Duration = Duration::from_secs(2);
 /// Change-log pages one round reads at most.
 const PAGES: usize = 16;
+/// The bytes of one change-log page the job reads: each page's rows are
+/// embedded before its place is saved, so a page is a few hundred rows at
+/// most (a 1 MiB page held ~3,400 small rows, minutes of embedding with
+/// nothing saved and every other index waiting).
+const CHANGE_PAGE_BYTES: usize = 128 << 10;
 
 fn wakeup() -> &'static Notify {
     static N: OnceLock<Notify> = OnceLock::new();
@@ -284,6 +289,19 @@ fn sql_failed(what: &str, e: &sprig_doc::engine::SqlError) -> SprigError {
     )
 }
 
+/// Chunks one write transaction of the job holds at most (a row's chunks
+/// always go in one; rows share one up to this).
+const TXN_CHUNKS: usize = 256;
+
+/// One row's chunk writes: the old chunks' delete, the new chunks' insert
+/// (none for a row with no chunk) and its parameters.
+struct RowWrite {
+    del: String,
+    ins: Option<String>,
+    params: Vec<Param>,
+    chunks: usize,
+}
+
 /// A row to embed: the row, its hash, its (heading, chunk) pairs.
 type ToEmbed<'a> = (&'a SrcRow, [u8; 16], Vec<(String, String)>);
 
@@ -363,7 +381,17 @@ fn after(keys: &[KeyColumn], v: &[Option<Vec<u8>>]) -> String {
         ));
         ors.push(format!("({})", and.join(" AND ")));
     }
-    ors.join(" OR ")
+    if keys.len() < 2 {
+        return ors.join(" OR ");
+    }
+    // The first column's bound on its own as well, so the planner reads a
+    // range and not the whole key in order (see engine.rs `keyset_after`).
+    format!(
+        "{} >= {} AND ({})",
+        quote(&keys[0].name),
+        keys[0].literal(v[0].as_deref()),
+        ors.join(" OR ")
+    )
 }
 
 /// A key value of a change event (its key JSON) as the text protocol
@@ -1009,7 +1037,7 @@ impl Round<'_> {
                 watched,
                 token.as_deref(),
                 if token.is_some() { 0 } else { since },
-                table_changes::PAGE_BYTES,
+                CHANGE_PAGE_BYTES,
                 Duration::ZERO,
                 &consumer,
             )
@@ -1258,7 +1286,9 @@ impl Round<'_> {
                 .await?;
             self.chunk_delta -= i64::try_from(n).unwrap_or(0);
         }
-        // Each row's chunks replaced in one transaction.
+        // The rows' chunks replaced, each row whole within one
+        // transaction; rows share a transaction up to TXN_CHUNKS chunks
+        // (one commit per row was most of a fill step's write time).
         let mut vi = 0usize;
         let mut cols: Vec<String> = keys.iter().map(kcol).collect();
         cols.extend(["`chunk_no`", "`title`", "`text`"].map(str::to_owned));
@@ -1269,7 +1299,8 @@ impl Round<'_> {
                 .map(|f| quote(&rx::filter_column(&f.name))),
         );
         cols.extend(["`src_hash`", "`embedding`"].map(str::to_owned));
-        let (mut indexed, mut written) = (0u64, 0u64);
+        let mut groups: Vec<Vec<RowWrite>> = Vec::new();
+        let mut in_group = 0usize;
         for (r, hash, chunks) in &work {
             let lits: Vec<String> = keys
                 .iter()
@@ -1303,37 +1334,60 @@ impl Round<'_> {
                 self.chunks(),
                 key_eq(&keys, &kcol, &r.key)
             );
+            let ins = (!marks.is_empty()).then(|| {
+                format!(
+                    "INSERT INTO {} ({}) VALUES {}",
+                    self.chunks(),
+                    cols.join(", "),
+                    marks.join(", ")
+                )
+            });
+            if groups.is_empty() || in_group >= TXN_CHUNKS {
+                groups.push(Vec::new());
+                in_group = 0;
+            }
+            in_group += marks.len().max(1);
+            if let Some(g) = groups.last_mut() {
+                g.push(RowWrite {
+                    del,
+                    ins,
+                    params,
+                    chunks: marks.len(),
+                });
+            }
+        }
+        let (mut indexed, mut written) = (0u64, 0u64);
+        for g in groups {
             self.exec("starting a write", "START TRANSACTION").await?;
             let res = async {
-                let gone = self.exec_n("deleting old chunks", &del).await?;
-                if !marks.is_empty() {
-                    let ins = format!(
-                        "INSERT INTO {} ({}) VALUES {}",
-                        self.chunks(),
-                        cols.join(", "),
-                        marks.join(", ")
-                    );
-                    self.sql
-                        .exec_bound(&ins, &params)
-                        .await
-                        .map_err(|e| sql_failed("writing chunks", &e))?;
+                let mut delta = 0i64;
+                for w in &g {
+                    let gone = self.exec_n("deleting old chunks", &w.del).await?;
+                    if let Some(ins) = &w.ins {
+                        self.sql
+                            .exec_bound(ins, &w.params)
+                            .await
+                            .map_err(|e| sql_failed("writing chunks", &e))?;
+                    }
+                    delta +=
+                        i64::try_from(w.chunks).unwrap_or(0) - i64::try_from(gone).unwrap_or(0);
                 }
                 self.exec("committing chunks", "COMMIT").await?;
-                Ok::<u64, SprigError>(gone)
+                Ok::<i64, SprigError>(delta)
             }
             .await;
             match res {
-                Ok(gone) => {
-                    self.chunk_delta +=
-                        i64::try_from(marks.len()).unwrap_or(0) - i64::try_from(gone).unwrap_or(0);
-                }
+                Ok(delta) => self.chunk_delta += delta,
                 Err(e) => {
                     let _ = self.sql.exec("ROLLBACK").await;
                     return Err(e);
                 }
             }
-            indexed += 1;
-            written += u64::try_from(marks.len()).unwrap_or(0);
+            indexed += u64::try_from(g.len()).unwrap_or(0);
+            written += g
+                .iter()
+                .map(|w| u64::try_from(w.chunks).unwrap_or(0))
+                .sum::<u64>();
         }
         rx::metrics::rows("indexed", indexed);
         rx::metrics::rows("cleared", u64::try_from(cleared.len()).unwrap_or(0));
@@ -1486,7 +1540,7 @@ mod tests {
         let v = vec![Some(b"a'b".to_vec()), Some(b"7".to_vec())];
         assert_eq!(
             after(&k, &v),
-            "(`org` > 'a''b') OR (`org` = 'a''b' AND `id` > 7)"
+            "`org` >= 'a''b' AND ((`org` > 'a''b') OR (`org` = 'a''b' AND `id` > 7))"
         );
         assert_eq!(
             key_eq(&k, &|c| quote(&c.name), &v),

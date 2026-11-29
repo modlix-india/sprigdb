@@ -12,8 +12,11 @@
 //!            the best CANDIDATES (audience-filtered after scoring)
 //! vector  := exact cosine over every chunk's vector (a dot product: the
 //!            vectors are unit length), the best CANDIDATES
-//! hybrid  := RRF(keyword weighted keyword_weight(query), vector), k = 60,
-//!            at most MAX_PER_PAGE per page, the first `limit`
+//! hybrid  := search::hybrid_hits: the keyword hits naming the query's
+//!            identifiers first (at most IDENTIFIER_LEADS), then
+//!            RRF(keyword weighted keyword_weight(query), vector), k = 60;
+//!            at most MAX_PER_PAGE per page, the first `limit`; each list's
+//!            best hit replaces the last one when its page has no hit
 //! ```
 //!
 //! An exact scan is cheap at this size (a few thousand chunks of 384
@@ -23,10 +26,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use crate::chunk::query_terms;
 use crate::pack::{Chunk, DIM, Pack, PackError, pack_sha256};
-use crate::search::{
-    Bm25, CANDIDATES, MAX_PER_PAGE, RRF_K, cap_per_page, keyword_weight, rrf_weighted,
-};
+use crate::search::{Bm25, CANDIDATES, hybrid_hits, names_identifier};
 
 /// One fused hit: the chunk's position in [`DocsIndex::chunks`], its
 /// score, and its ranks (from 1) in the keyword and vector lists.
@@ -118,6 +120,18 @@ impl DocsIndex {
     #[must_use]
     pub fn sha256(&self) -> &[u8; 32] {
         &self.sha256
+    }
+
+    /// The pack's [`content_sha256`](crate::pack::content_sha256): its
+    /// version, model and chunks without the embeddings.
+    #[must_use]
+    pub fn content_sha256(&self) -> [u8; 32] {
+        crate::pack::content_sha256(
+            &self.version,
+            &self.model_id,
+            &self.model_sha256,
+            &self.chunks,
+        )
     }
 
     /// The embedding model the pack was built with.
@@ -224,22 +238,23 @@ impl DocsIndex {
             .into_iter()
             .map(|h| h.0)
             .collect();
-        let fused = rrf_weighted(&[(&k, keyword_weight(query)), (&v, 1.0)], RRF_K);
-        let capped = cap_per_page(
-            &fused,
+        let ids = query_terms(query);
+        hybrid_hits(
+            &ids,
+            &k,
+            &v,
+            |i| names_identifier(self.chunks[i].terms.iter().map(String::as_str), &ids),
             |i| self.chunks[i].page.as_str(),
-            MAX_PER_PAGE,
             limit,
-        );
-        capped
-            .into_iter()
-            .map(|(chunk, score)| Fused {
-                chunk,
-                score,
-                bm25_rank: k.iter().position(|x| *x == chunk).map(|r| r + 1),
-                vector_rank: v.iter().position(|x| *x == chunk).map(|r| r + 1),
-            })
-            .collect()
+        )
+        .into_iter()
+        .map(|(chunk, score)| Fused {
+            chunk,
+            score,
+            bm25_rank: k.iter().position(|x| *x == chunk).map(|r| r + 1),
+            vector_rank: v.iter().position(|x| *x == chunk).map(|r| r + 1),
+        })
+        .collect()
     }
 }
 
@@ -248,6 +263,7 @@ mod tests {
     use super::*;
     use crate::pack::chunk_pages;
     use crate::page::parse_page;
+    use crate::search::MAX_PER_PAGE;
 
     fn pack() -> Pack {
         let pages = [
@@ -281,6 +297,7 @@ mod tests {
         let bytes = pack().to_bytes().unwrap();
         let ix = DocsIndex::from_bytes(&bytes).unwrap();
         assert_eq!(ix.version(), "1.0.0");
+        assert_eq!(ix.content_sha256(), pack().content_sha256());
         assert!(ix.chunks().iter().all(|c| c.embedding.is_empty()));
         // A changed byte fails the checksum.
         let mut bad = bytes.clone();

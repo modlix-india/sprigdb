@@ -7,7 +7,9 @@ sidebar:
 
 # Geospatial
 
-SprigDB stores locations and shapes in MariaDB and answers geospatial queries from SQL, MongoDB, Redis and the key-value API. Each protocol keeps its own semantics: a MySQL application gets MySQL 8.4's geographic answers, a MongoDB application gets MongoDB's, and a Redis client gets Redis's. Use this page to find which functions and operators work, how they are indexed, and what happens on a sharded table.
+This page covers storing locations and shapes and querying them by distance and area.
+
+**On SprigDB's storage engine today:** Redis's GEO commands work (`GEOADD`, `GEOSEARCH`, `GEODIST` and the rest, stored as sorted sets, with Redis's own distances). A SQL table can declare geometry columns (`POINT`, `GEOMETRY`, ...), but the spatial functions (`ST_*`) and `SPATIAL INDEX` aren't available on engine tables yet, and MongoDB's `2dsphere` and `2d` indexes and the `$geoNear` stage fail with 39662 on engine collections. The rest of this page describes geospatial queries as they work for SprigDB's earlier MariaDB-based layout, where SprigDB stores locations and shapes in MariaDB and answers geospatial queries from SQL, MongoDB, Redis and the key-value API. Each protocol keeps its own semantics: a MySQL application gets MySQL 8.4's geographic answers, a MongoDB application gets MongoDB's, and a Redis client gets Redis's. Use this page to find which functions and operators work, how they are indexed, and what happens on a sharded table.
 
 ## Where geospatial works
 

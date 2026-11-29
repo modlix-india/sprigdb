@@ -1,9 +1,9 @@
  ❯ 1 sql shop │ ◔ Dashboard │ ◈ Admin │ ⚑ Inbox
-┌ Views ─────────┐┌ clusters · not polled yet · r refresh ─────────────────────────────────────────┐
+┌ Views ─────────┐┌ nodes · not polled yet · r refresh ────────────────────────────────────────────┐
 │1 sessions      ││operators only: add admin_url (and admin_token_file) to the profile             │
 │2 fingerprints  ││                                                                                │
-│3 clusters      ││                                                                                │
-│4 shards        ││                                                                                │
+│3 nodes         ││                                                                                │
+│4 units         ││                                                                                │
 │5 dcs           ││                                                                                │
 │6 messaging     ││                                                                                │
 │                ││                                                                                │

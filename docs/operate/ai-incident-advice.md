@@ -49,7 +49,7 @@ the data center's leading controller, every minute:
     the same incident again: the item's counts are refreshed, nothing is sent
 ```
 
-- **What is counted.** The gateway counts every request that fails, on every protocol; the controller every pass of its loops that fails; the worker every job and data-move step that fails. Each count is an error number (SprigDB's code, or the MariaDB error number) and a place such as `mysql.query`, `loop.balancer` or `job.logic_trigger`. No message text, no names, no values. A process keeps at most 256 different (code, place) pairs.
+- **What is counted.** The gateway counts every request that fails, on every protocol; the controller every pass of its loops that fails; the worker every job and data-move step that fails. Each count is an error number (SprigDB's code, or the MariaDB-compatible error number the server answered) and a place such as `mysql.query`, `loop.balancer` or `job.logic_trigger`. No message text, no names, no values. A process keeps at most 256 different (code, place) pairs.
 - **Incidents.** One per error number, component and place: its fingerprint is 12 hex digits. The controller keeps its hourly counts for seven days.
 - **Critical codes** always get advice, without triage: 39032 `ER_SPRIG_OUTCOME_UNKNOWN`, 39441 `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN`, 39442 `ER_SPRIG_PARTIAL_COMMIT` and 39999 `ER_SPRIG_INTERNAL`.
 - **Noise.** Triage screens out what applications cause at their usual rate: syntax errors, duplicate keys, failed logins, lock waits.
@@ -64,13 +64,15 @@ Exactly this, as one message, for triage and then for advice:
 Incident fingerprint 3f09a1c2b7de: code 39100 (ER_SPRIG_CLUSTER_UNAVAILABLE), component controller, span loop.balancer.
 Count: 12 in the last hour; 7-day baseline 0.2 per hour. 40 since first seen 3 hours ago, from 2 processes.
 New fingerprint.
-Topology: 1 DC; this DC has 2 gateways, 1 worker and 2 clusters (1 galera of 3 nodes, 1 primary_replica of 3 nodes).
-Versions: SprigDB 0.9.0; MariaDB 11.8.2.
+Topology: 1 DC; this DC has 3 gateways, 1 worker, 3 engine nodes (3 active) and 40 units (40 of 3 voters).
+Versions: SprigDB 0.9.0.
 ```
+
+The topology counts the DC's storage-engine nodes by state (`active`, `draining`, `dead`, `removed`, as `sprigctl node list` shows them) and its units by how many voters each has. A DC whose engine doesn't replicate reads `no replicated engine nodes`. MariaDB clusters of the earlier layout are added, with their kinds and server versions (`and 1 MariaDB cluster (1 galera of 3 nodes)`, `Versions: SprigDB 0.9.0; MariaDB 11.8.2.`), only where the DC still has some in service.
 
 with the assistants' system prompt, and, for advice, the results of the docs search it asks for (operator pages of this release's docs).
 
-**Never sent:** tenant, database, table, column or user names, statements, values, cluster, node, host or process names, and addresses. The text above holds none of them. As a second line of defence, every name SprigDB knows that could appear (data centers, clusters, nodes and their addresses, gateways, workers, processes and tenants) is registered with the egress gate before anything leaves, so a name that found its way in would be replaced by a placeholder such as `host#kqzmfa`. Counts of a million or more are written with separators.
+**Never sent:** tenant, database, table, column or user names, statements, values, node, cluster, host or process names, and addresses. The text above holds none of them. As a second line of defence, every name SprigDB knows that could appear (data centers, engine nodes and their addresses and failure domains, MariaDB clusters, gateways, workers, processes and tenants) is registered with the egress gate before anything leaves, so a name that found its way in would be replaced by a placeholder such as `host#kqzmfa`. Counts of a million or more are written with separators.
 
 ## Where advice appears
 

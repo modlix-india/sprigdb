@@ -282,6 +282,10 @@ impl Catalog for WithIndex<'_> {
     ) -> std::result::Result<String, sprig_exec::SqlError> {
         self.inner.sequence(schema, name)
     }
+
+    fn vector_distance(&self, schema: &str, name: &str, column: &str) -> Option<&'static str> {
+        self.inner.vector_distance(schema, name, column)
+    }
 }
 
 /// The sampled rows of the hypothetical index's table.

@@ -1521,3 +1521,189 @@ fn a_node_of_an_older_build_gets_snapshots_whole() {
         .then_some(())
     });
 }
+
+/// SE621: a durable unit's log is trimmed below its applied index, so a
+/// checkpoint that flushed while entries went on applying still trims. On
+/// OCI's bulk load (M5 SQL, 28 Nov) every checkpoint found the applied
+/// index moved during the store's flush and trimmed nothing: 20 GB of
+/// log, all held in memory.
+#[test]
+fn a_durable_units_log_is_trimmed_below_its_applied_index() {
+    let c = Cluster::new("trim-below");
+    let unit = Engine::unit_of_tenant(TENANT + 30);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    for i in 0..20u64 {
+        c.put(unit, &key(TENANT + 30, i), b"v");
+    }
+    c.converged(unit);
+    for r in c.replicas.values() {
+        let n = r.node.node();
+        let applied = n.applied(unit.0);
+        assert!(applied > 10, "applied {applied}");
+        // The store flushed up to here; entries applied since.
+        let up_to = applied - 3;
+        assert!(
+            n.compact_durable(unit.0, up_to),
+            "not trimmed at {up_to} (applied {applied})"
+        );
+        until("the log trimmed on disk", || {
+            (n.log_first_index(unit.0) == Some(up_to + 1)).then_some(())
+        });
+    }
+    // The trimmed logs go on committing and stay equal.
+    c.put(unit, &key(TENANT + 30, 99), b"after");
+    c.converged(unit);
+}
+
+/// SE621: under a steady stream of commits, checkpoints keep the log
+/// short: each one trims to what was applied before its flush, or to an
+/// observer's floor trailing it. Before, a unit whose floor was below its
+/// applied index was skipped, and the change log's floor always trails
+/// under load (OCI's first rerun: 2.3 GB of log, 3.3 GB RSS, 5 minutes in).
+#[test]
+fn checkpoints_trim_the_log_while_writes_go_on() {
+    let c = Cluster::new("trim-busy");
+    let unit = Engine::unit_of_tenant(TENANT + 31);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    c.put(unit, &key(TENANT + 31, 0), b"v");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trimmed = std::thread::scope(|s| {
+        for w in 0..4u64 {
+            let (c, stop) = (&c, Arc::clone(&stop));
+            s.spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.put(unit, &key(TENANT + 31, 1 + w * 1_000_000 + i), &[5u8; 512]);
+                    i += 1;
+                }
+            });
+        }
+        let mut trimmed = 0;
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            for r in c.replicas.values() {
+                // An observer's floor a little behind the applied index,
+                // as the change log's always is under load.
+                let behind = r.node.node().applied(unit.0).saturating_sub(2);
+                r.engine.set_log_floors("test", &[(unit, behind)]).unwrap();
+                trimmed += r.engine.checkpoint().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        trimmed
+    });
+    assert!(trimmed > 0, "no checkpoint trimmed while writes went on");
+    for r in c.replicas.values() {
+        let n = r.node.node();
+        let first = n.log_first_index(unit.0).unwrap_or(0);
+        let applied = n.applied(unit.0);
+        assert!(
+            first > 1,
+            "log never trimmed (first {first}, applied {applied})"
+        );
+    }
+}
+
+/// SE621: a node restarted with a long untrimmed log (an older build's,
+/// after a bulk load) holds in memory only what its store lacks: the log
+/// is trimmed at open to the store's applied index. Before, recovery read
+/// every entry into memory (OCI: 32 GB of RSS for a 19 GB log, and an OOM
+/// kill under a 4 GiB cap).
+#[test]
+fn a_restart_holds_only_what_the_store_lacks() {
+    // A 1 MiB tail kept at open (64 MiB by default), so a 24 MB log shows
+    // the trim.
+    let mut c = Cluster::with_config("restart-trim", |_| RaftConfig {
+        retain_log_bytes: 1 << 20,
+        ..fast()
+    });
+    let tenant = TENANT + 32;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    // An observer's floor keeps every entry while the stores flush, as
+    // the old build's racing checkpoints did.
+    for r in c.replicas.values() {
+        r.engine.set_log_floors("test", &[(unit, 1)]).unwrap();
+    }
+    fill(&c, unit, tenant, 24);
+    c.converged(unit);
+    let victim = VOTERS.into_iter().find(|id| *id != c.leader(unit)).unwrap();
+    {
+        let r = &c.replicas[&victim];
+        r.engine.checkpoint().unwrap();
+        assert!(
+            r.node.node().log_mem_bytes() > 20 << 20,
+            "the log should still be whole before the restart"
+        );
+        let first = r.node.node().log_first_index(unit.0);
+        assert!(
+            first.is_some_and(|f| f <= 10),
+            "the log was trimmed: first {first:?}"
+        );
+        // The floor goes; no checkpoint runs before the stop.
+        r.engine
+            .set_log_floors("test", &[(unit, u64::MAX)])
+            .unwrap();
+    }
+    c.kill(victim);
+    c.start(victim);
+    let n = c.replicas[&victim].node.node().clone();
+    let mem = n.log_mem_bytes();
+    assert!(mem < 6 << 20, "recovery held {mem} bytes of log in memory");
+    // (None: every entry it held was trimmed.)
+    until("the log trimmed on disk at open", || {
+        n.log_first_index(unit.0)
+            .is_none_or(|f| f > 20)
+            .then_some(())
+    });
+    // The replica still takes part: new writes reach it.
+    c.put(unit, &key(tenant, 1 << 40), b"after");
+    c.converged(unit);
+}
+
+/// SE621: a leader keeps the entries a replica stopped for a moment still
+/// lacks, so the replica catches up from the log, not from a snapshot of
+/// the whole unit. With trims that ignored the replicas, a replica that
+/// missed a few entries while it restarted made the leader export the
+/// whole unit (OCI's rerun: 28.9 GB, 7 minutes, during the measured runs).
+#[test]
+fn a_replica_back_from_a_short_stop_catches_up_from_the_log() {
+    let mut c = Cluster::new("short-stop");
+    let tenant = TENANT + 33;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    for i in 0..10u64 {
+        c.put(unit, &key(tenant, i), b"v");
+    }
+    c.converged(unit);
+    let leader = c.leader(unit);
+    let away = VOTERS.into_iter().find(|id| *id != leader).unwrap();
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+    }
+    c.kill(away);
+    for i in 10..20u64 {
+        c.put(unit, &key(tenant, i), b"w");
+    }
+    // Every replica left trims as far as it may.
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+    }
+    let built = |c: &Cluster| {
+        c.replicas[&c.leader(unit)]
+            .node
+            .node()
+            .stats()
+            .snapshots_built
+    };
+    let before = built(&c);
+    c.start(away);
+    c.put(unit, &key(tenant, 99), b"after");
+    c.converged(unit);
+    assert_eq!(
+        built(&c),
+        before,
+        "the replica got a snapshot instead of the log"
+    );
+}

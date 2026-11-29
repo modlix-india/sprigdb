@@ -25,6 +25,16 @@
 //!        source's turn
 //!     5. then, in one record transaction, the token after the changes
 //!        read, the backfill's place, the counts and the state
+//!   a new generation (`pending`, from ALTER TABLE ... MODIFY), in the same
+//!   round, as its own declarer, into its shadow columns: the keys the
+//!   changes named, its own backfill, then (every row visited, nothing
+//!   waiting) the rows whose shadow hash isn't their source's; none but
+//!   rows that failed: the cutover (embed_ddl::generation):
+//!     the record marked (`cutover`), one ALTER TABLE renaming the shadow
+//!     into place, the record made the new generation's
+//!   a failing generation is `failed` in its own part of the record and
+//!   tried again every minute; the current one is filled on meanwhile,
+//!   and readers see it until the cutover
 //! ```
 //!
 //! **Why a read sees at least the change it follows.** The change log is
@@ -49,8 +59,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use sprig_ai::embedding::store::{EngineColumn, EngineColumns, State};
-use sprig_ai::embedding::{self, metrics};
+use sprig_ai::embedding::store::{EngineColumn, EngineColumns, EngineGeneration, State};
+use sprig_ai::embedding::{self, failed, metrics};
 use sprig_catalog::TenantCatalog;
 use sprig_common::ids::{DbId, TenantId};
 use sprig_common::{CancellationToken, Result, SprigCode, SprigError};
@@ -59,6 +69,7 @@ use sprig_sql::embedcol::{self, quote};
 use tokio::sync::Notify;
 
 use super::engine::table_by_object;
+use super::generation;
 use crate::engine::table::{Family, TableDef};
 use crate::http::sql::SqlEngine;
 use crate::mongo::sql::SqlSession;
@@ -73,8 +84,16 @@ const FRESH: Duration = Duration::from_secs(3);
 const IDLE_FRESH: Duration = Duration::from_secs(10);
 /// Change-log pages one round reads at most.
 const MAX_PAGES: usize = 8;
-/// Keys one round handles at most (changes, backfill and stale check).
-const MAX_KEYS: usize = 2_048;
+/// Keys one round handles at most (changes, backfill and stale check):
+/// the round's place is saved only after all are embedded, and one runner
+/// serves every column of the node, so a round stays short.
+const MAX_KEYS: usize = 512;
+/// The bytes of one change-log page a round reads (pages are read until
+/// [`MAX_KEYS`]).
+const CHANGE_PAGE_BYTES: usize = 128 << 10;
+/// How often a `declaring` record's table is read from the latest
+/// catalog.
+const DECLARING_CHECK: Duration = Duration::from_secs(5);
 /// A failed column is tried again after this.
 const RETRY: Duration = Duration::from_secs(60);
 /// A stale check's window of keys.
@@ -264,7 +283,17 @@ impl Table {
             ands.push(format!("{} > {}", quote(&self.key[i].0), after[i]));
             ors.push(format!("({})", ands.join(" AND ")));
         }
-        format!("({})", ors.join(" OR "))
+        if self.key.len() < 2 || after.len() < 2 {
+            return format!("({})", ors.join(" OR "));
+        }
+        // The first column's bound on its own as well, so the planner reads
+        // a range and not the whole key in order (each page from the start).
+        format!(
+            "({} >= {} AND ({}))",
+            quote(&self.key[0].0),
+            after[0],
+            ors.join(" OR ")
+        )
     }
 
     fn order(&self) -> String {
@@ -280,17 +309,74 @@ impl Table {
     }
 }
 
-/// The declarer's session and its row-level security exemption, which
+/// A declarer's session and its row-level security exemption, which
 /// lasts as long as the session.
 struct Sess {
     sql: SqlSession,
     _exempt: crate::tenant::rls::ExemptGuard,
 }
 
+/// Where one generation's vectors go: the column's own (the current
+/// generation) or a new generation's shadow columns.
+#[derive(Debug, Clone)]
+struct Target {
+    /// A new generation's shadow.
+    shadow: bool,
+    /// The generation it fills.
+    generation: u32,
+    vec: String,
+    src: String,
+    hash: String,
+    max_tokens: Option<u32>,
+    /// The alias, for the metrics.
+    model: String,
+    /// Who it is filled as.
+    user: u32,
+}
+
+impl Target {
+    fn current(c: &EngineColumn) -> Self {
+        Self {
+            shadow: false,
+            generation: c.generation,
+            vec: c.column.clone(),
+            src: embedcol::src_column(&c.column, None),
+            hash: embedcol::hash_column(&c.column, None),
+            max_tokens: c.max_input_tokens,
+            model: c.model.alias.clone(),
+            user: c.created_by,
+        }
+    }
+
+    fn of(c: &EngineColumn, p: &EngineGeneration) -> Self {
+        Self {
+            shadow: true,
+            generation: p.generation,
+            vec: embedcol::vector_column(&c.column, Some(p.generation)),
+            src: generation::shadow_src(&c.column, p),
+            hash: embedcol::hash_column(&c.column, Some(p.generation)),
+            max_tokens: p.max_input_tokens,
+            model: p.model.alias.clone(),
+            user: p.created_by,
+        }
+    }
+}
+
+/// What a generation's writes in one round came to.
+#[derive(Debug, Default)]
+struct Filled {
+    embedded: u64,
+    failures: u64,
+    error: Option<String>,
+    /// The keys passed over.
+    failed_keys: Vec<Vec<String>>,
+}
+
 /// What the runner keeps of one column between rounds.
 #[derive(Default)]
 struct Live {
-    session: Option<Sess>,
+    /// Sessions by declarer (the column's and a new generation's).
+    sessions: HashMap<u32, Sess>,
     failed_at: Option<Instant>,
     missing_since: Option<Instant>,
     /// The stale check's place, and when its last pass ended.
@@ -305,6 +391,24 @@ struct Live {
     /// replaced a vector (same source, same hash) is the runner's own, not
     /// a user's.
     wrote: HashMap<Vec<String>, String>,
+    /// A new generation that failed: when (tried again after [`RETRY`]).
+    pending_failed_at: Option<Instant>,
+    /// The new generation whose passed-over keys [`Live::shadow_failed`]
+    /// holds.
+    shadow_gen: u32,
+    /// Keys whose write into the new generation failed: the check before
+    /// its cutover doesn't wait for them (the stale check of the
+    /// generation then current tries them again).
+    shadow_failed: HashSet<Vec<String>>,
+    /// When a new generation's shadow columns were first seen missing.
+    shadow_missing_since: Option<Instant>,
+    /// When a `declaring` record's table was last read from the latest
+    /// catalog.
+    declaring_checked: Option<Instant>,
+    /// The new generation's check before its cutover: the last key of the
+    /// page read, and whether the pass so far found only rows that failed.
+    verify_after: Option<Vec<String>>,
+    verify_clean: bool,
 }
 
 /// Vectors remembered per column at most ([`Live::wrote`]).
@@ -372,6 +476,45 @@ pub(crate) fn spawn(
             metrics::backlog(backlog);
         }
     })
+}
+
+/// The current generation's part of a round.
+struct CurrentOut {
+    backfilled: bool,
+    backfill_after: Option<Vec<String>>,
+    filled: Filled,
+    handled: usize,
+}
+
+/// A new generation's part of a round.
+#[derive(Default)]
+struct PendingOut {
+    backfilled: bool,
+    backfill_after: Option<Vec<String>>,
+    filled: Filled,
+    handled: usize,
+    /// The record as the cutover left it.
+    cut_over: Option<EngineColumn>,
+}
+
+/// What a round's change-log read found.
+struct Changes {
+    keys: Vec<Vec<String>>,
+    token: Option<String>,
+    restart: Option<i64>,
+    forced: HashSet<Vec<String>>,
+    full_check: bool,
+    caught_up: bool,
+}
+
+/// The settings a round runs with.
+#[derive(Clone, Copy)]
+struct Limits {
+    backfill_per_s: u64,
+    batch: usize,
+    max_bytes: usize,
+    /// Rows the throttle allows this round.
+    budget: u64,
 }
 
 impl Runner {
@@ -451,8 +594,16 @@ impl Runner {
     /// One round of column `c`; the keys still waiting.
     async fn column(&mut self, t: TenantId, cat: &TenantCatalog, c: EngineColumn) -> u64 {
         let key = (t.0, c.id);
+        if c.state == State::Declaring {
+            return Box::pin(self.declaring(t, cat, &c)).await;
+        }
         let live = self.live.entry(key).or_default();
-        if c.state == State::Failed && live.failed_at.is_some_and(|f| f.elapsed() < RETRY) {
+        let current_waits =
+            c.state == State::Failed && live.failed_at.is_some_and(|f| f.elapsed() < RETRY);
+        let pending_waits = c.pending.as_ref().is_none_or(|p| {
+            p.state == State::Failed && live.pending_failed_at.is_some_and(|f| f.elapsed() < RETRY)
+        });
+        if current_waits && pending_waits {
             return 0;
         }
         let table = table_by_object(cat, c.object_id)
@@ -468,12 +619,12 @@ impl Runner {
             return 0;
         };
         live.missing_since = None;
-        match Box::pin(self.round(t, cat, &c, &table)).await {
+        match Box::pin(self.round(t, cat, &c, &table, current_waits)).await {
             Ok(waiting) => waiting,
             Err(e) => {
                 let retryable = e.retryable;
                 if let Some(l) = self.live.get_mut(&key) {
-                    l.session = None;
+                    l.sessions.clear();
                     if !retryable {
                         l.failed_at = Some(Instant::now());
                     }
@@ -487,6 +638,60 @@ impl Runner {
                 0
             }
         }
+    }
+
+    /// A `declaring` record: made `backfilling` once the table has its
+    /// columns (the `ALTER` committed, though its statement may have been
+    /// stopped before it said so), removed when they don't come within
+    /// [`DECLARE_GIVE_UP_MS`].
+    async fn declaring(&mut self, t: TenantId, cat: &TenantCatalog, c: &EngineColumn) -> u64 {
+        let key = (t.0, c.id);
+        let has = |d: &TableDef| {
+            let n = |x: &str| d.columns.iter().any(|k| k.name.eq_ignore_ascii_case(x));
+            n(&c.column)
+                && n(&embedcol::src_column(&c.column, None))
+                && n(&embedcol::hash_column(&c.column, None))
+        };
+        let mut there = table_by_object(cat, c.object_id).is_some_and(|d| has(&d));
+        if !there {
+            // The cached catalog may lag the ALTER: the latest one, now and
+            // then.
+            let l = self.live.entry(key).or_default();
+            if l.declaring_checked
+                .is_none_or(|at| at.elapsed() >= DECLARING_CHECK)
+            {
+                l.declaring_checked = Some(Instant::now());
+                there = self
+                    .latest_def(t, c.object_id)
+                    .await
+                    .is_some_and(|d| has(&d));
+            }
+        }
+        if there {
+            match super::engine::confirm_declared(Arc::clone(&self.svc), t, vec![c.id]).await {
+                Ok(()) => {
+                    tracing::info!(tenant = %t, column = %c.column, embedding = c.id, "embedded column's declaration finished by the runner");
+                    self.known.remove(&t.0);
+                }
+                Err(e) => {
+                    tracing::debug!(tenant = %t, column = %c.column, error = %e, "declaring record not confirmed");
+                }
+            }
+            return 1;
+        }
+        if now_ms().saturating_sub(c.from_ms) > super::engine::DECLARE_GIVE_UP_MS {
+            match super::engine::remove_declared(Arc::clone(&self.svc), t, vec![c.id]).await {
+                Ok(()) => {
+                    tracing::info!(tenant = %t, column = %c.column, embedding = c.id, "embedded column's declaration never finished; its record removed");
+                    self.known.remove(&t.0);
+                    self.live.remove(&key);
+                }
+                Err(e) => {
+                    tracing::debug!(tenant = %t, column = %c.column, error = %e, "declaring record not removed");
+                }
+            }
+        }
+        0
     }
 
     /// Removes the records of a column whose table is gone.
@@ -519,15 +724,23 @@ impl Runner {
         tx.commit().await
     }
 
-    /// The declarer's session for column `c`, opened on first use.
-    async fn session(&mut self, t: TenantId, c: &EngineColumn, table: &Table) -> Result<()> {
-        let key = (t.0, c.id);
-        if self.live.get(&key).is_some_and(|l| l.session.is_some()) {
+    /// `user`'s session for column `key`, opened on first use.
+    async fn session(
+        &mut self,
+        t: TenantId,
+        key: (u64, u64),
+        user: u32,
+        table: &Table,
+    ) -> Result<()> {
+        if self
+            .live
+            .get(&key)
+            .is_some_and(|l| l.sessions.contains_key(&user))
+        {
             return Ok(());
         }
         let name = crate::inherited::tenant_name(&self.svc, t).await?;
-        let principal =
-            crate::triggers::principal_of(&self.login, t.0, &name, c.created_by).await?;
+        let principal = crate::triggers::principal_of(&self.login, t.0, &name, user).await?;
         let sql = SqlSession::open(
             &self.engine.sessions,
             &self.engine.executor,
@@ -547,49 +760,45 @@ impl Runner {
             &format!("{}.{}", table.db, table.name),
         );
         let l = self.live.entry(key).or_default();
-        l.session = Some(Sess {
-            sql,
-            _exempt: exempt,
-        });
+        l.sessions.insert(
+            user,
+            Sess {
+                sql,
+                _exempt: exempt,
+            },
+        );
         Ok(())
     }
 
-    async fn query(&mut self, key: (u64, u64), sql: &str) -> Result<sprig_doc::engine::Rows> {
-        let s = self
-            .live
+    fn sql_of(&mut self, key: (u64, u64), user: u32) -> Result<&mut SqlSession> {
+        self.live
             .get_mut(&key)
-            .and_then(|l| l.session.as_mut().map(|s| &mut s.sql))
-            .ok_or_else(|| SprigError::internal("the embedded column has no session"))?;
+            .and_then(|l| l.sessions.get_mut(&user).map(|s| &mut s.sql))
+            .ok_or_else(|| SprigError::internal("the embedded column has no session"))
+    }
+
+    async fn query(
+        &mut self,
+        key: (u64, u64),
+        user: u32,
+        sql: &str,
+    ) -> Result<sprig_doc::engine::Rows> {
+        let s = self.sql_of(key, user)?;
         s.query(sql).await.map_err(|e| sql_error(&e))
     }
 
-    async fn exec(&mut self, key: (u64, u64), sql: &str) -> Result<u64> {
-        let s = self
-            .live
-            .get_mut(&key)
-            .and_then(|l| l.session.as_mut().map(|s| &mut s.sql))
-            .ok_or_else(|| SprigError::internal("the embedded column has no session"))?;
+    async fn exec(&mut self, key: (u64, u64), user: u32, sql: &str) -> Result<u64> {
+        let s = self.sql_of(key, user)?;
         s.exec(sql)
             .await
             .map(|d| d.affected)
             .map_err(|e| sql_error(&e))
     }
 
-    /// One round (see the module docs); the keys still waiting.
-    #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // the round's steps in order
-    async fn round(
-        &mut self,
-        t: TenantId,
-        cat: &TenantCatalog,
-        c: &EngineColumn,
-        table: &Table,
-    ) -> Result<u64> {
-        let key = (t.0, c.id);
-        // The column fills every row: its declarer must not be limited by
-        // the table's row-level security (policies added later included).
-        if super::engine::bound_by_rls(cat, c.created_by, c.object_id) {
-            return Err(super::engine::rls_refused(&table.name));
-        }
+    /// The settings of `c`'s table and the throttle's allowance; `None`
+    /// while the throttle holds the column back.
+    #[allow(clippy::cast_precision_loss)] // rates far below 2^52
+    fn limits(&mut self, key: (u64, u64), cat: &TenantCatalog, c: &EngineColumn) -> Option<Limits> {
         let (rows_per_s, backfill_per_s, batch, max_bytes) = {
             let sctx = cat.setting_ctx(&self.svc.dc).with_db(DbId(c.db_id));
             let get = |s: &'static sprig_settings::Setting<u64>| {
@@ -607,129 +816,375 @@ impl Runner {
         // The throttle: a bucket of `rows_per_s` a second. A round always
         // handles every key it read (its place moves past them), so the
         // bucket may go below zero; the next rounds wait until it refills.
-        #[allow(clippy::cast_precision_loss)] // rates far below 2^52
-        let budget = {
-            let rate = rows_per_s as f64;
-            let l = self.live.entry(key).or_default();
-            let (at, left) = l.allowance.unwrap_or((Instant::now(), rate));
-            let left = (left + at.elapsed().as_secs_f64() * rate).min(rate);
-            l.allowance = Some((Instant::now(), left));
-            left
-        };
-        if budget < 1.0 {
-            return Ok(1);
+        let rate = rows_per_s as f64;
+        let l = self.live.entry(key).or_default();
+        let (at, left) = l.allowance.unwrap_or((Instant::now(), rate));
+        let left = (left + at.elapsed().as_secs_f64() * rate).min(rate);
+        l.allowance = Some((Instant::now(), left));
+        if left < 1.0 {
+            return None;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 1 ..= rows_per_s
-        let budget = budget as u64;
-        let mut keys: Vec<Vec<String>> = Vec::new();
+        let budget = left as u64;
+        Some(Limits {
+            backfill_per_s,
+            batch,
+            max_bytes,
+            budget,
+        })
+    }
+
+    /// Step 1: the table's changes after the column's place.
+    #[allow(clippy::many_single_char_names, clippy::too_many_lines)] // tenant, column, batch, key, vector; the read in order
+    async fn changes(&mut self, t: TenantId, c: &EngineColumn, table: &Table) -> Result<Changes> {
+        let key = (t.0, c.id);
+        let mut out = Changes {
+            keys: Vec::new(),
+            token: c.token.clone(),
+            restart: None,
+            forced: HashSet::new(),
+            full_check: false,
+            caught_up: false,
+        };
         let mut seen: HashSet<Vec<String>> = HashSet::new();
+        let vec_col = c.column.clone();
+        let hash_col = embedcol::hash_column(&c.column, None);
+        let (Some(log), Ok(eng), Some(def)) = (
+            crate::changelog::changes(),
+            crate::engine::engine(),
+            table.def.as_ref(),
+        ) else {
+            // No change log here: only the stale check finds changes.
+            out.full_check = true;
+            out.caught_up = true;
+            return Ok(out);
+        };
+        let object = u32::try_from(c.object_id)
+            .map_err(|_| SprigError::internal("an engine table's object id"))?;
+        let tables: HashMap<u32, Watched> = std::iter::once((
+            object,
+            Watched {
+                def: Arc::clone(def),
+                db: table.db.clone(),
+            },
+        ))
+        .collect();
+        let consumer = format!("embedding:{}:{}", t.0, c.id);
+        for page in 0..MAX_PAGES {
+            let from_ms = if out.token.is_none() && page == 0 {
+                c.from_ms.max(1)
+            } else {
+                0
+            };
+            match table_changes::read(
+                eng,
+                &log,
+                t.0,
+                &tables,
+                out.token.as_deref(),
+                from_ms,
+                CHANGE_PAGE_BYTES,
+                Duration::ZERO,
+                &consumer,
+            )
+            .await
+            {
+                Ok(b) => {
+                    for e in &b.events {
+                        if e.op == "d" {
+                            continue;
+                        }
+                        match table.literals_of_json(&e.key) {
+                            Some(k) => {
+                                let ours = self.live.get_mut(&key).and_then(|l| {
+                                    let w = l.wrote.remove(&k)?;
+                                    Some(after_vector(e, &vec_col) == Some(w))
+                                });
+
+                                if ours != Some(true) && user_wrote_vector(e, &vec_col, &hash_col) {
+                                    out.forced.insert(k.clone());
+                                }
+                                if seen.insert(k.clone()) {
+                                    out.keys.push(k);
+                                }
+                            }
+                            None => out.full_check = true,
+                        }
+                    }
+                    out.token = Some(b.next);
+                    if b.at_end {
+                        out.caught_up = true;
+                        break;
+                    }
+                    if out.keys.len() >= MAX_KEYS {
+                        break;
+                    }
+                }
+                Err(e) if e.code() == Some(SprigCode::SinkSourceLost) => {
+                    tracing::warn!(tenant = %t, column = %c.column, error = %e, "the embedded column's change-log place is gone; starting over with a full pass");
+                    out.restart = Some(now_ms());
+                    out.token = None;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// One round (see the module docs); the keys still waiting. With
+    /// `current_waits` (the current generation failed a moment ago) only a
+    /// new generation is worked on.
+    #[allow(clippy::too_many_lines)] // the round's steps in order
+    async fn round(
+        &mut self,
+        t: TenantId,
+        cat: &TenantCatalog,
+        c: &EngineColumn,
+        table: &Table,
+        current_waits: bool,
+    ) -> Result<u64> {
+        let key = (t.0, c.id);
+        let Some(lim) = self.limits(key, cat, c) else {
+            return Ok(1);
+        };
+        // 1. Changes, for every generation.
+        let ch = self.changes(t, c, table).await?;
+        // 2.–4. The current generation. The column fills every row: its
+        //    declarer must not be limited by the table's row-level security
+        //    (policies added later included).
+        // A cutover marked: its ALTER may have renamed the shadow into place
+        // already, so the current generation's columns may be the new one's;
+        // only the new generation's part runs (it finishes the cutover).
+        let cutting = c.pending.as_ref().is_some_and(|p| p.cutover);
+        let current: Option<Result<CurrentOut>> = if current_waits || cutting {
+            None
+        } else if super::engine::bound_by_rls(cat, c.created_by, c.object_id) {
+            Some(Err(super::engine::rls_refused(&table.name)))
+        } else {
+            Some(Box::pin(self.current_part(t, c, table, &ch, lim)).await)
+        };
+        let current = match current {
+            // A lock wait, a lost session: the whole round again.
+            Some(Err(e)) if e.retryable => return Err(e),
+            // Without a new generation, the column's failure as before.
+            Some(Err(e)) if c.pending.is_none() => return Err(e),
+            x => x,
+        };
+        // A new generation: filled, checked and cut over beside it.
+        let used = current
+            .as_ref()
+            .map_or(0, |r| r.as_ref().map_or(0, |o| o.handled));
+        let pending: Option<Result<PendingOut>> = match &c.pending {
+            Some(p)
+                if !(p.state == State::Failed
+                    && self
+                        .live
+                        .get(&key)
+                        .and_then(|l| l.pending_failed_at)
+                        .is_some_and(|f| f.elapsed() < RETRY)) =>
+            {
+                let lim = Limits {
+                    budget: lim.budget.saturating_sub(used as u64).max(1),
+                    ..lim
+                };
+                Some(Box::pin(self.pending_part(t, cat, c, p, table, &ch, lim)).await)
+            }
+            _ => None,
+        };
+        let pending = match pending {
+            Some(Err(e)) if e.retryable => return Err(e),
+            x => x,
+        };
+        let handled = used
+            + pending
+                .as_ref()
+                .map_or(0, |r| r.as_ref().map_or(0, |o| o.handled));
+        #[allow(clippy::cast_precision_loss)] // at most a few thousand keys
+        let spent = handled as f64;
+        if handled > 0
+            && let Some(l) = self.live.get_mut(&key)
+            && let Some(a) = &mut l.allowance
+        {
+            a.1 -= spent;
+        }
+        let waiting = if ch.caught_up { 0 } else { handled as u64 };
+        // 5. The place, after the writes, in one record transaction.
+        let cut = pending
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|o| o.cut_over.clone());
+        let current_ok = matches!(current, Some(Ok(_)));
+        let pending_changed = match (&pending, &c.pending) {
+            (Some(Ok(o)), Some(p)) => {
+                o.backfilled != p.backfilled
+                    || o.backfill_after != p.backfill_after
+                    || o.filled.embedded > 0
+                    || o.filled.failures > 0
+                    || p.state == State::Failed
+                    || (o.filled.error.is_none() && p.last_error.is_some())
+            }
+            (Some(Err(_)), _) => true,
+            _ => false,
+        };
+        let changed = cut.is_some()
+            || pending_changed
+            || match &current {
+                Some(Ok(o)) => {
+                    ch.token != c.token
+                        || o.backfilled != c.backfilled
+                        || o.backfill_after != c.backfill_after
+                        || o.filled.embedded > 0
+                        || o.filled.failures > 0
+                        || c.state == State::Failed
+                        || (o.backfilled && c.state != State::Ready)
+                }
+                Some(Err(_)) => true,
+                None => false,
+            };
+        if !changed {
+            return Ok(waiting);
+        }
+        // A failed generation with a cutover mark: whether its shadow is
+        // still there (the latest catalog), so the mark is a crash's left
+        // before the ALTER.
+        let shadow_there = match (&pending, &c.pending) {
+            (Some(Err(_)), Some(p)) if p.cutover => self
+                .latest_def(t, c.object_id)
+                .await
+                .is_some_and(|d| generation::has_shadow(&d, &c.column, p)),
+            _ => false,
+        };
+        let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
+        let Some(mut row) = EngineColumns.get_for_update(&mut *tx, c.id).await? else {
+            tx.rollback().await?;
+            return Ok(waiting);
+        };
+        if cut.is_some() {
+            // Cut over in this round: the record is the new generation's;
+            // only the change-log place is this round's.
+            if current_ok {
+                row.token.clone_from(&ch.token);
+                if let Some(at) = ch.restart {
+                    row.from_ms = at;
+                }
+            }
+        } else {
+            match &current {
+                Some(Ok(o)) => {
+                    row.token.clone_from(&ch.token);
+                    if let Some(at) = ch.restart {
+                        row.from_ms = at;
+                    }
+                    row.backfilled = o.backfilled;
+                    row.backfill_after.clone_from(&o.backfill_after);
+                    row.rows_embedded = row.rows_embedded.saturating_add(o.filled.embedded);
+                    row.rows_failed = row.rows_failed.saturating_add(o.filled.failures);
+                    row.state = if o.backfilled {
+                        State::Ready
+                    } else {
+                        State::Backfilling
+                    };
+                    // The last row's error, or none once a round passes over
+                    // no row.
+                    row.last_error = o
+                        .filled
+                        .error
+                        .as_ref()
+                        .map(|e| e.chars().take(1000).collect());
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(tenant = %t, column = %c.column, error = %e, "embedded column failed; its new generation goes on");
+                    row.state = State::Failed;
+                    row.last_error = Some(e.to_string().chars().take(1000).collect());
+                }
+                None => {}
+            }
+            if let (Some(r), Some(p)) = (&pending, c.pending.as_ref())
+                && let Some(q) = row.pending.as_mut()
+                && q.generation == p.generation
+            {
+                match r {
+                    Ok(o) => {
+                        q.backfilled = o.backfilled;
+                        q.backfill_after.clone_from(&o.backfill_after);
+                        q.rows_embedded = q.rows_embedded.saturating_add(o.filled.embedded);
+                        q.rows_failed = q.rows_failed.saturating_add(o.filled.failures);
+                        q.state = State::Backfilling;
+                        q.last_error = o
+                            .filled
+                            .error
+                            .as_ref()
+                            .map(|e| e.chars().take(1000).collect());
+                    }
+                    Err(e) => {
+                        tracing::warn!(tenant = %t, column = %c.column, generation = p.generation, error = %e, "embedded column's new generation failed; the current one stays");
+                        q.state = State::Failed;
+                        q.last_error = Some(e.to_string().chars().take(1000).collect());
+                        // A cutover mark a crash left before its ALTER (the
+                        // shadow is still there): cleared, so declaring the
+                        // generation again or giving it up isn't refused.
+                        if q.cutover && shadow_there {
+                            q.cutover = false;
+                        }
+                    }
+                }
+            }
+        }
+        EngineColumns.put(&mut *tx, &row).await?;
+        tx.commit().await?;
+        let row_id = row.id;
+        if let Some(k) = self.known.get_mut(&t.0)
+            && let Some(x) = k.2.iter_mut().find(|x| x.id == row_id)
+        {
+            *x = row;
+        }
+        if let Some(l) = self.live.get_mut(&key) {
+            match &current {
+                Some(Ok(_)) => l.failed_at = None,
+                Some(Err(_)) => l.failed_at = Some(Instant::now()),
+                None => {}
+            }
+            match &pending {
+                Some(Ok(_)) => l.pending_failed_at = None,
+                Some(Err(_)) => l.pending_failed_at = Some(Instant::now()),
+                None => {}
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Steps 2 to 4 for the current generation: its backfill, its stale
+    /// check and the writes of every key the round found.
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // the steps in order
+    async fn current_part(
+        &mut self,
+        t: TenantId,
+        c: &EngineColumn,
+        table: &Table,
+        ch: &Changes,
+        lim: Limits,
+    ) -> Result<CurrentOut> {
+        let key = (t.0, c.id);
+        let target = Target::current(c);
+        let mut keys = ch.keys.clone();
+        let mut seen: HashSet<Vec<String>> = keys.iter().cloned().collect();
         let mut push = |k: Vec<String>, keys: &mut Vec<Vec<String>>| {
             if seen.insert(k.clone()) {
                 keys.push(k);
             }
         };
-        // 1. Changes.
-        let mut token = c.token.clone();
-        // When a lost change-log place was found: changes from then on are
-        // followed, and a full pass covers what came before.
-        let mut restart: Option<i64> = None;
-        // Rows whose vector a user wrote (the vector changed, its hash
-        // didn't): embedded again whatever their hash says.
-        let mut forced: HashSet<Vec<String>> = HashSet::new();
-        let vec_col = c.column.clone();
-        let hash_col = embedcol::hash_column(&c.column, None);
-        let mut full_check = false;
-        let mut caught_up = false;
-        if let (Some(log), Ok(eng), Some(def)) = (
-            crate::changelog::changes(),
-            crate::engine::engine(),
-            table.def.as_ref(),
-        ) {
-            let object = u32::try_from(c.object_id)
-                .map_err(|_| SprigError::internal("an engine table's object id"))?;
-            let tables: HashMap<u32, Watched> = std::iter::once((
-                object,
-                Watched {
-                    def: Arc::clone(def),
-                    db: table.db.clone(),
-                },
-            ))
-            .collect();
-            let consumer = format!("embedding:{}:{}", t.0, c.id);
-            for page in 0..MAX_PAGES {
-                let from_ms = if token.is_none() && page == 0 {
-                    c.from_ms.max(1)
-                } else {
-                    0
-                };
-                match table_changes::read(
-                    eng,
-                    &log,
-                    t.0,
-                    &tables,
-                    token.as_deref(),
-                    from_ms,
-                    table_changes::PAGE_BYTES,
-                    Duration::ZERO,
-                    &consumer,
-                )
-                .await
-                {
-                    Ok(b) => {
-                        for e in &b.events {
-                            if e.op == "d" {
-                                continue;
-                            }
-                            match table.literals_of_json(&e.key) {
-                                Some(k) => {
-                                    let ours = self.live.get_mut(&key).and_then(|l| {
-                                        let w = l.wrote.remove(&k)?;
-                                        Some(after_vector(e, &vec_col) == Some(w))
-                                    });
-                                    if ours != Some(true)
-                                        && user_wrote_vector(e, &vec_col, &hash_col)
-                                    {
-                                        forced.insert(k.clone());
-                                    }
-                                    push(k, &mut keys);
-                                }
-                                None => full_check = true,
-                            }
-                        }
-                        token = Some(b.next);
-                        if b.at_end {
-                            caught_up = true;
-                            break;
-                        }
-                        if keys.len() >= MAX_KEYS {
-                            break;
-                        }
-                    }
-                    Err(e) if e.code() == Some(SprigCode::SinkSourceLost) => {
-                        tracing::warn!(tenant = %t, column = %c.column, error = %e, "the embedded column's change-log place is gone; starting over with a full pass");
-                        restart = Some(now_ms());
-                        token = None;
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        } else {
-            // No change log here: only the stale check finds changes.
-            full_check = true;
-            caught_up = true;
-        }
         // 2. Backfill.
-        let mut backfilled = c.backfilled && restart.is_none();
-        let mut backfill_after = if restart.is_some() {
+        let mut backfilled = c.backfilled && ch.restart.is_none();
+        let mut backfill_after = if ch.restart.is_some() {
             None
         } else {
             c.backfill_after.clone()
         };
         if !backfilled {
-            self.session(t, c, table).await?;
-            let room = usize::try_from(budget.min(backfill_per_s))
-                .unwrap_or(batch)
+            self.session(t, key, target.user, table).await?;
+            let room = usize::try_from(lim.budget.min(lim.backfill_per_s))
+                .unwrap_or(lim.batch)
                 .saturating_sub(keys.len())
                 .clamp(1, MAX_KEYS);
             let mut sql = format!("SELECT {} FROM {}", table.key_list(), table.qualified());
@@ -738,7 +1193,7 @@ impl Runner {
                 sql.push_str(&table.after(a));
             }
             let _ = write!(sql, " ORDER BY {} LIMIT {room}", table.order());
-            let rows = self.query(key, &sql).await?;
+            let rows = self.query(key, target.user, &sql).await?;
             if rows.len() < room {
                 backfilled = true;
             }
@@ -751,21 +1206,21 @@ impl Runner {
         }
         // 3. Stale check, once backfilled and caught up with the changes
         //    (a row whose change is still to be handled isn't missed).
-        if backfilled && caught_up && keys.is_empty() {
+        if backfilled && ch.caught_up && keys.is_empty() {
             let l = self.live.entry(key).or_default();
             let resting =
-                l.stale_rest_from.is_some_and(|f| f.elapsed() < STALE_REST) && !full_check;
+                l.stale_rest_from.is_some_and(|f| f.elapsed() < STALE_REST) && !ch.full_check;
             if !resting {
                 let after = l.stale_after.clone();
-                self.session(t, c, table).await?;
-                let window = usize::try_from((backfill_per_s / 10).max(1))
+                self.session(t, key, target.user, table).await?;
+                let window = usize::try_from((lim.backfill_per_s / 10).max(1))
                     .unwrap_or(STALE_WINDOW)
                     .min(STALE_WINDOW);
                 let mut sql = format!(
                     "SELECT {}, NOT ({} <=> UNHEX(MD5({}))) FROM {}",
                     table.key_list(),
-                    quote(&embedcol::hash_column(&c.column, None)),
-                    quote(&embedcol::src_column(&c.column, None)),
+                    quote(&target.hash),
+                    quote(&target.src),
                     table.qualified()
                 );
                 if let Some(a) = &after {
@@ -773,7 +1228,7 @@ impl Runner {
                     sql.push_str(&table.after(a));
                 }
                 let _ = write!(sql, " ORDER BY {} LIMIT {window}", table.order());
-                let rows = self.query(key, &sql).await?;
+                let rows = self.query(key, target.user, &sql).await?;
                 let n = table.key.len();
                 let mut last = None;
                 let mut repaired = 0u64;
@@ -803,126 +1258,446 @@ impl Runner {
             }
         }
         // 4. Read again, embed, write: every key read, so the place kept
-        //    below covers them all.
-        let waiting = if caught_up { 0 } else { keys.len() as u64 };
-        let mut embedded = 0u64;
-        let mut row_failures = 0u64;
-        let mut row_error: Option<String> = None;
-        if !keys.is_empty() {
-            self.session(t, c, table).await?;
-            for chunk in keys.chunks(batch) {
-                match self
-                    .embed_rows(key, c, table, chunk, &forced, max_bytes)
-                    .await
-                {
-                    Ok(n) => embedded += n,
-                    // A lock wait, a lost session: the whole round again.
-                    Err(e) if e.retryable => return Err(e),
-                    // The model, the declarer's rights, a lost column: the
-                    // column's problem, whatever the batch's size; the
-                    // column fails and its place stays.
-                    Err(e) if !is_row_error(&e) => return Err(e),
-                    // Something about one row (a constraint, a value that
-                    // doesn't fit): row by row, the failing rows passed
-                    // over and counted.
-                    Err(first) => {
-                        let mut failed = 0u64;
-                        let mut last = first;
-                        for k in chunk {
-                            match self
-                                .embed_rows(
-                                    key,
-                                    c,
-                                    table,
-                                    std::slice::from_ref(k),
-                                    &forced,
-                                    max_bytes,
-                                )
-                                .await
-                            {
-                                Ok(n) => embedded += n,
-                                Err(e) if e.retryable || !is_row_error(&e) => return Err(e),
-                                Err(e) => {
-                                    failed += 1;
-                                    tracing::warn!(tenant = %t, column = %c.column, key = ?k, error = %e, "an embedded column's row failed and was passed over");
-                                    last = e;
-                                }
-                            }
-                        }
-                        row_failures += failed;
-                        if failed > 0 {
-                            row_error = Some(last.to_string());
-                        }
+        //    covers them all.
+        let filled = if keys.is_empty() {
+            Filled::default()
+        } else {
+            self.session(t, key, target.user, table).await?;
+            Box::pin(self.fill(t, key, c, table, &target, &keys, &ch.forced, lim)).await?
+        };
+        Ok(CurrentOut {
+            backfilled,
+            backfill_after,
+            filled,
+            handled: keys.len(),
+        })
+    }
+
+    /// A new generation's part of a round: its backfill, the keys the
+    /// changes named, and once every row was visited, a check of every
+    /// row's shadow hash; none stale (but rows that failed): the cutover.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // the steps in order
+    async fn pending_part(
+        &mut self,
+        t: TenantId,
+        cat: &TenantCatalog,
+        c: &EngineColumn,
+        p: &EngineGeneration,
+        table: &Table,
+        ch: &Changes,
+        lim: Limits,
+    ) -> Result<PendingOut> {
+        let key = (t.0, c.id);
+        {
+            let l = self.live.entry(key).or_default();
+            if l.shadow_gen != p.generation {
+                l.shadow_gen = p.generation;
+                l.shadow_failed.clear();
+                l.shadow_missing_since = None;
+            }
+        }
+        // Its declarer must not be limited by the table's row policies.
+        if super::engine::bound_by_rls(cat, p.created_by, c.object_id) {
+            return Err(super::engine::rls_refused(&table.name));
+        }
+        // Its shadow columns, in the latest catalog when this one lacks them.
+        let mut def = table.def.clone();
+        if !def
+            .as_ref()
+            .is_some_and(|d| generation::has_shadow(d, &c.column, p))
+        {
+            def = self.latest_def(t, c.object_id).await;
+        }
+        let Some(def) = def else {
+            return Ok(PendingOut {
+                backfilled: p.backfilled,
+                backfill_after: p.backfill_after.clone(),
+                ..PendingOut::default()
+            });
+        };
+        if !generation::has_shadow(&def, &c.column, p) {
+            if p.cutover {
+                // The cutover's ALTER ran; its record wasn't finished.
+                let row = self.finish_cutover(t, c, p.generation).await?;
+                return Ok(PendingOut {
+                    cut_over: row,
+                    ..PendingOut::default()
+                });
+            }
+            let l = self.live.entry(key).or_default();
+            let since = *l.shadow_missing_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < GONE_AFTER {
+                return Ok(PendingOut {
+                    backfilled: p.backfilled,
+                    backfill_after: p.backfill_after.clone(),
+                    ..PendingOut::default()
+                });
+            }
+            return Err(failed(format!(
+                "the new generation {} of {}: its shadow columns are gone; declare it again with MODIFY COLUMN",
+                p.generation, c.column
+            )));
+        }
+        if let Some(l) = self.live.get_mut(&key) {
+            l.shadow_missing_since = None;
+        }
+        let target = Target::of(c, p);
+        self.session(t, key, target.user, table).await?;
+        let mut keys = ch.keys.clone();
+        let mut seen: HashSet<Vec<String>> = keys.iter().cloned().collect();
+        let mut backfilled = p.backfilled && ch.restart.is_none();
+        let mut backfill_after = if ch.restart.is_some() {
+            None
+        } else {
+            p.backfill_after.clone()
+        };
+        let room = usize::try_from(lim.budget.min(lim.backfill_per_s))
+            .unwrap_or(lim.batch)
+            .saturating_sub(keys.len())
+            .clamp(1, MAX_KEYS);
+        let mut ready = false;
+        if !backfilled {
+            let mut sql = format!("SELECT {} FROM {}", table.key_list(), table.qualified());
+            if let Some(a) = &backfill_after {
+                sql.push_str(" WHERE ");
+                sql.push_str(&table.after(a));
+            }
+            let _ = write!(sql, " ORDER BY {} LIMIT {room}", table.order());
+            let rows = self.query(key, target.user, &sql).await?;
+            if rows.len() < room {
+                backfilled = true;
+            }
+            for r in &rows {
+                if let Some(k) = table.literals(r) {
+                    backfill_after = Some(k.clone());
+                    if seen.insert(k.clone()) {
+                        keys.push(k);
                     }
                 }
             }
-            #[allow(clippy::cast_precision_loss)] // at most a few thousand keys
-            let n = keys.len() as f64;
-            if let Some(l) = self.live.get_mut(&key)
-                && let Some(a) = &mut l.allowance
-            {
-                a.1 -= n;
+        } else if ch.caught_up && keys.is_empty() {
+            // Every row visited and no change waiting: the rows whose
+            // shadow hash isn't their source's. None (but rows that
+            // failed): cut over.
+            // A pass reads them in pages after the last key, so rows that
+            // failed before don't hide the rest; ready when a whole pass
+            // found none but those.
+            let (after, clean) = self.live.get(&key).map_or((None, true), |l| {
+                (
+                    l.verify_after.clone(),
+                    l.verify_after.is_none() || l.verify_clean,
+                )
+            });
+            let mut sql = format!(
+                "SELECT {} FROM {} WHERE NOT ({} <=> UNHEX(MD5({})))",
+                table.key_list(),
+                table.qualified(),
+                quote(&target.hash),
+                quote(&target.src),
+            );
+            if let Some(a) = &after {
+                sql.push_str(" AND ");
+                sql.push_str(&table.after(a));
             }
-        }
-        // 5. The place, after the writes.
-        let changed = token != c.token
-            || backfilled != c.backfilled
-            || backfill_after != c.backfill_after
-            || embedded > 0
-            || row_failures > 0
-            || c.state == State::Failed
-            || (backfilled && c.state != State::Ready);
-        if changed {
-            let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
-            if let Some(mut row) = EngineColumns.get_for_update(&mut *tx, c.id).await? {
-                row.token = token;
-                if let Some(at) = restart {
-                    row.from_ms = at;
+            let _ = write!(sql, " ORDER BY {} LIMIT {MAX_KEYS}", table.order());
+            let rows = self.query(key, target.user, &sql).await?;
+            let failed_before = self
+                .live
+                .get(&key)
+                .map(|l| l.shadow_failed.clone())
+                .unwrap_or_default();
+            let mut last = None;
+            for r in &rows {
+                if let Some(k) = table.literals(r) {
+                    last = Some(k.clone());
+                    if failed_before.contains(&k) {
+                        continue;
+                    }
+                    if seen.insert(k.clone()) {
+                        keys.push(k);
+                    }
                 }
-                row.backfilled = backfilled;
-                row.backfill_after = backfill_after;
-                row.rows_embedded = row.rows_embedded.saturating_add(embedded);
-                row.rows_failed = row.rows_failed.saturating_add(row_failures);
-                row.state = if backfilled {
-                    State::Ready
-                } else {
-                    State::Backfilling
-                };
-                // The last row's error, or none once a round passes over no
-                // row.
-                row.last_error = row_error.as_ref().map(|e| e.chars().take(1000).collect());
-                EngineColumns.put(&mut *tx, &row).await?;
-                tx.commit().await?;
-                if let Some(k) = self.known.get_mut(&t.0)
-                    && let Some(x) = k.2.iter_mut().find(|x| x.id == row.id)
-                {
-                    *x = row;
-                }
+            }
+            let clean = clean && keys.is_empty();
+            let l = self.live.entry(key).or_default();
+            if rows.len() < MAX_KEYS {
+                // The pass ended.
+                ready = clean;
+                l.verify_after = None;
+                l.verify_clean = true;
             } else {
-                tx.rollback().await?;
-            }
-            if let Some(l) = self.live.get_mut(&key) {
-                l.failed_at = None;
+                l.verify_after = last;
+                l.verify_clean = clean;
             }
         }
-        Ok(waiting)
+        let filled = if keys.is_empty() {
+            Filled::default()
+        } else {
+            let f =
+                Box::pin(self.fill(t, key, c, table, &target, &keys, &HashSet::new(), lim)).await?;
+            if let Some(l) = self.live.get_mut(&key) {
+                l.shadow_failed.extend(f.failed_keys.iter().cloned());
+            }
+            f
+        };
+        let handled = keys.len();
+        if ready {
+            let row = Box::pin(self.cutover(t, c, p, table, &def, &target)).await?;
+            return Ok(PendingOut {
+                backfilled,
+                backfill_after,
+                filled,
+                handled,
+                cut_over: row,
+            });
+        }
+        Ok(PendingOut {
+            backfilled,
+            backfill_after,
+            filled,
+            handled,
+            cut_over: None,
+        })
     }
 
-    /// Embeds the rows of `keys` whose vector isn't their source's; the
-    /// rows written.
+    /// The engine's definition of table `object` in the tenant's latest
+    /// catalog.
+    async fn latest_def(&mut self, t: TenantId, object: u64) -> Option<Arc<TableDef>> {
+        let cat = self
+            .svc
+            .cache
+            .get(t, sprig_catalog::Freshness::Latest)
+            .await
+            .ok()?;
+        table_by_object(&cat, object)
+    }
+
+    /// Generation `p`'s cutover: marked in the record (under its lock, so a
+    /// `MODIFY` meanwhile is refused), the `ALTER TABLE` that renames the
+    /// shadow into place, then the record. `None` when the record no
+    /// longer has `p` (a `MODIFY` won the lock).
+    async fn cutover(
+        &mut self,
+        t: TenantId,
+        c: &EngineColumn,
+        p: &EngineGeneration,
+        table: &Table,
+        def: &TableDef,
+        target: &Target,
+    ) -> Result<Option<EngineColumn>> {
+        let key = (t.0, c.id);
+        {
+            let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
+            let Some(mut row) = EngineColumns.get_for_update(&mut *tx, c.id).await? else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
+            match row.pending.as_mut() {
+                Some(q) if q.generation == p.generation && q.state != State::Failed => {
+                    q.cutover = true;
+                }
+                _ => {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+            }
+            EngineColumns.put(&mut *tx, &row).await?;
+            tx.commit().await?;
+        }
+        // The vector keeps its place: after the column before it.
+        let dropped = [
+            c.column.clone(),
+            embedcol::hash_column(&c.column, None),
+            embedcol::src_column(&c.column, None),
+        ];
+        let at = def
+            .columns
+            .iter()
+            .position(|x| x.name.eq_ignore_ascii_case(&c.column));
+        let after = at.and_then(|i| {
+            def.columns[..i]
+                .iter()
+                .rev()
+                .map(|x| x.name.clone())
+                .find(|n| !dropped.iter().any(|d| d.eq_ignore_ascii_case(n)))
+        });
+        let sql = generation::cutover_sql(&table.qualified(), &c.column, p, after.as_deref());
+        let ran = self.exec(key, target.user, &sql).await;
+        match ran {
+            Ok(_) => {}
+            Err(e) => {
+                // It may have run all the same (a lost answer, another
+                // process that led a moment ago): the table says.
+                let gone = self
+                    .latest_def(t, c.object_id)
+                    .await
+                    .is_some_and(|d| !generation::has_shadow(&d, &c.column, p));
+                if !gone {
+                    metrics::cutovers("failed");
+                    let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
+                    if let Some(mut row) = EngineColumns.get_for_update(&mut *tx, c.id).await?
+                        && let Some(q) = row.pending.as_mut()
+                        && q.generation == p.generation
+                    {
+                        q.cutover = false;
+                        EngineColumns.put(&mut *tx, &row).await?;
+                        tx.commit().await?;
+                    } else {
+                        tx.rollback().await?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.finish_cutover(t, c, p.generation).await
+    }
+
+    /// The record after generation `g`'s cutover ran: the new generation
+    /// current.
+    async fn finish_cutover(
+        &mut self,
+        t: TenantId,
+        c: &EngineColumn,
+        g: u32,
+    ) -> Result<Option<EngineColumn>> {
+        let key = (t.0, c.id);
+        let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
+        let Some(row) = EngineColumns.get_for_update(&mut *tx, c.id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let Some(q) = row.pending.clone().filter(|q| q.generation == g) else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let new = row.cut_over(&q);
+        EngineColumns.put(&mut *tx, &new).await?;
+        tx.commit().await?;
+        metrics::cutovers("done");
+        tracing::info!(tenant = %t, column = %c.column, embedding = c.id, generation = g, model = %q.alias, "embedded column: new generation cut over");
+        if let Some(l) = self.live.get_mut(&key) {
+            l.wrote.clear();
+            l.stale_after = None;
+            l.stale_rest_from = None;
+            l.shadow_failed.clear();
+            l.failed_at = None;
+            l.pending_failed_at = None;
+        }
+        Ok(Some(new))
+    }
+
+    /// Whether column `c`'s record still has `target`'s generation where
+    /// this round found it: else a retryable error (the round ends, and
+    /// the next one reads the record again).
+    async fn fence(&mut self, t: TenantId, c: &EngineColumn, target: &Target) -> Result<()> {
+        let mut tx = super::super::ai_fn::writers(&self.svc).begin(t).await?;
+        let row = EngineColumns.get(&mut *tx, c.id).await;
+        tx.rollback().await?;
+        let ok = row?.is_some_and(|r| {
+            if target.shadow {
+                r.pending
+                    .as_ref()
+                    .is_some_and(|p| p.generation == target.generation)
+            } else {
+                r.generation == target.generation && r.pending.as_ref().is_none_or(|p| !p.cutover)
+            }
+        });
+        if ok {
+            return Ok(());
+        }
+        let mut e = SprigError::internal(format!(
+            "embedded column {}: its generation {} changed during the round",
+            c.column, target.generation
+        ));
+        e.retryable = true;
+        Err(e)
+    }
+
+    /// Writes the vectors of `keys` into `target`, a batch at a time; a
+    /// batch failing on one row's values is done row by row, the failing
+    /// rows passed over.
+    #[allow(clippy::too_many_arguments)] // the column, its target and the keys
+    async fn fill(
+        &mut self,
+        t: TenantId,
+        key: (u64, u64),
+        c: &EngineColumn,
+        table: &Table,
+        target: &Target,
+        keys: &[Vec<String>],
+        forced: &HashSet<Vec<String>>,
+        lim: Limits,
+    ) -> Result<Filled> {
+        let mut out = Filled::default();
+        for chunk in keys.chunks(lim.batch) {
+            // A round that read an older record (a leader change, a
+            // cutover by another round) writes nothing more.
+            self.fence(t, c, target).await?;
+            match self
+                .embed_rows(key, table, target, chunk, forced, lim.max_bytes)
+                .await
+            {
+                Ok(n) => out.embedded += n,
+                // A lock wait, a lost session: the whole round again.
+                Err(e) if e.retryable => return Err(e),
+                // The model, the declarer's rights, a lost column: the
+                // generation's problem, whatever the batch's size; it
+                // fails and its place stays.
+                Err(e) if !is_row_error(&e) => return Err(e),
+                // Something about one row (a constraint, a value that
+                // doesn't fit): row by row, the failing rows passed over
+                // and counted.
+                Err(first) => {
+                    let mut last = first;
+                    let mut failed = 0u64;
+                    for k in chunk {
+                        match self
+                            .embed_rows(
+                                key,
+                                table,
+                                target,
+                                std::slice::from_ref(k),
+                                forced,
+                                lim.max_bytes,
+                            )
+                            .await
+                        {
+                            Ok(n) => out.embedded += n,
+                            Err(e) if e.retryable || !is_row_error(&e) => return Err(e),
+                            Err(e) => {
+                                failed += 1;
+                                tracing::warn!(tenant = %t, column = %c.column, shadow = target.shadow, key = ?k, error = %e, "an embedded column's row failed and was passed over");
+                                out.failed_keys.push(k.clone());
+                                last = e;
+                            }
+                        }
+                    }
+                    out.failures += failed;
+                    if failed > 0 {
+                        out.error = Some(last.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Embeds the rows of `keys` whose `target` vector isn't their
+    /// source's; the rows written.
     #[allow(clippy::too_many_lines)] // read, embed, write
     async fn embed_rows(
         &mut self,
         key: (u64, u64),
-        c: &EngineColumn,
         table: &Table,
+        target: &Target,
         keys: &[Vec<String>],
         forced: &HashSet<Vec<String>>,
         max_bytes: usize,
     ) -> Result<u64> {
-        let src = quote(&embedcol::src_column(&c.column, None));
-        let hash = quote(&embedcol::hash_column(&c.column, None));
-        let vec = quote(&c.column);
+        let user = target.user;
+        let src = quote(&target.src);
+        let hash = quote(&target.hash);
+        let vec = quote(&target.vec);
         let n = table.key.len();
         let sql = format!(
             "SELECT {}, {src}, MD5({src}), LOWER(HEX({hash})), {vec} IS NULL FROM {} WHERE {}",
@@ -930,8 +1705,8 @@ impl Runner {
             table.qualified(),
             table.matching(keys)
         );
-        let rows = self.query(key, &sql).await?;
-        let model = c.model.alias.as_str();
+        let rows = self.query(key, user, &sql).await?;
+        let model = target.model.as_str();
         let mut texts: Vec<String> = Vec::new();
         let mut todo: Vec<(Vec<String>, Option<String>, usize)> = Vec::new();
         let mut skipped = 0u64;
@@ -978,7 +1753,7 @@ impl Runner {
             Vec::new()
         } else {
             let started = Instant::now();
-            let v = embed_local(texts, c.max_input_tokens).await?;
+            let v = embed_local(texts, target.max_tokens).await?;
             metrics::seconds(model, started.elapsed().as_secs_f64());
             v
         };
@@ -1008,15 +1783,15 @@ impl Runner {
                 table.equal(k)
             ));
         }
-        self.exec(key, "START TRANSACTION").await?;
+        self.exec(key, user, "START TRANSACTION").await?;
         let mut written = 0u64;
         let mut cleared = 0u64;
         let mut ours: Vec<(Vec<String>, String)> = Vec::new();
         for ((s, (k, _, i)), w) in stmts.iter().zip(&todo).zip(&written_vecs) {
             // Only the vector and its hash, with no trigger, validation or
             // `ON UPDATE CURRENT_TIMESTAMP` (super::write).
-            let cols = vec![c.column.clone(), embedcol::hash_column(&c.column, None)];
-            match super::write::scope(cols, self.exec(key, s)).await {
+            let cols = vec![target.vec.clone(), target.hash.clone()];
+            match super::write::scope(cols, self.exec(key, user, s)).await {
                 Ok(n) => {
                     if n > 0 {
                         if *i == usize::MAX {
@@ -1024,19 +1799,28 @@ impl Runner {
                         } else {
                             written += 1;
                         }
-                        if let Some(w) = w {
+                        // A hand-written vector replaced (the hash is the
+                        // same): its change event reaches the runner, which
+                        // must know it for its own. A fill that changes the
+                        // hash has no event (the change feed leaves it out).
+                        if let Some(w) = w
+                            && forced.contains(k)
+                        {
                             ours.push((k.clone(), w.clone()));
                         }
                     }
                 }
                 Err(e) => {
-                    let _ = self.exec(key, "ROLLBACK").await;
+                    let _ = self.exec(key, user, "ROLLBACK").await;
                     return Err(e);
                 }
             }
         }
-        self.exec(key, "COMMIT").await?;
-        if let Some(l) = self.live.get_mut(&key) {
+        self.exec(key, user, "COMMIT").await?;
+        // Only the column's own vector is followed for users' writes.
+        if !target.shadow
+            && let Some(l) = self.live.get_mut(&key)
+        {
             if l.wrote.len() + ours.len() > WROTE_MAX {
                 l.wrote.clear();
             }
@@ -1152,7 +1936,7 @@ mod tests {
         );
         assert_eq!(
             tb.after(&["1".into(), "2".into()]),
-            "((`a` > 1) OR (`a` = 1 AND `b` > 2))"
+            "(`a` >= 1 AND ((`a` > 1) OR (`a` = 1 AND `b` > 2)))"
         );
         let j = serde_json::json!({"A": "q", "b": "AP8="});
         assert_eq!(

@@ -741,6 +741,68 @@ pub fn parse(sql: &[u8], opts: &LexOptions) -> Result<Option<Stmt>, String> {
     Ok(None)
 }
 
+/// `SHOW EMBEDDED COLUMNS [{FROM | IN} db] [LIKE 'pattern']`: the embedded
+/// columns of a database's tables (the current one without `FROM`), those
+/// of tables whose name matches `pattern` with `LIKE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowColumns {
+    /// `FROM db`.
+    pub db: Option<String>,
+    /// `LIKE 'pattern'`, matched against the table's name.
+    pub like: Option<String>,
+}
+
+/// [`ShowColumns`] of `sql`: `None` for any other statement.
+///
+/// # Errors
+///
+/// `Some(Err(..))` for a malformed `SHOW EMBEDDED COLUMNS`, with its form.
+#[must_use]
+pub fn parse_show(sql: &[u8], opts: &LexOptions) -> Option<Result<ShowColumns, String>> {
+    let all = lex::lex(sql, opts).ok()?;
+    let t = Toks {
+        sql,
+        t: all.into_iter().filter(|k| !k.kind.is_trivia()).collect(),
+        no_backslash_escapes: opts.no_backslash_escapes,
+    };
+    if !(t.word(0, "SHOW") && t.word(1, "EMBEDDED")) {
+        return None;
+    }
+    let form = || "SHOW EMBEDDED COLUMNS [FROM db] [LIKE 'table pattern']".to_owned();
+    if !t.word(2, "COLUMNS") {
+        return Some(Err(form()));
+    }
+    let n = t.t.len();
+    let end = if t.punct(n.saturating_sub(1), b';') {
+        n - 1
+    } else {
+        n
+    };
+    let mut out = ShowColumns {
+        db: None,
+        like: None,
+    };
+    let mut j = 3;
+    if t.word(j, "FROM") || t.word(j, "IN") {
+        let Some(db) = t.ident(j + 1) else {
+            return Some(Err(form()));
+        };
+        out.db = Some(db);
+        j += 2;
+    }
+    if t.word(j, "LIKE") {
+        let Some(p) = t.string(j + 1) else {
+            return Some(Err(form()));
+        };
+        out.like = Some(p);
+        j += 2;
+    }
+    if j != end {
+        return Some(Err(form()));
+    }
+    Some(Ok(out))
+}
+
 fn create_table(t: &Toks<'_>, end: usize) -> Result<Option<Stmt>, String> {
     if !t.mentions_embedding(0, end) {
         return Ok(None);
@@ -1040,6 +1102,38 @@ fn src_parts(line: &str) -> Option<(String, String)> {
         }
     }
     Some((expr, comment))
+}
+
+/// A hidden source column of a table's definition text: its name, its
+/// expression and its comment's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrcColumn {
+    /// The hidden column's name (`_sprig_emb_<c>_src`, or a shadow's).
+    pub name: String,
+    /// The source expression, as the definition prints it.
+    pub expr: String,
+    /// The comment's settings.
+    pub meta: Meta,
+}
+
+/// The hidden source columns of a `SHOW CREATE TABLE`-style definition
+/// text, current generations and shadows alike.
+#[must_use]
+pub fn src_columns(text: &str) -> Vec<SrcColumn> {
+    if !text.contains(COMMENT_TAG) {
+        return Vec::new();
+    }
+    text.split('\n')
+        .filter_map(|l| {
+            let name = line_column(l)?;
+            if !name.starts_with(PREFIX) || !name.ends_with("_src") {
+                return None;
+            }
+            let (expr, comment) = src_parts(l)?;
+            let meta = Meta::from_comment(&comment)?;
+            Some(SrcColumn { name, expr, meta })
+        })
+        .collect()
 }
 
 /// `SHOW CREATE TABLE`'s text with each embedded column's clause put back

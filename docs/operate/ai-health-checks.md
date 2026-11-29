@@ -81,7 +81,7 @@ Health check finding at 2026-11-15T09:00Z (rule cluster_full, severity medium):
 Cluster host#kqzmfa (storage is its bottleneck) is 85% full and filling; at this rate it reaches 90% in about 2 days.
 Series: sprig_balancer_cluster_full_ratio{cluster=host#kqzmfa,dimension=storage} (metrics_trend serves its history).
 Projected to reach the threshold in 1.6 days.
-Topology: 1 DC; this DC has 2 gateways, 1 worker and 2 clusters (2 galera of 3 nodes).
+Topology: 1 DC; this DC has 2 gateways, 1 worker and 2 MariaDB clusters (2 galera of 3 nodes).
 Version: SprigDB 0.9.0.
 ```
 

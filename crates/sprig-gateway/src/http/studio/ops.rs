@@ -69,13 +69,13 @@ pub(crate) fn login_of(c: &Caller) -> String {
 pub fn roles(core: &Arc<Core>, caller: &Caller) -> Vec<&'static str> {
     use sprig_studio::settings as k;
     let st = &core.studio;
-    if st.tenant_get(&k::OPERATOR_MODE, None, None).as_ref() != "on" {
+    if st.process_get(&k::OPERATOR_MODE).as_ref() != "on" {
         return Vec::new();
     }
     if mfa::acting(caller.authorization.as_deref()).is_some() {
         return Vec::new();
     }
-    let logins = st.tenant_get(&k::OPERATOR_LOGINS, None, None);
+    let logins = st.process_get(&k::OPERATOR_LOGINS);
     if listed(&logins, &login_of(caller)) {
         vec!["operator"]
     } else {
@@ -96,7 +96,7 @@ fn check(
 ) -> Result<(), SprigError> {
     use sprig_studio::settings as k;
     let st = &core.studio;
-    if st.tenant_get(&k::OPERATOR_MODE, None, None).as_ref() != "on" {
+    if st.process_get(&k::OPERATOR_MODE).as_ref() != "on" {
         return Err(disabled("operator mode is off (studio.operator_mode)"));
     }
     if roles(core, caller).is_empty() {
@@ -104,15 +104,13 @@ fn check(
             "operator mode is not open to this login (studio.operator_logins)",
         ));
     }
-    if st.tenant_get(&k::OPERATOR_REQUIRE_MFA, None, None)
-        && !amr.iter().any(|m| m == "otp" || m == "rec")
-    {
+    if st.process_get(&k::OPERATOR_REQUIRE_MFA) && !amr.iter().any(|m| m == "otp" || m == "rec") {
         return Err(SprigError::new(
             SprigCode::StudioOperatorMfaRequired,
             "operator mode needs a session signed in with a second factor (studio.operator_require_mfa)",
         ));
     }
-    if st.tenant_get(&k::OPERATOR_MTLS, None, None).as_ref() == "required"
+    if st.process_get(&k::OPERATOR_MTLS).as_ref() == "required"
         && !info.tls.as_ref().is_some_and(|t| t.client_cert)
     {
         return Err(SprigError::new(
@@ -190,7 +188,7 @@ pub fn operators_cert_check(mtls: &str, client_cert: bool, path: &str) -> Result
 /// 39927 as there.
 pub fn operators_cert(core: &Arc<Core>, info: &ConnInfo, path: &str) -> Result<(), SprigError> {
     use sprig_studio::settings as k;
-    let mtls = core.studio.tenant_get(&k::OPERATOR_MTLS, None, None);
+    let mtls = core.studio.process_get(&k::OPERATOR_MTLS);
     operators_cert_check(
         mtls.as_ref(),
         info.tls.as_ref().is_some_and(|t| t.client_cert),
@@ -201,10 +199,10 @@ pub fn operators_cert(core: &Arc<Core>, info: &ConnInfo, path: &str) -> Result<(
 fn mode_and_cert(core: &Arc<Core>, info: &ConnInfo) -> Result<(), SprigError> {
     use sprig_studio::settings as k;
     let st = &core.studio;
-    if st.tenant_get(&k::OPERATOR_MODE, None, None).as_ref() != "on" {
+    if st.process_get(&k::OPERATOR_MODE).as_ref() != "on" {
         return Err(disabled("operator mode is off (studio.operator_mode)"));
     }
-    if st.tenant_get(&k::OPERATOR_MTLS, None, None).as_ref() == "required"
+    if st.process_get(&k::OPERATOR_MTLS).as_ref() == "required"
         && !info.tls.as_ref().is_some_and(|t| t.client_cert)
     {
         return Err(SprigError::new(

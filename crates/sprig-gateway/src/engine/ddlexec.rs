@@ -766,6 +766,7 @@ impl Hook {
             && let Some(ec) = catalog::of(cat)
         {
             super::fulltext::after_ddl(self.tenant.0, ec).await;
+            super::vector::after_ddl(self.tenant.0, ec).await;
         }
         report
     }

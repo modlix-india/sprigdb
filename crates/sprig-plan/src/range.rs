@@ -91,6 +91,11 @@ impl PartTree {
         (self.exact && self.list.iter().all(|iv| iv.next.is_none())).then_some(self.part)
     }
 
+    /// Whether the tree holds exactly the rows of its condition.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.exact
+    }
+
     fn never(part: usize) -> Self {
         Self {
             part,
@@ -139,6 +144,42 @@ fn json_path(e: &Expr) -> Option<(usize, &str)> {
         }
         _ => None,
     }
+}
+
+/// Whether `e` is a row value, `(a, b, ...)`.
+fn is_row(e: &Expr) -> bool {
+    matches!(e, Expr::Func(n, _) if n == "ROW")
+}
+
+/// A row comparison spelled out column by column, as keyset pagination's
+/// `(k, c) > (a, b)` means `k > a OR (k = a AND c > b)`: the first pair
+/// decides unless it is equal, then the next, and the last pair takes the
+/// operator itself (`>=` lets an equal row in). A row is true exactly when
+/// the spelled-out form is, `NULL`s included: a pair that is unknown
+/// before the answer is settled makes both unknown. `None` for rows of
+/// different lengths, nested rows or a row compared with a single value.
+fn row_expansion(op: BinOp, a: &Expr, b: &Expr) -> Option<Expr> {
+    let (Expr::Func(na, xs), Expr::Func(nb, ys)) = (a, b) else {
+        return None;
+    };
+    if na != "ROW" || nb != "ROW" || xs.len() != ys.len() || xs.is_empty() {
+        return None;
+    }
+    if xs.iter().chain(ys).any(is_row) {
+        return None;
+    }
+    let strict = match op {
+        BinOp::Lt | BinOp::Le => BinOp::Lt,
+        _ => BinOp::Gt,
+    };
+    let last = xs.len() - 1;
+    let mut out = Expr::binary(op, xs[last].clone(), ys[last].clone());
+    for i in (0..last).rev() {
+        let decided = Expr::binary(strict, xs[i].clone(), ys[i].clone());
+        let tie = Expr::binary(BinOp::Eq, xs[i].clone(), ys[i].clone());
+        out = Expr::binary(BinOp::Or, decided, Expr::binary(BinOp::And, tie, out));
+    }
+    Some(out)
 }
 
 impl KeyCtx<'_> {
@@ -362,6 +403,11 @@ impl KeyCtx<'_> {
                 let (a, b) = (self.tree(a)?, self.tree(b)?);
                 self.or(a, b)
             }
+            Expr::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b)
+                if is_row(a) || is_row(b) =>
+            {
+                self.tree(&row_expansion(*op, a, b)?)
+            }
             Expr::Binary(
                 op
                 @ (BinOp::Eq | BinOp::NullSafeEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
@@ -526,7 +572,16 @@ impl KeyCtx<'_> {
             };
             if same_point {
                 last.next = match (last.next.take(), iv.next) {
-                    (Some(x), Some(y)) => self.or(*x, *y).map(Box::new),
+                    (Some(x), Some(y)) => {
+                        let both = self.or(*x, *y);
+                        // Restrictions on two different deeper parts can't
+                        // be united: the interval is looser than the
+                        // condition.
+                        if both.is_none() {
+                            exact = false;
+                        }
+                        both.map(Box::new)
+                    }
                     _ => None,
                 };
             } else {

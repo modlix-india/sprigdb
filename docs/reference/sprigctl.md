@@ -21,18 +21,21 @@ Commands:
   cluster          MariaDB clusters
   tenant           Tenants
   settings         See and change settings at every scope [alias: config]
-  index            Automatic indexes and recommendations
   recommendations  Recommendations held for approval, and their policies
-  explain          Explain a query fingerprint, a decision or a tenant's placement
+  index            Automatic indexes and the decisions behind them
+  explain          Explain a decision or a tenant's placement
   shard            Shards
   job              Mover jobs
-  advisor          The sharding advisor
   gateway          Gateways of the DC
+  unit             Storage engine units held by the gateway at --endpoint
+  node             Storage engine nodes: states, drains, removal, versions, rolling upgrades
   check            Operational checks
   logic            Logic functions
   space            Spaces and shares
   inherit          Inherited tables, shares, tree-wide ids and the references that refuse deletes
   txn              In-doubt distributed transactions
+  catalog          Tenant catalogs' schema migrations
+  ca               The internal CA: node certificates for the links between nodes
   ai               The AI assistants: providers, and the administration agent's incidents, health checks, write-ups and upgrade checks
   sink             Sinks: list, show, pause, resume, reset, dead letters, connections
   graph            Graphs
@@ -508,26 +511,30 @@ Tenants
 Usage: sprigctl tenant [OPTIONS] <COMMAND>
 
 Commands:
-  create       Create a tenant and bootstrap its catalog (returns once active)
-  list         List tenants
-  show         Show a tenant: state, ancestry, catalog cluster and versions
-  delete       Delete a leaf tenant and drop its catalog
-  user         A tenant's users, created by an operator (inside the tenant, CREATE USER does the same)
-  export       Export a tenant: schemas, rows, users and grants, settings
-  import       Load a tenant export into a tenant and verify checksums and grants
-  settings     The tenant's own setting rows (tenant, database and object scope)
-  pin          Pin a tenant to its cluster and DC: the balancer won't move it; drains and residency changes report it as blocked
-  unpin        Let the balancer manage a pinned tenant again
-  suspend      Suspend a tenant and its subtree: logins fail with 39303, open sessions close (auth.close_sessions_on_revoke), triggers, sinks and schedules wait
-  resume       Resume a suspended tenant: logins and background work start again
-  issuer       The tenant's token issuers: OIDC providers whose JWTs log in, and their claim mappings
-  token-login  Let an account log in with an issuer's tokens: its token method, needed on every protocol
-  move         Move a tenant to another data center, online
-  traffic      A tenant's traffic by client data center, and the move it suggests
-  failover     Fail a tenant over to its standby in another data center
-  standby      Record a standby of a tenant: a cluster in another data center that replicates its home cluster
-  residency    Show or set a tenant's data residency
-  help         Print this message or the help of the given subcommand(s)
+  create        Create a tenant and bootstrap its catalog (returns once active)
+  list          List tenants
+  show          Show a tenant: state, ancestry, catalog cluster and versions
+  delete        Delete a leaf tenant and drop its catalog
+  user          A tenant's users, created by an operator (inside the tenant, CREATE USER does the same)
+  export        Export a tenant: schemas, rows, users and grants, settings
+  import        Load a tenant export into a tenant and verify checksums and grants
+  settings      The tenant's own setting rows (tenant, database and object scope)
+  pin           Pin a tenant to its cluster and DC: the balancer won't move it; drains and residency changes report it as blocked
+  unpin         Let the balancer manage a pinned tenant again
+  suspend       Suspend a tenant and its subtree: logins fail with 39303, open sessions close (auth.close_sessions_on_revoke), triggers, sinks and schedules wait
+  resume        Resume a suspended tenant: logins and background work start again
+  backup        Take a backup of the tenant's engine data now (on the gateway at --endpoint)
+  backups       List the tenant's backups
+  restore       Restore the tenant as it stood at a moment into a new tenant
+  backup-check  Rebuild the tenant as of a moment in a scratch engine and print its checksum
+  issuer        The tenant's token issuers: OIDC providers whose JWTs log in, and their claim mappings
+  token-login   Let an account log in with an issuer's tokens: its token method, needed on every protocol
+  move          Move a tenant to another data center, online
+  traffic       A tenant's traffic by client data center, and the move it suggests
+  failover      Fail a tenant over to its standby in another data center
+  standby       Record a standby of a tenant: a cluster in another data center that replicates its home cluster
+  residency     Show or set a tenant's data residency
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -854,6 +861,101 @@ Arguments:
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant backup`
+
+```text
+Take a backup of the tenant's engine data now (on the gateway at --endpoint)
+
+Usage: sprigctl tenant backup [OPTIONS] <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant backups`
+
+```text
+List the tenant's backups
+
+Usage: sprigctl tenant backups [OPTIONS] <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant restore`
+
+```text
+Restore the tenant as it stood at a moment into a new tenant
+
+Usage: sprigctl tenant restore [OPTIONS] --to <to> <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --to <to>                    The moment: now, RFC 3339, ms since the epoch, or -30s/-15m/-2h/-1d
+      --as <as>                    The new tenant's name (default <tenant>-restored)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl tenant backup-check`
+
+```text
+Rebuild the tenant as of a moment in a scratch engine and print its checksum
+
+Usage: sprigctl tenant backup-check [OPTIONS] <name>
+
+Arguments:
+  <name>  Tenant name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --to <to>                    The moment: now, RFC 3339, ms since the epoch, or -30s/-15m/-2h/-1d
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -1393,268 +1495,6 @@ Options:
   -h, --help                       Print help
 ```
 
-### `sprigctl index`
-
-```text
-Automatic indexes and recommendations
-
-Usage: sprigctl index [OPTIONS] <COMMAND>
-
-Commands:
-  list             List automatic indexes (live ones; --all adds dropped and rejected)
-  show             One index: definition, evidence, validations, history
-  recommendations  Recommendations waiting for approval (recommend mode, advice)
-  approve          Roll a recommendation out as an automatic index [alias: apply]
-  reject           Turn a recommendation down (not recommended again for a while) [alias: dismiss]
-  drop             Drop an automatic index from every shard
-  pin              Freeze an automatic index in its state [alias: freeze]
-  unpin            Let automatic indexing manage a pinned index again
-  restore          Make a retiring (IGNORED) index visible again, or recreate a user index dropped for disuse, and pin it
-  help             Print this message or the help of the given subcommand(s)
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index list`
-
-```text
-List automatic indexes (live ones; --all adds dropped and rejected)
-
-Usage: sprigctl index list [OPTIONS] --tenant <tenant>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --db <db>                    Only this database
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --table <table>              Only this table
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --state <state>              Only this state: validating, recommended, rolling_out, observing, active, retiring, dropping, dropped, rejected, failed, frozen
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --recommended                Only recommendations (as `index recommendations`)
-      --all                        Also dropped and rejected indexes (history)
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index show`
-
-```text
-One index: definition, evidence, validations, history
-
-Usage: sprigctl index show [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index recommendations`
-
-```text
-Recommendations waiting for approval (recommend mode, advice)
-
-Usage: sprigctl index recommendations [OPTIONS] --tenant <tenant>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --db <db>                    Only this database
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --table <table>              Only this table
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index approve`
-
-```text
-Roll a recommendation out as an automatic index
-
-Usage: sprigctl index approve [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --reason <reason>            Why (logged with the decision)
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --actor <actor>              Who, recorded as op:<actor> [default: $USER] [env: SPRIGCTL_ACTOR=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index reject`
-
-```text
-Turn a recommendation down (not recommended again for a while)
-
-Usage: sprigctl index reject [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --reason <reason>            Why (logged with the decision)
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --actor <actor>              Who, recorded as op:<actor> [default: $USER] [env: SPRIGCTL_ACTOR=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index drop`
-
-```text
-Drop an automatic index from every shard
-
-Usage: sprigctl index drop [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --reason <reason>            Why (logged with the decision)
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --actor <actor>              Who, recorded as op:<actor> [default: $USER] [env: SPRIGCTL_ACTOR=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index pin`
-
-```text
-Freeze an automatic index in its state
-
-Usage: sprigctl index pin [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --reason <reason>            Why (logged with the decision)
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --actor <actor>              Who, recorded as op:<actor> [default: $USER] [env: SPRIGCTL_ACTOR=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --off                        Unpin instead (the same as `unpin`)
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index unpin`
-
-```text
-Let automatic indexing manage a pinned index again
-
-Usage: sprigctl index unpin [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --reason <reason>            Why (logged with the decision)
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --actor <actor>              Who, recorded as op:<actor> [default: $USER] [env: SPRIGCTL_ACTOR=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl index restore`
-
-```text
-Make a retiring (IGNORED) index visible again, or recreate a user index dropped for disuse, and pin it
-
-Usage: sprigctl index restore [OPTIONS] --tenant <tenant> <index>
-
-Arguments:
-  <index>  An index id from `index list`, [<db>.][<table>.]sprig_auto_<hex>, or a user index as [<db>.][<table>.]<name>
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --reason <reason>            Why (logged with the decision)
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --actor <actor>              Who, recorded as op:<actor> [default: $USER] [env: SPRIGCTL_ACTOR=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
 ### `sprigctl recommendations`
 
 ```text
@@ -1887,18 +1727,21 @@ Options:
   -h, --help                       Print help
 ```
 
-### `sprigctl explain`
+### `sprigctl index`
 
 ```text
-Explain a query fingerprint, a decision or a tenant's placement
+Automatic indexes and the decisions behind them
 
-Usage: sprigctl explain [OPTIONS] <COMMAND>
+Usage: sprigctl index [OPTIONS] <COMMAND>
 
 Commands:
-  query      Why an index was or wasn't built for a query shape
-  decision   Show one decision from a tenant's decision log
-  placement  Explain where a tenant's shards are and what the balancer plans
-  help       Print this message or the help of the given subcommand(s)
+  list     Automatic indexes (--all adds ended ones)
+  drop     Drop an automatic index now (its definition is then blocked)
+  pin      Keep an automatic index whatever the watch finds [alias: freeze]
+  unpin    Let the watch judge a pinned index again [alias: unfreeze]
+  restore  Build a dropped or failed automatic index again, pinned
+  events   Candidates, builds, drops and deferrals of the last 30 days
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -1913,19 +1756,168 @@ Options:
   -h, --help                       Print help
 ```
 
-#### `sprigctl explain query`
+#### `sprigctl index list`
 
 ```text
-Why an index was or wasn't built for a query shape
+Automatic indexes (--all adds ended ones)
 
-Usage: sprigctl explain query [OPTIONS] --tenant <tenant> <fingerprint>
-
-Arguments:
-  <fingerprint>  The fingerprint, 16 hex digits
+Usage: sprigctl index list [OPTIONS] --tenant <tenant>
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
+      --all                        Dropped, rejected and failed too
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl index drop`
+
+```text
+Drop an automatic index now (its definition is then blocked)
+
+Usage: sprigctl index drop [OPTIONS] --tenant <tenant> <index>
+
+Arguments:
+  <index>  The index: sprig_auto_<hex>, table.name or db.table.name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
+      --reason <reason>            Why (kept in the events)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --no-wait                    Return once the request is recorded
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl index pin`
+
+```text
+Keep an automatic index whatever the watch finds
+
+Usage: sprigctl index pin [OPTIONS] --tenant <tenant> <index>
+
+Arguments:
+  <index>  The index: sprig_auto_<hex>, table.name or db.table.name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
+      --reason <reason>            Why (kept in the events)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --no-wait                    Return once the request is recorded
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl index unpin`
+
+```text
+Let the watch judge a pinned index again
+
+Usage: sprigctl index unpin [OPTIONS] --tenant <tenant> <index>
+
+Arguments:
+  <index>  The index: sprig_auto_<hex>, table.name or db.table.name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
+      --reason <reason>            Why (kept in the events)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --no-wait                    Return once the request is recorded
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl index restore`
+
+```text
+Build a dropped or failed automatic index again, pinned
+
+Usage: sprigctl index restore [OPTIONS] --tenant <tenant> <index>
+
+Arguments:
+  <index>  The index: sprig_auto_<hex>, table.name or db.table.name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
+      --reason <reason>            Why (kept in the events)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --no-wait                    Return once the request is recorded
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl index events`
+
+```text
+Candidates, builds, drops and deferrals of the last 30 days
+
+Usage: sprigctl index events [OPTIONS] --tenant <tenant>
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
+      --kind <kind>                Only this kind (candidate, built, dropped, deferred, ...)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+### `sprigctl explain`
+
+```text
+Explain a decision or a tenant's placement
+
+Usage: sprigctl explain [OPTIONS] <COMMAND>
+
+Commands:
+  decision   Show one decision from a tenant's decision log
+  placement  Explain where a tenant's shards are and what the balancer plans
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -1992,35 +1984,11 @@ Shards
 Usage: sprigctl shard [OPTIONS] <COMMAND>
 
 Commands:
-  list   List a tenant's table groups and their shards
-  split  Split a shard of a table group
-  merge  Merge two adjacent shards of a table group
-  rekey  Re-key a table group online: move its rows to new shards routed by another column
-  move   Move one shard of a table group (<tenant> <group> <shard>), or a tenant without table groups whole (<tenant>), to another cluster, online
+  split  Split a table out of its tenant's unit into shard units, or split one of its shards (run against the tenant's home gateway with --endpoint)
+  merge  Merge two neighbouring shards of a table (against the tenant's home gateway)
+  list   A tenant's split and merge jobs and its tables' shard maps (against a gateway holding its units)
+  move   Move a tenant whole (<tenant>) to another cluster, online
   help   Print this message or the help of the given subcommand(s)
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl shard list`
-
-```text
-List a tenant's table groups and their shards
-
-Usage: sprigctl shard list [OPTIONS] <tenant>
-
-Arguments:
-  <tenant>  The tenant
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -2038,21 +2006,20 @@ Options:
 #### `sprigctl shard split`
 
 ```text
-Split a shard of a table group
+Split a table out of its tenant's unit into shard units, or split one of its shards (run against the tenant's home gateway with --endpoint)
 
-Usage: sprigctl shard split [OPTIONS] <tenant> <group> <shard>
+Usage: sprigctl shard split [OPTIONS] <tenant>
 
 Arguments:
-  <tenant>  The tenant
-  <group>   The table group id
-  <shard>   The shard id
+  <tenant>  The tenant's id
 
 Options:
-      --at <at>                    The split point, a hash such as 0x9000000000000000
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --object <object>            The table's object id, or `largest`
+      --shard <shard>              A shard of a sharded table, to split again
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ways <ways>                Children at the size histogram's quantiles (default 2)
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --ways <ways>                New shards, 2 to 4 (default 2)
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
@@ -2065,15 +2032,14 @@ Options:
 #### `sprigctl shard merge`
 
 ```text
-Merge two adjacent shards of a table group
+Merge two neighbouring shards of a table (against the tenant's home gateway)
 
-Usage: sprigctl shard merge [OPTIONS] <tenant> <group> <left> <right>
+Usage: sprigctl shard merge [OPTIONS] <tenant> <a> <b>
 
 Arguments:
-  <tenant>  The tenant
-  <group>   The table group id
-  <left>    The lower shard
-  <right>   The upper shard
+  <tenant>  The tenant's id
+  <a>       A shard
+  <b>       Its neighbour
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -2088,26 +2054,21 @@ Options:
   -h, --help                       Print help
 ```
 
-#### `sprigctl shard rekey`
+#### `sprigctl shard list`
 
 ```text
-Re-key a table group online: move its rows to new shards routed by another column
+A tenant's split and merge jobs and its tables' shard maps (against a gateway holding its units)
 
-Usage: sprigctl shard rekey [OPTIONS] --key <key> <tenant> <group>
+Usage: sprigctl shard list [OPTIONS] <tenant>
 
 Arguments:
-  <tenant>  The tenant
-  <group>   The table group id
+  <tenant>  The tenant's id
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --key <key>                  The new key's column, in every member
-      --member <member>            table=column: a member's own column for the new key (repeatable)
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --shards <shards>            How many new shards (default: as many as now, at least 2)
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --to <to>                    The cluster for the new shards (default: the group's)
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
   -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
@@ -2119,14 +2080,12 @@ Options:
 #### `sprigctl shard move`
 
 ```text
-Move one shard of a table group (<tenant> <group> <shard>), or a tenant without table groups whole (<tenant>), to another cluster, online
+Move a tenant whole (<tenant>) to another cluster, online
 
-Usage: sprigctl shard move [OPTIONS] --to <to> <tenant> [group] [shard]
+Usage: sprigctl shard move [OPTIONS] --to <to> <tenant>
 
 Arguments:
   <tenant>  The tenant
-  [group]   The table group id (a shard move)
-  [shard]   The shard id (a shard move)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -2263,103 +2222,6 @@ Options:
   -h, --help                       Print help
 ```
 
-### `sprigctl advisor`
-
-```text
-The sharding advisor
-
-Usage: sprigctl advisor [OPTIONS] <COMMAND>
-
-Commands:
-  run    Run the advisor now for a tenant without table groups
-  show   Show the newest advisor run, or one run
-  apply  Apply a run's design (a recommend or wait verdict)
-  help   Print this message or the help of the given subcommand(s)
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl advisor run`
-
-```text
-Run the advisor now for a tenant without table groups
-
-Usage: sprigctl advisor run [OPTIONS] <tenant>
-
-Arguments:
-  <tenant>  The tenant
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl advisor show`
-
-```text
-Show the newest advisor run, or one run
-
-Usage: sprigctl advisor show [OPTIONS] <tenant> [run]
-
-Arguments:
-  <tenant>  The tenant
-  [run]     The run id
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl advisor apply`
-
-```text
-Apply a run's design (a recommend or wait verdict)
-
-Usage: sprigctl advisor apply [OPTIONS] <tenant> <run>
-
-Arguments:
-  <tenant>  The tenant
-  <run>     The run id
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
 ### `sprigctl gateway`
 
 ```text
@@ -2368,10 +2230,11 @@ Gateways of the DC
 Usage: sprigctl gateway [OPTIONS] <COMMAND>
 
 Commands:
-  list   List the registered gateways
-  show   Show one gateway's record
-  drain  Drain a gateway: readiness off, listeners closed, work finished, exit
-  help   Print this message or the help of the given subcommand(s)
+  list             List the registered gateways
+  show             Show one gateway's record
+  drain            Drain a gateway: readiness off, listeners closed, work finished, exit
+  replace-replica  Replace a lost engine replica with a new node, on the gateway at --endpoint
+  help             Print this message or the help of the given subcommand(s)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -2450,6 +2313,432 @@ Options:
       --dry-run                    Show what would change
       --yes                        Don't ask for confirmation
   -h, --help                       Print help
+```
+
+#### `sprigctl gateway replace-replica`
+
+```text
+Replace a lost engine replica with a new node, on the gateway at --endpoint
+
+Usage: sprigctl gateway replace-replica [OPTIONS] --dead <dead> --new <new>
+
+Options:
+      --dead <dead>                Raft id of the lost node
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --new <new>                  Raft id of the new node (started with SPRIGDB_ENGINE_RAFT_JOIN=true)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --new-addr <new-addr>        The new node's Raft address, host:port
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --timeout <timeout>          Seconds to wait per unit [default: 120]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+### `sprigctl unit`
+
+```text
+Storage engine units held by the gateway at --endpoint
+
+Usage: sprigctl unit [OPTIONS] <COMMAND>
+
+Commands:
+  list         List the units this gateway holds, with their Raft state
+  read-copies  Set a tenant's extra read-only copies (placement.read_copies) through the controller at --endpoint
+  move         Move one replica of a tenant's unit to another node (controller at --endpoint)
+  home         Name a voter the home (preferred leader) of a tenant's unit (controller at --endpoint)
+  balance      Units and homes per node, moves pending, and the balancer's next pass (controller at --endpoint)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl unit list`
+
+```text
+List the units this gateway holds, with their Raft state
+
+Usage: sprigctl unit list [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --leading                    Only the units this gateway leads
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl unit read-copies`
+
+```text
+Set a tenant's extra read-only copies (placement.read_copies) through the controller at --endpoint
+
+Usage: sprigctl unit read-copies [OPTIONS] <tenant> <n>
+
+Arguments:
+  <tenant>  The tenant's name
+  <n>       How many non-voting copies each of its units keeps (0 to 16)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why, for the settings audit
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl unit move`
+
+```text
+Move one replica of a tenant's unit to another node (controller at --endpoint)
+
+Usage: sprigctl unit move [OPTIONS] --from <from> --to <to> <tenant>
+
+Arguments:
+  <tenant>  The tenant's id or name
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --from <from>                The voter that leaves (Raft id)
+      --to <to>                    The node that takes its place (Raft id)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --reason <reason>            Why, for the log
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl unit home`
+
+```text
+Name a voter the home (preferred leader) of a tenant's unit (controller at --endpoint)
+
+Usage: sprigctl unit home [OPTIONS] <tenant> <node>
+
+Arguments:
+  <tenant>  The tenant's id or name
+  <node>    A voter's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl unit balance`
+
+```text
+Units and homes per node, moves pending, and the balancer's next pass (controller at --endpoint)
+
+Usage: sprigctl unit balance [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+### `sprigctl node`
+
+```text
+Storage engine nodes: states, drains, removal, versions, rolling upgrades
+
+Usage: sprigctl node [OPTIONS] <COMMAND>
+
+Commands:
+  list      List the DC's engine nodes
+  show      Show one engine node
+  drain     Hand every unit the node leads to other voters; it keeps its replicas
+  undrain   Let the node lead units again
+  remove    Remove the node: its units are re-replicated on other nodes now
+  restore   Undo a removal (or a dead mark): the node takes units again
+  version   Show the cluster version and each node's
+  finalize  Raise the cluster version once every node runs it
+  rollout   Rolling upgrade: per node drain, restart hook, health gate, undrain; rollback on a failed gate
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node list`
+
+```text
+List the DC's engine nodes
+
+Usage: sprigctl node list [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node show`
+
+```text
+Show one engine node
+
+Usage: sprigctl node show [OPTIONS] <id>
+
+Arguments:
+  <id>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node drain`
+
+```text
+Hand every unit the node leads to other voters; it keeps its replicas
+
+Usage: sprigctl node drain [OPTIONS] <id>
+
+Arguments:
+  <id>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why, for the registry and the decision log [default: ""]
+      --deadline <deadline>        Seconds to wait until it leads nothing [default: 90]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node undrain`
+
+```text
+Let the node lead units again
+
+Usage: sprigctl node undrain [OPTIONS] <id>
+
+Arguments:
+  <id>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node remove`
+
+```text
+Remove the node: its units are re-replicated on other nodes now
+
+Usage: sprigctl node remove [OPTIONS] <id>
+
+Arguments:
+  <id>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why, for the registry and the decision log [default: ""]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node restore`
+
+```text
+Undo a removal (or a dead mark): the node takes units again
+
+Usage: sprigctl node restore [OPTIONS] <id>
+
+Arguments:
+  <id>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why, for the registry and the decision log [default: ""]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node version`
+
+```text
+Show the cluster version and each node's
+
+Usage: sprigctl node version [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node finalize`
+
+```text
+Raise the cluster version once every node runs it
+
+Usage: sprigctl node finalize [OPTIONS] <version>
+
+Arguments:
+  <version>
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl node rollout`
+
+```text
+Rolling upgrade: per node drain, restart hook, health gate, undrain; rollback on a failed gate
+
+Usage: sprigctl node rollout [OPTIONS] --to <to> --restart-cmd <restart-cmd>
+
+Options:
+      --endpoint <endpoint>
+          Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --to <to>
+          The version every upgraded node must report
+      --restart-cmd <restart-cmd>
+          Shell command that restarts a node on the new binary ({id}, {gateway}, {version} are replaced)
+      --token-file <token-file>
+          A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>
+          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --rollback-cmd <rollback-cmd>
+          Shell command that restarts a node on the old binary
+      --client-cert <client-cert>
+          For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --nodes <nodes>
+          Node ids in order, comma-separated (default: every node not removed, by id)
+      --client-key <client-key>
+          The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --health-timeout <health-timeout>
+          Seconds a restarted node has to pass its health gate [default: 180]
+      --dc <dc>
+          Data center to act in
+      --drain-timeout <drain-timeout>
+          [default: 90]
+      --finalize
+          Raise the cluster version when every node is upgraded
+  -o, --output <output>
+          Output format [default: table] [possible values: table, json, yaml]
+      --dry-run
+          Show what would change
+      --yes
+          Don't ask for confirmation
+  -h, --help
+          Print help
 ```
 
 ### `sprigctl check`
@@ -2617,11 +2906,11 @@ Options:
 ```text
 List logic modules
 
-Usage: sprigctl logic list [OPTIONS] --catalog <catalog>
+Usage: sprigctl logic list [OPTIONS] --tenant <tenant>
 
 Options:
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -2638,14 +2927,14 @@ Options:
 ```text
 Show a module's versions and placement
 
-Usage: sprigctl logic show [OPTIONS] --catalog <catalog> <name>
+Usage: sprigctl logic show [OPTIONS] --tenant <tenant> <name>
 
 Arguments:
   <name>
 
 Options:
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -2662,7 +2951,7 @@ Options:
 ```text
 What triggers and schedules did (logic_log), oldest first
 
-Usage: sprigctl logic logs [OPTIONS] --catalog <catalog> [name]
+Usage: sprigctl logic logs [OPTIONS] --tenant <tenant> [name]
 
 Arguments:
   [name]  A module's name (default: every module)
@@ -2673,7 +2962,7 @@ Options:
   -f, --follow                     Keep printing new lines
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
+      --tenant <tenant>            The tenant
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
@@ -2741,7 +3030,7 @@ Options:
 ```text
 List dead letters, oldest first
 
-Usage: sprigctl logic dead-letters list [OPTIONS] --catalog <catalog>
+Usage: sprigctl logic dead-letters list [OPTIONS] --tenant <tenant>
 
 Options:
       --binding <binding>
@@ -2750,8 +3039,8 @@ Options:
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --limit <limit>              [default: 100]
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --tenant <tenant>            The tenant
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
   -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
@@ -2765,7 +3054,7 @@ Options:
 ```text
 Replay dead letters with the active version, in order
 
-Usage: sprigctl logic dead-letters replay [OPTIONS] --catalog <catalog> [ids]...
+Usage: sprigctl logic dead-letters replay [OPTIONS] --tenant <tenant> [ids]...
 
 Arguments:
   [ids]...  Dead letter ids
@@ -2776,7 +3065,7 @@ Options:
       --binding <binding>
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
+      --tenant <tenant>            The tenant
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
@@ -2791,7 +3080,7 @@ Options:
 ```text
 Discard dead letters
 
-Usage: sprigctl logic dead-letters discard [OPTIONS] --catalog <catalog> [ids]...
+Usage: sprigctl logic dead-letters discard [OPTIONS] --tenant <tenant> [ids]...
 
 Arguments:
   [ids]...  Dead letter ids
@@ -2802,7 +3091,7 @@ Options:
       --binding <binding>
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
+      --tenant <tenant>            The tenant
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
@@ -3175,6 +3464,262 @@ Arguments:
   <dtid>  The transaction's dtid (32 hex digits, as `txn list` prints it)
 
 Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+### `sprigctl catalog`
+
+```text
+Tenant catalogs' schema migrations
+
+Usage: sprigctl catalog [OPTIONS] <COMMAND>
+
+Commands:
+  contracts  Contract migrations: who holds them back, and running them early
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl catalog contracts`
+
+```text
+Contract migrations: who holds them back, and running them early
+
+Usage: sprigctl catalog contracts [OPTIONS] [COMMAND]
+
+Commands:
+  show  The registered readers and each catalog module's contract ceiling
+  run   Run the contract migrations the readers allow now, before catalog.contract_delay_days is over (recorded with the reason)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+##### `sprigctl catalog contracts show`
+
+```text
+The registered readers and each catalog module's contract ceiling
+
+Usage: sprigctl catalog contracts show [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+##### `sprigctl catalog contracts run`
+
+```text
+Run the contract migrations the readers allow now, before catalog.contract_delay_days is over (recorded with the reason)
+
+Usage: sprigctl catalog contracts run [OPTIONS] --reason <reason> --operator <operator>
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why the delay is cut short (recorded)
+      --operator <operator>        Who decided, such as op:alice (recorded)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --tenant <tenant>            Only this tenant's catalog
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+### `sprigctl ca`
+
+```text
+The internal CA: node certificates for the links between nodes
+
+Usage: sprigctl ca [OPTIONS] <COMMAND>
+
+Commands:
+  init       Make the root CA and this DC's issuing CA where they are missing
+  show       The CAs, every node's certificate and revocations
+  renew      Issue a node a new certificate now
+  revoke     Revoke a node's certificates: every node closes its connections, and it gets no new one
+  readmit    Let a revoked node have certificates again (issues one now)
+  dev-certs  Offline: a development CA and certificates for the given nodes
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl ca init`
+
+```text
+Make the root CA and this DC's issuing CA where they are missing
+
+Usage: sprigctl ca init [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl ca show`
+
+```text
+The CAs, every node's certificate and revocations
+
+Usage: sprigctl ca show [OPTIONS]
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl ca renew`
+
+```text
+Issue a node a new certificate now
+
+Usage: sprigctl ca renew [OPTIONS] <node>
+
+Arguments:
+  <node>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl ca revoke`
+
+```text
+Revoke a node's certificates: every node closes its connections, and it gets no new one
+
+Usage: sprigctl ca revoke [OPTIONS] <node>
+
+Arguments:
+  <node>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --reason <reason>            Why (recorded)
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl ca readmit`
+
+```text
+Let a revoked node have certificates again (issues one now)
+
+Usage: sprigctl ca readmit [OPTIONS] <node>
+
+Arguments:
+  <node>  The node's Raft id
+
+Options:
+      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
+      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
+      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
+      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
+      --dc <dc>                    Data center to act in
+  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
+      --dry-run                    Show what would change
+      --yes                        Don't ask for confirmation
+  -h, --help                       Print help
+```
+
+#### `sprigctl ca dev-certs`
+
+```text
+Offline: a development CA and certificates for the given nodes
+
+Usage: sprigctl ca dev-certs [OPTIONS] <dir> <nodes>...
+
+Arguments:
+  <dir>       Where to write them
+  <nodes>...  Node ids
+
+Options:
+      --days <days>                Validity of the node certificates [default: 30]
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
@@ -4163,10 +4708,9 @@ Graphs
 Usage: sprigctl graph [OPTIONS] <COMMAND>
 
 Commands:
-  list       A tenant's graphs
-  show       One graph: labels, types, indexes, shards and row counts
-  partition  How a graph is partitioned, and the share of relationships crossing shards
-  help       Print this message or the help of the given subcommand(s)
+  list  A tenant's graphs
+  show  One graph: labels, types and indexes
+  help  Print this message or the help of the given subcommand(s)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -4207,33 +4751,9 @@ Options:
 #### `sprigctl graph show`
 
 ```text
-One graph: labels, types, indexes, shards and row counts
+One graph: labels, types and indexes
 
 Usage: sprigctl graph show [OPTIONS] <tenant> <graph>
-
-Arguments:
-  <tenant>  The tenant
-  <graph>   The graph, as database.graph
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl graph partition`
-
-```text
-How a graph is partitioned, and the share of relationships crossing shards
-
-Usage: sprigctl graph partition [OPTIONS] <tenant> <graph>
 
 Arguments:
   <tenant>  The tenant

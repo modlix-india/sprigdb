@@ -492,6 +492,9 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
     if n > 0 {
         // Its full-text indexes' files (built on every replica as entries
         // apply) go too; nothing reopens them.
+        if let Some(m) = crate::engine::vector::manager() {
+            m.forget_tenant(tenant);
+        }
         match crate::engine::fulltext::manager() {
             Some(m) => m.forget_tenant(tenant),
             // Not started yet (the sweep at start): only the files.

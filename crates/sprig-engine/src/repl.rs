@@ -47,6 +47,13 @@ pub trait ReplicatedLog: Consensus {
     /// The lowest index of `unit` the log still holds.
     fn first_index(&self, unit: UnitId) -> Option<u64>;
 
+    /// Payload bytes appended to the units' logs held here since the log
+    /// opened, a running total (the checkpointer trims by bytes written).
+    /// 0 by default.
+    fn bytes_appended(&self) -> u64 {
+        0
+    }
+
     /// Every unit held here, with its applied index.
     fn applied(&self) -> Vec<(UnitId, u64)>;
 

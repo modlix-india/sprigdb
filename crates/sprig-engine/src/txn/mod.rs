@@ -65,6 +65,7 @@ use sprig_common::Result;
 pub use durable::DurableTicket;
 pub use hlc::Ts;
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
+pub(crate) use shared::cross::prepared_write_keys;
 pub use shared::cross::{CrossFault, CrossFaults, CrossStage};
 pub use shared::{TxnShared, TxnStats};
 pub use transaction::{

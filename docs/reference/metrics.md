@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-504 metrics in 57 groups.
+506 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -287,6 +287,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_docs_load_seconds` | histogram | - | sprig-controller, sprig-gateway | Time to load the docs pack: on a gateway, to read it into memory (verify its SHA-256, index its chunks); on a controller with MariaDB clusters, to load it into one cluster's `__sprig_docs`. Unit: seconds. |
 | `sprig_docs_pack_info` | gauge | `sha`, `version` | sprig-controller, sprig-gateway | The docs pack this process verified and serves (a gateway) or loads (a controller with MariaDB clusters); `version` is its release, `sha` its SHA-256. Always 1. Unit: 0 or 1. |
+| `sprig_docs_pack_refused_total` | counter | - | sprig-gateway | Docs packs this gateway refused because their SHA-256 isn't the one compiled into its binary (`docs/pack.sha256` at build time; `docs.pack_mismatch`). Unit: count. |
+| `sprig_docs_pack_verified` | gauge | - | sprig-gateway | 1 when the docs pack this gateway serves is the one compiled into its binary; 0 when it serves another (`docs.pack_mismatch = serve`, or a debug build) or its binary has no pack hash compiled in. Unit: 0 or 1. |
 | `sprig_docs_search_degraded_total` | counter | - | sprig-gateway | Docs searches answered by keywords only because the gateway's embedding model couldn't be loaded or run (`docs.model_dir`). Unit: count. |
 | `sprig_docs_search_seconds` | histogram | `mode` | sprig-gateway | Duration of docs searches on this gateway; `mode` is `hybrid` (full-text and embedding), `keyword` (full-text only) or `sql` (a statement on the `sprig_docs` database). Unit: seconds. |
 | `sprig_docs_search_total` | counter | `result` | sprig-gateway | Docs searches and `sprig_docs` statements; `result` is `ok`, `empty`, `invalid`, `refused` (a write), `unavailable` (no docs pack, or SQL over `sprig_docs` on an engine node) or `error`. Unit: count. |

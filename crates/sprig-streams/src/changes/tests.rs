@@ -362,3 +362,113 @@ fn an_entry_of_event_notes_alone_is_recorded_at_the_units_last_timestamp() {
     assert_eq!(all[1].cts, c1);
     assert!(all[1].last);
 }
+
+/// SE623: a unit's files are kept under `retention_bytes`, oldest
+/// segments first, whatever their age. On OCI a 12 GB bulk load left a
+/// 24 GB change log per node (168 hours of retention, no size limit), and
+/// every unit snapshot carried it.
+#[test]
+fn byte_retention_bounds_a_units_files() {
+    let d = TempDir::new("chg-retain-bytes");
+    let e = engine(d.path());
+    let log = ChangeLog::open(
+        &e,
+        d.path().join("changes"),
+        ChangeConfig {
+            retention_bytes: 6 * 1024,
+            ..cfg()
+        },
+    )
+    .unwrap();
+    let start = log.head(unit()).0;
+    for i in 0..60u32 {
+        commit(&e, &[(i, Some(&[1u8; 200][..]))]);
+    }
+    let held = |log: &ChangeLog| -> u64 {
+        let st = log.inner.existing(unit()).unwrap();
+        let s = lock(&st);
+        s.segs.iter().map(|g| g.len).sum()
+    };
+    assert!(held(&log) > 12 * 1024, "the test needs more than the limit");
+    log.maintain().unwrap();
+    // The limit, plus at most the newest segment's roll-over overshoot.
+    assert!(held(&log) <= 6 * 1024 + 2048 + 1024, "held {}", held(&log));
+    let refused = log.reader(unit(), start, None).unwrap_err();
+    assert!(is_history_lost(&refused), "{refused}");
+    let newest = log.head(unit()).0;
+    let mut r = log.reader(unit(), newest, None).unwrap();
+    commit(&e, &[(99, Some(b"new"))]);
+    let p = r.read(1 << 20).unwrap();
+    assert_eq!(p.changes.len(), 1);
+}
+
+/// A writer that blocks on its first write until released.
+struct Gate {
+    entered: Option<std::sync::mpsc::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl io::Write for Gate {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if let Some(tx) = self.entered.take() {
+            let _ = tx.send(());
+            let _ = self.release.recv();
+        }
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// SE624: exporting a unit's change log for a snapshot doesn't hold the
+/// unit's apply step while it copies. Before, the export held the unit's
+/// lock for the whole copy, so the apply observer (on the Raft driver)
+/// waited: on OCI a 24 GB copy stalled the leader for 12.9 minutes and
+/// cost it the leadership.
+#[test]
+fn a_snapshot_export_does_not_hold_the_units_apply() {
+    use sprig_engine::snapshot::UnitSnapshotPart;
+    let d = TempDir::new("chg-snap-lock");
+    let e = engine(d.path());
+    let log = ChangeLog::open(&e, d.path().join("changes"), cfg()).unwrap();
+    for i in 0..10u32 {
+        commit(&e, &[(i, Some(&[3u8; 150][..]))]);
+    }
+    let part = SnapshotPart(Arc::downgrade(&log.inner));
+    let (tx_in, rx_in) = std::sync::mpsc::channel();
+    let (tx_go, rx_go) = std::sync::mpsc::channel();
+    let at = e.last_applied_of(UnitId(unit()));
+    let exporter = std::thread::spawn(move || {
+        let mut g = Gate {
+            entered: Some(tx_in),
+            release: rx_go,
+        };
+        part.export(UnitId(unit()), at, &mut g)
+    });
+    rx_in.recv().unwrap();
+    // The export is stuck in its writer: a commit's apply still goes on.
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
+    let e2 = e.clone();
+    let writer = std::thread::spawn(move || {
+        commit(&e2, &[(77, Some(b"during"))]);
+        let _ = tx_done.send(());
+    });
+    let committed = rx_done.recv_timeout(Duration::from_secs(5)).is_ok();
+    // The change log's own view, read on a thread of its own: before the
+    // fix, reading it waited for the export's lock too.
+    let (tx_head, rx_head) = std::sync::mpsc::channel();
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        let _ = tx_head.send(log2.head(unit()).0.index);
+    });
+    let head = rx_head.recv_timeout(Duration::from_secs(2)).ok();
+    tx_go.send(()).unwrap();
+    exporter.join().unwrap().unwrap();
+    writer.join().unwrap();
+    assert!(
+        committed && head.is_some_and(|h| h > at),
+        "the unit's apply waited for the snapshot export (commit done: {committed}, head: {head:?})"
+    );
+}

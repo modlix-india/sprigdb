@@ -72,10 +72,55 @@ pub(crate) fn encode(def: &TableDef, sp: &Space, row: &[Datum]) -> Result<Bytes>
 /// The row doesn't decode.
 pub(crate) fn decode(def: &TableDef, sp: &Space, key: &[u8], raw: &Bytes) -> Result<Vec<Datum>> {
     let mut row = sp.layout.decode(raw)?;
+    if !def.generated_cols.is_empty() && !sp.layout.older.is_empty() {
+        fill_generated(def, sp, raw, &mut row)?;
+    }
     if def.hidden {
         row.push(hidden_of(key)?);
     }
     Ok(row)
+}
+
+/// The generated columns added to the table (`ALTER TABLE ... ADD ...
+/// VIRTUAL`, which copies no row) after the column list the stored row
+/// was written under: worked out from the row's other values, in
+/// definition order, as a write would have stored them. A value that can't
+/// be stored in its column reads as `NULL`.
+fn fill_generated(def: &TableDef, sp: &Space, raw: &Bytes, row: &mut [Datum]) -> Result<()> {
+    use super::assign::{self, Env, Store};
+    let lacking = sp.layout.lacks(raw, &def.generated_cols)?;
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let env = Env {
+        strict: false,
+        ..Env::STRICT
+    };
+    let args = super::expr::Args {
+        params: &[],
+        env,
+        now: std::sync::OnceLock::new(),
+        conds: super::expr::Conds::default(),
+    };
+    let mut conds = Vec::new();
+    for ci in lacking {
+        let (Some(c), true) = (def.columns.get(ci), ci < row.len()) else {
+            continue;
+        };
+        let Some(g) = &c.generated else { continue };
+        let v = super::expr::eval(&g.expr, row, &args).and_then(|v| {
+            let mut cx = Store {
+                env,
+                db: b"",
+                table: &def.name,
+                row: 1,
+                conds: &mut conds,
+            };
+            assign::store(&mut cx, c, v)
+        });
+        row[ci] = v.unwrap_or(Datum::Null);
+    }
+    Ok(())
 }
 
 /// [`decode`] into a reused vector.

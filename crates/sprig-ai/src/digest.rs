@@ -8,7 +8,8 @@
 //!   facts (deterministic, statistics only):
 //!     schema changes in the period (object, verb; never the statement text)
 //!     data volume per table (approximate rows, bytes) against the previous
-//!       digest's, when the gatherer can read sizes (not yet for engine tables)
+//!       digest's (on the engine: the planner statistics' rows and the
+//!       store's byte estimates, from a node holding the tenant's unit)
 //!     the slowest statements (normalized text, calls, mean and max time, errors)
 //!     the tenant's workload numbers (statements, errors, mean time) against
 //!       the period before; notable movements by fixed thresholds
@@ -150,6 +151,32 @@ pub struct Volume {
     /// Bytes at the previous digest.
     #[serde(default)]
     pub bytes_before: Option<u64>,
+    /// Where `rows` comes from (the engine's labels: `stats`, `count`,
+    /// `at_least`, `unknown`, ...); empty for a count read elsewhere. An
+    /// `unknown` row count is 0 meaning not known; an `at_least` one is a
+    /// lower bound. Neither is compared with another digest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rows_from: String,
+}
+
+impl Volume {
+    /// Whether `rows` is an estimate of the count (not a lower bound, not
+    /// unknown), so it can be compared with another digest's.
+    #[must_use]
+    pub fn rows_comparable(&self) -> bool {
+        !matches!(self.rows_from.as_str(), "unknown" | "at_least")
+    }
+
+    /// The rows in words: `about 1200 rows`, `at least 1000 rows`, `rows
+    /// unknown`.
+    #[must_use]
+    pub fn rows_text(&self) -> String {
+        match self.rows_from.as_str() {
+            "unknown" => "rows unknown".to_owned(),
+            "at_least" => format!("at least {} rows", self.rows),
+            _ => format!("about {} rows", self.rows),
+        }
+    }
 }
 
 /// One statement fingerprint's numbers in the period.
@@ -327,11 +354,13 @@ impl Facts {
     }
 
     /// Fills each table's `rows_before` and `bytes_before` from the
-    /// previous digest's volumes.
+    /// previous digest's volumes. Rows are compared only when both counts
+    /// are estimates ([`Volume::rows_comparable`]): never from or to an
+    /// unknown count or a lower bound.
     pub fn compare_volumes(&mut self, before: &[Volume]) {
         for v in &mut self.volumes {
             if let Some(b) = before.iter().find(|b| b.db == v.db && b.table == v.table) {
-                v.rows_before = Some(b.rows);
+                v.rows_before = (v.rows_comparable() && b.rows_comparable()).then_some(b.rows);
                 v.bytes_before = Some(b.bytes);
             }
         }
@@ -358,10 +387,11 @@ impl Facts {
             .volumes
             .iter()
             .filter(|v| {
-                let rows = v.rows_before.is_some_and(|b| {
-                    let d = v.rows.abs_diff(b);
-                    d >= 10_000 && pct(b as f64, v.rows as f64).is_some_and(|p| p.abs() >= 20.0)
-                });
+                let rows = v.rows_comparable()
+                    && v.rows_before.is_some_and(|b| {
+                        let d = v.rows.abs_diff(b);
+                        d >= 10_000 && pct(b as f64, v.rows as f64).is_some_and(|p| p.abs() >= 20.0)
+                    });
                 let size = v.bytes_before.is_some_and(|b| {
                     let d = v.bytes.abs_diff(b);
                     d >= 64_000_000
@@ -410,13 +440,23 @@ impl Facts {
             }
         }
         for v in self.volume_moves() {
-            let b = v.rows_before.unwrap_or(0);
+            // Rows with their change only when both counts are estimates.
+            let rows = match v.rows_before {
+                Some(b) if v.rows_comparable() => format!(
+                    "about {} rows ({})",
+                    v.rows,
+                    pct(b as f64, v.rows as f64).map_or_else(|| "new".to_owned(), signed)
+                ),
+                None if v.bytes_before.is_none() && v.rows_comparable() => {
+                    format!("about {} rows (new)", v.rows)
+                }
+                _ => v.rows_text(),
+            };
             out.push(format!(
-                "{}.{}: about {} rows ({}), {} ({}).",
+                "{}.{}: {}, {} ({}).",
                 v.db,
                 v.table,
-                v.rows,
-                pct(b as f64, v.rows as f64).map_or_else(|| "new".to_owned(), signed),
+                rows,
                 bytes(v.bytes),
                 pct(v.bytes_before.unwrap_or(0) as f64, v.bytes as f64)
                     .map_or_else(|| "new".to_owned(), signed),
@@ -490,13 +530,31 @@ impl Facts {
             }
         }
         let _ = writeln!(o, "\n**Data volume.**");
-        let rows: u64 = self.volumes.iter().map(|v| v.rows).sum();
+        // Unknown counts add nothing, and with them or a lower bound the
+        // total is a lower bound too.
+        let rows: u64 = self
+            .volumes
+            .iter()
+            .filter(|v| v.rows_from != "unknown")
+            .map(|v| v.rows)
+            .sum();
+        let unknown = self
+            .volumes
+            .iter()
+            .filter(|v| v.rows_from == "unknown")
+            .count();
+        let bound = self.volumes.iter().any(|v| !v.rows_comparable());
         let size: u64 = self.volumes.iter().map(|v| v.bytes).sum();
+        let total = match (bound, unknown) {
+            (false, _) => format!("about {rows} rows"),
+            (true, 0) => format!("at least {rows} rows"),
+            (true, n) => format!("at least {rows} rows ({n} tables' rows unknown)"),
+        };
         let _ = writeln!(
             o,
-            "{} tables, about {} rows, {}.",
+            "{} tables, {}, {}.",
             self.volumes.len(),
-            rows,
+            total,
             bytes(size)
         );
         let mut big: Vec<&Volume> = self.volumes.iter().collect();
@@ -504,10 +562,10 @@ impl Facts {
         for v in big.into_iter().take(5) {
             let _ = writeln!(
                 o,
-                "- {}.{}: about {} rows, {}",
+                "- {}.{}: {}, {}",
                 v.db,
                 v.table,
-                v.rows,
+                v.rows_text(),
                 bytes(v.bytes)
             );
         }

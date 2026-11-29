@@ -555,6 +555,11 @@ fn func_name(u: &str) -> &str {
         "CURRENT_USER" => "current_user",
         "POW" | "POWER" => "pow",
         "CEIL" | "CEILING" => "ceiling",
+        "VEC_FROMTEXT" => "VEC_FromText",
+        "VEC_TOTEXT" => "VEC_ToText",
+        "VEC_DISTANCE" => "VEC_DISTANCE",
+        "VEC_DISTANCE_COSINE" => "VEC_DISTANCE_COSINE",
+        "VEC_DISTANCE_EUCLIDEAN" => "VEC_DISTANCE_EUCLIDEAN",
         _ => leak_lower(u),
     }
 }

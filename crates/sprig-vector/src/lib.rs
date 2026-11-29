@@ -18,6 +18,7 @@
 //!   MongoDB's semantics, re-queries, scores; automatic graphs.
 //! - [`brute`]: exact distances in Rust, the reference of the tests and of
 //!   recall validation.
+//! - [`hnsw`]: the HNSW graph the engine keeps per unit and vector index.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -28,6 +29,7 @@
 )]
 
 pub mod brute;
+pub mod hnsw;
 pub mod index;
 pub mod items;
 pub mod plan;

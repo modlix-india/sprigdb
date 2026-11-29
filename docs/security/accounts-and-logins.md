@@ -231,6 +231,8 @@ Users who log in over HTTP, in Studio or with `POST /v1/auth/login`, can add a T
 
 When `auth.mfa_required` covers a user who has no factor yet, the password login returns an enrolment ticket instead of a session, and confirming the factor with that ticket also signs the user in.
 
+With `admins`, whether a user is an administrator comes from their grants. When the grants can't be read at login (a busy server, a lost leader), the login is refused with 39301 `ER_SPRIG_AUTH_UNAVAILABLE` rather than let through without a factor; retry. Impersonation, which checks the same grants, is refused the same way.
+
 ### Logging in with a factor
 
 `POST /v1/auth/login` with the password returns `{challenge, methods, expires_in}` and no tokens. Complete it with `POST /v1/auth/mfa` and `{"challenge": "...", "code": "123456"}`, using a current TOTP code or a recovery code. A TOTP code is 6 digits, valid for 30 seconds with one step of clock drift either way, and works only once. A recovery code works once and is then deleted.

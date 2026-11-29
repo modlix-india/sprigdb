@@ -7,7 +7,30 @@ sidebar:
 
 # Deploy on Kubernetes
 
-The Helm chart in `charts/sprigdb/` installs one SprigDB data centre into one Kubernetes cluster: etcd, the controllers, gateways, workers and the SprigDB operator. The operator creates MariaDB clusters for you through [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator), registers them with the controller, and fails them over. Install the chart once per data centre, each in its own Kubernetes cluster.
+The Helm chart in `charts/sprigdb/` installs one SprigDB data centre into one Kubernetes cluster. Install it once per data centre, each in its own Kubernetes cluster.
+
+The chart's default install is SprigDB's earlier MariaDB-based layout: etcd, the controllers, a gateway Deployment, workers, and the SprigDB operator, which creates MariaDB clusters through [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator). Storage-engine nodes are a separate part of the chart, off by default: see [Storage-engine nodes](#storage-engine-nodes). The rest of this page, from [Before you install](#before-you-install) on, describes the default install.
+
+## Storage-engine nodes
+
+With `node.enabled: true` the chart adds a StatefulSet, `sprigdb-node`, of storage-engine nodes. Each pod is one `sprigdb gateway` with its data on a local volume; its Raft id is its ordinal plus one, and it finds its peers by their stable pod names in the headless Service `sprigdb-node-pods`. Each tenant's unit is placed on three nodes in distinct failure domains (`SPRIGDB_ENGINE_PLACEMENT=on`).
+
+| Value | Default | Meaning |
+|---|---|---|
+| `node.enabled` | `false` | Install the engine nodes |
+| `node.replicas` | `5` | Nodes |
+| `node.raftPort` | `7404` | The Raft port |
+| `node.engineMb` | `4096` | The engine's memory per node, in MiB |
+| `node.failureDomain` | empty | The failure domain every pod reports; empty, each node is its own (rely on the chart's zone anti-affinity, or install one release per zone) |
+| `node.storage` | `{size: 1Ti, storageClassName: local-nvme}` | Each node's volume |
+| `node.resources` | `{requests: {cpu: "8", memory: 64Gi}}` | Each node's resources |
+| `node.terminationGracePeriodSeconds` | `120` | Long enough for a stopping node to hand the units it leads to other voters and drain its sessions |
+| `node.service` | `{type: LoadBalancer}` | The client Service |
+| `node.raftTlsSecret` | `sprigdb-node-raft-tls` | With `tls.enabled`: the secret with `ca.pem`, `node.pem` and `node-key.pem` for Raft's mutual TLS; each node's certificate names it `node-<raft id>` |
+
+Pods are spread over hosts (required) and zones (preferred). The StatefulSet's update strategy is `OnDelete`, so whoever drives an upgrade replaces pods one at a time, for example with `sprigctl node rollout`. A stopping pod hands the units it leads to other voters on `SIGTERM`. A pod gone longer than `replication.dead_node_minutes` has its units copied to the other nodes.
+
+The engine nodes aren't covered by the chart's smoke test yet (see [What has been tested on a cluster](#what-has-been-tested-on-a-cluster)).
 
 ## Before you install
 

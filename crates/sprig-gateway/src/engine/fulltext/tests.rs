@@ -165,6 +165,87 @@ fn by_id(mut v: Vec<(i64, f32)>) -> Vec<(i64, f32)> {
     v
 }
 
+/// A page of the best rows (`top_hits`, for `ORDER BY MATCH ... DESC LIMIT
+/// n`) is the first `n` rows of the whole answer, in its order, equal
+/// scores included (many rows score the same here), and `score` answers
+/// for them from the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_of_the_best_rows_is_the_start_of_the_whole_answer() {
+    let dir = TempDir::new();
+    let def = def();
+    let eng = open(&dir.0);
+    let m = Manager::open(&eng, false).unwrap_or_else(|e| panic!("{e}"));
+    let sp = Space::plain(TENANT, 40, Vec::new(), false, &def);
+    let words = [
+        "red",
+        "red apple",
+        "apple",
+        "red red",
+        "green apple",
+        "red apple pie",
+    ];
+    let rows: Vec<(i64, String)> = (1..=300)
+        .map(|i| {
+            (
+                i,
+                words[usize::try_from(i).unwrap_or(0) % words.len()].to_owned(),
+            )
+        })
+        .collect();
+    let refs: Vec<(i64, &str, &str)> = rows.iter().map(|(i, b)| (*i, "note", b.as_str())).collect();
+    put(&eng, &def, &sp, &refs).await;
+    m.sync_table(TENANT, &def, &sp)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let spec = FtSpec {
+        schema: "db".into(),
+        table: "docs".into(),
+        columns: vec!["body".into(), "title".into()],
+        mode: FtMode::Natural,
+    };
+    let stmt = || {
+        StmtSearch::new(
+            &m,
+            vec![StmtTable {
+                schema: "db".into(),
+                name: "docs".into(),
+                tenant: TENANT,
+                def: Arc::clone(&def),
+                sp: sp.clone(),
+            }],
+        )
+        .unwrap_or_else(|| panic!("no search"))
+    };
+    for q in ["red apple", "note", "apple pie", "note red"] {
+        let all = stmt()
+            .hits(&spec, q.as_bytes())
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .unwrap_or_else(|| panic!("no hits"))
+            .1;
+        for n in [1usize, 7, 50, 299, 400] {
+            let s = stmt();
+            let page = s
+                .top_hits(&spec, q.as_bytes(), n)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .unwrap_or_else(|| panic!("no hits"))
+                .1;
+            let want: Vec<_> = all.iter().take(n).cloned().collect();
+            assert_eq!(page, want, "{q} LIMIT {n}");
+            let full = stmt();
+            for k in &page {
+                // The same score, bit for bit.
+                let paged = s
+                    .score(&spec, q.as_bytes(), k)
+                    .unwrap_or_else(|e| panic!("{e:?}"));
+                let whole = full
+                    .score(&spec, q.as_bytes(), k)
+                    .unwrap_or_else(|e| panic!("{e:?}"));
+                assert_eq!(paged.to_bits(), whole.to_bits(), "{q}: {k:?}");
+            }
+        }
+    }
+    m.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)] // one scenario: build, follow, restart, drop
 async fn builds_follows_and_recovers() {

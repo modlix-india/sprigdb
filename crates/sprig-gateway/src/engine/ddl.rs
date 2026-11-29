@@ -422,6 +422,7 @@ impl Convert<'_> {
                 conds: &mut self.conds,
             };
             match (c0.ty, c1.ty) {
+                _ if c1.vector.is_some() => assign::check_source(&mut cx, c1, from.as_deref())?,
                 (_, ColType::Fbt(_)) => assign::check_source(&mut cx, c1, from.as_deref())?,
                 (ColType::Fbt(f), to) => {
                     if let Some(to) = assign::type_name(to) {
@@ -453,6 +454,17 @@ impl Convert<'_> {
                     format!("Data truncated for column '{}' at row {n}", c1.name),
                 )
             });
+        }
+        // A vector of other dimensions: padded with zeros or cut (1265).
+        if let (Some(_), Some(n1), Datum::Bytes(b)) = (c0.vector, c1.vector, v) {
+            let mut cx = Store {
+                env: self.sess.env,
+                db: self.sess.db.as_bytes(),
+                table: &self.d1.name,
+                row: usize::try_from(n).unwrap_or(usize::MAX),
+                conds: &mut self.conds,
+            };
+            return assign::resize_vector(&mut cx, c1, b, n1);
         }
         let utf8 = meta::Results {
             cs: Some(meta::ResultsCs { id: 224, mbmax: 4 }),
@@ -961,7 +973,24 @@ impl Engine {
             }
         }
         let rekey = alter::rekeys(d0, &rec.current, d1, &plan);
-        let copy = plan.convert || rekey || sp0.first_format;
+        // A `FULLTEXT` or vector key over a generated column that rows of
+        // an older column list lack (added `VIRTUAL`, worked out when
+        // read): those keys' indexes read the stored rows themselves, so
+        // the rows are copied with the value stored.
+        let mut indexed_apart = d1
+            .fulltext
+            .iter()
+            .flat_map(|k| k.cols.iter().copied())
+            .chain(d1.vectors.iter().map(|v| v.col));
+        let materialize = indexed_apart.any(|ci| {
+            d1.columns.get(ci).is_some_and(|c| c.generated.is_some())
+                && plan.ver.cols.get(ci).is_some_and(|vc| {
+                    std::iter::once(&rec.current)
+                        .chain(&rec.older)
+                        .any(|v| !v.cols.iter().any(|o| o.id == vc.id))
+                })
+        });
+        let copy = plan.convert || rekey || sp0.first_format || materialize;
         if copy && plan.ver.version == rec.current.version {
             plan.ver.version = rec.current.version.saturating_add(1);
         }

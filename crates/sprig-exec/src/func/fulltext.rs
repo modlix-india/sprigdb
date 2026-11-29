@@ -117,6 +117,23 @@ pub trait FullText: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// The search failed.
     fn hits(&self, spec: &FtSpec, query: &[u8]) -> Result<Option<(String, Vec<Vec<Value>>)>>;
+
+    /// The first `n` rows of [`Self::hits`], in its order, for `ORDER BY
+    /// MATCH ... DESC LIMIT n` when nothing else can leave a row out; a
+    /// host may skip the work for the others. [`Self::score`] answers for
+    /// these rows without searching again. The default gives every hit.
+    ///
+    /// # Errors
+    /// The search failed.
+    fn top_hits(
+        &self,
+        spec: &FtSpec,
+        query: &[u8],
+        n: usize,
+    ) -> Result<Option<(String, Vec<Vec<Value>>)>> {
+        let _ = n;
+        self.hits(spec, query)
+    }
 }
 
 /// The spec of a call's first argument.

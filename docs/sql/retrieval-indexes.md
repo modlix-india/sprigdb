@@ -79,7 +79,7 @@ Rules:
 
 - **Privileges:** `INDEX` on the table.
 - The table needs a primary key: hits are returned with it, and searches check each hit's row through it. A key with a `FLOAT` or `DOUBLE` column is refused (39997), because an approximate number can't name its row exactly.
-- The statement returns at once. The index starts in state `building`: the node that leads the tenant's data cuts and embeds the existing rows, at most `ai.embedding.backfill_rows_per_s` rows a second (500 by default), and follows new changes meanwhile. Searches during the build find the rows indexed so far. `SHOW RETRIEVAL INDEXES` shows the progress.
+- The statement returns at once. The index starts in state `building`: the node that leads the tenant's data cuts and embeds the existing rows, at most `ai.embedding.backfill_rows_per_s` rows a second (500 by default), and follows new changes meanwhile. The bundled model is usually the real limit: about 0.15 CPU-seconds a chunk, so a few tens of chunks a second on an 8-core node (see [How fast, in practice](../data-models/vectors.md#how-the-column-is-filled)). Searches during the build find the rows indexed so far. `SHOW RETRIEVAL INDEXES` shows the progress.
 - The index is kept up to date as the user who created it, so `CREATE RETRIEVAL INDEX` needs a login of a tenant user.
 - A row keeps at most `ai.retrieval.max_chunks_per_row` chunks (64); the rest of a longer text isn't indexed. Each chunk is embedded with its title, cut to the model's 512 tokens.
 
@@ -90,7 +90,7 @@ The node that leads the tenant's data follows the table's changes in its change 
 - **Inserts and updates** are indexed within a second or two. An update that doesn't change the text, the title, a filter column or the key costs nothing: the row's hash still matches its chunks.
 - **Deletes** remove the row's chunks. A deleted row never shows up in a search even before that, because every hit is checked against the table.
 - **Exactly once.** How far the changes have been read is recorded only after the chunks are written, and each changed row is read again as it is now. A change read twice, after a restart or a change of leader, changes nothing.
-- **Storage.** The chunks live in a hidden table beside the source table, in the same database. It is never listed and can't be named in a statement. Its full-text index is kept as rows commit. Its vectors are searched exactly, by a scan, which takes a few milliseconds per thousand chunks. An index with more than `ai.retrieval.max_scan_chunks` chunks (50,000) answers from its full-text list alone and says so with warning 39827; an approximate vector index for large tables is planned.
+- **Storage.** The chunks live in a hidden table beside the source table, in the same database. It is never listed and can't be named in a statement. Its full-text index is kept as rows commit. Its vectors are searched exactly, by a scan, which takes about 10 milliseconds per thousand chunks (measured, 8 Arm cores). An index with more than `ai.retrieval.max_scan_chunks` chunks (50,000) answers from its full-text list alone and says so with warning 39827; an approximate vector index for large tables is planned. Raising the setting keeps the vector list for larger indexes at that cost per search.
 - **History.** When the change log no longer holds the place where the index stopped reading (it was down longer than the log keeps changes), the index is filled again from the start, in state `rebuilding`.
 
 | State | Meaning |

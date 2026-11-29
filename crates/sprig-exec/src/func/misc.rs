@@ -674,6 +674,9 @@ pub struct SessionInfo {
     /// The full-text indexes `MATCH ... AGAINST` searches; `None` where
     /// none are served.
     pub fulltext: Option<std::sync::Arc<dyn super::fulltext::FullText>>,
+    /// The vector indexes the planner's vector path searches; `None`
+    /// where none are served.
+    pub vectors: Option<std::sync::Arc<dyn super::vecsearch::VectorIndexes>>,
 }
 
 /// The session's own values: `DATABASE()`, `USER()`, ... (none takes an

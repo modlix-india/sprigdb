@@ -11,7 +11,9 @@ SprigDB runs your code next to your data: functions and procedures written in KI
 
 ## How code runs
 
-When you declare a function or procedure, SprigDB compiles it, records a new **version** in the database's logic catalog, and deploys it into every shard of the database. Callers always reach it through one wrapper routine under its name, whichever protocol they use.
+When you declare a function or procedure, SprigDB checks it, records a new **version** in the database's logic catalog, and makes it active. Callers always reach it under its name, whichever protocol they use.
+
+**On SprigDB's storage engine every version runs in the engine tier.** Every database of a tenant is stored on the engine, so `SPRIG_TIER = 'auto'` places every version there, `SPRIG_TIER = 'mariadb'` fails with 39868, and `EXPLAIN FUNCTION` shows `engine` in its `Tier` column. The MariaDB tier, and the compiled-code details on this page, apply to databases of SprigDB's earlier MariaDB-based layout; their examples show that layout's output.
 
 Each version runs in one of two **tiers**:
 
@@ -45,11 +47,13 @@ g
 36
 ```
 
-```sql test
+```sql
 EXPLAIN FUNCTION gross_total;
 ```
 
-```text output
+In the earlier MariaDB layout:
+
+```text
 Version	State	Tier	Placement
 1	active (live)	mariadb	tier mariadb, route any shard, cost 1
 ```
@@ -91,11 +95,13 @@ r	z
 2	NULL
 ```
 
-```sql test
+```sql
 EXPLAIN FUNCTION safe_ratio;
 ```
 
-```text output
+In the earlier MariaDB layout:
+
+```text
 Version	State	Tier	Placement
 1	active (live)	mariadb	tier mariadb, route any shard, cost 0
 ```
@@ -157,11 +163,11 @@ The clauses may come in any order before `AS`.
 | `name` | | 1 to 64 characters. Unqualified: the current database |
 | `(params)` | none | `IN` parameters only; `OUT` and `INOUT` fail with 39861 (return values instead). A KIRun definition's own parameters take precedence; JavaScript and Lua code takes its parameters from here |
 | `RETURNS type` | | A function's SQL return type, such as `DOUBLE` or `DECIMAL(12,2)` |
-| `LANGUAGE` | | `kirun` (a KIRun JSON definition), `javascript` or `js`, `lua`. `LANGUAGE sql`, or no `LANGUAGE`, is an ordinary MariaDB stored routine and runs as MariaDB DDL |
+| `LANGUAGE` | | `kirun` (a KIRun JSON definition), `javascript` or `js`, `lua`. `LANGUAGE sql`, or no `LANGUAGE`, is an ordinary SQL stored routine |
 | `SQL SECURITY` | `INVOKER` | `DEFINER` runs with the definer's privileges |
 | `DETERMINISTIC` | not | Marks the function deterministic |
 | `EXPOSE (…)` | `(sql)` | The protocols that may call it: SQL, REST (`http`), gRPC, MongoDB, Redis |
-| `SPRIG_TIER` | `'auto'` | `'mariadb'` requires the MariaDB tier and fails with 39868 if the code can't compile to SQL; `'engine'` always uses the engine tier |
+| `SPRIG_TIER` | `'auto'` | `'mariadb'` requires the MariaDB tier and fails with 39868 if the code can't compile to SQL, or on a database stored on the engine; `'engine'` always uses the engine tier |
 | `SPRIG_ROLLOUT` | 100 | Stage the new version for this percentage of callers; see [Staged rollouts](#staged-rollouts) |
 | `SPRIG_ROLLOUT_BY` | `'user'` | Pick callers by account, by tenant, or by the value of one argument (`'key:customer'`); only with `SPRIG_ROLLOUT` |
 | `COMMENT` | | Accepted and not stored |
@@ -169,7 +175,7 @@ The clauses may come in any order before `AS`.
 
 `DEFINER = …` isn't accepted here (39861): code always gets your account as its definer.
 
-**Privileges:** `CREATE ROUTINE` on the database. The routines are created with your account as definer, and MariaDB checks your right to create them.
+**Privileges:** `CREATE ROUTINE` on the database. The code gets your account as its definer.
 
 ### JavaScript
 
@@ -238,11 +244,13 @@ g	z
 12	0
 ```
 
-```sql test
+```sql
 EXPLAIN FUNCTION gross_or_zero;
 ```
 
-```text output
+In the earlier MariaDB layout:
+
+```text
 Version	State	Tier	Placement
 1	active (live)	mariadb	tier mariadb, route any shard, cost 1
 ```
@@ -276,7 +284,7 @@ CREATE OR REPLACE FUNCTION quote_k LANGUAGE kirun EXPOSE (sql, http, grpc)
 
 ### SQL
 
-`LANGUAGE sql` (or no `LANGUAGE`) creates an ordinary MariaDB stored function or procedure, under MariaDB's rules. A stored body that writes a MongoDB-style collection fails with 39602.
+`LANGUAGE sql` (or no `LANGUAGE`) creates an ordinary SQL stored function or procedure, under each port's rules, run on SprigDB's own bytecode for stored programs. A stored body that writes a MongoDB-style collection fails with 39602.
 
 ## Calling functions and procedures
 
@@ -340,7 +348,7 @@ JavaScript code can read the row in any of these forms:
 
 Lua code gets one argument, `ctx`, written as a body alone or as `return function (ctx) … end`: `ctx.row` is the row after the write, `ctx.old` the row before it (`sprig.null` for an insert), and `ctx.trigger.after`, `.before` and `.op` are there too. A `NULL` column is `sprig.null`, so comparing it or doing arithmetic on it without a test fails the write with 39865, as Lua would. `sprig.reject(message)` or `error(message)` refuses the write.
 
-When the body is one expression whose only failure is a `reject` with a constant message, and it uses no `old_` or `op` parameter, SprigDB enforces it as a MariaDB `CHECK` constraint. Otherwise it installs `BEFORE INSERT` and `BEFORE UPDATE` triggers. In Lua, a body like `if q ~= sprig.null and q <= 0 then sprig.reject('…') end` becomes a `CHECK`; without the test for `sprig.null`, a path can fail with Lua's error, so it becomes triggers. Validations always run with the definer's rights (`SQL SECURITY INVOKER` fails with 39861), and must compile to the MariaDB tier, in any of the three languages: one that can't is refused with 39862, with the reasons.
+On the storage engine, a validation runs in the write path: a statement that changes rows of the table runs row by row, and each row's validations run after its `BEFORE` triggers, before the change. (In the earlier MariaDB layout it became a `CHECK` constraint or `BEFORE` triggers, and had to compile to the MariaDB tier.) Validations always run with the definer's rights (`SQL SECURITY INVOKER` fails with 39861).
 
 **Privileges:** `TRIGGER` on the table.
 
@@ -378,8 +386,6 @@ $$ //
 DELIMITER ;
 ```
 
-Because it reads `old`, this validation becomes `BEFORE INSERT` and `BEFORE UPDATE` triggers rather than a `CHECK` constraint; the deploy notes say which.
-
 A Lua rule on the note:
 
 ```sql test
@@ -396,13 +402,13 @@ INSERT INTO orders VALUES (102, 7, 1, 'a note that is far too long to keep here'
 
 ### Changing columns under compiled code
 
-Validations and after-commit triggers in the MariaDB tier are compiled against the table's columns. `ALTER TABLE ... MODIFY`, `CHANGE`, `RENAME COLUMN`, `DROP COLUMN` or `ALTER COLUMN ... TYPE` compiles each of them again against the columns the statement would leave:
+In the earlier MariaDB layout, validations and after-commit triggers in the MariaDB tier are compiled against the table's columns. `ALTER TABLE ... MODIFY`, `CHANGE`, `RENAME COLUMN`, `DROP COLUMN` or `ALTER COLUMN ... TYPE` compiles each of them again against the columns the statement would leave:
 
 - If each still reads the same columns with compatible types, the statement runs. Examples: a column it doesn't read, `INT` to `BIGINT`, `VARCHAR(16)` to `VARCHAR(64)`, `DOUBLE` to `DECIMAL`.
 - If a column it reads only changes type, the statement runs as well. Each such validation or trigger is compiled for the new type and deployed as a new version, on behalf of its owner, who stays its `DEFINER`. The statement returns a note per module.
 - If a column it reads is renamed or dropped, or gets a type the compiler can't handle, the statement is refused with 39481 `ER_SPRIG_DDL_UNSUPPORTED`. The message names the validation or trigger and why, for example `would no longer compile`. To make such a change, drop the validation or trigger, change the table, and create it again.
 
-```sql test
+```sql
 CREATE TABLE order_lines (id INT PRIMARY KEY, qty INT, memo VARCHAR(16));
 CREATE VALIDATION qty_ok ON order_lines FOR INSERT, UPDATE LANGUAGE javascript
   AS 'if (row.qty <= 0) sprig.reject("qty must be positive");';
@@ -412,17 +418,17 @@ ALTER TABLE order_lines MODIFY memo VARCHAR(64);  -- a column it doesn't read
 
 A type change of a column the validation reads redeploys it:
 
-```sql test
+```sql
 ALTER TABLE order_lines MODIFY qty DOUBLE;
 SHOW WARNINGS;
 ```
 
-```text output
+```text
 Level	Code	Message
 Note	1105	validation qty_ok was recompiled for the new column types and deployed as a new version (the columns it reads would change under it: qty (i64 becomes f64))
 ```
 
-```sql test-error
+```sql
 ALTER TABLE order_lines RENAME COLUMN qty TO quantity;  -- 39481: it would no longer compile
 ```
 
@@ -441,15 +447,15 @@ CREATE [OR REPLACE] TRIGGER [db_name.]name
 event: INSERT | UPDATE [OF (column [, column] ...)] | DELETE
 ```
 
-An after-commit trigger runs once for each committed row change, outside the writing transaction. It reads the tenant's change feed, so it never slows the write and never sees rolled-back rows. `UPDATE OF (columns)` fires only when one of those columns changed. The code reads the row as a validation does, in KIRun, JavaScript or Lua; for a `DELETE`, `row` (Lua: `ctx.row`) is the deleted row.
+An after-commit trigger runs once for each committed row change, outside the writing transaction. It reads the table's changes from the node's change log, so it never slows the write and never sees rolled-back rows. It fires for changes committed after it was created. `UPDATE OF (columns)` fires only when one of those columns changed. The code reads the row as a validation does, in KIRun, JavaScript or Lua; for a `DELETE`, `row` (Lua: `ctx.row`) is the deleted row.
 
 Delivery:
 
-- Changes to the same row run in order; different rows run in parallel, in `logic.trigger_lanes` lanes per shard (default 8).
-- Each change runs exactly once: a marker commits with the trigger's own writes, so a retried change does nothing twice.
+- Changes to the same row run in order.
+- Each change's writes happen exactly once: the trigger's position commits with its own writes, so a retried change does nothing twice. Effects outside the database are at least once; `ctx.trigger.eventKey` is a key to make them idempotent.
 - A failure is retried with backoff from `logic.trigger_retry_initial_ms` (1 s) to `logic.trigger_retry_max_ms` (5 min). After `logic.trigger_max_attempts` failures (default 10), the change goes to the dead letters and the lane moves on.
 
-Triggers always run with the definer's rights. An after-commit trigger must compile to the MariaDB tier, in any of the three languages; one that can't is refused with 39862. A new version can be staged by row key; see [Staged rollouts](#staged-rollouts). A `CREATE TRIGGER` without `AFTER COMMIT`, `ON STREAM` or `ON QUEUE` is an ordinary MariaDB trigger.
+Triggers always run with the definer's rights, in the engine tier. A new version can be staged by row key; see [Staged rollouts](#staged-rollouts). A `CREATE TRIGGER` without `AFTER COMMIT`, `ON STREAM` or `ON QUEUE` is an ordinary SQL trigger.
 
 **Privileges:** `TRIGGER` and `SELECT` on the table. The code receives the changed rows as its definer, so it needs the right to read them.
 
@@ -500,7 +506,7 @@ CREATE [OR REPLACE] TRIGGER [db_name.]name
 | `ON STREAM s FAN IN` | `s` is an inherited stream definition; the trigger reads every member tenant's instance below your tenant. Needs `SPRIG_FAN_IN` |
 | `ON QUEUE q` | As one more competing consumer of the queue: each message is acknowledged in the same transaction as the code's writes |
 
-Stream and queue triggers run as the definer. JavaScript and Lua triggers compile to the MariaDB tier when the code stays in the compilable subset, including `JSON.parse` and `cjson.decode` of the record or message, and the deploy's note says `tier mariadb`. A record or message whose JSON the compiled code can't read as the language would runs in the engine tier instead, alone and in the same transaction, so the result is the same. KIRun triggers, instances of inherited triggers, and code that reads `ctx.user`, `ctx.tenant`, `ctx.database` or `ctx.trigger` run in the engine tier; [Logic](../data-models/logic.md#compiled-triggers) lists the rest. `WITH (SPRIG_TIER = 'engine')` keeps a trigger in the engine tier, and `SPRIG_TIER = 'mariadb'` refuses one that can't compile (39868).
+Stream and queue triggers run as the definer, in the engine tier on the storage engine. In the earlier MariaDB layout, JavaScript and Lua triggers compile to the MariaDB tier when the code stays in the compilable subset, including `JSON.parse` and `cjson.decode` of the record or message, and the deploy's note says `tier mariadb`. A record or message whose JSON the compiled code can't read as the language would runs in the engine tier instead, alone and in the same transaction, so the result is the same. KIRun triggers, instances of inherited triggers, and code that reads `ctx.user`, `ctx.tenant`, `ctx.database` or `ctx.trigger` run in the engine tier; [Logic](../data-models/logic.md#compiled-triggers) lists the rest. `WITH (SPRIG_TIER = 'engine')` keeps a trigger in the engine tier, and `SPRIG_TIER = 'mariadb'` refuses one that can't compile (39868).
 
 JavaScript and Lua code gets one argument, `ctx` (also a global):
 
@@ -773,7 +779,7 @@ DROP {FUNCTION | PROCEDURE | VALIDATION | TRIGGER | SCHEDULE} [IF EXISTS] [db_na
     [RESTRICT | CASCADE]
 ```
 
-Removes the module and every version's routines and MariaDB triggers on every shard. A validation's `CHECK` constraint or triggers go with it; a trigger or schedule stops. A `FUNCTION`, `PROCEDURE` or `TRIGGER` that isn't a logic module is dropped as ordinary MariaDB DDL; a missing `VALIDATION` or `SCHEDULE` fails with 39860 (a note with `IF EXISTS`).
+Removes the module and its versions; a validation, trigger or schedule stops. A `FUNCTION`, `PROCEDURE` or `TRIGGER` that isn't a logic module is dropped as an ordinary SQL routine or trigger; a missing `VALIDATION` or `SCHEDULE` fails with 39860 (a note with `IF EXISTS`).
 
 A function or procedure may have dependents:
 
@@ -828,7 +834,7 @@ Reading logs and dead letters needs `ALTER ROUTINE`, `CREATE ROUTINE` or `ALL` o
 | Code | Name | When |
 |---|---|---|
 | 1142, 1044, 1370 | | Missing `CREATE ROUTINE`, `TRIGGER`, `ALTER ROUTINE` or `EXECUTE` |
-| 39602 | | A MariaDB stored body that writes a collection |
+| 39602 | | An SQL stored body that writes a collection |
 | 39789 | `ER_SPRIG_FUNCTION_NOT_EXPOSED` | A call over a protocol the function's `EXPOSE` doesn't name |
 | 39860 | `ER_SPRIG_LOGIC_NOT_FOUND` | Unknown function, version or binding; a call of dropped code |
 | 39861 | `ER_SPRIG_LOGIC_SYNTAX` | The declaration or the body doesn't parse, or a clause isn't allowed for the kind |
@@ -838,7 +844,7 @@ Reading logs and dead letters needs `ALTER ROUTINE`, `CREATE ROUTINE` or `ALL` o
 | 39865 | `ER_SPRIG_LOGIC_USER_ERROR` | The code threw, or a `SELECT f()` got an `error` event |
 | 39866 | `ER_SPRIG_LOGIC_RUNTIME_ERROR` | A type error, overflow, division by zero, or `sqlOne` that found several rows |
 | 39867 | `ER_SPRIG_LOGIC_OUTBOUND_DENIED` | `fetch` to a host outside `logic.outbound_allowlist`, or to an internal address |
-| 39868 | `ER_SPRIG_LOGIC_TIER_UNAVAILABLE` | `SPRIG_TIER = 'mariadb'` for code that can't compile to SQL |
+| 39868 | `ER_SPRIG_LOGIC_TIER_UNAVAILABLE` | `SPRIG_TIER = 'mariadb'` for code that can't compile to SQL, or on a database stored on the engine |
 | 39869 | `ER_SPRIG_LOGIC_VERSION_CONFLICT` | Another deploy of the module ran at the same time |
 | 39870 | `ER_SPRIG_LOGIC_ROLLOUT_BLOCKED` | A version that can't be staged (other parameters, language or rights; a key that isn't a whole-number or text parameter; a trigger's candidate on another stream, queue or table, or with other events or `UPDATE OF` columns), or a candidate already rolled back automatically |
 | 39871 | `ER_SPRIG_LOGIC_ENGINE_BUSY` | The engine's queue is full; retry |

@@ -7,9 +7,27 @@ sidebar:
 
 # Sharding and move problems
 
-This page covers shard moves, splits and merges that are stuck or slow, the short write pause at the end of a move, statements SprigDB refuses to run across shards, and transactions that span clusters. For how sharding works, see [Shards and table groups](../concepts/shards-and-table-groups.md).
+This page covers table splits and merges on SprigDB's storage engine first. The rest of the page is about the mover of SprigDB's earlier MariaDB-based layout: moves between clusters, write pauses at their cutover, statements refused across shards and transactions across clusters. Tenants on the storage engine don't use the mover.
 
-## What a move does
+## Splits and merges on the storage engine
+
+An operator starts a split or merge with `sprigctl shard split` or `shard merge`, against the gateway that leads the tenant's unit; see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table).
+
+```sh
+sprigctl --endpoint https://node1.example.com:8443 shard list 42   # jobs and each table's shard map
+```
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| 39471 `ER_SPRIG_SPLIT_NOT_ALLOWED` | The object isn't a table, the table is split already (split one of its shards), or the two shards aren't neighbours of one table | Read the message; pick the right object or shards |
+| 39470 `ER_SPRIG_SHARD_BUSY` when starting | Another split or merge holds that shard | Wait for it to end (`shard list`) |
+| 39110 `ER_SPRIG_SHARD_MOVED` from the split command | The node at `--endpoint` doesn't lead every source shard | Run it against the tenant's home gateway |
+| Writes fail with 39110 for a moment | They met the cut-over, which retires the old range in one commit | Retry; drivers' retry on SQLSTATE 40001 or a reconnect covers it |
+| A split takes long | The copy runs in small slices, paced so the leader keeps answering | Wait; a new leader carries on a job its predecessor started |
+
+`sprig_shard_jobs_total` counts jobs and `sprig_shard_cutover_seconds` times the cut-overs.
+
+## What a move does (MariaDB layout)
 
 Every move, split and merge is a **job** that a worker runs. A job copies rows to the target while it applies the source's binlog, verifies the copy, then cuts over: for a moment it holds new writes, applies the last changes, switches the shard map and releases the writes. Until the cutover commits, the source stays authoritative and the job can be cancelled with nothing lost.
 
@@ -33,7 +51,7 @@ A job passes through these states:
 | `paused` | Stopped by an operator or a guardrail | See the job's last error |
 | `rolling_back`, `rolled_back` | Cancelled or failed before the commit; undone | Nothing; the source stayed authoritative |
 
-## A move is stuck or slow
+## A move is stuck or slow (MariaDB layout)
 
 ### Confirm what it waits for
 
@@ -68,7 +86,7 @@ In Studio's operator mode, the **Moves** and **Jobs** pages show the same, with 
 | Error `ER_SPRIG_MOVE_UNSUPPORTED` (39137) | The source logs statements instead of rows, a table has no primary key, or DDL ran during the cutover | Set `binlog_format = ROW`, add primary keys, avoid DDL during moves |
 | Error `ER_SPRIG_BINLOG_UNSUPPORTED` (39114) | The replication account's plugin, TLS, binlog checksum or encryption isn't readable | `sprigctl cluster probe <id> --full` shows the fix |
 | Error `ER_SPRIG_MOVE_TARGET_INCOMPATIBLE` (39111) | The target already has a schema of that name, or lacks a capability | Drop the leftover schema, or choose another target |
-| `paused` after cutover attempts | `mover.max_cutover_attempts` (5) cutovers aborted | See [Write pauses at cutover](#write-pauses-at-cutover) |
+| `paused` after cutover attempts | `mover.max_cutover_attempts` (5) cutovers aborted | See [Write pauses at cutover](#write-pauses-at-cutover-mariadb-layout) |
 | `rolling_back` or `rolled_back` with `gave up after 200 failures` | A step failed 200 times in a row before the cutover, for example because the target cluster was unreachable. Failed steps are retried with a backoff of up to 2 seconds; after the cutover has committed, the job keeps retrying instead | Restore the target cluster, then start the move again |
 
 To give up on a move before its cutover commits:
@@ -108,7 +126,7 @@ Two related errors:
 
 The catalog reconciler compares each database's tables with the database's own schema (`sprig_catalog_reconcile_findings_total{finding}`). Tables the advisor moved into a table group live on the group's shards instead, so they are left out of that comparison and never reported as `object_missing`. Their shards aren't compared with the catalog yet. An `object_missing` finding therefore names a table that isn't in any table group.
 
-## Write pauses at cutover
+## Write pauses at cutover (MariaDB layout)
 
 **Symptom.** During a move, statements on the moving shard stall for up to about two seconds; a few fail with 1205 (lock wait timeout) or 1213 (deadlock).
 
@@ -141,7 +159,7 @@ For a move of a tenant to another data centre, the whole tenant pauses, within `
 - If cutovers keep aborting, look for long transactions or a heavy write burst on the shard. Start the move with `--manual`, and run `sprigctl job cutover <job-id>` at a quiet time.
 - For a shorter pause, lower `mover.cutover_max_hold_ms`. Cutovers then abort more often under load.
 
-## Statements that can't be distributed
+## Statements that can't be distributed (MariaDB layout)
 
 **Symptom.**
 
@@ -174,7 +192,7 @@ ERROR 39420 (HY000): Statement not distributable (window_function): a window fun
 | `found_rows` | `SQL_CALC_FOUND_ROWS` across shards | Run a separate `COUNT(*)` |
 | `auto_increment`, `insert_key` | An `INSERT` row without a usable key value | Supply the key as a literal of the key's type |
 | `lookup`, `foreign_key` | A write form that would leave a unique lookup index or a cross-group foreign key unchecked, such as `INSERT IGNORE` or a non-literal key | Use plain `INSERT` with literal values |
-| `cross_cluster` | A write, or a join with an unsharded table, needs shards on several clusters at once | See [cross-shard transactions](#cross-shard-transaction-errors) |
+| `cross_cluster` | A write, or a join with an unsharded table, needs shards on several clusters at once | See [cross-shard transactions](#cross-shard-transaction-errors-mariadb-layout) |
 | `schema_skew` | Shards answered with different columns during a schema change | Retry once the change finishes |
 | `routine` | A stored function or UDF in a statement across shards | Call it on one shard, or compute in the application |
 | `fulltext_relevance` | `MATCH ... AGAINST` relevance compared across shards | Use [search indexes](../data-models/search.md) |
@@ -184,7 +202,7 @@ ERROR 39420 (HY000): Statement not distributable (window_function): a window fun
 
 Some read shapes that can't run shard by shard are *gathered*: the gateway copies the rows it needs (up to `router.gather.max_rows`, 100,000) and runs the statement itself, or hands it to the analytic engine under `router.analytics.mode`. See [Sharding in SQL](../sql/sharding.md).
 
-## Cross-shard transaction errors
+## Cross-shard transaction errors (MariaDB layout)
 
 A transaction may touch shards on several clusters. SprigDB commits it locally when only one cluster wrote. When two or more wrote, it uses XA two-phase commit, with one cluster as the *last resource* that commits without preparing.
 

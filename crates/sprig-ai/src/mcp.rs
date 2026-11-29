@@ -370,10 +370,14 @@ async fn run(
             .and_then(Value::as_str)
             .filter(|d| !d.is_empty());
         let share_data = env.share_data(db);
-        let checked = match tokio::time::timeout(
-            TOOL_TIMEOUT,
-            env.host(share_data).check_proposal(&spec, args),
-        )
+        let host = env.host(share_data);
+        let checked = match tokio::time::timeout(TOOL_TIMEOUT, async {
+            let c = host.check_proposal(&spec, args).await?;
+            // Generated rows may hold existing keys of other databases
+            // (a foreign key's parent table): the host decides by them.
+            let shared = share_data && host.shares_data(&spec, args).await.unwrap_or(false);
+            Ok::<_, SprigError>((c, shared))
+        })
         .await
         {
             Ok(Ok(c)) => c,
@@ -393,6 +397,7 @@ async fn run(
             Ok(p) => p,
             Err(e) => return fail(&e.message, "error"),
         };
+        let (checked, share_data) = checked;
         p.checks = checked.checks;
         p.generated = checked.generated;
         crate::metrics::proposal(p.kind.as_str(), "shown");
@@ -438,9 +443,11 @@ async fn run(
     let share_data = env.share_data(db);
     let gate = EgressGate::new(EgressPolicy { role, share_data }, None).with_proposals(can_propose);
     let host = env.host(share_data);
-    match tokio::time::timeout(TOOL_TIMEOUT, host.call(&spec, args)).await {
-        Ok(Ok(out)) => {
-            let g = gate.tool_result(&spec, &out);
+    // The tool's `db` is only one of the databases a call may read: the
+    // host decides by all of them (its SQL's names, views, routines).
+    match tokio::time::timeout(TOOL_TIMEOUT, host.call_sharing(&spec, args)).await {
+        Ok(Ok((out, shared))) => {
+            let g = gate.tool_result_sharing(&spec, &out, shared);
             if g.reduced {
                 crate::metrics::egress_reduced(role);
             }

@@ -246,12 +246,12 @@ fn seed() -> u64 {
 }
 
 impl GatewayHost {
-    fn caps(&self, db: &str, max_rows: u64) -> Caps {
-        Caps {
+    async fn caps(&self, db: &str, max_rows: u64) -> Result<Caps> {
+        Ok(Caps {
             max_rows,
             max_bytes: 0,
-            timeout: Some(self.timeout(db)),
-        }
+            timeout: Some(self.timeout(db).await?),
+        })
     }
 
     async fn info_rows(&self, sql: String) -> Result<Vec<Map<String, Value>>> {
@@ -285,7 +285,11 @@ impl GatewayHost {
 
     /// `sensitive_columns`.
     #[allow(clippy::too_many_lines)] // columns, checks, samples, then the report
-    pub(super) async fn sensitive_columns(&self, input: &Value) -> Result<ToolOutput> {
+    pub(super) async fn sensitive_columns(
+        &self,
+        input: &Value,
+        shared: bool,
+    ) -> Result<ToolOutput> {
         let (db, table) = (s(input, "db"), s(input, "table"));
         let only = if table.is_empty() {
             String::new()
@@ -357,10 +361,12 @@ impl GatewayHost {
                 }
             })
             .collect();
-        // Values, only with sharing: pattern counts per column.
+        // Values, only with sharing: pattern counts per column, from the
+        // tables whose sources all share (a view may read another
+        // database).
         let mut samples: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         let mut sampled = None;
-        if self.share_data {
+        if shared {
             let mut by_table: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for c in columns.iter().filter(|c| sensitive::sample_worthy(c)) {
                 let e = by_table.entry(c.table.as_str()).or_default();
@@ -370,6 +376,9 @@ impl GatewayHost {
             }
             let mut n = 0;
             for (t, cs) in by_table.into_iter().take(sensitive::MAX_SAMPLED_TABLES) {
+                if !self.table_shares(db, t).await {
+                    continue;
+                }
                 let list = cs.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
                 let sql = format!(
                     "SELECT {list} FROM {}.{} LIMIT {}",
@@ -377,7 +386,7 @@ impl GatewayHost {
                     ident(t),
                     sensitive::SAMPLE_VALUES
                 );
-                let caps = self.caps(db, sensitive::SAMPLE_VALUES as u64);
+                let caps = self.caps(db, sensitive::SAMPLE_VALUES as u64).await?;
                 let Ok(r) = self.read_only(db, sql, caps).await else {
                     continue;
                 };
@@ -782,12 +791,12 @@ impl GatewayHost {
             GenTable::from_parts(db, table, &columns, &indexes, &fks, &checks)
                 .map_err(tool_error)?;
         for (i, f) in shapes.iter().enumerate() {
-            let caps = self.caps(db, testdata::MAX_PARENT_KEYS as u64);
+            let caps = self.caps(db, testdata::MAX_PARENT_KEYS as u64).await?;
             let r = self.read_only(db, f.keys_query(), caps).await?;
             t.foreign_keys[i].keys = result_set(&r).rows;
         }
         if let Some(q) = t.max_query() {
-            let r = self.read_only(db, q, self.caps(db, 1)).await?;
+            let r = self.read_only(db, q, self.caps(db, 1).await?).await?;
             let row = result_set(&r).rows.into_iter().next().unwrap_or_default();
             for (i, c) in t.unique_ints().iter().enumerate() {
                 let v = row.get(i).and_then(|v| {
@@ -801,10 +810,14 @@ impl GatewayHost {
             }
         }
         let g = testdata::generate(&t, n, &hints, seed(), days_today()).map_err(tool_error)?;
+        // The checks reach the model: with sharing off for what the table
+        // reads, a sequence's start (the largest existing value) isn't in
+        // them. The rows themselves go to the user only.
+        let shared = self.call_shares("generate_rows", input).await;
         let stmts = g.statements(db, table);
         let sql = format!("{};", stmts.join(";\n"));
         Ok(ProposalCheck {
-            checks: Some(g.summary(&t, stmts.len(), sql.len())),
+            checks: Some(g.summary_sharing(&t, stmts.len(), sql.len(), shared)),
             generated: Some(json!({
                 "db": db, "table": table, "rows": g.rows.len(),
                 "statements": stmts.len(), "sql": sql,

@@ -301,13 +301,9 @@ test.describe.serial('Studio round 3', () => {
     await page.getByRole('link', { name: 'Tenants and placement' }).click();
     await page.getByTestId('ops-tenants').getByRole('button', { name: 'acme', exact: true }).click();
     await expect(page.getByTestId('ops-placement')).toContainText('dc-a-c1');
-    // An action asks for the target's name, then a reason.
-    const answers = ['acme', 'e2e: checking the advisor from Studio'];
-    page.on('dialog', (d) => void d.accept(answers.shift() ?? ''));
-    await page.getByTestId('ops-tenants').getByRole('row').filter({ has: page.getByRole('button', { name: 'acme', exact: true }) }).getByRole('button', { name: 'Run the sharding advisor' }).click();
-    // The controller's own answer comes back: done, or (once the tenant has
-    // table groups) 39471, as sprigctl advisor run says.
-    await expect(page.getByTestId('ops-tenants').getByRole('status')).toHaveText(/Done\.|39471/);
+    // The sharding advisor is retired with the controller's route (EC-107):
+    // no button offers it.
+    await expect(page.getByTestId('ops-tenants').getByRole('button', { name: 'Run the sharding advisor' })).toHaveCount(0);
     await axe(page, 'ops-tenants');
     await shot(page, 'ops-tenants');
     await page.getByRole('link', { name: 'Data centers' }).click();

@@ -72,6 +72,11 @@ pub struct ShardSimConfig {
     pub faults: usize,
     /// Bytes per copied slice.
     pub chunk_bytes: usize,
+    /// Share of client transactions that write a second row in another
+    /// shard (a commit across units). 0 by default: a commit across
+    /// replicated units waits on the calling thread, which the simulator's
+    /// single thread can't afford (its waits run on real time).
+    pub two_rows: f64,
     /// Raft timings.
     pub raft: RaftConfig,
 }
@@ -85,6 +90,7 @@ impl Default for ShardSimConfig {
             workload: Duration::from_secs(30),
             faults: 6,
             chunk_bytes: 700,
+            two_rows: 0.0,
             raft: RaftConfig {
                 static_voters: vec![1, 2, 3],
                 ..RaftConfig::default()
@@ -575,61 +581,82 @@ impl ShardCluster {
             };
             n += 1;
             let value = format!("c{cid}n{n}");
+            // Sometimes a second row in the same transaction, in a shard this
+            // node also leads: a commit across units once the table is split
+            // (prepare records on the sources while they cut over).
+            let mut second: Option<(u64, u32)> = None;
+            if self.cfg.two_rows > 0.0 && rng.chance(self.cfg.two_rows) {
+                for _ in 0..8 {
+                    let id2 = rng.below(self.cfg.rows);
+                    let s2 = map.route(id2);
+                    if id2 != id && e.leader_epoch(unit_of(s2)) > 0 {
+                        second = Some((id2, s2));
+                        break;
+                    }
+                }
+            }
             let started = self.world.elapsed();
             let mut cts = 0u64;
             let res = async {
                 let mut t = e.begin(TxnOptions::default())?;
                 t.put(row_key(shard, OBJECT, id), value.as_bytes().to_vec())?;
+                if let Some((id2, s2)) = second {
+                    t.put(row_key(s2, OBJECT, id2), value.as_bytes().to_vec())?;
+                }
                 let c = t.commit()?;
                 cts = c.cts().0;
                 c.wait_async().await
             }
             .await;
-            lock(&self.rows).entry(id).or_default().hist.push(format!(
-                "{:.3}-{:.3} {value} shard {shard} cts {cts} {}",
-                started.as_secs_f64(),
-                self.world.elapsed().as_secs_f64(),
+            let ids: Vec<u64> = std::iter::once(id).chain(second.map(|x| x.0)).collect();
+            for id in &ids {
+                let id = *id;
+                lock(&self.rows).entry(id).or_default().hist.push(format!(
+                    "{:.3}-{:.3} {value} shard {shard} cts {cts} {}",
+                    started.as_secs_f64(),
+                    self.world.elapsed().as_secs_f64(),
+                    match &res {
+                        Ok(()) => "ok".to_owned(),
+                        Err(e) => format!("{:?} {}", e.code(), e.message),
+                    }
+                ));
                 match &res {
-                    Ok(()) => "ok".to_owned(),
-                    Err(e) => format!("{:?} {}", e.code(), e.message),
-                }
-            ));
-            match res {
-                Ok(()) => {
-                    lock(&self.stats).acked += 1;
-                    let mut rows = lock(&self.rows);
-                    let r = rows.entry(id).or_default();
-                    r.writes.push((
-                        value.clone(),
-                        started.as_secs_f64(),
-                        self.world.elapsed().as_secs_f64(),
-                        true,
-                    ));
-                    r.acked = Some(value);
-                    r.maybe.clear();
-                }
-                Err(err) => {
-                    lock(&self.stats).failed += 1;
-                    // A commit that got its timestamp and then failed may
-                    // still be applied: an unknown outcome (39441, which
-                    // the transaction layer can report as 1213 after a
-                    // leadership change).
-                    if err.code() == Some(SprigCode::CommitOutcomeUnknown)
-                        || (cts != 0 && err.code() != Some(SprigCode::ShardMoved))
-                    {
+                    Ok(()) => {
+                        lock(&self.stats).acked += 1;
                         let mut rows = lock(&self.rows);
                         let r = rows.entry(id).or_default();
-                        r.writes
-                            .push((value.clone(), started.as_secs_f64(), f64::MAX, false));
-                        r.maybe.push(value);
-                    } else if err.code() == Some(SprigCode::ShardMoved)
-                        && err.message.contains("was split")
-                        && let Some(st) = e.split_state(unit)
-                    {
-                        let next = map.apply(&st.spec);
-                        if next != map {
-                            lock(&self.stats).rerouted += 1;
-                            map = next;
+                        r.writes.push((
+                            value.clone(),
+                            started.as_secs_f64(),
+                            self.world.elapsed().as_secs_f64(),
+                            true,
+                        ));
+                        r.acked = Some(value.clone());
+                        r.maybe.clear();
+                    }
+                    Err(err) => {
+                        lock(&self.stats).failed += 1;
+                        // A commit that got its timestamp and then failed may
+                        // still be applied: an unknown outcome (39441, which
+                        // the transaction layer can report as 1213 after a
+                        // leadership change).
+                        if err.code() == Some(SprigCode::CommitOutcomeUnknown)
+                            || (cts != 0 && err.code() != Some(SprigCode::ShardMoved))
+                        {
+                            let mut rows = lock(&self.rows);
+                            let r = rows.entry(id).or_default();
+                            r.writes
+                                .push((value.clone(), started.as_secs_f64(), f64::MAX, false));
+                            r.maybe.push(value.clone());
+                        } else if err.code() == Some(SprigCode::ShardMoved)
+                            && err.message.contains("was split")
+                            && let Some(st) = e.split_state(unit)
+                        {
+                            let next = map.apply(&st.spec);
+                            if next != map {
+                                lock(&self.stats).rerouted += 1;
+                                map = next;
+                            }
                         }
                     }
                 }

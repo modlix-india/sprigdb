@@ -637,14 +637,18 @@ pub(crate) fn plan(
                 members: members_print(c1),
             });
             next = next.saturating_add(1);
-            if known.is_some() {
+            // A new `VIRTUAL` column is worked out from the row whenever a
+            // row of an older column list is read (`row::decode`), as the
+            // servers work such columns out: no row is copied.
+            let virtual_col = c1.generated.as_ref().is_some_and(|g| !g.stored);
+            if known.is_some() || virtual_col {
                 src.push(Src::Added);
             } else {
                 // Every row gets its own value: the rows are copied, on
-                // the servers too (which add a VIRTUAL column without).
+                // the servers too.
                 src.push(Src::Computed);
                 convert = true;
-                copies_type |= c1.generated.as_ref().is_none_or(|g| g.stored);
+                copies_type = true;
             }
             continue;
         };
@@ -668,8 +672,15 @@ pub(crate) fn plan(
             }
             _ => true,
         };
-        let readable =
-            (c1.nullable || !o.nullable) && members_ok && record::reads_as(&o.ty, &c1.ty);
+        // A `VECTOR(n)` column takes the old bytes as they are only from a
+        // `VECTOR(n)` column: anything else (another type, other
+        // dimensions, a definition the engine doesn't have) goes through
+        // the column's checks.
+        let vector_ok = c1.vector.is_none() || c0.is_some_and(|c0| c0.vector == c1.vector);
+        let readable = (c1.nullable || !o.nullable)
+            && members_ok
+            && vector_ok
+            && record::reads_as(&o.ty, &c1.ty);
         if o.ty != c1.ty || o.members != members_print(c1) {
             copies_type |= !c0.is_some_and(|c0| extends_in_place(c0, c1));
             changes_column = true;

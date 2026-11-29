@@ -3237,6 +3237,62 @@ pub mod search_seed_server {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TableSizesRequest {
+    #[prost(uint64, tag = "1")]
+    pub tenant: u64,
+    /// The tables' object ids (at most 10,000; repeats are answered once).
+    #[prost(uint32, repeated, tag = "2")]
+    pub objects: ::prost::alloc::vec::Vec<u32>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TableSize {
+    #[prost(uint32, tag = "1")]
+    pub object: u32,
+    /// Estimated rows (see rows_from).
+    #[prost(uint64, tag = "2")]
+    pub rows: u64,
+    /// Where `rows` comes from; every value is approximate: "stats" (the
+    /// planner statistics' count when taken), "stats+writes" (plus this
+    /// node's own row writes since; not given until writes are counted per
+    /// table at commit), "count" (a table too small for statistics, counted),
+    /// "at_least" (no statistics; `rows` is a lower bound), "unknown" (`rows`
+    /// 0 means not known, never empty: this copy can't read now, or the
+    /// request's budget was spent).
+    #[prost(string, tag = "3")]
+    pub rows_from: ::prost::alloc::string::String,
+    /// When the statistics were taken (ms since the epoch; 0: none).
+    #[prost(uint64, tag = "4")]
+    pub stats_at_ms: u64,
+    /// Approximate bytes of the rows, and of the indexes and other entries,
+    /// as stored (compressed, old versions not collected yet included).
+    #[prost(uint64, tag = "5")]
+    pub data_bytes: u64,
+    #[prost(uint64, tag = "6")]
+    pub index_bytes: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TableSizesReply {
+    /// 0 on success, else the SprigDB error code (39110: no replica here).
+    #[prost(uint32, tag = "1")]
+    pub error_code: u32,
+    #[prost(string, tag = "2")]
+    pub error_message: ::prost::alloc::string::String,
+    /// The answering node's Raft id (0: a one-node engine) and whether it
+    /// leads the tenant's unit.
+    #[prost(uint64, tag = "3")]
+    pub node: u64,
+    #[prost(bool, tag = "4")]
+    pub leader: bool,
+    /// One per distinct id asked, in the order asked, except object 0 and the
+    /// unversioned objects (queues, Redis); a table with no key here is 0 rows
+    /// ("count") and 0 bytes.
+    #[prost(message, repeated, tag = "5")]
+    pub tables: ::prost::alloc::vec::Vec<TableSize>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CatalogOp {
     #[prost(oneof = "catalog_op::Op", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub op: ::core::option::Option<catalog_op::Op>,
@@ -3414,6 +3470,34 @@ pub mod catalog_peer_client {
                 .insert(GrpcMethod::new("sprig.internal.v1.CatalogPeer", "Txn"));
             self.inner.streaming(req, path, codec).await
         }
+        /// Approximate sizes of one tenant's tables, read-only: counts and bytes
+        /// from this node's copy of the tenant's unit (any replica answers, a
+        /// follower too; one holding no replica answers 39110). Never a key or a
+        /// value of the tables.
+        pub async fn table_sizes(
+            &mut self,
+            request: impl tonic::IntoRequest<super::TableSizesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::TableSizesReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.CatalogPeer/TableSizes",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.CatalogPeer", "TableSizes"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -3442,6 +3526,14 @@ pub mod catalog_peer_server {
             &self,
             request: tonic::Request<tonic::Streaming<super::CatalogOp>>,
         ) -> std::result::Result<tonic::Response<Self::TxnStream>, tonic::Status>;
+        /// Approximate sizes of one tenant's tables, read-only: counts and bytes
+        /// from this node's copy of the tenant's unit (any replica answers, a
+        /// follower too; one holding no replica answers 39110). Never a key or a
+        /// value of the tables.
+        async fn table_sizes(
+            &self,
+            request: tonic::Request<super::TableSizesRequest>,
+        ) -> std::result::Result<tonic::Response<super::TableSizesReply>, tonic::Status>;
     }
     #[derive(Debug)]
     pub struct CatalogPeerServer<T> {
@@ -3560,6 +3652,51 @@ pub mod catalog_peer_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.CatalogPeer/TableSizes" => {
+                    #[allow(non_camel_case_types)]
+                    struct TableSizesSvc<T: CatalogPeer>(pub Arc<T>);
+                    impl<
+                        T: CatalogPeer,
+                    > tonic::server::UnaryService<super::TableSizesRequest>
+                    for TableSizesSvc<T> {
+                        type Response = super::TableSizesReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::TableSizesRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as CatalogPeer>::table_sizes(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = TableSizesSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

@@ -7,9 +7,44 @@ sidebar:
 
 # Failover problems
 
-This page covers failovers that didn't happen, failovers you didn't expect, the fencing errors clients see around a failover, and former writers that need rebuilding. For how failover works, see [Failover](../operate/failover.md).
+This page covers failover problems on SprigDB's storage engine first: units with no leader, units short of copies, and sessions that keep moving. The rest of the page is about the cluster and data-centre failover of SprigDB's earlier MariaDB-based layout. For how failover works, see [Failover](../operate/failover.md).
 
-## How failover decides
+## On the storage engine
+
+Each tenant's data is a Raft group of three or more voters. A new leader is elected within seconds of the old one stopping, and writes need a majority of the voters.
+
+### A unit has no leader
+
+**Symptom.** Statements of a tenant hang and then fail, `sprig_node_units_leaderless` is above 0, and `SprigUnitLeaderless` fires.
+
+**Cause.** Elections take one to five seconds. Minutes without a leader mean the unit lost a majority of its voters (two of three), or the nodes can't reach each other.
+
+**Confirm and fix.**
+
+```sh
+sprigctl --endpoint https://node1.example.com:8443 unit list   # the units on this node, their voters and Raft state
+sprigctl node list                                                 # dead, draining or removed nodes
+```
+
+Bring the lost voters back, or fix the network between the nodes (the Raft port, and mutual TLS: a node whose certificate was revoked with `sprigctl ca revoke` is refused by the others).
+
+### A unit is short of copies
+
+**Symptom.** `sprig_node_units_under_replicated` is above 0 and `SprigUnitUnderReplicated` fires.
+
+**Cause.** A voter is on a dead or removed node, and the unit's leader hasn't been able to make a new copy.
+
+**Fix.** The leader replaces the lost copy on an active node in another failure domain by itself (`sprig_node_rereplications_total` counts it). If no node is usable, add a node, or bring the old one back with `sprigctl node restore <id>`.
+
+### Sessions keep moving
+
+**Symptom.** Clients often get 39502 `ER_SPRIG_SESSION_MOVED`, and `sprig_node_sessions_moved_total` keeps rising.
+
+**Cause.** The tenant's leadership moves between nodes: a node that keeps restarting, a balancer moving homes (`sprigctl unit balance` shows pending moves), or a node whose clock is too far off (`sprig_node_clock_offset_seconds`; past 80% of `replication.max_offset_ms` a node leads no units).
+
+**Fix.** Check the node's restarts and NTP. `sprigctl unit home <tenant> <node>` names a preferred leader.
+
+## How failover decides (MariaDB layout)
 
 SprigDB fails over at two levels, and both are built on leases, so that two writers never accept writes at the same time.
 

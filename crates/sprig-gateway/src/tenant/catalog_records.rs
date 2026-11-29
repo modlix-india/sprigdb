@@ -108,6 +108,69 @@ impl RecordStore for EngineRecords {
     async fn begin(&self, tenant: TenantId) -> Result<Box<dyn RecordTx>> {
         Ok(Box::new(self.begin_tx(tenant)?))
     }
+
+    async fn table_sizes(
+        &self,
+        tenant: TenantId,
+        objects: &[u32],
+    ) -> Result<Option<sprig_catalog::records::TableSizes>> {
+        self.sizes(tenant.0, objects.to_vec()).await.map(Some)
+    }
+}
+
+impl EngineRecords {
+    /// The approximate sizes of `tenant`'s tables `objects` on this node's
+    /// copy (`crate::engine::sizes`; also the peer service's
+    /// `TableSizes`). Read-only: counts and bytes only.
+    ///
+    /// # Errors
+    /// 39110 (naming the leader when known) when this node holds no
+    /// replica of the tenant's unit; 39070 without an engine.
+    pub(crate) async fn sizes(
+        &self,
+        tenant: u64,
+        objects: Vec<u32>,
+    ) -> Result<sprig_catalog::records::TableSizes> {
+        if objects.len() > sprig_catalog::records::MAX_SIZED_TABLES {
+            return Err(SprigError::internal(format!(
+                "at most {} tables per size request",
+                sprig_catalog::records::MAX_SIZED_TABLES
+            )));
+        }
+        let (eng, node) = match &self.eng {
+            Some(e) => (e.clone(), None),
+            None => (
+                crate::node_engine::engine().map_err(|e| unavailable(e.message))?,
+                crate::node_engine::raft_node(),
+            ),
+        };
+        let unit = sprig_engine::Engine::unit_of_tenant(tenant);
+        let id = node.as_ref().map_or(0, sprig_raft::Node::id);
+        if let Some(n) = &node
+            && eng.is_replicated_unit(unit)
+            && n.status(unit.0).is_none()
+        {
+            let hint = match crate::node_engine::unit_leader(unit.0) {
+                crate::node_engine::UnitLeader::Node(l) => format!("; leader node {l}"),
+                _ => String::new(),
+            };
+            return Err(SprigError::new(
+                sprig_common::SprigCode::ShardMoved,
+                format!("node {id} holds no replica of tenant {tenant}'s unit{hint}"),
+            ));
+        }
+        let leader = !eng.is_replicated_unit(unit) || eng.leader_epoch(unit) > 0;
+        let tables = tokio::task::spawn_blocking(move || {
+            crate::engine::sizes::table_sizes(&eng, tenant, &objects)
+        })
+        .await
+        .map_err(|e| SprigError::internal(format!("table sizes: {e}")))?;
+        Ok(sprig_catalog::records::TableSizes {
+            node: id,
+            leader,
+            tables,
+        })
+    }
 }
 
 /// Catalog records for writers (auth changes, failed-login counters): a
@@ -167,6 +230,15 @@ impl RecordStore for LeaderRecords {
             return self.local.begin(tenant).await;
         }
         self.remote().begin(tenant).await
+    }
+
+    async fn table_sizes(
+        &self,
+        tenant: TenantId,
+        objects: &[u32],
+    ) -> Result<Option<sprig_catalog::records::TableSizes>> {
+        // Any replica answers: this node's own copy.
+        self.local.table_sizes(tenant, objects).await
     }
 }
 
@@ -434,6 +506,42 @@ fn found(v: Option<Vec<u8>>) -> CatalogReply {
 #[tonic::async_trait]
 impl CatalogPeer for CatalogService {
     type TxnStream = Replies;
+
+    async fn table_sizes(
+        &self,
+        req: tonic::Request<sprig_api::proto::internal::TableSizesRequest>,
+    ) -> std::result::Result<
+        tonic::Response<sprig_api::proto::internal::TableSizesReply>,
+        tonic::Status,
+    > {
+        use sprig_api::proto::internal::{TableSize, TableSizesReply};
+        let r = req.into_inner();
+        let reply = match self.records.sizes(r.tenant, r.objects).await {
+            Ok(s) => TableSizesReply {
+                node: s.node,
+                leader: s.leader,
+                tables: s
+                    .tables
+                    .into_iter()
+                    .map(|t| TableSize {
+                        object: t.object,
+                        rows: t.rows,
+                        rows_from: t.rows_from,
+                        stats_at_ms: t.stats_at_ms,
+                        data_bytes: t.data_bytes,
+                        index_bytes: t.index_bytes,
+                    })
+                    .collect(),
+                ..TableSizesReply::default()
+            },
+            Err(e) => TableSizesReply {
+                error_code: u32::from(e.code().map_or(39_999, sprig_common::SprigCode::number)),
+                error_message: e.message,
+                ..TableSizesReply::default()
+            },
+        };
+        Ok(tonic::Response::new(reply))
+    }
 
     async fn txn(
         &self,

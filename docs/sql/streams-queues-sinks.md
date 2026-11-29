@@ -7,7 +7,7 @@ sidebar:
 
 # Streams, queues and sinks in SQL
 
-SprigDB keeps event streams (Kafka's model), queues (RabbitMQ's model) and sinks (delivery to systems outside SprigDB) as data in MariaDB, and lets you manage and use all three from SQL. Use streams for events many readers replay, queues for work one consumer takes, and sinks to push either, or a table's changes, to a webhook, Kafka, S3 or another database. This page is the SQL reference; for the models see [Streams](../data-models/streams.md), [Queues](../data-models/queues.md) and [Sinks](../data-models/sinks.md).
+SprigDB keeps event streams (Kafka's model), queues (RabbitMQ's model) and sinks (delivery to systems outside SprigDB) as data in its own storage engine, and lets you manage and use all three from SQL. Use streams for events many readers replay, queues for work one consumer takes, and sinks to push either, or a table's changes, to a webhook, Kafka, S3 or another database. This page is the SQL reference; for the models see [Streams](../data-models/streams.md), [Queues](../data-models/queues.md) and [Sinks](../data-models/sinks.md).
 
 ## Streams
 
@@ -27,12 +27,12 @@ CREATE STREAM [IF NOT EXISTS] [db_name.]stream_name
 | Clause | Default | Meaning |
 |---|---|---|
 | `KEY (columns)` | none | The fields that make up the event key. Documents the key, and is checked against the attached group's distribution key |
-| `ATTACHED TO GROUP OF t` | the database's default group | Put the stream's outbox on `t`'s shard, so a transaction that writes `t` and publishes commits on one shard. The group must have one shard, else 39945 |
+| `ATTACHED TO GROUP OF t` | the database's default group | Earlier MariaDB layout only: put the stream's outbox on `t`'s shard. On the storage engine, a publish always commits with the rest of the transaction |
 | `PARTITIONS n` | `stream.partitions_default` (12) | Partitions. They can only grow |
-| `RETENTION 'duration'` | `stream.retention_hours` (168) | How long records stay: a number and a unit, `h`/`hours`, `d`/`days`, `w`/`weeks`, `m`/`minutes` or `ms`; a bare number is hours. Rounded up to whole hours |
+| `RETENTION 'duration'` | 168 hours | How long records stay: a number and a unit, `h`/`hours`, `d`/`days`, `w`/`weeks`, `m`/`minutes` or `ms`; a bare number is hours. Rounded up to whole hours |
 | `CLEANUP` | `delete` | `delete` removes records past retention; `compact` keeps the newest record per key (records need a key, else 39955) |
 
-Names with dots or dashes need back-quotes: `` `orders.changes` ``. Size retention per partition is `stream.retention_bytes`; compaction waits `stream.compaction_lag_minutes`, and tombstones stay `stream.tombstone_hours`.
+Names with dots or dashes need back-quotes: `` `orders.changes` ``. Size retention per partition and the largest record are the Kafka topic configs `retention.bytes` and `max.message.bytes` (see [Event streams](../data-models/streams.md#topic-administration)); tombstones stay 24 hours.
 
 **Privileges:** `CREATE` on the database.
 
@@ -55,12 +55,12 @@ ALTER STREAM [db_name.]stream_name
      | [SPRIG] SET (setting = value [, ...]) | [SPRIG] RESET (setting [, ...])} ...
 ```
 
-Several changes may follow one another, optionally separated by commas. `SET` and `RESET` change the stream's object-scope settings, such as `stream.retention_bytes` or `stream.max_message_bytes`. Fewer partitions than now fails with 39943 `ER_SPRIG_STREAM_PARTITIONS_DECREASE`.
+Several changes may follow one another, optionally separated by commas. `SET` and `RESET` aren't built on the storage engine yet: they fail with 1235. Fewer partitions than now fails with 39943 `ER_SPRIG_STREAM_PARTITIONS_DECREASE`.
 
 **Privileges:** `ALTER` on the stream.
 
 ```sql test
-ALTER STREAM order_events PARTITIONS 6, SET (stream.retention_bytes = 1073741824);
+ALTER STREAM order_events PARTITIONS 6, RETENTION '3 days';
 ```
 
 ### DROP STREAM
@@ -107,7 +107,7 @@ INSERT INTO order_events (`key`, `value`, headers)
 VALUES ('c42', '{"order_id": 1001, "total": 25.00}', JSON_OBJECT('source', 'web'));
 ```
 
-A record above `stream.max_message_bytes` (1 MiB) or a key above 4096 bytes fails with 39944. `UPDATE`, `DELETE`, `REPLACE`, `TRUNCATE` and `INSERT … ON DUPLICATE KEY UPDATE` on a stream fail with 39941 `ER_SPRIG_STREAM_APPEND_ONLY`.
+A record above the stream's largest record (1 MiB, or its `max.message.bytes`) or a key above 4096 bytes fails with 39944. `UPDATE`, `DELETE`, `REPLACE`, `TRUNCATE` and `INSERT … ON DUPLICATE KEY UPDATE` on a stream fail with 39941 `ER_SPRIG_STREAM_APPEND_ONLY`.
 
 ### Reading with SELECT
 
@@ -125,16 +125,7 @@ Offsets are assigned just after commit, so a record you published a moment ago m
 
 ### Change topics
 
-```sql
-ALTER TABLE table_name SPRIG SET (stream.change_topic = true)
-```
-
-Keeps a stream named `<table>.changes` (kind `changes`) with one record per committed row change. Setting it to `false` drops it. Reading a change topic needs `SELECT` on the table; a change topic can't be published to (39941). A table whose rows a row-level security policy filters for you can't be read through its change topic (39366).
-
-```sql test
-ALTER TABLE orders SPRIG SET (stream.change_topic = true);
-SELECT `key`, `value` FROM `orders.changes` LIMIT 10;
-```
+On the storage engine every table has a change topic, with no setting to turn on: the Kafka topic `<database>.<table>.changes`, with one record per committed row change, served from the node's change log. Reading it needs `SELECT` on the table, and it can't be published to. Reading a change topic from SQL as a stream (`` SELECT ... FROM `orders.changes` ``) isn't built on the engine yet: read it with a Kafka client or a `CHANGES OF` sink. The `stream.change_topic` setting belongs to the earlier MariaDB layout.
 
 ### Consumer groups and offsets
 
@@ -152,7 +143,7 @@ CALL sprig.commit_offset(group_name, stream_name, partition_no, next_offset [, m
 | `next_offset` | The next offset to read (the last processed offset + 1) |
 | `metadata` | Optional text kept with the offset |
 
-The arguments may be any expressions. Outside a transaction, the offset is written at once. Inside one, it commits or rolls back with it. When the tenant's catalog lives on another cluster than the transaction's connection, the call fails with 39958 `ER_SPRIG_STREAM_OFFSET_TXN_UNSUPPORTED`.
+The arguments may be any expressions. Outside a transaction, the offset is written at once. Inside one, it commits or rolls back with it.
 
 **Privileges:** `SELECT` on the stream.
 
@@ -583,7 +574,7 @@ SHOW INHERITED DEFINITIONS;
 | 39941 | `ER_SPRIG_STREAM_APPEND_ONLY` | `UPDATE`, `DELETE`, `REPLACE`, `TRUNCATE` or an upsert on a stream; a publish to a change topic |
 | 39942 | `ER_SPRIG_STREAM_EXISTS` | The stream name is in use |
 | 39943 | `ER_SPRIG_STREAM_PARTITIONS_DECREASE` | Fewer partitions |
-| 39944 | `ER_SPRIG_STREAM_RECORD_TOO_LARGE` | Record above `stream.max_message_bytes`, or key above 4096 bytes |
+| 39944 | `ER_SPRIG_STREAM_RECORD_TOO_LARGE` | Record above the stream's largest record (1 MiB, or `max.message.bytes`), or key above 4096 bytes |
 | 39945 | `ER_SPRIG_STREAM_KEY_NOT_ATTACHED` | The key doesn't determine the attached group's key, or the group has several shards |
 | 39946 | `ER_SPRIG_STREAM_SEQUENCING_TIMEOUT` | No offset within `stream.produce_wait_ms` |
 | 39947 | `ER_SPRIG_STREAM_OFFSET_OUT_OF_RANGE` | An offset below the log start or above the high watermark |

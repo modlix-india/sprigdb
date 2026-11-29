@@ -120,8 +120,7 @@ impl<U: Unit> EngineDb<U> {
             let Some(space) = self.all.get(w.db as usize) else {
                 return Ok(None);
             };
-            if self.versions.token(&space.meta(&w.key)) != w.token
-                || w.exp.is_some_and(|e| e <= now)
+            if !self.versions.holds(&space.meta(&w.key), w.token) || w.exp.is_some_and(|e| e <= now)
             {
                 return Ok(None);
             }
@@ -368,14 +367,13 @@ impl<U: Unit> EngineScript for ScriptTxn<U> {
         let mut touched = std::mem::take(&mut self.touched);
         touched.sort_unstable();
         touched.dedup();
-        self.db.versions.bump(&touched);
-        if self.flushed {
-            self.db.versions.flushed();
-        }
+        // In flight from the bump until the commit returned (SE640).
+        let writing = self.db.versions.writing(&touched, self.flushed);
         let mut b = b;
         crate::notify::add_note(&mut b, self.db.space.tenant, &self.events)
             .map_err(|e| script_failed(&e))?;
         let ticket = b.commit().map_err(|e| script_failed(&e))?;
+        drop(writing);
         self.db.waiters.wake(&touched);
         self.db.direct(std::mem::take(&mut self.misses));
         // Once queued, the commit may have happened: never run it again.

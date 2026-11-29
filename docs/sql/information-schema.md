@@ -7,13 +7,13 @@ sidebar:
 
 # information_schema and SHOW
 
-SprigDB answers `information_schema`, `SHOW`, `performance_schema` and `sys` as a MySQL 8.4 or MariaDB server would, for your tenant only: you see your databases and tables under the names you gave them, never MariaDB's physical schemas, other tenants' objects or SprigDB's internal objects. This page says what each shows and hides, the views and `SHOW` statements SprigDB adds, and the session variables and functions it adds. Use it when a tool's metadata looks different from what you expect.
+SprigDB answers `information_schema`, `SHOW`, `performance_schema` and `sys` as a MySQL 8.4 or MariaDB server would, for your tenant only: you see your databases and tables under the names you gave them, never other tenants' objects or SprigDB's internal objects. This page says what each shows and hides, the views and `SHOW` statements SprigDB adds, and the session variables and functions it adds. Use it when a tool's metadata looks different from what you expect.
 
 ## Names in metadata
 
-Every result that names a schema shows the logical name: `shop`, not the physical `t42_d1_g3_s1`. When a table is sharded, metadata shows it once, as one table. This holds in `SHOW` output, `information_schema` views, `SHOW CREATE …` text (including `REFERENCES` and `DEFINER`), error messages and warnings.
+Every result that names a schema shows your own name for it, such as `shop`. A table an operator split into shards shows once, as one table. This holds in `SHOW` output, `information_schema` views, `SHOW CREATE …` text (including `REFERENCES` and `DEFINER`), error messages and warnings.
 
-Each `information_schema` table that names schemas becomes a view restricted to your tenant's schemas, with logical names in the select list. The rest of your query runs unchanged in MariaDB, so `WHERE`, joins and `ORDER BY` behave as usual.
+The `information_schema` tables about your objects (`TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `CHECK_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and others) are built from the storage engine's definitions of your tenant's objects, in each server's shape, and the whole query runs on SprigDB's planner over them, so `WHERE`, joins and `ORDER BY` behave as usual.
 
 ```sql test
 CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT NOT NULL, total DECIMAL(10,2));
@@ -56,7 +56,7 @@ A reference to an internal object fails as if it didn't exist (1146), and to an 
 SET @sprig_show_auto_indexes = {1 | 0 | ON | OFF | TRUE | FALSE}
 ```
 
-Shows or hides the indexes SprigDB's automatic indexing created, for this session. SprigDB keeps the variable itself; it never reaches MariaDB. It must be set on its own, not together with other variables in one `SET`, and to one of the values shown; otherwise the statement fails with 39051. While it is on, you may `DROP INDEX` an automatic index; otherwise that fails with 39050. See [Automatic indexing](../performance/automatic-indexing.md).
+Shows or hides the indexes SprigDB's automatic indexing created, for this session. SprigDB keeps the variable itself. It must be set on its own, not together with other variables in one `SET`, and to one of the values shown; otherwise the statement fails with 39051. While it is on, you may `DROP INDEX` an automatic index; otherwise that fails with 39050. See [Automatic indexing](../performance/automatic-indexing.md).
 
 ```sql test
 SET @sprig_show_auto_indexes = 1;
@@ -108,12 +108,12 @@ CREATE INDEX sprig_auto_customer ON orders (customer_id);
 | `SHOW CREATE VIEW`, `TRIGGER`, `EVENT`, `DATABASE` | Physical schemas and definers in the text mapped |
 | `SHOW CREATE PROCEDURE`, `SHOW CREATE FUNCTION` | The original text you created it with, when SprigDB has it |
 | `SHOW [FULL] PROCESSLIST` | Your tenant's sessions from SprigDB's session table: all with `PROCESS`, else your own. Without `FULL`, `Info` is cut to 100 characters |
-| `SHOW [SESSION] STATUS` | Counters of your own session's statements (SprigDB counts them; backend connections are pooled). `Uptime` is the gateway's; `Prepared_stmt_count` is your session's |
-| `SHOW VARIABLES` | The persona's emulated values (below); everything else from MariaDB, with physical names scrubbed |
+| `SHOW [SESSION] STATUS` | Counters of your own session's statements (SprigDB counts them). `Uptime` is the gateway's; `Prepared_stmt_count` is your session's |
+| `SHOW VARIABLES` | The persona's values (below) |
 | `SHOW WARNINGS`, `SHOW ERRORS` | Messages with logical names; SprigDB's own notes and warnings (`39xxx`) appear here |
 | `SHOW GRANTS` | SprigDB's grants; see [Tenants and accounts](tenants-and-accounts.md#show-grants) |
 | `SHOW ENGINE …`, `SHOW BINARY LOGS`, `SHOW BINLOG EVENTS`, `SHOW MASTER STATUS`, `SHOW BINLOG STATUS`, `SHOW REPLICA STATUS`, `SHOW SLAVE STATUS`, `SHOW SLAVE HOSTS`, `SHOW REPLICAS` and other server-wide statements | Refused with 1227 |
-| Anything else (`SHOW COLLATION`, `SHOW CHARACTER SET`, `SHOW ENGINES`, …) | Passed to MariaDB, with physical names scrubbed from the values |
+| Anything else (`SHOW COLLATION`, `SHOW CHARACTER SET`, `SHOW ENGINES`, …) | Answered as the port's server answers it where the storage engine supports the statement; otherwise 39960 `ER_SPRIG_NOT_ON_ENGINE` |
 
 ```sql test-error
 -- server-wide: 1227
@@ -125,8 +125,8 @@ SHOW ENGINE INNODB STATUS;
 | Statement | Lists | Reference |
 |---|---|---|
 | `SHOW SPRIG SETTINGS [LIKE …] [FOR …]` | Settings and their sources | [Settings](settings.md#show-sprig-settings) |
-| `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` | Sharding pins; the sharding advisor's design | [Sharding](sharding.md#sprig-show-pins) |
-| `SPRIG SHOW LOOKUP INDEXES` | Global lookup indexes of sharded tables | [Sharding](sharding.md#sprig-show-lookup-indexes) |
+| `SPRIG SHOW PINS`, `SPRIG SHOW ADVICE` | Sharding pins; the sharding advisor's design (earlier MariaDB layout only) | [Sharding](sharding.md#sprig-show-pins) |
+| `SPRIG SHOW LOOKUP INDEXES` | Global lookup indexes of sharded tables (earlier MariaDB layout only) | [Sharding](sharding.md#sprig-show-lookup-indexes) |
 | `SHOW SPRIG RECOMMENDATIONS` | Recommendations awaiting a decision | [EXPLAIN and workload](explain-and-workload.md#show-sprig-recommendations) |
 | `SHOW POLICIES`, `SHOW CREATE POLICY` | Row-level security policies | [Row-level security](row-level-security.md#show-policies) |
 | `SHOW SEARCH INDEXES` | Search indexes and their fields | [Search and vectors](search-and-vectors.md#show-search-indexes) |

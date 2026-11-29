@@ -8,14 +8,19 @@
 //!          on the version, audience-filtered
 //! vec   := VEC_DISTANCE_COSINE(embedding, q_vec) top 40 through the VECTOR index
 //!          (200 read, then filtered by version and audience)
-//! hits  := RRF(bm25 weighted keyword_weight(query), vec), k = 60;
-//!          at most 2 per page; the first `limit`
+//! hits  := hybrid_hits(bm25, vec): the bm25 hits carrying the query's
+//!          identifiers first (at most 2), then
+//!          RRF(bm25 weighted keyword_weight(query), vec), k = 60;
+//!          at most 2 per page; the first `limit`; each list's best hit
+//!          replaces the last one when its page has no hit
 //! ```
 //!
 //! `keyword_weight` counts the full-text list three times when the query
 //! names an exact identifier (an error code or name, a SQLSTATE, a setting
 //! key), which full-text matches exactly through the `terms` column and the
-//! embedding model doesn't know.
+//! embedding model doesn't know. A full-text hit whose `terms` hold one of
+//! those identifiers leads the hits outright
+//! ([`sprig_docs::search::hybrid_hits`]).
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -25,10 +30,11 @@ use mysql_async::{Conn, Value};
 use serde::Serialize;
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
+use sprig_docs::chunk::query_terms;
 use sprig_docs::index::DocsIndex;
 use sprig_docs::pack::hex;
 use sprig_docs::search::{
-    CANDIDATES, MAX_PER_PAGE, RRF_K, cap_per_page, keyword_weight, rrf_weighted,
+    CANDIDATES, MAX_PER_PAGE, RRF_K, cap_per_page, hybrid_hits, names_identifier, rrf_weighted,
 };
 use sprig_docs::table::{self, AUDIENCES};
 
@@ -208,7 +214,12 @@ struct Meta {
     heading_path: String,
     audience: String,
     text: String,
+    terms: String,
 }
+
+/// A hit's row: chunk id, page, title, heading path, audience, text and
+/// terms.
+type MetaRow = (Vec<u8>, String, String, String, String, String, String);
 
 async fn metadata(
     conn: &mut Conn,
@@ -220,19 +231,19 @@ async fn metadata(
     }
     let marks = vec!["?"; ids.len()].join(", ");
     let sql = format!(
-        "SELECT chunk_id, page, title, heading_path, CAST(audience AS CHAR), text FROM {} \
+        "SELECT chunk_id, page, title, heading_path, CAST(audience AS CHAR), text, terms FROM {} \
          WHERE version = ? AND chunk_id IN ({marks})",
         table::qualified(table::CHUNKS)
     );
     let mut params: Vec<Value> = vec![version.into()];
     params.extend(ids.iter().map(|i| Value::Bytes(i.clone())));
-    let rows: Vec<(Vec<u8>, String, String, String, String, String)> = conn
+    let rows: Vec<MetaRow> = conn
         .exec(sql, params)
         .await
         .map_err(|e| db("reading hits", e))?;
     Ok(rows
         .into_iter()
-        .map(|(id, page, title, heading_path, audience, text)| {
+        .map(|(id, page, title, heading_path, audience, text, terms)| {
             (
                 id,
                 Meta {
@@ -241,6 +252,7 @@ async fn metadata(
                     heading_path,
                     audience,
                     text,
+                    terms,
                 },
             )
         })
@@ -253,7 +265,8 @@ pub type Fused = (Vec<u8>, f64, Option<usize>, Option<usize>);
 
 /// Fuses the two lists into hits (pure, for tests): reciprocal rank with
 /// the keyword list weighted, at most [`MAX_PER_PAGE`] per page, `limit`
-/// hits. `page_of` names each id's page.
+/// hits. `page_of` names each id's page. Tenant retrieval indexes fuse
+/// this way; docs searches use [`fuse_docs`].
 #[must_use]
 pub fn fuse<'a>(
     keyword: &[Vec<u8>],
@@ -262,6 +275,14 @@ pub fn fuse<'a>(
     page_of: impl Fn(&[u8]) -> &'a str,
     limit: usize,
 ) -> Vec<Fused> {
+    let (ids, k, v) = numbered(keyword, vector);
+    let fused = rrf_weighted(&[(&k, keyword_weight), (&v, 1.0)], RRF_K);
+    let capped = cap_per_page(&fused, |i| page_of(&ids[i]), MAX_PER_PAGE, limit);
+    with_ranks(&ids, &k, &v, capped)
+}
+
+/// The ids of both lists numbered from 0, and each list as numbers.
+fn numbered(keyword: &[Vec<u8>], vector: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<usize>, Vec<usize>) {
     let mut ids: Vec<Vec<u8>> = Vec::new();
     let mut index = |id: &Vec<u8>| -> usize {
         if let Some(i) = ids.iter().position(|x| x == id) {
@@ -273,10 +294,12 @@ pub fn fuse<'a>(
     };
     let k: Vec<usize> = keyword.iter().map(&mut index).collect();
     let v: Vec<usize> = vector.iter().map(&mut index).collect();
-    let fused = rrf_weighted(&[(&k, keyword_weight), (&v, 1.0)], RRF_K);
-    let capped = cap_per_page(&fused, |i| page_of(&ids[i]), MAX_PER_PAGE, limit);
-    capped
-        .into_iter()
+    (ids, k, v)
+}
+
+/// Fused hits by number, back to ids with their ranks in each list.
+fn with_ranks(ids: &[Vec<u8>], k: &[usize], v: &[usize], hits: Vec<(usize, f64)>) -> Vec<Fused> {
+    hits.into_iter()
         .map(|(i, score)| {
             (
                 ids[i].clone(),
@@ -286,6 +309,33 @@ pub fn fuse<'a>(
             )
         })
         .collect()
+}
+
+/// Fuses the two lists into hits (pure, for tests), as
+/// [`hybrid_hits`] does: the keyword hits carrying one of `query_ids`
+/// (`has_identifier`) first, then reciprocal rank with the keyword list
+/// weighted, at most two per page, `limit` hits; each list's best hit
+/// replaces the last one when its page has no hit.
+/// `page_of` names each id's page.
+#[must_use]
+pub fn fuse_docs<'a>(
+    keyword: &[Vec<u8>],
+    vector: &[Vec<u8>],
+    query_ids: &[String],
+    has_identifier: impl Fn(&[u8]) -> bool,
+    page_of: impl Fn(&[u8]) -> &'a str,
+    limit: usize,
+) -> Vec<Fused> {
+    let (ids, k, v) = numbered(keyword, vector);
+    let hits = hybrid_hits(
+        query_ids,
+        &k,
+        &v,
+        |i| has_identifier(&ids[i]),
+        |i| page_of(&ids[i]),
+        limit,
+    );
+    with_ranks(&ids, &k, &v, hits)
 }
 
 /// A search of the local pack (pure, for tests).
@@ -380,10 +430,15 @@ impl DocsService {
             }
         }
         let meta = metadata(&mut t.conn, &t.version, &all).await?;
-        let fused = fuse(
+        let query_ids = query_terms(&query);
+        let fused = fuse_docs(
             &keyword,
             &vector,
-            keyword_weight(&query),
+            &query_ids,
+            |id| {
+                meta.get(id)
+                    .is_some_and(|m| names_identifier(m.terms.split(' '), &query_ids))
+            },
             |id| meta.get(id).map_or("", |m| m.page.as_str()),
             limit,
         );
@@ -524,6 +579,18 @@ mod tests {
         let p2 = hits.iter().position(|h| h.0[0] == 2).unwrap();
         let p4 = hits.iter().position(|h| h.0[0] == 4).unwrap();
         assert!(p2 < p4);
+        // Docs fusion: the same weighting, and a keyword hit carrying the
+        // identifier leads, even ranked third.
+        let ids = ["39420".to_owned()];
+        let docs = fuse_docs(&k, &v, &ids, |_| false, page, 10);
+        let p2 = docs.iter().position(|h| h.0[0] == 2).unwrap();
+        let p4 = docs.iter().position(|h| h.0[0] == 4).unwrap();
+        assert!(p2 < p4);
+        let docs = fuse_docs(&k, &v, &ids, |i| i == [3u8], page, 10);
+        assert_eq!(docs[0].0, id(3));
+        assert_eq!(docs[0].2, Some(3));
+        let docs = fuse_docs(&k, &[], &[], |_| false, page, 1);
+        assert_eq!(docs.len(), 1);
         // Keyword only.
         let hits = fuse(&k, &[], 1.0, page, 1);
         assert_eq!(hits.len(), 1);

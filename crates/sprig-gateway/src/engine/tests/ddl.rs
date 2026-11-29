@@ -935,6 +935,89 @@ async fn generated_columns_follow_the_columns_they_read() {
     );
 }
 
+/// `ADD COLUMN ... VIRTUAL` writes no row (as the servers, which report
+/// `Records: 0`): rows of the older column list work the value out when
+/// read, for statements, a later index build and a later copy alike; a row
+/// written afterwards stores it.
+#[tokio::test]
+async fn a_new_virtual_column_copies_no_row_and_is_worked_out_when_read() {
+    let (e, mut f, _d) = three_rows().await;
+    let before = ranges(&e);
+    let v0 = version_of(&e, &f, 1).await;
+    let v1 = T0.replace(
+        "  PRIMARY KEY",
+        "  `v` varchar(20) GENERATED ALWAYS AS (concat(`s`,'-',`a`)) VIRTUAL INVISIBLE,\n  PRIMARY KEY",
+    );
+    let rows = change(
+        &e,
+        &mut f,
+        "ALTER TABLE t ADD COLUMN v VARCHAR(20) AS (CONCAT(s, '-', a)) VIRTUAL INVISIBLE",
+        &v1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, None);
+    assert_eq!(ranges(&e), before, "no row or entry written");
+    assert_eq!(version_of(&e, &f, 1).await, v0, "the row keeps its list");
+    assert_eq!(
+        flat(&e, &f, "SELECT id, v FROM t").await,
+        "1,one-10 | 2,NULL | 3,three33333-300"
+    );
+    // An index over it is built from the values worked out.
+    let v2 = v1.replace(
+        "  KEY `ka` (`a`)\n",
+        "  KEY `ka` (`a`),\n  KEY `kv` (`v`)\n",
+    );
+    change(&e, &mut f, "ALTER TABLE t ADD INDEX kv (v)", &v2)
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM t WHERE v = 'one-10'").await,
+        "1"
+    );
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM t WHERE v = 'three33333-300'").await,
+        "3"
+    );
+    // A changed row and a new one store the value.
+    ok(&e, &f, "UPDATE t SET a = 11 WHERE id = 1").await;
+    ok(
+        &e,
+        &f,
+        "INSERT INTO t (id, a, s, n) VALUES (4, 4, 'four', 4)",
+    )
+    .await;
+    assert_ne!(version_of(&e, &f, 1).await, v0);
+    assert_eq!(version_of(&e, &f, 3).await, v0);
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM t WHERE v = 'one-11'").await,
+        "1"
+    );
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM t WHERE v = 'one-10'").await,
+        ""
+    );
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM t WHERE v = 'four-4'").await,
+        "4"
+    );
+    // A later change that copies the rows stores it in every row.
+    let v3 = v2.replace("`a` int(11) DEFAULT NULL", "`a` smallint(6) DEFAULT NULL");
+    let rows = change(&e, &mut f, "ALTER TABLE t MODIFY a SMALLINT", &v3)
+        .await
+        .unwrap();
+    assert_eq!(rows, Some((4, 0)));
+    assert_ne!(version_of(&e, &f, 3).await, v0);
+    assert_eq!(
+        flat(&e, &f, "SELECT id, v FROM t").await,
+        "1,one-11 | 2,NULL | 3,three33333-300 | 4,four-4"
+    );
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM t WHERE v = 'three33333-300'").await,
+        "3"
+    );
+}
+
 /// How long a keyspace lookup and a row decode take when many threads use
 /// one table at once (the prepared point select's share of the engine's
 /// bookkeeping): `cargo test -p sprig-gateway --lib -- --ignored
