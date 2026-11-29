@@ -16,6 +16,7 @@
 //! - **Built-in lookups.** Neo4j's two token lookup indexes show as the
 //!   label and edge tables, which serve the same scans.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde_json::Value as Json;
@@ -75,9 +76,15 @@ pub fn plan_create(existing: &[IndexDef], cmd: &Schema) -> Result<Option<IndexDe
     else {
         return Err(SprigError::internal("plan_create of a drop"));
     };
-    let name = name
-        .clone()
-        .unwrap_or_else(|| default_name(*unique, *entity, token, props));
+    let vector = matches!(kind, IndexKind::Vector(_));
+    let name = name.clone().unwrap_or_else(|| {
+        if vector {
+            // Not the name a range index on the same property gets.
+            default_name(false, *entity, &format!("{token}|vector"), props)
+        } else {
+            default_name(*unique, *entity, token, props)
+        }
+    });
     let def = IndexDef {
         id: 0,
         name: name.clone(),
@@ -112,7 +119,35 @@ pub fn plan_create(existing: &[IndexDef], cmd: &Schema) -> Result<Option<IndexDe
             )
         });
     }
-    if let Some(e) = existing.iter().find(|e| e.same_schema(&def)) {
+    // A vector index sits beside the other kinds on a property, but only
+    // one vector index per property.
+    let is_vector = |e: &&IndexDef| matches!(e.kind, IndexKind::Vector(_));
+    if vector {
+        return match existing
+            .iter()
+            .filter(is_vector)
+            .find(|e| e.same_schema(&def))
+        {
+            None => Ok(Some(def)),
+            Some(_) if *if_not_exists => Ok(None),
+            Some(e) if e.kind == def.kind => Err(neo(
+                "EquivalentSchemaRuleAlreadyExists",
+                format!("An equivalent index already exists, '{}'.", e.name),
+            )),
+            Some(_) => Err(neo(
+                "IndexAlreadyExists",
+                format!(
+                    "There already exists an index {}.",
+                    describe(*entity, token, props)
+                ),
+            )),
+        };
+    }
+    if let Some(e) = existing
+        .iter()
+        .filter(|e| !is_vector(e))
+        .find(|e| e.same_schema(&def))
+    {
         if *if_not_exists && e.unique == def.unique {
             return Ok(None);
         }
@@ -170,9 +205,12 @@ pub fn plan_drop(existing: &[IndexDef], cmd: &Schema) -> Result<Option<IndexDef>
             "ConstraintDropFailed",
             format!("Unable to drop constraint `{name}`: No such constraint {name}."),
         )),
-        None => Err(neo(
-            "IndexDropFailed",
-            format!("Unable to drop index called `{name}`. There is no such index."),
+        // Neo4j reports this one as a database error.
+        None => Err(SprigError::new(
+            SprigCode::GraphDefinitionInvalid,
+            format!(
+                "[Neo.DatabaseError.Schema.IndexDropFailed] Unable to drop index called `{name}`. There is no such index."
+            ),
         )),
     }
 }
@@ -304,6 +342,14 @@ fn fit(t: String) -> String {
     s
 }
 
+/// `SHOW INDEXES`' `options`: `{indexConfig, indexProvider}`.
+fn provider_options(provider: &str, config: BTreeMap<String, Value>) -> Value {
+    Value::Map(BTreeMap::from([
+        ("indexConfig".to_owned(), Value::Map(config)),
+        ("indexProvider".to_owned(), Value::str(provider)),
+    ]))
+}
+
 fn list(v: &[String]) -> Value {
     Value::List(v.iter().cloned().map(Value::String).collect())
 }
@@ -332,6 +378,8 @@ pub fn show_indexes(defs: &[IndexDef], filter: &str) -> (Vec<&'static str>, Vec<
         "owningConstraint",
         "lastRead",
         "readCount",
+        // Only through `YIELD` (Neo4j's default columns end above).
+        "options",
     ];
     let mut rows = Vec::new();
     for (id, name, entity) in [
@@ -352,13 +400,15 @@ pub fn show_indexes(defs: &[IndexDef], filter: &str) -> (Vec<&'static str>, Vec<
                 Value::Null,
                 Value::Null,
                 Value::Int(0),
+                provider_options("token-lookup-1.0", BTreeMap::new()),
             ]);
         }
     }
     for d in defs {
-        let kind = match d.kind {
-            IndexKind::Range => "RANGE",
-            IndexKind::Text => "TEXT",
+        let (kind, provider) = match d.kind {
+            IndexKind::Range => ("RANGE", "range-1.0"),
+            IndexKind::Text => ("TEXT", "text-2.0"),
+            IndexKind::Vector(_) => ("VECTOR", crate::vector::PROVIDER),
         };
         if !(filter == "ALL" || filter == kind) {
             continue;
@@ -376,11 +426,7 @@ pub fn show_indexes(defs: &[IndexDef], filter: &str) -> (Vec<&'static str>, Vec<
             Value::str(entity_name(d.entity)),
             list(std::slice::from_ref(&d.token)),
             list(&d.props),
-            Value::str(if d.kind == IndexKind::Text {
-                "text-2.0"
-            } else {
-                "range-1.0"
-            }),
+            Value::str(provider),
             if d.unique {
                 Value::str(d.name.clone())
             } else {
@@ -388,6 +434,13 @@ pub fn show_indexes(defs: &[IndexDef], filter: &str) -> (Vec<&'static str>, Vec<
             },
             Value::Null,
             Value::Null,
+            provider_options(
+                provider,
+                match d.kind {
+                    IndexKind::Vector(c) => crate::vector::index_config(&c),
+                    _ => BTreeMap::new(),
+                },
+            ),
         ]);
     }
     rows.sort_by(|a, b| a[1].order(&b[1]));

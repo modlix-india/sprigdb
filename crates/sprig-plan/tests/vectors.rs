@@ -65,6 +65,11 @@ fn l2(a: &[f32], b: &[f32]) -> f64 {
 #[derive(Debug, Default)]
 struct Fake {
     asked: Mutex<Vec<usize>>,
+    /// Keys nearer than every row that the statement can't see (rows
+    /// committed after its view).
+    ghosts: usize,
+    /// The graph holds only this many rows (a stale graph).
+    holds: Option<usize>,
 }
 
 impl VectorIndexes for Fake {
@@ -81,6 +86,11 @@ impl VectorIndexes for Fake {
         self.asked.lock().unwrap().push(want);
         let mut all: Vec<(f64, i64)> = (0..N).map(|i| (l2(q, &vec_of(i)), i)).collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let ghosts = (0..self.ghosts).map(|g| (-1.0, N + 10_000 + i64::try_from(g).unwrap()));
+        let mut all: Vec<(f64, i64)> = ghosts.chain(all).collect();
+        if let Some(h) = self.holds {
+            all.truncate(h);
+        }
         Ok(Some(VecHits {
             index: "vi".into(),
             more: want < all.len(),
@@ -170,13 +180,17 @@ struct Run {
 }
 
 fn run(sql: &str, pending: bool) -> Run {
+    run_with(sql, pending, Fake::default())
+}
+
+fn run_with(sql: &str, pending: bool, fake: Fake) -> Run {
     let (mem, def) = table();
     let cat = {
         let (m, _) = table();
         m
     };
     let store: Arc<dyn Storage> = Arc::new(Store { mem, def, pending });
-    let fake = Arc::new(Fake::default());
+    let fake = Arc::new(fake);
     let mut session = Session::new(Persona::MariaDb);
     session.info.vectors = Some(Arc::clone(&fake) as Arc<dyn VectorIndexes>);
     let stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
@@ -310,4 +324,51 @@ fn other_shapes_read_every_row() {
     assert!(r.explain[0].starts_with("ALL:"), "{:?}", r.explain);
     assert!(r.asked.is_empty());
     assert_eq!(r.rows, exact(&q, 5, |_| true));
+}
+
+#[test]
+fn rows_the_statement_cannot_see_do_not_count() {
+    let (q, lit) = qlit();
+    // 20 keys nearer than any row, none of them visible to the statement
+    // (committed after its view): the list grows past them.
+    let r = run_with(
+        &format!("SELECT id FROM t ORDER BY VEC_DISTANCE_EUCLIDEAN(v, {lit}) LIMIT 10"),
+        false,
+        Fake {
+            ghosts: 20,
+            ..Fake::default()
+        },
+    );
+    assert_eq!(r.rows, exact(&q, 10, |_| true));
+    assert_eq!(r.asked, vec![10, 40], "{:?}", r.asked);
+    assert!(r.explain[0].starts_with("index:"), "{:?}", r.explain);
+}
+
+#[test]
+fn a_short_graph_or_an_impure_condition_reads_every_row() {
+    let (q, lit) = qlit();
+    // The graph holds 5 rows of 2,000 (stale): every row is read.
+    let r = run_with(
+        &format!("SELECT id FROM t ORDER BY VEC_DISTANCE_EUCLIDEAN(v, {lit}) LIMIT 10"),
+        false,
+        Fake {
+            holds: Some(5),
+            ..Fake::default()
+        },
+    );
+    assert!(r.explain[0].starts_with("ALL:"), "{:?}", r.explain);
+    assert_eq!(r.rows, exact(&q, 10, |_| true));
+    // A condition with effects of its own isn't run once per candidate.
+    let r = run(
+        &format!(
+            "SELECT id FROM t WHERE cat = 3 AND id >= RAND() - 1 ORDER BY VEC_DISTANCE_EUCLIDEAN(v, {lit}) LIMIT 10"
+        ),
+        false,
+    );
+    assert!(
+        r.asked.is_empty() && r.explain[0].starts_with("ALL:"),
+        "{:?}",
+        r.explain
+    );
+    assert_eq!(r.rows, exact(&q, 10, |i| i % 10 == 3));
 }

@@ -386,3 +386,122 @@ fn docs_search_keeps_operator_pages() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].page, "ops/failover");
 }
+
+/// A pack file of `version` with one operator page, written under the
+/// temporary directory; its path, its trailing SHA-256 and its contents
+/// digest.
+fn pack_file(name: &str, version: &str) -> (PathBuf, [u8; 32], [u8; 32]) {
+    let page = sprig_docs::page::parse_page(
+        "operate/failover.md",
+        "---\ntitle: Failover\naudience: [operator]\n---\n\n# Failover\n\nA cluster is unavailable when probes fail.\n",
+    )
+    .unwrap();
+    let mut chunks = sprig_docs::pack::chunk_pages(version, &[page]);
+    for c in &mut chunks {
+        c.set_embedding(&vec![0.05; sprig_docs::pack::DIM]);
+    }
+    let pack = sprig_docs::pack::Pack {
+        version: version.into(),
+        model_id: "test".into(),
+        model_sha256: [4; 32],
+        chunks,
+    };
+    let bytes = pack.to_bytes().unwrap();
+    let dir = std::env::temp_dir().join(format!("sprig-ctl-docs-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(sprig_docs::settings::pack_file_name(version));
+    std::fs::write(&path, &bytes).unwrap();
+    let sha = sprig_docs::pack::pack_sha256(&bytes).unwrap();
+    (path, sha, pack.content_sha256())
+}
+
+#[test]
+fn the_admin_agents_docs_search_reads_only_this_builds_pack() {
+    use sprig_docs::pack::Pinned;
+    let (path, sha, content) = pack_file("incidents", "0.9.0");
+    let host = |pin: Option<Pinned>, mismatch: &str| DocsHost {
+        pin,
+        mismatch: Some(mismatch.to_owned()),
+        ..DocsHost::at(path.clone())
+    };
+    let this = Pinned {
+        version: "0.9.0",
+        sha256: Some(sha),
+        content: None,
+    };
+    let elsewhere = Pinned {
+        version: "0.9.0",
+        sha256: Some([9; 32]),
+        content: Some((content, [4; 32])),
+    };
+    let other = Pinned {
+        content: Some(([8; 32], [4; 32])),
+        ..elsewhere
+    };
+    // This build's pack (its bytes, or its pages and model built on
+    // another machine), and any pack when none is compiled in: searched.
+    for (pin, mismatch) in [
+        (Some(this), "refuse"),
+        (Some(elsewhere), "refuse"),
+        (None, "refuse"),
+        (Some(other), "serve"),
+    ] {
+        let ix = host(pin, mismatch).index().unwrap();
+        assert_eq!(ix.search("cluster unavailable", 5).len(), 1, "{pin:?}");
+    }
+    // Another pack, refused: no search, and the reason names both digests
+    // and the setting.
+    let Err(e) = host(Some(other), "refuse").index() else {
+        panic!("refused");
+    };
+    assert_eq!(e.code(), Some(SprigCode::ConfigInvalid));
+    let why = e.to_string();
+    assert!(why.contains(&sprig_docs::pack::hex(&sha)), "{why}");
+    assert!(why.contains(&"08".repeat(32)), "{why}");
+    assert!(why.contains("docs.pack_mismatch = serve"), "{why}");
+    // A mismatched pack read while serving is allowed is dropped once the
+    // setting refuses it.
+    let mut h = host(Some(other), "serve");
+    h.index().unwrap();
+    assert!(
+        h.index
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|x| x.mismatched)
+    );
+    h.mismatch = Some("refuse".into());
+    assert!(h.index().is_err());
+    assert!(h.index.lock().unwrap().is_none());
+    // The verified pack stays cached whatever the setting.
+    let mut h = host(Some(this), "serve");
+    h.index().unwrap();
+    h.mismatch = Some("refuse".into());
+    h.index().unwrap();
+    assert!(
+        h.index
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|x| !x.mismatched)
+    );
+    // A replaced file is read again: another pack in its place is refused,
+    // although the verified one was cached.
+    let (other_path, _, _) = pack_file("incidents-other", "0.9.1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::copy(&other_path, &path).unwrap();
+    assert!(h.index().is_err());
+    let _ = std::fs::remove_dir_all(other_path.parent().unwrap());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn short_or_numeric_node_names_are_not_scrubbed() {
+    // Racks named 1, 2, 3 would turn the brief's own counts into
+    // placeholders; real host-like names are still registered.
+    let mut names = Names::new();
+    for n in ["1", "23", "ab", " 7 ", "1024", "rack-7", "eu-west-1a"] {
+        add_node_name(&mut names, NameKind::Host, n);
+    }
+    assert_eq!(names.len(), 2);
+}

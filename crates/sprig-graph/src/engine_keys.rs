@@ -17,6 +17,8 @@
 //!              g | M | 2 | kind u8 | id u32                      -> name
 //! counters     g | M | 0 | kind u8                               -> last id given u32
 //! indexes      g | M | 3 | id u32                                -> the definition
+//! vector indexes g | M | 6 | id u32                              -> the definition
+//!              (kept apart: writers and the planner never read them)
 //! schema lock  g | M | 9                                         (locked, never written)
 //! ```
 //!
@@ -63,6 +65,9 @@ pub(crate) const DICT_BY_NAME: u16 = 1;
 pub(crate) const DICT_BY_ID: u16 = 2;
 /// `M | 3`: index and constraint definitions.
 pub(crate) const INDEX_DEFS: u16 = 3;
+/// `M | 6`: vector index definitions ([`crate::vector`]). `M | 4` and
+/// `M | 5` are the statistics' families.
+pub(crate) const VECTOR_DEFS: u16 = 6;
 /// `M | 9`: the schema lock (no value is ever written).
 pub(crate) const SCHEMA_LOCK: u16 = 9;
 
@@ -227,6 +232,14 @@ impl GraphSpace {
     #[must_use]
     pub(crate) fn index_def(&self, id: u32) -> Vec<u8> {
         let mut k = self.prefix(0, kind::META, INDEX_DEFS);
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    }
+
+    /// A vector index definition.
+    #[must_use]
+    pub(crate) fn vector_def(&self, id: u32) -> Vec<u8> {
+        let mut k = self.prefix(0, kind::META, VECTOR_DEFS);
         k.extend_from_slice(&id.to_be_bytes());
         k
     }

@@ -29,6 +29,7 @@ use crate::layout::Space;
 use crate::store::{Batch, StoreError, Ticket, Unit};
 
 mod script;
+mod search;
 pub use script::ScriptTxn;
 
 /// A batch's replies and the ticket they wait for.
@@ -900,6 +901,10 @@ impl<U: Unit> EngineDb<U> {
     /// blocking command among them runs on its own, in order.
     pub async fn run_batch_as(&self, cmds: &[&[Bytes]], resp3: bool) -> Vec<Frame> {
         let names: Vec<String> = cmds.iter().map(|c| lower(c)).collect();
+        // `FT.*` (search indexes) run on their own, between batches.
+        if names.iter().any(|n| search::handles(n)) {
+            return self.run_with_search(cmds, resp3).await;
+        }
         let blocks: Vec<bool> = names
             .iter()
             .zip(cmds)
@@ -1081,7 +1086,7 @@ impl<U: Unit> EngineDb<U> {
 #[async_trait]
 impl<U: Unit> EngineDatabase for EngineDb<U> {
     fn runs(&self, name: &str) -> bool {
-        exec::runs(name)
+        exec::runs(name) || search::handles(name)
     }
 
     async fn run(&self, cmds: &[&[Bytes]], resp3: bool) -> Vec<Frame> {

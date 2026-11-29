@@ -212,10 +212,21 @@ pub fn cosine_top(query: &[f32], vectors: &[Vec<f32>], limit: usize) -> Vec<(usi
     top(
         vectors.iter().enumerate().map(|(i, v)| {
             let dot: f32 = v.iter().zip(query).map(|(a, b)| a * b).sum();
-            (i, f64::from(dot))
+            (i, similarity(dot))
         }),
         limit,
     )
+}
+
+/// A dot product as a ranking score: a non-finite one (a NaN or infinite
+/// value in either vector) ranks last, never first.
+#[must_use]
+pub fn similarity(dot: f32) -> f64 {
+    if dot.is_finite() {
+        f64::from(dot)
+    } else {
+        f64::NEG_INFINITY
+    }
 }
 
 fn top(scores: impl Iterator<Item = (usize, f64)>, limit: usize) -> Vec<(usize, f64)> {
@@ -394,6 +405,21 @@ pub fn ids(hits: &[(usize, f64)]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_non_finite_similarity_ranks_last() {
+        let q = vec![1.0_f32, 0.0];
+        let vectors = vec![
+            vec![0.5, 0.0],
+            vec![f32::NAN, 0.0],
+            vec![0.9, 0.0],
+            vec![f32::INFINITY, 0.0],
+        ];
+        let hits = cosine_top(&q, &vectors, 4);
+        assert_eq!(ids(&hits), vec![2, 0, 1, 3]);
+        assert!(similarity(f32::NAN).is_infinite() && similarity(f32::NAN) < 0.0);
+        assert!((similarity(0.25) - 0.25).abs() < 1e-9);
+    }
 
     #[test]
     fn analyzes_like_the_english_analyzer() {

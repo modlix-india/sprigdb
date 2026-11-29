@@ -67,8 +67,15 @@ const COMPACT_MIN: usize = 1_000;
 pub(crate) const MAX_CANDIDATES: usize = 10_000;
 /// How long a reader waits for the index to cover the latest commit.
 const FRESH_WAIT: Duration = Duration::from_secs(2);
-/// A failed index is built again at most this often.
-const RETRY_FAILED: Duration = Duration::from_secs(60);
+/// The node's memory kept free for everything else: a graph may grow past
+/// the engine's index budget while more than this share of the node's
+/// memory is available, percent.
+const NODE_RESERVE_PCT: u64 = 15;
+/// ... and never fewer bytes than this.
+const NODE_RESERVE_MIN: u64 = 512 << 20;
+/// A replica keeps the node's own (undeclared) graph of a unit it stopped
+/// leading this long before it drops it.
+const UNLED_KEEP: Duration = Duration::from_secs(300);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -311,6 +318,65 @@ struct KindState {
     compaction: Option<Compaction>,
     /// Bytes held from the index budget.
     permit: Option<sprig_engine::budget::Permit>,
+    /// Bytes past the engine's index budget, taken from the node's free
+    /// memory.
+    unbudgeted: u64,
+    /// A graph loaded from its file while its rows are read again: the
+    /// keys the read found (every other key went meanwhile).
+    reconcile: Option<std::collections::HashSet<Vec<u8>>>,
+    /// A save under way on a thread of its own: it writes a copy of the
+    /// graph as covering this log index.
+    saving: Option<(std::thread::JoinHandle<std::io::Result<()>>, u64, Instant)>,
+}
+
+/// The node's memory: (available, total) bytes, where the system says
+/// (Linux's `/proc/meminfo`); `None` elsewhere (the engine's budget alone
+/// decides then).
+fn node_memory() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|kb| kb << 10)
+    };
+    Some((field("MemAvailable:")?, field("MemTotal:")?))
+}
+
+/// Whether the node can give `more` bytes to a graph past the engine's
+/// index budget and still keep its reserve free.
+fn node_has_room(more: u64) -> bool {
+    #[cfg(test)]
+    if PRESSED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    node_memory().is_some_and(|(avail, total)| {
+        let reserve = (total * NODE_RESERVE_PCT / 100).max(NODE_RESERVE_MIN);
+        avail.saturating_sub(more) > reserve
+    })
+}
+
+/// Tests: the node is short of memory.
+#[cfg(test)]
+pub(crate) static PRESSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The error of a graph shed under memory pressure (paged out).
+fn paged_out(what: &str) -> SprigError {
+    let mut e = SprigError::new(
+        SprigCode::MemoryLimit,
+        format!(
+            "paged out under memory pressure ({what}); searches are exact until memory frees up"
+        ),
+    );
+    e.retryable = false;
+    e
+}
+
+/// Whether a failed index was paged out (shed for memory), not broken.
+pub(crate) fn is_paged_out(message: &str) -> bool {
+    message.contains("paged out under memory pressure")
 }
 
 /// The kind of apply-time index of one vector index.
@@ -427,6 +493,14 @@ impl VecKind {
                 }));
             }
         }
+        // The new vectors' memory is charged before they go in, so a batch
+        // the budget can't hold is never kept.
+        let now = self.read_graph().as_ref().map_or(0, Graph::bytes) as u64;
+        let more: u64 = ins
+            .iter()
+            .map(|(k, v)| (v.len() * 4 + k.len() + 8 * self.def.m + 128) as u64)
+            .sum();
+        self.charge_to(&mut st, now + more)?;
         // One batch per hold of the lock, so searches wait at most for
         // one batch.
         for part in ins.chunks(256) {
@@ -442,6 +516,14 @@ impl VecKind {
     /// Charges the graph's size to the index budget.
     fn charge(&self, st: &mut KindState) -> Result<()> {
         let bytes = self.read_graph().as_ref().map_or(0, Graph::bytes) as u64;
+        self.charge_to(st, bytes)
+    }
+
+    /// Holds `bytes` for the graph: from the engine's index budget first,
+    /// then from the node's free memory while it keeps its reserve; with
+    /// neither the graph is shed (paged out: its file stays, searches go
+    /// exact until memory frees up). Nothing changes when it can't.
+    fn charge_to(&self, st: &mut KindState, bytes: u64) -> Result<()> {
         let pool = &self.eng.budgets().index;
         if st.permit.is_none() {
             st.permit = Some(
@@ -452,27 +534,64 @@ impl VecKind {
         let Some(permit) = st.permit.as_mut() else {
             return Ok(());
         };
-        let held = permit.bytes();
+        let held = permit.bytes() + st.unbudgeted;
         if bytes > held {
-            if !permit.grow(bytes - held) {
-                let mut e = SprigError::new(
-                    SprigCode::MemoryLimit,
-                    format!(
-                        "the vector index on {} needs {} MB, more than the apply-time index \
-                         memory left ({} of {} MB used); searches of its table are exact",
-                        self.def.column_name,
-                        bytes >> 20,
-                        pool.used() >> 20,
-                        pool.limit() >> 20
-                    ),
-                );
-                e.retryable = false;
-                return Err(e);
+            let more = bytes - held;
+            if st.unbudgeted == 0 && permit.grow(more) {
+                return Ok(());
+            }
+            // Past the budget: the node's load decides.
+            let room = pool.limit().saturating_sub(pool.used());
+            let from_pool = if st.unbudgeted == 0 {
+                room.min(more)
+            } else {
+                0
+            };
+            if !node_has_room(more - from_pool) {
+                return Err(paged_out(&format!(
+                    "the graph on {} needs {} MB",
+                    self.def.column_name,
+                    bytes >> 20
+                )));
+            }
+            if from_pool > 0 && permit.grow(from_pool) {
+                st.unbudgeted += more - from_pool;
+            } else {
+                st.unbudgeted += more;
             }
         } else if held > bytes {
-            permit.shrink(held - bytes);
+            let mut less = held - bytes;
+            let off = less.min(st.unbudgeted);
+            st.unbudgeted -= off;
+            less -= off;
+            permit.shrink(less.min(permit.bytes()));
         }
         Ok(())
+    }
+
+    /// Under pressure a graph past the engine's budget is shed at its next
+    /// commit, before the node runs short.
+    fn shed_if_pressed(st: &KindState) -> Result<()> {
+        if st.unbudgeted > 0 && !node_has_room(0) {
+            return Err(paged_out(&format!(
+                "{} MB past the engine's index budget",
+                st.unbudgeted >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gives back the graph and everything it holds (the index failed).
+    fn release_all(&self) {
+        lock(&self.pending).clear();
+        let mut st = lock(&self.state);
+        st.compaction = None;
+        *self.write_graph() = None;
+        let _ = self.charge_to(&mut st, 0);
+        st.permit = None;
+        st.unbudgeted = 0;
+        st.reconcile = None;
+        st.dirty = false;
     }
 
     /// Starts a rebuild without the dead nodes when they pass a fifth, or
@@ -558,17 +677,6 @@ impl VecKind {
         }
     }
 
-    /// Writes the graph's file as covering `applied`.
-    fn save(&self, applied: u64) -> Result<()> {
-        let g = self.read_graph();
-        let meta = applied.to_le_bytes();
-        match g.as_ref() {
-            Some(g) => g.save(&self.file, &meta),
-            None => Graph::new(Params::new(1, self.def.metric())).save(&self.file, &meta),
-        }
-        .map_err(|e| SprigError::internal(format!("vector index file: {e}")))
-    }
-
     /// The `k` keys `search` finds nearest `q` in the graph (with the
     /// graph's distance), nearest first.
     fn search(&self, q: &[f32], k: usize, ef: usize) -> Vec<(Arc<[u8]>, f32)> {
@@ -589,6 +697,9 @@ impl VecKind {
 impl IndexStore for VecKind {
     fn upsert(&self, key: &[u8], row: &Bytes, _seq: u64) -> Result<()> {
         let v = self.vector_of(row)?;
+        if let Some(seen) = lock(&self.state).reconcile.as_mut() {
+            seen.insert(key.to_vec());
+        }
         self.queue((key.to_vec(), v))
     }
 
@@ -610,12 +721,63 @@ impl IndexStore for VecKind {
 
     fn commit(&self, _applied: u64) -> Result<()> {
         self.apply_pending()?;
+        // A graph loaded from its file and checked against a fresh read of
+        // the rows (the first commit ends that read): keys the read didn't
+        // find went while the graph was away.
+        let seen = lock(&self.state).reconcile.take();
+        if let Some(seen) = seen {
+            let mut g = self.write_graph();
+            if let Some(g) = g.as_mut() {
+                let gone: Vec<Arc<[u8]>> = g
+                    .live()
+                    .map(|(k, _)| Arc::clone(k))
+                    .filter(|k| !seen.contains(k.as_ref()))
+                    .collect();
+                for k in &gone {
+                    g.remove(k);
+                }
+            }
+            drop(g);
+            lock(&self.state).dirty = true;
+        }
         self.maybe_compact();
-        Ok(())
+        Self::shed_if_pressed(&lock(&self.state))
+    }
+
+    fn release(&self) {
+        self.release_all();
     }
 
     fn durable(&self, applied: u64) -> u64 {
         let mut st = lock(&self.state);
+        // A save that finished: the file covers its index now.
+        if st.saving.as_ref().is_some_and(|(j, _, _)| j.is_finished())
+            && let Some((j, at, t0)) = st.saving.take()
+        {
+            st.save_took = t0.elapsed();
+            match j.join() {
+                Ok(Ok(())) => {
+                    if st.saved_at.is_none() {
+                        let (n, bytes) = self.sizes();
+                        tracing::info!(index = %self.def.name, tenant = self.def.tenant, vectors = n, bytes,
+                            "vector index built and saved");
+                    }
+                    st.saved = st.saved.max(at);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(index = %self.def.name, error = %e, "vector index not saved; the log keeps what it needs");
+                    st.dirty = true;
+                }
+                Err(_) => {
+                    tracing::warn!(index = %self.def.name, "vector index save failed; the log keeps what it needs");
+                    st.dirty = true;
+                }
+            }
+            st.saved_at = Some(Instant::now());
+        }
+        if st.saving.is_some() {
+            return st.saved;
+        }
         // Nothing changed since the file was written: it covers `applied`
         // too (a restart replays from the higher of its trailer and the
         // floor).
@@ -627,29 +789,30 @@ impl IndexStore for VecKind {
         if st.saved_at.is_some_and(|t| t.elapsed() < every) {
             return st.saved;
         }
-        drop(st);
-        let t0 = Instant::now();
-        let r = self.save(applied);
-        let mut st = lock(&self.state);
-        st.save_took = t0.elapsed();
-        match r {
-            Ok(()) => {
-                if st.saved_at.is_none() {
-                    let (n, bytes) = self.sizes();
-                    tracing::info!(index = %self.def.name, tenant = self.def.tenant, vectors = n, bytes,
-                        "vector index built and saved");
+        // A copy of the graph is written on a thread of its own: neither
+        // this worker nor the searches wait for the file.
+        let copy = self.read_graph().as_ref().map(Graph::snapshot);
+        let (file, metric) = (self.file.clone(), self.def.metric());
+        let job = std::thread::Builder::new()
+            .name("sprig-vec-save".into())
+            .spawn(move || {
+                let meta = applied.to_le_bytes();
+                match copy {
+                    Some(g) => g.save(&file, &meta),
+                    None => Graph::new(Params::new(1, metric)).save(&file, &meta),
                 }
+            });
+        match job {
+            Ok(j) => {
                 st.dirty = false;
-                st.saved = applied;
-                st.saved_at = Some(Instant::now());
-                applied
+                st.saving = Some((j, applied, Instant::now()));
             }
             Err(e) => {
-                tracing::warn!(index = %self.def.name, error = %e, "vector index not saved; the log keeps what it needs");
+                tracing::warn!(index = %self.def.name, error = %e, "vector index save not started");
                 st.saved_at = Some(Instant::now());
-                st.saved
             }
         }
+        st.saved
     }
 }
 
@@ -659,7 +822,6 @@ pub(crate) struct VecIndex {
     kind: Arc<VecKind>,
     handle: Arc<Handle>,
     dir: PathBuf,
-    made: Instant,
 }
 
 impl std::fmt::Debug for VecIndex {
@@ -727,7 +889,17 @@ pub(crate) fn recover_node(d: &Arc<Dispatcher>) -> Vec<(UnitId, u64)> {
     }
     let m = Manager::new(d);
     let lows = m.reopen_all();
-    let _ = MANAGER.set(m);
+    let _ = MANAGER.set(Arc::clone(&m));
+    // The node's own graphs of units it no longer leads go after a while.
+    let _ = std::thread::Builder::new()
+        .name("sprig-vec-sweep".into())
+        .spawn(move || {
+            let mut since = HashMap::new();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+                m.sweep_unled(&mut since);
+            }
+        });
     lows
 }
 
@@ -737,6 +909,17 @@ fn remove_dir(dir: &Path) {
     {
         tracing::warn!(dir = %dir.display(), error = %e, "vector index files not removed");
     }
+}
+
+/// A fresh directory for `def`'s files, with its definition.
+fn write_def(dir: &Path, def: &VecDef) -> Result<()> {
+    remove_dir(dir);
+    std::fs::create_dir_all(dir)
+        .map_err(|e| SprigError::internal(format!("vector index directory: {e}")))?;
+    let json = serde_json::to_vec_pretty(def)
+        .map_err(|e| SprigError::internal(format!("vector index definition: {e}")))?;
+    std::fs::write(dir.join("def.json"), json)
+        .map_err(|e| SprigError::internal(format!("vector index definition: {e}")))
 }
 
 /// Every vector index directory under `root` with its definition.
@@ -844,7 +1027,9 @@ impl Manager {
         let eng = self.d.engine().clone();
         let mut lows = Vec::new();
         let mut t = lock(&self.tables);
+        let mut seeds: Vec<(VecDef, PathBuf, Graph)> = Vec::new();
         for (def, dir) in on_disk(&self.root) {
+            let mut seed = None;
             let opened = (|| -> Result<Option<(Arc<VecKind>, u64)>> {
                 let Ok((g, meta)) = Graph::load(&dir.join("graph.bin")) else {
                     return Ok(None);
@@ -857,7 +1042,11 @@ impl Manager {
                         .log_first_index_of(def.unit())
                         .is_none_or(|f| f > from + 1)
                 {
+                    // The log no longer reaches the file (an index paged out,
+                    // or down long): the file seeds a build that reads the
+                    // rows again, cheaper than inserting every vector anew.
                     let _ = eng.clear_log_floor(&def.floor_name());
+                    seed = Some(g);
                     return Ok(None);
                 }
                 let graph = (!g.is_empty() || g.nodes() > 0).then_some(g);
@@ -886,19 +1075,53 @@ impl Manager {
                             kind,
                             handle,
                             dir,
-                            made: Instant::now(),
                         }));
                 }
                 Ok(None) => {
-                    // Built again when next wanted.
-                    tracing::info!(dir = %dir.display(), "vector index file missing, damaged or too old; it is built again");
-                    let _ = eng.clear_log_floor(&def.floor_name());
-                    remove_dir(&dir);
+                    if let Some(g) = seed {
+                        seeds.push((def, dir, g));
+                    } else {
+                        // Built again when next wanted.
+                        tracing::info!(dir = %dir.display(), "vector index file missing or damaged; it is built again");
+                        let _ = eng.clear_log_floor(&def.floor_name());
+                        remove_dir(&dir);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(dir = %dir.display(), error = %e, "vector index not reopened; it is built again when used");
+                    let _ = eng.clear_log_floor(&def.floor_name());
                     remove_dir(&dir);
                 }
+            }
+        }
+        for (def, dir, g) in seeds {
+            match self.seeded(def.clone(), dir.clone(), None, g) {
+                Ok(ix) => {
+                    tracing::info!(index = %def.name, tenant = def.tenant, "vector index reopened from its file; its rows are read again");
+                    t.entry((def.tenant, def.object))
+                        .or_insert_with(|| TableIdx {
+                            version: 0,
+                            indexes: Vec::new(),
+                        })
+                        .indexes
+                        .push(ix);
+                }
+                Err(e) => {
+                    tracing::info!(dir = %dir.display(), error = %e, "vector index file not reused; it is built again when used");
+                    remove_dir(&dir);
+                }
+            }
+        }
+        // Floors no reopened index names (a directory that went, a
+        // definition that didn't parse) would keep their units' logs.
+        let named: std::collections::HashSet<String> = t
+            .values()
+            .flat_map(|x| x.indexes.iter().map(|i| i.def.floor_name()))
+            .collect();
+        for name in eng.log_floor_names("ai/vec/") {
+            if !named.contains(&name) {
+                tracing::info!(floor = %name, "vector index: a floor no index names any more is cleared");
+                let _ = eng.clear_log_floor(&name);
             }
         }
         lows
@@ -909,15 +1132,40 @@ impl Manager {
         remove_dir(&ix.dir);
     }
 
+    /// An index started from a graph its file held, while a fresh read of
+    /// the rows brings it up to date (vectors already in it cost nothing;
+    /// keys the read doesn't find are removed at its end).
+    fn seeded(
+        &self,
+        def: VecDef,
+        dir: PathBuf,
+        layout: Option<Layout>,
+        g: Graph,
+    ) -> Result<Arc<VecIndex>> {
+        let kind = kind_of(self.d.engine(), &def, &dir, layout, Some(g), 0)?;
+        {
+            let mut st = lock(&kind.state);
+            st.reconcile = Some(std::collections::HashSet::new());
+            st.dirty = true;
+        }
+        let handle = self.d.register(
+            def.floor_name(),
+            def.unit(),
+            def.prefix(),
+            Arc::clone(&kind) as Arc<dyn IndexStore>,
+            None,
+        );
+        Ok(Arc::new(VecIndex {
+            def,
+            kind,
+            handle,
+            dir,
+        }))
+    }
+
     fn create(&self, def: VecDef, layout: Layout) -> Result<Arc<VecIndex>> {
         let dir = def.dir(&self.root);
-        remove_dir(&dir);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| SprigError::internal(format!("vector index directory: {e}")))?;
-        let json = serde_json::to_vec_pretty(&def)
-            .map_err(|e| SprigError::internal(format!("vector index definition: {e}")))?;
-        std::fs::write(dir.join("def.json"), json)
-            .map_err(|e| SprigError::internal(format!("vector index definition: {e}")))?;
+        write_def(&dir, &def)?;
         let kind = kind_of(self.d.engine(), &def, &dir, Some(layout), None, 0)?;
         tracing::info!(index = %def.name, tenant = def.tenant, object = def.object,
             generation = def.generation, "vector index build started");
@@ -933,7 +1181,6 @@ impl Manager {
             kind,
             handle,
             dir,
-            made: Instant::now(),
         }))
     }
 
@@ -944,6 +1191,7 @@ impl Manager {
     ///
     /// # Errors
     /// An index couldn't be created.
+    #[allow(clippy::too_many_lines)] // the wanted list, then keep, re-page or build each
     pub(crate) fn sync_table(
         &self,
         tenant: u64,
@@ -961,6 +1209,7 @@ impl Manager {
         }
         if let Some(t) = tables.get(&(tenant, object))
             && t.version == def.version
+            && !t.indexes.iter().any(|x| x.handle.retry_due())
             && wants.iter().all(|w| {
                 t.indexes.iter().any(|x| {
                     Some(x.def.column) == sp.layout.current.columns().get(w.col).map(|c| c.id)
@@ -1007,8 +1256,15 @@ impl Manager {
                     && x.def.same(&want)
                     && match x.handle.phase() {
                         Phase::Ready | Phase::Building => true,
-                        // A failed index is tried again now and then.
-                        Phase::Failed(_) => x.made.elapsed() < RETRY_FAILED,
+                        // A failed index is built again (a fresh read of
+                        // its rows) at most once a minute; one paged out
+                        // for memory once the node has room again.
+                        Phase::Failed(m) => {
+                            !x.handle.retry_due()
+                                || (is_paged_out(&m)
+                                    && node_memory().is_some()
+                                    && !node_has_room(0))
+                        }
                         Phase::Stopped => false,
                     }
             }) {
@@ -1023,7 +1279,21 @@ impl Manager {
                 .map(|x| x.def.generation + 1)
                 .max()
                 .unwrap_or(0);
-            out.push(self.create(want, (*sp.layout).clone())?);
+            // A graph paged out for memory comes back from its file.
+            let seed = had
+                .iter()
+                .filter(|x| x.def.same(&want))
+                .filter(|x| matches!(x.handle.phase(), Phase::Failed(m) if is_paged_out(&m)))
+                .find_map(|x| Graph::load(&x.dir.join("graph.bin")).ok())
+                .map(|(g, _)| g);
+            match seed {
+                Some(g) => {
+                    let dir = want.dir(&self.root);
+                    write_def(&dir, &want)?;
+                    out.push(self.seeded(want, dir, Some((*sp.layout).clone()), g)?);
+                }
+                None => out.push(self.create(want, (*sp.layout).clone())?),
+            }
         }
         for (i, x) in had.iter().enumerate() {
             if !used[i] {
@@ -1100,6 +1370,30 @@ impl Manager {
             .find(|x| Some(x.def.column) == id && x.def.metric() == metric))
     }
 
+    /// Each vector index of `tenant`'s table `object` on this node: its
+    /// name and state (`building`, `ready`, `failed: <why>`), for `SHOW
+    /// INDEX` and `information_schema`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn states(&self, tenant: u64, object: u32) -> Vec<(String, String)> {
+        lock(&self.tables)
+            .get(&(tenant, object))
+            .map(|t| {
+                t.indexes
+                    .iter()
+                    .map(|x| {
+                        let st = match x.handle.phase() {
+                            Phase::Building => "building".to_owned(),
+                            Phase::Ready => "ready".to_owned(),
+                            Phase::Failed(m) => format!("failed: {m}"),
+                            Phase::Stopped => "dropped".to_owned(),
+                        };
+                        (x.def.name.clone(), st)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Stops every index's worker, keeping files and floors.
     #[cfg(test)]
     pub(crate) fn shutdown(&self) {
@@ -1108,6 +1402,43 @@ impl Manager {
             for ix in t.indexes {
                 self.d.stop(&ix.handle);
             }
+        }
+    }
+
+    /// Drops the node's own (undeclared) indexes of units this replica
+    /// hasn't led for [`UNLED_KEEP`]: only a leader searches them, and a
+    /// follower would keep paying for them (memory, applies).
+    fn sweep_unled(&self, since: &mut HashMap<String, Instant>) {
+        if crate::node_engine::engine_raft().is_none() {
+            return;
+        }
+        let eng = self.d.engine().clone();
+        let mut tables = lock(&self.tables);
+        let mut gone = Vec::new();
+        for t in tables.values_mut() {
+            t.indexes.retain(|ix| {
+                if ix.def.declared {
+                    return true;
+                }
+                let name = ix.def.floor_name();
+                if eng.leader_epoch(ix.def.unit()) > 0 {
+                    since.remove(&name);
+                    return true;
+                }
+                let t0 = *since.entry(name).or_insert_with(Instant::now);
+                if t0.elapsed() < UNLED_KEEP {
+                    return true;
+                }
+                gone.push(Arc::clone(ix));
+                false
+            });
+        }
+        tables.retain(|_, t| !t.indexes.is_empty());
+        drop(tables);
+        for ix in gone {
+            tracing::info!(index = %ix.def.name, tenant = ix.def.tenant, "vector index dropped: this replica no longer leads its unit");
+            since.remove(&ix.def.floor_name());
+            self.drop_index(&ix);
         }
     }
 
@@ -1205,6 +1536,33 @@ impl VecIndex {
         ef: usize,
         keep: Option<RowKeep<'_>>,
     ) -> Result<Option<Nearest>> {
+        // The catch-up wait and the candidates' reads block: off the
+        // runtime's worker.
+        let on_runtime = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if on_runtime {
+            tokio::task::block_in_place(|| self.nearest_now(d, q, k, ef, keep))
+        } else {
+            self.nearest_now(d, q, k, ef, keep)
+        }
+    }
+
+    fn nearest_now(
+        &self,
+        d: &Dispatcher,
+        q: &[f32],
+        k: usize,
+        ef: usize,
+        keep: Option<RowKeep<'_>>,
+    ) -> Result<Option<Nearest>> {
+        // A query the graph can't place (another length, a zero vector
+        // under cosine) is the exact plan's to answer.
+        let dims = self.kind.read_graph().as_ref().map(|g| g.params().dims);
+        if dims.is_some_and(|n| n != q.len())
+            || (self.def.metric() == Metric::Cosine && q.iter().all(|x| *x == 0.0))
+        {
+            return Ok(None);
+        }
         match self.handle.phase() {
             Phase::Ready => {}
             Phase::Building | Phase::Failed(_) | Phase::Stopped => return Ok(None),
@@ -1219,15 +1577,7 @@ impl VecIndex {
         {
             return Ok(None);
         }
-        let catch_up = || self.handle.sync(d, d.target(self.def.unit()), FRESH_WAIT);
-        let on_runtime = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let caught = if on_runtime {
-            tokio::task::block_in_place(catch_up)
-        } else {
-            catch_up()
-        };
-        match caught {
+        match self.handle.sync(d, d.target(self.def.unit()), FRESH_WAIT) {
             Ok(()) => {}
             // Still behind the latest commit (a burst of writes): this
             // search is exact; the graph is an optimisation, never a
@@ -1454,16 +1804,6 @@ impl StmtVectors {
     }
 }
 
-fn sql_err(e: &SprigError) -> sprig_exec::SqlError {
-    let p = e.protocol();
-    let state = match &p.sqlstate {
-        b"42000" => "42000",
-        b"40001" => "40001",
-        _ => "HY000",
-    };
-    sprig_exec::SqlError::new(p.mysql_errno, state, e.message.clone())
-}
-
 impl sprig_exec::VectorIndexes for StmtVectors {
     fn nearest(
         &self,
@@ -1496,22 +1836,36 @@ impl sprig_exec::VectorIndexes for StmtVectors {
             sprig_exec::VecMetric::Cosine => Metric::Cosine,
             sprig_exec::VecMetric::Euclidean => Metric::Euclidean,
         };
-        let Some(ix) = self
-            .m
-            .index_of(t.tenant, &t.def, &t.sp, col, metric)
-            .map_err(|e| sql_err(&e))?
-        else {
-            return Ok(None);
+        // Any trouble with the index makes this statement read every row:
+        // the graph is an optimisation, never a reason for it to fail.
+        let exact = |e: SprigError| {
+            tracing::warn!(table = %spec.table, error = %e, "vector index not used; the statement reads every row");
         };
-        let Some(found) = ix
-            .nearest(&self.m.d, q, want, ef, None)
-            .map_err(|e| sql_err(&e))?
-        else {
-            return Ok(None);
+        let ix = match self.m.index_of(t.tenant, &t.def, &t.sp, col, metric) {
+            Ok(Some(ix)) => ix,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                exact(e);
+                return Ok(None);
+            }
+        };
+        let found = match ix.nearest(&self.m.d, q, want, ef, None) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                exact(e);
+                return Ok(None);
+            }
         };
         let mut keys = Vec::with_capacity(found.hits.len());
         for h in &found.hits {
-            keys.push(ix.pk_of(&t.def, h).map_err(|e| sql_err(&e))?);
+            match ix.pk_of(&t.def, h) {
+                Ok(k) => keys.push(k),
+                Err(e) => {
+                    exact(e);
+                    return Ok(None);
+                }
+            }
         }
         Ok(Some(sprig_exec::VecHits {
             index: ix.name().to_owned(),

@@ -201,6 +201,7 @@ fn the_topology_names_engine_nodes_and_units() {
         nodes: [("active".to_owned(), 2), ("draining".to_owned(), 1)].into(),
         units: [(3, 40), (1, 1)].into(),
         clusters: Vec::new(),
+        engine_unknown: false,
     };
     assert_eq!(
         engine.summary(),
@@ -228,6 +229,16 @@ fn the_topology_names_engine_nodes_and_units() {
     assert_eq!(
         mixed.summary(),
         "Topology: 1 DC; this DC has 3 gateways, 1 worker, 3 engine nodes (2 active, 1 draining), 41 units (1 of 1 voter, 40 of 3 voters) and 1 MariaDB cluster (1 galera of 3 nodes)."
+    );
+    // The engine's registry couldn't be read: unknown, never "no replicated
+    // engine nodes".
+    let unknown = Topology {
+        engine_unknown: true,
+        ..one.clone()
+    };
+    assert_eq!(
+        unknown.summary(),
+        "Topology: 1 DC; this DC has 1 gateway, 0 workers and engine nodes and units unknown (their registry couldn't be read)."
     );
     // The serialized shape of an older record (no nodes or units) still reads.
     let old: Topology =

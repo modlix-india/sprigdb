@@ -233,8 +233,9 @@ pub(super) struct EngineSearch {
     pub bound: bool,
     /// Hits wanted.
     pub limit: usize,
-    /// The keyword list's weight in fusion.
-    pub weight: f64,
+    /// The query's exact identifiers, which lead the hits when a keyword
+    /// hit names one ([`sprig_docs::chunk::query_terms`]).
+    pub query_ids: Vec<String>,
     /// The session's `NO_BACKSLASH_ESCAPES`.
     pub nbe: bool,
     /// `ai.retrieval.max_scan_chunks`.
@@ -397,6 +398,18 @@ impl PassSession {
                 return None;
             }
         };
+        // A graph holding far fewer chunks than the index counts is stale
+        // (or still catching up): the scan answers.
+        if let Some(n) = ix
+            .progress
+            .get("chunks")
+            .and_then(serde_json::Value::as_u64)
+        {
+            let expect = n.min(MAX_CANDIDATES as u64);
+            if (found.hits.len() as u64) * 10 < expect * 9 {
+                return None;
+            }
+        }
         let pos = |n: &str| names.iter().position(|c| c == n);
         let kpos: Vec<usize> = keys
             .iter()
@@ -692,7 +705,7 @@ impl PassSession {
                         index: ix,
                         db,
                         table,
-                        hits: fuse(&kw, &vecs, s.weight, s.limit),
+                        hits: fuse(&kw, &vecs, &s.query_ids, s.limit),
                         shards: 1,
                         keyword_skipped: over,
                         vector_skipped,
@@ -710,7 +723,7 @@ impl PassSession {
                 .map(|(_, c)| c)
                 .filter(|c| visible.contains(&c.key))
                 .collect();
-            let hits = fuse(&kw, &vecs, s.weight, s.limit);
+            let hits = fuse(&kw, &vecs, &s.query_ids, s.limit);
             let hidden = rows.len() > visible.len();
             if hits.len() >= s.limit || !full || !hidden || per_list >= MAX_CANDIDATES {
                 return Ok((

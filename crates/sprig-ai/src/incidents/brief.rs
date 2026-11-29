@@ -75,6 +75,10 @@ pub struct Topology {
     /// an engine-only deployment).
     #[serde(default)]
     pub clusters: Vec<ClusterShape>,
+    /// The engine's node and unit registry couldn't be read: its part of
+    /// the summary is unknown, not empty (`nodes` and `units` are empty).
+    #[serde(default)]
+    pub engine_unknown: bool,
 }
 
 /// One MariaDB cluster's shape.
@@ -101,7 +105,11 @@ impl Topology {
             plural(self.workers, "worker", "workers"),
         ];
         let nodes: u32 = self.nodes.values().sum();
-        if nodes > 0 {
+        if self.engine_unknown {
+            parts.push(
+                "engine nodes and units unknown (their registry couldn't be read)".to_owned(),
+            );
+        } else if nodes > 0 {
             let states: Vec<String> = self.nodes.iter().map(|(s, n)| format!("{n} {s}")).collect();
             parts.push(format!(
                 "{} ({})",

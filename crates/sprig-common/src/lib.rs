@@ -22,6 +22,7 @@ pub mod error;
 pub mod https;
 pub mod ids;
 pub mod incidents;
+pub mod memory;
 pub mod names;
 pub mod net;
 pub mod outbound;

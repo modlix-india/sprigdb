@@ -837,6 +837,13 @@ pub fn run<B: Batch>(cx: &mut Cx<'_, B>, name: &str, a: &[Bytes]) -> Out {
     if let Some(out) = streams::run(cx, name, a) {
         return out;
     }
+    // Search commands run on their own, outside a transaction.
+    if name.starts_with("ft.") {
+        return Ok(Frame::err(&format!(
+            "'{}' can't run inside MULTI or a script on a database stored on the SprigDB engine",
+            name.to_ascii_uppercase()
+        )));
+    }
     Ok(reply::unknown(&a[0], &a[1..]))
 }
 

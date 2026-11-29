@@ -1707,3 +1707,89 @@ fn a_replica_back_from_a_short_stop_catches_up_from_the_log() {
         "the replica got a snapshot instead of the log"
     );
 }
+
+/// SE682: a snapshot a leader builds for a lagging replica keeps the log
+/// above its index until the replica has it, so the replica installs it
+/// and catches up from the log while writes and checkpoints go on. Before,
+/// a checkpoint's trim past the snapshot's index (during its build or its
+/// transfer) made it useless: the leader dropped it and built another, and
+/// under steady writes the replica never caught up (n-bulk's OCI rerun:
+/// 28.9 GB snapshots built for 6-10 minutes each, one after another).
+#[test]
+fn a_snapshot_for_a_lagging_replica_is_sent_and_used_while_writes_and_trims_go_on() {
+    // Little log kept for replicas, so a stopped replica needs a snapshot.
+    let mut c = Cluster::with_config("snap-pin", |_| RaftConfig {
+        retain_log_bytes: 64 << 10,
+        ..fast()
+    });
+    let tenant = TENANT + 34;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    fill(&c, unit, tenant, 8);
+    c.converged(unit);
+    let leader = c.leader(unit);
+    let away = VOTERS.into_iter().find(|id| *id != leader).unwrap();
+    c.kill(away);
+    // It misses more than the leader keeps for it.
+    for i in 0..400u64 {
+        c.put(unit, &key(tenant, 1 << 30 | i), &[3u8; 1024]);
+    }
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+    }
+    // The transfer takes a few seconds: writes and trims go on meanwhile.
+    for r in c.replicas.values() {
+        r.node.node().set_snapshot_rate(2 << 20);
+    }
+    // Snapshots built on every node (a leader change meanwhile counts too).
+    let built = |c: &Cluster| -> u64 {
+        c.replicas
+            .values()
+            .map(|r| r.node.node().stats().snapshots_built)
+            .sum()
+    };
+    let before = built(&c);
+    c.start(away);
+    c.replicas[&away].node.node().set_snapshot_rate(2 << 20);
+    let started = Instant::now();
+    let mut i = 0u64;
+    let caught_up = loop {
+        let k = key(tenant, 1 << 31 | i);
+        // 4 KiB a write: more than the leader keeps for a lagging replica
+        // (64 KiB here) is written while the snapshot is built and sent.
+        c.put(unit, &k, &[4u8; 4096]);
+        for r in c.replicas.values() {
+            r.engine.checkpoint().unwrap();
+        }
+        // A write from after it came back has reached it.
+        // (Writes go on for a while after the transfer: a replica given a
+        // snapshot it can't catch up from needs another.)
+        if i > 60
+            && c.try_get(away, &key(tenant, 1 << 31 | (i - 10)))
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            break true;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            break false;
+        }
+        i += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let n = built(&c) - before;
+    eprintln!(
+        "snap-pin: caught up {caught_up} after {:?}, {i} writes, {n} snapshots built",
+        started.elapsed()
+    );
+    for (id, r) in &c.replicas {
+        eprintln!("snap-pin: node {id} {:?}", r.node.node().stats());
+    }
+    assert!(
+        caught_up,
+        "the replica never caught up while writes went on ({n} snapshots built)"
+    );
+    assert_eq!(n, 1, "the leader built {n} snapshots for one replica");
+    c.converged(unit);
+}

@@ -7,7 +7,12 @@
 //!   default `/var/lib/sprigdb/engine`;
 //! - `SPRIGDB_ENGINE_STORE`: `rocks` (default) or `mem` (an in-memory store
 //!   rebuilt from the log at start; for tests);
-//! - `SPRIGDB_ENGINE_MB`: its memory in MiB, default 1,024;
+//! - `SPRIGDB_ENGINE_MB`: its memory in MiB; default 40% of the process's
+//!   cgroup memory limit when it has one (a `systemd-run -p MemoryMax`
+//!   unit, a pod's limit), else 1,024 (SE680). A value above 60% of the
+//!   limit is used but warned about: the engine's budget is its cache,
+//!   memtables and pools, and the rest of the process (sessions, the Raft
+//!   log, the allocators' slack) needs the remainder;
 //! - `SPRIGDB_ENGINE_RAFT_ID` and `SPRIGDB_ENGINE_RAFT_PEERS`: when both are
 //!   set, this node is one replica of several: every tenant's unit commits
 //!   through Raft with the listed nodes as its voters (a majority synced),
@@ -467,6 +472,10 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
     }
     let node = raft.node.node();
     let idx = engine.data_dir().join("idx").join(format!("u{tenant}"));
+    let vidx = engine
+        .data_dir()
+        .join(crate::engine::vector::ROOT)
+        .join(format!("u{tenant}"));
     let snaps = sprig_raft::EngineSnapshots::new(engine);
     let mut n = 0;
     for g in node.groups() {
@@ -492,8 +501,16 @@ pub(crate) fn drop_tenant_units(tenant: u64) -> usize {
     if n > 0 {
         // Its full-text indexes' files (built on every replica as entries
         // apply) go too; nothing reopens them.
-        if let Some(m) = crate::engine::vector::manager() {
-            m.forget_tenant(tenant);
+        match crate::engine::vector::manager() {
+            Some(m) => m.forget_tenant(tenant),
+            // Not started yet (the sweep at start): only the files.
+            None => {
+                if let Err(e) = std::fs::remove_dir_all(&vidx)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(dir = %vidx.display(), error = %e, "a deleted tenant's vector index files weren't removed");
+                }
+            }
         }
         match crate::engine::fulltext::manager() {
             Some(m) => m.forget_tenant(tenant),
@@ -951,11 +968,24 @@ fn raft_from(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<RaftSetup
 /// # Errors
 /// `SPRIGDB_ENGINE_STORE` or `SPRIGDB_ENGINE_MB` has a value it can't use.
 pub fn config_from_env() -> Result<EngineConfig> {
-    config_from(|k| std::env::var(k).ok())
+    config_from(
+        |k| std::env::var(k).ok(),
+        sprig_common::memory::cgroup_limit(),
+    )
 }
 
+/// The engine's share of a cgroup memory limit when `SPRIGDB_ENGINE_MB`
+/// isn't set, percent.
+pub const ENGINE_SHARE_OF_LIMIT_PCT: u64 = 40;
+/// Above this share of the cgroup limit an explicit `SPRIGDB_ENGINE_MB` is
+/// warned about, percent.
+pub const ENGINE_SHARE_WARN_PCT: u64 = 60;
+
 /// The engine's settings from `lookup` (a variable's value by name).
-fn config_from(lookup: impl Fn(&str) -> Option<String>) -> Result<EngineConfig> {
+fn config_from(
+    lookup: impl Fn(&str) -> Option<String>,
+    limit: Option<u64>,
+) -> Result<EngineConfig> {
     let var = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
     let dir = var(DIR_VAR).map_or_else(|| PathBuf::from("/var/lib/sprigdb/engine"), PathBuf::from);
     let mut cfg = EngineConfig::new(dir);
@@ -968,10 +998,27 @@ fn config_from(lookup: impl Fn(&str) -> Option<String>) -> Result<EngineConfig> 
             )));
         }
     };
+    let limit_mb = limit.map(|b| b >> 20);
     if let Some(mb) = var(MB_VAR) {
         cfg.budget.engine_mb = mb.trim().parse().map_err(|_| {
             SprigError::internal(format!("{MB_VAR} must be a number of MiB, not '{mb}'"))
         })?;
+        if let Some(l) = limit_mb
+            && cfg.budget.engine_mb > l * ENGINE_SHARE_WARN_PCT / 100
+        {
+            tracing::warn!(
+                engine_mb = cfg.budget.engine_mb,
+                limit_mb = l,
+                "{MB_VAR} is more than {ENGINE_SHARE_WARN_PCT}% of the process's memory limit: the rest of the process may not fit"
+            );
+        }
+    } else if let Some(l) = limit_mb {
+        cfg.budget.engine_mb = (l * ENGINE_SHARE_OF_LIMIT_PCT / 100).max(64);
+        tracing::info!(
+            engine_mb = cfg.budget.engine_mb,
+            limit_mb = l,
+            "the engine's memory: {ENGINE_SHARE_OF_LIMIT_PCT}% of the process's memory limit"
+        );
     }
     Ok(cfg)
 }
@@ -1545,11 +1592,36 @@ mod tests {
     use super::*;
 
     fn cfg(vars: &[(&str, &str)]) -> Result<EngineConfig> {
-        config_from(|k| {
-            vars.iter()
-                .find(|(n, _)| *n == k)
-                .map(|(_, v)| (*v).to_owned())
-        })
+        config_from(
+            |k| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            },
+            None,
+        )
+    }
+
+    /// SE680: under a cgroup memory limit and without `SPRIGDB_ENGINE_MB`,
+    /// the engine takes 40% of the limit; an explicit value wins.
+    #[test]
+    fn the_engine_takes_a_share_of_the_memory_limit() {
+        let lookup = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let c = config_from(lookup(&[]), Some(4 << 30)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.budget.engine_mb, 4096 * 40 / 100);
+        let c = config_from(lookup(&[]), Some(1 << 30)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.budget.engine_mb, 409);
+        let c = config_from(lookup(&[]), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.budget.engine_mb, 1024);
+        let c = config_from(lookup(&[(MB_VAR, "2048")]), Some(4 << 30))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.budget.engine_mb, 2048);
     }
 
     #[test]

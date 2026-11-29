@@ -643,7 +643,10 @@ impl Parser {
                 kind = IndexKind::Text;
             }
             n = 2;
-        } else if ["POINT", "FULLTEXT", "VECTOR", "LOOKUP", "BTREE"]
+        } else if self.is_kw_at(1, "VECTOR") && self.is_kw_at(2, "INDEX") {
+            kind = IndexKind::Vector(crate::ast::VectorConfig::default());
+            n = 2;
+        } else if ["POINT", "FULLTEXT", "LOOKUP", "BTREE"]
             .iter()
             .any(|k| self.is_kw_at(1, k))
             && self.is_kw_at(2, "INDEX")
@@ -727,16 +730,33 @@ impl Parser {
             }
         } else {
             self.expect_kw("ON")?;
-            self.expect_sym("(")?;
+            // A vector index may name its property without parentheses.
+            let bare = matches!(kind, IndexKind::Vector(_)) && !self.is_sym("(");
+            if !bare {
+                self.expect_sym("(")?;
+            }
             loop {
                 prop(self)?;
-                if !self.accept_sym(",") {
+                if bare || !self.accept_sym(",") {
                     break;
                 }
             }
-            self.expect_sym(")")?;
+            if !bare {
+                self.expect_sym(")")?;
+            }
         }
-        if self.accept_kw("OPTIONS") {
+        if let IndexKind::Vector(cfg) = &mut kind {
+            if props.len() != 1 {
+                return Err(SprigError::new(
+                    SprigCode::GraphSyntax,
+                    "Only single property vector indexes are supported",
+                ));
+            }
+            if self.accept_kw("OPTIONS") {
+                let m = self.map_literal()?;
+                *cfg = crate::vector::config_of(&m)?;
+            }
+        } else if self.accept_kw("OPTIONS") {
             // Index providers and configuration don't apply here.
             let _ = self.map_literal()?;
         }

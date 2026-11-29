@@ -22,6 +22,7 @@ use sprig_engine::{EngineConfig, StoreKind};
 use sprig_exec::VectorIndexes as _;
 
 use super::*;
+use crate::engine::applyidx::{IndexStore, Phase};
 use crate::engine::keys::Space;
 use crate::engine::row::{self, Datum};
 use crate::engine::table;
@@ -365,6 +366,17 @@ async fn builds_follows_recovers_and_rebuilds() {
         model.insert(9_999, (1, Some(vec_of(9_999, 0))));
         assert!(rebuilt, "no rebuild");
         check(&m, &def, &sp, &model, "after the rebuild");
+        // The unit took a snapshot (its rows came in without the log):
+        // the graph is built again from the rows and answers as before.
+        let unit = ix.def.unit();
+        m.d.reset_unit(unit, eng.last_applied_of(unit));
+        for _ in 0..200 {
+            if ix.phase() == Phase::Ready && ix.sizes().0 > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        check(&m, &def, &sp, &model, "after a snapshot's reset");
         m.shutdown();
     }
     // A damaged file: the index is built again from the rows.
@@ -375,9 +387,10 @@ async fn builds_follows_recovers_and_rebuilds() {
             .unwrap_or_else(|| panic!("no index on disk"))
             .1
             .join("graph.bin");
+        // The header's node count damaged: refused before any allocation,
+        // the node comes up and searches exactly until it is built again.
         let mut b = std::fs::read(&file).unwrap_or_else(|e| panic!("{e}"));
-        let at = b.len() / 3;
-        b[at] ^= 0x10;
+        b[25..33].copy_from_slice(&(1u64 << 31).to_le_bytes());
         std::fs::write(&file, &b).unwrap_or_else(|e| panic!("{e}"));
         let eng = open(&dir.0);
         let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
@@ -406,4 +419,135 @@ fn stored_vectors_decode_only_when_they_are_vectors() {
     assert_eq!(floats_of(&Datum::Bytes(Bytes::new())), None);
     assert_eq!(floats_of(&Datum::Null), None);
     assert_eq!(floats_of(&Datum::Bytes(bytes_of(&[f32::NAN]))), None);
+}
+
+/// An index whose rows can't be indexed: the framework's failure path.
+struct Failing;
+
+impl IndexStore for Failing {
+    fn upsert(&self, _key: &[u8], _row: &Bytes, _seq: u64) -> sprig_common::Result<()> {
+        Err(SprigError::internal("this index refuses every row"))
+    }
+    fn delete(&self, _key: &[u8]) -> sprig_common::Result<()> {
+        Ok(())
+    }
+    fn clear(&self) -> sprig_common::Result<()> {
+        Ok(())
+    }
+    fn commit(&self, _applied: u64) -> sprig_common::Result<()> {
+        Ok(())
+    }
+}
+
+fn trims_past(eng: &sprig_engine::Engine, unit: sprig_engine::UnitId, past: u64) -> bool {
+    eng.checkpoint().unwrap_or_else(|e| panic!("{e}"));
+    eng.log_first_index_of(unit).is_none_or(|f| f > past)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // two failures, each with its floor, trim, budget and retry
+async fn a_failed_index_holds_no_floor_or_memory_and_is_built_again() {
+    const T2: u64 = 61_306_000_779;
+    let dir = TempDir::new();
+    let mut cfg = EngineConfig::new(&dir.0);
+    cfg.store = StoreKind::Rocks;
+    cfg.checkpoint_interval = Duration::ZERO;
+    // A 20 MB engine: 2 MB for apply-time indexes, 1 MB for one tenant.
+    cfg.budget.engine_mb = 20;
+    let eng = sprig_engine::Engine::open(cfg).unwrap_or_else(|e| panic!("{e}"));
+    let def = def();
+    let sp = Space::plain(T2, 41, Vec::new(), false, &def);
+    let unit = sprig_engine::Engine::unit_of_tenant(T2);
+    let rows: Vec<(i64, i64, Option<Vec<f32>>)> = (0..8_000)
+        .map(|id| (id, id % 10, Some(vec_of(id, 0))))
+        .collect();
+    put(&eng, &def, &sp, &rows).await;
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+
+    // 1. Any index that fails (here one that refuses every row): no floor,
+    //    the unit's log trims as if it weren't there.
+    let before = eng.last_applied_of(unit);
+    let h = m.d.register(
+        "ai/test/failing".into(),
+        unit,
+        keys::rows_prefix(T2, 41, 0),
+        Arc::new(Failing) as Arc<dyn IndexStore>,
+        None,
+    );
+    assert!(h.wait_built(Duration::from_secs(30)).is_err());
+    assert!(matches!(h.phase(), Phase::Failed(_)));
+    assert!(eng.log_floor_of(unit, "ai/test/failing").is_none());
+    put(&eng, &def, &sp, &[(9_000, 1, Some(vec_of(9_000, 0)))]).await;
+    assert!(
+        trims_past(&eng, unit, before),
+        "a failed index kept the log"
+    );
+    m.d.drop_index(&h);
+
+    // 2. A vector graph past the engine's index budget on a node short of
+    //    memory: shed (paged out) at the charge before the batch goes in,
+    //    its memory given back, no floor, the table's searches exact.
+    PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let ix = m
+        .ensure_column(T2, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    let err = ix
+        .handle
+        .wait_built(Duration::from_secs(60))
+        .expect_err("shed");
+    assert!(is_paged_out(&err.message), "{err}");
+    assert!(
+        m.states(T2, 41)
+            .iter()
+            .any(|(_, st)| st.starts_with("failed: paged out"))
+    );
+    assert_eq!(
+        eng.budgets().index.used(),
+        0,
+        "the graph's memory went back"
+    );
+    assert!(ix.kind.read_graph().is_none());
+    assert!(eng.log_floor_of(unit, &ix.def.floor_name()).is_none());
+    let before = eng.last_applied_of(unit);
+    put(&eng, &def, &sp, &[(9_001, 1, Some(vec_of(9_001, 0)))]).await;
+    assert!(trims_past(&eng, unit, before), "a shed graph kept the log");
+    assert!(
+        m.nearest(
+            T2,
+            &def,
+            &sp,
+            2,
+            Metric::Euclidean,
+            &vec_of(5, 0),
+            10,
+            64,
+            None
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .is_none(),
+        "a shed graph answers: the caller searches exactly"
+    );
+    // While the node stays short, it stays shed; once memory frees up the
+    // next use (past the retry interval) builds it again from the rows,
+    // past the engine's budget into the node's free memory.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let still = m
+        .index_of(T2, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    assert_eq!(still.def.generation, ix.def.generation);
+    PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let rebuilt = m
+        .index_of(T2, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    assert!(rebuilt.def.generation > ix.def.generation);
+    rebuilt
+        .handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rebuilt.sizes().0, 8_000 + 2);
+    assert!(eng.budgets().index.used() > 0);
+    m.shutdown();
 }

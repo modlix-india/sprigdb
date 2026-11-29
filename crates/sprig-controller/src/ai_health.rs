@@ -814,17 +814,19 @@ impl HealthEnv for ControllerHealth {
                 paths.push(dir.join(&name));
             }
         }
-        for p in paths {
-            if let Ok(bytes) = std::fs::read(&p) {
-                let pack = sprig_docs::pack::Pack::from_bytes(&bytes).map_err(|e| {
-                    SprigError::new(SprigCode::ConfigInvalid, format!("{}: {e}", p.display()))
-                })?;
-                return Ok(Some(catalog_of_pack(&pack)));
-            }
+        let mut refused = Vec::new();
+        if let Some(c) = target_of_files(
+            version,
+            &paths,
+            sprig_docs::pack::pinned().as_ref(),
+            crate::ai_incidents::pack_refuses_mismatch(self.live.as_ref()),
+            &mut refused,
+        )? {
+            return Ok(Some(c));
         }
         // The pack loaded into the system cluster's docs index.
         let Some(cluster) = self.registry.system_cluster().await? else {
-            return Ok(None);
+            return refused_or_none(&refused);
         };
         let pool = self.pools.writer(&cluster).await?;
         let mut conn = pool.get_conn_bounded().await.map_err(|e| {
@@ -845,10 +847,73 @@ impl HealthEnv for ControllerHealth {
             .await
             .unwrap_or_default();
         if texts.is_empty() {
-            return Ok(None);
+            return refused_or_none(&refused);
         }
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         Ok(Some(Catalog::from_reference(version, &refs)))
+    }
+}
+
+/// The catalog of `version`'s docs pack in the first of `paths` that holds
+/// it.
+///
+/// - A file whose pack describes another release is passed over (a pack
+///   renamed or copied under the wrong name).
+/// - A pack of the release this binary was built for is checked against
+///   the pack compiled in, as a gateway checks its own
+///   ([`crate::ai_incidents::admit_pack`]): another pack is refused (its
+///   reason added to `refused`, the next file tried) or read flagged, as
+///   `docs.pack_mismatch` says. A pack of another release can't be checked
+///   by this binary; its own checksum is what holds.
+///
+/// # Errors
+/// `ConfigInvalid` for a file that isn't a good pack.
+pub(crate) fn target_of_files(
+    version: &str,
+    paths: &[std::path::PathBuf],
+    pin: Option<&sprig_docs::pack::Pinned>,
+    refuse: bool,
+    refused: &mut Vec<String>,
+) -> Result<Option<Catalog>> {
+    for p in paths {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        let pack = sprig_docs::pack::Pack::from_bytes(&bytes).map_err(|e| {
+            SprigError::new(SprigCode::ConfigInvalid, format!("{}: {e}", p.display()))
+        })?;
+        if pack.version != version {
+            refused.push(format!(
+                "{} holds the docs of release {}, not {version}",
+                p.display(),
+                pack.version
+            ));
+            continue;
+        }
+        if pin.is_some_and(|pin| pin.version == version) {
+            let sha = sprig_docs::pack::pack_sha256(&bytes).unwrap_or_default();
+            if let Err(why) = crate::ai_incidents::admit_pack(p, &pack, &sha, pin, refuse) {
+                tracing::error!(event = "docs.pack.refused", pack = %p.display(),
+                    "{why}; the upgrade check doesn't read it");
+                refused.push(why);
+                continue;
+            }
+        }
+        return Ok(Some(catalog_of_pack(&pack)));
+    }
+    Ok(None)
+}
+
+/// No catalog found: the refusals' reasons when files were passed over,
+/// else none.
+fn refused_or_none(refused: &[String]) -> Result<Option<Catalog>> {
+    if refused.is_empty() {
+        Ok(None)
+    } else {
+        Err(SprigError::new(
+            SprigCode::ConfigInvalid,
+            format!("no usable docs pack: {}", refused.join("; ")),
+        ))
     }
 }
 

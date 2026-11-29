@@ -425,3 +425,41 @@ async fn the_loader_verifies_once_per_process_and_asserts_the_reader_once() {
     assert!(bad.pack().is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn the_loader_loads_only_this_builds_pack_into_the_clusters() {
+    use sprig_docs::pack::Pinned;
+    let (bytes, p) = pack("1.0.0", 3);
+    let path = std::path::Path::new("/x/sprig-docs-1.0.0.pack");
+    let parsed = Pack::from_bytes(&bytes).unwrap();
+    let this = Pinned {
+        version: "1.0.0",
+        sha256: Some(p.sha256),
+        content: None,
+    };
+    let other = Pinned {
+        version: "1.0.0",
+        sha256: Some([9; 32]),
+        content: Some(([8; 32], parsed.model_sha256)),
+    };
+    // This build's pack, or none compiled in: loaded, not flagged.
+    for pin in [Some(&this), None] {
+        let l = LoadedPack::admitted(&bytes, path, pin, true).unwrap();
+        assert!(!l.mismatched);
+        assert_eq!(l.digest, p.digest);
+    }
+    // Another pack: refused (nothing reaches the clusters), or loaded
+    // flagged.
+    let e = LoadedPack::admitted(&bytes, path, Some(&other), true).unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::ConfigInvalid));
+    assert!(
+        e.message.contains("docs.pack_mismatch = serve"),
+        "{}",
+        e.message
+    );
+    assert!(
+        LoadedPack::admitted(&bytes, path, Some(&other), false)
+            .unwrap()
+            .mismatched
+    );
+}

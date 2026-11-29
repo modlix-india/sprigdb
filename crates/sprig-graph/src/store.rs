@@ -717,6 +717,12 @@ pub trait GraphStore: Send {
         Vec::new()
     }
 
+    /// The graph's vector indexes ([`crate::vector`]): kept apart from
+    /// [`GraphStore::indexes`], which the planner and the writers use.
+    fn vector_indexes(&self) -> Vec<IndexDef> {
+        Vec::new()
+    }
+
     /// Runs an index or constraint command (outside the data
     /// transaction): the counters it changed.
     ///

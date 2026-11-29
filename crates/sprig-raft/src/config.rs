@@ -30,7 +30,11 @@ pub struct RaftConfig {
     /// Store liveness: a frame goes to every peer node at least this often.
     pub liveness_interval: Duration,
     /// Store liveness: a peer node silent this long is taken as down, and
-    /// the quiesced groups it leads wake up.
+    /// the quiesced groups it leads wake up. Never less than the longest
+    /// election timeout ([`RaftConfig::peer_timeout`]), and only once this
+    /// node's own driver has also counted that many ticks since the peer's
+    /// last frame: a node whose driver was held up (a CPU-starved host, a
+    /// long turn) does not take its peers for dead.
     pub liveness_timeout: Duration,
     /// The most entry bytes in one append message.
     pub max_size_per_msg: u64,
@@ -124,6 +128,12 @@ pub struct RaftConfig {
     /// a group trimmed at open keeps this much below the store's applied
     /// index (it may lead next).
     pub retain_log_bytes: u64,
+    /// The most bytes of log a leader keeps above a snapshot it is building
+    /// or sending to a replica, so the replica can catch up from the log
+    /// once the snapshot is installed. Trims stop at the snapshot's index
+    /// while the entries above it come to at most this; past it the leader
+    /// trims anyway and builds a newer snapshot when the replica asks.
+    pub snapshot_pin_bytes: u64,
 }
 
 /// [`RaftConfig::recovery_cap`]: `None` for a group means no cap.
@@ -177,6 +187,7 @@ impl Default for RaftConfig {
             max_apply_bytes: 64 << 20,
             recovery_cap: None,
             retain_log_bytes: 64 << 20,
+            snapshot_pin_bytes: 256 << 20,
         }
     }
 }
@@ -254,5 +265,37 @@ impl RaftConfig {
     #[must_use]
     pub fn usable_lease(&self) -> Duration {
         self.lease.saturating_sub(self.lease_margin)
+    }
+
+    /// The longest election timeout (twice the shortest): a live leader is
+    /// heard from at least this often, whatever timeout its followers drew.
+    #[must_use]
+    pub fn max_election(&self) -> Duration {
+        self.min_election() * 2
+    }
+
+    /// How long a peer node must be silent before store liveness takes it
+    /// as down: [`RaftConfig::liveness_timeout`], but never less than the
+    /// longest election timeout, so a peer slowed down by a busy host is
+    /// not taken as down before an election would replace it.
+    #[must_use]
+    pub fn peer_timeout(&self) -> Duration {
+        self.liveness_timeout.max(self.max_election())
+    }
+
+    /// The most ticks one driver turn counts. A driver held up for longer
+    /// (a long turn, a CPU-starved host) counts at most this many, the
+    /// rest are dropped: the frames that waited meanwhile are stepped first,
+    /// and counting the whole wait after them would make a follower that
+    /// just heard from its leader campaign, and a leader run its quorum
+    /// check twice with no responses stepped in between. Half the shortest
+    /// election timeout: one turn never starts an election or a step-down
+    /// by itself, and a leader slowed to a turn per few ticks still sends
+    /// a heartbeat every turn.
+    #[must_use]
+    pub fn max_turn_ticks(&self) -> u32 {
+        u32::try_from(self.election_ticks / 2)
+            .unwrap_or(u32::MAX)
+            .max(1)
     }
 }

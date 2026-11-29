@@ -52,6 +52,28 @@ const COMMIT_PENDING: u64 = 10_000;
 const MARK_EVERY: Duration = Duration::from_millis(50);
 /// How often an index with no changes of its own raises its floor.
 const FLOOR_EVERY: Duration = Duration::from_secs(1);
+/// A failed index is built again (from a fresh read of its rows) no sooner
+/// than this after its failure; each failure in a row doubles the wait, up
+/// to [`RETRY_MAX`].
+pub(crate) const RETRY_FAILED: Duration = Duration::from_secs(60);
+/// The longest wait before a failed index is built again.
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(600);
+
+/// Failures in a row of each index (its floor name without the
+/// generation), so rebuilds of an index that keeps failing back off.
+static FAILURES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn failures() -> MutexGuard<'static, HashMap<String, u32>> {
+    lock(FAILURES.get_or_init(|| Mutex::new(HashMap::new())))
+}
+
+/// An index's name without its generation.
+fn lineage(name: &str) -> &str {
+    name.rsplit_once('/').map_or(name, |(head, _)| head)
+}
+/// Builds (an index's first read of its table's rows) running at once on
+/// the node; the others wait, their indexes `Building`.
+const BUILDS_AT_ONCE: usize = 2;
 /// Rows a build reads per transaction.
 const BUILD_BATCH: usize = 1024;
 /// The age of every change that came through the log is above every
@@ -60,6 +82,47 @@ const SEQ_LOG: u64 = 1 << 40;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Apply-time indexes on this node that failed and wait to be built again
+/// (`sprig_apply_index_failed`).
+static FAILED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn note_failed(delta: i64) {
+    let n = FAILED.fetch_add(delta, Ordering::AcqRel) + delta;
+    #[allow(clippy::cast_precision_loss)]
+    metrics::gauge!("sprig_apply_index_failed").set(n.max(0) as f64);
+}
+
+/// The node's build slots ([`BUILDS_AT_ONCE`]).
+static BUILDS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// One build slot, given back on drop.
+struct BuildSlot;
+
+impl BuildSlot {
+    fn take(h: &Handle) -> Option<Self> {
+        let mut n = lock(&BUILDS.0);
+        while *n >= BUILDS_AT_ONCE {
+            if lock(&h.state).phase == Phase::Stopped {
+                return None;
+            }
+            n = BUILDS
+                .1
+                .wait_timeout(n, Duration::from_millis(500))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *n += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        *lock(&BUILDS.0) -= 1;
+        BUILDS.1.notify_all();
+    }
 }
 
 /// The age of the change at position `op` of log entry `index`: a later
@@ -102,6 +165,9 @@ pub(crate) trait IndexStore: Send + Sync + 'static {
     fn durable(&self, applied: u64) -> u64 {
         applied
     }
+    /// The index failed and serves nothing until it is built again: give
+    /// back what it holds (memory, budget). Its log floor is already gone.
+    fn release(&self) {}
 }
 
 /// Where an index is.
@@ -125,6 +191,9 @@ enum Msg {
     Mark(u64),
     /// Commit now, covering at least this index.
     Flush(u64),
+    /// The unit's store took a snapshot up to this index: everything the
+    /// index holds is stale; it is built again from the rows.
+    Reset(u64),
     Stop,
 }
 
@@ -135,6 +204,8 @@ struct State {
     committed: u64,
     /// Rows the build wrote.
     built: u64,
+    /// When it failed.
+    failed_at: Option<Instant>,
 }
 
 /// One registered index.
@@ -180,6 +251,23 @@ impl Handle {
     /// The last log index the committed files cover.
     pub(crate) fn committed(&self) -> u64 {
         lock(&self.state).committed
+    }
+
+    /// Failed at least [`RETRY_FAILED`] ago: time to build it again.
+    pub(crate) fn retry_due(&self) -> bool {
+        // Tests don't wait a minute.
+        let (first, max) = if cfg!(test) {
+            (Duration::from_millis(300), Duration::from_secs(3))
+        } else {
+            (RETRY_FAILED, RETRY_MAX)
+        };
+        let n = failures().get(lineage(&self.name)).copied().unwrap_or(1);
+        let after = first
+            .saturating_mul(1 << n.saturating_sub(1).min(16))
+            .min(max);
+        lock(&self.state)
+            .failed_at
+            .is_some_and(|t| t.elapsed() >= after)
     }
 
     /// Waits until the build is done (or failed), up to `timeout`.
@@ -509,6 +597,7 @@ impl Dispatcher {
                 },
                 committed: from.unwrap_or(0),
                 built: 0,
+                failed_at: None,
             }),
             changed: Condvar::new(),
             wanted: AtomicU64::new(0),
@@ -535,6 +624,7 @@ impl Dispatcher {
             Err(e) => {
                 let mut st = lock(&h.state);
                 st.phase = Phase::Failed(format!("no worker thread: {e}"));
+                st.failed_at = Some(Instant::now());
             }
         }
         h
@@ -552,6 +642,9 @@ impl Dispatcher {
         h.send(Msg::Stop);
         {
             let mut st = lock(&h.state);
+            if matches!(st.phase, Phase::Failed(_)) {
+                note_failed(-1);
+            }
             st.phase = Phase::Stopped;
         }
         h.changed.notify_all();
@@ -576,6 +669,29 @@ impl Dispatcher {
         }
     }
 
+    /// `unit` took a snapshot up to `index`: every index of it is built
+    /// again from its rows (the entries the snapshot covers never came
+    /// through the log).
+    pub(crate) fn reset_unit(&self, unit: UnitId, index: u64) {
+        let mut units = lock(&self.units);
+        let us = units.entry(unit).or_default();
+        for h in &us.handles {
+            tracing::info!(index = %h.name, at = index, "apply-time index: its unit took a snapshot; built again");
+            h.send(Msg::Reset(index));
+        }
+        us.dispatched = us.dispatched.max(index);
+        drop(units);
+        self.progress.notify_all();
+    }
+
+    /// Stops handing changes to `h` (its worker ended).
+    fn forget(&self, h: &Handle) {
+        let mut units = lock(&self.units);
+        if let Some(us) = units.get_mut(&h.unit) {
+            us.handles.retain(|x| !std::ptr::eq(Arc::as_ptr(x), h));
+        }
+    }
+
     /// Records where the observer started on each unit.
     fn note_tops(&self, tops: &[(UnitId, u64)]) {
         let mut units = lock(&self.units);
@@ -592,6 +708,12 @@ impl ApplyObserver for Observer {
     fn applied(&self, unit: UnitId, entries: &[LogEntry]) {
         if let Some(d) = self.0.upgrade() {
             d.dispatch(unit, entries);
+        }
+    }
+
+    fn ingested(&self, unit: UnitId, index: u64) {
+        if let Some(d) = self.0.upgrade() {
+            d.reset_unit(unit, index);
         }
     }
 }
@@ -655,9 +777,38 @@ impl Worker {
         self.h.changed.notify_all();
     }
 
+    /// The index failed: it takes no more changes, holds no log floor (the
+    /// unit's log trims as if it weren't there) and gives back its memory;
+    /// its users answer exactly or with the index's error until it is
+    /// built again from a fresh read of the rows, at most every
+    /// [`RETRY_FAILED`].
     fn fail(&self, e: &SprigError) {
-        tracing::error!(index = %self.h.name, error = %e, "apply-time index failed; it is rebuilt when next used");
-        self.set(|s| s.phase = Phase::Failed(e.message.clone()));
+        if e.code() == Some(SprigCode::MemoryLimit) {
+            tracing::info!(index = %self.h.name, error = %e, "apply-time index shed for memory; it comes back when the node has room");
+        } else {
+            tracing::error!(index = %self.h.name, error = %e, "apply-time index failed; it is built again from its rows within a minute of its next use");
+        }
+        if let Some(d) = self.d.upgrade() {
+            d.forget(&self.h);
+            if let Err(e) = d.eng.clear_log_floor(&self.h.name) {
+                tracing::warn!(index = %self.h.name, error = %e, "apply-time index: a failed index's log floor wasn't cleared");
+            }
+        }
+        self.store.release();
+        let mut newly = false;
+        self.set(|s| {
+            newly = !matches!(s.phase, Phase::Failed(_) | Phase::Stopped);
+            if newly {
+                s.phase = Phase::Failed(e.message.clone());
+                s.failed_at = Some(Instant::now());
+            }
+        });
+        if newly {
+            note_failed(1);
+            *failures()
+                .entry(lineage(&self.h.name).to_owned())
+                .or_insert(0) += 1;
+        }
     }
 
     /// Writes every row of the table as a fresh read finds it.
@@ -705,23 +856,35 @@ impl Worker {
     /// Commits the files as covering `applied`.
     fn commit(&self, applied: u64) -> Result<()> {
         self.store.commit(applied)?;
-        self.floor(applied);
+        // Readable first; the files (and the floor) may follow later.
         self.set(|s| s.committed = s.committed.max(applied));
+        self.floor(applied);
         Ok(())
+    }
+
+    /// Reads every row and commits them as covering `seen`, in one of the
+    /// node's build slots.
+    fn build(&self, seen: u64) -> Result<()> {
+        let Some(_slot) = BuildSlot::take(&self.h) else {
+            return Ok(());
+        };
+        let n = self.build_rows()?;
+        self.set(|s| s.built = n);
+        self.commit(seen)
     }
 
     fn run(self, rx: &Receiver<Msg>) {
         let mut seen = self.h.start;
         if self.build {
-            let r = self.build_rows().and_then(|n| {
-                self.set(|s| s.built = n);
-                self.commit(seen)
-            });
-            if let Err(e) = r {
+            if let Err(e) = self.build(seen) {
                 self.fail(&e);
                 return;
             }
+            if lock(&self.h.state).phase == Phase::Stopped {
+                return;
+            }
             self.set(|s| s.phase = Phase::Ready);
+            failures().remove(lineage(&self.h.name));
         }
         // Row changes since the last commit, and when the first came.
         let mut pending = 0u64;
@@ -748,6 +911,23 @@ impl Worker {
                     seen = seen.max(i);
                     flush = true;
                     Ok(0)
+                }
+                Some(Msg::Reset(i)) => {
+                    // A snapshot replaced the unit's rows: start over from
+                    // them (searches meanwhile are exact, or wait).
+                    seen = seen.max(i);
+                    self.set(|s| s.phase = Phase::Building);
+                    let r = self.store.clear().and_then(|()| self.build(seen));
+                    if r.is_ok() {
+                        self.set(|s| {
+                            if s.phase == Phase::Building {
+                                s.phase = Phase::Ready;
+                            }
+                        });
+                        pending = 0;
+                        first = None;
+                    }
+                    r.map(|()| 0)
                 }
                 Some(Msg::Stop) => return,
                 None => Ok(0),

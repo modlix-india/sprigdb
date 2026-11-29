@@ -201,7 +201,7 @@ impl DocsIndex {
             .filter(|&i| self.audience_ok(i, audience))
             .map(|i| {
                 let dot: f32 = self.vector(i).iter().zip(q).map(|(a, b)| a * b).sum();
-                (i, f64::from(dot))
+                (i, crate::search::similarity(dot))
             })
             .collect();
         let n = n.min(v.len());

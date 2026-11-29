@@ -217,10 +217,10 @@ impl IncidentEnv for ControllerEnv {
             names.add(NameKind::Host, r.cluster_id.as_str());
             names.add(NameKind::Host, &r.name);
             for n in &r.nodes {
-                names.add(NameKind::Host, &n.node.to_string());
+                add_node_name(&mut names, NameKind::Host, &n.node.to_string());
                 names.add(NameKind::Address, &n.addr);
                 if let Some(z) = &n.zone {
-                    names.add(NameKind::Host, z);
+                    add_node_name(&mut names, NameKind::Host, z);
                 }
             }
             for id in r.node_identities.values() {
@@ -243,24 +243,35 @@ impl IncidentEnv for ControllerEnv {
         }
         // The storage engine's nodes by state and its units by voters: the
         // same registry `sprigctl node list` and `sprigctl unit balance`
-        // read. A store error leaves them out rather than fail the brief.
-        if let Ok(nodes) = sprig_catalog::units::nodes(&*self.dc_store).await {
-            for n in &nodes {
-                *t.nodes.entry(n.state.clone()).or_default() += 1;
-                names.add(NameKind::Host, &n.gateway_id);
-                names.add(NameKind::Address, &n.addr);
-                if !n.raft_addr.is_empty() {
-                    names.add(NameKind::Address, &n.raft_addr);
+        // read. A store error doesn't fail the brief: the engine's part is
+        // "unknown" (never "no replicated engine nodes").
+        match (
+            sprig_catalog::units::nodes(&*self.dc_store).await,
+            sprig_catalog::units::list(&*self.dc_store).await,
+        ) {
+            (Ok(nodes), Ok(units)) => {
+                for n in &nodes {
+                    *t.nodes.entry(n.state.clone()).or_default() += 1;
+                    add_node_name(&mut names, NameKind::Host, &n.gateway_id);
+                    names.add(NameKind::Address, &n.addr);
+                    if !n.raft_addr.is_empty() {
+                        names.add(NameKind::Address, &n.raft_addr);
+                    }
+                    add_node_name(&mut names, NameKind::Host, &n.failure_domain);
                 }
-                if !n.failure_domain.is_empty() {
-                    names.add(NameKind::Host, &n.failure_domain);
+                for d in &units {
+                    let voters = u32::try_from(d.voters.len()).unwrap_or(u32::MAX);
+                    *t.units.entry(voters).or_default() += 1;
                 }
             }
-        }
-        if let Ok(units) = sprig_catalog::units::list(&*self.dc_store).await {
-            for d in &units {
-                let voters = u32::try_from(d.voters.len()).unwrap_or(u32::MAX);
-                *t.units.entry(voters).or_default() += 1;
+            (n, u) => {
+                let e = n
+                    .err()
+                    .or(u.err())
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                tracing::debug!(error = %e, "the incident brief's engine topology is unknown");
+                t.engine_unknown = true;
             }
         }
         t.gateways = self.ids("gateways/", "gateway_id", &mut names).await?;
@@ -282,10 +293,23 @@ impl IncidentEnv for ControllerEnv {
 // ---- the docs search ----
 
 /// The docs pack's operator pages, searched in process (keyword ranking).
+///
+/// The pack is checked against the one this binary was built for, as a
+/// gateway checks its own ([`admit_pack`]): another pack is refused or
+/// served flagged, as `docs.pack_mismatch` says.
 pub struct DocsHost {
     live: Option<(LiveSettings, DcId)>,
     path: Option<PathBuf>,
-    index: Mutex<Option<(PathBuf, Arc<DocsIndex>)>>,
+    /// The pack this binary was built for ([`sprig_docs::pack::pinned`]).
+    pin: Option<sprig_docs::pack::Pinned>,
+    /// `docs.pack_mismatch` when it isn't read from the live settings
+    /// (tests).
+    mismatch: Option<String>,
+    /// The pack read: its path, its file's length and change time, its
+    /// index, and whether it is a mismatched one served.
+    index: Mutex<Option<HeldPack>>,
+    /// The last refusal logged, so a refusal is logged once per reason.
+    refused: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for DocsHost {
@@ -342,7 +366,10 @@ impl DocsHost {
         Self {
             live,
             path: None,
+            pin: sprig_docs::pack::pinned(),
+            mismatch: None,
             index: Mutex::new(None),
+            refused: Mutex::new(None),
         }
     }
 
@@ -350,9 +377,19 @@ impl DocsHost {
     #[must_use]
     pub fn at(path: PathBuf) -> Self {
         Self {
-            live: None,
             path: Some(path),
-            index: Mutex::new(None),
+            ..Self::new(None)
+        }
+    }
+
+    /// Whether `docs.pack_mismatch` refuses a pack that isn't this
+    /// build's.
+    fn refuses_mismatch(&self) -> bool {
+        match &self.mismatch {
+            Some(v) => {
+                sprig_docs::settings::refuses_mismatch(v, sprig_docs::settings::release_profile())
+            }
+            None => pack_refuses_mismatch(self.live.as_ref()),
         }
     }
 
@@ -377,10 +414,21 @@ impl DocsHost {
         let path = self.pack_path().ok_or_else(|| {
             SprigError::new(SprigCode::ConfigInvalid, "the docs pack's path is unknown")
         })?;
-        if let Some((p, ix)) = &*self.index.lock().unwrap_or_else(PoisonError::into_inner)
-            && *p == path
+        let refuse = self.refuses_mismatch();
+        let stamp = file_stamp(&path);
         {
-            return Ok(Arc::clone(ix));
+            let mut held = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(h) = &*held
+                && h.path == path
+                && h.stamp == stamp
+                // A mismatched pack read before is served only while the
+                // setting allows it.
+                && !(h.mismatched && refuse)
+            {
+                return Ok(Arc::clone(&h.index));
+            }
+            // Another path, a replaced file, or a mismatch now refused.
+            *held = None;
         }
         let bytes = std::fs::read(&path).map_err(|e| {
             SprigError::new(
@@ -391,10 +439,100 @@ impl DocsHost {
         let pack = sprig_docs::pack::Pack::from_bytes(&bytes).map_err(|e| {
             SprigError::new(SprigCode::ConfigInvalid, format!("the docs pack: {e}"))
         })?;
+        let sha = sprig_docs::pack::pack_sha256(&bytes).unwrap_or_default();
+        let mismatched = match admit_pack(&path, &pack, &sha, self.pin.as_ref(), refuse) {
+            Ok(a) => matches!(a, sprig_docs::pack::Admitted::Mismatched(_)),
+            Err(why) => {
+                let mut last = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                if last.as_deref() != Some(why.as_str()) {
+                    tracing::error!(event = "docs.pack.refused", pack = %path.display(),
+                        "{why}; the admin agent's docs search is unavailable");
+                    *last = Some(why.clone());
+                }
+                return Err(SprigError::new(SprigCode::ConfigInvalid, why));
+            }
+        };
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let ix = Arc::new(DocsIndex::of(pack));
-        *self.index.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, Arc::clone(&ix)));
+        *self.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldPack {
+            path,
+            stamp,
+            index: Arc::clone(&ix),
+            mismatched,
+        });
         Ok(ix)
     }
+}
+
+/// Registers a node's name or failure domain for scrubbing, unless it is
+/// all digits or at most two characters (racks `1`, `2`, `3`, zones `a`,
+/// `b`): the scrubber replaces every registered word, so such a name would
+/// turn the brief's own counts and words into placeholders, and it names
+/// nothing an outsider could use.
+fn add_node_name(names: &mut Names, kind: NameKind, name: &str) {
+    let n = name.trim();
+    if n.chars().count() <= 2 || n.chars().all(|c| c.is_ascii_digit()) {
+        return;
+    }
+    names.add(kind, n);
+}
+
+/// The pack a [`DocsHost`] read.
+struct HeldPack {
+    path: PathBuf,
+    /// The file's length and change time when it was read: a replaced
+    /// file is read again.
+    stamp: Option<(u64, std::time::SystemTime)>,
+    index: Arc<DocsIndex>,
+    mismatched: bool,
+}
+
+/// A file's length and change time, when it can be read.
+fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Whether `docs.pack_mismatch` refuses a docs pack that isn't the one
+/// this binary was built for (`auto`: refuse in a release build).
+pub(crate) fn pack_refuses_mismatch(live: Option<&(LiveSettings, DcId)>) -> bool {
+    let v = match live {
+        Some((l, dc)) => l.get(
+            &sprig_docs::settings::PACK_MISMATCH,
+            &SettingCtx::process(dc),
+        ),
+        None => sprig_docs::settings::PACK_MISMATCH.default.clone(),
+    };
+    sprig_docs::settings::refuses_mismatch(&v, sprig_docs::settings::release_profile())
+}
+
+/// Checks a docs pack read from `path` (trailing SHA-256 `sha256`)
+/// against the pack this binary was built for (`pin`), as a gateway checks
+/// its local pack ([`sprig_docs::pack::admit`]); a mismatched pack that is
+/// served is logged as `docs.pack.unverified`.
+///
+/// # Errors
+/// The refusal's message: another pack, and `refuse` on.
+pub(crate) fn admit_pack(
+    path: &std::path::Path,
+    pack: &sprig_docs::pack::Pack,
+    sha256: &[u8; 32],
+    pin: Option<&sprig_docs::pack::Pinned>,
+    refuse: bool,
+) -> std::result::Result<sprig_docs::pack::Admitted, String> {
+    let facts = sprig_docs::pack::PackFacts {
+        version: &pack.version,
+        sha256,
+        model_sha256: &pack.model_sha256,
+    };
+    let a = sprig_docs::pack::admit(path, facts, || pack.content_sha256(), pin, refuse)?;
+    if let sprig_docs::pack::Admitted::Mismatched(m) = &a {
+        tracing::warn!(event = "docs.pack.unverified", pack = %path.display(),
+            version = %m.version, sha256 = %m.sha256, contents = %m.contents,
+            expected_contents = %m.expected_contents, expected_version = %m.expected_version,
+            "the controller reads a docs pack that isn't the one this build was made for");
+    }
+    Ok(a)
 }
 
 fn clip(s: &str, n: usize) -> String {

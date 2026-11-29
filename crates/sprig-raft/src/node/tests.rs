@@ -828,3 +828,173 @@ fn a_far_behind_follower_catches_up_in_bounded_frames() {
     assert_eq!(c.net.oversized(), 0, "a frame over the transport's limit");
     assert_eq!(c.get(1, 1), Some(1));
 }
+
+/// Writes to `group` every few ms until `stop`, so it stays awake (an idle
+/// group quiesces and its followers stop ticking).
+fn keep_awake<'a>(
+    s: &'a std::thread::Scope<'a, '_>,
+    c: &'a Cluster,
+    group: GroupId,
+    stop: &'a std::sync::atomic::AtomicBool,
+) {
+    s.spawn(move || {
+        let mut i = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            let l = c.leader(group);
+            if let Ok(slot) = c.node(l).propose(group, toy::put(7, i), Durability::Strict) {
+                let _ = slot.wait_timeout(Duration::from_millis(200));
+            }
+            i += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+/// SE681: a follower whose driver is held up for three times the longest
+/// election timeout (a long turn, a CPU-starved host) does not campaign
+/// when it resumes. The frames that waited meanwhile (its leader's
+/// heartbeats) are stepped first; it counts at most half an election
+/// timeout of the wait after them. Before, it counted up to twice the
+/// election timeout at once, campaigned right after hearing from its
+/// leader, and its group lost its leader on that replica (its reads
+/// failed, as the AI session's loaded VM showed).
+#[test]
+fn a_follower_held_up_past_its_election_timeout_does_not_campaign_when_it_resumes() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    let l = c.leader(1);
+    let f = c.members.keys().copied().find(|id| *id != l).expect("f");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        keep_awake(s, &c, 1, &stop);
+        std::thread::sleep(Duration::from_millis(100));
+        let term = c.node(l).status(1).expect("status").term;
+        let before = c.node(f).stats();
+        // 600 ms: three times the longest election timeout (200 ms).
+        c.node(f).stall_next_turn(Duration::from_millis(600));
+        until("the stall to end", || {
+            (c.node(f).stats().late_ticks > before.late_ticks).then_some(())
+        });
+        // Time to campaign, had it counted the wait.
+        std::thread::sleep(Duration::from_millis(300));
+        let after = c.node(f).stats();
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            after.role_changes, before.role_changes,
+            "the held-up follower changed role when it resumed"
+        );
+        let st = c.node(f).status(1).expect("status");
+        assert_eq!(st.term, term, "a new term: an election ran");
+        assert_eq!(st.leader, Some(l));
+        assert!(
+            c.node(l)
+                .status(1)
+                .is_some_and(|s| s.is_leader && s.term == term)
+        );
+        assert!(after.late_ticks >= before.late_ticks + 40, "{after:?}");
+    });
+}
+
+/// SE681: a node whose driver was held up (and heard nothing meanwhile)
+/// doesn't take its peers for dead the moment it resumes: a peer is down
+/// only once the node's own driver has also counted the timeout's ticks
+/// since the peer's last frame. Before, it resumed, found every peer
+/// silent past the 150 ms timeout and reported that it heard no majority,
+/// so its reads failed at once with 39110 until the next frames came.
+#[test]
+fn a_held_up_driver_does_not_take_its_peers_for_dead_when_it_resumes() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    let l = c.leader(1);
+    let f = c.members.keys().copied().find(|id| *id != l).expect("f");
+    assert!(c.node(f).hears_majority(1));
+    let before = c.node(f).stats().late_ticks;
+    // Held up 600 ms, and nothing reaches it until 50 ms after it resumes.
+    c.net.isolate(f, true);
+    c.node(f).stall_next_turn(Duration::from_millis(600));
+    let t = Instant::now();
+    let mut unheard = 0u32;
+    let mut lifted = false;
+    while t.elapsed() < Duration::from_millis(1000) {
+        if !lifted && c.node(f).stats().late_ticks > before {
+            std::thread::sleep(Duration::from_millis(50));
+            c.net.isolate(f, false);
+            lifted = true;
+        }
+        if !c.node(f).hears_majority(1) {
+            unheard += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(lifted, "the stall never ended");
+    assert_eq!(unheard, 0, "the resumed node took its peers for dead");
+}
+
+/// The toy machine whose every apply spawns a task that holds its thread
+/// (`tokio::spawn`, as the gateway's catalog cache does when replication
+/// applies a catalog write: its reload blocked on a read barrier).
+struct Spawns {
+    inner: KvMachine,
+}
+
+impl StateMachine for Spawns {
+    fn apply(&mut self, entries: &[Entry]) -> Result<(), RaftError> {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async { std::thread::sleep(Duration::from_millis(300)) });
+        }
+        self.inner.apply(entries)
+    }
+    fn query(&self, q: &[u8]) -> Vec<u8> {
+        self.inner.query(q)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, RaftError> {
+        self.inner.snapshot()
+    }
+    fn restore(&mut self, index: u64, data: &[u8]) -> Result<(), RaftError> {
+        self.inner.restore(index, data)
+    }
+}
+
+/// SE681: a task a state machine spawns while the driver applies runs on
+/// the runtime the node was started from, not on the driver's thread.
+/// Before, it ran on the driver's own current-thread runtime after the
+/// turn and held the driver for as long as it blocked (the gateway: 5 s
+/// stalls, missed heartbeats, lost leaderships).
+#[test]
+fn a_task_spawned_from_an_apply_does_not_hold_the_driver() {
+    let host = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let entered = host.enter();
+    let mut c = Cluster {
+        net: MemNetwork::new(),
+        cfg: threaded(),
+        members: BTreeMap::new(),
+        machines: Arc::new(|_| {
+            Box::new(Spawns {
+                inner: KvMachine::new(),
+            }) as Box<dyn StateMachine>
+        }),
+    };
+    for id in [1, 2, 3] {
+        c.start(id, MemLogStore::new());
+    }
+    drop(entered);
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 0, 0);
+    let late = |c: &Cluster| -> u64 { c.members.values().map(|m| m.node.stats().late_ticks).sum() };
+    let before = late(&c);
+    for i in 0..30 {
+        c.put(1, i % 3, i);
+    }
+    let after = late(&c);
+    assert!(
+        after - before < 20,
+        "the drivers lost {} ticks to tasks spawned from applies",
+        after - before
+    );
+}

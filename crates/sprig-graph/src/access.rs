@@ -618,6 +618,10 @@ impl GraphStore for FilteredStore<'_> {
         self.inner.indexes()
     }
 
+    fn vector_indexes(&self) -> Vec<IndexDef> {
+        self.inner.vector_indexes()
+    }
+
     async fn schema(&mut self, cmd: &Schema) -> Result<SchemaCounts> {
         self.inner.schema(cmd).await
     }

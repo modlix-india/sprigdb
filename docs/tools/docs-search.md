@@ -15,11 +15,12 @@ The pack holds the pages cut into chunks of a few hundred words, each with its p
 
 The pack is a file shipped beside the `sprigdb` binary: `sprig-docs-<version>.pack`, or the file `docs.pack_path` names. Each node reads it into memory when it starts, after checking its SHA-256, and serves every docs search from that copy. Nothing is written anywhere, so nobody can change the docs a node serves. An upgrade brings the new release's pack with the new binary, so the docs always match the release that answers. A node also looks at the file again every minute and reads it again when it changed. A file that no longer reads, for example a damaged one, leaves the copy it had in place.
 
-Each `sprigdb` binary knows which pack it was built with: the build compiles in the pack's SHA-256, and the SHA-256 of its contents and model. A node checks every pack it reads against them. A pack with the same contents and model but other bytes (built on another machine) is accepted. Any other pack, such as an older release's pack left beside a new binary after an upgrade, is not served silently:
+Each `sprigdb` binary knows which pack it was built with: the build compiles in the pack's SHA-256, and the SHA-256 of its contents and model (`docs/pack.sha256` in the source tree; a release-profile build without that file fails, unless `SPRIG_DOCS_PACK_SHA256=none` asks for an unpinned build). A node checks every pack it reads against them. A pack with the same contents and model but other bytes (built on another machine) is accepted. The contents digest covers the pages, chunks, identifiers and model, not the embeddings, which differ slightly between machines; instead, a pack with an embedding value that isn't a finite number is refused when it is read, as a damaged one is. Any other pack, such as an older release's pack left beside a new binary after an upgrade, is not served silently:
 
-- A release build refuses it (event `docs.pack.refused`). A copy the node read before keeps serving; otherwise searches fail with 39989, and the error names both SHA-256 values.
-- A debug (development) build serves it, flagged: event `docs.pack.unverified` and `sprig_docs_pack_verified` 0.
-- The operator setting `docs.pack_mismatch` changes this: `refuse`, `serve`, or `auto` (the default, as above). A change applies within a minute.
+- A release-profile build refuses it (event `docs.pack.refused`, counted in `sprig_docs_pack_refused_total`). A copy of the right pack that the node read before keeps serving; otherwise searches fail with 39989, and the error names the pack's SHA-256 and contents digest and the contents digest the build expects.
+- Any other build (a debug build, for development) serves it, flagged: event `docs.pack.unverified` and `sprig_docs_pack_verified` 0.
+- The operator setting `docs.pack_mismatch` changes this: `refuse`, `serve`, or `auto` (the default, as above: decided by the build's cargo profile, a custom profile counting as the one it inherits from, not by debug assertions). A change applies within a minute. A pack served flagged stops being served once the setting refuses it.
+- The controller checks the pack it reads the same way, with the same setting: the administration assistant's `search_docs` fails with the refusal's reason (and reads a replaced file again), the [upgrade check](../operate/ai-health-checks.md#upgrade-readiness) passes over a refused file, and on a data center with MariaDB clusters the loader doesn't copy a refused pack into them.
 
 Without a pack, searches fail with 39989 `ER_SPRIG_DOCS_UNAVAILABLE` (retryable). The gateway logs the events `docs.pack.loaded` (with the release, the SHA-256 and the chunk count) and `docs.pack.unavailable` (no valid pack found).
 
@@ -189,13 +190,13 @@ All are operator settings, live, at data-centre or global scope. See [Settings](
 |---|---|---|
 | `docs.enabled` | `true` | Load the docs and serve docs search |
 | `docs.pack_path` | empty | The pack each node reads; empty: `sprig-docs-<version>.pack` next to the `sprigdb` binary |
-| `docs.pack_mismatch` | `auto` | What to do with a pack that isn't the one the binary was built with: `refuse`, `serve` (flagged), or `auto` (refuse in a release build, serve in a debug build) |
+| `docs.pack_mismatch` | `auto` | What to do with a pack that isn't the one the binary was built with: `refuse`, `serve` (flagged), or `auto` (refuse in a release-profile build, serve in any other) |
 | `docs.search_limit` | `8` | Hits returned when a request gives no `limit` |
 | `docs.embed_queries` | `true` | Embed questions for hybrid search; off: keyword search only, and the model is never loaded |
 | `docs.embed_threads` | `2` | CPU threads one query's embedding may use |
 | `docs.model_dir` | empty | The model's directory (`config.json`, `tokenizer.json`, `model.safetensors`); empty: `models/bge-small-en-v1.5` next to the `sprigdb` binary |
 
-The gateway loads the model on the first search that needs it, and shares it with embedded columns and retrieval indexes (one copy per process). Questions that arrive together are embedded together, up to 8 in one pass, in the order they arrived; one question takes about 40–50 ms on 2 threads, and with many callers at once the wait grows with the queue (raise `docs.embed_threads` for more questions a second).
+The gateway loads the model on the first search that needs it, and shares it with embedded columns and retrieval indexes (one copy per process). Questions that arrive together are embedded together, up to 8 in one pass, in the order they arrived; one question takes about 40–50 ms on 2 threads, and with many callers at once the wait grows with the queue (raise `docs.embed_threads` for more questions a second). At most 256 questions wait for the model; past that, a search isn't embedded and is answered by keywords alone (`mode` `keyword`, counted in `sprig_docs_search_degraded_total`), and a `sprig_docs.embed(...)` call fails with 39989. A question whose caller has given up (its request was cancelled) is dropped before it reaches the model.
 ## Monitoring
 
 | Metric | What |
@@ -217,5 +218,6 @@ See [Metrics](../reference/metrics.md).
 | 39989 on every search | The node has no pack. Check `docs.enabled`, that the pack is next to the binary or at `docs.pack_path`, and the gateway's `docs.pack.unavailable` event |
 | 39989 from `sprig_docs.embed` only | The gateway has no model: check `docs.embed_queries` and `docs.model_dir` |
 | `mode` is always `keyword` | Same cause; `sprig_docs_search_degraded_total` rises |
+| `mode` is `keyword` only under heavy load | More than 256 questions were waiting for the model. Raise `docs.embed_threads`, or retry |
 | 39989 naming two SHA-256 values, or the event `docs.pack.refused` | The pack beside the binary isn't the one this build was made with (often an older release's pack after an upgrade). Install the pack built with this release; to serve that pack anyway, set `docs.pack_mismatch = serve` |
 | Results from an older release | The pack beside the binary is an older release's (the gateway logs a warning when the pack's release isn't its own); install the release's pack |

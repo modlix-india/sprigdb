@@ -1558,12 +1558,16 @@ impl<'a> Cx<'a> {
         if qv.iter().any(|x| !x.is_finite()) {
             return Ok(None);
         }
-        // The table's own conditions, checked on the candidates.
+        // The table's own conditions, checked on the candidates. One with
+        // side effects or a value of its own each call (a user variable
+        // assigned, `RAND()`, `SLEEP()`) would run once more per candidate
+        // here: such a statement reads every row instead.
         let mut checks = Vec::with_capacity(local.len());
         for e in local {
-            if exprs::slots(e)
-                .iter()
-                .any(|s| *s < base || *s >= base + width)
+            if side_effects(e)
+                || exprs::slots(e)
+                    .iter()
+                    .any(|s| *s < base || *s >= base + width)
             {
                 return Ok(None);
             }
@@ -1578,33 +1582,37 @@ impl<'a> Cx<'a> {
             column: table.columns[col].name.clone(),
             metric,
         };
+        if metric == sprig_exec::VecMetric::Cosine && qv.iter().all(|x| *x == 0.0) {
+            return Ok(None);
+        }
         let mut want = need;
         loop {
             let Some(hits) = vs.nearest(&spec, &qv, want, DEFAULT_EF.max(want * 2))? else {
                 return Ok(None);
             };
-            let keys = if checks.is_empty() {
-                hits.keys
-            } else {
-                let counters = Counters::new();
-                let mut ctx = Ctx::new(&self.session);
-                let mut pass = Vec::with_capacity(need);
-                for k in hits.keys {
-                    let Some(row) = self.storage.get(table, &k, &counters)? else {
-                        continue;
-                    };
+            // Every candidate is read at the statement's own view: a row
+            // committed after it (the index follows the latest commit)
+            // doesn't count, nor one the conditions refuse.
+            let counters = Counters::new();
+            let mut ctx = Ctx::new(&self.session);
+            let mut keys = Vec::with_capacity(need);
+            for k in hits.keys {
+                let Some(row) = self.storage.get(table, &k, &counters)? else {
+                    continue;
+                };
+                if !checks.is_empty() {
                     let mut full = vec![Value::Null; base];
                     full.extend(row);
-                    if checks
+                    if !checks
                         .iter()
                         .all(|c| matches!(c.eval_bool(&mut ctx, &full), Ok(true)))
                     {
-                        pass.push(k);
+                        continue;
                     }
                 }
-                pass
-            };
-            if keys.len() >= need || !hits.more {
+                keys.push(k);
+            }
+            if keys.len() >= need {
                 if !possible.contains(&hits.index) {
                     possible.push(hits.index.clone());
                 }
@@ -1623,7 +1631,9 @@ impl<'a> Cx<'a> {
                     vec: Some((hits.index, qv.len() * 4 + 2, need.min(rows_shown) as u64)),
                 }));
             }
-            if want >= MAX_CANDIDATES {
+            // Too few: a larger list while the index has more, else (the
+            // graph is short of the table, or the rows went) every row.
+            if !hits.more || want >= MAX_CANDIDATES {
                 return Ok(None);
             }
             want = (want * 4).min(MAX_CANDIDATES);
@@ -3989,4 +3999,36 @@ impl<'a> Cx<'a> {
             _ => Err(bad()),
         }
     }
+}
+
+/// Functions a statement must not call more often than it says: they
+/// change state, wait, or give a new value each call.
+const SIDE_EFFECTS: &[&str] = &[
+    "SPRIG_SET_USER_VAR",
+    "NEXTVAL",
+    "SETVAL",
+    "LASTVAL",
+    "SLEEP",
+    "BENCHMARK",
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "RELEASE_ALL_LOCKS",
+    "IS_FREE_LOCK",
+    "IS_USED_LOCK",
+    "LAST_INSERT_ID",
+];
+
+/// Whether evaluating `e` has effects of its own or differs call to call.
+fn side_effects(e: &Expr) -> bool {
+    if exprs::is_volatile(e) {
+        return true;
+    }
+    if let Expr::Func(name, _) = e
+        && SIDE_EFFECTS.contains(&name.as_str())
+    {
+        return true;
+    }
+    let mut any = false;
+    exprs::for_children(e, &mut |x| any |= side_effects(x));
+    any
 }

@@ -36,8 +36,10 @@
 //!   SELECT key, text IS NULL FROM db.t WHERE key IN (...) [AND filter]
 //!   (privileges, column grants and row-level security apply; a deleted
 //!   row is gone)
-//! hits := RRF(bm25 weighted keyword_weight(query), vec) over the visible,
-//!   k = 60; at most 2 per row; the first `limit`
+//! hits := as docs search fuses (sprig_docs::search::hybrid_hits) over the
+//!   visible: the keyword hits naming the query's identifiers first (two at
+//!   most), then RRF(bm25 weighted keyword_weight(query), vec), k = 60,
+//!   each list's best kept; at most 2 per row; the first `limit`
 //! fewer than `limit` while a list was full: again with C × 4 (C ≤ 1000)
 //! ```
 //!
@@ -320,9 +322,20 @@ fn cand_id(c: &Candidate) -> (Vec<u8>, String) {
     (format!("{row}\u{1}{}", c.chunk_no).into_bytes(), row)
 }
 
-/// The reciprocal-rank fusion of the lists (best first), at most
-/// [`rx::MAX_PER_ROW`] chunks per row, `limit` hits.
-fn fuse(keyword: &[Candidate], vector: &[Candidate], weight: f64, limit: usize) -> Vec<Hit> {
+/// The lists fused as docs search fuses them
+/// ([`sprig_docs::search::hybrid_hits`]): when the query names exact
+/// identifiers (`query_ids`, [`sprig_docs::chunk::query_terms`]: error
+/// codes and names, SQLSTATEs, setting-style keys), the first two keyword
+/// hits whose text carries one of them lead; then reciprocal rank with the
+/// keyword list weighted up for such queries; each list's best hit is kept
+/// when its row has no hit yet. At most [`rx::MAX_PER_ROW`] chunks per row,
+/// `limit` hits.
+fn fuse(
+    keyword: &[Candidate],
+    vector: &[Candidate],
+    query_ids: &[String],
+    limit: usize,
+) -> Vec<Hit> {
     let mut rows: HashMap<Vec<u8>, String> = HashMap::new();
     let mut by_id: HashMap<Vec<u8>, &Candidate> = HashMap::new();
     let mut lists: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
@@ -335,10 +348,28 @@ fn fuse(keyword: &[Candidate], vector: &[Candidate], weight: f64, limit: usize) 
         }
     }
     let [k, v] = lists;
-    crate::docs::search::fuse(
+    // A keyword hit carries an identifier when its text or title names it
+    // (computed only for the keyword hits looked at, and only when the
+    // query names one).
+    let has_identifier = |id: &[u8]| {
+        by_id.get(id).is_some_and(|c| {
+            let terms = sprig_docs::chunk::terms(&c.text);
+            let title = c
+                .title
+                .as_deref()
+                .map(sprig_docs::chunk::terms)
+                .unwrap_or_default();
+            sprig_docs::search::names_identifier(
+                terms.iter().chain(&title).map(String::as_str),
+                query_ids,
+            )
+        })
+    };
+    crate::docs::search::fuse_docs(
         &k,
         &v,
-        weight,
+        query_ids,
+        has_identifier,
         |id| rows.get(id).map_or("", String::as_str),
         limit,
     )
@@ -1206,7 +1237,7 @@ impl PassSession {
                 per_list: usize::try_from(candidates).unwrap_or(40).max(1),
                 bound,
                 limit: usize::try_from(call.limit).unwrap_or(10),
-                weight: sprig_docs::search::keyword_weight(&call.query),
+                query_ids: sprig_docs::chunk::query_terms(&call.query),
                 nbe,
                 max_scan: svc.settings.get(
                     &rx::MAX_SCAN_CHUNKS,
@@ -1276,7 +1307,7 @@ impl PassSession {
         // Its keyword matches, fetched once, and the shards with too many.
         let mut bound_kw: Option<(Vec<(f64, Candidate)>, usize)> = None;
         let limit = usize::try_from(call.limit).unwrap_or(10);
-        let weight = sprig_docs::search::keyword_weight(&call.query);
+        let query_ids = sprig_docs::chunk::query_terms(&call.query);
         let and_filter = shard_filter
             .as_deref()
             .map_or_else(String::new, |f| format!(" AND ({f})"));
@@ -1436,7 +1467,7 @@ impl PassSession {
                         index: ix,
                         db,
                         table,
-                        hits: fuse(&kw, &vecs, weight, limit),
+                        hits: fuse(&kw, &vecs, &query_ids, limit),
                         shards: shards.len(),
                         keyword_skipped: over,
                         vector_skipped: None,
@@ -1454,7 +1485,7 @@ impl PassSession {
                 .map(|(_, c)| c)
                 .filter(|c| visible.contains(&c.key))
                 .collect();
-            let hits = fuse(&kw, &vecs, weight, limit);
+            let hits = fuse(&kw, &vecs, &query_ids, limit);
             let hidden = rows.len() > visible.len();
             if hits.len() >= limit || !full || !hidden || per_list >= MAX_CANDIDATES {
                 return Ok((
@@ -1624,7 +1655,7 @@ mod tests {
     fn fusion_ranks_and_caps_rows() {
         let kw = vec![cand("1", 0), cand("1", 1), cand("1", 2), cand("2", 0)];
         let v = vec![cand("2", 0), cand("1", 0), cand("3", 0)];
-        let hits = fuse(&kw, &v, 1.0, 10);
+        let hits = fuse(&kw, &v, &[], 10);
         // Row 1 keeps two chunks; 1/0 is in both lists and first.
         assert_eq!(hits[0].text, "1/0");
         assert_eq!(hits[0].bm25_rank, Some(1));
@@ -1639,7 +1670,43 @@ mod tests {
             hits.iter()
                 .any(|h| h.text == "3/0" && h.bm25_rank.is_none())
         );
-        assert_eq!(fuse(&kw, &v, 1.0, 1).len(), 1);
+        assert_eq!(fuse(&kw, &v, &[], 1).len(), 1);
+    }
+
+    #[test]
+    fn an_identifier_hit_leads_and_each_lists_best_row_is_kept() {
+        let c = |k: &str, text: &str| Candidate {
+            key: vec![Some(k.to_owned())],
+            chunk_no: 0,
+            title: None,
+            text: text.to_owned(),
+        };
+        // The query names 39420: the keyword hit holding it leads, though
+        // the fused order would put it third.
+        let kw = vec![
+            c("a", "replica lag"),
+            c("b", "lag and reads"),
+            c("c", "error 39420 means the plan scatters"),
+        ];
+        let v = vec![
+            c("a", "replica lag"),
+            c("b", "lag and reads"),
+            c("d", "slow plans"),
+        ];
+        let ids = sprig_docs::chunk::query_terms("why do I get 39420");
+        assert_eq!(ids, vec!["39420".to_owned()]);
+        let hits = fuse(&kw, &v, &ids, 3);
+        assert_eq!(hits[0].text, "error 39420 means the plan scatters");
+        assert_eq!(hits[0].bm25_rank, Some(3));
+        // Without identifiers: plain fusion, and the vector list's best row
+        // is there.
+        let hits = fuse(&kw, &v, &[], 2);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|h| h.key[0].as_deref() == Some("a")));
+        // An identifier that only the vector list's chunk names doesn't
+        // lead (leads come from the keyword list).
+        let hits = fuse(&kw[..2], &[c("e", "see 39420")], &ids, 3);
+        assert_ne!(hits[0].text, "see 39420");
     }
 
     #[test]

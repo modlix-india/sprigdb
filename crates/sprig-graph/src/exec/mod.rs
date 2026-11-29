@@ -1967,8 +1967,13 @@ impl Exec<'_> {
                 } => {
                     let standalone = n == 1;
                     self.star_in_order = name.starts_with("sprig.show.") && yields.is_some();
-                    let (cols, out) = self.call(name, args.as_deref(), yields.as_ref(), &rows)?;
-                    if standalone {
+                    let (cols, out) = if name == crate::vector::QUERY_NODES {
+                        self.vector_call(args.as_deref(), yields.as_ref(), &rows)
+                            .await?
+                    } else {
+                        self.call(name, args.as_deref(), yields.as_ref(), &rows)?
+                    };
+                    if standalone && where_.is_none() {
                         return Ok((cols, out.into_iter().map(|(_, v)| v).collect()));
                     }
                     let mut next = Vec::new();
@@ -1981,6 +1986,18 @@ impl Exec<'_> {
                     }
                     if let Some(w) = where_ {
                         next = self.filter(next, w).await?;
+                    }
+                    // `SHOW ... YIELD ... WHERE` alone: the rows that pass.
+                    if standalone {
+                        let vals = next
+                            .iter()
+                            .map(|r| {
+                                cols.iter()
+                                    .map(|c| r.get(c).cloned().unwrap_or(Value::Null))
+                                    .collect()
+                            })
+                            .collect();
+                        return Ok((cols, vals));
                     }
                     rows = next;
                     scope.extend(cols);
@@ -2012,7 +2029,19 @@ impl Exec<'_> {
             _ => "ALL",
         };
         let (cols, vals): (Vec<&str>, Vec<Vec<Value>>) = match name {
-            "sprig.show.indexes" => crate::schema::show_indexes(&self.store.indexes(), filter),
+            "sprig.show.indexes" => {
+                let mut defs = self.store.indexes();
+                defs.extend(self.store.vector_indexes());
+                let (mut cols, mut vals) = crate::schema::show_indexes(&defs, filter);
+                // `options` only through `YIELD`, as Neo4j's columns.
+                if yields.is_none() {
+                    cols.truncate(12);
+                    for v in &mut vals {
+                        v.truncate(12);
+                    }
+                }
+                (cols, vals)
+            }
             "sprig.show.constraints" => {
                 crate::schema::show_constraints(&self.store.indexes(), filter)
             }
@@ -2087,6 +2116,53 @@ impl Exec<'_> {
         let mut out = Vec::new();
         for ri in 0..rows.len() {
             for v in &vals {
+                out.push((ri, idx.iter().map(|i| v[*i].clone()).collect()));
+            }
+        }
+        Ok((out_cols, out))
+    }
+
+    /// `CALL db.index.vector.queryNodes(name, k, vector)`: per incoming
+    /// row, the k most similar nodes and their scores ([`crate::vector`]).
+    async fn vector_call(
+        &mut self,
+        args: Option<&[Expr]>,
+        yields: Option<&Vec<(String, String)>>,
+        rows: &[Row],
+    ) -> Result<CallRows> {
+        let cols = ["node", "score"];
+        let (out_cols, idx): (Vec<String>, Vec<usize>) = match yields {
+            None => (cols.iter().map(|c| (*c).to_owned()).collect(), vec![0, 1]),
+            Some(y) => {
+                let mut oc = Vec::new();
+                let mut ix = Vec::new();
+                for (c, a) in y {
+                    let Some(i) = cols.iter().position(|x| x == c) else {
+                        return Err(SprigError::new(
+                            SprigCode::GraphSyntax,
+                            format!("Unknown procedure output: `{c}`"),
+                        ));
+                    };
+                    oc.push(a.clone());
+                    ix.push(i);
+                }
+                (oc, ix)
+            }
+        };
+        let defs = self.store.vector_indexes();
+        let mut out = Vec::new();
+        for (ri, row) in rows.iter().enumerate() {
+            let vals = args
+                .unwrap_or_default()
+                .iter()
+                .map(|e| eval(e, row, self.params))
+                .collect::<Result<Vec<Value>>>()?;
+            let (name, k) = crate::vector::check_args(&vals)?;
+            let (def, cfg) = crate::vector::node_index(&defs, &name)?;
+            let q = crate::vector::query_vector(&def, &cfg, &vals[2])?;
+            let hits = crate::vector::query_nodes(&mut *self.store, &def, &cfg, k, &q).await?;
+            for (n, score) in hits {
+                let v = [Value::Node(self.node_val(&n)), Value::Float(score)];
                 out.push((ri, idx.iter().map(|i| v[*i].clone()).collect()));
             }
         }

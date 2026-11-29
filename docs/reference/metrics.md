@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-506 metrics in 57 groups.
+510 metrics in 59 groups.
 
 ## `sprig_advisor_*`
 
@@ -85,6 +85,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_api_results_truncated_total` | counter | - | sprig-gateway | API query results cut short at the request's `max_rows` or `max_bytes`. Unit: count. |
 | `sprig_api_transactions_expired_total` | counter | - | sprig-gateway | REST and gRPC transactions rolled back for passing `api.txn.idle_timeout_ms` or `api.txn.max_lifetime_ms`. Unit: count. |
 | `sprig_api_txn_forwarded_total` | counter | - | sprig-gateway | API calls forwarded to the gateway that owns their transaction handle. Unit: count. |
+
+## `sprig_apply_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_apply_index_failed` | gauge | - | sprig-gateway | Apply-time indexes (full-text keys, vector indexes) on this node that failed and wait to be built again from their rows (at most once a minute); while failed an index holds no log floor and no memory, and its searches answer exactly or with the index's error. Unit: count. |
 
 ## `sprig_approvals_*`
 
@@ -564,6 +570,14 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_pool_wait_seconds` | histogram | `cluster`, `pool` | sprig-catalog | Time a gateway, worker or controller task took to get a pooled `sprig_ctl` connection from a pool with a wait limit; `pool` is the pool (`catalog`, `sprig_ctl`, `sprig_ctl_hold`, or a controller or worker budget such as `sharding` or `logic_shards`), `cluster` its cluster. Unit: seconds. |
 | `sprig_pool_wait_timeouts_total` | counter | `cluster`, `pool` | sprig-catalog | Waits for a pooled `sprig_ctl` connection that passed the pool's limit and failed (the gateway's catalog pool after 5 s, its `sprig_ctl` pool after 10 s, its holders' pool after 30 s, the controller's and worker's budgets after 20 s or more); `pool` and `cluster` as in `sprig_pool_wait_seconds`. Should stay at 0: a timeout means every connection was busy that long, or a task held one while it asked the same pool for another. Unit: count. |
+
+## `sprig_process_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_process_malloc_free_bytes` | gauge | - | sprig-common | Free memory glibc's allocator holds in its arenas, taken from the system (RocksDB's allocations are glibc's; Rust code allocates with mimalloc). Above 64 MiB and a quarter of what is in use it is given back every 5 s (SE680). Unit: bytes. |
+| `sprig_process_malloc_in_use_bytes` | gauge | - | sprig-common | Memory glibc's allocator has handed out and not had back: mostly RocksDB's block cache and memtables. Unit: bytes. |
+| `sprig_process_malloc_trims_total` | counter | - | sprig-common | Times glibc's free memory was given back to the system (malloc_trim) because it held more than 64 MiB and a quarter of what is in use. Unit: count. |
 
 ## `sprig_provision_*`
 

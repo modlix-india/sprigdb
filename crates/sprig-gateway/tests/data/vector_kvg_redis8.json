@@ -1,0 +1,2508 @@
+{
+ "server": "redis:8-alpine",
+ "steps": [
+  {
+   "args": [
+    "FLUSHDB"
+   ],
+   "check": "skip",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_i"
+   ],
+   "check": "skip",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_i"
+   }
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_c"
+   ],
+   "check": "skip",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_c"
+   }
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_p"
+   ],
+   "check": "skip",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_p"
+   }
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_d"
+   ],
+   "check": "skip",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_d"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_i",
+    "ON",
+    "HASH",
+    "PREFIX",
+    "1",
+    "vk:",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "HNSW",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "2",
+    "DISTANCE_METRIC",
+    "L2",
+    "g",
+    "TAG",
+    "SEPARATOR",
+    "|",
+    "n",
+    "NUMERIC",
+    "SORTABLE",
+    "t",
+    "TEXT"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_i",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "HNSW",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "2",
+    "DISTANCE_METRIC",
+    "L2",
+    "g",
+    "TAG",
+    "SEPARATOR",
+    "|",
+    "n",
+    "NUMERIC",
+    "SORTABLE",
+    "t",
+    "TEXT"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_EXISTS Index already exists"
+   }
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:1",
+    "v",
+    {
+     "f32": [
+      1,
+      0
+     ]
+    },
+    "g",
+    "x|y",
+    "n",
+    "1",
+    "t",
+    "alpha one"
+   ],
+   "check": "exact",
+   "reply": 4
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:2",
+    "v",
+    {
+     "f32": [
+      2,
+      0
+     ]
+    },
+    "g",
+    "y",
+    "n",
+    "2"
+   ],
+   "check": "exact",
+   "reply": 3
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:3",
+    "v",
+    {
+     "f32": [
+      3,
+      0
+     ]
+    },
+    "g",
+    "z",
+    "n",
+    "3"
+   ],
+   "check": "exact",
+   "reply": 3
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:4",
+    "v",
+    {
+     "f32": [
+      4,
+      0.5
+     ]
+    },
+    "g",
+    "x",
+    "n",
+    "4"
+   ],
+   "check": "exact",
+   "reply": 3
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:5",
+    "v",
+    {
+     "f32": [
+      5,
+      0.25
+     ]
+    },
+    "g",
+    "Z",
+    "n",
+    "5"
+   ],
+   "check": "exact",
+   "reply": 3
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:6",
+    "v",
+    {
+     "f32": [
+      1
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:7",
+    "v",
+    {
+     "f32": [
+      0.5,
+      0
+     ]
+    },
+    "n",
+    "notanumber"
+   ],
+   "check": "exact",
+   "reply": 2
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:8",
+    "g",
+    "x",
+    "n",
+    "8"
+   ],
+   "check": "exact",
+   "reply": 2
+  },
+  {
+   "args": [
+    "HSET",
+    "other:1",
+    "v",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "SET",
+    "vk:9",
+    "a string"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    5,
+    "vk:1",
+    [
+     "s",
+     "1",
+     "v",
+     {
+      "bytes": "0000803f00000000"
+     },
+     "g",
+     "x|y",
+     "n",
+     "1",
+     "t",
+     "alpha one"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4",
+     "v",
+     "\u0000\u0000\u0000@\u0000\u0000\u0000\u0000",
+     "g",
+     "y",
+     "n",
+     "2"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9",
+     "v",
+     "\u0000\u0000@@\u0000\u0000\u0000\u0000",
+     "g",
+     "z",
+     "n",
+     "3"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25",
+     "v",
+     {
+      "bytes": "000080400000003f"
+     },
+     "g",
+     "x",
+     "n",
+     "4"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625",
+     "v",
+     {
+      "bytes": "0000a0400000803e"
+     },
+     "g",
+     "Z",
+     "n",
+     "5"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    5,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "search_unordered",
+   "reply": [
+    5,
+    "vk:1",
+    [
+     "s",
+     "1",
+     "v",
+     {
+      "bytes": "0000803f00000000"
+     },
+     "g",
+     "x|y",
+     "n",
+     "1",
+     "t",
+     "alpha one"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4",
+     "v",
+     "\u0000\u0000\u0000@\u0000\u0000\u0000\u0000",
+     "g",
+     "y",
+     "n",
+     "2"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9",
+     "v",
+     "\u0000\u0000@@\u0000\u0000\u0000\u0000",
+     "g",
+     "z",
+     "n",
+     "3"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25",
+     "v",
+     {
+      "bytes": "000080400000003f"
+     },
+     "g",
+     "x",
+     "n",
+     "4"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625",
+     "v",
+     {
+      "bytes": "0000a0400000803e"
+     },
+     "g",
+     "Z",
+     "n",
+     "5"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 3 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "2",
+    "s",
+    "n",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:1",
+    [
+     "s",
+     "1",
+     "n",
+     "1"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4",
+     "n",
+     "2"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9",
+     "n",
+     "3"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 3 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "n",
+    "DESC",
+    "RETURN",
+    "2",
+    "s",
+    "n",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:3",
+    [
+     "s",
+     "9",
+     "n",
+     "3"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4",
+     "n",
+     "2"
+    ],
+    "vk:1",
+    [
+     "s",
+     "1",
+     "n",
+     "1"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "LIMIT",
+    "1",
+    "2",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    5,
+    "vk:2",
+    [
+     "s",
+     "4"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "LIMIT",
+    "0",
+    "0",
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": [
+    5
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "NOCONTENT",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    5,
+    "vk:1",
+    "vk:2",
+    "vk:3",
+    "vk:4",
+    "vk:5"
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 2 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      2.2,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:2",
+    [
+     "s",
+     "0.0400000177324"
+    ],
+    "vk:3",
+    [
+     "s",
+     "0.63999992609"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 0 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": [
+    0
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 2 @v $q AS dist]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "dist",
+    "RETURN",
+    "1",
+    "dist",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "dist",
+     "1"
+    ],
+    "vk:2",
+    [
+     "dist",
+     "4"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 2 @v $q]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "__v_score",
+    "RETURN",
+    "1",
+    "__v_score",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "__v_score",
+     "1"
+    ],
+    "vk:2",
+    [
+     "__v_score",
+     "4"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN $K @v $q EF_RUNTIME 50 AS s]",
+    "PARAMS",
+    "4",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "K",
+    "2",
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@g:{x})=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@g:{x|z})=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    4,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(-@g:{x})=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:2",
+    [
+     "s",
+     "4"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@g:{x} @n:[2 +inf])=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    1,
+    "vk:4",
+    [
+     "s",
+     "16.25"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@g:{y} | @n:[(4 5])=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@n:[-inf (3])=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "((@g:{x}|@g:{z}) -@n:[4 4])=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ],
+    "vk:5",
+    [
+     "s",
+     "25.0625"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@g:{X})=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@g:{zz})=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": [
+    0
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "(@n:[$lo $hi])=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "6",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "lo",
+    "2",
+    "hi",
+    "4",
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:2",
+    [
+     "s",
+     "4"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ],
+    "vk:4",
+    [
+     "s",
+     "16.25"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "@g:{x}",
+    "NOCONTENT"
+   ],
+   "check": "search_unordered",
+   "reply": [
+    3,
+    "vk:4",
+    "vk:8",
+    "vk:1"
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*",
+    "NOCONTENT",
+    "LIMIT",
+    "0",
+    "100"
+   ],
+   "check": "search_unordered",
+   "reply": [
+    6,
+    "vk:2",
+    "vk:3",
+    "vk:4",
+    "vk:5",
+    "vk:8",
+    "vk:1"
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "@n:[1 3]",
+    "SORTBY",
+    "n",
+    "DESC",
+    "RETURN",
+    "1",
+    "n"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:3",
+    [
+     "n",
+     "3"
+    ],
+    "vk:2",
+    [
+     "n",
+     "2"
+    ],
+    "vk:1",
+    [
+     "n",
+     "1"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "@n:[1 3]",
+    "LIMIT",
+    "0",
+    "0"
+   ],
+   "check": "exact",
+   "reply": [
+    3
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "zz",
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PROP_NOT_FOUND Property `zz` not loaded nor in schema"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 3 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_SYNTAX Syntax error at offset 1 near >["
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 3 @v $q AS s]",
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARAM_NOT_FOUND Parameter not found `q`"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 3 @v $q AS s]",
+    "PARAMS",
+    "3",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_ADD_ARGS Parameters must be specified in PARAM VALUE pairs"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      1
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (4) does not match index's expected size (8)."
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @zz $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_SYNTAX Unknown field at offset 11 near zz"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 10 @g $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_SYNTAX Expected a VECTOR field at offset 11 near g"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN -1 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_SYNTAX Syntax error at offset 8 near -1"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "nosuch",
+    "*"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: nosuch"
+   }
+  },
+  {
+   "args": [
+    "FT.INFO",
+    "nosuch"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: nosuch"
+   }
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "nosuch"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: nosuch"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e1",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "5",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Bad number of arguments for vector similarity index: got 5 but expected even number as algorithm parameters (should be submitted as named arguments)"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e2",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "IVF",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "L2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Bad arguments for vector similarity algorithm: Unknown argument"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e3",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "8",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "L2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Expected 8 parameters but got 6"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e4",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "INT4",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "L2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Bad arguments for vector similarity FLAT index `TYPE`: Unknown argument"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e5",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "x",
+    "DISTANCE_METRIC",
+    "L2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Bad arguments for vector similarity FLAT index `DIM`: Could not convert argument to expected type"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e6",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "0",
+    "DISTANCE_METRIC",
+    "L2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Bad arguments for vector similarity FLAT index `DIM`: Value is outside acceptable bounds"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e7",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "XX"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Bad arguments for vector similarity FLAT index `DISTANCE_METRIC`: Unknown argument"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e8",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "4",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Missing mandatory parameter: cannot create FLAT index without specifying DISTANCE_METRIC argument"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e9",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "L2",
+    "v",
+    "TAG"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_QUERY_BAD Duplicate field in schema - v"
+   }
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_e10",
+    "SCHEMA",
+    "v",
+    "FOO"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_PARSE_ARGS Invalid field type for field `v`"
+   }
+  },
+  {
+   "args": [
+    "FT.INFO",
+    "vk_i"
+   ],
+   "check": "info",
+   "reply": [
+    "index_name",
+    "vk_i",
+    "index_options",
+    [],
+    "index_definition",
+    [
+     "key_type",
+     "HASH",
+     "prefixes",
+     [
+      "vk:"
+     ],
+     "default_score",
+     "1",
+     "indexes_all",
+     "false"
+    ],
+    "attributes",
+    [
+     [
+      "identifier",
+      "v",
+      "attribute",
+      "v",
+      "type",
+      "VECTOR",
+      "algorithm",
+      "HNSW",
+      "data_type",
+      "FLOAT32",
+      "dim",
+      2,
+      "distance_metric",
+      "L2",
+      "M",
+      16,
+      "ef_construction",
+      200,
+      "ef_runtime",
+      10
+     ],
+     [
+      "identifier",
+      "g",
+      "attribute",
+      "g",
+      "type",
+      "TAG",
+      "SEPARATOR",
+      "|"
+     ],
+     [
+      "identifier",
+      "n",
+      "attribute",
+      "n",
+      "type",
+      "NUMERIC",
+      "SORTABLE",
+      "UNF"
+     ],
+     [
+      "identifier",
+      "t",
+      "attribute",
+      "t",
+      "type",
+      "TEXT",
+      "WEIGHT",
+      "1"
+     ]
+    ],
+    "num_docs",
+    6,
+    "max_doc_id",
+    6,
+    "num_terms",
+    2,
+    "num_records",
+    15,
+    "inverted_sz_mb",
+    "5.292892456054688e-4",
+    "vector_index_sz_mb",
+    "0.18643951416015625",
+    "total_inverted_index_blocks",
+    6,
+    "offset_vectors_sz_mb",
+    "1.9073486328125e-6",
+    "doc_table_size_mb",
+    "0.008098602294921875",
+    "sortable_values_size_mb",
+    "2.288818359375e-4",
+    "key_table_size_mb",
+    "2.3651123046875e-4",
+    "tag_overhead_sz_mb",
+    "1.373291015625e-4",
+    "text_overhead_sz_mb",
+    "8.20159912109375e-5",
+    "total_index_memory_sz_mb",
+    "0.19586849212646484",
+    "geoshapes_sz_mb",
+    "0",
+    "records_per_doc_avg",
+    "2.5",
+    "bytes_per_record_avg",
+    "37",
+    "offsets_per_term_avg",
+    "0.13333334028720856",
+    "offset_bits_per_record_avg",
+    "8",
+    "hash_indexing_failures",
+    2,
+    "total_indexing_time",
+    "1.18875",
+    "indexing",
+    0,
+    "percent_indexed",
+    "1",
+    "number_of_uses",
+    35,
+    "cleaning",
+    0,
+    "gc_stats",
+    [
+     "bytes_collected",
+     "0",
+     "total_ms_run",
+     "0",
+     "total_cycles",
+     "0",
+     "average_cycle_time_ms",
+     "nan",
+     "last_run_time_ms",
+     "0",
+     "gc_numeric_trees_missed",
+     "0",
+     "gc_blocks_denied",
+     "0"
+    ],
+    "cursor_stats",
+    [
+     "global_idle",
+     0,
+     "global_total",
+     0,
+     "index_capacity",
+     128,
+     "index_total",
+     0
+    ],
+    "dialect_stats",
+    [
+     "dialect_1",
+     1,
+     "dialect_2",
+     1,
+     "dialect_3",
+     0,
+     "dialect_4",
+     0
+    ],
+    "Index Errors",
+    [
+     "indexing failures",
+     2,
+     "last indexing error",
+     "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value: 'notanumber'",
+     "last indexing error key",
+     "vk:7",
+     "background indexing status",
+     "OK"
+    ],
+    "field statistics",
+    [
+     [
+      "identifier",
+      "v",
+      "attribute",
+      "v",
+      "Index Errors",
+      [
+       "indexing failures",
+       1,
+       "last indexing error",
+       "SEARCH_VECTOR_BLOB_SIZE_MISMATCH Could not add vector with blob size 4 (expected size 8)",
+       "last indexing error key",
+       "vk:6"
+      ],
+      "memory",
+      195496,
+      "marked_deleted",
+      0,
+      "direct_hnsw_insertions",
+      0,
+      "flat_buffer_size",
+      0
+     ],
+     [
+      "identifier",
+      "g",
+      "attribute",
+      "g",
+      "Index Errors",
+      [
+       "indexing failures",
+       0,
+       "last indexing error",
+       "N/A",
+       "last indexing error key",
+       "N/A"
+      ]
+     ],
+     [
+      "identifier",
+      "n",
+      "attribute",
+      "n",
+      "Index Errors",
+      [
+       "indexing failures",
+       1,
+       "last indexing error",
+       "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value: 'notanumber'",
+       "last indexing error key",
+       "vk:7"
+      ]
+     ],
+     [
+      "identifier",
+      "t",
+      "attribute",
+      "t",
+      "Index Errors",
+      [
+       "indexing failures",
+       0,
+       "last indexing error",
+       "N/A",
+       "last indexing error key",
+       "N/A"
+      ]
+     ]
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_c",
+    "PREFIX",
+    "1",
+    "vc:",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "COSINE"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_p",
+    "PREFIX",
+    "1",
+    "vc:",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "HNSW",
+    "6",
+    "TYPE",
+    "FLOAT32",
+    "DIM",
+    "3",
+    "DISTANCE_METRIC",
+    "IP"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "HSET",
+    "vc:1",
+    "v",
+    {
+     "f32": [
+      0.3,
+      0.1,
+      0.7
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "HSET",
+    "vc:2",
+    "v",
+    {
+     "f32": [
+      -0.2,
+      0.9,
+      0.15
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "HSET",
+    "vc:3",
+    "v",
+    {
+     "f32": [
+      0.6,
+      0.6,
+      0.1
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_c",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0.31,
+      0.2,
+      0.5
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vc:1",
+    [
+     "s",
+     "0.0299255251884"
+    ],
+    "vc:3",
+    [
+     "s",
+     "0.329438388348"
+    ],
+    "vc:2",
+    [
+     "s",
+     "0.667474687099"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_p",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0.31,
+      0.2,
+      0.5
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vc:1",
+    [
+     "s",
+     "0.537000000477"
+    ],
+    "vc:3",
+    [
+     "s",
+     "0.643999993801"
+    ],
+    "vc:2",
+    [
+     "s",
+     "0.807000041008"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_d",
+    "PREFIX",
+    "1",
+    "vd:",
+    "SCHEMA",
+    "v",
+    "VECTOR",
+    "FLAT",
+    "6",
+    "TYPE",
+    "FLOAT64",
+    "DIM",
+    "2",
+    "DISTANCE_METRIC",
+    "L2"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "HSET",
+    "vd:1",
+    "v",
+    {
+     "f64": [
+      0.1,
+      0.2
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "HSET",
+    "vd:2",
+    "v",
+    {
+     "f64": [
+      1.5,
+      -2.25
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "HSET",
+    "vd:3",
+    "v",
+    {
+     "f32": [
+      1,
+      1
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_d",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f64": [
+      1,
+      1
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vd:1",
+    [
+     "s",
+     "1.45"
+    ],
+    "vd:2",
+    [
+     "s",
+     "10.8125"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "SELECT",
+    "1"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT.CREATE",
+    "vk_x",
+    "SCHEMA",
+    "v",
+    "TAG"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "Cannot create index on db != 0"
+   }
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 2 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    2,
+    "vk:1",
+    [
+     "s",
+     "1"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "SELECT",
+    "0"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT._LIST"
+   ],
+   "check": "set",
+   "reply": [
+    "vk_d",
+    "vk_p",
+    "vk_c",
+    "vk_i"
+   ]
+  },
+  {
+   "args": [
+    "HSET",
+    "vk:5",
+    "v",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    }
+   ],
+   "check": "exact",
+   "reply": 0
+  },
+  {
+   "args": [
+    "DEL",
+    "vk:1"
+   ],
+   "check": "exact",
+   "reply": 1
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_i",
+    "*=>[KNN 3 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0,
+      0
+     ]
+    },
+    "SORTBY",
+    "s",
+    "RETURN",
+    "1",
+    "s",
+    "DIALECT",
+    "2"
+   ],
+   "check": "search",
+   "reply": [
+    3,
+    "vk:5",
+    [
+     "s",
+     "0"
+    ],
+    "vk:2",
+    [
+     "s",
+     "4"
+    ],
+    "vk:3",
+    [
+     "s",
+     "9"
+    ]
+   ]
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_c"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_i",
+    "DD"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "KEYS",
+    "vk:*"
+   ],
+   "check": "set",
+   "reply": [
+    "vk:7",
+    "vk:6",
+    "vk:9"
+   ]
+  },
+  {
+   "args": [
+    "FT._LIST"
+   ],
+   "check": "set",
+   "reply": [
+    "vk_d",
+    "vk_p"
+   ]
+  },
+  {
+   "args": [
+    "FLUSHDB"
+   ],
+   "check": "exact",
+   "reply": "OK"
+  },
+  {
+   "args": [
+    "FT._LIST"
+   ],
+   "check": "set",
+   "reply": []
+  },
+  {
+   "args": [
+    "FT.SEARCH",
+    "vk_p",
+    "*=>[KNN 10 @v $q AS s]",
+    "PARAMS",
+    "2",
+    "q",
+    {
+     "f32": [
+      0.31,
+      0.2,
+      0.5
+     ]
+    },
+    "DIALECT",
+    "2"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_p"
+   }
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_p"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_p"
+   }
+  },
+  {
+   "args": [
+    "FT.DROPINDEX",
+    "vk_d"
+   ],
+   "check": "exact",
+   "reply": {
+    "error": "SEARCH_INDEX_NOT_FOUND Index not found: vk_d"
+   }
+  }
+ ]
+}

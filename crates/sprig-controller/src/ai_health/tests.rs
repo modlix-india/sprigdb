@@ -573,3 +573,138 @@ fn times_and_queries_parse() {
     assert_eq!(v[0].labels["tenant"], "t42");
     assert!((v[0].value - 0.9).abs() < 1e-9);
 }
+
+/// A docs pack file of `version` named `file` under a temporary
+/// directory; its path, its trailing SHA-256 and its contents digest.
+fn upgrade_pack(dir: &str, file: &str, version: &str) -> (std::path::PathBuf, [u8; 32], [u8; 32]) {
+    let page = sprig_docs::page::parse_page(
+        "reference/settings.md",
+        "---\ntitle: Settings\naudience: [operator]\n---\n\n# Settings\n\nEvery setting.\n",
+    )
+    .unwrap();
+    let mut chunks = sprig_docs::pack::chunk_pages(version, &[page]);
+    for c in &mut chunks {
+        c.set_embedding(&vec![0.05; sprig_docs::pack::DIM]);
+    }
+    let pack = sprig_docs::pack::Pack {
+        version: version.into(),
+        model_id: "test".into(),
+        model_sha256: [4; 32],
+        chunks,
+    };
+    let bytes = pack.to_bytes().unwrap();
+    let d = std::env::temp_dir().join(format!("sprig-ctl-upgrade-{}-{dir}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join(file);
+    std::fs::write(&path, &bytes).unwrap();
+    let sha = sprig_docs::pack::pack_sha256(&bytes).unwrap();
+    (path, sha, pack.content_sha256())
+}
+
+#[test]
+fn the_upgrade_check_reads_a_target_pack_only_when_it_is_the_right_one() {
+    use sprig_docs::pack::Pinned;
+    let name = sprig_docs::settings::pack_file_name("2.0.0");
+    let (next, _, _) = upgrade_pack("next", &name, "2.0.0");
+    let (renamed, _, _) = upgrade_pack("renamed", &name, "1.0.0");
+    let (own, sha, content) = upgrade_pack(
+        "own",
+        &sprig_docs::settings::pack_file_name("1.0.0"),
+        "1.0.0",
+    );
+    // This binary is release 1.0.0; another pack of 1.0.0 is pinned
+    // out, a pack of another release can't be checked here.
+    let this = Pinned {
+        version: "1.0.0",
+        sha256: Some(sha),
+        content: Some((content, [4; 32])),
+    };
+    let other = Pinned {
+        sha256: Some([9; 32]),
+        content: Some(([8; 32], [4; 32])),
+        ..this
+    };
+    let found =
+        |version: &str, paths: &[std::path::PathBuf], pin: Option<&Pinned>, refuse: bool| {
+            let mut refused = Vec::new();
+            let c = target_of_files(version, paths, pin, refuse, &mut refused).unwrap();
+            (c.map(|c| c.version), refused)
+        };
+    // The next release's pack: read, whatever this build's pin.
+    assert_eq!(
+        found("2.0.0", std::slice::from_ref(&next), Some(&other), true),
+        (Some("2.0.0".into()), vec![])
+    );
+    // A file named for 2.0.0 that holds 1.0.0's docs is passed over, and
+    // the next path is tried.
+    let (c, why) = found("2.0.0", &[renamed.clone(), next.clone()][..], None, true);
+    assert_eq!(c.as_deref(), Some("2.0.0"));
+    assert!(
+        why[0].contains("holds the docs of release 1.0.0, not 2.0.0"),
+        "{why:?}"
+    );
+    // This release's own pack: read when it is the pinned one.
+    assert_eq!(
+        found("1.0.0", std::slice::from_ref(&own), Some(&this), true)
+            .0
+            .as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        found("1.0.0", std::slice::from_ref(&own), None, true)
+            .0
+            .as_deref(),
+        Some("1.0.0")
+    );
+    // Another pack of this release: refused (with the reason), or read
+    // flagged.
+    let (c, why) = found("1.0.0", std::slice::from_ref(&own), Some(&other), true);
+    assert_eq!(c, None);
+    assert!(why[0].contains("docs.pack_mismatch = serve"), "{why:?}");
+    assert!(why[0].contains(&"08".repeat(32)), "{why:?}");
+    assert_eq!(
+        found("1.0.0", std::slice::from_ref(&own), Some(&other), false)
+            .0
+            .as_deref(),
+        Some("1.0.0")
+    );
+    // With nothing else to read, the refusal is the answer, not "no pack".
+    let e = refused_or_none(&why).unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::ConfigInvalid));
+    assert!(e.to_string().contains("no usable docs pack"), "{e}");
+    assert!(refused_or_none(&[]).unwrap().is_none());
+    // A file that isn't a pack is an error, as before.
+    let bad = next.with_file_name("bad.pack");
+    std::fs::write(&bad, b"not a pack").unwrap();
+    let mut refused = Vec::new();
+    assert!(target_of_files("2.0.0", &[bad], None, true, &mut refused).is_err());
+    for p in [next, renamed, own] {
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+}
+
+#[test]
+fn a_pack_of_the_reference_pages_gives_the_upgrade_catalog() {
+    // The pages as a pack names them (with `.md`): the settings and error
+    // tables are found, so an upgrade check from a pack file compares
+    // something.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let pages: Vec<_> = ["reference/settings.md", "reference/errors.md"]
+        .iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(root.join(p)).unwrap();
+            sprig_docs::page::parse_page(p, &text).unwrap()
+        })
+        .collect();
+    let pack = sprig_docs::pack::Pack {
+        version: "2.0.0".into(),
+        model_id: "test".into(),
+        model_sha256: [4; 32],
+        chunks: sprig_docs::pack::chunk_pages("2.0.0", &pages),
+    };
+    let c = catalog_of_pack(&pack);
+    assert_eq!(c.version, "2.0.0");
+    assert!(c.settings.len() > 100, "{}", c.settings.len());
+    assert!(c.settings.contains_key("docs.pack_mismatch"));
+    assert!(c.codes.len() > 100, "{}", c.codes.len());
+}

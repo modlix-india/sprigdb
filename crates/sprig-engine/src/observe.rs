@@ -22,6 +22,14 @@ pub trait ApplyObserver: Send + Sync {
     /// writer's thread). Failures are the observer's own to report to its
     /// callers; the engine goes on.
     fn applied(&self, unit: UnitId, entries: &[LogEntry]);
+
+    /// `unit`'s store took a snapshot covering its log up to `index`
+    /// (entries the observer never saw through [`ApplyObserver::applied`]):
+    /// whatever it derived from the unit's rows is stale. Called after the
+    /// snapshot's keys are in the store.
+    fn ingested(&self, unit: UnitId, index: u64) {
+        let _ = (unit, index);
+    }
 }
 
 /// Event notes: payload notes that are change records of their own, not

@@ -1052,8 +1052,11 @@ mod tests {
     /// under `NO_BACKSLASH_ESCAPES`) is still found.
     #[test]
     fn references_find_every_name() {
-        let r =
-            references(b"SELECT c.notes, f(id) FROM `crm`.customers c JOIN v USING (id)", &[]).unwrap();
+        let r = references(
+            b"SELECT c.notes, f(id) FROM `crm`.customers c JOIN v USING (id)",
+            &[],
+        )
+        .unwrap();
         assert!(r.qualifiers.contains(&"crm".to_owned()) && r.qualifiers.contains(&"c".to_owned()));
         let has = |db: Option<&str>, name: &str, call: bool| {
             r.names
@@ -1070,8 +1073,11 @@ mod tests {
         // With NO_BACKSLASH_ESCAPES, 'a\' ends at the second quote.
         let r = references(br"SELECT 'a\', crm.t.x FROM crm.t -- '", &[]).unwrap();
         assert!(r.qualifiers.contains(&"crm".to_owned()), "{r:?}");
-        let r =
-            references(b"BEGIN PREPARE s FROM @q; EXECUTE s; CALL shop.p(); CALL q; END", &[]).unwrap();
+        let r = references(
+            b"BEGIN PREPARE s FROM @q; EXECUTE s; CALL shop.p(); CALL q; END",
+            &[],
+        )
+        .unwrap();
         assert!(r.dynamic);
         assert!(
             r.names
@@ -1138,14 +1144,25 @@ mod tests {
         assert_eq!(references(review, &[80408, 110_803]), None);
         // Nested markers: the inner comment ends the outer one's first */.
         assert_eq!(
-            references(b"SELECT 1 FROM shop.t /*!80000 /*!90000 x */ JOIN crm.c */", &[]),
+            references(
+                b"SELECT 1 FROM shop.t /*!80000 /*!90000 x */ JOIN crm.c */",
+                &[]
+            ),
             None
         );
         // More versions than the cap: unresolved.
-        let many: String = (0..20).map(|i| format!("/*!{} 1 */ ", 80000 + i)).collect();
+        let mut many = String::new();
+        for i in 0..20 {
+            use std::fmt::Write as _;
+            let _ = write!(many, "/*!{} 1 */ ", 80000 + i);
+        }
         assert_eq!(references(format!("SELECT {many}").as_bytes(), &[]), None);
         // An ordinary comment that runs: fine.
-        let r = references(b"SELECT 1 FROM shop.t /*!80000 JOIN crm.c ON 1 */", &[80408]).unwrap();
+        let r = references(
+            b"SELECT 1 FROM shop.t /*!80000 JOIN crm.c ON 1 */",
+            &[80408],
+        )
+        .unwrap();
         assert!(r.qualifiers.contains(&"crm".to_owned()));
     }
 }

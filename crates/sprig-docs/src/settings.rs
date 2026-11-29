@@ -57,13 +57,13 @@ pub static PACK_MISMATCH: Setting<Cow<'static, str>> = Setting {
     apply: Apply::Live,
     operator_only: true,
     owner: OWNER,
-    doc: "What a node does with a docs pack whose SHA-256 isn't the one compiled into its binary (docs/pack.sha256 at build time): refuse (docs search answers from elsewhere or 39989), serve (with the docs.pack.unverified warning and sprig_docs_pack_verified 0), or auto: refuse in a release build, serve in a debug build",
+    doc: "What a node (and the controller's docs readers) does with a docs pack that isn't the one compiled into its binary (docs/pack.sha256 at build time; the same pages and model built elsewhere count as that pack): refuse (docs search answers from elsewhere or 39989), serve (with the docs.pack.unverified warning and sprig_docs_pack_verified 0), or auto: refuse in a release-profile build, serve in any other",
 };
 sprig_settings::register!(PACK_MISMATCH);
 
 /// Whether a node refuses a pack that isn't the one its binary was built
 /// for: `docs.pack_mismatch`'s value, `auto` deciding by the build
-/// (`release`: an optimised build without debug assertions).
+/// (`release`: a release-profile build, [`release_profile`]).
 #[must_use]
 pub fn refuses_mismatch(value: &str, release: bool) -> bool {
     match value.trim() {
@@ -71,6 +71,15 @@ pub fn refuses_mismatch(value: &str, release: bool) -> bool {
         "serve" => false,
         _ => release,
     }
+}
+
+/// Whether this binary was built with the release profile (or a profile
+/// that inherits from it): cargo's `PROFILE` when sprig-docs was built,
+/// whatever its debug assertions. `docs.pack_mismatch = auto` refuses a
+/// mismatched pack in such a build.
+#[must_use]
+pub fn release_profile() -> bool {
+    env!("SPRIG_DOCS_BUILD_PROFILE") == "release"
 }
 
 /// `docs.search_limit`.

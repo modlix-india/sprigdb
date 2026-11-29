@@ -110,6 +110,10 @@ fn docs_settings() -> ExitCode {
     }
 }
 
+/// How often the platform allocator's free memory is checked and given back
+/// ([`sprig_common::memory::start_trimmer`]).
+const MEMORY_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The embedding model's thread pools (rayon's, and candle's element-wise
 /// steps), read from these variables when the model first runs.
 const MODEL_THREAD_VARS: [&str; 2] = ["RAYON_NUM_THREADS", "CANDLE_NUM_THREADS"];
@@ -159,6 +163,9 @@ fn main() -> ExitCode {
     for (var, value, defaulted) in &model_threads {
         tracing::info!(%role, var, value = %value, defaulted, "embedding model threads");
     }
+    // RocksDB allocates with glibc; its free memory goes back to the system
+    // every few seconds instead of staying with its arenas (SE680).
+    sprig_common::memory::start_trimmer(MEMORY_TRIM_EVERY, None);
     let runtime = match build_runtime(config.runtime(role).worker_threads) {
         Ok(rt) => rt,
         Err(e) => {

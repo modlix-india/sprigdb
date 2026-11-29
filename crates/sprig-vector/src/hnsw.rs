@@ -121,8 +121,22 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-/// `|a − b|²`, eight lanes at a time.
+/// `|a − b|²`, eight lanes at a time; values so large the sum overflows
+/// `f32` are summed in `f64` and saturate, so their order still holds.
 fn l2sq(a: &[f32], b: &[f32]) -> f32 {
+    let s = l2sq_f32(a, b);
+    if s.is_finite() {
+        return s;
+    }
+    let wide: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+        .sum();
+    (wide.min(f64::from(f32::MAX))) as f32
+}
+
+fn l2sq_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
     let (ra, rb) = (ca.remainder(), cb.remainder());
@@ -756,6 +770,25 @@ impl Graph {
             .collect()
     }
 
+    /// A copy of the graph (to save while the original goes on).
+    #[must_use]
+    pub fn snapshot(&self) -> Self {
+        Self {
+            p: self.p,
+            vecs: self.vecs.clone(),
+            keys: self.keys.clone(),
+            levels: self.levels.clone(),
+            links: self.links.clone(),
+            dead: self.dead.clone(),
+            n_dead: self.n_dead,
+            by_key: self.by_key.clone(),
+            entry: self.entry,
+            max_level: self.max_level,
+            rng: self.rng,
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Every live key with its stored vector, in node order.
     pub fn live(&self) -> impl Iterator<Item = (&Arc<[u8]>, &[f32])> {
         let d = self.p.dims;
@@ -853,6 +886,7 @@ impl Graph {
     #[allow(clippy::too_many_lines)] // one field after another
     pub fn load(path: &Path) -> io::Result<(Self, Vec<u8>)> {
         let f = std::fs::File::open(path)?;
+        let file_len = f.metadata()?.len();
         let mut r = Sum::new(BufReader::with_capacity(1 << 20, f));
         let bad = |what: &str| {
             io::Error::new(
@@ -882,6 +916,11 @@ impl Graph {
         let rng = r.u64()?;
         if !(1..=65_536).contains(&dims) || !(2..=1024).contains(&m) || u32::try_from(n).is_err() {
             return Err(bad("impossible header"));
+        }
+        // Every node takes at least its vector and a little more: a count
+        // the file can't hold is damage (never an allocation to try).
+        if (n as u64).saturating_mul(dims as u64 * 4 + 10) > file_len {
+            return Err(bad("more nodes than the file can hold"));
         }
         let mut g = Self::new(Params {
             dims,

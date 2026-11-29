@@ -345,10 +345,10 @@ impl Catalog for Snapshot {
 
     fn vector_distance(&self, schema: &str, name: &str, column: &str) -> Option<&'static str> {
         let same_db = |d: &String| d.eq_ignore_ascii_case(schema);
-        let exact = self
-            .vectors
-            .iter()
-            .any(|(d, n, _, _)| same_db(d) && n == name);
+        // Which table `name` is, as `table` resolves it: an exact match in
+        // the table list wins, though only another table, differing in
+        // case, has a vector index.
+        let exact = self.tables.iter().any(|(d, n, _)| same_db(d) && n == name);
         self.vectors
             .iter()
             .find(|(d, n, c, _)| {
@@ -361,5 +361,43 @@ impl Catalog for Snapshot {
                     && c.eq_ignore_ascii_case(column)
             })
             .map(|v| v.3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(name: &str) -> Arc<TableDef> {
+        Arc::new(TableDef {
+            schema: "shop".into(),
+            name: name.into(),
+            columns: Vec::new(),
+            primary: None,
+            indexes: Vec::new(),
+        })
+    }
+
+    /// Tables `t` (no vector index) and `T` (a COSINE index on `v`), with
+    /// names that compare by case: `t.v` has no distance function, `T.v`
+    /// has COSINE; a name matching only without case takes the index of
+    /// the table it is.
+    #[test]
+    fn a_vector_index_belongs_to_the_table_the_name_resolves_to() {
+        let s = Snapshot {
+            tables: vec![
+                ("shop".into(), "t".into(), def("t")),
+                ("shop".into(), "T".into(), def("T")),
+                ("shop".into(), "Docs".into(), def("Docs")),
+            ],
+            default: Some("shop".into()),
+            vectors: vec![
+                ("shop".into(), "T".into(), "v".into(), "COSINE"),
+                ("shop".into(), "Docs".into(), "e".into(), "EUCLIDEAN"),
+            ],
+        };
+        assert_eq!(s.vector_distance("shop", "t", "v"), None);
+        assert_eq!(s.vector_distance("shop", "T", "v"), Some("COSINE"));
+        assert_eq!(s.vector_distance("SHOP", "docs", "E"), Some("EUCLIDEAN"));
     }
 }

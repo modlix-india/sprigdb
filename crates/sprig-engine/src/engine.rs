@@ -1141,6 +1141,24 @@ impl Engine {
             .copied()
     }
 
+    /// The names of every observer floor starting with `prefix`, on any
+    /// unit (to find floors no registered observer names any more).
+    #[must_use]
+    pub fn log_floor_names(&self, prefix: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|(_, n)| n.starts_with(prefix))
+            .map(|(_, n)| n.clone())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Every unit observer `name` holds a floor on, with the floor.
     #[must_use]
     pub fn log_floors(&self, name: &str) -> Vec<(UnitId, u64)> {
@@ -1398,6 +1416,17 @@ impl Engine {
             .or_insert(max_ts);
         self.inner.sm.reload_prepared(unit);
         self.inner.txn.load_prepared_of(self, Some(unit.0));
+        // Observers that derive state from the unit's rows rebuild it.
+        let observers: Vec<Arc<dyn crate::observe::ApplyObserver>> = self
+            .inner
+            .sm
+            .observers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for o in &observers {
+            o.ingested(unit, index);
+        }
     }
 
     /// The data directory.

@@ -54,9 +54,9 @@ pub struct Catalog {
 }
 
 /// The settings reference page in a docs pack.
-pub const SETTINGS_PAGE: &str = "reference/settings";
+pub const SETTINGS_PAGE: &str = "reference/settings.md";
 /// The error codes reference page in a docs pack.
-pub const ERRORS_PAGE: &str = "reference/errors";
+pub const ERRORS_PAGE: &str = "reference/errors.md";
 
 fn cells(line: &str) -> Option<Vec<String>> {
     let t = line.trim();

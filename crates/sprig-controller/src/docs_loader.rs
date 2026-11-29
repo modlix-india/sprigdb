@@ -3,7 +3,10 @@
 //!
 //! ```text
 //! pack := docs.pack_path, or sprig-docs-<version>.pack next to the binary;
-//!         its trailing SHA-256 checked (sprig_docs::pack::Pack::from_bytes)
+//!         its trailing SHA-256 checked (sprig_docs::pack::Pack::from_bytes),
+//!         and the pack checked against the one this binary was built for,
+//!         as a gateway checks its own: another pack is refused, or loaded
+//!         flagged, as docs.pack_mismatch says (sprig_docs::pack::admit)
 //! per cluster (one key each, on the DC leader; a failure backs off on its own):
 //!   1. CREATE the schema and tables IF NOT EXISTS, and add chunks.seq to a
 //!      table made before it (ADD COLUMN IF NOT EXISTS: rows already there,
@@ -109,6 +112,9 @@ pub struct LoadedPack {
     pub rows: Vec<Row>,
     /// [`table::rows_digest`] of `rows`.
     pub digest: [u8; 32],
+    /// It isn't the pack this binary was built for, and was let in because
+    /// `docs.pack_mismatch` serves such a pack.
+    pub mismatched: bool,
 }
 
 impl LoadedPack {
@@ -117,10 +123,32 @@ impl LoadedPack {
     /// # Errors
     /// 39998 when the pack doesn't verify or a chunk doesn't fit the table.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::admitted(bytes, std::path::Path::new("-"), None, false)
+    }
+
+    /// Reads and verifies a pack file's bytes read from `path`, and checks
+    /// the pack against the one this binary was built for (`pin`), as a
+    /// gateway checks its own ([`crate::ai_incidents::admit_pack`]): another
+    /// pack is refused when `refuse` (`docs.pack_mismatch`), else loaded
+    /// flagged ([`Self::mismatched`]).
+    ///
+    /// # Errors
+    /// 39998 when the pack doesn't verify, is refused, or a chunk doesn't
+    /// fit the table.
+    pub fn admitted(
+        bytes: &[u8],
+        path: &std::path::Path,
+        pin: Option<&sprig_docs::pack::Pinned>,
+        refuse: bool,
+    ) -> Result<Self> {
         let invalid = |m: String| SprigError::new(SprigCode::ConfigInvalid, m);
         let pack = Pack::from_bytes(bytes).map_err(|e| invalid(format!("docs pack: {e}")))?;
         let sha256 = sprig_docs::pack::pack_sha256(bytes)
             .ok_or_else(|| invalid("docs pack: truncated".into()))?;
+        let mismatched = matches!(
+            crate::ai_incidents::admit_pack(path, &pack, &sha256, pin, refuse).map_err(invalid)?,
+            sprig_docs::pack::Admitted::Mismatched(_)
+        );
         let rows = table::rows_of(&pack.chunks).map_err(|e| invalid(format!("docs pack: {e}")))?;
         if rows.iter().any(|r| r.version != pack.version) {
             return Err(invalid(format!(
@@ -134,6 +162,7 @@ impl LoadedPack {
             sha256,
             rows,
             digest,
+            mismatched,
         })
     }
 
@@ -638,6 +667,7 @@ impl DocsLoader {
                 "docs pack: the binary's directory is unknown; set docs.pack_path",
             ));
         };
+        let refuse = crate::ai_incidents::pack_refuses_mismatch(self.live.as_ref());
         let meta = std::fs::metadata(&path).ok();
         let key = (
             path.clone(),
@@ -647,7 +677,10 @@ impl DocsLoader {
         {
             let cache = self.pack.lock().unwrap_or_else(PoisonError::into_inner);
             match &*cache {
-                PackCache::Ready { key: k, pack } if *k == key => return Ok(Arc::clone(pack)),
+                // A mismatched pack is loaded only while the setting allows it.
+                PackCache::Ready { key: k, pack } if *k == key && !(pack.mismatched && refuse) => {
+                    return Ok(Arc::clone(pack));
+                }
                 PackCache::Failed { path: p, at, error }
                     if *p == path && at.elapsed() < PACK_RETRY =>
                 {
@@ -663,7 +696,9 @@ impl DocsLoader {
                     format!("docs pack {}: {e}", path.display()),
                 )
             })
-            .and_then(|b| LoadedPack::from_bytes(&b));
+            .and_then(|b| {
+                LoadedPack::admitted(&b, &path, sprig_docs::pack::pinned().as_ref(), refuse)
+            });
         let mut cache = self.pack.lock().unwrap_or_else(PoisonError::into_inner);
         match r {
             Ok(p) => {

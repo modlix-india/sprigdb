@@ -103,7 +103,8 @@ pub enum Admitted {
 
 /// Whether a pack read from `path` may be served, given the pack this
 /// binary was built for (`pin`) and whether a mismatch is refused
-/// (`refuse`). A mismatched pack that is served is logged as
+/// (`refuse`): [`sprig_docs::pack::admit`], which the controller's docs
+/// readers use too. A mismatched pack that is served is logged as
 /// `docs.pack.unverified`.
 ///
 /// # Errors
@@ -115,41 +116,31 @@ pub fn admit(
     pin: Option<&sprig_docs::pack::Pinned>,
     refuse: bool,
 ) -> std::result::Result<Admitted, String> {
-    use sprig_docs::pack::{PinCheck, check_pin, hex};
-    match check_pin(pin, ix.sha256(), ix.model_sha256(), || ix.content_sha256()) {
-        PinCheck::Match => Ok(Admitted::Verified),
-        PinCheck::SameContent => {
+    use sprig_docs::pack::{self as dp, PackFacts, hex};
+    let facts = PackFacts {
+        version: ix.version(),
+        sha256: ix.sha256(),
+        model_sha256: ix.model_sha256(),
+    };
+    match dp::admit(path, facts, || ix.content_sha256(), pin, refuse)? {
+        dp::Admitted::Verified { same_bytes: true } => Ok(Admitted::Verified),
+        dp::Admitted::Verified { same_bytes: false } => {
             tracing::info!(pack = %path.display(), sha256 = %hex(ix.sha256()),
                 "the docs pack has this build's pages and model; its bytes differ \
                  (built on another machine)");
             Ok(Admitted::Verified)
         }
-        PinCheck::Unpinned => {
+        dp::Admitted::Unpinned => {
             if ix.version() != env!("CARGO_PKG_VERSION") {
                 tracing::warn!(pack = %path.display(), version = ix.version(),
                     "the docs pack describes another release than this binary's");
             }
             Ok(Admitted::Unpinned)
         }
-        PinCheck::Mismatch => {
-            let got = hex(ix.sha256());
-            let got_content = hex(&ix.content_sha256());
-            let expected = pin.map_or("", |p| p.version);
-            let want = pin
-                .and_then(|p| p.content)
-                .map_or_else(|| "unknown".to_owned(), |(c, _)| hex(&c));
-            if refuse {
-                return Err(format!(
-                    "the docs pack {} (release {}, SHA-256 {got}, contents {got_content}) isn't \
-                     the one this build was made for (release {expected}, contents {want}); \
-                     install the pack built with this release, or set docs.pack_mismatch = serve",
-                    path.display(),
-                    ix.version()
-                ));
-            }
+        dp::Admitted::Mismatched(m) => {
             tracing::warn!(event = "docs.pack.unverified", pack = %path.display(),
-                version = ix.version(), sha256 = %got, contents = %got_content,
-                expected_contents = %want, expected_version = expected,
+                version = %m.version, sha256 = %m.sha256, contents = %m.contents,
+                expected_contents = %m.expected_contents, expected_version = %m.expected_version,
                 "serving a docs pack that isn't the one this build was made for");
             Ok(Admitted::Mismatched)
         }
@@ -313,18 +304,26 @@ impl DocsService {
                 Some((p, stamp, at)) if *p == path => {
                     *at = Instant::now();
                     let now = file_stamp(&path);
-                    // A refused pack is looked at again each time, so a
-                    // change of docs.pack_mismatch applies within a minute.
-                    if now == *stamp && (current.is_some() || now.is_none()) && !self.refused() {
-                        // A mismatched pack served before stops once the
-                        // setting refuses it.
-                        if current.is_some()
-                            && self.mismatched.load(Ordering::Relaxed)
-                            && self.refuses_mismatch()
-                        {
-                            return self.stop_serving(&path);
+                    if now == *stamp {
+                        if self.refused() {
+                            // A refused pack whose file didn't change is
+                            // read again only once docs.pack_mismatch no
+                            // longer refuses it (within a minute of the
+                            // change), not every minute.
+                            if self.refuses_mismatch() {
+                                return current;
+                            }
+                        } else if current.is_some() || now.is_none() {
+                            // A mismatched pack served before stops once
+                            // the setting refuses it.
+                            if current.is_some()
+                                && self.mismatched.load(Ordering::Relaxed)
+                                && self.refuses_mismatch()
+                            {
+                                return self.stop_serving(&path);
+                            }
+                            return current;
                         }
-                        return current;
                     }
                     *stamp = now;
                 }
@@ -429,7 +428,7 @@ impl DocsService {
 
     /// `docs.pack_mismatch`, `auto` deciding by this build.
     fn refuses_mismatch(&self) -> bool {
-        keys::refuses_mismatch(&self.get(&keys::PACK_MISMATCH), !cfg!(debug_assertions))
+        keys::refuses_mismatch(&self.get(&keys::PACK_MISMATCH), keys::release_profile())
     }
 
     /// Stops serving the local pack, a mismatched one that
@@ -822,7 +821,7 @@ mod tests {
     fn the_build_decides_what_auto_does() {
         // auto: a debug build serves a mismatched pack, a release build
         // refuses it.
-        let release = !cfg!(debug_assertions);
+        let release = keys::release_profile();
         assert_eq!(
             keys::refuses_mismatch(&keys::PACK_MISMATCH.default, release),
             release

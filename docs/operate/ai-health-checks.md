@@ -134,7 +134,7 @@ sprigctl ai upgrade-check --to 1.5.0 --pack sprig-docs-1.5.0.pack [--explain]
 
 compares the next version's settings and error codes with this one's, and matches the changes against how this deployment is used:
 
-- **The next version's catalog** comes from its docs pack: the file given with `--pack` (read by `sprigctl`); else a pack file of that version next to the controller's binary or next to `docs.pack_path`; else the pack of that version loaded into the docs index on the system cluster.
+- **The next version's catalog** comes from its docs pack: the file given with `--pack` (read by `sprigctl`); else a pack file of that version next to the controller's binary or next to `docs.pack_path`; else the pack of that version loaded into the docs index on the system cluster. A pack file whose pack is another release's than its name says is passed over. A pack of the controller's own release is checked against the pack its binary was built with, as [docs search](../tools/docs-search.md#how-it-gets-there) checks it (`docs.pack_mismatch`); a pack of another release can only be checked by its own SHA-256. When every file found was passed over and no copy is loaded, the check fails with the reasons.
 - **Compared:** settings added, removed and renamed (a removed key and an added one with the same type and default, and the same last part or the same description), and their default, type, scopes and apply changes; error codes added, removed and renamed.
 - **This deployment's use:** settings set away from their defaults at global, data-center and cluster scope (never their values), and the statement kinds, front ends and features of the workload fingerprints of up to 200 tenants homed in the data center. Tenant-scope settings aren't read yet.
 

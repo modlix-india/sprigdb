@@ -1,0 +1,586 @@
+{
+ "server": "neo4j:2026.10.1-community",
+ "steps": [
+  {
+   "q": "MATCH (n:VkDoc) DETACH DELETE n",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "MATCH (n:VkOther) DETACH DELETE n",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_emb IF EXISTS",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_emb2 IF EXISTS",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_r IF EXISTS",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_rel IF EXISTS",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_emb IF NOT EXISTS FOR (n:VkDoc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_emb2 FOR (n:VkDoc) ON (n.w) OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'euclidean'}}",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_emb IF NOT EXISTS FOR (n:VkDoc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CREATE INDEX vk_r FOR (n:VkDoc) ON (n.v)",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_rel FOR ()-[r:VK_R]-() ON r.v OPTIONS {indexConfig: {`vector.dimensions`: 3}}",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CREATE (:VkDoc {id:1, v:[0.3,0.1,0.7], w:[1.0,0.0,0.0]}), (:VkDoc {id:2, v:[-0.2,0.9,0.15], w:[0.0,2.0,0.0]}), (:VkDoc {id:3, v:[0.0,0.0,0.0], w:[3.0,0.0,0.0]}), (:VkDoc {id:4, v:[1,2], w:'x'}), (:VkDoc {id:5, v:[1,2,3]}), (:VkDoc {id:6, v:'str'}), (:VkDoc {id:7, v:[0.6,0.6,0.1]}), (:VkOther {id:8, v:[0.3,0.1,0.7]})",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CALL db.awaitIndexes()",
+   "check": "skip",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 10, [0.31,0.2,0.5]) YIELD node, score RETURN node.id AS id, score",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "id",
+     "score"
+    ],
+    "rows": [
+     [
+      1,
+      0.9850372076034546
+     ],
+     [
+      5,
+      0.9752787351608276
+     ],
+     [
+      7,
+      0.8352807760238647
+     ],
+     [
+      2,
+      0.6662626266479492
+     ]
+    ]
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb2', 10, [0.0,0.0,0.0]) YIELD node, score RETURN node.id, score",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "node.id",
+     "score"
+    ],
+    "rows": [
+     [
+      1,
+      0.5
+     ],
+     [
+      2,
+      0.20000000298023224
+     ],
+     [
+      3,
+      0.10000000149011612
+     ]
+    ]
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb2', 2, [0.5,0.0,0.0])",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "node",
+     "score"
+    ],
+    "rows": [
+     [
+      {
+       "v": [
+        0.3,
+        0.1,
+        0.7
+       ],
+       "w": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "id": 1
+      },
+      0.800000011920929
+     ],
+     [
+      {
+       "v": [
+        -0.2,
+        0.9,
+        0.15
+       ],
+       "w": [
+        0.0,
+        2.0,
+        0.0
+       ],
+       "id": 2
+      },
+      0.190476194024086
+     ]
+    ]
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2, [0.31,0.2,0.5]) YIELD node AS n, score AS s WHERE s > 0.98 RETURN n.id, s",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "n.id",
+     "s"
+    ],
+    "rows": [
+     [
+      1,
+      0.9850372076034546
+     ]
+    ]
+   }
+  },
+  {
+   "q": "UNWIND [[1,0,0],[0,1,0]] AS q CALL db.index.vector.queryNodes('vk_emb2', 1, q) YIELD node RETURN node.id",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "node.id"
+    ],
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ]
+   }
+  },
+  {
+   "q": "MATCH (m:VkDoc {id: 7}) CALL db.index.vector.queryNodes('vk_emb', 2, m.v) YIELD node, score RETURN m.id, node.id, score",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "m.id",
+     "node.id",
+     "score"
+    ],
+    "rows": [
+     [
+      7,
+      7,
+      1.0
+     ],
+     [
+      7,
+      5,
+      0.8284459114074707
+     ]
+    ]
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2, [0.31,0.2]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.TypeError",
+    "message": "Vector index 'vk_emb' has a configured dimensionality of 3, but the provided vector has dimension 2."
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('nosuch', 2, [0.31,0.2,0.1]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Schema.IndexNotFound",
+    "message": "No such index 'nosuch'"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_r', 2, [0.31,0.2,0.1]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Schema.IndexNotFound",
+    "message": "No such index 'vk_r'"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_rel', 2, [0.31,0.2,0.1]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.ArgumentError",
+    "message": "The 'vk_rel' index (Index( id=9, name='vk_rel', type='VECTOR', schema=()-[:RelationshipType[1] {PropertyKey[10]}]-(), indexProvider='vector-2026.08' )) is an index on RELATIONSHIP, so it cannot be queried for nodes."
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 0, [0.31,0.2,0.1]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.ArgumentError",
+    "message": "'numberOfNearestNeighbours' must be between 1 and 2147483647 inclusively"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2, [0.0,0.0,0.0]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.ArgumentError",
+    "message": "Vector must only contain finite values, and have positive and finite l2-norm. Provided: List{Double(0.000000e+00), Double(0.000000e+00), Double(0.000000e+00)}"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2, null) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.ArgumentError",
+    "message": "'query' must not be null"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2, 'x') YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.TypeError",
+    "message": "'query' must be a non-null numerical array"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2.5, [1,0,0]) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.SyntaxError",
+    "message": "Type mismatch: expected Integer but was Float (line 1, column 43 (offset: 42))\n\"CALL db.index.vector.queryNodes('vk_emb', 2.5, [1,0,0]) YIELD node RETURN node\"\n                                           ^"
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 2, [1,0,0], 3) YIELD node RETURN node",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.SyntaxError",
+    "message": "Procedure call provides too many arguments: got 4 expected no more than 3.\n\nProcedure db.index.vector.queryNodes has signature: db.index.vector.queryNodes(indexName :: STRING, numberOfNearestNeighbours :: INTEGER, query :: ANY) :: node :: NODE, score :: FLOAT\nmeaning that it expects at least 3 arguments of types STRING, INTEGER, ANY\nDescription: Query the given node vector index.\nReturns requested number of nearest neighbors to the provided query vector,\nand their similarity score to that query vector, based on the configured similarity function for the index.\nThe similarity score is a value between [0, 1]; where 0 indicates least similar, 1 most similar.\n (line 1, column 1 (offset: 0))\n\"CALL db.index.vector.queryNodes('vk_emb', 2, [1,0,0], 3) YIELD node RETURN node\"\n ^"
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_emb FOR (n:VkDoc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists",
+    "message": "An equivalent index already exists, 'Index( id=3, name='vk_emb', type='VECTOR', schema=(:VkDoc {v}), indexProvider='vector-2026.08' )'."
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_emb3 FOR (n:VkDoc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 4}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Schema.IndexAlreadyExists",
+    "message": "There already exists an index (:VkDoc {v})."
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 0}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.General.InvalidArguments",
+    "message": "'vector.dimensions' must be between 1 and 4096 inclusively"
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 5000}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.General.InvalidArguments",
+    "message": "'vector.dimensions' must be between 1 and 4096 inclusively"
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON n.v OPTIONS {indexConfig: {`vector.similarity_function`: 'dot'}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.General.InvalidArguments",
+    "message": "'DOT' is an unsupported 'vector.similarity_function'. Supported: [COSINE, EUCLIDEAN]"
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 2.0}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.General.InvalidArguments",
+    "message": "Could not create vector index with specified index config 'vector.dimensions'. Expected an Integer."
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON n.v OPTIONS {indexConfig: {`vector.bogus`: 1}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.General.InvalidArguments",
+    "message": "Could not create vector index with specified index config '{vector.bogus: 1}'. 'vector.bogus' is an unrecognized setting. Supported: [vector.default_search_expansion_factor, vector.dimensions, vector.hnsw.ef_construction, vector.hnsw.m, vector.quantization.enabled, vector.quantization.type, vector.similarity_function]"
+   }
+  },
+  {
+   "q": "CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON (n.a, n.b) OPTIONS {indexConfig: {`vector.dimensions`: 2}}",
+   "check": "error",
+   "reply": {
+    "error": "Neo.ClientError.Statement.SyntaxError",
+    "message": "Only single property vector indexes are supported (line 1, column 49 (offset: 48))\n\"CREATE VECTOR INDEX vk_bad FOR (n:VkB) ON (n.a, n.b) OPTIONS {indexConfig: {`vector.dimensions`: 2}}\"\n                                                 ^"
+   }
+  },
+  {
+   "q": "MATCH (d:VkDoc {id: 2}) SET d.v = [0.31, 0.2, 0.5]",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "MATCH (d:VkDoc {id: 1}) REMOVE d:VkDoc",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "CALL db.index.vector.queryNodes('vk_emb', 3, [0.31,0.2,0.5]) YIELD node, score RETURN node.id, score",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "node.id",
+     "score"
+    ],
+    "rows": [
+     [
+      2,
+      1.0
+     ],
+     [
+      5,
+      0.9752787351608276
+     ],
+     [
+      7,
+      0.8352807760238647
+     ]
+    ]
+   }
+  },
+  {
+   "q": "SHOW VECTOR INDEXES YIELD name, type, entityType, labelsOrTypes, properties, state WHERE name STARTS WITH 'vk_' RETURN *",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "name",
+     "type",
+     "entityType",
+     "labelsOrTypes",
+     "properties",
+     "state"
+    ],
+    "rows": [
+     [
+      "vk_emb",
+      "VECTOR",
+      "NODE",
+      [
+       "VkDoc"
+      ],
+      [
+       "v"
+      ],
+      "ONLINE"
+     ],
+     [
+      "vk_emb2",
+      "VECTOR",
+      "NODE",
+      [
+       "VkDoc"
+      ],
+      [
+       "w"
+      ],
+      "ONLINE"
+     ],
+     [
+      "vk_rel",
+      "VECTOR",
+      "RELATIONSHIP",
+      [
+       "VK_R"
+      ],
+      [
+       "v"
+      ],
+      "ONLINE"
+     ]
+    ]
+   }
+  },
+  {
+   "q": "DROP INDEX vk_emb2",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_emb2",
+   "check": "error",
+   "reply": {
+    "error": "Neo.DatabaseError.Schema.IndexDropFailed",
+    "message": "Unable to drop index called `vk_emb2`. There is no such index."
+   }
+  },
+  {
+   "q": "DROP INDEX vk_emb2 IF EXISTS",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "SHOW VECTOR INDEXES YIELD name WHERE name STARTS WITH 'vk_' RETURN name ORDER BY name",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "name"
+    ],
+    "rows": [
+     [
+      "vk_emb"
+     ],
+     [
+      "vk_rel"
+     ]
+    ]
+   }
+  },
+  {
+   "q": "SHOW INDEXES YIELD name, type WHERE name STARTS WITH 'vk_' RETURN name, type ORDER BY name",
+   "check": "rows",
+   "reply": {
+    "columns": [
+     "name",
+     "type"
+    ],
+    "rows": [
+     [
+      "vk_emb",
+      "VECTOR"
+     ],
+     [
+      "vk_r",
+      "RANGE"
+     ],
+     [
+      "vk_rel",
+      "VECTOR"
+     ]
+    ]
+   }
+  },
+  {
+   "q": "DROP INDEX vk_emb",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_rel",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  },
+  {
+   "q": "DROP INDEX vk_r",
+   "check": "rows",
+   "reply": {
+    "columns": [],
+    "rows": []
+   }
+  }
+ ]
+}

@@ -596,7 +596,10 @@ mod tests {
             statement_dbs(None, Some("shop"), b"SELECT * FROM v", &plain, 80408),
             None
         );
-        assert_eq!(statement_dbs(None, None, b"SELECT 1", &plain, 80408), Some(vec![]));
+        assert_eq!(
+            statement_dbs(None, None, b"SELECT 1", &plain, 80408),
+            Some(vec![])
+        );
     }
 
     /// A view or stored function over another database counts that

@@ -8,9 +8,14 @@
 //!   `SPRIG_DOCS_PACK_SHA256=none` compiles nothing in.
 //! - Without the file (a copy of the crate outside this repository) no
 //!   hash is compiled in, and a node serves any pack whose own checksum
-//!   holds, as before. Cargo then runs this script on every build, so the
-//!   file is seen as soon as it appears.
+//!   holds. Cargo then runs this script on every build, so the file is
+//!   seen as soon as it appears.
+//! - Without the file and without `SPRIG_DOCS_PACK_SHA256`, a release-profile
+//!   build fails and any other build warns; `SPRIG_DOCS_PACK_SHA256=none`
+//!   builds unpinned on purpose.
 //! - A file that doesn't parse fails the build.
+//! - `SPRIG_DOCS_BUILD_PROFILE` is cargo's `PROFILE` (`release` or `debug`),
+//!   which `docs.pack_mismatch = auto` decides by.
 
 #[allow(dead_code, unreachable_pub, missing_docs)]
 #[path = "src/pinfile.rs"]
@@ -50,6 +55,22 @@ fn main() {
     };
     let get = |f: fn(&pinfile::PinFile) -> &str| file.as_ref().map_or("", f).to_owned();
     let none = over.as_deref().map(str::trim) == Some("none");
+    // `docs.pack_mismatch = auto` decides by the profile (a custom profile
+    // counts as the one it inherits from), not by debug assertions.
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    println!("cargo::rustc-env=SPRIG_DOCS_BUILD_PROFILE={profile}");
+    // No file and no hash given: nothing would be compiled in, and a node
+    // would serve any pack whose own checksum holds. A release build fails
+    // instead, unless that is asked for with `none`.
+    if file.is_none() && over.as_deref().is_none_or(|h| h.trim().is_empty()) {
+        let msg = format!(
+            "{} is missing, so this build pins no docs pack (a node serves any pack whose own \
+             checksum holds); set SPRIG_DOCS_PACK_SHA256=none to build unpinned on purpose",
+            path.display()
+        );
+        assert!(profile != "release", "{msg}");
+        println!("cargo::warning={msg}");
+    }
     let values = if none {
         [
             ("SPRIG_DOCS_PIN_PACK", String::new()),

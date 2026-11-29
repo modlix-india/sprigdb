@@ -817,6 +817,24 @@ impl EngineGraph {
         self.indexes.read().unwrap_or_else(poisoned).clone()
     }
 
+    /// The vector index definitions, as committed now (read each time:
+    /// they are few, and every node sees a new one at once).
+    ///
+    /// # Errors
+    /// The engine's.
+    pub fn vector_defs(&self) -> Result<Vec<IndexDef>> {
+        let mut t = Txn::begin_on(Arc::clone(&self.path), self.opts);
+        let p = self
+            .space
+            .prefix(0, sprig_engine::keys::kind::META, k::VECTOR_DEFS);
+        let rows = t.scan_current(&KeyRange::prefix(&p), ScanDir::Forward, usize::MAX);
+        t.rollback();
+        Ok(rows?
+            .into_iter()
+            .filter_map(|(_, v)| decode_vector_def(&v))
+            .collect())
+    }
+
     /// Whether index `id` has ordered keys.
     pub(crate) fn is_ordered(&self, id: u32) -> bool {
         self.ordered.read().unwrap_or_else(poisoned).contains(&id)
@@ -869,6 +887,66 @@ fn encode_def(d: &IndexDef, ordered: bool) -> Vec<u8> {
     })
     .to_string()
     .into_bytes()
+}
+
+/// A vector index definition as stored.
+fn encode_vector_def(d: &IndexDef) -> Vec<u8> {
+    let IndexKind::Vector(c) = d.kind else {
+        return Vec::new();
+    };
+    serde_json::json!({
+        "id": d.id, "name": d.name,
+        "entity": if d.entity == Entity::Node { "node" } else { "relationship" },
+        "token": d.token, "token_id": d.token_id, "props": d.props, "state": d.state,
+        "dims": c.dims,
+        "similarity": match c.similarity {
+            crate::ast::Similarity::Cosine => "cosine",
+            crate::ast::Similarity::Euclidean => "euclidean",
+        },
+        "m": c.m, "ef_construction": c.ef_construction,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// A stored vector index definition.
+fn decode_vector_def(v: &[u8]) -> Option<IndexDef> {
+    let j: Json = serde_json::from_slice(v).ok()?;
+    let num = |k: &str| {
+        j.get(k)
+            .and_then(Json::as_u64)
+            .and_then(|x| u32::try_from(x).ok())
+    };
+    let cfg = crate::ast::VectorConfig {
+        dims: num("dims"),
+        similarity: if j.get("similarity")?.as_str()? == "euclidean" {
+            crate::ast::Similarity::Euclidean
+        } else {
+            crate::ast::Similarity::Cosine
+        },
+        m: num("m").unwrap_or(16),
+        ef_construction: num("ef_construction").unwrap_or(100),
+    };
+    Some(IndexDef {
+        id: num("id")?,
+        name: j.get("name")?.as_str()?.to_owned(),
+        unique: false,
+        kind: IndexKind::Vector(cfg),
+        entity: if j.get("entity")?.as_str()? == "node" {
+            Entity::Node
+        } else {
+            Entity::Relationship
+        },
+        token: j.get("token")?.as_str()?.to_owned(),
+        token_id: num("token_id")?,
+        props: j
+            .get("props")?
+            .as_array()?
+            .iter()
+            .filter_map(|p| p.as_str().map(str::to_owned))
+            .collect(),
+        state: j.get("state")?.as_str()?.to_owned(),
+    })
 }
 
 /// A stored definition and its key format.
@@ -1974,8 +2052,17 @@ impl EngineStore<'_> {
             .into_iter()
             .filter(|d| d.state != upgrade::UPGRADING)
             .collect();
+        // Vector indexes: their own family, no entries ([`crate::vector`]).
+        let vectors = match self.g.vector_defs() {
+            Ok(v) => v,
+            Err(e) => {
+                x.rollback();
+                return Err(e);
+            }
+        };
+        let with_vectors: Vec<IndexDef> = existing.iter().chain(&vectors).cloned().collect();
         if let Schema::Drop { .. } = cmd {
-            let d = match plan_drop(&existing, cmd) {
+            let d = match plan_drop(&with_vectors, cmd) {
                 Ok(Some(d)) => d,
                 Ok(None) => {
                     x.rollback();
@@ -1986,6 +2073,14 @@ impl EngineStore<'_> {
                     return Err(e);
                 }
             };
+            if matches!(d.kind, IndexKind::Vector(_)) {
+                if let Err(e) = x.delete(self.g.space.vector_def(d.id)) {
+                    x.rollback();
+                    return Err(e);
+                }
+                x.commit()?.wait_async().await?;
+                return Ok(vec![("indexes-removed", 1)]);
+            }
             x.delete(self.g.space.index_def(d.id))?;
             // Its twin, when it is being rebuilt, goes with it.
             let twin = self
@@ -2017,7 +2112,7 @@ impl EngineStore<'_> {
                 1,
             )]);
         }
-        let mut d = match plan_create(&existing, cmd) {
+        let mut d = match plan_create(&with_vectors, cmd) {
             Ok(Some(d)) => d,
             Ok(None) => {
                 x.rollback();
@@ -2028,6 +2123,34 @@ impl EngineStore<'_> {
                 return Err(e);
             }
         };
+        if matches!(d.kind, IndexKind::Vector(_)) {
+            let made: Result<()> = async {
+                d.token_id = match d.entity {
+                    Entity::Node => self.label_id(&d.token, true).await?,
+                    Entity::Relationship => self.type_id(&d.token, true).await?,
+                }
+                .unwrap_or(0);
+                let (start, _) = self.g.take_block(C_INDEX, 1).await?;
+                d.id = u32::try_from(start).map_err(|_| {
+                    SprigError::new(
+                        SprigCode::GraphUnsupported,
+                        "the graph has used every index number",
+                    )
+                })?;
+                // Searched by scans of the label until the graph serves
+                // it: online at once.
+                d.state = "online".into();
+                x.put(self.g.space.vector_def(d.id), encode_vector_def(&d))?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = made {
+                x.rollback();
+                return Err(e);
+            }
+            x.commit()?.wait_async().await?;
+            return Ok(vec![("indexes-added", 1)]);
+        }
         let made: Result<()> = async {
             d.token_id = match d.entity {
                 Entity::Node => self.label_id(&d.token, true).await?,
@@ -2981,6 +3104,13 @@ impl GraphStore for EngineStore<'_> {
         let mut v = self.g.defs();
         v.retain(|d| d.state != upgrade::UPGRADING);
         v
+    }
+
+    fn vector_indexes(&self) -> Vec<IndexDef> {
+        self.g.vector_defs().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "vector index definitions not read");
+            Vec::new()
+        })
     }
 
     async fn schema(&mut self, cmd: &Schema) -> Result<SchemaCounts> {

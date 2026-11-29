@@ -187,12 +187,12 @@ fn cgroup_budget() -> Option<usize> {
     *BUDGET.get_or_init(read_cgroup_budget)
 }
 
+/// The limit of the process's own cgroup (`/proc/self/cgroup`), not the
+/// root's: a `systemd-run -p MemoryMax` unit sits below the root, whose
+/// `memory.max` doesn't apply (SE680).
 fn read_cgroup_budget() -> Option<usize> {
-    let raw = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
-        .ok()?;
-    let limit: usize = raw.trim().parse().ok()?;
-    (limit < usize::MAX / 2).then(|| limit / 4 * 3)
+    let limit = usize::try_from(sprig_common::memory::cgroup_limit()?).ok()?;
+    Some(limit / 4 * 3)
 }
 
 impl Default for Limits {

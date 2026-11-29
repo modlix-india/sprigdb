@@ -130,6 +130,43 @@ pub enum IndexKind {
     Range,
     /// `TEXT`: string values only.
     Text,
+    /// `VECTOR`: lists of numbers, searched by similarity
+    /// ([`crate::vector`]).
+    Vector(VectorConfig),
+}
+
+/// A vector index's similarity function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Similarity {
+    /// `cosine` (the default): score `(1 + cos) / 2`.
+    Cosine,
+    /// `euclidean`: score `1 / (1 + d^2)`.
+    Euclidean,
+}
+
+/// A vector index's `indexConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorConfig {
+    /// `vector.dimensions` (`None`: any; a query then finds the vectors of
+    /// its own length).
+    pub dims: Option<u32>,
+    /// `vector.similarity_function`.
+    pub similarity: Similarity,
+    /// `vector.hnsw.m`, as declared (shown by `SHOW INDEXES`).
+    pub m: u32,
+    /// `vector.hnsw.ef_construction`, as declared.
+    pub ef_construction: u32,
+}
+
+impl Default for VectorConfig {
+    fn default() -> Self {
+        Self {
+            dims: None,
+            similarity: Similarity::Cosine,
+            m: 16,
+            ef_construction: 100,
+        }
+    }
 }
 
 /// Index and constraint commands.

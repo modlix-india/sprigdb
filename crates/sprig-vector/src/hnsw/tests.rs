@@ -275,12 +275,40 @@ fn files_round_trip_and_damage_is_found() {
     std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap_or_else(|e| panic!("{e}"));
     assert!(Graph::load(&path).is_err());
     assert!(Graph::load(&dir.join("none")).is_err());
+    // A node count the file can't hold (a damaged header) is refused
+    // before anything is allocated for it.
+    let mut bytes2 = bytes.clone();
+    bytes2[25..33].copy_from_slice(&(u64::from(u32::MAX) - 1).to_le_bytes());
+    std::fs::write(&path, &bytes2).unwrap_or_else(|e| panic!("{e}"));
+    assert!(Graph::load(&path).is_err());
     // An empty graph saves and loads.
     let e = Graph::new(Params::new(8, Metric::Euclidean));
     e.save(&path, b"").unwrap_or_else(|e| panic!("{e}"));
     let (e2, _) = Graph::load(&path).unwrap_or_else(|e| panic!("{e}"));
     assert!(e2.is_empty() && e2.search(&[0.0; 8], 3, 10, None).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copies_search_alike_and_huge_values_keep_their_order() {
+    let vs = data(1_000, 16, 8, 61);
+    let g = build(&vs, Metric::Euclidean, 2);
+    let c = g.snapshot();
+    for q in data(5, 16, 8, 62) {
+        assert_eq!(g.search(&q, 10, 64, None), c.search(&q, 10, 64, None));
+    }
+    // Distances past f32's range still order the vectors.
+    let mut h = Graph::new(Params::new(2, Metric::Euclidean));
+    let far = [
+        (key(1), [1e30f32, 0.0]),
+        (key(2), [3e30, 0.0]),
+        (key(3), [-2e30, 0.0]),
+    ];
+    let items: Vec<(Vec<u8>, &[f32])> =
+        far.iter().map(|(k, v)| (k.clone(), v.as_slice())).collect();
+    h.insert_batch(&items, 1);
+    let got = h.search(&[0.9e30, 0.0], 3, 10, None);
+    assert_eq!(got[0].0.as_ref(), key(1).as_slice());
 }
 
 #[test]
@@ -296,6 +324,7 @@ fn memory_is_about_the_vectors_and_links() {
 /// `SPRIG_HNSW_N=100000 cargo test -p sprig-vector --release -- --ignored hnsw::tests::at_size --nocapture`.
 #[test]
 #[ignore = "a benchmark: run it in a release build with SPRIG_HNSW_N set"]
+#[allow(clippy::too_many_lines)] // one benchmark: build, latency, recall, save while searching
 fn at_size() {
     let n: usize = std::env::var("SPRIG_HNSW_N")
         .ok()
@@ -357,9 +386,51 @@ fn at_size() {
     let dir = std::env::temp_dir().join(format!("sprig-hnsw-size-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("graph.bin");
-    let t = std::time::Instant::now();
-    g.save(&path, b"").unwrap_or_else(|e| panic!("{e}"));
-    let save_s = t.elapsed().as_secs_f64();
+    // A save while searches run: the worker is held only for the copy
+    // (`snapshot`), the file is written from the copy; the searches' worst
+    // latency during it against their worst before.
+    let lock = std::sync::RwLock::new(g);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let probe = |secs: f64| {
+        let mut worst = 0.0f64;
+        let t0 = std::time::Instant::now();
+        let mut i = 0;
+        while t0.elapsed().as_secs_f64() < secs && !stop.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let q = &qs[i % qs.len()];
+            let t = std::time::Instant::now();
+            let _ = lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search(q, 10, 128, None);
+            worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
+            i += 1;
+        }
+        worst
+    };
+    let (base_max, during_max, snap_s, save_s) = std::thread::scope(|sc| {
+        let base_max = probe(2.0);
+        let during = sc.spawn(|| probe(600.0));
+        let t = std::time::Instant::now();
+        let copy = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        let snap_s = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        copy.save(&path, b"").unwrap_or_else(|e| panic!("{e}"));
+        let save_s = t.elapsed().as_secs_f64();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let during_max = during.join().unwrap_or(f64::NAN);
+        (base_max, during_max, snap_s, save_s)
+    });
+    let g = lock
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    println!(
+        "HNSW save-while-searching n={n}: copy {snap_s:.2} s (the worker's only wait), file {save_s:.1} s; \
+         search worst {base_max:.2} ms before, {during_max:.2} ms during"
+    );
     let t = std::time::Instant::now();
     let (h, _) = Graph::load(&path).unwrap_or_else(|e| panic!("{e}"));
     let load_s = t.elapsed().as_secs_f64();

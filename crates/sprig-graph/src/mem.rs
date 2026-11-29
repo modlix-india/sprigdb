@@ -30,6 +30,8 @@ pub struct MemStore {
     next_edge: u64,
     stats: StoreStats,
     indexes: Vec<IndexDef>,
+    /// Vector indexes ([`crate::vector`]), apart from `indexes`.
+    vectors: Vec<IndexDef>,
     /// Statements per shard, for tests.
     pub per_shard: HashMap<usize, u64>,
     /// `CALL { } IN TRANSACTIONS`: the store as the current batch began.
@@ -532,12 +534,18 @@ impl GraphStore for MemStore {
         self.indexes.clone()
     }
 
+    fn vector_indexes(&self) -> Vec<IndexDef> {
+        self.vectors.clone()
+    }
+
     async fn schema(&mut self, cmd: &Schema) -> Result<SchemaCounts> {
+        let all: Vec<IndexDef> = self.indexes.iter().chain(&self.vectors).cloned().collect();
         if let Schema::Drop { .. } = cmd {
-            let Some(d) = plan_drop(&self.indexes, cmd)? else {
+            let Some(d) = plan_drop(&all, cmd)? else {
                 return Ok(vec![]);
             };
             self.indexes.retain(|x| x.name != d.name);
+            self.vectors.retain(|x| x.name != d.name);
             return Ok(vec![(
                 if d.unique {
                     "constraints-removed"
@@ -547,7 +555,7 @@ impl GraphStore for MemStore {
                 1,
             )]);
         }
-        let Some(mut d) = plan_create(&self.indexes, cmd)? else {
+        let Some(mut d) = plan_create(&all, cmd)? else {
             return Ok(vec![]);
         };
         d.token_id = match d.entity {
@@ -555,8 +563,12 @@ impl GraphStore for MemStore {
             Entity::Relationship => self.type_id(&d.token, true).await?,
         }
         .unwrap_or(0);
-        d.id = self.indexes.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+        d.id = all.iter().map(|x| x.id).max().unwrap_or(0) + 1;
         d.state = "online".into();
+        if matches!(d.kind, crate::ast::IndexKind::Vector(_)) {
+            self.vectors.push(d);
+            return Ok(vec![("indexes-added", 1)]);
+        }
         if d.unique {
             let mut seen = HashSet::new();
             let keys: Vec<Vec<String>> = match d.entity {

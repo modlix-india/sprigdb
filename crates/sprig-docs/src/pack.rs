@@ -293,6 +293,14 @@ impl Pack {
                     c.embedding.len()
                 )));
             }
+            // A NaN or infinite value would rank the chunk first (or last)
+            // for every query; the contents digest doesn't cover
+            // embeddings, so they are checked here.
+            if let Some(j) = c.embedding.iter().position(|v| !v.is_finite()) {
+                return Err(PackError::Invalid(format!(
+                    "chunk {i}: embedding value {j} isn't a finite number"
+                )));
+            }
             if chunks
                 .last()
                 .is_some_and(|p: &Chunk| p.chunk_id >= c.chunk_id)
@@ -445,6 +453,112 @@ pub fn check_pin(
             Some((c, m)) if m == *model_sha256 && c == content() => PinCheck::SameContent,
             _ => PinCheck::Mismatch,
         },
+    }
+}
+
+/// What [`admit`] compares: a pack's release, its trailing SHA-256 and its
+/// model's digest.
+#[derive(Debug, Clone, Copy)]
+pub struct PackFacts<'a> {
+    /// The release the pack describes.
+    pub version: &'a str,
+    /// Its trailing SHA-256 ([`pack_sha256`]).
+    pub sha256: &'a [u8; 32],
+    /// Its model's digest.
+    pub model_sha256: &'a [u8; 32],
+}
+
+/// How a pack that may be served compares with the one the binary was
+/// built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admitted {
+    /// It is that pack: its bytes, or (`same_bytes` false) its contents
+    /// and model built on another machine.
+    Verified {
+        /// Byte for byte the pinned pack.
+        same_bytes: bool,
+    },
+    /// The binary has no pack compiled in: any good pack is served.
+    Unpinned,
+    /// Another pack, served because `docs.pack_mismatch` allows it. The
+    /// reader logs it as `docs.pack.unverified`.
+    Mismatched(Mismatch),
+}
+
+/// A pack that isn't the one the binary was built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The pack's release.
+    pub version: String,
+    /// Its trailing SHA-256, in hexadecimal.
+    pub sha256: String,
+    /// Its [`content_sha256`], in hexadecimal.
+    pub contents: String,
+    /// The release the binary was built for.
+    pub expected_version: String,
+    /// The contents digest the binary was built for, in hexadecimal
+    /// (`unknown` when only a pack hash was compiled in).
+    pub expected_contents: String,
+}
+
+impl Mismatch {
+    /// The refusal's message for this pack, read from `path`: for the log
+    /// and for 39989.
+    #[must_use]
+    pub fn refusal(&self, path: &std::path::Path) -> String {
+        format!(
+            "the docs pack {} (release {}, SHA-256 {}, contents {}) isn't the one this build \
+             was made for (release {}, contents {}); install the pack built with this release, \
+             or set docs.pack_mismatch = serve",
+            path.display(),
+            self.version,
+            self.sha256,
+            self.contents,
+            self.expected_version,
+            self.expected_contents
+        )
+    }
+}
+
+/// Whether a pack read from `path` may be served, given the pack this
+/// binary was built for (`pin`, normally [`pinned`]) and whether a
+/// mismatch is refused (`refuse`: `docs.pack_mismatch`, see
+/// [`crate::settings::refuses_mismatch`]). `content` gives the pack's
+/// [`content_sha256`]; it runs only when the bytes aren't the pinned ones.
+///
+/// Every reader of the local pack (a gateway's docs index, a controller's
+/// docs search and upgrade check) decides with this one function.
+///
+/// # Errors
+/// The refusal's message ([`Mismatch::refusal`]): another pack, and
+/// `refuse` on.
+pub fn admit(
+    path: &std::path::Path,
+    facts: PackFacts<'_>,
+    content: impl Fn() -> [u8; 32],
+    pin: Option<&Pinned>,
+    refuse: bool,
+) -> Result<Admitted, String> {
+    match check_pin(pin, facts.sha256, facts.model_sha256, &content) {
+        PinCheck::Match => Ok(Admitted::Verified { same_bytes: true }),
+        PinCheck::SameContent => Ok(Admitted::Verified { same_bytes: false }),
+        PinCheck::Unpinned => Ok(Admitted::Unpinned),
+        PinCheck::Mismatch => {
+            let m = Mismatch {
+                version: facts.version.to_owned(),
+                sha256: hex(facts.sha256),
+                contents: hex(&content()),
+                expected_version: pin.map_or("", |p| p.version).to_owned(),
+                expected_contents: pin
+                    .and_then(|p| p.content)
+                    .map_or_else(|| "unknown".to_owned(), |(c, _)| hex(&c)),
+            };
+            if refuse {
+                Err(m.refusal(path))
+            } else {
+                Ok(Admitted::Mismatched(m))
+            }
+        }
     }
 }
 
@@ -769,5 +883,96 @@ mod tests {
         // What this build compiled in reads back as a pin, or as none.
         let compiled = env!("SPRIG_DOCS_PIN_CONTENT");
         assert_eq!(pinned().is_some(), !compiled.is_empty());
+    }
+
+    #[test]
+    fn a_pack_with_a_non_finite_embedding_is_refused() {
+        for bad in [f16::NAN, f16::INFINITY, f16::NEG_INFINITY] {
+            let mut p = sample();
+            p.chunks[0].embedding[5] = bad;
+            let bytes = p.to_bytes().unwrap();
+            let e = Pack::from_bytes(&bytes).unwrap_err();
+            assert!(
+                matches!(&e, PackError::Invalid(m) if m.contains("value 5 isn't a finite number")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_serves_the_pinned_pack_and_refuses_or_flags_another() {
+        let p = sample();
+        let bytes = p.to_bytes().unwrap();
+        let sha = pack_sha256(&bytes).unwrap();
+        let content = p.content_sha256();
+        let path = std::path::Path::new("/x/sprig-docs-1.2.3.pack");
+        let facts = PackFacts {
+            version: &p.version,
+            sha256: &sha,
+            model_sha256: &p.model_sha256,
+        };
+        let this = Pinned {
+            version: "1.2.3",
+            sha256: Some(sha),
+            content: None,
+        };
+        // The pinned pack, whatever docs.pack_mismatch says.
+        for refuse in [true, false] {
+            assert_eq!(
+                admit(path, facts, || content, Some(&this), refuse),
+                Ok(Admitted::Verified { same_bytes: true })
+            );
+        }
+        // Its pages and model built elsewhere (other bytes).
+        let elsewhere = Pinned {
+            sha256: Some([9; 32]),
+            content: Some((content, p.model_sha256)),
+            ..this
+        };
+        assert_eq!(
+            admit(path, facts, || content, Some(&elsewhere), true),
+            Ok(Admitted::Verified { same_bytes: false })
+        );
+        // Another pack: refused with both digests and the fix, or served
+        // flagged.
+        let other = Pinned {
+            sha256: Some([9; 32]),
+            content: Some(([8; 32], p.model_sha256)),
+            ..this
+        };
+        let why = admit(path, facts, || content, Some(&other), true).unwrap_err();
+        assert!(why.contains(&hex(&sha)), "{why}");
+        assert!(why.contains(&hex(&content)), "{why}");
+        assert!(why.contains(&"08".repeat(32)), "{why}");
+        assert!(why.contains("/x/sprig-docs-1.2.3.pack"), "{why}");
+        assert!(why.contains("docs.pack_mismatch = serve"), "{why}");
+        let Ok(Admitted::Mismatched(m)) = admit(path, facts, || content, Some(&other), false)
+        else {
+            panic!("served flagged");
+        };
+        assert_eq!(m.refusal(path), why);
+        assert_eq!(
+            (m.expected_version.as_str(), m.version.as_str()),
+            ("1.2.3", p.version.as_str())
+        );
+        // Only a pack hash compiled in: the expected contents are unknown.
+        let Err(why) = admit(
+            path,
+            facts,
+            || content,
+            Some(&Pinned {
+                sha256: Some([9; 32]),
+                ..this
+            }),
+            true,
+        ) else {
+            panic!("refused");
+        };
+        assert!(why.contains("contents unknown"), "{why}");
+        // No pack compiled in.
+        assert_eq!(
+            admit(path, facts, || [1; 32], None, true),
+            Ok(Admitted::Unpinned)
+        );
     }
 }

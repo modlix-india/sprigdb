@@ -48,6 +48,7 @@ pub mod settings;
 pub mod store;
 pub mod temporal;
 pub mod value;
+pub mod vector;
 
 pub use exec::{Budgets, Output, RowSink, VecSink, run_stream, streamable};
 

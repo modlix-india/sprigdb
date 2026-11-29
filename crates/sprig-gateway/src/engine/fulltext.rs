@@ -680,6 +680,7 @@ impl Manager {
         if let Some(t) = tables.get(&(tenant, object))
             && t.version == def.version
             && t.indexes.len() == def.fulltext.len()
+            && !t.indexes.iter().any(|x| x.handle.retry_due())
         {
             return Ok(t.indexes.clone());
         }
@@ -699,7 +700,13 @@ impl Manager {
             if let Some(i) = had.iter().enumerate().position(|(i, x)| {
                 !used[i]
                     && x.def.same(&want)
-                    && !matches!(x.handle.phase(), Phase::Failed(_) | Phase::Stopped)
+                    && match x.handle.phase() {
+                        Phase::Ready | Phase::Building => true,
+                        // A failed index answers its error until it is
+                        // built again, at most once a minute.
+                        Phase::Failed(_) => !x.handle.retry_due(),
+                        Phase::Stopped => false,
+                    }
             }) {
                 used[i] = true;
                 // Rows of the current layout read through.

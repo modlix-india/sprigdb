@@ -171,6 +171,15 @@ pub struct NodeStats {
     pub snapshot_bytes_sent: u64,
     /// Snapshot bytes received in chunks.
     pub snapshot_bytes_received: u64,
+    /// Ticks not counted because the driver was held up longer than
+    /// [`RaftConfig::max_turn_ticks`] ticks (a long turn, a starved host).
+    pub late_ticks: u64,
+    /// Role changes of this node's replicas (to or from leader, candidate,
+    /// pre-candidate or follower).
+    pub role_changes: u64,
+    /// Snapshots let go of because the log above them outgrew
+    /// [`RaftConfig::snapshot_pin_bytes`] before the replica got them.
+    pub snapshots_abandoned: u64,
 }
 
 #[derive(Default)]
@@ -191,6 +200,9 @@ struct Counters {
     snapshot_bytes_received: AtomicU64,
     /// Payload bytes of entries appended to groups' logs.
     appended_bytes: AtomicU64,
+    late_ticks: AtomicU64,
+    role_changes: AtomicU64,
+    snapshots_abandoned: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -310,6 +322,10 @@ struct Group {
     /// The snapshot (file id, index) already restored off the driver, whose
     /// message was just stepped: its ready installs it without restoring.
     prerestored: Option<(u64, u64)>,
+    /// The index of a snapshot being built off the driver (fixed when the
+    /// build took its point): trims keep the log above it, as they do for
+    /// the snapshot held to send ([`Node::compact_durable`]).
+    building_at: Option<u64>,
 }
 
 /// [`Node::prepare_group`]'s answer.
@@ -342,6 +358,9 @@ struct Cell {
 #[derive(Debug, Default)]
 struct Peer {
     last_heard: Option<Instant>,
+    /// The driver's tick count ([`Inner::ticks`]) when its last frame was
+    /// stepped.
+    heard_tick: u64,
     alive: bool,
     next_seq: u64,
     epoch_seen: u64,
@@ -464,6 +483,17 @@ struct Inner {
     next_snapshot: AtomicU64,
     /// Tests: each snapshot restore from a file waits this long first (ms).
     restore_delay_ms: AtomicU64,
+    /// Ticks the driver has counted since the node opened (at most
+    /// [`RaftConfig::max_turn_ticks`] a turn).
+    ticks: AtomicU64,
+    /// Tests: the driver's next turn holds its thread this long at its end
+    /// (ms), as a long apply or a starved host would.
+    turn_stall_ms: AtomicU64,
+    /// The runtime [`Node::spawn`] was called from (the process's own): a
+    /// turn runs with it entered, so a task that a state machine or an
+    /// observer spawns from the driver (`tokio::spawn`) runs there, not on
+    /// the driver's thread.
+    host: Mutex<Option<tokio::runtime::Handle>>,
     /// [`RaftConfig::whole_snapshot_peers`], as changed since.
     whole_peers: Mutex<BTreeSet<NodeId>>,
     /// Groups whose departed replica's state is being dropped here
@@ -603,6 +633,9 @@ impl Node {
             snapshot_rate: AtomicU64::new(rate),
             next_snapshot: AtomicU64::new(1),
             restore_delay_ms: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            turn_stall_ms: AtomicU64::new(0),
+            host: Mutex::new(None),
             whole_peers: Mutex::new(whole),
             dropping: Mutex::new(BTreeSet::new()),
         });
@@ -902,6 +935,7 @@ impl Node {
                 snap_wait: BTreeMap::new(),
                 restoring: None,
                 prerestored: None,
+                building_at: None,
             }),
             progress: Arc::new(Progress::default()),
         });
@@ -1577,6 +1611,7 @@ impl Node {
             {
                 up_to = low;
             }
+            up_to = self.snapshot_pin(&mut g, up_to);
         }
         if !g.sm.durable()
             || up_to > g.applied
@@ -1608,6 +1643,48 @@ impl Node {
         });
         self.inner.wake.notify_one();
         true
+    }
+
+    /// Where a leader's trim stops for a snapshot it is building or holds
+    /// to send: at the snapshot's index while a replica still lacks it and
+    /// the entries above come to at most `snapshot_pin_bytes`. A replica
+    /// that installs a snapshot catches up from the entries after its
+    /// index; trimmed past it, the snapshot was useless the moment it was
+    /// built, and the leader built another (n-bulk's OCI rerun: 28.9 GB
+    /// snapshots, built for 6-10 minutes each, one after another, none
+    /// sent while writes went on).
+    fn snapshot_pin(&self, g: &mut Group, up_to: u64) -> u64 {
+        let at = g
+            .building_at
+            .or_else(|| g.raw.store().cached_data().map(|(_, at)| at));
+        let Some(at) = at.filter(|at| *at < up_to) else {
+            return up_to;
+        };
+        let me = self.inner.id;
+        let wanted = g
+            .raw
+            .raft
+            .prs()
+            .iter()
+            .any(|(id, pr)| *id != me && pr.matched < at);
+        if !wanted {
+            return up_to;
+        }
+        let above = g.raw.store().bytes_between(at, up_to);
+        if above <= self.inner.cfg.snapshot_pin_bytes {
+            return at;
+        }
+        // Held too long: the log above it would cost the leader more memory
+        // than a newer snapshot costs work. Let it go once.
+        g.building_at = None;
+        bump(&self.inner.counters.snapshots_abandoned, 1);
+        tracing::warn!(
+            group = g.id,
+            index = at,
+            log_bytes_above = above,
+            "raft: a snapshot for a lagging replica was let go: the log written since outgrew snapshot_pin_bytes; a newer one is built when the replica asks"
+        );
+        up_to
     }
 
     /// Removes this node's replica of `group` on its own, as a membership
@@ -1678,6 +1755,9 @@ impl Node {
             snapshots_built: ld(&c.snapshots_built),
             snapshot_bytes_sent: ld(&c.snapshot_bytes_sent),
             snapshot_bytes_received: ld(&c.snapshot_bytes_received),
+            late_ticks: ld(&c.late_ticks),
+            role_changes: ld(&c.role_changes),
+            snapshots_abandoned: ld(&c.snapshots_abandoned),
         }
     }
 
@@ -1754,6 +1834,7 @@ impl Node {
         if self.inner.cfg.log_writer_thread {
             self.start_writer()?;
         }
+        *lock(&self.inner.host) = tokio::runtime::Handle::try_current().ok();
         let node = self.clone();
         std::thread::Builder::new()
             .name(format!("sprig-raft-{}", self.inner.id))
@@ -2090,7 +2171,9 @@ impl Node {
         let start = self.inner.clock.now();
         let mut next_tick = start + cfg.tick;
         let mut next_live = start;
-        let max_ticks = u32::try_from(cfg.election_ticks * 2 + 1).unwrap_or(u32::MAX);
+        let max_ticks = cfg.max_turn_ticks();
+        // When the driver last said it fell behind (at most every 10 s).
+        let mut warned: Option<Instant> = None;
         loop {
             if self.is_closed() {
                 return;
@@ -2110,10 +2193,31 @@ impl Node {
             let now = self.inner.clock.now();
             let mut ticks = 0u32;
             while next_tick <= now {
-                ticks += 1;
+                ticks = ticks.saturating_add(1);
                 next_tick += cfg.tick;
             }
-            let ticks = ticks.min(max_ticks);
+            // Held up longer than a few ticks: the time is not counted
+            // (RaftConfig::max_turn_ticks says why).
+            if ticks > max_ticks {
+                let late = ticks - max_ticks;
+                bump(&self.inner.counters.late_ticks, u64::from(late));
+                if warned
+                    .is_none_or(|w| now.saturating_duration_since(w) >= Duration::from_secs(10))
+                {
+                    warned = Some(now);
+                    tracing::warn!(
+                        node = self.inner.id,
+                        behind_ms =
+                            u64::try_from((cfg.tick * ticks).as_millis()).unwrap_or(u64::MAX),
+                        ticks_dropped = late,
+                        "raft: the driver was held up (a long turn or a busy host); the lost time is not counted toward elections"
+                    );
+                }
+                ticks = max_ticks;
+            }
+            self.inner
+                .ticks
+                .fetch_add(u64::from(ticks), Ordering::Relaxed);
             let live = next_live <= now;
             if live {
                 next_live = now + cfg.liveness_interval;
@@ -2123,11 +2227,30 @@ impl Node {
                 self.close();
                 return;
             }
+            // Tests: the turn's end held up (Node::stall_next_turn).
+            let stall = self.inner.turn_stall_ms.swap(0, Ordering::Relaxed);
+            if stall > 0 {
+                std::thread::sleep(Duration::from_millis(stall));
+            }
         }
     }
 
+    // One pass over the inbox, the ticks and the readies; split into the
+    // blocks that run with the host runtime entered.
+    #[allow(clippy::too_many_lines)]
     async fn turn(&self, now: Instant, ticks: u32, live: bool) -> Result<(), RaftError> {
         bump(&self.inner.counters.turns, 1);
+        // Tasks spawned from the turn's callbacks (state machines,
+        // observers) go to the runtime the node was started from, never to
+        // the driver's own: there they ran on this thread after the turn.
+        // The gateway's catalog cache reloads a tenant after every applied
+        // catalog write (SE608), and the reload's follower read waited up
+        // to 5 s for a read barrier only this driver could answer (SE681:
+        // the driver silent 5 s, a fresh 3-node stack's follower fenced,
+        // 39110). The guard is entered only in blocks with no await, so
+        // the turn stays `Send`.
+        let host = lock(&self.inner.host).clone();
+        let entered_pre = host.as_ref().map(tokio::runtime::Handle::enter);
         let Inbox {
             frames,
             mut dirty,
@@ -2167,6 +2290,7 @@ impl Node {
             // What the frames answered doesn't wait for a log write.
             self.flush(&mut out, &mut BTreeMap::new(), now);
         }
+        drop(entered_pre);
         for _ in 0..8 {
             if dirty.is_empty() && writes.is_empty() {
                 break;
@@ -2176,6 +2300,7 @@ impl Node {
             };
             let mut need_sync = !batch.is_empty();
             let mut done = Vec::new();
+            let entered = host.as_ref().map(tokio::runtime::Handle::enter);
             for gid in std::mem::take(&mut dirty) {
                 if let Some(cell) = self.cell(gid)
                     && let Some(c) =
@@ -2213,9 +2338,11 @@ impl Node {
                 // work arrives): the loop doesn't wait for the sync.
                 break;
             }
+            drop(entered);
             if !self.write_on_loop(&batch, need_sync).await? {
                 return Ok(());
             }
+            let entered_post = host.as_ref().map(tokio::runtime::Handle::enter);
             for s in created.drain(..) {
                 s.set(Ok(()));
             }
@@ -2223,7 +2350,9 @@ impl Node {
             for c in done {
                 self.finish(c, &mut writes, &mut dirty)?;
             }
+            drop(entered_post);
         }
+        let _entered = host.as_ref().map(tokio::runtime::Handle::enter);
         if !dirty.is_empty() || !writes.is_empty() {
             let mut ib = lock(&self.inner.inbox);
             ib.dirty.extend(dirty);
@@ -2327,6 +2456,7 @@ impl Node {
             let mut peers = lock(&self.inner.peers);
             let peer = peers.entry(frame.from).or_default();
             peer.last_heard = Some(now);
+            peer.heard_tick = self.inner.ticks.load(Ordering::Relaxed);
             peer.alive = true;
             if peer.epoch_seen != frame.epoch {
                 peer.epoch_seen = frame.epoch;
@@ -2577,6 +2707,7 @@ impl Node {
         if role == g.role {
             return;
         }
+        bump(&self.inner.counters.role_changes, 1);
         let was_leader = g.role.1 == StateRole::Leader;
         if was_leader && role.1 != StateRole::Leader {
             self.release_snapshot_file(g);
@@ -2759,15 +2890,21 @@ impl Node {
     }
 
     fn check_liveness(&self, now: Instant, dirty: &mut BTreeSet<GroupId>) {
-        let timeout = self.inner.cfg.liveness_timeout;
+        let cfg = &self.inner.cfg;
+        let timeout = cfg.peer_timeout();
+        // The same span in this driver's own ticks: a peer is down only
+        // once both have passed, so a driver held up (its ticks capped per
+        // turn) doesn't take its peers for dead while it couldn't listen.
+        let timeout_ticks =
+            u64::try_from(timeout.as_nanos() / cfg.tick.as_nanos().max(1)).unwrap_or(u64::MAX);
+        let ticks = self.inner.ticks.load(Ordering::Relaxed);
         let mut died = Vec::new();
         {
             let mut peers = lock(&self.inner.peers);
             for (id, p) in peers.iter_mut() {
-                let alive = match p.last_heard {
-                    Some(t) => now.saturating_duration_since(t) < timeout,
-                    None => now.saturating_duration_since(self.inner.started) < timeout,
-                };
+                let since = p.last_heard.unwrap_or(self.inner.started);
+                let alive = now.saturating_duration_since(since) < timeout
+                    || ticks.saturating_sub(p.heard_tick) < timeout_ticks;
                 if p.alive && !alive {
                     died.push(*id);
                 }
@@ -3025,6 +3162,17 @@ impl Node {
         );
     }
 
+    /// Tests: the driver's next turn holds its thread for `d` at its end,
+    /// as a long apply or a CPU-starved host would hold it.
+    #[doc(hidden)]
+    pub fn stall_next_turn(&self, d: Duration) {
+        self.inner.turn_stall_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.inner.wake.notify_one();
+    }
+
     fn restore_delay(&self) {
         let ms = self.inner.restore_delay_ms.load(Ordering::Relaxed);
         if ms > 0 {
@@ -3262,7 +3410,10 @@ impl Node {
                 crate::snapfile::remove(&path);
                 tracing::warn!(group = gid, error = %e, "raft: a snapshot build failed; it is asked for again");
                 if let Some(c) = self.cell(gid) {
-                    lock(&c.g).raw.store().want();
+                    let mut g = lock(&c.g);
+                    g.building_at = None;
+                    g.raw.store().want();
+                    drop(g);
                     self.mark_dirty(gid);
                 }
                 return;
@@ -3271,6 +3422,7 @@ impl Node {
         let file = Arc::new(crate::snapfile::SnapFile { path, len });
         let same = self.cell(gid).is_some_and(|c| Arc::ptr_eq(&c, cell));
         if !same || self.is_closed() {
+            lock(&cell.g).building_at = None;
             return;
         }
         bump(&self.inner.counters.snapshots_built, 1);
@@ -3285,8 +3437,27 @@ impl Node {
         snap.data = crate::snapfile::token(id, len).into();
         snap.set_metadata(meta);
         let mut g = lock(&cell.g);
+        // The snapshot held to send pins the log from now on. If the log
+        // was trimmed past it meanwhile (the pin was let go, or this
+        // replica stopped leading), it is stale: a replica couldn't catch
+        // up from it, so it isn't offered.
+        g.building_at = None;
+        if g.raw.store().snapshot_index() > snap.get_metadata().index {
+            g.raw.store().want();
+            drop(g);
+            drop(file);
+            self.mark_dirty(gid);
+            return;
+        }
         lock(&self.inner.snaps.outgoing).insert(gid, (id, file));
         g.raw.mut_store().set_cached(snap);
+        // raft-rs asked again each time it tried to send while the build
+        // ran: those asks are answered by this snapshot. Left set, the next
+        // apply started a second build of the whole unit right away (OCI:
+        // a 28.9 GB build began the moment the previous one ended, while
+        // that one was being sent). If this one doesn't do, raft-rs asks
+        // again.
+        let _ = g.raw.store().take_wanted();
         self.wake_group(&mut g);
         drop(g);
         self.mark_dirty(gid);
@@ -3842,11 +4013,13 @@ fn write_snapshot_file(
     let mut meta = None;
     let r = ex.export(
         &mut || {
-            if let Some(g) = guard.take() {
+            if let Some(mut g) = guard.take() {
                 let mut m = SnapshotMetadata::default();
                 m.index = g.applied;
                 m.term = g.applied_term;
                 m.set_conf_state(g.applied_conf.clone());
+                // Trims keep the log above this point from now on.
+                g.building_at = Some(g.applied);
                 meta = Some(m);
             }
         },

@@ -1,0 +1,674 @@
+//! `FT.*` on databases stored on the engine: Redis Search's `VECTOR`
+//! fields, searched exactly (`FLAT` semantics, also for `HNSW` indexes).
+//!
+//! ```text
+//! definition   db 0's prefix(S, 0) | str(index name)  -> FT.CREATE's arguments
+//! FT.CREATE    db 0 only (Redis: "Cannot create index on db != 0"), one
+//!              batch holding the definition's key
+//! FT.SEARCH    one read batch: every hash of db 0 under the index's
+//!              prefixes at one read view, its schema fields read with
+//!              HMGET's rules (expiry, field lifetimes); a hash whose vector
+//!              has the wrong size, or whose NUMERIC value isn't a number,
+//!              is not a document (Redis's indexing failure)
+//!              KNN: the k nearest passing documents by (distance, key);
+//!              then SORTBY, then LIMIT; without SORTBY by distance
+//! FT.DROPINDEX the definition; DD first deletes the documents with DEL
+//!              batches of the normal path (events, waiters, versions)
+//! FT.INFO, FT._LIST
+//! ```
+//!
+//! Definitions sort inside the range `FLUSHDB` deletes, so a flush of
+//! database 0 (or `FLUSHALL`) drops the indexes too, as in Redis 8. Nothing
+//! is kept beside the hashes: the
+//! next search sees every write. The graph from the apply-time vector
+//! indexes replaces the scan once it serves Redis sources.
+
+mod query;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use bytes::{Bytes, BytesMut};
+use sprig_proto_redis::Frame;
+
+use super::{EngineDb, failed};
+use crate::exec::{self, Cx};
+use crate::layout::{Body, KIND_META, Meta, Space, put_str};
+use crate::store::{Batch, StoreError, Ticket, Unit};
+use query::{Def, Doc, Kind, Refused, fail};
+
+/// The kind the definitions are stored under (inside `FLUSHDB`'s range).
+const KIND_SEARCH: u8 = b'S';
+/// Hashes read per scan page.
+const PAGE: usize = 512;
+/// Keys deleted per `DEL` batch by `FT.DROPINDEX ... DD`.
+const DD_BATCH: usize = 256;
+
+/// The `FT.*` commands the engine runs.
+const COMMANDS: &[&str] = &[
+    "ft.create",
+    "ft.search",
+    "ft.info",
+    "ft.dropindex",
+    "ft._list",
+];
+
+/// Whether `name` (lower case) is an `FT.*` command the engine runs.
+#[must_use]
+pub(crate) fn handles(name: &str) -> bool {
+    COMMANDS.contains(&name)
+}
+
+fn bulk(s: &str) -> Frame {
+    Frame::bulk(Bytes::from(s.to_owned()))
+}
+
+fn int(n: usize) -> Frame {
+    Frame::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// A map in RESP3, pairs in an array in RESP2.
+fn map(resp3: bool, pairs: Vec<(Frame, Frame)>) -> Frame {
+    if resp3 {
+        Frame::Map(pairs)
+    } else {
+        Frame::Array(pairs.into_iter().flat_map(|(k, v)| [k, v]).collect())
+    }
+}
+
+fn not_found(name: &[u8]) -> Frame {
+    fail(format!(
+        "SEARCH_INDEX_NOT_FOUND Index not found: {}",
+        String::from_utf8_lossy(name)
+    ))
+}
+
+/// Documents in key order, the number of hashes that failed indexing and
+/// the last failure (its error and key).
+type Docs = (Vec<(Bytes, Doc)>, usize, Option<(String, Bytes)>);
+
+/// One document a search kept.
+struct Hit {
+    key: Bytes,
+    /// The distance (KNN).
+    score: Option<f64>,
+    doc: Doc,
+}
+
+impl<U: Unit> EngineDb<U> {
+    /// Database 0: where indexes live and what they index.
+    fn db0(&self) -> Space {
+        self.all.first().copied().unwrap_or(self.space)
+    }
+
+    fn def_key(&self, name: &[u8]) -> Bytes {
+        let mut b = BytesMut::from(&self.db0().prefix(KIND_SEARCH)[..]);
+        put_str(&mut b, name);
+        b.freeze()
+    }
+
+    /// `cmds` (no `FT.*` among them) on the normal path, boxed: the two
+    /// paths call each other.
+    fn plain<'a>(
+        &'a self,
+        cmds: &'a [&'a [Bytes]],
+        resp3: bool,
+    ) -> Pin<Box<dyn Future<Output = Vec<Frame>> + Send + 'a>> {
+        Box::pin(self.run_batch_as(cmds, resp3))
+    }
+
+    /// Runs `cmds` of which some are `FT.*` commands: each of those on its
+    /// own, the others as batches in between, in order.
+    pub(super) async fn run_with_search(&self, cmds: &[&[Bytes]], resp3: bool) -> Vec<Frame> {
+        let mut out = Vec::with_capacity(cmds.len());
+        let mut start = 0;
+        for (i, c) in cmds.iter().enumerate() {
+            let name = super::lower(c);
+            if !handles(&name) {
+                continue;
+            }
+            if start < i {
+                out.extend(self.plain(&cmds[start..i], resp3).await);
+            }
+            out.push(self.ft(&name, c, resp3).await);
+            start = i + 1;
+        }
+        if start < cmds.len() {
+            out.extend(self.plain(&cmds[start..], resp3).await);
+        }
+        out
+    }
+
+    async fn ft(&self, name: &str, a: &[Bytes], resp3: bool) -> Frame {
+        let r = match name {
+            "ft.create" => self.ft_create(a).await,
+            "ft.search" => self.ft_search(a, resp3).await,
+            "ft.info" => self.ft_info(a, resp3).await,
+            "ft.dropindex" => self.ft_dropindex(a).await,
+            "ft._list" => self.ft_list().await,
+            _ => Ok(Ok(Frame::err("unknown FT command"))),
+        };
+        match r {
+            Ok(Ok(f) | Err(f)) => f,
+            Err(e) => failed(&e),
+        }
+    }
+
+    /// A definition at the batch's view.
+    fn load_def<B: Batch>(&self, b: &mut B, name: &[u8]) -> Result<Option<Def>, StoreError> {
+        let Some(v) = b.get(&self.def_key(name))? else {
+            return Ok(None);
+        };
+        let args = query::decode_args(&v)
+            .ok_or_else(|| StoreError::fatal("malformed search index definition"))?;
+        Ok(query::parse_create(&args).ok())
+    }
+
+    async fn ft_create(&self, a: &[Bytes]) -> Result<Refused<Frame>, StoreError> {
+        if a.len() < 3 {
+            return Ok(Ok(Frame::err(
+                "wrong number of arguments for 'FT.CREATE' command",
+            )));
+        }
+        if self.space != self.db0() {
+            return Ok(Ok(fail("Cannot create index on db != 0")));
+        }
+        if let Err(f) = query::parse_create(&a[2..]) {
+            return Ok(Ok(f));
+        }
+        let key = self.def_key(&a[1]);
+        let mut b = self.unit.begin(vec![key.clone()]).await?;
+        if b.get(&key)?.is_some() {
+            let _ = b.commit();
+            return Ok(Ok(fail("SEARCH_INDEX_EXISTS Index already exists")));
+        }
+        b.put(key, query::encode_args(&a[2..]))?;
+        b.commit()?.durable().await?;
+        Ok(Ok(Frame::ok()))
+    }
+
+    async fn ft_list(&self) -> Result<Refused<Frame>, StoreError> {
+        let p = self.db0().prefix(KIND_SEARCH);
+        let end = self.db0().prefix_end(KIND_SEARCH);
+        let mut b = self.unit.begin(Vec::new()).await?;
+        let rows = b.scan(&p, &end, usize::MAX)?;
+        b.commit()?.durable().await?;
+        let names = rows
+            .iter()
+            .filter_map(|(k, _)| crate::layout::get_str(&k[p.len()..]).map(|(n, _)| n))
+            .map(|n| Frame::Bulk(Bytes::from(n)))
+            .collect();
+        Ok(Ok(Frame::Array(names)))
+    }
+
+    /// Every hash of db 0 under `def`'s prefixes that is a document: its
+    /// key and its schema fields' values, in key order; and the number of
+    /// hashes that failed indexing, with the last failure.
+    fn documents<B: Batch>(&self, b: &mut B, def: &Def, now: i64) -> Result<Docs, StoreError> {
+        let space = self.db0();
+        let meta0 = space.prefix(KIND_META);
+        let meta_end = {
+            let mut e = meta0.clone();
+            if let Some(last) = e.last_mut() {
+                *last += 1;
+            }
+            e
+        };
+        let mut docs = Vec::new();
+        let mut failures = 0;
+        let mut last_failure = None;
+        let mut hmget: Vec<Bytes> = Vec::with_capacity(def.fields.len() + 2);
+        hmget.push(Bytes::from_static(b"hmget"));
+        hmget.push(Bytes::new());
+        hmget.extend(def.fields.iter().map(|f| f.identifier.clone()));
+        let mut uids = Vec::new();
+        for prefix in def.scan_prefixes() {
+            let mut start = meta0.clone();
+            start.extend_from_slice(&escaped(&prefix));
+            let end = if prefix.is_empty() {
+                meta_end.clone()
+            } else {
+                sprig_engine::keys::prefix_end(&start).unwrap_or_else(|| meta_end.clone())
+            };
+            let mut from = start;
+            loop {
+                let rows = b.scan(&from, &end, PAGE)?;
+                let Some((last, _)) = rows.last() else { break };
+                from = last.to_vec();
+                from.push(0);
+                let full = rows.len() == PAGE;
+                for (k, v) in rows {
+                    let Some(m) = Meta::decode(&v) else { continue };
+                    if m.expired(now) || !matches!(m.body, Body::Hash(_)) {
+                        continue;
+                    }
+                    let Some(key) = space.meta_user_key(&k) else {
+                        continue;
+                    };
+                    let key = Bytes::from(key);
+                    hmget[1] = key.clone();
+                    let mut cx = Cx {
+                        b: &mut *b,
+                        space,
+                        now,
+                        all: &self.all,
+                        uids: &mut uids,
+                        resp3: false,
+                        touched: Vec::new(),
+                        events: Vec::new(),
+                    };
+                    let Frame::Array(vals) = exec::run(&mut cx, "hmget", &hmget)? else {
+                        continue;
+                    };
+                    let raw: Vec<Option<Bytes>> = vals
+                        .into_iter()
+                        .map(|f| match f {
+                            Frame::Bulk(x) => Some(x),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(e) = query::index_error(def, &raw) {
+                        failures += 1;
+                        last_failure = Some((e, key));
+                        continue;
+                    }
+                    docs.push((key, Doc::new(def, raw)));
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+        Ok((docs, failures, last_failure))
+    }
+
+    /// A hash's fields as `HGETALL` gives them (RESP2 pairs).
+    fn all_fields<B: Batch>(
+        &self,
+        b: &mut B,
+        key: &Bytes,
+        now: i64,
+    ) -> Result<Vec<(Bytes, Bytes)>, StoreError> {
+        let mut uids = Vec::new();
+        let mut cx = Cx {
+            b,
+            space: self.db0(),
+            now,
+            all: &self.all,
+            uids: &mut uids,
+            resp3: false,
+            touched: Vec::new(),
+            events: Vec::new(),
+        };
+        let r = exec::run(
+            &mut cx,
+            "hgetall",
+            &[Bytes::from_static(b"hgetall"), key.clone()],
+        )?;
+        // A map (a flat array in RESP2), or pairs in an array.
+        let pairs: Vec<(Frame, Frame)> = match r {
+            Frame::Map(m) => m,
+            Frame::Array(v) => {
+                let mut it = v.into_iter();
+                std::iter::from_fn(|| Some((it.next()?, it.next()?))).collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(pairs
+            .into_iter()
+            .filter_map(|p| match p {
+                (Frame::Bulk(f), Frame::Bulk(x)) => Some((f, x)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn ft_search(&self, a: &[Bytes], resp3: bool) -> Result<Refused<Frame>, StoreError> {
+        if a.len() < 3 {
+            return Ok(Ok(Frame::err(
+                "wrong number of arguments for 'FT.SEARCH' command",
+            )));
+        }
+        let opts = match query::parse_opts(&a[3..]) {
+            Ok(o) => o,
+            Err(f) => return Ok(Ok(f)),
+        };
+        let mut b = self.unit.begin(Vec::new()).await?;
+        let now = self.unit.now_ms();
+        let Some(def) = self.load_def(&mut b, &a[1])? else {
+            let _ = b.commit();
+            return Ok(Ok(not_found(&a[1])));
+        };
+        let cx = query::Ctx {
+            def: &def,
+            params: &opts.params,
+            dialect: opts.dialect,
+        };
+        let q = match query::parse_query(&a[2], &cx) {
+            Ok(q) => q,
+            Err(f) => {
+                let _ = b.commit();
+                return Ok(Ok(f));
+            }
+        };
+        // SORTBY names a schema field or the KNN score.
+        let score_name = q.knn.as_ref().map(|k| k.alias.clone());
+        let sort = match &opts.sortby {
+            None => None,
+            Some((f, asc)) if score_name.as_ref() == Some(f) => Some((None, *asc)),
+            Some((f, asc)) => {
+                let Some((i, _)) = def.field(f) else {
+                    let _ = b.commit();
+                    return Ok(Ok(fail(format!(
+                        "SEARCH_PROP_NOT_FOUND Property `{}` not loaded nor in schema",
+                        String::from_utf8_lossy(f)
+                    ))));
+                };
+                Some((Some(i), *asc))
+            }
+        };
+        let (docs, _, _) = self.documents(&mut b, &def, now)?;
+        let mut hits: Vec<Hit> = Vec::new();
+        for (key, doc) in docs {
+            if !doc.passes(&def, &q.filter) {
+                continue;
+            }
+            let score = match &q.knn {
+                Some(k) => {
+                    let Kind::Vector(spec) = &def.fields[k.field].kind else {
+                        continue;
+                    };
+                    let Some(v) = doc.raw.get(k.field).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let v = query::floats(v, spec.elem);
+                    Some(query::distance(spec.metric, spec.elem, &k.query, &v))
+                }
+                None => None,
+            };
+            hits.push(Hit { key, score, doc });
+        }
+        if let Some(k) = &q.knn {
+            hits.sort_by(|x, y| cmp_score(x.score, y.score).then_with(|| x.key.cmp(&y.key)));
+            hits.truncate(k.k);
+        }
+        let total = hits.len();
+        if let Some((field, asc)) = sort {
+            hits.sort_by(|x, y| {
+                let o = match field {
+                    None => cmp_score(x.score, y.score),
+                    Some(i) => cmp_field(&def, i, &x.doc, &y.doc),
+                };
+                if asc { o } else { o.reverse() }
+            });
+        }
+        let page: Vec<Hit> = hits.into_iter().skip(opts.offset).take(opts.num).collect();
+        let mut rows = Vec::with_capacity(page.len());
+        for h in page {
+            let fields: Vec<(Bytes, Frame)> = if opts.nocontent {
+                Vec::new()
+            } else {
+                self.output_fields(&mut b, &def, &opts, &h, score_name.as_ref(), now)?
+            };
+            rows.push((h, fields));
+        }
+        b.commit()?.durable().await?;
+        Ok(Ok(search_reply(resp3, total, rows, &opts, q.knn.is_some())))
+    }
+
+    /// The fields one hit returns: `RETURN`'s (those present), else the
+    /// score and every field of the hash.
+    fn output_fields<B: Batch>(
+        &self,
+        b: &mut B,
+        def: &Def,
+        opts: &query::Opts,
+        h: &Hit,
+        score_name: Option<&Bytes>,
+        now: i64,
+    ) -> Result<Vec<(Bytes, Frame)>, StoreError> {
+        let score = h.score.map(|s| bulk(&query::fmt_g12(s)));
+        let mut out = Vec::new();
+        if let Some(ret) = &opts.ret {
+            let all = self.all_fields(b, &h.key, now)?;
+            for (f, alias) in ret {
+                if score_name == Some(f) {
+                    if let Some(s) = &score {
+                        out.push((alias.clone(), s.clone()));
+                    }
+                    continue;
+                }
+                let id = def
+                    .field(f)
+                    .map_or_else(|| f.clone(), |(_, x)| x.identifier.clone());
+                if let Some((_, v)) = all.iter().find(|(k, _)| *k == id) {
+                    out.push((alias.clone(), Frame::Bulk(v.clone())));
+                }
+            }
+        } else {
+            if let (Some(n), Some(s)) = (score_name, score) {
+                out.push((n.clone(), s));
+            }
+            for (k, v) in self.all_fields(b, &h.key, now)? {
+                out.push((k, Frame::Bulk(v)));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn ft_info(&self, a: &[Bytes], resp3: bool) -> Result<Refused<Frame>, StoreError> {
+        let Some(name) = a.get(1) else {
+            return Ok(Ok(Frame::err(
+                "wrong number of arguments for 'FT.INFO' command",
+            )));
+        };
+        let mut b = self.unit.begin(Vec::new()).await?;
+        let now = self.unit.now_ms();
+        let Some(def) = self.load_def(&mut b, name)? else {
+            let _ = b.commit();
+            return Ok(Ok(not_found(name)));
+        };
+        let (docs, failures, last) = self.documents(&mut b, &def, now)?;
+        b.commit()?.durable().await?;
+        let records: usize = docs
+            .iter()
+            .map(|(_, d)| d.raw.iter().filter(|v| v.is_some()).count())
+            .sum();
+        let (last_err, last_key) = last.map_or_else(
+            || (bulk("N/A"), bulk("N/A")),
+            |(e, k)| (bulk(&e), Frame::Bulk(k)),
+        );
+        let definition = map(
+            resp3,
+            vec![
+                (bulk("key_type"), bulk("HASH")),
+                (
+                    bulk("prefixes"),
+                    Frame::Array(def.prefixes.iter().cloned().map(Frame::Bulk).collect()),
+                ),
+                (bulk("default_score"), bulk("1")),
+                (bulk("indexes_all"), bulk("false")),
+            ],
+        );
+        let errors = map(
+            resp3,
+            vec![
+                (bulk("indexing failures"), int(failures)),
+                (bulk("last indexing error"), last_err),
+                (bulk("last indexing error key"), last_key),
+                (bulk("background indexing status"), bulk("OK")),
+            ],
+        );
+        let info = vec![
+            (bulk("index_name"), Frame::Bulk(name.clone())),
+            (bulk("index_options"), Frame::Array(Vec::new())),
+            (bulk("index_definition"), definition),
+            (
+                bulk("attributes"),
+                Frame::Array(def.fields.iter().map(query::attribute_info).collect()),
+            ),
+            (bulk("num_docs"), int(docs.len())),
+            (bulk("max_doc_id"), int(docs.len())),
+            (bulk("num_terms"), int(0)),
+            (bulk("num_records"), int(records)),
+            (bulk("hash_indexing_failures"), int(failures)),
+            (bulk("indexing"), int(0)),
+            (bulk("percent_indexed"), bulk("1")),
+            (bulk("Index Errors"), errors),
+        ];
+        Ok(Ok(map(resp3, info)))
+    }
+
+    async fn ft_dropindex(&self, a: &[Bytes]) -> Result<Refused<Frame>, StoreError> {
+        let Some(name) = a.get(1) else {
+            return Ok(Ok(Frame::err(
+                "wrong number of arguments for 'FT.DROPINDEX' command",
+            )));
+        };
+        let dd = match a.get(2) {
+            None => false,
+            Some(x) if x.eq_ignore_ascii_case(b"DD") => true,
+            Some(_) => return Ok(Ok(reply_syntax())),
+        };
+        let key = self.def_key(name);
+        let mut b = self.unit.begin(vec![key.clone()]).await?;
+        let now = self.unit.now_ms();
+        let Some(def) = self.load_def(&mut b, name)? else {
+            let _ = b.commit();
+            return Ok(Ok(not_found(name)));
+        };
+        let docs = if dd {
+            self.documents(&mut b, &def, now)?.0
+        } else {
+            Vec::new()
+        };
+        b.delete(key)?;
+        b.commit()?.durable().await?;
+        // The documents go through the normal path, in database 0.
+        for chunk in docs.chunks(DD_BATCH) {
+            let mut del: Vec<Bytes> = Vec::with_capacity(chunk.len() + 1);
+            del.push(Bytes::from_static(b"del"));
+            del.extend(chunk.iter().map(|(k, _)| k.clone()));
+            let r = if self.space == self.db0() {
+                self.plain(&[&del[..]], false).await
+            } else {
+                let sel = [Bytes::from_static(b"select"), Bytes::from_static(b"0")];
+                let cmds: [&[Bytes]; 2] = [&sel, &del];
+                self.exec_watched(&cmds, &[], false)
+                    .await
+                    .unwrap_or_default()
+            };
+            if let Some(e) = r.into_iter().find(Frame::is_error) {
+                return Ok(Ok(e));
+            }
+        }
+        Ok(Ok(Frame::ok()))
+    }
+}
+
+fn reply_syntax() -> Frame {
+    sprig_redis::reply::syntax()
+}
+
+/// Distances in order, `NaN` (a cosine with a zero vector) last.
+fn cmp_score(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    let k = |x: Option<f64>| x.filter(|v| !v.is_nan());
+    match (k(a), k(b)) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// `SORTBY` on a schema field: numbers for NUMERIC, case-folded text
+/// otherwise; missing values last.
+fn cmp_field(def: &Def, i: usize, a: &Doc, b: &Doc) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    if matches!(def.fields[i].kind, Kind::Numeric) {
+        return match (a.nums[i], b.nums[i]) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (None, None) => Equal,
+        };
+    }
+    match (&a.raw[i], &b.raw[i]) {
+        (Some(x), Some(y)) => x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()),
+        (Some(_), None) => Less,
+        (None, Some(_)) => Greater,
+        (None, None) => Equal,
+    }
+}
+
+/// `str(prefix)` without its terminator: a prefix of every key's
+/// [`put_str`] that starts with `prefix`.
+fn escaped(prefix: &[u8]) -> Vec<u8> {
+    let mut b = BytesMut::new();
+    put_str(&mut b, prefix);
+    let mut v = b.to_vec();
+    v.truncate(v.len() - 2);
+    v
+}
+
+/// `FT.SEARCH`'s reply.
+fn search_reply(
+    resp3: bool,
+    total: usize,
+    rows: Vec<(Hit, Vec<(Bytes, Frame)>)>,
+    opts: &query::Opts,
+    knn: bool,
+) -> Frame {
+    // A KNN hit's document score is 0, as Redis gives it.
+    let doc_score = |_: &Hit| bulk(if knn { "0" } else { "1" });
+    if resp3 {
+        let results = rows
+            .into_iter()
+            .map(|(h, fields)| {
+                let mut m = vec![(bulk("id"), Frame::Bulk(h.key.clone()))];
+                if opts.withscores {
+                    m.push((bulk("score"), Frame::Double(if knn { 0.0 } else { 1.0 })));
+                }
+                if !opts.nocontent {
+                    m.push((
+                        bulk("extra_attributes"),
+                        Frame::Map(
+                            fields
+                                .into_iter()
+                                .map(|(k, v)| (Frame::Bulk(k), v))
+                                .collect(),
+                        ),
+                    ));
+                }
+                m.push((bulk("values"), Frame::Array(Vec::new())));
+                Frame::Map(m)
+            })
+            .collect();
+        return Frame::Map(vec![
+            (bulk("attributes"), Frame::Array(Vec::new())),
+            (bulk("format"), bulk("STRING")),
+            (bulk("results"), Frame::Array(results)),
+            (bulk("total_results"), int(total)),
+            (bulk("warning"), Frame::Array(Vec::new())),
+        ]);
+    }
+    let mut out = vec![int(total)];
+    for (h, fields) in rows {
+        out.push(Frame::Bulk(h.key.clone()));
+        if opts.withscores {
+            out.push(doc_score(&h));
+        }
+        if !opts.nocontent {
+            out.push(Frame::Array(
+                fields
+                    .into_iter()
+                    .flat_map(|(k, v)| [Frame::Bulk(k), v])
+                    .collect(),
+            ));
+        }
+    }
+    Frame::Array(out)
+}
+
+#[cfg(test)]
+mod tests;
