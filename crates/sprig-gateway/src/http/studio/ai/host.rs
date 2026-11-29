@@ -346,6 +346,19 @@ impl GatewayHost {
         else {
             return false;
         };
+        // On engine databases, also every database the engine's own parse
+        // and bind names (views, routines and their bodies resolved), in a
+        // session of the caller's; off when that can't be told or the
+        // engine refuses the statement.
+        let dbs = if crate::engine::catalog::of(&cat).is_some() {
+            let engine = self.core.engine.relations_of(&self.caller, db, text).await;
+            match crate::pipeline::relations::share_dbs(dbs, engine) {
+                Some(d) => d,
+                None => return false,
+            }
+        } else {
+            dbs
+        };
         dbs.iter()
             .all(|d| super::mcp::share_data_in(&self.core.studio, Some(&cat), Some(d)))
     }

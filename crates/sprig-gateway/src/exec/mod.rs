@@ -1328,6 +1328,10 @@ impl SessionExec for PassSession {
         }
     }
 
+    fn relations_of(&self, text: &[u8]) -> Result<Option<crate::pipeline::Relations>> {
+        self.engine_relations(text)
+    }
+
     fn set_internal(&mut self, on: bool) {
         // The document engine's own statements (see the trait); the same
         // flag typed-table plans set.

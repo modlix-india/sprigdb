@@ -407,6 +407,32 @@ impl SqlEngine {
         Ok(live)
     }
 
+    /// What `text`, run by `caller` with `database` as the default, reads
+    /// and writes, as the SQL engine binds it (tables, views, sequences,
+    /// stored functions and procedures, with what their definitions read):
+    /// [`crate::pipeline::SessionExec::relations_of`] in a session of the
+    /// caller's own, opened for it and closed after. `Ok(None)` when it
+    /// can't be told; the AI features then take data sharing as off.
+    ///
+    /// # Errors
+    /// The session can't be opened (an unknown database, ...), or the
+    /// statement doesn't parse or bind.
+    pub async fn relations_of(
+        &self,
+        caller: &Caller,
+        database: &str,
+        text: &str,
+    ) -> Result<Option<crate::pipeline::Relations>> {
+        let mut live = self.open(caller, database, false).await?;
+        // A statement loads the session's catalog.
+        let r = match self.internal(&mut live, "DO 0".to_owned()).await {
+            Ok(()) => live.exec.relations_of(text.as_bytes()),
+            Err(e) => Err(e),
+        };
+        live.exec.close().await;
+        r
+    }
+
     /// Runs `sql` in `live` for the gateway itself: its rows are dropped,
     /// its error returned.
     async fn internal(&self, live: &mut Live, sql: String) -> Result<()> {

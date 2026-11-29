@@ -63,6 +63,9 @@ use sprig_proto_mysql::{Caps, ColumnDef, Persona, StatusFlags, Value};
 use crate::session::{Principal, Session};
 
 pub mod canned;
+pub mod relations;
+
+pub use relations::{Relation, RelationKind, Relations};
 
 /// A prepared statement as the executor knows it: an id the executor
 /// assigned in its [`PreparedMeta`]. The front end maps the client's
@@ -408,6 +411,21 @@ pub trait SessionExec: Send {
     /// security ignore them.
     fn set_claims(&mut self, claims: Option<std::sync::Arc<serde_json::Value>>) {
         let _ = claims;
+    }
+
+    /// What `text`, run in this session now, reads and writes, as the SQL
+    /// engine binds it: tables, views, sequences, and the stored functions
+    /// and procedures it calls, with what their definitions read, each by
+    /// its database's logical name ([`Relations`]). `Ok(None)` when it
+    /// can't be told (not the engine's statement, a body that prepares
+    /// statements, ...); an error is the statement's own. Executors
+    /// without the engine always answer `Ok(None)`.
+    ///
+    /// # Errors
+    /// The statement's error (it doesn't parse or bind).
+    fn relations_of(&self, text: &[u8]) -> Result<Option<Relations>> {
+        let _ = text;
+        Ok(None)
     }
 
     /// Lends the session an engine transaction another front end holds, or
@@ -763,6 +781,10 @@ impl SessionExec for HookedSession {
 
     fn set_internal(&mut self, on: bool) {
         self.inner.set_internal(on);
+    }
+
+    fn relations_of(&self, text: &[u8]) -> Result<Option<Relations>> {
+        self.inner.relations_of(text)
     }
 
     fn row_policy_binds(&self, object: u64) -> Option<bool> {

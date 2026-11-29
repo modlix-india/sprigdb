@@ -110,6 +110,14 @@ impl SessionExec for ScriptedSession {
     async fn reset(&mut self, _cx: &mut ExecCtx<'_>) -> Result<()> {
         Ok(())
     }
+
+    /// The scripted executor is no engine: it names no relation beyond
+    /// what the token walk finds, so `ai.share_data` tests decide by the
+    /// token walk (an engine that can't tell or refuses turns sharing off:
+    /// `pipeline::relations::share_dbs`).
+    fn relations_of(&self, _text: &[u8]) -> Result<Option<crate::pipeline::Relations>> {
+        Ok(Some(crate::pipeline::Relations::default()))
+    }
 }
 
 /// Refuses every data call's credentials: Studio's routes use session

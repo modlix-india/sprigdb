@@ -83,6 +83,8 @@ mod general;
 mod loaddata;
 mod online_index;
 mod partition;
+// What a statement reads, from the engine's own parse and bind.
+mod relations;
 mod routine;
 mod setvars;
 /// `PREPARE`, `EXECUTE` and `DEALLOCATE PREPARE` as statements.

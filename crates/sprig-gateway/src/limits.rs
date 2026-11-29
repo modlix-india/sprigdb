@@ -1233,6 +1233,10 @@ impl SessionExec for LimitedSession {
         self.inner.set_internal(on);
     }
 
+    fn relations_of(&self, text: &[u8]) -> Result<Option<crate::pipeline::Relations>> {
+        self.inner.relations_of(text)
+    }
+
     fn row_policy_binds(&self, object: u64) -> Option<bool> {
         self.inner.row_policy_binds(object)
     }

@@ -1863,16 +1863,16 @@ async fn with_stack<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 /// A call of a stored function in a statement's text.
-struct FnCall {
-    start: usize,
-    end: usize,
-    db: Option<String>,
-    name: String,
-    args: Vec<String>,
+pub(super) struct FnCall {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) db: Option<String>,
+    pub(super) name: String,
+    pub(super) args: Vec<String>,
 }
 
 /// The stored-function calls of `sql` (outermost ones), by `is_fn`.
-fn fn_calls(sql: &str, is_fn: &dyn Fn(Option<&str>, &str) -> bool) -> Vec<FnCall> {
+pub(super) fn fn_calls(sql: &str, is_fn: &dyn Fn(Option<&str>, &str) -> bool) -> Vec<FnCall> {
     use sqlparser::ast::{Expr, ObjectNamePart, visit_expressions};
     let Ok(stmts) = sqlparser::parser::Parser::parse_sql(&sprig_plan::dialect::SprigMySql, sql)
     else {

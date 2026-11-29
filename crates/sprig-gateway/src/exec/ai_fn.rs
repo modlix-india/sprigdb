@@ -136,6 +136,25 @@ fn statement_dbs(
     crate::http::studio::ai::reads::databases_read(cat, lctn, current, text, &[version])
 }
 
+/// The statement with each AI function call replaced by its input
+/// expression: what it reads.
+fn reads_text(plan: &Plan, text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    for c in &plan.calls {
+        if c.range.start < at {
+            continue;
+        }
+        out.extend_from_slice(text.get(at..c.range.start).unwrap_or_default());
+        out.push(b'(');
+        out.extend_from_slice(text.get(c.input.clone()).unwrap_or_default());
+        out.push(b')');
+        at = c.range.end;
+    }
+    out.extend_from_slice(text.get(at..).unwrap_or_default());
+    out
+}
+
 /// `ai.share_data` for a statement reading `dbs`: on only when it is on
 /// for every one of them (the tenant's value when it names none). Off for
 /// a name that two databases differing only in case match
@@ -387,6 +406,18 @@ impl PassSession {
             lctn_of(&svc.settings, &svc.dc, &cat),
             lex.version,
         );
+        // On engine databases, also every database the engine's own parse
+        // and bind of what the statement reads names; off when that can't
+        // be told.
+        let dbs = match dbs {
+            Some(d) if plan.hint_db.is_none() && crate::engine::catalog::of(&cat).is_some() => {
+                crate::pipeline::relations::share_dbs(
+                    d,
+                    self.engine_relations(&reads_text(&plan, text)),
+                )
+            }
+            d => d,
+        };
         let share_data = dbs
             .as_deref()
             .is_some_and(|d| share_data_for(&svc.settings, &svc.dc, &cat, d));
@@ -561,6 +592,21 @@ mod tests {
             StudioSource::Live { live, dc } => (sprig_settings::Settings::new(live), dc),
             StudioSource::Fixed(..) => unreachable!(),
         }
+    }
+
+    /// What a statement reads: each AI call by its input, so the engine
+    /// binds the tables and subqueries the inputs read.
+    #[test]
+    fn the_reads_text_keeps_each_input() {
+        let lex = sprig_sql::lex::LexOptions::mariadb();
+        let t = b"SELECT id, AI_SUMMARIZE((SELECT body FROM crm.notes n WHERE n.id = d.id)) AS s \
+                  FROM docs d WHERE AI_CLASSIFY(body, 'a,b') = 'a'";
+        let plan = ai_fn::analyze(t, &lex).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(reads_text(&plan, t)).unwrap(),
+            "SELECT id, ((SELECT body FROM crm.notes n WHERE n.id = d.id)) AS s \
+                  FROM docs d WHERE (body) = 'a'"
+        );
     }
 
     /// A statement over two databases shares data only when both allow it:
