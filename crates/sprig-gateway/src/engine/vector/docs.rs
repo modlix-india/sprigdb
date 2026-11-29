@@ -40,7 +40,7 @@ use sprig_vector::store::Store;
 
 use super::{
     FRESH_WAIT, Layout, Manager, Metric, Phase, Result, TableIdx, VecDef, VecIndex, is_paged_out,
-    lock, manager, node_has_room, node_memory, write_def,
+    lock, manager, mem, write_def,
 };
 
 /// What a collection index reads: the vector at `path` of `dims` values.
@@ -113,6 +113,11 @@ fn load_file(dir: &Path) -> Option<Graph> {
     Graph::load(&dir.join("graph.bin")).ok().map(|(g, _)| g)
 }
 
+/// The size of a graph's file (0: none): the memory reading it back takes.
+fn graph_file_len(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join("graph.bin")).map_or(0, |m| m.len())
+}
+
 impl Manager {
     /// The graph of `g` on collection `object` (made and built if
     /// missing). Only quick work happens under the node's index lock: a
@@ -133,12 +138,12 @@ impl Manager {
         });
         // As for table columns: a failed graph is built again when the
         // framework says its wait is over; one paged out for memory once
-        // the node has room again.
+        // the node has room again (for the whole file, as it is read back).
         let keep = |x: &VecIndex| match x.handle.phase() {
             Phase::Ready | Phase::Building => true,
             Phase::Failed(m) => {
                 !x.handle.retry_due()
-                    || (is_paged_out(&m) && node_memory().is_some() && !node_has_room(0))
+                    || (is_paged_out(&m) && mem::node_pressed_by(graph_file_len(&x.dir)))
             }
             Phase::Stopped => false,
         };

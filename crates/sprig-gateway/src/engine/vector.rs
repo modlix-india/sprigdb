@@ -72,12 +72,12 @@ const COMPACT_MIN: usize = 1_000;
 pub(crate) const MAX_CANDIDATES: usize = 10_000;
 /// How long a reader waits for the index to cover the latest commit.
 const FRESH_WAIT: Duration = Duration::from_secs(2);
-/// The node's memory kept free for everything else: a graph may grow past
-/// the engine's index budget while more than this share of the node's
-/// memory is available, percent.
-const NODE_RESERVE_PCT: u64 = 15;
-/// ... and never fewer bytes than this.
-const NODE_RESERVE_MIN: u64 = 512 << 20;
+/// A save or a compaction refused room for its copy waits this long
+/// before it asks again.
+const COPY_RETRY: Duration = Duration::from_secs(10);
+/// One graph is shed for memory at a time on the node: the next waits this
+/// long, so the first one's memory counts before more go.
+const SHED_GAP: Duration = Duration::from_secs(5);
 /// A replica keeps the node's own (undeclared) graph of a unit it stopped
 /// leading this long before it drops it.
 const UNLED_KEEP: Duration = Duration::from_secs(300);
@@ -343,40 +343,17 @@ struct KindState {
     /// A save under way on a thread of its own: it writes a copy of the
     /// graph as covering this log index.
     saving: Option<(std::thread::JoinHandle<std::io::Result<()>>, u64, Instant)>,
-}
-
-/// The node's memory: (available, total) bytes, where the system says
-/// (Linux's `/proc/meminfo`); `None` elsewhere (the engine's budget alone
-/// decides then).
-fn node_memory() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let field = |name: &str| {
-        text.lines()
-            .find(|l| l.starts_with(name))
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|kb| kb << 10)
-    };
-    Some((field("MemAvailable:")?, field("MemTotal:")?))
-}
-
-/// Whether the node can give `more` bytes to a graph past the engine's
-/// index budget and still keep its reserve free.
-fn node_has_room(more: u64) -> bool {
-    #[cfg(test)]
-    if PRESSED.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
-    node_memory().is_some_and(|(avail, total)| {
-        let reserve = (total * NODE_RESERVE_PCT / 100).max(NODE_RESERVE_MIN);
-        avail.saturating_sub(more) > reserve
-    })
+    /// When the node last refused room for a save's or rebuild's copy.
+    copy_refused_at: Option<Instant>,
 }
 
 /// Tests: the node is short of memory.
 #[cfg(test)]
 pub(crate) static PRESSED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Tests: the node has room, whatever the machine running the tests says.
+#[cfg(test)]
+pub(crate) static ROOMY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The error of a graph shed under memory pressure (paged out).
 fn paged_out(what: &str) -> SprigError {
@@ -538,6 +515,24 @@ impl VecKind {
         self.charge_to(st, bytes)
     }
 
+    /// Room for a transient copy of `bytes` (a save's, a rebuild's, a move
+    /// to the disk form), asked of the node and held by the copy until it
+    /// ends. Refused, the copy waits and is asked again after
+    /// [`COPY_RETRY`].
+    fn copy_room(&self, st: &mut KindState, bytes: u64, what: &str) -> Option<mem::Charge> {
+        if st.copy_refused_at.is_some_and(|t| t.elapsed() < COPY_RETRY) {
+            return None;
+        }
+        let Some(room) = mem::transient(bytes) else {
+            tracing::info!(index = %self.def.name, mb = bytes >> 20, what, "vector index copy waits: no room for it");
+            st.copy_refused_at = Some(Instant::now());
+            return None;
+        };
+        st.copy_refused_at = None;
+        tracing::debug!(index = %self.def.name, mb = room.bytes() >> 20, what, "vector index copy has room");
+        Some(room)
+    }
+
     /// Holds `bytes` for the graph: from the engine's index budget first,
     /// then from the node's free memory while it keeps its reserve; with
     /// neither the graph is shed (paged out: its file stays, searches go
@@ -569,7 +564,7 @@ impl VecKind {
             // The disk form's memory is its least (compressed vectors and the
             // layer of changes): it is held, never shed; its cache shrinks.
             let disk = self.read_graph().as_ref().is_some_and(Store::is_disk);
-            if !disk && !node_has_room(more - from_pool) {
+            if !disk && (!mem::node_known() || mem::node_pressed_by(more - from_pool)) {
                 return Err(paged_out(&format!(
                     "the graph on {} needs {} MB",
                     self.def.column_name,
@@ -594,13 +589,21 @@ impl VecKind {
     /// Under pressure a graph past the engine's budget is shed at its next
     /// commit, before the node runs short.
     fn shed_if_pressed(st: &KindState) -> Result<()> {
-        if st.unbudgeted > 0 && !node_has_room(0) {
-            return Err(paged_out(&format!(
-                "{} MB past the engine's index budget",
-                st.unbudgeted >> 20
-            )));
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if st.unbudgeted == 0 || !mem::caches_exhausted_and_pressed() {
+            return Ok(());
         }
-        Ok(())
+        // Only as many as it takes: one graph at a time, the pressure
+        // looked at again before the next goes.
+        let mut last = lock(&LAST);
+        if last.is_some_and(|t| t.elapsed() < SHED_GAP) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+        Err(paged_out(&format!(
+            "{} MB past the engine's index budget",
+            st.unbudgeted >> 20
+        )))
     }
 
     /// Gives back the graph and everything it holds (the index failed).
@@ -698,12 +701,20 @@ impl VecKind {
             if ondisk::due(g, self.def.tenant) {
                 // Past its size in memory, or a disk form whose changes
                 // reached a share of its file: the next generation, written
-                // on a thread of its own from a copy.
+                // on a thread of its own from a copy (its memory asked of
+                // the node first).
+                let Some(room) = self.copy_room(&mut st, g.charged_bytes() as u64, "disk form")
+                else {
+                    return;
+                };
                 let src = ondisk::source_of(g);
                 let (seq, metric) = (ondisk::next_seq(&dir), self.def.metric());
                 std::thread::Builder::new()
                     .name("sprig-vec-generation".into())
-                    .spawn(move || ondisk::build(&dir, seq, src, metric, threads))
+                    .spawn(move || {
+                        let _room = room;
+                        ondisk::build(&dir, seq, src, metric, threads)
+                    })
             } else {
                 let Store::Mem(m) = g else {
                     return;
@@ -711,12 +722,18 @@ impl VecKind {
                 if m.nodes() < COMPACT_MIN || m.dead() * 5 <= m.nodes() {
                     return;
                 }
+                // The live vectors' copy and the new graph: about twice the
+                // graph, asked of the node first.
+                let Some(room) = self.copy_room(&mut st, m.bytes() as u64 * 2, "rebuild") else {
+                    return;
+                };
                 let items: Vec<(Arc<[u8]>, Vec<f32>)> =
                     m.live().map(|(k, v)| (Arc::clone(k), v.to_vec())).collect();
                 let p = m.params();
                 std::thread::Builder::new()
                     .name("sprig-vec-rebuild".into())
                     .spawn(move || {
+                        let _room = room;
                         let mut g = Graph::new(p);
                         for part in items.chunks(65_536) {
                             let refs: Vec<(&[u8], &[f32])> = part
@@ -871,8 +888,14 @@ impl IndexStore for VecKind {
             return st.saved;
         }
         // A copy of the graph is written on a thread of its own: neither
-        // this worker nor the searches wait for the file.
-        // The disk form saves only its changes since its file.
+        // this worker nor the searches wait for the file. The copy asks the
+        // node for its memory first; refused, the save waits (the log keeps
+        // what a restart needs: the floor stays at the last file). The disk
+        // form saves only its changes since its file.
+        let bytes = self.read_graph().as_ref().map_or(0, Store::charged_bytes) as u64;
+        let Some(room) = self.copy_room(&mut st, bytes, "save") else {
+            return st.saved;
+        };
         let copy = match self.read_graph().as_ref() {
             Some(Store::Disk(d)) => Copy::Disk(d.state()),
             Some(Store::Mem(g)) => Copy::Mem(Some(g.snapshot())),
@@ -882,6 +905,8 @@ impl IndexStore for VecKind {
         let job = std::thread::Builder::new()
             .name("sprig-vec-save".into())
             .spawn(move || {
+                // The copy's room is held until the file is written.
+                let _room = room;
                 let meta = applied.to_le_bytes();
                 match copy {
                     Copy::Mem(Some(g)) => g.save(&file, &meta),
@@ -948,11 +973,18 @@ struct TableIdx {
     indexes: Vec<Arc<VecIndex>>,
 }
 
+/// Parked graph files by (tenant, object): their definitions and
+/// directories.
+type Parked = HashMap<(u64, u32), Vec<(VecDef, PathBuf)>>;
+
 /// The node's vector indexes.
 pub(crate) struct Manager {
     d: Arc<Dispatcher>,
     root: PathBuf,
     tables: Mutex<HashMap<(u64, u32), TableIdx>>,
+    /// Graph files kept while the node had no room to load them at start
+    /// (shed graphs): they seed their index once it has.
+    parked: Mutex<Parked>,
 }
 
 impl std::fmt::Debug for Manager {
@@ -1093,6 +1125,7 @@ impl Manager {
             // one of its own and removes what it can't read.
             root: d.engine().data_dir().join(ROOT),
             tables: Mutex::new(HashMap::new()),
+            parked: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1114,12 +1147,13 @@ impl Manager {
     }
 
     /// Registers the indexes on disk; returns per unit the entry they hold.
-    #[allow(clippy::too_many_lines)] // each index: open, check the log reaches it, register or seed
+    #[allow(clippy::too_many_lines)] // each index: open, check the log reaches it, register, seed or park
     fn reopen_all(self: &Arc<Self>) -> Vec<(UnitId, u64)> {
         let eng = self.d.engine().clone();
         let mut lows = Vec::new();
         let mut t = lock(&self.tables);
         let mut seeds: Vec<(VecDef, PathBuf, Store)> = Vec::new();
+        let mut parked: Vec<(VecDef, PathBuf)> = Vec::new();
         for (def, dir) in on_disk(&self.root) {
             let mut seed = None;
             let opened = (|| -> Result<Option<(Arc<VecKind>, u64)>> {
@@ -1128,6 +1162,11 @@ impl Manager {
                 let (g, saved) = if let Some(x) = ondisk::open(&dir).map_err(io_error)? {
                     x
                 } else {
+                    // The whole graph comes into memory: only with room for it.
+                    let len = std::fs::metadata(dir.join("graph.bin")).map_or(0, |m| m.len());
+                    if mem::node_known() && mem::node_pressed_by(len) {
+                        return Err(paged_out(&format!("its file holds {} MB", len >> 20)));
+                    }
                     let Ok((g, meta)) = Graph::load(&dir.join("graph.bin")) else {
                         return Ok(None);
                     };
@@ -1193,6 +1232,14 @@ impl Manager {
                         remove_dir(&dir);
                     }
                 }
+                Err(e) if is_paged_out(&e.message) => {
+                    // No room for it now: the file stays and seeds the index
+                    // once the node has room (a shed graph isn't lost by a
+                    // restart).
+                    tracing::info!(dir = %dir.display(), "vector index file kept: no room to load it now");
+                    let _ = eng.clear_log_floor(&def.floor_name());
+                    parked.push((def, dir));
+                }
                 Err(e) => {
                     tracing::warn!(dir = %dir.display(), error = %e, "vector index not reopened; it is built again when used");
                     let _ = eng.clear_log_floor(&def.floor_name());
@@ -1212,11 +1259,18 @@ impl Manager {
                         .indexes
                         .push(ix);
                 }
+                Err(e) if is_paged_out(&e.message) => {
+                    tracing::info!(dir = %dir.display(), "vector index file kept: no room to load it now");
+                    parked.push((def, dir));
+                }
                 Err(e) => {
                     tracing::info!(dir = %dir.display(), error = %e, "vector index file not reused; it is built again when used");
                     remove_dir(&dir);
                 }
             }
+        }
+        for (def, dir) in parked {
+            self.park(def.tenant, def.object, (def, dir));
         }
         // Floors no reopened index names (a directory that went, a
         // definition that didn't parse) would keep their units' logs.
@@ -1353,6 +1407,7 @@ impl Manager {
         }
         let mut used = vec![false; had.len()];
         let mut out = Vec::with_capacity(wants.len());
+        let mut failed: Option<SprigError> = None;
         for w in &wants {
             let Some(mut want) = want_def(tenant, object, def, &sp.layout, w) else {
                 continue;
@@ -1366,10 +1421,7 @@ impl Manager {
                         // its rows) at most once a minute; one paged out
                         // for memory once the node has room again.
                         Phase::Failed(m) => {
-                            !x.handle.retry_due()
-                                || (is_paged_out(&m)
-                                    && node_memory().is_some()
-                                    && !node_has_room(0))
+                            !x.handle.retry_due() || (is_paged_out(&m) && mem::node_pressed())
                         }
                         Phase::Stopped => false,
                     }
@@ -1379,30 +1431,72 @@ impl Manager {
                 out.push(Arc::clone(&had[i]));
                 continue;
             }
-            want.generation = had
-                .iter()
-                .filter(|x| x.def.column == want.column && x.def.metric == want.metric)
-                .map(|x| x.def.generation + 1)
-                .max()
-                .unwrap_or(0);
-            // A graph paged out for memory comes back from its file.
-            let seed = had
-                .iter()
-                .filter(|x| x.def.same(&want))
-                .filter(|x| matches!(x.handle.phase(), Phase::Failed(m) if is_paged_out(&m)))
-                .find_map(|x| match ondisk::open(&x.dir) {
-                    Ok(Some((g, _))) => Some(g),
-                    _ => Graph::load(&x.dir.join("graph.bin"))
-                        .ok()
-                        .map(|(g, _)| Store::Mem(Box::new(g))),
-                });
-            match seed {
+            want.generation = self.next_generation(&want, &had);
+            // A graph shed for memory comes back from its file, if the node
+            // has room for the file's whole graph.
+            let old = had.iter().enumerate().position(|(i, x)| {
+                !used[i]
+                    && x.def.same(&want)
+                    && matches!(x.handle.phase(), Phase::Failed(m) if is_paged_out(&m))
+            });
+            let parked = self.take_parked(tenant, object, &want);
+            let from = old
+                .map(|i| had[i].dir.clone())
+                .or_else(|| parked.as_ref().map(|(_, d)| d.clone()))
+                .filter(|d| d.join("graph.bin").exists() || ondisk::latest_base(d).is_some());
+            if let Some(d) = &from {
+                let len = std::fs::metadata(d.join("graph.bin")).map_or(0, |m| m.len());
+                if mem::node_known() && mem::node_pressed_by(len) {
+                    // Still no room: it stays shed (searches exact).
+                    if let Some(i) = old {
+                        used[i] = true;
+                        out.push(Arc::clone(&had[i]));
+                    }
+                    if let Some(p) = parked {
+                        self.park(tenant, object, p);
+                    }
+                    continue;
+                }
+            }
+            let seed = from.and_then(|d| match ondisk::open(&d) {
+                Ok(Some((g, _))) => Some(g),
+                _ => Graph::load(&d.join("graph.bin"))
+                    .ok()
+                    .map(|(g, _)| Store::Mem(Box::new(g))),
+            });
+            let made = match seed {
                 Some(g) => {
                     let dir = want.dir(&self.root);
-                    write_def(&dir, &want)?;
-                    out.push(self.seeded(want, dir, Some((*sp.layout).clone()), g)?);
+                    write_def(&dir, &want).and_then(|()| {
+                        self.seeded(want.clone(), dir, Some((*sp.layout).clone()), g)
+                    })
                 }
-                None => out.push(self.create(want, (*sp.layout).clone())?),
+                None => self.create(want.clone(), (*sp.layout).clone()),
+            };
+            match made {
+                Ok(ix) => {
+                    if let Some((_, d)) = parked {
+                        remove_dir(&d);
+                    }
+                    out.push(ix);
+                }
+                Err(e) => {
+                    // Nothing taken is lost: the old index (if any) stays
+                    // listed, a parked file stays parked, and the error
+                    // goes to the caller after the list is complete.
+                    if let Some(i) = old.or_else(|| {
+                        had.iter()
+                            .enumerate()
+                            .position(|(i, x)| !used[i] && x.def.same(&want))
+                    }) {
+                        used[i] = true;
+                        out.push(Arc::clone(&had[i]));
+                    }
+                    if let Some(p) = parked {
+                        self.park(tenant, object, p);
+                    }
+                    failed.get_or_insert(e);
+                }
             }
         }
         for (i, x) in had.iter().enumerate() {
@@ -1414,12 +1508,72 @@ impl Manager {
             tables.insert(
                 (tenant, object),
                 TableIdx {
-                    version: def.version,
+                    // A list still short of what the definition wants is
+                    // looked at again next time.
+                    version: if failed.is_some() { 0 } else { def.version },
                     indexes: out.clone(),
                 },
             );
         }
-        Ok(out)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    /// The next generation of `want`'s index: past every one this process
+    /// made, every one listed, and every directory on disk, so a number is
+    /// never used twice (a directory and floor name stay one index's).
+    fn next_generation(&self, want: &VecDef, had: &[Arc<VecIndex>]) -> u64 {
+        static MADE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+        let lineage = {
+            let n = want.floor_name();
+            n.rsplit_once('/').map_or(n.clone(), |(h, _)| h.to_owned())
+        };
+        let mut next = had
+            .iter()
+            .filter(|x| x.def.column == want.column && x.def.metric == want.metric)
+            .map(|x| x.def.generation + 1)
+            .max()
+            .unwrap_or(0);
+        let prefix = format!("c{}-{}-g", want.column, hex(&want.metric));
+        if let Ok(dirs) = std::fs::read_dir(
+            self.root
+                .join(format!("u{}", want.unit().0))
+                .join(format!("v{}", want.object)),
+        ) {
+            for d in dirs.flatten() {
+                if let Some(g) = d
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix(&prefix))
+                    .and_then(|g| g.parse::<u64>().ok())
+                {
+                    next = next.max(g + 1);
+                }
+            }
+        }
+        let mut made = lock(MADE.get_or_init(|| Mutex::new(HashMap::new())));
+        let m = made.entry(lineage).or_insert(0);
+        next = next.max(*m);
+        *m = next + 1;
+        next
+    }
+
+    /// A parked graph file of `want`'s index, taken off the list.
+    fn take_parked(&self, tenant: u64, object: u32, want: &VecDef) -> Option<(VecDef, PathBuf)> {
+        let mut p = lock(&self.parked);
+        let list = p.get_mut(&(tenant, object))?;
+        let at = list.iter().position(|(d, _)| d.same(want))?;
+        Some(list.remove(at))
+    }
+
+    /// Keeps a graph file for later (the node had no room for it).
+    fn park(&self, tenant: u64, object: u32, it: (VecDef, PathBuf)) {
+        lock(&self.parked)
+            .entry((tenant, object))
+            .or_default()
+            .push(it);
     }
 
     /// The node's own index on column `col` of `def` under `metric` (made
@@ -1544,12 +1698,14 @@ impl Manager {
             });
         }
         tables.retain(|_, t| !t.indexes.is_empty());
-        drop(tables);
+        // Dropped while the list is still held: a table synced meanwhile
+        // can't make an index the drop would then take (directory, floor).
         for ix in gone {
             tracing::info!(index = %ix.def.name, tenant = ix.def.tenant, "vector index dropped: this replica no longer leads its unit");
             since.remove(&ix.def.floor_name());
             self.drop_index(&ix);
         }
+        drop(tables);
     }
 
     /// Drops every index of `tenant`'s tables, with files and floors: the
@@ -1561,6 +1717,18 @@ impl Manager {
 
     /// Drops every index of tables of `tenant` that `keep` doesn't name.
     pub(crate) fn retain_tables(&self, tenant: u64, keep: &dyn Fn(u32) -> bool) {
+        {
+            let mut parked = lock(&self.parked);
+            parked.retain(|(t, o), files| {
+                let gone = *t == tenant && !keep(*o);
+                if gone {
+                    for (_, d) in files.iter() {
+                        remove_dir(d);
+                    }
+                }
+                !gone
+            });
+        }
         let mut tables = lock(&self.tables);
         let gone: Vec<(u64, u32)> = tables
             .keys()
@@ -1713,6 +1881,10 @@ impl VecIndex {
             let Some(found) = self.kind.search(q, want, ef.max(want)) else {
                 return Ok(None);
             };
+            // Shed or failed while it searched: its answer may be empty.
+            if self.handle.phase() != Phase::Ready {
+                return Ok(None);
+            }
             let full = found.len() >= want;
             let mut full_key = prefix.clone();
             for (key, _) in &found {
@@ -2004,6 +2176,7 @@ impl sprig_exec::VectorIndexes for StmtVectors {
 }
 
 pub(crate) mod docs;
+pub(crate) mod mem;
 mod ondisk;
 
 pub(crate) mod auto;

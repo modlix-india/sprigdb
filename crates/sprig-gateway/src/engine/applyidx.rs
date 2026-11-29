@@ -74,9 +74,83 @@ fn failures() -> MutexGuard<'static, HashMap<String, u32>> {
 fn lineage(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(head, _)| head)
 }
-/// Builds (an index's first read of its table's rows) running at once on
-/// the node; the others wait, their indexes `Building`.
-const BUILDS_AT_ONCE: usize = 2;
+/// A failed full-text index (no exact fallback: `MATCH` answers its
+/// error meanwhile) is built again sooner: this after its failure, then
+/// doubling to [`RETRY_MAX`].
+pub(crate) const RETRY_FAILED_FULLTEXT: Duration = Duration::from_secs(5);
+
+/// The kinds of index whose builds take slots of their own, so one kind
+/// never waits for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildKind {
+    FullText,
+    Other,
+}
+
+impl BuildKind {
+    fn of(name: &str) -> Self {
+        if name.starts_with("ai/ft/") {
+            Self::FullText
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// `apply_index.builds_fulltext`: full-text builds at once on the node.
+pub(crate) static BUILDS_FULLTEXT: sprig_settings::Setting<u64> = sprig_settings::Setting {
+    key: "apply_index.builds_fulltext",
+    default: 2,
+    scopes: sprig_settings::Scopes::PROCESS,
+    hard: sprig_settings::HardBounds::range(1, 64),
+    apply: sprig_settings::Apply::Live,
+    operator_only: true,
+    owner: 57,
+    doc: "Full-text index builds (a first read of a table's rows) one node runs at once; the others wait, their MATCH searches waiting too. Vector builds have their own slots",
+};
+sprig_settings::register!(BUILDS_FULLTEXT);
+
+/// `apply_index.builds_vector`: vector graph builds at once on the node.
+pub(crate) static BUILDS_VECTOR: sprig_settings::Setting<u64> = sprig_settings::Setting {
+    key: "apply_index.builds_vector",
+    default: 2,
+    scopes: sprig_settings::Scopes::PROCESS,
+    hard: sprig_settings::HardBounds::range(1, 64),
+    apply: sprig_settings::Apply::Live,
+    operator_only: true,
+    owner: 57,
+    doc: "Vector graph builds (a first read of a table's rows) one node runs at once; the others wait, their searches exact meanwhile. Full-text builds have their own slots",
+};
+sprig_settings::register!(BUILDS_VECTOR);
+
+/// The current caps of each kind's slots.
+static CAP_FULLTEXT: AtomicU64 = AtomicU64::new(2);
+static CAP_VECTOR: AtomicU64 = AtomicU64::new(2);
+
+/// Follows the `apply_index.*` settings (once per process).
+pub(crate) fn set_settings(live: &sprig_settings::LiveSettings) {
+    static FOLLOWING: OnceLock<()> = OnceLock::new();
+    if FOLLOWING.set(()).is_err() {
+        return;
+    }
+    let live = live.clone();
+    let spawned = std::thread::Builder::new()
+        .name("sprig-applyidx-cfg".into())
+        .spawn(move || {
+            let dc = live.stores().dc_id().clone();
+            loop {
+                let ctx = sprig_settings::SettingCtx::process(&dc);
+                CAP_FULLTEXT.store(live.get(&BUILDS_FULLTEXT, &ctx), Ordering::Relaxed);
+                CAP_VECTOR.store(live.get(&BUILDS_VECTOR, &ctx), Ordering::Relaxed);
+                BUILDS[0].1.notify_all();
+                BUILDS[1].1.notify_all();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "apply_index.* settings won't be followed: their defaults stay");
+    }
+}
 /// Rows a build reads per transaction.
 const BUILD_BATCH: usize = 1024;
 /// The age of every change that came through the log is above every
@@ -97,34 +171,41 @@ fn note_failed(delta: i64) {
     metrics::gauge!("sprig_apply_index_failed").set(n.max(0) as f64);
 }
 
-/// The node's build slots ([`BUILDS_AT_ONCE`]).
-static BUILDS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// The node's build slots, one set per kind (full text, then the rest).
+static BUILDS: [(Mutex<u64>, Condvar); 2] = [
+    (Mutex::new(0), Condvar::new()),
+    (Mutex::new(0), Condvar::new()),
+];
 
-/// One build slot, given back on drop.
-struct BuildSlot;
+/// One build slot of a kind, given back on drop.
+struct BuildSlot(usize);
 
 impl BuildSlot {
     fn take(h: &Handle) -> Option<Self> {
-        let mut n = lock(&BUILDS.0);
-        while *n >= BUILDS_AT_ONCE {
+        let (i, cap) = match BuildKind::of(&h.name) {
+            BuildKind::FullText => (0, &CAP_FULLTEXT),
+            BuildKind::Other => (1, &CAP_VECTOR),
+        };
+        let mut n = lock(&BUILDS[i].0);
+        while *n >= cap.load(Ordering::Relaxed).max(1) {
             if lock(&h.state).phase == Phase::Stopped {
                 return None;
             }
-            n = BUILDS
+            n = BUILDS[i]
                 .1
                 .wait_timeout(n, Duration::from_millis(500))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
         *n += 1;
-        Some(Self)
+        Some(Self(i))
     }
 }
 
 impl Drop for BuildSlot {
     fn drop(&mut self) {
-        *lock(&BUILDS.0) -= 1;
-        BUILDS.1.notify_all();
+        *lock(&BUILDS[self.0].0) -= 1;
+        BUILDS[self.0].1.notify_all();
     }
 }
 
@@ -260,11 +341,12 @@ impl Handle {
 
     /// Failed at least [`RETRY_FAILED`] ago: time to build it again.
     pub(crate) fn retry_due(&self) -> bool {
-        // Tests don't wait a minute.
-        let (first, max) = if cfg!(test) {
-            (Duration::from_millis(300), Duration::from_secs(3))
-        } else {
-            (RETRY_FAILED, RETRY_MAX)
+        // Tests don't wait a minute. Full text, whose searches have no
+        // exact fallback, tries again sooner.
+        let (first, max) = match (cfg!(test), BuildKind::of(&self.name)) {
+            (true, _) => (Duration::from_millis(300), Duration::from_secs(3)),
+            (false, BuildKind::FullText) => (RETRY_FAILED_FULLTEXT, RETRY_MAX),
+            (false, BuildKind::Other) => (RETRY_FAILED, RETRY_MAX),
         };
         let n = failures().get(lineage(&self.name)).copied().unwrap_or(1);
         let after = first
@@ -677,6 +759,7 @@ impl Dispatcher {
                 let mut st = lock(&h.state);
                 st.phase = Phase::Failed(format!("no worker thread: {e}"));
                 st.failed_at = Some(Instant::now());
+                note_failed(1);
             }
         }
         h
@@ -696,6 +779,11 @@ impl Dispatcher {
             let mut st = lock(&h.state);
             if matches!(st.phase, Phase::Failed(_)) {
                 note_failed(-1);
+            } else {
+                // Dropped while sound (its table or key went): its record of
+                // failures in a row goes too. A failed one being replaced
+                // keeps it, so its rebuilds back off.
+                failures().remove(lineage(&h.name));
             }
             st.phase = Phase::Stopped;
         }
@@ -846,7 +934,8 @@ impl Worker {
                 tracing::warn!(index = %self.h.name, error = %e, "apply-time index: a failed index's log floor wasn't cleared");
             }
         }
-        self.store.release();
+        // Failed first, then released: a search that checks the phase never
+        // finds a released (empty) index ready.
         let mut newly = false;
         self.set(|s| {
             newly = !matches!(s.phase, Phase::Failed(_) | Phase::Stopped);
@@ -855,11 +944,16 @@ impl Worker {
                 s.failed_at = Some(Instant::now());
             }
         });
+        self.store.release();
         if newly {
             note_failed(1);
-            *failures()
-                .entry(lineage(&self.h.name).to_owned())
-                .or_insert(0) += 1;
+            // A shed for memory isn't a failure of the index: it comes back
+            // when the node has room, without backing off.
+            if e.code() != Some(SprigCode::MemoryLimit) {
+                *failures()
+                    .entry(lineage(&self.h.name).to_owned())
+                    .or_insert(0) += 1;
+            }
         }
     }
 

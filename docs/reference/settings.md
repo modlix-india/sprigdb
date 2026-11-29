@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-720 settings in 61 groups.
+722 settings in 62 groups.
 
 ## `advisor`
 
@@ -126,6 +126,13 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `api.txn.idle_timeout_ms` | int | `10000` | dc, global | 100 to 3600000 | live | Idle time before a transaction handle expires |
 | `api.txn.max_lifetime_ms` | int | `60000` | dc, global | 100 to 86400000 | live | Longest life of a transaction handle |
 | `api.txn.max_open_per_tenant` | int | `256` | dc, global | 0 to 1000000 | live | Open transaction handles per tenant per gateway |
+
+## `apply_index`
+
+| Key | Type | Default | Scopes | Bounds | Applies | Description |
+|---|---|---|---|---|---|---|
+| `apply_index.builds_fulltext` | int | `2` | dc, global (operator only) | 1 to 64 | live | Full-text index builds (a first read of a table's rows) one node runs at once; the others wait, their MATCH searches waiting too. Vector builds have their own slots |
+| `apply_index.builds_vector` | int | `2` | dc, global (operator only) | 1 to 64 | live | Vector graph builds (a first read of a table's rows) one node runs at once; the others wait, their searches exact meanwhile. Full-text builds have their own slots |
 
 ## `approvals`
 

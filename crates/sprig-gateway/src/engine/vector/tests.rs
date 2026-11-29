@@ -217,6 +217,8 @@ fn check(m: &Arc<Manager>, def: &TableDef, sp: &Space, model: &Model, what: &str
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)] // one scenario: build, follow, filter, restart, damage, rebuild
 async fn builds_follows_recovers_and_rebuilds() {
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = TempDir::new();
     let def = def();
     let mut model = Model::new();
@@ -421,6 +423,12 @@ fn stored_vectors_decode_only_when_they_are_vectors() {
     assert_eq!(floats_of(&Datum::Bytes(bytes_of(&[f32::NAN]))), None);
 }
 
+/// The tests that press the node's memory, one at a time.
+fn pressure() -> &'static tokio::sync::Mutex<()> {
+    static P: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    P.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// An index whose rows can't be indexed: the framework's failure path.
 struct Failing;
 
@@ -448,6 +456,7 @@ fn trims_past(eng: &sprig_engine::Engine, unit: sprig_engine::UnitId, past: u64)
 #[allow(clippy::too_many_lines)] // two failures, each with its floor, trim, budget and retry
 async fn a_failed_index_holds_no_floor_or_memory_and_is_built_again() {
     const T2: u64 = 61_306_000_779;
+    let _one = pressure().lock().await;
     let dir = TempDir::new();
     let mut cfg = EngineConfig::new(&dir.0);
     cfg.store = StoreKind::Rocks;
@@ -502,6 +511,12 @@ async fn a_failed_index_holds_no_floor_or_memory_and_is_built_again() {
             .iter()
             .any(|(_, st)| st.starts_with("failed: paged out"))
     );
+    for _ in 0..100 {
+        if eng.budgets().index.used() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
         eng.budgets().index.used(),
         0,
@@ -538,6 +553,7 @@ async fn a_failed_index_holds_no_floor_or_memory_and_is_built_again() {
         .unwrap_or_else(|| panic!("no index"));
     assert_eq!(still.def.generation, ix.def.generation);
     PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
     let rebuilt = m
         .index_of(T2, &def, &sp, 2, Metric::Euclidean)
         .unwrap_or_else(|e| panic!("{e}"))
@@ -583,6 +599,9 @@ async fn until(
 #[allow(clippy::too_many_lines)] // one scenario: move to disk, follow, restart, merge
 async fn a_large_index_moves_to_disk_follows_restarts_and_merges() {
     const T2: u64 = TENANT + 1;
+    // The move's copy asks the node for room: room, whatever the host has.
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
     ondisk::TEST_LIMITS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -836,4 +855,165 @@ async fn the_disk_form_keeps_recall_through_generations_and_churn() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|x| x.0 != T3);
+}
+
+/// An index whose every row takes a while: a build that holds its slot.
+struct Slow;
+
+impl IndexStore for Slow {
+    fn upsert(&self, _key: &[u8], _row: &Bytes, _seq: u64) -> sprig_common::Result<()> {
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    }
+    fn delete(&self, _key: &[u8]) -> sprig_common::Result<()> {
+        Ok(())
+    }
+    fn clear(&self) -> sprig_common::Result<()> {
+        Ok(())
+    }
+    fn commit(&self, _applied: u64) -> sprig_common::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_text_builds_have_slots_of_their_own() {
+    const T3: u64 = 61_306_000_780;
+    let dir = TempDir::new();
+    let eng = open(&dir.0);
+    let def = def();
+    let sp = Space::plain(T3, 41, Vec::new(), false, &def);
+    let unit = sprig_engine::Engine::unit_of_tenant(T3);
+    let rows: Vec<(i64, i64, Option<Vec<f32>>)> = (0..200)
+        .map(|id| (id, id % 10, Some(vec_of(id, 0))))
+        .collect();
+    put(&eng, &def, &sp, &rows).await;
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    let prefix = keys::rows_prefix(T3, 41, 0);
+    // Three slow vector builds: two hold the vector slots (about 4 s
+    // each), the third waits.
+    let vecs: Vec<_> = (0..3)
+        .map(|i| {
+            m.d.register(
+                format!("ai/vec/test/slow/{i}"),
+                unit,
+                prefix.clone(),
+                Arc::new(Slow) as Arc<dyn IndexStore>,
+                None,
+            )
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    // A full-text build meanwhile: its own slots, done at once.
+    let ft = m.d.register(
+        "ai/ft/test/quick/0".into(),
+        unit,
+        keys::rows_prefix(T3, 99, 0),
+        Arc::new(Failing) as Arc<dyn IndexStore>,
+        None,
+    );
+    let t = std::time::Instant::now();
+    let _ = ft.wait_built(Duration::from_secs(10));
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "full text waited for vector builds"
+    );
+    assert!(
+        vecs.iter().filter(|h| h.phase() == Phase::Building).count() >= 1,
+        "a third vector build should still wait"
+    );
+    for h in &vecs {
+        m.d.drop_index(h);
+    }
+    m.d.drop_index(&ft);
+    m.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shed_graph_comes_back_from_its_file() {
+    const T4: u64 = 61_306_000_781;
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = TempDir::new();
+    let mut cfg = EngineConfig::new(&dir.0);
+    cfg.store = StoreKind::Rocks;
+    cfg.checkpoint_interval = Duration::ZERO;
+    cfg.budget.engine_mb = 20;
+    let eng = sprig_engine::Engine::open(cfg).unwrap_or_else(|e| panic!("{e}"));
+    let def = def();
+    let sp = Space::plain(T4, 41, Vec::new(), false, &def);
+    let rows: Vec<(i64, i64, Option<Vec<f32>>)> = (0..8_000)
+        .map(|id| (id, id % 10, Some(vec_of(id, 0))))
+        .collect();
+    put(&eng, &def, &sp, &rows).await;
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    // Built past the engine's 2 MB index budget, into the node's memory.
+    let ix = m
+        .ensure_column(T4, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    ix.handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let file = ix.dir.join("graph.bin");
+    for _ in 0..200 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(file.exists(), "the build's save");
+    // The node runs short: at its next commit the graph is shed; its file
+    // stays.
+    PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..100 {
+        // A change, so the graph commits (one graph sheds every few
+        // seconds at most).
+        put(&eng, &def, &sp, &[(8_000, 1, Some(vec_of(8_000, 0)))]).await;
+        if matches!(ix.phase(), Phase::Failed(_)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        matches!(ix.phase(), Phase::Failed(m) if is_paged_out(&m)),
+        "{:?}",
+        ix.phase()
+    );
+    assert!(file.exists(), "a shed graph keeps its file");
+    // Rows change while it is away.
+    del(&eng, &def, &sp, &[1, 2, 3]).await;
+    put(&eng, &def, &sp, &[(8_001, 1, Some(vec_of(8_001, 0)))]).await;
+    // Room again: it comes back from the file, brought up to date by a
+    // fresh read of the rows.
+    PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let back = m
+        .index_of(T4, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    assert!(
+        back.def.generation > ix.def.generation,
+        "a new generation, never a reused one"
+    );
+    back.handle
+        .wait_built(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(back.sizes().0, 8_000 + 2 - 3);
+    let got = m
+        .nearest(
+            T4,
+            &def,
+            &sp,
+            2,
+            Metric::Euclidean,
+            &vec_of(8_001, 0),
+            1,
+            64,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("not ready"));
+    assert!(matches!(got.hits[0].row.first(), Some(Datum::Int(8_001))));
+    m.shutdown();
 }

@@ -31,7 +31,12 @@ use sprig_vector::store::{self, Store};
 use sprig_vector::vamana;
 
 /// Vectors past which an in-memory graph moves to the disk form.
-pub(crate) const DISK_AT: usize = 100_000;
+///
+/// Off (`usize::MAX`) until ai-review18's H1 is fixed: `Store::clear`
+/// leaves a generation's files, so TRUNCATE or a snapshot install followed
+/// by a restart brings the old generation back. The designed value is
+/// 100_000; `SPRIG_VECTOR_DISK_AT` still sets it for live tests.
+pub(crate) const DISK_AT: usize = usize::MAX;
 /// The fewest changes a merge waits for.
 pub(crate) const MERGE_MIN: usize = 10_000;
 /// The changes reach a quarter of the file's nodes before a merge.
