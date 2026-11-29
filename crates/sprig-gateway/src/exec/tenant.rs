@@ -1025,6 +1025,41 @@ impl PassSession {
             };
         }
 
+        // SHOW SPRIG VECTOR INDEXES.
+        if let Some(parsed) = crate::autovector::sql::parse(text) {
+            let stmt = match parsed {
+                Ok(s) => s,
+                Err(e) => return self.fail(out, &e).await,
+            };
+            let current = self.current_logical();
+            let Some(ts) = self.tenant.as_deref_mut() else {
+                return Err(SprigError::internal("no tenant"));
+            };
+            let cat = match ts.refresh().await {
+                Ok(c) => c,
+                Err(e) => return self.fail(out, &e).await,
+            };
+            let r = Box::pin(crate::autovector::sql::execute(
+                ts,
+                &cat,
+                current.as_deref(),
+                &stmt,
+                charset,
+            ))
+            .await;
+            let s = status(self.status());
+            return match r {
+                Ok(ans) => {
+                    send_local(out, &ans, format, s).await?;
+                    Ok(Step {
+                        errored: false,
+                        status: Some(s),
+                    })
+                }
+                Err(e) => self.fail(out, &e).await,
+            };
+        }
+
         // Row-level security statements.
         if let Some(step) = Box::pin(self.tenant_policy(cx, text, more, format, out)).await? {
             return Ok(step);

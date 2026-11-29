@@ -246,8 +246,27 @@ pub(crate) fn feed(svc: &crate::tenant::TenantServices) -> Result<FeedParts> {
     Ok(F.get_or_init(|| parts).clone())
 }
 
-/// Checks `req` in a fresh session of `caller` (`exec::rls_images`).
+/// How long [`check`] goes on asking while a table's definition change is
+/// still reaching the subscriber's catalog (1412).
+const CHECK_DEFINITION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Checks `req` in a fresh session of `caller` (`exec::rls_images`). Right
+/// after a definition change the session's catalog may still have the old
+/// definition, which the engine refuses (1412): asked again, briefly,
+/// instead of ending the stream.
 async fn check(core: &Core, caller: &Caller, req: &ImagesRequest) -> Result<Vec<Vec<bool>>> {
+    let until = tokio::time::Instant::now() + CHECK_DEFINITION_WAIT;
+    loop {
+        match check_once(core, caller, req).await {
+            Err(e) if e.protocol().mysql_errno == 1412 && tokio::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+async fn check_once(core: &Core, caller: &Caller, req: &ImagesRequest) -> Result<Vec<Vec<bool>>> {
     let (tx, rx) = mpsc::channel(4);
     let engine = Arc::clone(&core.engine);
     let call = SqlCall {

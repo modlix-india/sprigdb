@@ -1706,8 +1706,16 @@ pub(crate) fn no_vector_partitions(def: &Def) -> Result<(), Fail> {
 }
 
 /// A `VECTOR` key's column, as MariaDB 11.8 takes it: a `VECTOR(n)`
-/// column (1210), `NOT NULL` (1252).
+/// column (1210), `NOT NULL` (1252). An embedded column (its hidden
+/// source column beside it, which only the gateway's own statements can
+/// add) is `NULL` until its vector is made and is taken all the same: the
+/// graph leaves its `NULL` rows out.
 fn vector_key(k: &Key, cols: &[Col]) -> Result<(), Fail> {
+    let embedded = |name: &str| {
+        let src = sprig_sql::embedcol::src_column(name, None);
+        cols.iter()
+            .any(|c| c.generated.is_some() && c.name.eq_ignore_ascii_case(&src))
+    };
     for part in &k.parts {
         let Some(c) = cols.iter().find(|c| c.name.eq_ignore_ascii_case(&part.col)) else {
             return Err(err(
@@ -1719,7 +1727,7 @@ fn vector_key(k: &Key, cols: &[Col]) -> Result<(), Fail> {
         if c.ty.vector_dims().is_none() {
             return Err(err(1210, "HY000", "Incorrect arguments to VECTOR INDEX"));
         }
-        if !c.not_null {
+        if !c.not_null && !embedded(&c.name) {
             return Err(err(
                 1252,
                 "42000",

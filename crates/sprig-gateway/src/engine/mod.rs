@@ -576,6 +576,16 @@ impl Engine {
         Ok(Some(counts))
     }
 
+    /// Whether a definition change holds one of `tenant`'s tables in this
+    /// process now (its statement still runs).
+    pub(crate) fn ddl_holds(&self, tenant: u64) -> bool {
+        self.tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|((t, _), m)| *t == tenant && m.try_lock().is_err())
+    }
+
     /// The lock of table `object` of `tenant`.
     fn table_lock(&self, tenant: u64, object: u32) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(

@@ -266,6 +266,13 @@ async fn added_columns_replicate_through_a_leader_change_and_restarts() {
             "the copying ALTER again took {:?} (the old job resolved)",
             t0.elapsed()
         );
+        // The dead node's job is resolved by the waiting statement once the
+        // node's process key is gone and the job is old enough.
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the dead leader's job held the table for {:?}",
+            t0.elapsed()
+        );
     }
     // Rows written after: the new columns stored.
     let mut c = conn(&gw[&b].0, Some("alter_inst")).await;

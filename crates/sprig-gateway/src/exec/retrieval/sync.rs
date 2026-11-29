@@ -796,7 +796,13 @@ impl Job {
         if now.progress.get("table") == Some(&json!(true)) {
             return Ok(());
         }
-        let ddl = rx::create_engine_table_sql(db, ix.id, &ix.key_columns, &ix.filters);
+        let ddl = rx::create_engine_table_sql(
+            db,
+            ix.id,
+            &ix.key_columns,
+            &ix.filters,
+            ix.model.dimensions,
+        );
         sql.exec(&ddl)
             .await
             .map_err(|e| sql_failed("making the chunk table", &e))?;

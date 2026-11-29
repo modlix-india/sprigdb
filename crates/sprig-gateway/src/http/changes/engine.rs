@@ -845,7 +845,29 @@ impl Stream {
                 if r.change.cts < self.from_cts {
                     return Ok(None);
                 }
-                let Some(e) = table_changes::event(self.eng, s.tenant.0, &w, &r).await? else {
+                // After a definition change of the table the stream's copy of
+                // its definition is older than the table's (1412): the
+                // tables are read again (the catalog may take a moment to
+                // have the change) and the row decoded with the new one,
+                // which reads rows of either.
+                let mut w = w;
+                let mut tries = 0;
+                let found = loop {
+                    match table_changes::event(self.eng, s.tenant.0, &w, &r).await {
+                        Err(e) if e.protocol().mysql_errno == 1412 && tries < 100 => {
+                            tries += 1;
+                            if tries > 1 {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                            self.refresh(s).await?;
+                            if let Some((nw, _)) = s.tables.known.get(&object) {
+                                w = nw.clone();
+                            }
+                        }
+                        other => break other?,
+                    }
+                };
+                let Some(e) = found else {
                     return Ok(None);
                 };
                 if kind != Kind::Plain {
@@ -876,6 +898,11 @@ impl Stream {
             // subscriber's.
             _ if kind == Kind::Copy || !s.own => return Ok(None),
             Item::Ddl { ddl, change, .. } => {
+                // A change of hidden columns alone (an embedded column's new
+                // generation) isn't the subscriber's to see.
+                let Some(ddl) = visible_ddl(&ddl) else {
+                    return Ok(None);
+                };
                 let op = if first_word(&ddl).eq_ignore_ascii_case("truncate") {
                     "truncate"
                 } else {
@@ -1399,8 +1426,182 @@ fn feed_event(
     })
 }
 
+/// The prefix of the engine's hidden columns (an embedded column's source,
+/// hash and shadow columns): never shown to a subscriber.
+const HIDDEN_PREFIX: &str = "_sprig_";
+
+/// Whether `text` names a hidden column: `_sprig_` at the start of an
+/// identifier.
+fn names_hidden(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.match_indices(HIDDEN_PREFIX).any(|(at, _)| {
+        at == 0 || {
+            let c = low.as_bytes()[at - 1];
+            !c.is_ascii_alphanumeric() && c != b'_'
+        }
+    })
+}
+
+/// `text` split at its commas outside quotes, backticks and parentheses.
+fn split_top(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None::<u8>, 0usize);
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) if c == b'\\' && q != b'`' => i += 1,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' | b'`' => quote = Some(c),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(&text[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    out.push(&text[start..]);
+    out
+}
+
+/// `spec` without the engine's own column comment (`COMMENT 'sprig:...'`).
+fn without_sprig_comment(spec: &str) -> String {
+    let low = spec.to_ascii_lowercase();
+    let Some(at) = low.find("comment 'sprig:") else {
+        return spec.to_owned();
+    };
+    // The comment's closing quote (`''` and `\'` inside are part of it).
+    let b = spec.as_bytes();
+    let mut i = at + "comment '".len();
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'\'' if b.get(i + 1) == Some(&b'\'') => i += 1,
+            b'\'' => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let end = (i + 1).min(spec.len());
+    format!("{}{}", spec[..at].trim_end(), &spec[end..])
+        .trim_end()
+        .to_owned()
+}
+
+/// A definition change as a subscriber sees it: the statement without its
+/// parts on the engine's hidden columns (`_sprig_...`) or their comments;
+/// `None` when nothing else is left (the change touched hidden columns
+/// only).
+fn visible_ddl(ddl: &str) -> Option<String> {
+    if !names_hidden(ddl) && !ddl.to_ascii_lowercase().contains("comment 'sprig:") {
+        return Some(ddl.to_owned());
+    }
+    let words: Vec<&str> = ddl.split_whitespace().take(2).collect();
+    let alter = words.len() == 2
+        && words[0].eq_ignore_ascii_case("alter")
+        && words[1].eq_ignore_ascii_case("table");
+    if alter {
+        // `ALTER TABLE <name> <spec>, <spec>, ...`
+        let after_table = ddl.to_ascii_lowercase().find("table")? + "table".len();
+        let rest = &ddl[after_table..];
+        let rb = rest.as_bytes();
+        let name_start = rest.len() - rest.trim_start().len();
+        let mut name_end = name_start;
+        let mut in_tick = false;
+        while name_end < rb.len() {
+            let c = rb[name_end];
+            if c == b'`' {
+                in_tick = !in_tick;
+            } else if !in_tick && c.is_ascii_whitespace() {
+                break;
+            }
+            name_end += 1;
+        }
+        let head = &ddl[..after_table + name_end];
+        let kept: Vec<String> = split_top(&rest[name_end..])
+            .into_iter()
+            .filter(|spec| !names_hidden(spec))
+            .map(|spec| without_sprig_comment(spec.trim()))
+            .filter(|spec| !spec.is_empty())
+            .collect();
+        let only_options = kept.iter().all(|spec| {
+            let w = spec
+                .split(['=', ' '])
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            w == "ALGORITHM" || w == "LOCK"
+        });
+        if only_options {
+            return None;
+        }
+        return Some(format!("{head} {}", kept.join(", ")));
+    }
+    // `CREATE TABLE <name> (<item>, ...) <options>`: the hidden columns'
+    // items go.
+    let (Some(open), Some(close)) = (ddl.find('('), ddl.rfind(')')) else {
+        return Some(ddl.to_owned());
+    };
+    if close <= open {
+        return Some(ddl.to_owned());
+    }
+    let kept: Vec<String> = split_top(&ddl[open + 1..close])
+        .into_iter()
+        .filter(|item| !names_hidden(item))
+        .map(|item| without_sprig_comment(item.trim()))
+        .collect();
+    Some(format!(
+        "{}({}){}",
+        &ddl[..open],
+        kept.join(", "),
+        &ddl[close + 1..]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn definition_changes_leave_the_hidden_columns_out() {
+        let emb = r#"ALTER TABLE doc ADD COLUMN `emb` VARBINARY(1536) NULL, ADD COLUMN `_sprig_emb_emb_src` MEDIUMTEXT GENERATED ALWAYS AS (body) VIRTUAL INVISIBLE COMMENT 'sprig:embedding {"model":"m, n"}', ADD COLUMN `_sprig_emb_emb_hash` BINARY(16) NULL DEFAULT NULL INVISIBLE"#;
+        assert_eq!(
+            super::visible_ddl(emb).as_deref(),
+            Some("ALTER TABLE doc ADD COLUMN `emb` VARBINARY(1536) NULL")
+        );
+        // A new generation's shadow columns and their cutover: nothing left.
+        assert_eq!(
+            super::visible_ddl(
+                "ALTER TABLE doc ADD `_sprig_emb_emb_g2` VARBINARY(1536) INVISIBLE, ADD `_sprig_emb_emb_g2_hash` BINARY(16) INVISIBLE, ALGORITHM=INSTANT"
+            ),
+            None
+        );
+        assert_eq!(
+            super::visible_ddl("ALTER TABLE `d`.`doc` DROP COLUMN _sprig_emb_emb_hash"),
+            None
+        );
+        // Anything else as it was.
+        let plain =
+            "ALTER TABLE bench.feed ADD COLUMN w INT DEFAULT 7 COMMENT 'a note, with ''quotes'''";
+        assert_eq!(super::visible_ddl(plain).as_deref(), Some(plain));
+        assert_eq!(
+            super::visible_ddl("ALTER TABLE t ADD COLUMN my_sprig_x INT").as_deref(),
+            Some("ALTER TABLE t ADD COLUMN my_sprig_x INT")
+        );
+        assert_eq!(
+            super::visible_ddl(
+                "CREATE TABLE t (id INT PRIMARY KEY, `emb` VARBINARY(8), `_sprig_emb_emb_hash` BINARY(16) INVISIBLE) ENGINE=InnoDB"
+            )
+            .as_deref(),
+            Some("CREATE TABLE t (id INT PRIMARY KEY, `emb` VARBINARY(8)) ENGINE=InnoDB")
+        );
+    }
+
     use super::*;
 
     #[test]

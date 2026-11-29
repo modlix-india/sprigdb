@@ -78,6 +78,35 @@ pub struct Load {
     /// Process CPU in percent, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_pct: Option<u32>,
+    /// The vector graphs this node holds, for placement (`None`: none, or
+    /// the engine isn't running here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorLoad>,
+}
+
+/// The vector indexes a node holds, per engine unit, and the index memory
+/// free on the node: what placement weighs (estimates from
+/// `sprig_vector::memory`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorLoad {
+    /// Per unit.
+    pub units: BTreeMap<u64, UnitVectors>,
+    /// The apply-time index memory free now.
+    pub index_free_bytes: u64,
+}
+
+/// One unit's vector indexes on a node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitVectors {
+    /// Bytes held in memory now.
+    pub held: u64,
+    /// Bytes on disk (estimated).
+    pub disk: u64,
+    /// As disk graphs: the memory they need at least (compressed vectors,
+    /// entry points).
+    pub resident_min: u64,
+    /// As disk graphs: the cache (hot blocks) they could use at most.
+    pub cache: u64,
 }
 
 /// `/sprig/dc/<dc_id>/gateways/<gateway_id>`.

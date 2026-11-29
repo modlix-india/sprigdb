@@ -24,6 +24,27 @@ use crate::redis::SqlSession;
 
 /// `geo.max_vertices`.
 const MAX_VERTICES: usize = 100_000;
+/// Items one `Upsert` writes, or ids one `Delete` removes: MongoDB's
+/// `limit` cap, as for `k` and `numCandidates`. A larger batch is sent as
+/// several calls (each runs its own statements; nothing spans calls).
+pub const MAX_ITEMS: usize = 10_000;
+
+/// 39738 for a list over [`MAX_ITEMS`].
+fn check_items(what: &str, n: usize) -> Result<()> {
+    if n > MAX_ITEMS {
+        return Err(SprigError::new(
+            SprigCode::VectorLimitInvalid,
+            format!("{what} takes at most {MAX_ITEMS} per call, not {n}: send several calls"),
+        ));
+    }
+    Ok(())
+}
+
+fn list<'a>(body: &'a Value, key: &str) -> &'a [Value] {
+    body.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
 
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
@@ -389,14 +410,11 @@ pub async fn call(
             Ok(json!({"dropped": true}))
         }
         "Vectors.Upsert" => {
+            let given = list(body, "items");
+            check_items("Upsert", given.len())?;
             let def = index::describe(&mut sql, &database, &name).await?;
-            let mut list = Vec::new();
-            for it in body
-                .get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            let mut list = Vec::with_capacity(given.len());
+            for it in given {
                 let metadata = match it.get("metadata") {
                     Some(Value::String(t)) if !t.is_empty() => Some(
                         serde_json::from_str::<Value>(t)
@@ -417,12 +435,11 @@ pub async fn call(
             Ok(json!({"upserted": n.to_string()}))
         }
         "Vectors.Delete" => {
+            let given = list(body, "ids");
+            check_items("Delete", given.len())?;
             let def = index::describe(&mut sql, &database, &name).await?;
-            let ids: Vec<Vec<u8>> = body
-                .get("ids")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+            let ids: Vec<Vec<u8>> = given
+                .iter()
                 .map(|x| b64(x.as_str().unwrap_or("")))
                 .collect::<Result<_>>()?;
             let n = items::delete(&mut sql, &def, &ids).await?;

@@ -19,6 +19,9 @@
 //! - [`brute`]: exact distances in Rust, the reference of the tests and of
 //!   recall validation.
 //! - [`hnsw`]: the HNSW graph the engine keeps per unit and vector index.
+//! - [`memory`]: what a graph holds, estimated before it exists (placement,
+//!   the index budget).
+//! - [`recall`]: a graph's recall for one query against an exact scan.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -32,7 +35,9 @@ pub mod brute;
 pub mod hnsw;
 pub mod index;
 pub mod items;
+pub mod memory;
 pub mod plan;
+pub mod recall;
 pub mod search;
 
 pub use index::{AnnMode, AnnState, IndexDef, Metric, Similarity};

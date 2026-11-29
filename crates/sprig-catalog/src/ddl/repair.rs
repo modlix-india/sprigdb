@@ -245,8 +245,18 @@ where
         for s in job_schemas(tenant, intent, snap) {
             // Its statement still runs (a killed ALTER rolling back): looked
             // at again later.
-            if exec.busy(&s).await.unwrap_or(true) {
-                return None;
+            match exec.busy(&s).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::debug!(%tenant, job = %intent.job, schema = %s, by,
+                        "an abandoned DDL job's schema is busy; looked at again later");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::info!(%tenant, job = %intent.job, schema = %s, by, error = %e,
+                        "an abandoned DDL job's schema can't be checked; looked at again later");
+                    return None;
+                }
             }
         }
         let mine = intent.owner.as_deref() == Some(self.owner.id.as_str());

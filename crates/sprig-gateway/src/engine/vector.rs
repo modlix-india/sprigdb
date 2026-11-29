@@ -1586,6 +1586,15 @@ impl VecIndex {
         {
             return Ok(None);
         }
+        // One search in `vector.recall_sample_rate` is re-run exactly later.
+        crate::autovector::recall::offer(
+            self.def.tenant,
+            self.def.object,
+            &self.def.name,
+            q,
+            k,
+            ef,
+        );
         match self.handle.sync(d, d.target(self.def.unit()), FRESH_WAIT) {
             Ok(()) => {}
             // Still behind the latest commit (a burst of writes): this
@@ -1858,6 +1867,13 @@ impl sprig_exec::VectorIndexes for StmtVectors {
                 return Ok(None);
             }
         };
+        // An automatic graph is read only once accepted, walking as wide
+        // as its record says.
+        let Some(ef) =
+            crate::autovector::gate::admit(t.tenant, t.sp.object, ix.name(), ef, q, want)
+        else {
+            return Ok(None);
+        };
         let found = match ix.nearest(&self.m.d, q, want, ef, None) {
             Ok(Some(f)) => f,
             Ok(None) => return Ok(None),
@@ -1886,5 +1902,6 @@ impl sprig_exec::VectorIndexes for StmtVectors {
 
 pub(crate) mod docs;
 
+pub(crate) mod auto;
 #[cfg(test)]
 mod tests;

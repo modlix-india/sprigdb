@@ -832,8 +832,19 @@ async fn hardening_on(addr: &str, db: &str, ck: &mut Checks, tag: &str) {
         r.is_ok() && left == 0,
         || format!("{r:?} {left} wrong"),
     );
+    // The column is VECTOR(384): bytes of another length are refused.
+    let short = fails(&mut c, "UPDATE trg_copy SET emb = X'0000803F' WHERE id = 2").await;
+    ck.ok(
+        &format!("{tag}: the vector column refuses bytes of another length"),
+        short == 1292,
+        || format!("{short}"),
+    );
     // A user's write to the vector is replaced by the model's.
-    must(&mut c, "UPDATE trg_copy SET emb = X'0000803F' WHERE id = 2").await;
+    must(
+        &mut c,
+        "UPDATE trg_copy SET emb = VEC_FROMTEXT(CONCAT('[', REPEAT('0.5,', 383), '0.5]')) WHERE id = 2",
+    )
+    .await;
     let until = Instant::now() + Duration::from_secs(30);
     let mut ok = false;
     while Instant::now() < until {

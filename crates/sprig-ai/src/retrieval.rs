@@ -254,17 +254,20 @@ pub fn create_table_sql(
 }
 
 /// `CREATE TABLE IF NOT EXISTS` of index `id`'s chunk table on an engine
-/// database `db`: as [`create_table_sql`]'s, but the embedding is a
-/// `LONGBLOB` of little-endian `f32` values ([`vector_bytes`]; the engine
-/// has no `VECTOR` type or vector index yet, so searches scan it), and
-/// there is no routing hash (engine databases have no shards). The
-/// `FULLTEXT` key is the engine's own, kept as rows commit.
+/// database `db`: as [`create_table_sql`]'s, with the embedding a
+/// `VECTOR(dims)` column (`dims` the model's; little-endian `f32` values,
+/// [`vector_bytes`]) and no declared vector index (the node makes its own
+/// graph on the column at the first search), and no routing hash (engine
+/// databases have no shards). The `FULLTEXT` key is the engine's own,
+/// kept as rows commit. Chunk tables made before the `VECTOR` type existed
+/// hold the same bytes in a `LONGBLOB`, which the search reads alike.
 #[must_use]
 pub fn create_engine_table_sql(
     db: &str,
     id: u64,
     keys: &[KeyColumn],
     filters: &[FilterColumn],
+    dims: u32,
 ) -> String {
     let mut cols: Vec<String> = keys
         .iter()
@@ -289,7 +292,7 @@ pub fn create_engine_table_sql(
         ));
     }
     cols.push("`src_hash` BINARY(16) NOT NULL".to_owned());
-    cols.push("`embedding` LONGBLOB NOT NULL".to_owned());
+    cols.push(format!("`embedding` VECTOR({dims}) NOT NULL"));
     let mut pk: Vec<String> = keys.iter().map(|k| quote(&key_column(&k.name))).collect();
     pk.push("`chunk_no`".to_owned());
     cols.push(format!("PRIMARY KEY ({})", pk.join(", ")));
@@ -634,14 +637,14 @@ mod tests {
             name: "lang".into(),
             column_type: "varchar(8)".into(),
         }];
-        let sql = create_engine_table_sql("shop", 4, &kc, &filters);
+        let sql = create_engine_table_sql("shop", 4, &kc, &filters, 384);
         assert!(sql.starts_with("CREATE TABLE IF NOT EXISTS `shop`.`__sprig_rx_4` ("));
         assert!(sql.contains("`k_n` int(11) NOT NULL"), "{sql}");
         assert!(sql.contains("`f_lang` varchar(8) NULL"));
-        assert!(sql.contains("`embedding` LONGBLOB NOT NULL"));
+        assert!(sql.contains("`embedding` VECTOR(384) NOT NULL"), "{sql}");
         assert!(sql.contains("PRIMARY KEY (`k_org`, `k_id`, `k_n`, `chunk_no`)"));
         assert!(sql.contains("FULLTEXT KEY `ft` (`text`, `title`)"));
-        assert!(!sql.contains("VECTOR") && !sql.contains("_sprig_rk"));
+        assert!(!sql.contains("VECTOR KEY") && !sql.contains("_sprig_rk"));
         let vals = [0.5f32, -1.25, 3.0];
         let bytes = vector_bytes(&vals);
         assert_eq!(bytes.len(), 12);

@@ -65,6 +65,7 @@
 
 pub mod amqp;
 pub(crate) mod autoindex;
+pub(crate) mod autovector;
 pub mod backend;
 pub mod backup;
 // The Bolt listener on 7687.
@@ -415,6 +416,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
                 None => Arc::new(sprig_workload::keyring::NoKeys),
             };
         let _loop = autoindex::spawn(Arc::clone(t), keyring, stop.clone());
+        // Automatic vector graphs and recall validation, beside it.
+        let _vectors = autovector::spawn(Arc::clone(t), stop.clone());
     }
     // Every front end's requests pass the workload hook into the one
     // executor.
@@ -899,6 +902,7 @@ async fn report_load(
             connections: rows.len() as u64,
             active: active as u64,
             cpu_pct: None,
+            vectors: autovector::load(),
         });
         let ports = listener_ports(&listeners, peer).await;
         if ports != registrar.record().listeners {

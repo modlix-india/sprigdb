@@ -272,3 +272,141 @@ mod tests {
         assert!(m("/*M! x*/").runs_on(ma, 110_803));
     }
 }
+
+/// The statement as the session read it, spelled so that a parser that
+/// runs every `/*! ... */` body and always takes `\` as an escape (the
+/// engine's, sqlparser) reads exactly that: each executable comment the
+/// session skips becomes spaces, the markers of each one it runs become
+/// spaces (their bodies are plain text: the names in them were checked),
+/// and under `ANSI_QUOTES` a `"x"` identifier becomes `` `x` ``. Strings
+/// are left as written: under `NO_BACKSLASH_ESCAPES` a string without a
+/// backslash reads the same either way, and one with a backslash is
+/// refused ([`EngineTextError::Backslash`]); the engine's readers of the
+/// text all honour the session's backslash rule otherwise.
+///
+/// # Errors
+/// [`EngineTextError::Unterminated`] for a statement with an unterminated
+/// token, which no reading agrees on; [`EngineTextError::Backslash`] for a
+/// backslash in a string under `NO_BACKSLASH_ESCAPES`.
+pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, EngineTextError> {
+    let tokens = super::lex(src, opts).map_err(|_| EngineTextError::Unterminated)?;
+    // An unterminated token anywhere is the servers' syntax error, before
+    // any backslash a string ahead of it holds.
+    if tokens.iter().any(|t| t.kind == TokenKind::Unterminated) {
+        return Err(EngineTextError::Unterminated);
+    }
+    let mut out = Vec::with_capacity(src.len() + 8);
+    for t in &tokens {
+        let b = t.bytes(src);
+        match t.kind {
+            TokenKind::InactiveExec | TokenKind::ExecOpen | TokenKind::ExecClose => {
+                out.extend(std::iter::repeat_n(b' ', b.len()));
+            }
+            TokenKind::String | TokenKind::NationalString
+                if opts.no_backslash_escapes && b.contains(&b'\\') =>
+            {
+                return Err(EngineTextError::Backslash);
+            }
+            TokenKind::QuotedIdent if b.first() == Some(&b'"') => {
+                // `"a""b"` is the identifier a"b: `` `a"b` ``.
+                let inner = &b[1..b.len().saturating_sub(1)];
+                out.push(b'`');
+                let mut i = 0;
+                while i < inner.len() {
+                    match inner[i] {
+                        b'"' if inner.get(i + 1) == Some(&b'"') => {
+                            out.push(b'"');
+                            i += 1;
+                        }
+                        b'`' => out.extend_from_slice(b"``"),
+                        c => out.push(c),
+                    }
+                    i += 1;
+                }
+                out.push(b'`');
+            }
+            _ => out.extend_from_slice(b),
+        }
+    }
+    Ok(out)
+}
+
+/// Why [`engine_text`] gives no text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineTextError {
+    /// An unterminated string, identifier or comment.
+    Unterminated,
+    /// A backslash in a string under `NO_BACKSLASH_ESCAPES`: the engine's
+    /// parser would end the string elsewhere or read another value.
+    Backslash,
+}
+
+#[cfg(test)]
+mod engine_text_tests {
+    use super::super::LexOptions;
+    use super::engine_text;
+
+    /// The engine's text with its whitespace runs made single spaces.
+    fn et(s: &str, o: LexOptions) -> String {
+        let t = String::from_utf8(engine_text(s.as_bytes(), &o).expect("terminated")).unwrap();
+        t.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn skipped_comments_go_and_run_ones_open() {
+        let maria = LexOptions::mariadb();
+        // MySQL-only versions: MariaDB skips them, so the engine must too.
+        let s = "UPDATE t SET a = 1 /*!80000 , _sprig_h = 2 */ WHERE id = 1";
+        assert_eq!(et(s, maria), "UPDATE t SET a = 1 WHERE id = 1");
+        // A comment the session runs is plain text for the engine.
+        assert_eq!(et("SELECT /*!50000 1 */ + 1", maria), "SELECT 1 + 1");
+        assert_eq!(et("SELECT /*M!100100 2 */", maria), "SELECT 2");
+        assert_eq!(et("SELECT /*! 3 */", maria), "SELECT 3");
+        let my = LexOptions::mysql84();
+        let s = "UPDATE t SET a = 1 /*!90000 , _sprig_h = 2 */";
+        assert_eq!(et(s, my), "UPDATE t SET a = 1");
+        assert_eq!(et("SELECT /*!80000 3 */", my), "SELECT 3");
+        // MariaDB-only comments are plain comments on MySQL.
+        assert_eq!(et("SELECT 1 /*M!100100 , 2 */", my), "SELECT 1");
+        // Plain comments and hints stay as they were.
+        assert_eq!(
+            et("SELECT /* x */ /*+ BKA(t) */ 1", my),
+            "SELECT /* x */ /*+ BKA(t) */ 1"
+        );
+    }
+
+    #[test]
+    fn strings_and_identifiers_keep_the_sessions_reading() {
+        let mut o = LexOptions::mariadb();
+        o.no_backslash_escapes = true;
+        // 'a\' is the whole string a\ under NO_BACKSLASH_ESCAPES; sqlparser
+        // would read on past the quote: refused.
+        assert_eq!(
+            engine_text(br"SELECT 'a\', b", &o),
+            Err(super::EngineTextError::Backslash)
+        );
+        assert_eq!(
+            engine_text(br"SELECT N'a\b'", &o),
+            Err(super::EngineTextError::Backslash)
+        );
+        // Without a backslash the string reads the same either way.
+        assert_eq!(et("SELECT 'it''s', b", o), "SELECT 'it''s', b");
+        // A backslash outside strings and in identifiers is no matter.
+        assert_eq!(et(r"SELECT `a\b` FROM t", o), r"SELECT `a\b` FROM t");
+        // The default rule: backslashes stay as written.
+        assert_eq!(
+            et(r"SELECT 'a\'b'", LexOptions::mariadb()),
+            r"SELECT 'a\'b'"
+        );
+        let mut o = LexOptions::mariadb();
+        o.ansi_quotes = true;
+        assert_eq!(
+            et(r#"SELECT "a""b`c" FROM t"#, o),
+            "SELECT `a\"b``c` FROM t"
+        );
+        assert_eq!(
+            engine_text(b"SELECT 'open", &LexOptions::mariadb()),
+            Err(super::EngineTextError::Unterminated)
+        );
+    }
+}

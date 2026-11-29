@@ -100,7 +100,7 @@ MariaDB's own rules apply:
 - `DISTANCE` is `euclidean` (the default) or `cosine`.
 - The index serves only `ORDER BY VEC_DISTANCE_<metric>(column, constant) LIMIT n`, ascending, with the index's own metric. A second sort key, or the other metric, makes MariaDB compute exact distances instead.
 - `SET SESSION mhnsw_ef_search = 200` raises the candidates read per search for your session.
-- To force an exact search on an indexed table, add `IGNORE INDEX (<index name>)` after the table name.
+- To force an exact search on an indexed table, add `IGNORE INDEX (<index name>)` after the table name. On the storage engine a `USE INDEX` or `FORCE INDEX` list that leaves the vector index out does the same (other than `FOR GROUP BY`).
 
 On the MySQL persona (port 3306), MySQL 8.4 has no vector type, so a `VECTOR(n)` column travels in result sets as a binary `VARBINARY` value without a type name: `4 × n` bytes, one little-endian 32-bit float per dimension. Use `VEC_ToText(embedding)` when you want the text form.
 
@@ -223,7 +223,15 @@ The model `local:bge-small` is bundled with SprigDB: BAAI's bge-small-en-v1.5, 3
 - **A row that can't be filled** (a constraint refuses it, say) is passed over and tried again later; the other rows are filled.
 - **Long inputs.** A source is cut to `ai.embedding.max_input_bytes` (64 KiB) and to the model's 512 tokens, or fewer with `WITH (max_input_tokens = n)`.
 
-On disk the column holds the vector's bytes (`n` little-endian 32-bit floats, as `VECTOR(n)` does), so `information_schema` and `SHOW CREATE TABLE` show it as `VARBINARY(4n)`, beside two hidden columns, `_sprig_emb_<column>_src` and `_sprig_emb_<column>_hash`, that `SELECT *` leaves out.
+On the storage engine the column is a `VECTOR(n) NULL` column (`n` little-endian 32-bit floats), and `SHOW CREATE TABLE`, `DESCRIBE` and `information_schema` show it as `vector(n)`. Beside it are two hidden columns, `_sprig_emb_<column>_src` and `_sprig_emb_<column>_hash`, that `SELECT *`, `DESCRIBE`, `information_schema` and change feeds leave out.
+
+A column declared before the engine had the `VECTOR` type is stored as `VARBINARY(4n)`, with the same bytes. SprigDB switches it to `VECTOR(n)` in place by itself on a table of up to 50,000 rows, soon after the upgrade. On a larger table it switches when you run the statement yourself, or when the column's next generation (below) replaces it:
+
+```sql
+ALTER TABLE items MODIFY COLUMN embedding VECTOR(384);
+```
+
+The switch checks every row and holds the table's other statements while it runs, so choose a quiet moment for a large table. A row whose stored bytes aren't a vector of `n` finite floats is embedded again. Like any definition change, the switch ends open change feeds on the table.
 
 ### Searching
 
@@ -254,7 +262,18 @@ id	name
 3	Cast iron pan
 ```
 
-The model's vectors have length 1, so cosine distance is the one to use. A `VECTOR INDEX` needs a `NOT NULL` column, and an embedded column is `NULL` until filled, so searches over embedded columns are exact. On a sharded table each shard answers and the gateway merges the results, as for any vector column.
+The model's vectors have length 1, so cosine distance is the one to use. On the storage engine an embedded column can carry a `VECTOR INDEX`, although it is `NULL` until filled (other vector columns in an index must be `NOT NULL`):
+
+```sql
+ALTER TABLE items ADD VECTOR INDEX items_embedding (embedding) DISTANCE=cosine;
+
+SELECT id, name FROM items
+WHERE embedding IS NOT NULL
+ORDER BY VEC_DISTANCE(embedding, VEC_FromText(?))
+LIMIT 10;
+```
+
+`VEC_DISTANCE` takes the index's distance, and `ORDER BY ... LIMIT` reads the index's graph (`EXPLAIN` shows the index). Rows not filled yet aren't in the graph, so the graph's answers leave them out; an exact search (no index, or another distance) puts their `NULL` distances first unless you filter them out as above. A new generation's switch keeps the index (its name, `M`, `DISTANCE` and `IGNORED`, not a comment on it), and the graph is built again over the new vectors. On a sharded table of the earlier layout each shard answers and the gateway merges the results, as for any vector column.
 
 ### Changing the model or the source
 
@@ -465,6 +484,10 @@ A standalone vector index holds items that aren't rows of one of your tables: ea
 
 gRPC clients call the same operations on the same port; the messages have the same fields as the JSON bodies below.
 
+**On the storage engine** the Vectors API works as described here: the index is an engine table with a `VECTOR(n)` column, and its graph (`ann_mode` `on`, or an accepted `auto` graph) is the table's `VECTOR INDEX`, which SprigDB keeps in step with every write and replicates with the table. A search with `exact: true` never reads the graph.
+
+**Who may call what.** The index's table privileges decide: `GetIndex` and `Search` need `SELECT` on it, `Upsert` needs `INSERT` and `UPDATE`, `Delete` needs `DELETE`, `CreateIndex` needs `CREATE`, and `DropIndex` needs `DROP`. A user who can't see the table, and every other tenant, gets 39735 (no such index). Row-level security policies on the table apply to searches.
+
 ### Create an index
 
 ```sh
@@ -512,7 +535,7 @@ curl -u 'acme.app:<password>' -H 'Content-Type: application/json' \
 | `metadata` | A JSON object (MongoDB Extended JSON accepted), or the same as a JSON string. Stored as a document, so filters use MongoDB's rules. |
 | `location` | `{"latitude": ..., "longitude": ...}` in degrees, for `geo` indexes |
 
-Items are written 200 rows per statement. To delete items, send their ids:
+Items are written 200 rows per statement. One call takes at most 10,000 items, and a `Delete` at most 10,000 ids; a longer list fails with 39738 and writes nothing, so send it as several calls. The request body is also limited by `api.max_request_bytes` (16 MiB). To delete items, send their ids:
 
 ```sh
 curl -u 'acme.app:<password>' -H 'Content-Type: application/json' \
@@ -569,7 +592,7 @@ The metadata filter is translated to SQL where it can be. Paths that might hold 
 | `off` | Never. Every search is exact. |
 | `auto` | Built in the background once the index holds `vector.ann_min_rows` items, then validated: 20 of the index's own vectors are searched with and without the graph, and the graph is kept only if recall at 10 reaches `vector.min_recall`. Otherwise it is dropped and searches stay exact. |
 
-Building or dropping a graph copies the table, because MariaDB can't add a vector index in place. While an `auto` graph is being built, searches stay exact. The check runs after upserts and searches on the gateway that served them.
+On the earlier MariaDB-based layout, building or dropping a graph copies the table, because MariaDB can't add a vector index in place. While an `auto` graph is being built, searches stay exact. The check runs after upserts and searches on the gateway that served them.
 
 `vector.auto_ann` controls the `auto` mode: `on` (the default) builds as described, `off` never builds, and `approve` or `recommend` send the build through [approvals](../concepts/approvals.md) first. While an approval is pending, the gateway asks again at most once a minute.
 

@@ -4,10 +4,10 @@
 //! search(spec):
 //!   pushed, exact = the filter as SQL (the document store's translator; a superset unless exact)
 //!   plan (crate::plan)
-//!   Ann*: SET SESSION mhnsw_ef_search = ef
-//!   SELECT id, <distance>(v, q) AS _d, doc, _types FROM t [IGNORE INDEX (ann)]
+//!   Ann*: SET SESSION mhnsw_ef_search = ef (MariaDB; the engine reads LIMIT candidates)
+//!   SELECT id, <distance>(v, q) AS _d, doc, _types FROM t
+//!       [USE INDEX FOR ORDER BY (PRIMARY)]      -- exact plans: no graph
 //!     WHERE pushed [AND geo cells] ORDER BY <distance>(v, q) LIMIT limit
-//!       -- one shard: MariaDB; a sharded table: each shard, merged by _d
 //!   drop rows failing the residual filter (MongoDB's semantics) or the exact geo test
 //!   fewer than k left and the query returned `limit` rows: limit and ef doubled,
 //!     up to k x vector.max_overfetch; then accept what remains
@@ -26,7 +26,7 @@ use sprig_kv::SqlRunner;
 use sprig_kv::sql::{cell_f64, cell_u64};
 
 use crate::backend;
-use crate::index::{ANN_INDEX, AnnMode, AnnState, IndexDef, set_ann};
+use crate::index::{AnnMode, AnnState, IndexDef, set_ann};
 use crate::items::{metadata_doc, prepare, vec_sql};
 use crate::plan::{Plan, Settings, Stats, plan};
 
@@ -263,21 +263,34 @@ pub async fn search(
         Plan::PrefilterExact | Plan::Exact => (0, spec.k),
     };
     let cap = spec.k.saturating_mul(s.max_overfetch.max(1));
-    let hint = if !p.approximate() && ann_ready {
-        format!(" IGNORE INDEX ({ANN_INDEX})")
-    } else {
+    // An exact plan keeps every vector index out of the ordering: the
+    // index's own graph, and a graph the node built on the column by
+    // itself (automatic graphs), which has no name to ignore.
+    let hint = if p.approximate() {
         String::new()
+    } else {
+        " USE INDEX FOR ORDER BY (PRIMARY)".to_owned()
     };
     let cols = if def.geo { ", lat, lng" } else { "" };
     let mut requeries = 0;
+    // MariaDB's graph reads `mhnsw_ef_search` candidates. The storage
+    // engine has no such variable (39960): its graph reads as many
+    // candidates as the statement's `LIMIT` asks for, which is at least
+    // `ef` below, so the variable isn't needed there.
+    let mut set_ef = true;
     loop {
-        if p.approximate() {
-            sql.exec(&format!(
-                "SET SESSION mhnsw_ef_search = {}",
-                ef.clamp(1, MAX_EF)
-            ))
-            .await
-            .map_err(backend)?;
+        if p.approximate() && set_ef {
+            match sql
+                .exec(&format!(
+                    "SET SESSION mhnsw_ef_search = {}",
+                    ef.clamp(1, MAX_EF)
+                ))
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.errno == Some(SprigCode::NotOnEngine.number()) => set_ef = false,
+                Err(e) => return Err(backend(e)),
+            }
         }
         // Exact plans with a residual read every row the pushed filter
         // passes: an exact search must not stop at a LIMIT the residual
@@ -632,6 +645,108 @@ mod tests {
                 "ticker stalled {worst:?} while each search took {ta:?}"
             );
         });
+    }
+
+    /// Exact plans keep the graphs out of the ordering (the index's own and
+    /// an automatic one); approximate plans don't.
+    #[tokio::test]
+    async fn exact_plans_keep_graphs_out() {
+        let mut d = IndexDef::new(
+            "shop",
+            "emb",
+            2,
+            Similarity::Euclidean,
+            16,
+            AnnMode::On,
+            false,
+        )
+        .unwrap();
+        let hint = "FROM `shop`.`emb` USE INDEX FOR ORDER BY (PRIMARY) WHERE";
+        let spec = |exact| SearchSpec {
+            query: vec![1.0, 0.0],
+            k: 3,
+            num_candidates: None,
+            exact,
+            filter: None,
+            geo: None,
+        };
+        for (ready, exact, hinted) in [
+            (AnnState::None, false, true),
+            (AnnState::None, true, true),
+            (AnnState::Ready, true, true),
+            (AnnState::Ready, false, false),
+        ] {
+            d.ann_state = ready;
+            let mut sql = Fake {
+                n: 3,
+                sent: Vec::new(),
+            };
+            let out = search(&mut sql, &d, &spec(exact), &Settings::default())
+                .await
+                .unwrap();
+            let q = sql.sent.last().unwrap();
+            assert_eq!(q.contains(hint), hinted, "{ready:?} exact {exact}: {q}");
+            assert_eq!(out.plan.approximate(), !hinted);
+        }
+    }
+
+    /// The storage engine refuses `mhnsw_ef_search` (39960): approximate
+    /// searches still run, and ask once per search.
+    #[tokio::test]
+    async fn approximate_searches_run_without_ef_search() {
+        struct NoEf(Fake, usize);
+        #[async_trait::async_trait]
+        impl SqlRunner for NoEf {
+            async fn query(
+                &mut self,
+                sql: &str,
+            ) -> std::result::Result<Vec<sprig_kv::Row>, SqlError> {
+                self.0.query(sql).await
+            }
+            async fn exec(&mut self, _sql: &str) -> std::result::Result<u64, SqlError> {
+                self.1 += 1;
+                Err(SqlError {
+                    errno: Some(39960),
+                    message: "this statement needs MariaDB".into(),
+                })
+            }
+        }
+        let mut d = IndexDef::new(
+            "shop",
+            "emb",
+            2,
+            Similarity::Euclidean,
+            16,
+            AnnMode::On,
+            false,
+        )
+        .unwrap();
+        d.ann_state = AnnState::Ready;
+        let mut sql = NoEf(
+            Fake {
+                n: 3,
+                sent: Vec::new(),
+            },
+            0,
+        );
+        let spec = SearchSpec {
+            query: vec![1.0, 0.0],
+            k: 3,
+            num_candidates: Some(50),
+            exact: false,
+            filter: None,
+            geo: None,
+        };
+        let out = search(&mut sql, &d, &spec, &Settings::default())
+            .await
+            .unwrap();
+        assert!(out.plan.approximate());
+        assert_eq!((out.hits.len(), sql.1), (3, 1));
+        assert!(
+            sql.0.sent.last().unwrap().ends_with("LIMIT 50"),
+            "{:?}",
+            sql.0.sent
+        );
     }
 
     /// The recall check's sample is picked by MariaDB: every 50th of 1,000

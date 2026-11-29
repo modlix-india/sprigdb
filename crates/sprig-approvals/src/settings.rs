@@ -118,7 +118,7 @@ keys! {
         HardBounds::NONE, false, 52,
         "<database>.<connection> or platform:<name>: a webhook connection that gets the tenant's events";
     /// `vector.auto_ann`.
-    VECTOR_AUTO_ANN: Text = "vector.auto_ann", Cow::Borrowed("on"), Scopes::ALL,
+    VECTOR_AUTO_ANN: Text = "vector.auto_ann", Cow::Borrowed("recommend"), Scopes::ALL,
         HardBounds::one_of(MODES), false, 34,
         "Automatic ANN (HNSW) graphs: on, approve, recommend or off";
     /// `failover.standby_mode`.

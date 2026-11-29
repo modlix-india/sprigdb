@@ -864,6 +864,7 @@ impl PassSession {
         else {
             return Ok(Bound::Elsewhere { tables: true });
         };
+        self.refuse_hidden_columns(text)?;
         let tenant = cat.tenant;
         let mentions = || {
             current.is_some_and(|c| eng.dbs.contains(&c))
@@ -917,12 +918,12 @@ impl PassSession {
                 return Ok(None);
             };
             // One that writes a MongoDB collection: the document store's.
-            if let Some(w) = crate::engine::collwrite::bind_text(cx, t, self.lex_opts().0)? {
+            if let Some(w) = crate::engine::collwrite::bind_text(cx, t, self.reading_lex())? {
                 return Ok(Some(Bound::CollWrite(Box::new(w))));
             }
             let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
             Ok(
-                crate::engine::multiwrite::bind(cx, t, self.lex_opts().0, mysql)?
+                crate::engine::multiwrite::bind(cx, t, self.reading_lex(), mysql)?
                     .map(|w| Bound::Write(Box::new(w))),
             )
         };
@@ -990,7 +991,7 @@ impl PassSession {
             stmt,
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
         ) && let Some(t) = whole
-            && let Some(w) = crate::engine::collwrite::bind(&cx, &stmt, t, self.lex_opts().0)?
+            && let Some(w) = crate::engine::collwrite::bind(&cx, &stmt, t, self.reading_lex())?
         {
             return Ok(Bound::CollWrite(Box::new(w)));
         }
@@ -1073,7 +1074,7 @@ impl PassSession {
         // (A variable read the gateway couldn't answer stays out: the
         // planner would take it for a column.)
         if locking.is_none()
-            && !sessvars::reads_vars(text, self.lex_opts().0)
+            && !sessvars::reads_vars(text, self.reading_lex())
             && sessvars::all_engine(cat)
             && let Ok(Some(g)) = crate::engine::general::bind_no_tables(&cx, &stmt, plain)
         {
@@ -2244,6 +2245,88 @@ impl PassSession {
         self.diag_set(area, extra);
     }
 
+    /// The statement as this session read it, for the engine's parser
+    /// (`sprig_sql::lex::versioned::engine_text`): the name layer checked
+    /// the text at the session's version and `sql_mode`, and the engine
+    /// must run exactly that, not every `/*! ... */` body sqlparser would
+    /// run or strings its backslash rule would split otherwise. An
+    /// unterminated token is the servers' syntax error; a backslash in a
+    /// string under `NO_BACKSLASH_ESCAPES` isn't the engine's (its parser
+    /// reads `\` as an escape; literals with one were refused before).
+    fn engine_reading(&self, sql: &[u8]) -> Result<Vec<u8>> {
+        use sprig_sql::lex::versioned::{EngineTextError, engine_text};
+        let (lex, _) = self.lex_opts();
+        engine_text(sql, &lex).map_err(|e| match e {
+            EngineTextError::Unterminated => sqlprep::near(self.persona, sql, 0),
+            EngineTextError::Backslash => {
+                not_on_engine("a backslash in a string under NO_BACKSLASH_ESCAPES")
+            }
+        })
+    }
+
+    /// A user's query or write naming one of the engine's hidden columns
+    /// (`_sprig_...`: an embedded column's source, hash and shadow columns)
+    /// is refused as an unknown column, as the name layer refuses it: the
+    /// engine's own reading of the text decides, so no comment, quote or
+    /// escape rule can hide the name from one and not the other. The
+    /// gateway's internal statements may name them.
+    fn refuse_hidden_columns(&self, text: &[u8]) -> Result<()> {
+        use sprig_sql::lex::{ident_value, lex};
+        if self.tenant.as_deref().is_some_and(|ts| ts.types.internal) {
+            return Ok(());
+        }
+        let Ok(tokens) = lex(text, &self.reading_lex()) else {
+            return Ok(());
+        };
+        let first = tokens
+            .iter()
+            .find(|t| !t.kind.is_trivia())
+            .map(|t| t.bytes(text).to_ascii_uppercase());
+        let dml = first.as_deref().is_some_and(|w| {
+            matches!(
+                w,
+                b"SELECT"
+                    | b"INSERT"
+                    | b"UPDATE"
+                    | b"DELETE"
+                    | b"REPLACE"
+                    | b"WITH"
+                    | b"VALUES"
+                    | b"TABLE"
+                    | b"("
+            )
+        });
+        if !dml {
+            return Ok(());
+        }
+        for t in tokens.iter().filter(|t| t.kind.is_ident_like()) {
+            let raw = ident_value(t.bytes(text));
+            let name = String::from_utf8_lossy(&raw);
+            if sprig_common::names::is_internal_column(&name)
+                && !sprig_sql::compat::fxindex::is_fx_column(&name)
+                && sprig_sql::compat::fxindex::fx_column_of_check(&name).is_none()
+            {
+                return Err(SprigError::standard(
+                    1054,
+                    *b"42S22",
+                    format!("Unknown column '{name}' in 'field list'"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// How to lex a text [`Self::engine_reading`] gave: its quoted
+    /// identifiers are backticks whatever the session's `sql_mode`, and
+    /// under `NO_BACKSLASH_ESCAPES` its strings hold no backslash (so the
+    /// default rule reads them the same).
+    fn reading_lex(&self) -> sprig_sql::lex::LexOptions {
+        let mut lex = self.lex_opts().0;
+        lex.no_backslash_escapes = false;
+        lex.ansi_quotes = false;
+        lex
+    }
+
     /// The text-protocol hook: `Some` when the statement was the engine's
     /// (answered, or refused with its error).
     pub(super) async fn engine_text(
@@ -2258,6 +2341,8 @@ impl PassSession {
         let Some((cat, current)) = self.engine_scope() else {
             return Ok(None);
         };
+        let canonical = Bytes::from(self.engine_reading(sql)?);
+        let sql = &canonical;
         // Once per tenant and process: what dropped tables left behind
         // (a process stopped while it deleted them) goes.
         if let Ok(e) = engine::engine() {
@@ -2643,6 +2728,8 @@ impl PassSession {
         let Some((cat, current)) = self.engine_scope() else {
             return Ok(None);
         };
+        let canonical = Bytes::from(self.engine_reading(rewritten)?);
+        let rewritten = &canonical;
         // Transaction control is the session's: kept as text and answered
         // at each execute, by the engine's transaction or MariaDB's.
         if !rewritten.contains(&b'?')

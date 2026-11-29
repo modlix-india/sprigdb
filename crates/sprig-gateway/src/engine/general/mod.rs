@@ -43,6 +43,7 @@ pub(crate) mod expanded;
 pub(crate) mod names;
 pub(crate) mod results;
 pub(crate) mod storage;
+mod vechints;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -735,10 +736,14 @@ impl Engine {
             None
         } else {
             crate::engine::vector::manager().and_then(|m| {
+                // A table whose index hints leave its vector index out is
+                // read in full (exact).
+                let hints = vechints::Hints::of(&g.stmt);
                 let tables = g
                     .tables
                     .iter()
                     .zip(&spaces)
+                    .filter(|(t, _)| !hints.off(t))
                     .map(|(t, sp)| crate::engine::vector::StmtTable {
                         schema: t.plan.schema.clone(),
                         name: t.plan.name.clone(),

@@ -1513,6 +1513,18 @@ impl DdlExecutor for EngineDdl<'_> {
     }
 
     async fn busy(&self, schema: &SchemaName) -> Result<bool> {
+        // An engine database's statements run in the gateways, not on a
+        // MariaDB server whose process list would show them: a change of
+        // its tables runs while it holds one of them here (a statement
+        // whose client went away was dropped with its locks). Asking the
+        // backend instead kept an abandoned job of an engine-only tenant
+        // unresolved for as long as the reconciler took.
+        let engine_db = schema
+            .db()
+            .is_some_and(|db| catalog::of(&self.hook.cat).is_some_and(|c| c.dbs.contains(&db)));
+        if engine_db {
+            return Ok(super::engine().is_ok_and(|e| e.ddl_holds(schema.tenant().0)));
+        }
         self.inner.busy(schema).await
     }
 

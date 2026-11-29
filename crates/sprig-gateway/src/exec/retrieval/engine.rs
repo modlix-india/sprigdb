@@ -4,8 +4,10 @@
 //! catalog  one record per index (sprig_ai::retrieval::rec), in the
 //!          tenant's catalog records; no feed subscription
 //! chunks   one engine table `db`.`__sprig_rx_<id>` beside the source
-//!          (rx::create_engine_table_sql): the embedding a LONGBLOB of
-//!          f32 values, FULLTEXT (text, title) the engine's own index
+//!          (rx::create_engine_table_sql): the embedding a VECTOR(n) of
+//!          the model's dimensions (a LONGBLOB of the same f32 bytes in
+//!          tables made before the type existed), FULLTEXT (text, title)
+//!          the engine's own index
 //! filling  the in-node job (super::sync) on the unit's leader
 //! search   keyword: MATCH(text, title) on the chunk table, as the engine
 //!            answers it (InnoDB's scoring); a caller bound by row-level
@@ -308,7 +310,8 @@ impl PassSession {
             ));
         };
         tx.commit().await?;
-        let ddl = rx::create_engine_table_sql(db, id, &n.key_columns, &n.filters);
+        let ddl =
+            rx::create_engine_table_sql(db, id, &n.key_columns, &n.filters, n.model.dimensions);
         if let Err(e) = self.rx_internal_rows(cx, wire, &ddl).await {
             if let Ok(mut tx) = self.rx_records().await
                 && rec::delete(tx.as_mut(), id).await.is_ok()

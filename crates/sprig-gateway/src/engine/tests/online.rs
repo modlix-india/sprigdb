@@ -742,3 +742,32 @@ async fn a_slow_query_gets_its_index_from_the_loop_and_speeds_up() {
     let (_, examined) = timed(&e, &f, sql, 1).await;
     assert_eq!(examined, 20_000);
 }
+
+/// A copying change whose statement is dropped mid-copy (its client went
+/// away) leaves nothing that holds the table: the same change again goes
+/// through, and what the first copy wrote is gone.
+#[tokio::test]
+async fn a_copying_change_dropped_mid_copy_leaves_the_table_free() {
+    let (e, mut f, _d) = sysbench(3000).await;
+    let d0 = def_of(&f);
+    let d1 = table::parse(d0.object, d0.version + 1, DB, &copied_text()).unwrap();
+    let a = alter::read(COPYING).unwrap();
+    let s = sess();
+    // Batches of 100 with a pause after each: 30 ms is mid-copy.
+    let first = tokio::time::timeout(
+        Duration::from_millis(30),
+        e.alter_stage(TENANT.0, &d0, &d1, &a, &s),
+    )
+    .await;
+    assert!(first.is_err(), "the copy finished within 30 ms");
+    let rows = change(&e, &mut f, &copied_text(), COPYING, false).await;
+    assert_eq!(rows, Some(3000));
+    // The dropped copy's record of what it wrote is gone with it.
+    let object = crate::engine::object_of(&def_of(&f)).unwrap();
+    let mut tx = e.begin(TxnOptions::default()).unwrap();
+    assert!(
+        tx.get(&keys::copying_key(TENANT.0, object))
+            .unwrap()
+            .is_none()
+    );
+}

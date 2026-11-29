@@ -499,7 +499,8 @@ impl PassSession {
             ));
         }
         // A text no layer reads: the servers' syntax error, near its start.
-        if let super::Bound::Elsewhere { .. } = self.engine_bind(cat, current, text)?
+        let reading = self.engine_reading(text)?;
+        if let super::Bound::Elsewhere { .. } = self.engine_bind(cat, current, &reading)?
             && !statement_word(text, opts)
         {
             let at = text.len() - text.trim_ascii_start().len();

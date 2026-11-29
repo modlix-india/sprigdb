@@ -1191,8 +1191,10 @@ pub fn show_create(text: &str) -> Cow<'_, str> {
                 None => (*l, ""),
             };
             let body = body.strip_suffix(" DEFAULT NULL").unwrap_or(body);
-            // On engine tables the vector is stored as `varbinary(4n)`:
-            // shown as the `vector(n)` it was declared as.
+            // A column an engine table took before the `VECTOR` type
+            // existed is stored as `varbinary(4n)`: shown as the
+            // `vector(n)` it was declared as (a `vector(n)` column shows
+            // as it is).
             let body = vector_type(body);
             format!("{body}{c}{comma}")
         })

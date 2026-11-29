@@ -11,7 +11,7 @@
 //!   the pending generation's: nothing, or (it failed) tried again now, as
 //!     the issuer
 //!   anything else: generation g = one above every one the column has had;
-//!     ALTER TABLE t ADD _sprig_emb_c_g<g> VARBINARY(4n) INVISIBLE,
+//!     ALTER TABLE t ADD _sprig_emb_c_g<g> VECTOR(n) INVISIBLE,
 //!       [_sprig_emb_c_g<g>_src (the new source, VIRTUAL) when it changed,]
 //!       _sprig_emb_c_g<g>_hash BINARY(16) INVISIBLE
 //!     then the record's pending generation (backfilling, declared by the
@@ -19,7 +19,9 @@
 //!   the runner (embed_ddl::runner) fills the shadow from the backfill and
 //!   the change log, checks every row's shadow hash against its source,
 //!   and cuts over: one ALTER TABLE renames the shadow columns into place,
-//!   so a reader sees the old vectors or the new ones, never a mix
+//!   so a reader sees the old vectors or the new ones, never a mix; a
+//!   VECTOR INDEX on the column is declared again in the same statement
+//!   (dropping the old column drops it), and its graph is built anew
 //!
 //! SHOW EMBEDDED COLUMNS [FROM db] [LIKE 'table']
 //!   one row per generation of each embedded column of the database's
@@ -101,15 +103,15 @@ fn meta(column: &str, p: &EngineGeneration, shadow: bool) -> Meta {
 }
 
 /// `ADD COLUMN` specifications of generation `p`'s shadow columns on an
-/// engine table: the vector as `VARBINARY(4n)` and hidden, its source
-/// (when it has one of its own) and its hash.
+/// engine table: the vector as `VECTOR(n)` and hidden, its source (when it
+/// has one of its own) and its hash.
 #[must_use]
 pub(crate) fn shadow_adds(column: &str, p: &EngineGeneration) -> Vec<String> {
     let g = p.generation;
     let mut v = vec![format!(
-        "ADD COLUMN {} VARBINARY({}) NULL DEFAULT NULL INVISIBLE",
+        "ADD COLUMN {} VECTOR({}) NULL DEFAULT NULL INVISIBLE",
         quote(&embedcol::vector_column(column, Some(g))),
-        p.model.dimensions.saturating_mul(4)
+        p.model.dimensions
     )];
     if p.new_source {
         v.push(format!(
@@ -128,15 +130,18 @@ pub(crate) fn shadow_adds(column: &str, p: &EngineGeneration) -> Vec<String> {
 
 /// The cutover of generation `p` of `column` on `table` (qualified): the
 /// shadow's vector and hash take the current ones' names (the vector at
-/// its place: after `after`, or first), and the source column becomes the
-/// shadow's or keeps its expression, with the new generation's comment.
-/// One statement: readers see the old vectors or the new ones.
+/// its place: after `after`, or first, as `VECTOR(n)`), and the source
+/// column becomes the shadow's or keeps its expression, with the new
+/// generation's comment; `keys` ([`vector_key_adds`]) declare the
+/// column's vector index again. One statement: readers see the old
+/// vectors or the new ones.
 #[must_use]
 pub(crate) fn cutover_sql(
     table: &str,
     column: &str,
     p: &EngineGeneration,
     after: Option<&str>,
+    keys: &[String],
 ) -> String {
     let g = p.generation;
     let c = quote(column);
@@ -146,10 +151,10 @@ pub(crate) fn cutover_sql(
     let comment = lit(&meta(column, p, false).comment());
     let mut s = format!(
         "ALTER TABLE {table} DROP COLUMN {c}, DROP COLUMN {hash}, \
-         CHANGE COLUMN {} {c} VARBINARY({}) NULL DEFAULT NULL{place}, \
+         CHANGE COLUMN {} {c} VECTOR({}) NULL DEFAULT NULL{place}, \
          CHANGE COLUMN {} {hash} BINARY(16) NULL DEFAULT NULL INVISIBLE",
         quote(&embedcol::vector_column(column, Some(g))),
-        p.model.dimensions.saturating_mul(4),
+        p.model.dimensions,
         quote(&embedcol::hash_column(column, Some(g))),
     );
     if p.new_source {
@@ -167,7 +172,43 @@ pub(crate) fn cutover_sql(
             p.source
         );
     }
+    for k in keys {
+        let _ = write!(s, ", {k}");
+    }
     s
+}
+
+/// `ADD VECTOR INDEX` specifications declaring again each vector index
+/// `def` has on `column` (its name, `M`, `DISTANCE` and `IGNORED`; a
+/// key's comment isn't kept): a cutover drops the column, which drops
+/// its index, and renames the shadow into its place.
+#[must_use]
+pub(crate) fn vector_key_adds(def: &TableDef, column: &str) -> Vec<String> {
+    use crate::engine::table::{VEC_DEFAULT_M, VecDistance};
+    let Some(at) = def
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(column))
+    else {
+        return Vec::new();
+    };
+    def.vectors
+        .iter()
+        .filter(|k| k.col == at)
+        .map(|k| {
+            let mut s = format!("ADD VECTOR INDEX {} ({})", quote(&k.name), quote(column));
+            if k.m != VEC_DEFAULT_M {
+                let _ = write!(s, " M={}", k.m);
+            }
+            if k.distance == VecDistance::Cosine {
+                s.push_str(" DISTANCE=cosine");
+            }
+            if k.ignored {
+                s.push_str(" IGNORED");
+            }
+            s
+        })
+        .collect()
 }
 
 /// The generations whose shadow vector `def` holds for `column`
@@ -956,7 +997,7 @@ mod tests {
         let a = shadow_adds("emb", &p);
         assert_eq!(
             a[0],
-            "ADD COLUMN `_sprig_emb_emb_g2` VARBINARY(1536) NULL DEFAULT NULL INVISIBLE"
+            "ADD COLUMN `_sprig_emb_emb_g2` VECTOR(384) NULL DEFAULT NULL INVISIBLE"
         );
         assert!(
             a[1].starts_with(
@@ -980,11 +1021,11 @@ mod tests {
     #[test]
     fn the_cutover_renames_the_shadow_into_place_in_one_statement() {
         let p = generation(2, true);
-        let s = cutover_sql("`d`.`t`", "emb", &p, Some("body"));
+        let s = cutover_sql("`d`.`t`", "emb", &p, Some("body"), &[]);
         assert!(
             s.starts_with(
                 "ALTER TABLE `d`.`t` DROP COLUMN `emb`, DROP COLUMN `_sprig_emb_emb_hash`, \
-                 CHANGE COLUMN `_sprig_emb_emb_g2` `emb` VARBINARY(1536) NULL DEFAULT NULL AFTER `body`, \
+                 CHANGE COLUMN `_sprig_emb_emb_g2` `emb` VECTOR(384) NULL DEFAULT NULL AFTER `body`, \
                  CHANGE COLUMN `_sprig_emb_emb_g2_hash` `_sprig_emb_emb_hash` BINARY(16) NULL DEFAULT NULL INVISIBLE, \
                  DROP COLUMN `_sprig_emb_emb_src`, CHANGE COLUMN `_sprig_emb_emb_g2_src` `_sprig_emb_emb_src` MEDIUMTEXT GENERATED ALWAYS AS (CONCAT(title, ' ', body)) VIRTUAL INVISIBLE COMMENT 'sprig:embedding {"
             ),
@@ -993,8 +1034,15 @@ mod tests {
         assert!(s.contains("\"generation\":2"), "{s}");
         assert!(!s.contains("shadow"), "{s}");
         let q = generation(3, false);
-        let s = cutover_sql("`d`.`t`", "emb", &q, None);
-        assert!(s.contains("VARBINARY(1536) NULL DEFAULT NULL FIRST"), "{s}");
+        let s = cutover_sql(
+            "`d`.`t`",
+            "emb",
+            &q,
+            None,
+            &["ADD VECTOR INDEX `v` (`emb`)".into()],
+        );
+        assert!(s.contains("VECTOR(384) NULL DEFAULT NULL FIRST"), "{s}");
+        assert!(s.ends_with(", ADD VECTOR INDEX `v` (`emb`)"), "{s}");
         assert!(
             s.contains(", MODIFY COLUMN `_sprig_emb_emb_src` MEDIUMTEXT GENERATED ALWAYS AS ("),
             "{s}"
@@ -1010,6 +1058,86 @@ mod tests {
             shown.contains("`emb` vector(384) GENERATED BY EMBEDDING(body) USING MODEL 'local:bge-small' WITH (max_input_tokens = 64)"),
             "{shown}"
         );
+    }
+
+    /// The engine's definition after `sql` (a `CREATE TABLE`, then each
+    /// `ALTER TABLE`), as the engine reads it back.
+    fn engine_def(create: &str, alters: &[&str]) -> std::sync::Arc<TableDef> {
+        use crate::engine::define::{self, Created, Ctx};
+        let cx = Ctx {
+            mysql: false,
+            db_cs: ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()),
+        };
+        let Created::Def(mut d) = define::create(create, &cx).unwrap() else {
+            panic!("not a definition");
+        };
+        for a in alters {
+            *d = define::alter(&d, a, &cx).unwrap_or_else(|e| panic!("{a}: {e}"));
+        }
+        crate::engine::table::parse(ObjectId(3), 1, DbId(1), &define::render(&d)).unwrap()
+    }
+
+    #[test]
+    fn a_vector_column_keeps_its_index_through_a_cutover() {
+        let clause = Clause {
+            column: "emb".into(),
+            dim: 384,
+            source: "body".into(),
+            model: "local:bge-small".into(),
+            mode: Mode::Async,
+            max_input_tokens: None,
+            span: 0..0,
+        };
+        let cols = super::super::engine::column_defs(&clause).join(", ");
+        // An embedded column is NULL until filled, and still takes a
+        // VECTOR INDEX; any other nullable VECTOR column doesn't (1252).
+        let create = format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, title TEXT, body TEXT, {cols}, \
+             VECTOR INDEX v (emb) M=8 DISTANCE=cosine)"
+        );
+        let d0 = engine_def(&create, &[]);
+        let at = d0.column("emb").unwrap();
+        assert_eq!(d0.columns[at].vector, Some(384));
+        assert!(d0.columns[at].nullable);
+        assert_eq!(d0.vectors.len(), 1);
+        let plain = crate::engine::define::create(
+            "CREATE TABLE u (id INT PRIMARY KEY, w VECTOR(3), VECTOR INDEX (w))",
+            &crate::engine::define::Ctx {
+                mysql: false,
+                db_cs: ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()),
+            },
+        );
+        assert_eq!(plain.err().unwrap().protocol().mysql_errno, 1252);
+        let keys = vector_key_adds(&d0, "emb");
+        assert_eq!(
+            keys,
+            vec!["ADD VECTOR INDEX `v` (`emb`) M=8 DISTANCE=cosine".to_owned()]
+        );
+        // A new generation's shadow, then its cutover: the column keeps its
+        // type, its place and its index.
+        let p = generation(2, false);
+        let add = format!("ALTER TABLE t {}", shadow_adds("emb", &p).join(", "));
+        let cut = cutover_sql("t", "emb", &p, Some("body"), &keys);
+        let d1 = engine_def(&create, &[&add, &cut]);
+        let at = d1.column("emb").unwrap();
+        assert_eq!(d1.columns[at - 1].name, "body");
+        assert_eq!(d1.columns[at].vector, Some(384));
+        assert!(d1.column("_sprig_emb_emb_g2").is_none());
+        assert_eq!(d1.vectors.len(), 1);
+        assert_eq!(d1.vectors[0].col, at);
+        assert_eq!((d1.vectors[0].m, d1.vectors[0].name.as_str()), (8, "v"));
+        assert_eq!(vector_key_adds(&d1, "emb"), keys);
+        // Without the re-declaration the cutover would lose the index.
+        let bare = cutover_sql("t", "emb", &p, Some("body"), &[]);
+        assert!(engine_def(&create, &[&add, &bare]).vectors.is_empty());
+        // An IGNORED index stays IGNORED; the default M and distance aren't
+        // written.
+        let ig = engine_def(&create.replace("M=8 DISTANCE=cosine", "IGNORED"), &[]);
+        assert_eq!(
+            vector_key_adds(&ig, "emb"),
+            vec!["ADD VECTOR INDEX `v` (`emb`) IGNORED".to_owned()]
+        );
+        assert!(vector_key_adds(&ig, "body").is_empty());
     }
 
     #[test]

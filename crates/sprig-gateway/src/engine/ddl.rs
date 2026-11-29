@@ -175,6 +175,15 @@ fn start_noting(at: CopyAt, rows: Vec<u8>) -> Option<Written> {
     Some(set)
 }
 
+/// Noting of table `at`'s row keys, stopped when dropped.
+struct Noting(CopyAt);
+
+impl Drop for Noting {
+    fn drop(&mut self) {
+        stop_noting(self.0);
+    }
+}
+
 /// Stops noting the row keys written to table `at`.
 fn stop_noting(at: CopyAt) {
     if copying()
@@ -1314,12 +1323,16 @@ impl Engine {
         let Some(noted) = start_noting(at, sp0.rows()) else {
             return Err(lock_wait_timeout());
         };
+        // Noting stops however the copy ends: a statement whose client
+        // went away is dropped here, and a mark left behind would refuse
+        // every later change of the table (1205) until a restart.
+        let noting = Noting(at);
         drop(guard);
         let mut held = None;
         let r = self
             .copy_unheld(sp0, sp1, cv, copy, expect, &noted, &mut held)
             .await;
-        stop_noting(at);
+        drop(noting);
         match r {
             Ok(n) => match held {
                 Some(g) => Ok((n, g)),

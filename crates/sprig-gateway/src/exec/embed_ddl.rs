@@ -30,12 +30,16 @@
 //! hidden names allowed: the name layer refuses it as usual.
 //!
 //! On engine tables (`embed_ddl::engine`): the same statements, with the
-//! vector stored as `VARBINARY(4n)`, records in the tenant's catalog
-//! records and the in-node runner (`embed_ddl::runner`); `MODIFY` starts a
-//! new generation that the runner fills and cuts over
-//! (`embed_ddl::generation`), and `SHOW EMBEDDED COLUMNS [FROM db] [LIKE
-//! 'table']` and `information_schema.SPRIG_EMBEDDED_COLUMNS` list each
-//! column's generations, states and errors.
+//! vector a `VECTOR(n) NULL` column (it can carry a `VECTOR INDEX`),
+//! records in the tenant's catalog records and the in-node runner
+//! (`embed_ddl::runner`); `MODIFY` starts a new generation that the runner
+//! fills and cuts over (`embed_ddl::generation`), and `SHOW EMBEDDED
+//! COLUMNS [FROM db] [LIKE 'table']` and
+//! `information_schema.SPRIG_EMBEDDED_COLUMNS` list each column's
+//! generations, states and errors. A column declared before the `VECTOR`
+//! type existed is stored as `VARBINARY(4n)`: the runner switches it in
+//! place on tables of up to 50,000 rows, and `ALTER TABLE t MODIFY c
+//! VECTOR(n)`, alone in its statement, switches it on any table.
 
 use std::sync::Arc;
 use std::time::Duration;
