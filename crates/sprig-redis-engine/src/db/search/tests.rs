@@ -419,3 +419,123 @@ async fn ft_commands_in_a_pipeline_run_in_order_and_refuse_inside_multi() {
     let r = d.exec_watched(&[&search[..]], &[], false).await.unwrap();
     assert!(err_text(&r[0]).contains("can't run inside MULTI"), "{r:?}");
 }
+
+/// More documents than a candidate list holds before it trims: KNN, SORTBY
+/// and LIMIT pages still equal a full sort computed here.
+#[tokio::test]
+async fn many_documents_rank_as_a_full_sort() {
+    let unit = Arc::new(MemUnit::new());
+    let (d, _) = dbs(&unit);
+    run(&d, words("FT.CREATE m PREFIX 1 m: SCHEMA v VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2 n NUMERIC g TAG")).await;
+    let n = 3_000usize;
+    let point = |i: usize| {
+        let x = i as f32;
+        [(x * 0.37).sin() * 10.0, (x * 0.11).cos() * 10.0]
+    };
+    for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
+        let cmds: Vec<Vec<Bytes>> = chunk
+            .iter()
+            .map(|&i| {
+                vec![
+                    b("HSET"),
+                    b(&format!("m:{i:05}")),
+                    b("v"),
+                    vec32(&point(i)),
+                    b("n"),
+                    b(&((i * 7919) % 1000).to_string()),
+                    b("g"),
+                    b(if i % 3 == 0 { "a" } else { "b" }),
+                ]
+            })
+            .collect();
+        let refs: Vec<&[Bytes]> = cmds.iter().map(|c| &c[..]).collect();
+        d.run_batch(&refs).await;
+    }
+    // KNN 25 with a filter, by distance.
+    let q = [1.5f32, -2.0];
+    let mut want: Vec<(f32, String)> = (0..n)
+        .filter(|i| i % 3 == 0)
+        .map(|i| {
+            let p = point(i);
+            let d2 = (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]);
+            (d2, format!("m:{i:05}"))
+        })
+        .collect();
+    want.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let a = vec![
+        b("FT.SEARCH"),
+        b("m"),
+        b("(@g:{a})=>[KNN 25 @v $q AS s]"),
+        b("PARAMS"),
+        b("2"),
+        b("q"),
+        vec32(&q),
+        b("SORTBY"),
+        b("s"),
+        b("LIMIT"),
+        b("0"),
+        b("25"),
+        b("NOCONTENT"),
+        b("DIALECT"),
+        b("2"),
+    ];
+    let Frame::Array(r) = run(&d, a).await else {
+        panic!()
+    };
+    assert_eq!(r[0], Frame::Integer(25));
+    let got: Vec<Frame> = r[1..].to_vec();
+    let expect: Vec<Frame> = want
+        .iter()
+        .take(25)
+        .map(|(_, k)| Frame::Bulk(b(k)))
+        .collect();
+    assert_eq!(got, expect);
+    // Filter-only, SORTBY a number descending, a page deep in the result:
+    // ties in key order, as a stable sort of all matches gives.
+    let mut all: Vec<(usize, String)> = (0..n)
+        .filter(|i| i % 3 != 0)
+        .map(|i| ((i * 7919) % 1000, format!("m:{i:05}")))
+        .collect();
+    all.sort_by(|x, y| y.0.cmp(&x.0));
+    let a = words("FT.SEARCH m @g:{b} SORTBY n DESC LIMIT 1500 7 NOCONTENT");
+    let Frame::Array(r) = run(&d, a).await else {
+        panic!()
+    };
+    assert_eq!(r[0], Frame::Integer(i64::try_from(all.len()).unwrap()));
+    let expect: Vec<Frame> = all[1500..1507]
+        .iter()
+        .map(|(_, k)| Frame::Bulk(b(k)))
+        .collect();
+    assert_eq!(r[1..].to_vec(), expect);
+    // No SORTBY: key order, counted in full.
+    let Frame::Array(r) = run(&d, words("FT.SEARCH m * LIMIT 2990 20 NOCONTENT")).await else {
+        panic!()
+    };
+    assert_eq!(r[0], Frame::Integer(3000));
+    assert_eq!(r.len(), 11);
+    assert_eq!(r[1], Frame::Bulk(b("m:02990")));
+}
+
+/// A query nested past the limit is refused, through the command, with
+/// the gateway still answering.
+#[tokio::test]
+async fn deep_and_long_queries_are_refused() {
+    let unit = Arc::new(MemUnit::new());
+    let (d, _) = dbs(&unit);
+    seed(&d).await;
+    let deep = format!("{}*{}", "(".repeat(30_000), ")".repeat(30_000));
+    let e = err_text(&run(&d, vec![b("FT.SEARCH"), b("i"), b(&deep)]).await);
+    assert!(
+        e.starts_with("SEARCH_QUERY_BAD Query is nested too deeply"),
+        "{e}"
+    );
+    let long = "-".repeat(1 << 20) + "*";
+    let e = err_text(&run(&d, vec![b("FT.SEARCH"), b("i"), b(&long)]).await);
+    assert!(e.starts_with("SEARCH_QUERY_BAD Query is too long"), "{e}");
+    let ok = format!("{}*{}", "(".repeat(64), ")".repeat(64));
+    let r = run(&d, vec![b("FT.SEARCH"), b("i"), b(&ok), b("NOCONTENT")]).await;
+    assert!(
+        matches!(&r, Frame::Array(v) if v[0] == Frame::Integer(5)),
+        "{r:?}"
+    );
+}

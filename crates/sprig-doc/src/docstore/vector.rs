@@ -901,6 +901,18 @@ impl Best {
         }
     }
 
+    /// Whether a hit at `distance` with `key` would be kept (checked
+    /// before its document is decoded).
+    fn admits(&self, distance: f64, key: &[u8]) -> bool {
+        self.heap.len() < self.limit
+            || self.heap.peek().is_some_and(|w| {
+                distance
+                    .total_cmp(&w.distance)
+                    .then_with(|| key.cmp(&w.key))
+                    .is_lt()
+            })
+    }
+
     fn offer(&mut self, h: Hit) {
         if self.heap.len() < self.limit {
             self.heap.push(h);
@@ -1090,9 +1102,47 @@ impl DocStore {
                 }
             }
             // Exact: every document the filter and the guard pass.
-            let plan = read::plan(c, &pred, &Want::default())?;
             let mut best = Best::new(vs.limit);
             let mut scanned = 0usize;
+            if vs.filter.is_empty() && !super::guard::binds(c) {
+                // No filter: read each stored vector from the raw document
+                // and decode only the documents that make the list.
+                let docs = c.space.docs();
+                let hi = super::layout::after_prefix(&docs);
+                let mut lo = docs.clone();
+                loop {
+                    let rows = t.scan(&lo, &hi, sprig_engine::txn::Dir::Forward, 512)?;
+                    let full = rows.len() == 512;
+                    for (k, v) in &rows {
+                        scanned += 1;
+                        let Some(x) = stored_vector(v, &field.path, field.dims, cosine) else {
+                            continue;
+                        };
+                        let distance = rank.distance(&vs.query, &x);
+                        let key = &k[docs.len()..];
+                        if best.admits(distance, key) {
+                            best.offer(Hit {
+                                distance,
+                                key: key.to_vec(),
+                                doc: read::decode(v)?,
+                            });
+                        }
+                    }
+                    match rows.last() {
+                        Some((k, _)) if full => lo = super::layout::after_prefix(k),
+                        _ => break,
+                    }
+                }
+                LAST.with(|l| {
+                    l.set(SearchNote {
+                        approximate: false,
+                        candidates: 0,
+                        scanned,
+                    });
+                });
+                break 'found best.into_sorted();
+            }
+            let plan = read::plan(c, &pred, &Want::default())?;
             Scan::new(&plan).run(t, c, &pred, &cx, |k, d| {
                 scanned += 1;
                 if let Some(v) = vector_in(&d, &field.path, field.dims, cosine) {

@@ -71,6 +71,16 @@ pub use expr::{
     BinOp, CastTarget, ColumnRef, Compiled, Expr, Truth, compile, fbt_stored, value_text,
 };
 pub use func::fulltext::{FtMode, FtSpec, FullText};
+/// Hybrid search's options and fusion (`SPRIG_HYBRID`, which the planner
+/// serves).
+pub mod hybrid {
+    pub use crate::func::hybrid::{
+        DEFAULT_CANDIDATES, DEFAULT_RRF_K, Fusion, HybridOptions, MAX_CANDIDATES, Place, fuse,
+        limit_invalid, text_score, unserved, vector_score,
+    };
+    /// The function's name.
+    pub const FUNCTION: &str = crate::func::hybrid::NAME;
+}
 pub use func::json::json_order;
 pub use func::jsontable::{JsonTable, JtColumn, JtOnMiss};
 pub use func::misc::{SessionInfo, take_set_insert_id};

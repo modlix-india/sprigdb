@@ -34,7 +34,7 @@ SELECT id FROM articles WHERE MATCH(title, body) AGAINST ('+trail -road "grippy 
 - **Freshness.** `MATCH` sees every commit up to the statement's start, never the statement's own uncommitted changes, as InnoDB.
 - **Privileges and row-level security** apply as to any read of the table.
 
-Not on the storage engine yet: search indexes (`CREATE SEARCH INDEX`), `sprig_search()`, custom analyzers, facets and highlights, MongoDB's `$text`, `$search` and `$searchMeta` (39662 on an engine collection), Redis `FT.*`, and the search API over REST and gRPC. The rest of this page describes those as they work for SprigDB's earlier MariaDB-based layout.
+Not on the storage engine yet: search indexes (`CREATE SEARCH INDEX`), `sprig_search()`, custom analyzers, facets and highlights, MongoDB's `$text`, `$search` and `$searchMeta` (39662 on an engine collection), Redis `FT.*` full-text queries (vector `KNN` search works: see [Query from Redis](#query-from-redis)), and the search API over REST and gRPC. The rest of this page describes those as they work for SprigDB's earlier MariaDB-based layout.
 
 ## How search indexes are stored (MariaDB layout)
 
@@ -541,7 +541,7 @@ For hybrid ranking with vector search, use `$rankFusion` or `$scoreFusion`; see 
 
 ## Query from Redis
 
-Redis clients create and query indexes on hashes with `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE` and the other `FT.*` commands of Redis's query engine. See [Search (`FT.*`)](../connect/redis.md#search-ft).
+On the storage engine, Redis clients can do vector search over hashes: `FT.CREATE` with `VECTOR`, `TAG` and `NUMERIC` fields, and `FT.SEARCH` with `KNN` queries filtered by tags and numbers. Full-text terms and `FT.AGGREGATE` aren't available there yet. Searches are exact today, so their cost grows with the number of hashes in the index (about a third of a second for 5,000 vectors of 128 values on a test build); a query text may be at most 64 KiB, with at most 64 nested levels of parentheses and `-`. See [Search (`FT.*`)](../connect/redis.md#search-ft).
 
 ## Query over REST and gRPC
 

@@ -537,8 +537,21 @@ fn syntax_at(off: usize, near: &str) -> Frame {
     ))
 }
 
+/// Most `(` and `-` a query may nest: the parser recurses once per level,
+/// so a deeper query would exhaust the worker's stack.
+pub(crate) const MAX_QUERY_DEPTH: usize = 64;
+
+/// Longest query text, in bytes.
+pub(crate) const MAX_QUERY_BYTES: usize = 64 * 1024;
+
 /// Parses `FT.SEARCH`'s query text.
 pub(crate) fn parse_query(q: &[u8], cx: &Ctx<'_>) -> Refused<Query> {
+    if q.len() > MAX_QUERY_BYTES {
+        return Err(fail(format!(
+            "SEARCH_QUERY_BAD Query is too long: {} bytes, at most {MAX_QUERY_BYTES}",
+            q.len()
+        )));
+    }
     let s = String::from_utf8_lossy(q).into_owned();
     // `<filter>=>[KNN ...]`: the vector part is the last `=>[` at depth 0.
     let (filter_text, knn_text, knn_at) = match find_knn(&s) {
@@ -552,6 +565,7 @@ pub(crate) fn parse_query(q: &[u8], cx: &Ctx<'_>) -> Refused<Query> {
         s: filter_text.as_bytes(),
         at: 0,
         cx,
+        depth: 0,
     };
     let filter = p.union()?;
     p.ws();
@@ -737,6 +751,8 @@ struct FilterParser<'a, 'c> {
     s: &'a [u8],
     at: usize,
     cx: &'c Ctx<'c>,
+    /// Open `(` and `-` around the term being parsed ([`MAX_QUERY_DEPTH`]).
+    depth: usize,
 }
 
 impl FilterParser<'_, '_> {
@@ -753,6 +769,18 @@ impl FilterParser<'_, '_> {
     fn err_here(&self) -> Frame {
         let s = String::from_utf8_lossy(self.s);
         syntax_at(self.at, &near(&s, self.at))
+    }
+
+    /// One more level of `(` or `-`, refused past [`MAX_QUERY_DEPTH`].
+    fn enter(&mut self) -> Refused<()> {
+        if self.depth >= MAX_QUERY_DEPTH {
+            return Err(fail(format!(
+                "SEARCH_QUERY_BAD Query is nested too deeply at offset {}: at most {MAX_QUERY_DEPTH} levels of '(' and '-'",
+                self.at
+            )));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn union(&mut self) -> Refused<Filter> {
@@ -793,12 +821,18 @@ impl FilterParser<'_, '_> {
         self.ws();
         match self.peek() {
             Some(b'-') => {
+                self.enter()?;
                 self.at += 1;
-                Ok(Filter::Not(Box::new(self.unary()?)))
+                let f = self.unary();
+                self.depth -= 1;
+                Ok(Filter::Not(Box::new(f?)))
             }
             Some(b'(') => {
+                self.enter()?;
                 self.at += 1;
-                let f = self.union()?;
+                let f = self.union();
+                self.depth -= 1;
+                let f = f?;
                 self.ws();
                 if self.peek() != Some(b')') {
                     return Err(self.err_here());
@@ -1591,5 +1625,93 @@ mod tests {
         assert!(
             matches!(parse_opts(&args(&["PARAMS", "3", "q", "x", "y"])), Err(Frame::Error(e)) if e.starts_with(b"SEARCH_ADD_ARGS"))
         );
+    }
+
+    fn parse_err(q: &[u8]) -> Option<String> {
+        let d = def();
+        let params = vec![(Bytes::from_static(b"q"), blob(&[1.0, 0.0]))];
+        let cx = Ctx {
+            def: &d,
+            params: &params,
+            dialect: 2,
+        };
+        match parse_query(q, &cx) {
+            Ok(_) => None,
+            Err(Frame::Error(e)) => Some(String::from_utf8_lossy(&e).into_owned()),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn nesting_and_length_are_bounded() {
+        let nested = |n: usize| format!("{}*{}", "(".repeat(n), ")".repeat(n));
+        for n in [1, 63, MAX_QUERY_DEPTH] {
+            assert_eq!(parse_err(nested(n).as_bytes()), None, "depth {n}");
+            let q = format!("{}=>[KNN 2 @v $q]", nested(n));
+            assert_eq!(parse_err(q.as_bytes()), None, "depth {n} with KNN");
+        }
+        for n in [MAX_QUERY_DEPTH + 1, 65, 20_000] {
+            let e = parse_err(nested(n).as_bytes()).unwrap();
+            assert!(
+                e.starts_with("SEARCH_QUERY_BAD Query is nested too deeply"),
+                "{n}: {e}"
+            );
+        }
+        // `-` chains count too, alone and mixed with parentheses.
+        assert_eq!(parse_err(format!("{}*", "-".repeat(64)).as_bytes()), None);
+        assert!(
+            parse_err(format!("{}*", "-".repeat(65)).as_bytes())
+                .unwrap()
+                .contains("nested too deeply")
+        );
+        assert!(
+            parse_err(format!("{}*", "-(".repeat(40)).as_bytes())
+                .unwrap()
+                .contains("nested too deeply")
+        );
+        assert!(
+            parse_err(format!("{}*", "-".repeat(70_000)).as_bytes())
+                .unwrap()
+                .contains("too long")
+        );
+        // A long query, however shallow, is refused before parsing.
+        let wide = vec![b'*'; 1 << 20];
+        assert!(
+            parse_err(&wide)
+                .unwrap()
+                .starts_with("SEARCH_QUERY_BAD Query is too long: 1048576 bytes")
+        );
+        let at_limit = format!("@g:{{{}}}", "a|".repeat((MAX_QUERY_BYTES - 6) / 2));
+        assert!(at_limit.len() <= MAX_QUERY_BYTES);
+        assert_eq!(parse_err(at_limit.as_bytes()), None);
+    }
+
+    /// Random query texts over the language's characters never panic and
+    /// never recurse past the cap (a small xorshift, no dependency).
+    #[test]
+    fn random_queries_never_panic() {
+        const ALPHABET: &[u8] = b"()-|*@gnvt:{}[]$q (!=>KNN0123456789\\.,xyz\"'";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = usize::try_from(next() % 300).unwrap_or(0);
+            let q: Vec<u8> = (0..len)
+                .map(|_| ALPHABET[usize::try_from(next() % ALPHABET.len() as u64).unwrap_or(0)])
+                .collect();
+            let _ = parse_err(&q);
+        }
+        // Deep random nesting: refused or parsed, never a crash.
+        for _ in 0..200 {
+            let n = usize::try_from(next() % 5_000).unwrap_or(0);
+            let q: Vec<u8> = (0..n)
+                .map(|_| if next() % 2 == 0 { b'(' } else { b'-' })
+                .collect();
+            let _ = parse_err(&q);
+        }
     }
 }

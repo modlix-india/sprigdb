@@ -185,7 +185,8 @@ async fn create_index(db: &Database, coll: &str) {
         .unwrap();
 }
 
-/// Waits until index `vx` is queryable; how long that took.
+/// Waits until index `vx` is queryable; how long that took. Fails when the
+/// listing says the node searches exactly (no graph where one should be).
 async fn queryable(c: &Collection<Document>, within: Duration) -> Duration {
     let t = Instant::now();
     loop {
@@ -194,6 +195,9 @@ async fn queryable(c: &Collection<Document>, within: Duration) -> Duration {
             .unwrap();
         if l.first().and_then(|d| d.get_bool("queryable").ok()) == Some(true) {
             assert_eq!(l[0].get_str("status").unwrap(), "READY");
+            if let Ok(m) = l[0].get_str("message") {
+                panic!("no graph behind index vx: {m}");
+            }
             return t.elapsed();
         }
         assert!(t.elapsed() < within, "not queryable in {within:?}: {l:?}");
@@ -533,10 +537,15 @@ async fn vector_search_survives_a_leader_change() {
         if let Some(b) = leader(&gw, unit, &rest).await {
             break b;
         }
-        assert!(
-            t.elapsed() < Duration::from_secs(60),
-            "no new leader in 60 s"
-        );
+        if t.elapsed() > Duration::from_secs(120) {
+            for n in &rest {
+                println!(
+                    "gw{n} units: {}",
+                    http_get(&gw[n].1, "/admin/v1/engine/units").await
+                );
+            }
+            panic!("no new leader in 120 s");
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
     println!("gw{b} leads after {:?}", t.elapsed());

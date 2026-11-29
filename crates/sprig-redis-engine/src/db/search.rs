@@ -12,6 +12,11 @@
 //!              is not a document (Redis's indexing failure)
 //!              KNN: the k nearest passing documents by (distance, key);
 //!              then SORTBY, then LIMIT; without SORTBY by distance
+//!              memory: one document's vector and filter fields at a time,
+//!              plus key and rank of the candidates still in reach (k, or
+//!              LIMIT's offset + num); a page's fields are read for its
+//!              documents only
+//!              the query text: at most 64 KiB and 64 levels of `(`/`-`
 //! FT.DROPINDEX the definition; DD first deletes the documents with DEL
 //!              batches of the normal path (events, waiters, versions)
 //! FT.INFO, FT._LIST
@@ -41,6 +46,8 @@ use query::{Def, Doc, Kind, Refused, fail};
 const KIND_SEARCH: u8 = b'S';
 /// Hashes read per scan page.
 const PAGE: usize = 512;
+/// Fewest candidates a [`Keep`] holds before it trims.
+const KEEP_SLACK: usize = 1024;
 /// Keys deleted per `DEL` batch by `FT.DROPINDEX ... DD`.
 const DD_BATCH: usize = 256;
 
@@ -85,14 +92,82 @@ fn not_found(name: &[u8]) -> Frame {
 
 /// Documents in key order, the number of hashes that failed indexing and
 /// the last failure (its error and key).
-type Docs = (Vec<(Bytes, Doc)>, usize, Option<(String, Bytes)>);
+type Failures = (usize, Option<(String, Bytes)>);
 
-/// One document a search kept.
+/// One document a search may return: what ranks it, never its values (the
+/// fields a page returns are read for its documents only).
 struct Hit {
     key: Bytes,
     /// The distance (KNN).
     score: Option<f64>,
-    doc: Doc,
+    /// The `SORTBY` field's value.
+    sort: Option<SortKey>,
+    /// Its place in key order.
+    seq: usize,
+}
+
+/// A `SORTBY` value: a number for `NUMERIC`, case-folded text otherwise;
+/// missing values sort last.
+#[derive(Debug, Clone, PartialEq)]
+enum SortKey {
+    Num(Option<f64>),
+    Text(Option<Vec<u8>>),
+}
+
+impl SortKey {
+    fn of(def: &Def, i: usize, doc: &Doc) -> Self {
+        if matches!(def.fields[i].kind, Kind::Numeric) {
+            Self::Num(doc.nums[i])
+        } else {
+            Self::Text(doc.raw[i].as_ref().map(|x| x.to_ascii_lowercase()))
+        }
+    }
+
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let last = |a: bool, b: bool| match (a, b) {
+            (true, false) => Less,
+            (false, true) => Greater,
+            _ => Equal,
+        };
+        match (self, o) {
+            (Self::Num(Some(x)), Self::Num(Some(y))) => x.total_cmp(y),
+            (Self::Text(Some(x)), Self::Text(Some(y))) => x.cmp(y),
+            (Self::Num(a), Self::Num(b)) => last(a.is_some(), b.is_some()),
+            (Self::Text(a), Self::Text(b)) => last(a.is_some(), b.is_some()),
+            _ => Equal,
+        }
+    }
+}
+
+/// The best `cap` of what is pushed, in `cmp`'s order, holding at most
+/// about twice that many at a time.
+struct Keep<T> {
+    cap: usize,
+    v: Vec<T>,
+}
+
+impl<T> Keep<T> {
+    fn new(cap: usize) -> Self {
+        Self { cap, v: Vec::new() }
+    }
+
+    fn push(&mut self, x: T, cmp: &impl Fn(&T, &T) -> std::cmp::Ordering) {
+        if self.cap == 0 {
+            return;
+        }
+        self.v.push(x);
+        if self.v.len() >= self.cap.saturating_mul(2).max(KEEP_SLACK) {
+            self.v.sort_by(cmp);
+            self.v.truncate(self.cap);
+        }
+    }
+
+    fn finish(mut self, cmp: &impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<T> {
+        self.v.sort_by(cmp);
+        self.v.truncate(self.cap);
+        self.v
+    }
 }
 
 impl<U: Unit> EngineDb<U> {
@@ -201,10 +276,20 @@ impl<U: Unit> EngineDb<U> {
         Ok(Ok(Frame::Array(names)))
     }
 
-    /// Every hash of db 0 under `def`'s prefixes that is a document: its
-    /// key and its schema fields' values, in key order; and the number of
-    /// hashes that failed indexing, with the last failure.
-    fn documents<B: Batch>(&self, b: &mut B, def: &Def, now: i64) -> Result<Docs, StoreError> {
+    /// Calls `visit` with every hash of db 0 under `def`'s prefixes that is
+    /// a document, in key order: its key and the schema fields `read` marks
+    /// (the others `None`; vector, numeric and tag fields are always read,
+    /// since they decide whether a hash is a document). One document at a
+    /// time is held. The number of hashes that failed indexing, with the
+    /// last failure.
+    fn for_each_doc<B: Batch>(
+        &self,
+        b: &mut B,
+        def: &Def,
+        now: i64,
+        read: &[bool],
+        visit: &mut dyn FnMut(Bytes, Doc),
+    ) -> Result<Failures, StoreError> {
         let space = self.db0();
         let meta0 = space.prefix(KIND_META);
         let meta_end = {
@@ -214,13 +299,21 @@ impl<U: Unit> EngineDb<U> {
             }
             e
         };
-        let mut docs = Vec::new();
         let mut failures = 0;
         let mut last_failure = None;
-        let mut hmget: Vec<Bytes> = Vec::with_capacity(def.fields.len() + 2);
+        let wanted: Vec<usize> = (0..def.fields.len())
+            .filter(|&i| {
+                read.get(i).copied().unwrap_or(false)
+                    || matches!(
+                        def.fields[i].kind,
+                        Kind::Vector(_) | Kind::Numeric | Kind::Tag { .. }
+                    )
+            })
+            .collect();
+        let mut hmget: Vec<Bytes> = Vec::with_capacity(wanted.len() + 2);
         hmget.push(Bytes::from_static(b"hmget"));
         hmget.push(Bytes::new());
-        hmget.extend(def.fields.iter().map(|f| f.identifier.clone()));
+        hmget.extend(wanted.iter().map(|&i| def.fields[i].identifier.clone()));
         let mut uids = Vec::new();
         for prefix in def.scan_prefixes() {
             let mut start = meta0.clone();
@@ -260,26 +353,25 @@ impl<U: Unit> EngineDb<U> {
                     let Frame::Array(vals) = exec::run(&mut cx, "hmget", &hmget)? else {
                         continue;
                     };
-                    let raw: Vec<Option<Bytes>> = vals
-                        .into_iter()
-                        .map(|f| match f {
-                            Frame::Bulk(x) => Some(x),
-                            _ => None,
-                        })
-                        .collect();
+                    let mut raw: Vec<Option<Bytes>> = vec![None; def.fields.len()];
+                    for (&i, f) in wanted.iter().zip(vals) {
+                        if let Frame::Bulk(x) = f {
+                            raw[i] = Some(x);
+                        }
+                    }
                     if let Some(e) = query::index_error(def, &raw) {
                         failures += 1;
                         last_failure = Some((e, key));
                         continue;
                     }
-                    docs.push((key, Doc::new(def, raw)));
+                    visit(key, Doc::new(def, raw));
                 }
                 if !full {
                     break;
                 }
             }
         }
-        Ok((docs, failures, last_failure))
+        Ok((failures, last_failure))
     }
 
     /// A hash's fields as `HGETALL` gives them (RESP2 pairs).
@@ -367,41 +459,78 @@ impl<U: Unit> EngineDb<U> {
                 Some((Some(i), *asc))
             }
         };
-        let (docs, _, _) = self.documents(&mut b, &def, now)?;
-        let mut hits: Vec<Hit> = Vec::new();
-        for (key, doc) in docs {
-            if !doc.passes(&def, &q.filter) {
-                continue;
+        // Only the vector, filter and sort fields are read per document,
+        // and only the candidates that can still be returned are held: the
+        // k nearest (KNN), else the first offset + num in the result order.
+        let mut read = vec![false; def.fields.len()];
+        if let Some((Some(i), _)) = sort {
+            read[i] = true;
+        }
+        let by_score =
+            |x: &Hit, y: &Hit| cmp_score(x.score, y.score).then_with(|| x.key.cmp(&y.key));
+        let directed = |x: &Hit, y: &Hit| {
+            let o = match sort {
+                Some((None, _)) => cmp_score(x.score, y.score),
+                Some((Some(_), _)) => match (&x.sort, &y.sort) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    _ => std::cmp::Ordering::Equal,
+                },
+                None => std::cmp::Ordering::Equal,
+            };
+            if sort.is_some_and(|(_, asc)| !asc) {
+                o.reverse()
+            } else {
+                o
             }
-            let score = match &q.knn {
+        };
+        let in_order = |x: &Hit, y: &Hit| directed(x, y).then(x.seq.cmp(&y.seq));
+        let window = opts.offset.saturating_add(opts.num);
+        let mut keep = Keep::new(q.knn.as_ref().map_or(window, |k| k.k));
+        let mut matched = 0usize;
+        let mut seq = 0usize;
+        let knn = q.knn.as_ref();
+        self.for_each_doc(&mut b, &def, now, &read, &mut |key, doc| {
+            seq += 1;
+            if !doc.passes(&def, &q.filter) {
+                return;
+            }
+            let score = match knn {
                 Some(k) => {
                     let Kind::Vector(spec) = &def.fields[k.field].kind else {
-                        continue;
+                        return;
                     };
                     let Some(v) = doc.raw.get(k.field).and_then(Option::as_ref) else {
-                        continue;
+                        return;
                     };
                     let v = query::floats(v, spec.elem);
                     Some(query::distance(spec.metric, spec.elem, &k.query, &v))
                 }
                 None => None,
             };
-            hits.push(Hit { key, score, doc });
-        }
-        if let Some(k) = &q.knn {
-            hits.sort_by(|x, y| cmp_score(x.score, y.score).then_with(|| x.key.cmp(&y.key)));
-            hits.truncate(k.k);
-        }
-        let total = hits.len();
-        if let Some((field, asc)) = sort {
-            hits.sort_by(|x, y| {
-                let o = match field {
-                    None => cmp_score(x.score, y.score),
-                    Some(i) => cmp_field(&def, i, &x.doc, &y.doc),
-                };
-                if asc { o } else { o.reverse() }
-            });
-        }
+            matched += 1;
+            let h = Hit {
+                key,
+                score,
+                sort: sort
+                    .and_then(|(f, _)| f)
+                    .map(|i| SortKey::of(&def, i, &doc)),
+                seq,
+            };
+            if knn.is_some() {
+                keep.push(h, &by_score);
+            } else {
+                keep.push(h, &in_order);
+            }
+        })?;
+        let (total, hits) = if knn.is_some() {
+            let mut hits = keep.finish(&by_score);
+            if sort.is_some() {
+                hits.sort_by(&directed);
+            }
+            (hits.len(), hits)
+        } else {
+            (matched, keep.finish(&in_order))
+        };
         let page: Vec<Hit> = hits.into_iter().skip(opts.offset).take(opts.num).collect();
         let mut rows = Vec::with_capacity(page.len());
         for h in page {
@@ -468,12 +597,13 @@ impl<U: Unit> EngineDb<U> {
             let _ = b.commit();
             return Ok(Ok(not_found(name)));
         };
-        let (docs, failures, last) = self.documents(&mut b, &def, now)?;
+        let (mut docs, mut records) = (0usize, 0usize);
+        let read = vec![true; def.fields.len()];
+        let (failures, last) = self.for_each_doc(&mut b, &def, now, &read, &mut |_, d| {
+            docs += 1;
+            records += d.raw.iter().filter(|v| v.is_some()).count();
+        })?;
         b.commit()?.durable().await?;
-        let records: usize = docs
-            .iter()
-            .map(|(_, d)| d.raw.iter().filter(|v| v.is_some()).count())
-            .sum();
         let (last_err, last_key) = last.map_or_else(
             || (bulk("N/A"), bulk("N/A")),
             |(e, k)| (bulk(&e), Frame::Bulk(k)),
@@ -507,8 +637,8 @@ impl<U: Unit> EngineDb<U> {
                 bulk("attributes"),
                 Frame::Array(def.fields.iter().map(query::attribute_info).collect()),
             ),
-            (bulk("num_docs"), int(docs.len())),
-            (bulk("max_doc_id"), int(docs.len())),
+            (bulk("num_docs"), int(docs)),
+            (bulk("max_doc_id"), int(docs)),
             (bulk("num_terms"), int(0)),
             (bulk("num_records"), int(records)),
             (bulk("hash_indexing_failures"), int(failures)),
@@ -538,7 +668,9 @@ impl<U: Unit> EngineDb<U> {
             return Ok(Ok(not_found(name)));
         };
         let docs = if dd {
-            self.documents(&mut b, &def, now)?.0
+            let mut keys = Vec::new();
+            self.for_each_doc(&mut b, &def, now, &[], &mut |k, _| keys.push(k))?;
+            keys
         } else {
             Vec::new()
         };
@@ -548,7 +680,7 @@ impl<U: Unit> EngineDb<U> {
         for chunk in docs.chunks(DD_BATCH) {
             let mut del: Vec<Bytes> = Vec::with_capacity(chunk.len() + 1);
             del.push(Bytes::from_static(b"del"));
-            del.extend(chunk.iter().map(|(k, _)| k.clone()));
+            del.extend(chunk.iter().cloned());
             let r = if self.space == self.db0() {
                 self.plain(&[&del[..]], false).await
             } else {
@@ -578,26 +710,6 @@ fn cmp_score(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
-    }
-}
-
-/// `SORTBY` on a schema field: numbers for NUMERIC, case-folded text
-/// otherwise; missing values last.
-fn cmp_field(def: &Def, i: usize, a: &Doc, b: &Doc) -> std::cmp::Ordering {
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    if matches!(def.fields[i].kind, Kind::Numeric) {
-        return match (a.nums[i], b.nums[i]) {
-            (Some(x), Some(y)) => x.total_cmp(&y),
-            (Some(_), None) => Less,
-            (None, Some(_)) => Greater,
-            (None, None) => Equal,
-        };
-    }
-    match (&a.raw[i], &b.raw[i]) {
-        (Some(x), Some(y)) => x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()),
-        (Some(_), None) => Less,
-        (None, Some(_)) => Greater,
-        (None, None) => Equal,
     }
 }
 

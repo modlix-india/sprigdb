@@ -143,6 +143,10 @@ pub(crate) struct VecDef {
     /// has it (hex): how rows are read when the table has no record.
     #[serde(default)]
     pub first: String,
+    /// A MongoDB collection's index: the vector at a document path
+    /// (`None`: a table column).
+    #[serde(default)]
+    pub doc: Option<docs::DocSource>,
 }
 
 impl VecDef {
@@ -247,6 +251,7 @@ fn want_def(tenant: u64, object: u32, def: &TableDef, layout: &Layout, w: &Want)
         declared: w.declared,
         generation: 0,
         first: hex_bytes(&LayoutRecord::first(def).encode()),
+        doc: None,
     })
 }
 
@@ -438,6 +443,9 @@ impl VecKind {
 
     /// The vector of a stored row.
     fn vector_of(&self, row: &Bytes) -> Result<Option<Vec<f32>>> {
+        if let Some(s) = &self.def.doc {
+            return Ok(docs::vector_of(s, self.def.metric(), row));
+        }
         let vals = self.decode(row)?;
         let col = lock(&self.ex).col;
         Ok(col.and_then(|c| vals.get(c)).and_then(floats_of))
@@ -964,6 +972,7 @@ fn kind_of(
 ) -> Result<Arc<VecKind>> {
     let layout = match layout {
         Some(l) => l,
+        None if def.doc.is_some() => docs::empty_layout()?,
         None => match kind_layout(eng, def)? {
             Some(l) => l,
             None => unhex(&def.first)
@@ -1694,7 +1703,7 @@ pub(crate) async fn after_ddl(tenant: u64, cat: &super::catalog::EngineCatalog) 
             Err(e) => tracing::warn!(tenant, object, error = %e, "vector index not built"),
         }
     }
-    m.retain_tables(tenant, &|o| with.contains(&o));
+    m.retain_tables(tenant, &|o| with.contains(&o) || docs::is_collection(o));
     for ix in builds {
         if ix.handle.phase() == Phase::Building {
             let h = Arc::clone(&ix.handle);
@@ -1874,6 +1883,8 @@ impl sprig_exec::VectorIndexes for StmtVectors {
         }))
     }
 }
+
+pub(crate) mod docs;
 
 #[cfg(test)]
 mod tests;

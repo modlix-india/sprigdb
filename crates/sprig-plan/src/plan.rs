@@ -44,6 +44,8 @@ use crate::sources::{
     TableFilter, table_types,
 };
 
+mod hybrid;
+
 /// `SELECT 1`, parsed once: the shell a table value constructor's rows
 /// are planned in (each row becomes its select list).
 fn one_row_select() -> Result<ast::Select> {
@@ -1767,6 +1769,9 @@ impl<'a> Cx<'a> {
         // there; they take no part in choosing access paths or joins.
         let (late, mut filters): (Vec<Expr>, Vec<Expr>) =
             filters.into_iter().partition(reads_subquery);
+        // `ORDER BY SPRIG_HYBRID(...) DESC LIMIT n`: the fused rows and
+        // their scores, put into the block.
+        self.hybrid(&mut block, &mut filters, &late)?;
 
         // A subquery tied by `outer.k = inner.k` reads only the inner rows
         // whose key the block's own conditions allow.

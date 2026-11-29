@@ -139,14 +139,40 @@ SELECT v FROM redis.db0 WHERE k = 'session:42';
 | HyperLogLog (`PFADD`, `PFCOUNT`, `PFMERGE`) | yes | |
 | `SWAPDB`, `MONITOR` | no | 39840 |
 | `REPLICAOF`, `SLAVEOF`, `SYNC`, `PSYNC`, `FAILOVER`, `DEBUG`, `SHUTDOWN`, `MODULE` | no | 39842 |
-| Search: `FT.*` | no | Not on the storage engine yet; see [Search (`FT.*`)](#search-ft) |
+| Search: `FT.*` | partly | Vector search: `FT.CREATE`, `FT.SEARCH` with `KNN`, `FT.INFO`, `FT.DROPINDEX`, `FT._LIST`; no full-text terms or `FT.AGGREGATE` yet. See [Search (`FT.*`)](#search-ft) |
 | RedisJSON (`JSON.*`) | no | Unknown command |
 
 The full command list, with every option, is in [Key-value](../data-models/key-value.md#commands-by-type).
 
 ## Search (`FT.*`)
 
-The commands of Redis's query engine (`FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE` and the rest) aren't available on SprigDB's storage engine yet. To search text today, keep it in a SQL table with a `FULLTEXT` index and query it with `MATCH ... AGAINST` on the MySQL port; see [Search](../data-models/search.md).
+On SprigDB's storage engine, Redis's query engine is available for **vector search** over hashes: nearest-neighbour (`KNN`) queries, filtered by tag and number fields.
+
+```text
+FT.CREATE docs ON HASH PREFIX 1 doc: SCHEMA
+    embedding VECTOR HNSW 6 TYPE FLOAT32 DIM 384 DISTANCE_METRIC COSINE
+    category TAG  price NUMERIC SORTABLE  title TEXT
+HSET doc:1 embedding <384 little-endian float32 values> category shoes price 59 title "Trail runner"
+FT.SEARCH docs "(@category:{shoes} @price:[0 100])=>[KNN 10 @embedding $q AS score]"
+    PARAMS 2 q <query vector> SORTBY score RETURN 2 title score DIALECT 2
+```
+
+| Command | What works |
+|---|---|
+| `FT.CREATE` | `ON HASH`, `PREFIX`; fields `VECTOR` (`FLAT` or `HNSW`; `TYPE FLOAT32` or `FLOAT64`; `DIM`; `DISTANCE_METRIC L2`, `COSINE` or `IP`; `M`, `EF_CONSTRUCTION`, `EF_RUNTIME` and the other options are accepted), `TAG` (`SEPARATOR`, `CASESENSITIVE`), `NUMERIC`, `SORTABLE`. `TEXT` and `GEO` fields are stored and returned but can't be searched yet |
+| `FT.SEARCH` | `<filter>=>[KNN k @field $vec [EF_RUNTIME n] [AS name]]` with `PARAMS` and `DIALECT 2`; filters `*`, `@tag:{a\|b}`, `@num:[lo hi]` (`(` for exclusive bounds, `-inf`, `+inf`, parameters), `-` for not, `\|` for or, juxtaposition for and, parentheses. Also `SORTBY`, `RETURN [AS]`, `LIMIT`, `NOCONTENT`, `WITHSCORES`, RESP3 replies, and filter-only queries without `KNN` |
+| `FT.INFO`, `FT._LIST`, `FT.DROPINDEX [DD]` | Yes. `DD` deletes the indexed hashes with ordinary `DEL`s after the index goes |
+
+How it behaves:
+
+- **Indexes belong to database 0**, as in Redis 8: `FT.CREATE` in another database answers `Cannot create index on db != 0`, and a search from any database searches database 0. `FLUSHDB` in database 0, and `FLUSHALL`, drop the indexes too.
+- **Scores** are Redis's: `L2` is the squared distance, `COSINE` is `1 - cos`, `IP` is `1 - dot`, printed as Redis prints them. Without `SORTBY`, the `k` nearest come back nearest first (Redis returns them in its internal order).
+- **A hash is a document** when its vector has the declared size and its `NUMERIC` fields are numbers; others are counted in `FT.INFO`'s `hash_indexing_failures` and left alone by `DD`. A write is found by the very next search.
+- **Search is exact today.** Every search reads the hashes under the index's prefixes and compares each vector, so it costs time in proportion to the documents: about a third of a second for 5,000 vectors of 128 values on a test build. Memory stays small: one document at a time, plus the key and score of each of the `k` candidates (or of `LIMIT`'s offset + count). Keep exact indexes to tens of thousands of documents until the approximate graph serves Redis keys.
+- **Query limits:** a query text of at most 64 KiB, and at most 64 nested levels of parentheses and `-`. Past either, `FT.SEARCH` answers `SEARCH_QUERY_BAD Query is too long` or `SEARCH_QUERY_BAD Query is nested too deeply`.
+- **Not available yet**, answering `SEARCH_UNSUPPORTED`: full-text terms, geo filters, `VECTOR_RANGE`, `ON JSON`, `FLOAT16`/`BFLOAT16`/`INT8`/`UINT8` vectors, `FILTER`, `INKEYS`, `INFIELDS`, `HIGHLIGHT`, `SUMMARIZE`. `FT.AGGREGATE`, `FT.ALTER`, `FT.CURSOR` and the other `FT.*` commands aren't available on the engine yet. `FT.*` commands don't run inside `MULTI` or scripts.
+
+To search text today, keep it in a SQL table with a `FULLTEXT` index and query it with `MATCH ... AGAINST` on the MySQL port; see [Search](../data-models/search.md).
 
 ## How it differs from a Redis server
 

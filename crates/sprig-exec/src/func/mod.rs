@@ -5,6 +5,7 @@ pub(crate) mod aivec;
 mod datetime;
 pub(crate) mod fulltext;
 mod hash;
+pub(crate) mod hybrid;
 pub(crate) mod json;
 pub(crate) mod jsontable;
 pub(crate) mod misc;
@@ -74,6 +75,9 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         .collect::<Result<Vec<_>>>()?;
     if aivec::NAMES.contains(&name) {
         return aivec::build(name, nodes, env);
+    }
+    if name == hybrid::NAME {
+        return hybrid::build(&nodes, env);
     }
     match name {
         "IF" => {

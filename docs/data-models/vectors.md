@@ -108,6 +108,47 @@ On the MySQL persona (port 3306), MySQL 8.4 has no vector type, so a `VECTOR(n)`
 
 A [row policy](../security/row-level-security.md) on a vector-indexed table is part of the search's `WHERE`, so it filters rows before the ranking. `LIMIT 5` returns the five nearest rows the user may see, not five rows of which some are then hidden.
 
+### Hybrid search in SQL
+
+To rank rows by a full-text search and a vector search together, order by `SPRIG_HYBRID`. It takes a `MATCH ... AGAINST` on a `FULLTEXT` key of the table, a `VEC_DISTANCE_COSINE` or `VEC_DISTANCE_EUCLIDEAN` of a vector column to a constant, and optional settings as a JSON string. This is a SprigDB extension: MariaDB and MySQL have no hybrid search.
+
+```sql
+CREATE TABLE articles (
+  id        BIGINT PRIMARY KEY,
+  category  VARCHAR(40) NOT NULL,
+  body      TEXT        NOT NULL,
+  embedding VECTOR(4)   NOT NULL,
+  FULLTEXT KEY ft (body),
+  VECTOR INDEX (embedding) DISTANCE=cosine
+);
+
+SELECT id,
+       SPRIG_HYBRID(MATCH (body) AGAINST ('late delivery refund'),
+                    VEC_DISTANCE_COSINE(embedding, VEC_FromText('[0.11, 0.78, 0.07, 0.35]'))) AS score
+FROM articles
+WHERE category = 'support'
+ORDER BY score DESC
+LIMIT 10;
+```
+
+How it ranks:
+
+- Each search makes a list of up to 100 rows (`candidates`, or `LIMIT` + `OFFSET` if larger): the text list holds rows whose `MATCH` value is above 0, best first; the vector list holds the nearest rows by exact distance. Ties go by primary key.
+- Both lists hold only rows your `WHERE` keeps, read at your statement's snapshot. A [row policy](../security/row-level-security.md) is part of the `WHERE`, so a user bound by one gets ranks and scores from the rows they may see.
+- By default the lists are fused by reciprocal rank: a row scores `1 / (60 + rank)` for each list it's in. With `"fusion": "score"` the score is the average of the vector score (cosine `(1 + cos) / 2`, Euclidean `1 / (1 + d)`) and the sigmoid of the text score.
+- Only rows from at least one list come back. Ties in the fused score go by primary key.
+
+The settings string can hold `fusion` (`"rrf"` or `"score"`), `vector_weight` and `text_weight` (default 1 each), `candidates` (1 to 10,000, default 100), `rrf_k` (default 60) and `exact` (`true` reads every row for the vector list instead of the vector index):
+
+```sql
+ORDER BY SPRIG_HYBRID(MATCH (body) AGAINST ('late delivery'),
+                      VEC_DISTANCE_COSINE(embedding, VEC_FromText('[0.11, 0.78, 0.07, 0.35]')),
+                      '{"fusion": "score", "vector_weight": 2}') DESC
+LIMIT 10
+```
+
+The vector list comes from the table's `VECTOR INDEX` when its graph is ready; otherwise, inside a transaction that has changed rows, or when the `WHERE` keeps too few of the nearest rows, every row is read. `SPRIG_HYBRID` works only as the first `ORDER BY` key, descending, with a `LIMIT`, on one table (it may also appear in the select list); anywhere else, with a join, or with a `WHERE` that calls `RAND()` or assigns a variable, the statement fails with error 1235. A `LIMIT` + `OFFSET` or `candidates` above 10,000 fails with 39738, and malformed settings with 1210.
+
 ### Automatic vector indexes
 
 [Automatic indexing](../performance/automatic-indexing.md) watches for repeated `ORDER BY VEC_DISTANCE_*(column, ...) LIMIT n` queries on a `NOT NULL` vector column without an index. It then proposes a `VECTOR INDEX` with the queries' metric and `M=8` (or `M=16` on tables of a million rows or more). An HNSW index turns exact answers into approximate ones, so this is governed separately from B-tree indexes:
