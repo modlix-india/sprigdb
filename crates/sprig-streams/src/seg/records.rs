@@ -67,6 +67,12 @@ pub struct TopicRecord {
     pub delete_retention_ms: Option<i64>,
     /// Created (ms).
     pub created_ms: i64,
+    /// `KEY (col, ...)`: the fields the records' key is made of, as
+    /// declared (SE986). It documents the key and shows in `SHOW STREAMS`;
+    /// a record's partition comes from its key (murmur2) either way.
+    /// Absent in records written before it existed, and when not declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

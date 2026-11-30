@@ -430,7 +430,7 @@ impl VectorHost for DocGraphs {
             return None;
         }
         // `None`: the disk form couldn't be read; the search is exact.
-        let found = ix.kind.search(q, want, ef.max(want))?;
+        let found = ix.graph_search(q, want, ef.max(want))?;
         Some(found.into_iter().map(|(k, _)| k.to_vec()).collect())
     }
 

@@ -608,7 +608,7 @@ impl PassSession {
             tenant: cat.tenant,
             names: &names,
             current,
-            backslash: !self.lex_opts().0.no_backslash_escapes,
+            backslash: true, // the engine's text is default-mode SQL (engine_text)
         };
         let Some(mut p) = plan::bind_insert_rows(&bcx, &ins, &rows.rows, rows.columns.len())?
         else {
@@ -931,6 +931,25 @@ impl PassSession {
         }
     }
 
+    /// 1046 "No database selected" for a statement naming a table without
+    /// its database while the session has none, on a tenant with no
+    /// MariaDB (SE777). Both servers answer so, also at `PREPARE` and at a
+    /// binary prepare; without this, such a statement found no engine table
+    /// and was refused with 39960 ("needs MariaDB"). `text` is read as the
+    /// engine reads it.
+    fn no_database(&self, current: Option<DbId>, text: &[u8]) -> Option<SprigError> {
+        if current.is_some() || !self.engine_only() {
+            return None;
+        }
+        let t = std::str::from_utf8(text).ok()?;
+        let t = locking::split(t).map_or(t, |(rest, _)| rest);
+        let stmts = Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t).ok()?;
+        stmts
+            .iter()
+            .any(crate::engine::general::names_unqualified_table)
+            .then(|| SprigError::standard(1046, *b"3D000", "No database selected"))
+    }
+
     /// Binds `text`: a plan when it is one engine table's statement.
     #[allow(clippy::too_many_lines)] // one pass over the binders, in order
     fn engine_bind(
@@ -988,7 +1007,7 @@ impl PassSession {
             tenant,
             names: &names,
             current,
-            backslash: !self.lex_opts().0.no_backslash_escapes,
+            backslash: true, // the engine's text is default-mode SQL (engine_text)
         };
         // A write through joins or subqueries (`UPDATE a, b SET ...`
         // isn't parsed as one statement).
@@ -1202,7 +1221,7 @@ impl PassSession {
             tenant: cat.tenant,
             names: &names,
             current,
-            backslash: !self.lex_opts().0.no_backslash_escapes,
+            backslash: true, // the engine's text is default-mode SQL (engine_text)
         };
         crate::engine::general::bind_tableless(&cx, &stmt, Some(t)).ok()?
     }
@@ -1232,7 +1251,7 @@ impl PassSession {
             Op::Select { .. } | Op::Delete => return Ok(None),
         };
         let exempt = crate::tenant::rls::is_exempt(cx.session.id);
-        let lex = self.lex_opts().0;
+        let lex = self.reading_lex();
         let Some(ts) = self.tenant.as_deref() else {
             return Ok(None);
         };
@@ -2328,18 +2347,15 @@ impl PassSession {
     /// (`sprig_sql::lex::versioned::engine_text`): the name layer checked
     /// the text at the session's version and `sql_mode`, and the engine
     /// must run exactly that, not every `/*! ... */` body sqlparser would
-    /// run or strings its backslash rule would split otherwise. An
-    /// unterminated token is the servers' syntax error; a backslash in a
-    /// string under `NO_BACKSLASH_ESCAPES` isn't the engine's (its parser
-    /// reads `\` as an escape; literals with one were refused before).
-    fn engine_reading(&self, sql: &[u8]) -> Result<Vec<u8>> {
+    /// run or strings its backslash rule would split otherwise: default-mode
+    /// SQL (under `NO_BACKSLASH_ESCAPES` each `\` in a string spelled `\\`),
+    /// which every engine reader of it reads with [`Self::reading_lex`]. An
+    /// unterminated token is the servers' syntax error.
+    pub(super) fn engine_reading(&self, sql: &[u8]) -> Result<Vec<u8>> {
         use sprig_sql::lex::versioned::{EngineTextError, engine_text};
         let (lex, _) = self.lex_opts();
         engine_text(sql, &lex).map_err(|e| match e {
             EngineTextError::Unterminated => sqlprep::near(self.persona, sql, 0),
-            EngineTextError::Backslash => {
-                not_on_engine("a backslash in a string under NO_BACKSLASH_ESCAPES")
-            }
         })
     }
 
@@ -2402,10 +2418,9 @@ impl PassSession {
         Ok(())
     }
 
-    /// How to lex a text [`Self::engine_reading`] gave: its quoted
-    /// identifiers are backticks whatever the session's `sql_mode`, and
-    /// under `NO_BACKSLASH_ESCAPES` its strings hold no backslash (so the
-    /// default rule reads them the same).
+    /// How to lex a text [`Self::engine_reading`] gave: default-mode SQL,
+    /// its quoted identifiers backticks and its strings `\`-escaped whatever
+    /// the session's `sql_mode`.
     fn reading_lex(&self) -> sprig_sql::lex::LexOptions {
         let mut lex = self.lex_opts().0;
         lex.no_backslash_escapes = false;
@@ -2453,11 +2468,18 @@ impl PassSession {
         // `@v := e` inside a query: the statement reads and assigns the
         // session's variables through a handle, kept afterwards.
         self.eng.user_vars = self.statement_vars(cx, sql);
-        let r = self
+        let mut r = self
             .engine_text_in(cx, &cat, current, sql, logical, more, format, out)
             .await;
         if let Some(h) = self.eng.user_vars.take() {
             self.statement_vars_end(cx, &h);
+        }
+        // Not the engine's: a table named without a database while there is
+        // none is 1046 (SE777), not MariaDB's to answer.
+        if matches!(r, Ok(None))
+            && let Some(e) = self.no_database(current, sql)
+        {
+            r = self.fail(out, &e).await.map(Some);
         }
         if matches!(r, Ok(None)) {
             // MariaDB runs it: it may change a variable or the database.
@@ -2541,7 +2563,7 @@ impl PassSession {
                 && sessvars::all_engine(cat)
                 && let Some(e) = long_xid_error(
                     sql,
-                    self.lex_opts().0,
+                    self.reading_lex(),
                     self.persona == sprig_proto_mysql::Persona::MySql84,
                 )
             {
@@ -2563,9 +2585,13 @@ impl PassSession {
         // here as the union of one-row SELECTs MariaDB needs; the client's
         // text is planned instead (it reads no table), so it is described
         // as MySQL describes a table value constructor.
-        let entry = self.eng.entry.clone();
-        if self.persona == sprig_proto_mysql::Persona::MySql84
-            && let Some(l) = entry.as_deref()
+        let entry = match self.eng.entry.as_deref() {
+            Some(l) if self.persona == sprig_proto_mysql::Persona::MySql84 => {
+                Some(self.engine_reading(l)?)
+            }
+            _ => None,
+        };
+        if let Some(l) = entry.as_deref()
             && let Some(g) = self.tableless_values(cat, current, l)
         {
             return Box::pin(
@@ -2575,7 +2601,7 @@ impl PassSession {
             .map(Some);
         }
         // A text sent before in the same context reuses its plan.
-        let lex = self.lex_opts().0;
+        let lex = self.reading_lex();
         // `INSERT ... SELECT`: whether its query read a table without a key.
         let mut from_select: Option<bool> = None;
         let bound = if let Some(p) = self.eng.text_plans.get(cat.version, sql, current, lex) {
@@ -2837,6 +2863,9 @@ impl PassSession {
         let canonical = Bytes::from(self.engine_reading(rewritten)?);
         let rewritten = &canonical;
         self.refuse_hidden_columns(client)?;
+        if let Some(e) = self.no_database(current, rewritten) {
+            return Err(e);
+        }
         // Transaction control is the session's: kept as text and answered
         // at each execute, by the engine's transaction or MariaDB's.
         if !rewritten.contains(&b'?')

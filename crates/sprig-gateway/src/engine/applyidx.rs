@@ -278,6 +278,9 @@ enum Msg {
     /// The unit's store took a snapshot up to this index: everything the
     /// index holds is stale; it is built again from the rows.
     Reset(u64),
+    /// The index found itself damaged (its message): it fails, and is
+    /// built again from its rows when next used.
+    Fail(String),
     Stop,
 }
 
@@ -332,6 +335,13 @@ impl Handle {
     /// Where the index is.
     pub(crate) fn phase(&self) -> Phase {
         lock(&self.state).phase.clone()
+    }
+
+    /// Fails the index from outside its worker (a search found its file
+    /// damaged): the worker fails it in order with its changes, so it is
+    /// built again from its rows when next used (as any failed index).
+    pub(crate) fn fail_soon(&self, why: String) {
+        self.send(Msg::Fail(why));
     }
 
     /// The last log index the committed files cover.
@@ -1078,6 +1088,7 @@ impl Worker {
                     }
                     r.map(|()| 0)
                 }
+                Some(Msg::Fail(why)) => Err(SprigError::internal(why)),
                 Some(Msg::Stop) => return,
                 None => Ok(0),
             };

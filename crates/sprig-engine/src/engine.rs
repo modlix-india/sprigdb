@@ -255,10 +255,12 @@ impl StateMachine for StoreMachine {
     /// can't keep one unit's half of a relaxed commit whose log tail a
     /// crash then loses.
     fn apply_group(&self, parts: &[(UnitId, &[LogEntry])]) -> Result<()> {
+        let began = std::time::Instant::now();
         let observers = self
             .observers
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        let locked = began.elapsed();
         let mut batch = StoreBatch::new();
         let mut lasts = Vec::with_capacity(parts.len());
         let mut maxes = Vec::with_capacity(parts.len());
@@ -324,41 +326,108 @@ impl StateMachine for StoreMachine {
         if lasts.is_empty() {
             return Ok(());
         }
+        let built = began.elapsed();
         self.store.write(&batch, WalMode::Off)?;
+        let written = began.elapsed();
         self.shards.tell_born(born);
         if !prepares.records.is_empty()
             || (!prepares.ranges.is_empty() && self.prepared_units.load(Ordering::Acquire) > 0)
         {
             self.note_prepares(prepares);
         }
-        // Published only once the batch is in the store: a read on a copy
-        // that finds a unit's timestamp at or above its token reads the
-        // store without waiting for anything else.
+        self.publish_applied(maxes, &lasts);
+        let marks = [locked, built, written, began.elapsed()];
+        let slowest = notify_observers(&observers, parts);
+        if began.elapsed() >= SLOW_APPLY {
+            slow_apply(began.elapsed(), marks, slowest, batch.bytes());
+        }
+        Ok(())
+    }
+}
+
+impl StoreMachine {
+    /// After a group's batch is in the store: each unit's highest timestamp
+    /// and last applied index. Published only once the batch is in the
+    /// store: a read on a copy that finds a unit's timestamp at or above
+    /// its token reads the store without waiting for anything else.
+    fn publish_applied(&self, maxes: Vec<(UnitId, u64)>, lasts: &[(UnitId, u64)]) {
         if !maxes.is_empty() {
             let mut ut = self.unit_ts.write().unwrap_or_else(PoisonError::into_inner);
             for (u, m) in maxes {
                 ut.entry(u).and_modify(|t| *t = (*t).max(m)).or_insert(m);
             }
         }
-        {
-            let mut la = self
-                .last_applied
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (u, i) in &lasts {
-                la.insert(*u, *i);
-            }
+        let mut la = self
+            .last_applied
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (u, i) in lasts {
+            la.insert(*u, *i);
         }
-        for (unit, entries) in parts {
-            if entries.is_empty() {
-                continue;
-            }
-            for o in observers.iter() {
-                o.applied(*unit, entries);
-            }
-        }
-        Ok(())
     }
+}
+
+/// Hands a group's applied entries to every observer; returns the slowest
+/// observer's time and name.
+fn notify_observers(
+    observers: &[Arc<dyn crate::observe::ApplyObserver>],
+    parts: &[(UnitId, &[LogEntry])],
+) -> Option<(std::time::Duration, &'static str)> {
+    let mut slowest: Option<(std::time::Duration, &'static str)> = None;
+    for (unit, entries) in parts {
+        if entries.is_empty() {
+            continue;
+        }
+        for o in observers {
+            let t = std::time::Instant::now();
+            o.applied(*unit, entries);
+            let took = t.elapsed();
+            if slowest.is_none_or(|(d, _)| took > d) {
+                slowest = Some((took, o.name()));
+            }
+        }
+    }
+    slowest
+}
+
+/// An apply step this long is logged with where its time went.
+const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Logs a slow apply step (at most once a second): the observers' lock
+/// wait, building the batch, the store write, the bookkeeping after it, and
+/// the slowest observer. `marks`: time from the start to the lock, the
+/// built batch, the written batch and the observers.
+fn slow_apply(
+    total: std::time::Duration,
+    marks: [std::time::Duration; 4],
+    slowest: Option<(std::time::Duration, &'static str)>,
+    bytes: usize,
+) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let [lock_wait, to_batch, to_store, to_observers] = marks;
+    let batch_time = to_batch.saturating_sub(lock_wait);
+    let store_time = to_store.saturating_sub(to_batch);
+    let book_time = to_observers.saturating_sub(to_store);
+    {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|l| l.elapsed() < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let (obs_ms, observer) = slowest.map_or((0, ""), |(d, n)| (ms(d), n));
+    tracing::warn!(
+        total_ms = ms(total),
+        observers_lock_ms = ms(lock_wait),
+        build_ms = ms(batch_time),
+        store_write_ms = ms(store_time),
+        bookkeeping_ms = ms(book_time),
+        slowest_observer_ms = obs_ms,
+        slowest_observer = observer,
+        bytes,
+        "engine: slow apply step"
+    );
 }
 
 /// The `local` key holding an observer's log floor.
@@ -629,6 +698,11 @@ impl Engine {
         if cfg.store != StoreKind::Mem {
             migrate_legacy(store.as_ref())?;
         }
+        // Snapshot parts spooled for a registration by an earlier run
+        // (held in memory only, so lost with it).
+        let _ = std::fs::remove_dir_all(crate::snapshot::spool_dir(&cfg.data_dir));
+        // A restore's staged files that were never switched in.
+        let _ = std::fs::remove_dir_all(crate::snapshot::stage_dir(&cfg.data_dir));
         let floors = load_all_floors(store.as_ref())?;
         let stop = Arc::new(Stop {
             stopped: Mutex::new(false),

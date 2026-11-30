@@ -1430,6 +1430,22 @@ pub(crate) fn engine_raft() -> Option<&'static sprig_raft::EngineNode> {
     RAFT.get().map(|r| &r.node)
 }
 
+/// Whether another node is known to lead `unit` now (this replicated
+/// node's Raft view): a write refused as retryable here can't succeed here
+/// then, so it is answered at once instead of retried in place (SE831).
+pub(crate) fn led_elsewhere(unit: u64) -> bool {
+    engine_raft().is_some_and(|r| {
+        let node = r.node();
+        node.status(unit)
+            .is_some_and(|s| !s.is_leader && s.leader.is_some_and(|l| l != node.id()))
+    })
+}
+
+/// [`led_elsewhere`] for `tenant`'s unit.
+pub(crate) fn tenant_led_elsewhere(tenant: u64) -> bool {
+    led_elsewhere(sprig_engine::Engine::unit_of_tenant(tenant).0)
+}
+
 /// Whether units are placed per tenant on this replicated node.
 pub(crate) fn raft_placed() -> bool {
     RAFT.get().is_some_and(|r| r.placed)
@@ -1522,6 +1538,9 @@ pub fn units_report() -> serde_json::Value {
             "max_turn_ms": st.max_turn_micros / 1000,
             "turns": st.turns,
             "syncs": st.syncs,
+            "heartbeats_coalesced": st.heartbeats_coalesced,
+            "appends_deduplicated": st.appends_deduplicated,
+            "applies_deferred": st.applies_deferred,
         },
     })
 }

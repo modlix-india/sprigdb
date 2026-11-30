@@ -632,7 +632,7 @@ impl PassSession {
         if self.backend_in_txn() || !all_engine(cat) {
             return Ok(None);
         }
-        let (lex, _) = self.lex_opts();
+        let lex = self.reading_lex();
         let Some(assigns) = parse(sql, lex) else {
             return Ok(None);
         };

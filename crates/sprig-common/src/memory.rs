@@ -11,8 +11,13 @@
 //! with 280 MB in use (the engine's cache and memtables); one minute of
 //! sysbench `read_only` later the process held 1.4 GB outside mimalloc
 //! with a 512 MiB engine budget. That is how OCI's 4 GiB leader reached
-//! the cap. [`start_trimmer`] gives that free memory back every few
-//! seconds (`malloc_trim`), when there is enough of it to matter.
+//! the cap. [`start_trimmer`] gives that free memory back (`malloc_trim`)
+//! only when the process's RSS nears its memory limit and there is enough
+//! of it to matter (SE680, SE825), and never soon after a slow trim: a trim
+//! walks every arena under its lock, and on OCI's 4 GiB leader trims took
+//! up to 2.4 s, during which the node's other threads stalled and the node
+//! lost its leadership (SE825). Memory given back is also faulted in again
+//! by the next allocations, which costs a loaded node.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -182,39 +187,100 @@ pub fn rss_bytes() -> Option<u64> {
     Some(kb << 10)
 }
 
-/// How long a trim may wait at most while glibc holds enough free memory
-/// ([`worth_trimming`]) and the process didn't grow.
-pub const TRIM_AT_LEAST_EVERY: Duration = Duration::from_secs(60);
-
-/// Whether to trim now: glibc holds enough free memory, and the process
-/// grew by [`TRIM_FLOOR`] since the last trim (`rss` and `last_rss`), or
-/// [`TRIM_AT_LEAST_EVERY`] passed. glibc keeps counting memory a trim gave
-/// back as free (its chunks stay in the arenas, their pages released), so
-/// the free count alone would ask for a trim on every check.
+/// The total memory of the machine in bytes (`MemTotal`), on Linux.
 #[must_use]
-pub fn trim_due(
-    s: MallocStats,
-    rss: Option<u64>,
-    last_rss: Option<u64>,
-    since_last: Duration,
-) -> bool {
-    if !worth_trimming(s) {
-        return false;
-    }
-    match (rss, last_rss) {
-        (Some(r), Some(l)) => {
-            r >= l.saturating_add(TRIM_FLOOR) || since_last >= TRIM_AT_LEAST_EVERY
-        }
-        _ => true,
-    }
+pub fn mem_total() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = s
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb << 10)
 }
 
-/// Starts a thread that checks glibc's free memory every `every` and gives
-/// it back when [`trim_due`]; `also` runs on every check (the
-/// binary's own allocator's collection). Publishes
-/// `sprig_process_malloc_in_use_bytes`, `sprig_process_malloc_free_bytes`
-/// and counts `sprig_process_malloc_trims_total`. Does nothing where glibc
-/// isn't the platform allocator (its stats are `None`) and `also` is none.
+/// The memory this process may use: its cgroup's limit, else the machine's.
+#[must_use]
+pub fn memory_limit() -> Option<u64> {
+    cgroup_limit().or_else(mem_total)
+}
+
+/// The share of [`memory_limit`] (percent) the process's RSS must reach
+/// before glibc's free memory is given back: below it nothing is trimmed.
+/// About where the node memory governor's reserve begins at 1-4 GiB limits
+/// (its `pressed()` takes over this rule once it is installed).
+pub const PRESSURE_PERCENT: u64 = 80;
+/// Above this share (percent) the cap is close: a trim may follow the last
+/// one sooner ([`URGENT_TRIM_GAP`]) and needs no growth past [`TRIM_FLOOR`].
+pub const URGENT_PERCENT: u64 = 92;
+/// The shortest time between two trims under pressure.
+pub const TRIM_GAP: Duration = Duration::from_secs(30);
+/// The shortest time between two trims near the cap.
+pub const URGENT_TRIM_GAP: Duration = Duration::from_secs(5);
+/// After a trim that took `d`, the next waits at least `d` times this: a
+/// slow trim (a large, fragmented heap) is not repeated soon, whatever the
+/// pressure, so the stalls it causes stay a small share of the time.
+pub const TRIM_COST_FACTOR: u32 = 50;
+
+/// What [`trim_due`] knows about the last trim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastTrim {
+    /// The process's RSS right after it.
+    pub rss: u64,
+    /// How long ago it was.
+    pub ago: Duration,
+    /// How long it took.
+    pub took: Duration,
+}
+
+/// Whether the process is under memory pressure: its RSS at or above
+/// [`PRESSURE_PERCENT`] of `limit`. Cheap (no allocator walk), so it gates
+/// [`malloc_stats`] too. The page cache doesn't count: under a cap it keeps
+/// the cgroup full on its own, and the kernel takes it back when it must.
+#[must_use]
+pub fn under_pressure(rss: u64, limit: u64) -> bool {
+    rss >= limit / 100 * PRESSURE_PERCENT
+}
+
+/// Whether to trim now, given the RSS, the memory limit and the last trim:
+/// only under pressure ([`under_pressure`]); then the first time, or after
+/// the process grew by [`TRIM_FLOOR`] since the last trim and [`TRIM_GAP`]
+/// passed; near the cap ([`URGENT_PERCENT`]) after any growth and
+/// [`URGENT_TRIM_GAP`]. Either way at least [`TRIM_COST_FACTOR`] times the
+/// last trim's duration must have passed. glibc keeps counting memory a
+/// trim gave back as free (its chunks stay in the arenas, their pages
+/// released), so its free count alone would ask for a trim on every check:
+/// growth is what says glibc took memory from the system again.
+#[must_use]
+pub fn trim_due(rss: u64, limit: u64, last: Option<LastTrim>) -> bool {
+    if !under_pressure(rss, limit) {
+        return false;
+    }
+    let Some(last) = last else {
+        return true;
+    };
+    if last.ago < last.took.saturating_mul(TRIM_COST_FACTOR) {
+        return false;
+    }
+    if rss >= limit / 100 * URGENT_PERCENT {
+        return rss > last.rss && last.ago >= URGENT_TRIM_GAP;
+    }
+    rss >= last.rss.saturating_add(TRIM_FLOOR) && last.ago >= TRIM_GAP
+}
+
+/// Starts a thread that reads the process's RSS and its memory limit every
+/// `every` and, only when the process is under memory pressure ([`trim_due`]
+/// against [`memory_limit`]), reads glibc's counts and gives its free memory back if
+/// [`worth_trimming`]. Between trims nothing walks glibc's arenas: the
+/// counts are read only when a trim is due, so they are published then.
+/// `also` runs on every check (the binary's
+/// own allocator's collection). Publishes `sprig_process_malloc_in_use_bytes`,
+/// `sprig_process_malloc_free_bytes` and counts
+/// `sprig_process_malloc_trims_total`. Does nothing where glibc isn't the
+/// platform allocator (its stats are `None`) and `also` is none.
 pub fn start_trimmer(every: Duration, also: Option<fn()>) {
     if malloc_stats().is_none() && also.is_none() {
         return;
@@ -222,12 +288,31 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
     let spawned = std::thread::Builder::new()
         .name("sprig-mem-trim".into())
         .spawn(move || {
-            let mut last_rss: Option<u64> = None;
-            let mut last_at = std::time::Instant::now();
+            let mut last: Option<(u64, std::time::Instant, Duration)> = None;
             loop {
                 std::thread::sleep(every);
                 if let Some(f) = also {
                     f();
+                }
+                let rss = rss_bytes();
+                // Read again on every check (a few small files): a process
+                // moved into its cgroup after it started, or a limit changed
+                // while it runs (`systemctl set-property`), is seen at once.
+                let limit = memory_limit();
+                let due = match (rss, limit) {
+                    (Some(r), Some(l)) => trim_due(
+                        r,
+                        l,
+                        last.map(|(rss, at, took)| LastTrim {
+                            rss,
+                            ago: at.elapsed(),
+                            took,
+                        }),
+                    ),
+                    _ => false,
+                };
+                if !due {
+                    continue;
                 }
                 let Some(s) = malloc_stats() else {
                     continue;
@@ -237,28 +322,34 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                     metrics::gauge!("sprig_process_malloc_in_use_bytes").set(s.in_use as f64);
                     metrics::gauge!("sprig_process_malloc_free_bytes").set(s.free as f64);
                 }
-                if trim_due(s, rss_bytes(), last_rss, last_at.elapsed()) {
-                    let t = std::time::Instant::now();
-                    let _ = trim();
-                    let ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    last_rss = rss_bytes();
-                    last_at = std::time::Instant::now();
-                    metrics::counter!("sprig_process_malloc_trims_total").increment(1);
-                    if ms >= 200 {
-                        tracing::warn!(
-                            free = s.free,
-                            in_use = s.in_use,
-                            ms,
-                            "giving glibc's free memory back took long"
-                        );
-                    } else {
-                        tracing::debug!(
-                            free = s.free,
-                            in_use = s.in_use,
-                            ms,
-                            "glibc's free memory given back"
-                        );
-                    }
+                if !worth_trimming(s) {
+                    continue;
+                }
+                let t = std::time::Instant::now();
+                let _ = trim();
+                let took = t.elapsed();
+                let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+                let after = rss_bytes().unwrap_or(0);
+                last = Some((after, std::time::Instant::now(), took));
+                metrics::counter!("sprig_process_malloc_trims_total").increment(1);
+                if ms >= 200 {
+                    tracing::warn!(
+                        free = s.free,
+                        in_use = s.in_use,
+                        rss_before = rss.unwrap_or(0),
+                        rss_after = after,
+                        ms,
+                        "giving glibc's free memory back took long"
+                    );
+                } else {
+                    tracing::debug!(
+                        free = s.free,
+                        in_use = s.in_use,
+                        rss_before = rss.unwrap_or(0),
+                        rss_after = after,
+                        ms,
+                        "glibc's free memory given back"
+                    );
                 }
             }
         });
@@ -356,30 +447,58 @@ mod tests {
     }
 
     #[test]
-    fn a_trim_waits_for_growth_or_a_minute() {
+    fn a_trim_happens_only_under_pressure_and_after_growth() {
         let mb = |n: u64| n << 20;
-        let free = MallocStats {
-            in_use: mb(300),
-            free: mb(600),
-        };
-        let little = MallocStats {
-            in_use: mb(300),
-            free: mb(30),
-        };
         let s = Duration::from_secs;
-        // The first one, with enough free.
-        assert!(trim_due(free, Some(mb(900)), None, s(5)));
-        assert!(!trim_due(little, Some(mb(900)), None, s(5)));
-        // Again only after 64 MiB of growth, or a minute.
-        assert!(!trim_due(free, Some(mb(950)), Some(mb(900)), s(5)));
-        assert!(trim_due(free, Some(mb(964)), Some(mb(900)), s(5)));
-        assert!(trim_due(free, Some(mb(901)), Some(mb(900)), s(60)));
+        let limit = mb(1280);
+        let last = |rss: u64, ago: u64| {
+            Some(LastTrim {
+                rss: mb(rss),
+                ago: s(ago),
+                took: Duration::from_millis(20),
+            })
+        };
+        // Below 80% of the limit (1024 MiB): never, however long ago.
+        assert!(!trim_due(mb(900), limit, None));
+        assert!(!trim_due(mb(1023), limit, last(500, 3600)));
+        // Under pressure: the first one at once.
+        assert!(trim_due(mb(1024), limit, None));
+        // Then only after 64 MiB of growth and 30 s.
+        assert!(!trim_due(mb(1050), limit, last(1024, 600)));
+        assert!(!trim_due(mb(1090), limit, last(1024, 29)));
+        assert!(trim_due(mb(1090), limit, last(1024, 30)));
+        // Near the cap (92%, 1177 MiB): any growth, 5 s after the last.
+        assert!(!trim_due(mb(1180), limit, last(1180, 60)));
+        assert!(!trim_due(mb(1181), limit, last(1180, 4)));
+        assert!(trim_due(mb(1181), limit, last(1180, 5)));
+        // A 4 GiB cap: pressure from 3,276 MiB of RSS.
+        assert!(!trim_due(mb(3200), mb(4096), None));
+        assert!(under_pressure(mb(3300), mb(4096)));
+    }
+
+    #[test]
+    fn a_slow_trim_is_not_repeated_soon() {
+        let mb = |n: u64| n << 20;
+        // OCI: a 2.37 s trim. Near the cap and grown, still not before
+        // 50 x 2.37 s = 118.5 s.
+        let slow = |ago: u64| {
+            Some(LastTrim {
+                rss: mb(3500),
+                ago: Duration::from_secs(ago),
+                took: Duration::from_millis(2370),
+            })
+        };
+        assert!(!trim_due(mb(4000), mb(4096), slow(60)));
+        assert!(!trim_due(mb(4000), mb(4096), slow(118)));
+        assert!(trim_due(mb(4000), mb(4096), slow(119)));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_rss_is_read() {
+    fn the_rss_and_the_machine_memory_are_read() {
         assert!(rss_bytes().is_some_and(|r| r > 0));
+        assert!(mem_total().is_some_and(|m| m > 0));
+        assert!(memory_limit().is_some_and(|m| m > 0));
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

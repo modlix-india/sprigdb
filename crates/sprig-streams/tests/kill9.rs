@@ -93,6 +93,7 @@ fn kill9_child() {
                         max_message_bytes: None,
                         delete_retention_ms: None,
                         created_ms: 0,
+                        key_columns: Vec::new(),
                     },
                 )
                 .await

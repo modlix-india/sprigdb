@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::world::int;
-use common::{Outcome, Spec, col_nn, load_mem, run_ours, session, text_col};
+use common::{Outcome, Spec, col_nn, load_mem, run_ours, run_ours_params, session, text_col};
 use sprig_engine::keys::collation::Collation;
 use sprig_engine::row::{ColumnType, Value};
 use sprig_exec::{FtSpec, FullText, Persona, Result, Session};
@@ -206,4 +206,62 @@ fn other_orders_still_sort() {
         );
         assert!(ours.rows_examined > 2000, "{sql}: {}", ours.rows_examined);
     }
+}
+
+/// `AGAINST (?)`: the value bound for it is the search text, in each mode,
+/// and a `?` after it takes the next value (lead-ft, SE779; before, the
+/// planner left `MATCH`'s `?` unnumbered: 39960 "a named parameter").
+#[test]
+fn against_takes_a_bound_value() {
+    let db = db();
+    let s = sess();
+    for mode in ["", " IN BOOLEAN MODE", " WITH QUERY EXPANSION"] {
+        let lit = format!(
+            "SELECT id, MATCH(body) AGAINST('x'{mode}) FROM d WHERE MATCH(body) AGAINST('x'{mode}) AND g = 3 ORDER BY id LIMIT 7"
+        );
+        let prep = format!(
+            "SELECT id, MATCH(body) AGAINST(?{mode}) FROM d WHERE MATCH(body) AGAINST(?{mode}) AND g = ? ORDER BY id LIMIT 7"
+        );
+        let want = run_ours(&db, &s, &lit, None);
+        let got = run_ours_params(
+            &db,
+            &s,
+            &prep,
+            None,
+            &[Value::str("x"), Value::str("x"), int(3)],
+        );
+        assert_eq!(
+            rows(&got.outcome, &prep),
+            rows(&want.outcome, &lit),
+            "{prep}"
+        );
+        assert_eq!(rows(&want.outcome, &lit).len(), 7, "{lit}");
+    }
+    // Too few values: the servers' 1210.
+    let short = run_ours_params(
+        &db,
+        &s,
+        "SELECT id FROM d WHERE MATCH(body) AGAINST(?) AND g = ?",
+        None,
+        &[Value::str("x")],
+    );
+    assert!(
+        matches!(short.outcome, Outcome::Error(1210, _)),
+        "{:?}",
+        short.outcome
+    );
+    // `X'..'`: the text of those bytes (bound values written in as hex).
+    let hex = run_ours(
+        &db,
+        &s,
+        "SELECT COUNT(*) FROM d WHERE MATCH(body) AGAINST(X'78')",
+        None,
+    );
+    let lit = run_ours(
+        &db,
+        &s,
+        "SELECT COUNT(*) FROM d WHERE MATCH(body) AGAINST('x')",
+        None,
+    );
+    assert_eq!(rows(&hex.outcome, "hex"), rows(&lit.outcome, "lit"));
 }

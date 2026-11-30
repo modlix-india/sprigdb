@@ -39,8 +39,13 @@ fn param(e: &Expr) -> Option<usize> {
 fn number(stmt: &mut Statement) -> usize {
     let mut n = 0usize;
     let _ = ast::visit_expressions_mut(stmt, |e: &mut Expr| {
-        if let Expr::Value(v) = e
-            && let ast::Value::Placeholder(p) = &mut v.value
+        let v = match e {
+            Expr::Value(v) => v,
+            // `AGAINST`'s text is a value, not an expression.
+            Expr::MatchAgainst { match_value, .. } => match_value,
+            _ => return ControlFlow::Continue(()),
+        };
+        if let ast::Value::Placeholder(p) = &mut v.value
             && p == "?"
         {
             *p = format!("?#{n}");

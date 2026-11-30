@@ -162,6 +162,62 @@ fn a_damaged_stream_is_refused_and_undone() {
     );
 }
 
+/// A follower's restore over what its copy held (RocksDB stages the
+/// snapshot in SST files and switches it in at once): the unit ends equal
+/// to the source, rows only the old copy had are gone, the neighbour unit
+/// is untouched, and a damaged stream leaves the old copy whole.
+#[test]
+fn a_replica_is_replaced_whole_or_not_at_all() {
+    let (da, db) = (Dir::new("snap-r1"), Dir::new("snap-r2"));
+    let a = Engine::open(engine_cfg(&da, StoreKind::Rocks, SyncMode::Off)).unwrap();
+    fill(&a);
+    let mut buf = Vec::new();
+    let x = a.export_unit_to(UnitId(7), &mut buf).unwrap();
+    let b = Engine::open(engine_cfg(&db, StoreKind::Rocks, SyncMode::Off)).unwrap();
+    for i in 0..50u32 {
+        put(
+            &b,
+            &[
+                (key(7, 100_000 + i), Some("stale")),
+                (key(7, i), Some("old")),
+                (key(8, i), Some("neighbour")),
+            ],
+        );
+    }
+    settle(&b);
+    let before7 = b.unit_checksum(UnitId(7)).unwrap();
+    let before8 = b.unit_checksum(UnitId(8)).unwrap();
+    // Damaged: refused, and the old copy is still all there.
+    let mut bad = buf.clone();
+    let n = bad.len();
+    bad[n / 2] ^= 0x55;
+    assert!(
+        b.replace_unit_durably(UnitId(7), &mut bad.as_slice())
+            .is_err()
+    );
+    assert_eq!(b.unit_checksum(UnitId(7)).unwrap(), before7);
+    // Whole: the source's copy, nothing of the old one.
+    assert_eq!(
+        b.replace_unit_durably(UnitId(7), &mut buf.as_slice())
+            .unwrap(),
+        x.index
+    );
+    assert_eq!(b.unit_checksum(UnitId(7)).unwrap(), x.checksum);
+    assert_eq!(get(&b, &key(7, 100_001)), None);
+    for i in [0u32, 1, 3, 7, 21, 299] {
+        assert_eq!(get(&a, &key(7, i)), get(&b, &key(7, i)), "row {i}");
+    }
+    assert_eq!(b.unit_checksum(UnitId(8)).unwrap(), before8);
+    // Nothing staged is left behind, and it survives a restart.
+    assert!(
+        std::fs::read_dir(db.0.join("snapshot-stage")).map_or(true, |mut d| d.next().is_none())
+    );
+    drop(b);
+    let b = Engine::open(engine_cfg(&db, StoreKind::Rocks, SyncMode::Off)).unwrap();
+    assert_eq!(b.unit_checksum(UnitId(7)).unwrap(), x.checksum);
+    assert_eq!(b.unit_checksum(UnitId(8)).unwrap(), before8);
+}
+
 /// An export taken while commits keep coming is one point in time: every
 /// commit wrote two rows of the unit, and the snapshot has both or neither.
 #[test]

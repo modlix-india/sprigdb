@@ -1284,6 +1284,72 @@ async fn a_write_over_a_newer_commit_fails_on_mariadb_only() {
     assert_eq!(w.k(&e, &f, 3).await, Some(1));
 }
 
+/// SE824: an upsert colliding with a row changed (or inserted) since the
+/// transaction's snapshot fails with 1020 on MariaDB's port and rolls the
+/// transaction back, as MariaDB 11.8 does (`ON DUPLICATE KEY UPDATE`,
+/// `REPLACE`, `INSERT IGNORE`, multi-row); MySQL's port has no such check,
+/// and a transaction without a snapshot yet has nothing to conflict with.
+#[tokio::test]
+async fn an_upsert_over_a_newer_commit_fails_on_mariadb_only() {
+    let (e, f, _d) = sysbench(3).await;
+    let mut w = Sess::mariadb();
+    let upserts = [
+        "INSERT INTO sbtest1(id, k) VALUES (1, 7) ON DUPLICATE KEY UPDATE k = k + 1",
+        "REPLACE INTO sbtest1(id, k) VALUES (1, 7)",
+        "INSERT IGNORE INTO sbtest1(id, k) VALUES (1, 7)",
+        "INSERT INTO sbtest1(id, k) VALUES (2, 7), (1, 7) ON DUPLICATE KEY UPDATE k = k + 1",
+    ];
+    for (n, sql) in upserts.iter().enumerate() {
+        let mut a = Sess::mariadb();
+        a.begin(&e);
+        assert_eq!(a.k(&e, &f, 3).await, Some(30), "{sql}");
+        let v = i64::try_from(n).unwrap() + 100;
+        w.run(&e, &f, &format!("UPDATE sbtest1 SET k = {v} WHERE id = 1"))
+            .await
+            .unwrap();
+        let err = a.run(&e, &f, sql).await.unwrap_err();
+        assert_eq!(err.protocol().mysql_errno, 1020, "{sql}");
+        assert!(!a.txn.is_open(), "{sql}: 1020 rolls the transaction back");
+        assert_eq!(w.k(&e, &f, 1).await, Some(v), "{sql}: nothing written");
+        assert_eq!(w.k(&e, &f, 2).await, Some(20), "{sql}: nothing written");
+    }
+    // A row another transaction inserted after the snapshot: 1020 too.
+    let mut a = Sess::mariadb();
+    a.begin(&e);
+    assert_eq!(a.k(&e, &f, 3).await, Some(30));
+    w.run(&e, &f, "INSERT INTO sbtest1(id, k) VALUES (60, 600)")
+        .await
+        .unwrap();
+    let err = a
+        .run(
+            &e,
+            &f,
+            "INSERT INTO sbtest1(id, k) VALUES (60, 1) ON DUPLICATE KEY UPDATE k = k + 1",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.protocol().mysql_errno, 1020);
+    // MySQL's port: the upsert works on the latest row.
+    let mut m = Sess::mysql();
+    m.begin(&e);
+    assert_eq!(m.k(&e, &f, 3).await, Some(30));
+    w.run(&e, &f, "UPDATE sbtest1 SET k = 1000 WHERE id = 1")
+        .await
+        .unwrap();
+    m.run(&e, &f, upserts[0]).await.unwrap();
+    m.txn.commit().await.unwrap();
+    assert_eq!(w.k(&e, &f, 1).await, Some(1001));
+    // No snapshot yet (the upsert is the first statement): no conflict.
+    let mut a = Sess::mariadb();
+    a.begin(&e);
+    w.run(&e, &f, "UPDATE sbtest1 SET k = 2000 WHERE id = 1")
+        .await
+        .unwrap();
+    a.run(&e, &f, upserts[0]).await.unwrap();
+    a.txn.commit().await.unwrap();
+    assert_eq!(w.k(&e, &f, 1).await, Some(2001));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lock_wait_times_out_and_the_transaction_stays() {
     let (e, f, _d) = sysbench(3).await;

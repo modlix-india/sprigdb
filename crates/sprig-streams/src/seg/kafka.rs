@@ -870,13 +870,20 @@ impl Topics for RoutedTopics {
             }
         }
         for f in self.gate.fan_in(p).await {
-            if let Some(r) = self
-                .eng
-                .fan_in_record(p.tenant_id, &f)
-                .await
-                .map_err(|e| internal(&e))?
-            {
-                out.push(EngineStreams::info(p.tenant_id, &r, self.eng.defaults));
+            // A fan-in topic's id is given the first time it is listed, a
+            // write into the reader's unit: on a gateway that doesn't lead
+            // that unit it answers 39110 until the leader has given it.
+            // Only that topic is left out of this answer (SE985); failing
+            // the whole listing hid every topic of the tenant there, so a
+            // stream just made by SQL answered UNKNOWN_TOPIC_OR_PARTITION.
+            match self.eng.fan_in_record(p.tenant_id, &f).await {
+                Ok(Some(r)) => {
+                    out.push(EngineStreams::info(p.tenant_id, &r, self.eng.defaults));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(topic = %f.name, error = %e, "kafka: a fan-in topic not listed here");
+                }
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -979,6 +986,7 @@ impl Topics for RoutedTopics {
             max_message_bytes: t.configs.max_message_bytes,
             delete_retention_ms: None,
             created_ms: super::now_ms(),
+            key_columns: Vec::new(),
         };
         if validate_only {
             return Ok(TopicInfo {

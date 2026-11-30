@@ -42,7 +42,13 @@ pub struct EngineUnit {
     opts: TxnOptions,
     /// A fixed clock for tests (`i64::MIN`: the system's).
     clock: Arc<AtomicI64>,
+    /// Whether another node is known to lead a unit (a replicated node's
+    /// Raft view); `None`: never.
+    elsewhere: Option<LeaderProbe>,
 }
+
+/// Answers whether another node is known to lead a unit.
+pub type LeaderProbe = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 impl std::fmt::Debug for EngineUnit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,6 +71,7 @@ impl EngineUnit {
             engine: None,
             opts,
             clock: Arc::new(AtomicI64::new(i64::MIN)),
+            elsewhere: None,
         }
     }
 
@@ -74,6 +81,14 @@ impl EngineUnit {
         let mut u = Self::new(Arc::new(engine.clone()));
         u.engine = Some(engine);
         u
+    }
+
+    /// Tells the unit how to learn that another node leads a unit, so a
+    /// batch refused after a leadership change here is answered at once.
+    #[must_use]
+    pub fn with_leader_probe(mut self, probe: LeaderProbe) -> Self {
+        self.elsewhere = Some(probe);
+        self
     }
 
     /// Fixes the clock at `ms` for tests (`None`: the system's again).
@@ -117,6 +132,12 @@ impl Unit for EngineUnit {
 
     fn leader_epoch(&self, key: &[u8]) -> u64 {
         self.path.leader_epoch_of(self.path.unit_of(key))
+    }
+
+    fn led_elsewhere(&self, key: &[u8]) -> bool {
+        self.elsewhere
+            .as_ref()
+            .is_some_and(|f| f(self.path.unit_of(key)))
     }
 
     fn now_ms(&self) -> i64 {

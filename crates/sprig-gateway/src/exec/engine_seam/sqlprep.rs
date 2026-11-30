@@ -29,10 +29,11 @@ use crate::exec::QueryAttrs;
 use crate::pipeline::{ExecCtx, ResultSink, RowFormat};
 
 /// The session's prepared statements made by `PREPARE`, by lower-case
-/// name.
+/// name: each one's text and the database current when it was prepared
+/// (the one its names without a database mean, SE777).
 #[derive(Debug, Default)]
 pub(in crate::exec) struct SqlPrepared {
-    texts: HashMap<String, Bytes>,
+    texts: HashMap<String, (Bytes, Option<String>)>,
 }
 
 /// A statement of this family, as read from its text.
@@ -321,6 +322,9 @@ struct Mark {
     item: Option<std::ops::Range<usize>>,
     /// A `LIMIT` or `OFFSET` count: written in as a bare number.
     count: bool,
+    /// `AGAINST`'s text (`AGAINST (?`): written in as a bare literal, the
+    /// only form `MATCH` takes.
+    against: bool,
 }
 
 /// The outermost select list's items that have no alias, as byte ranges:
@@ -424,6 +428,7 @@ fn placeholders(text: &[u8], opts: LexOptions) -> Vec<Mark> {
             count: k > 0
                 && (is_word(sig[k - 1], &[b"LIMIT", b"OFFSET"])
                     || k > 2 && punct(sig[k - 1], b",") && is_word(sig[k - 3], &[b"LIMIT"])),
+            against: k > 1 && punct(sig[k - 1], b"(") && is_word(sig[k - 2], &[b"AGAINST"]),
             at: t.range(),
             item: items
                 .iter()
@@ -440,7 +445,7 @@ fn written(text: &[u8], marks: &[Mark], args: &[String]) -> Bytes {
     let mut at = 0;
     for (i, (m, a)) in marks.iter().zip(args).enumerate() {
         out.extend_from_slice(&text[at..m.at.start]);
-        if m.count {
+        if m.count || m.against {
             out.extend_from_slice(a.as_bytes());
         } else {
             out.push(b'(');
@@ -479,6 +484,35 @@ impl PassSession {
         }
     }
 
+    /// `form` as the client wrote it (SE777). The name layer rewrites the
+    /// string of `PREPARE ... FROM '...'` and `EXECUTE IMMEDIATE '...'` (and
+    /// any argument naming a table) to physical names; kept and run again
+    /// at `EXECUTE` through every layer, such a text would read its
+    /// physical schema as a database name the tenant doesn't have. The
+    /// client's own statement is kept instead, when it reads as the same
+    /// statement; the name layer has checked it already.
+    fn sql_prep_as_written(&self, form: Form) -> Form {
+        let Some(entry) = self.eng.entry.as_deref() else {
+            return form;
+        };
+        let Ok(text) = self.engine_reading(entry) else {
+            return form;
+        };
+        let Ok(Some(client)) = read(&text, self.reading_lex(), self.persona) else {
+            return form;
+        };
+        let same = match (&form, &client) {
+            (Form::Prepare { name: a, .. }, Form::Prepare { name: b, .. })
+            | (Form::Execute { name: a, .. }, Form::Execute { name: b, .. })
+            | (Form::Deallocate { name: a }, Form::Deallocate { name: b }) => {
+                a.eq_ignore_ascii_case(b)
+            }
+            (Form::Immediate { .. }, Form::Immediate { .. }) => true,
+            _ => false,
+        };
+        if same { client } else { form }
+    }
+
     /// Whether `text` can be prepared: not empty, not one of this family
     /// (1295), and bound by the engine without an error.
     fn sql_prep_check(
@@ -501,6 +535,9 @@ impl PassSession {
         // A text no layer reads: the servers' syntax error, near its start.
         let reading = self.engine_reading(text)?;
         self.refuse_hidden_columns(text)?;
+        if let Some(e) = self.no_database(current, &reading) {
+            return Err(e);
+        }
         if let super::Bound::Elsewhere { .. } = self.engine_bind(cat, current, &reading)?
             && !statement_word(text, opts)
         {
@@ -571,6 +608,64 @@ impl PassSession {
         true
     }
 
+    /// `AGAINST (?)` takes a literal: a variable's value is written in as
+    /// one (`NULL` when it has none). `false` for any other expression,
+    /// which `MATCH` can't take.
+    fn sql_prep_against(
+        &mut self,
+        cx: &ExecCtx<'_>,
+        marks: &[Mark],
+        args: &mut [String],
+        opts: LexOptions,
+    ) -> bool {
+        let nbe = self.lex_opts().0.no_backslash_escapes;
+        for (m, a) in marks.iter().zip(args.iter_mut()) {
+            if !m.against {
+                continue;
+            }
+            if a.starts_with('@') && !a.starts_with("@@") {
+                let name = a[1..]
+                    .trim_matches(|c| matches!(c, '`' | '\'' | '"'))
+                    .to_ascii_lowercase();
+                *a = match self.user_var_text(cx, &name) {
+                    None => "NULL".to_owned(),
+                    Some(v) => match String::from_utf8(v) {
+                        Ok(t) => sprig_sql::names::rewrite::sql_string(&t, nbe),
+                        Err(e) => {
+                            use std::fmt::Write as _;
+                            let mut h = String::from("X'");
+                            for b in e.as_bytes() {
+                                let _ = write!(h, "{b:02X}");
+                            }
+                            h.push('\'');
+                            h
+                        }
+                    },
+                };
+                continue;
+            }
+            // One literal token: a string, a number or NULL.
+            let Ok(tokens) = lex::lex(a.as_bytes(), &opts) else {
+                return false;
+            };
+            let sig: Vec<&Token> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+            let literal = match sig.as_slice() {
+                [t] => {
+                    matches!(
+                        t.kind,
+                        TokenKind::String | TokenKind::Number | TokenKind::HexString
+                    ) || (t.kind == TokenKind::Word
+                        && t.bytes(a.as_bytes()).eq_ignore_ascii_case(b"NULL"))
+                }
+                _ => false,
+            };
+            if !literal {
+                return false;
+            }
+        }
+        true
+    }
+
     /// `PREPARE`, `EXECUTE` and `DEALLOCATE PREPARE`: `Some` once
     /// answered; `None` when the statement isn't one of them, or the
     /// tenant has databases outside the engine (MariaDB answers them then).
@@ -593,13 +688,16 @@ impl PassSession {
         if self.backend_in_txn() || !all_engine(cat) {
             return Ok(None);
         }
+        // The statement as the engine reads it (default-mode SQL); the text
+        // it prepares is the session's, read with the session's options.
         let opts = self.lex_opts().0;
-        let form = match read(sql, opts, self.persona) {
+        let form = match read(sql, self.reading_lex(), self.persona) {
             Ok(Some(f)) => f,
             Ok(None) => return Ok(None),
             Err(e) => return self.fail(out, &e).await.map(Some),
         };
-        let (text, args) = match form {
+        let form = self.sql_prep_as_written(form);
+        let (text, args, prepared_in) = match form {
             Form::Prepare { name, source } => {
                 let text = self.sql_prep_source(cx, source);
                 // Checked as the engine binds it: an error is the
@@ -608,10 +706,11 @@ impl PassSession {
                 if let Err(e) = self.sql_prep_check(cat, current, &text, opts) {
                     return self.fail(out, &e).await.map(Some);
                 }
+                let db = self.current_logical();
                 self.eng
                     .sql_prep
                     .texts
-                    .insert(name.to_ascii_lowercase(), text);
+                    .insert(name.to_ascii_lowercase(), (text, db));
                 return self
                     .sql_prep_ok(cx, more, b"Statement prepared", out)
                     .await
@@ -633,17 +732,18 @@ impl PassSession {
                 return self.sql_prep_ok(cx, more, b"", out).await.map(Some);
             }
             Form::Execute { name, args } => {
-                let Some(text) = self.eng.sql_prep.texts.get(&name.to_ascii_lowercase()) else {
+                let Some((text, db)) = self.eng.sql_prep.texts.get(&name.to_ascii_lowercase())
+                else {
                     return self.fail(out, &unknown(&name, "EXECUTE")).await.map(Some);
                 };
-                (text.clone(), args)
+                (text.clone(), args, Some(db.clone()))
             }
             Form::Immediate { source, args } => {
                 let text = self.sql_prep_source(cx, source);
                 if let Err(e) = self.sql_prep_check(cat, current, &text, opts) {
                     return self.fail(out, &e).await.map(Some);
                 }
-                (text, args)
+                (text, args, None)
             }
         };
         let marks = placeholders(&text, opts);
@@ -654,12 +754,42 @@ impl PassSession {
         if !self.sql_prep_counts(cx, &marks, &mut args) {
             return self.fail(out, &bad_args()).await.map(Some);
         }
+        if !self.sql_prep_against(cx, &marks, &mut args, opts) {
+            let e = SprigError::new(
+                sprig_common::SprigCode::NotOnEngine,
+                "an expression as the argument for AGAINST (?): pass a string, a number, NULL or a user variable",
+            );
+            return self.fail(out, &e).await.map(Some);
+        }
         self.sql_prep_params(cx, &mut args);
         let run = written(&text, &marks, &args);
         let attrs = QueryAttrs::default();
-        Box::pin(self.tenant_text(cx, &run, &attrs, more, format, out))
-            .await
-            .map(Some)
+        // The text runs in the database current when it was prepared, as on
+        // both servers: after a `USE`, a name without a database still means
+        // the table it meant at `PREPARE`, and `DATABASE()` answers that
+        // database (SE777).
+        let swapped = prepared_in
+            .filter(|db| *db != self.current_logical())
+            .map(|db| self.sql_prep_database(db));
+        let r = Box::pin(self.tenant_text(cx, &run, &attrs, more, format, out)).await;
+        if let Some(back) = swapped {
+            self.sql_prep_database(back);
+        }
+        r.map(Some)
+    }
+
+    /// Makes `db` the session's current database (`None`: none) for the
+    /// engine path, and gives back the one it was. Only on a tenant whose
+    /// databases are all the engine's, where the current database is the
+    /// tenant session's alone (MariaDB's connection holds none,
+    /// `use_engine_database`).
+    fn sql_prep_database(&mut self, db: Option<String>) -> Option<String> {
+        let was = self.current_logical();
+        if let Some(ts) = self.tenant.as_deref_mut() {
+            ts.current = db;
+        }
+        self.eng.stale();
+        was
     }
 }
 
@@ -723,5 +853,14 @@ mod tests {
         );
         // A `?` inside a string isn't a placeholder.
         assert!(placeholders(b"SELECT '?' FROM t", opts()).is_empty());
+        // `AGAINST (?`: written in bare, the only form MATCH takes.
+        let text = b"SELECT id FROM t WHERE MATCH (b) AGAINST (? IN BOOLEAN MODE) AND id > ?";
+        let marks = placeholders(text, opts());
+        assert!(marks[0].against && !marks[1].against);
+        let args: Vec<String> = ["'+x -y'", "3"].iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            &written(text, &marks, &args)[..],
+            &b"SELECT id FROM t WHERE MATCH (b) AGAINST ('+x -y' IN BOOLEAN MODE) AND id > (3)"[..]
+        );
     }
 }

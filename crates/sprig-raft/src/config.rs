@@ -91,12 +91,15 @@ pub struct RaftConfig {
     pub snapshot_bytes_per_second: u64,
     /// A follower restores a snapshot that came as a file on a thread of
     /// its own ([`crate::StateMachine::importer`]: the engine's units), so
-    /// a large unit's ingest doesn't hold up the node's other groups; the
-    /// group itself takes no message until the restore ends. Off (the
-    /// default): restored on the driver. Not on by default yet: with it on,
-    /// a replica re-added and restarted in quick succession once found its
-    /// stream log refusing to open (its floor above the Raft log's commit
-    /// index), probably a node stopped while such a restore ran.
+    /// a large unit's ingest doesn't hold up the driver: the node's other
+    /// groups, its heartbeats and its own replies go on, and the group
+    /// itself takes no message until the restore ends (nothing piles up
+    /// for it). Off (the default): restored on the driver. Still off by
+    /// default: with it on, a read copy removed, dropped and its node
+    /// restarted right after a restore found its stream log refusing to
+    /// open (its floor above the Raft log's commit index) in 3 of 5 runs of
+    /// `repl_streams::a_read_copy_removed_and_added_again_catches_up`
+    /// (0 of 5 with it off); SE999.
     pub restore_off_driver: bool,
     /// The peers that can't take a snapshot in chunks (a node of an older
     /// build, during a rolling upgrade): this node sends them the file's

@@ -102,6 +102,10 @@ pub(crate) struct General {
     pub catalog_version: u64,
     /// The current database's logical name.
     pub current: Option<String>,
+    /// The tenant's `lower_case_table_names` when it was bound: database
+    /// names compare in lower case (`true`) or exactly (`false`, so that
+    /// `CRM` and `crm` stay two databases).
+    pub lower_case: bool,
     /// The locking clause (`FOR UPDATE`, `LOCK IN SHARE MODE`, `FOR
     /// SHARE`): every row read is locked.
     pub lock: Option<crate::engine::plan::RowLock>,
@@ -236,6 +240,18 @@ pub(crate) fn bind_tableless(
 /// Whether a statement names a table: any name in a `FROM` other than a
 /// common table expression the statement defines.
 fn names_table(stmt: &Statement) -> bool {
+    names_table_where(stmt, false)
+}
+
+/// Whether a statement names a table without its database (a one-part
+/// name that is no common table expression of the statement, nor `DUAL`):
+/// with no current database, both servers answer 1046 for it (SE777).
+pub(crate) fn names_unqualified_table(stmt: &Statement) -> bool {
+    names_table_where(stmt, true)
+}
+
+/// [`names_table`]; `unqualified`: one-part names only.
+fn names_table_where(stmt: &Statement, unqualified: bool) -> bool {
     struct Ctes(std::collections::HashSet<String>);
     impl sqlparser::ast::Visitor for Ctes {
         type Break = ();
@@ -259,7 +275,7 @@ fn names_table(stmt: &Statement) -> bool {
             }
             _ => false,
         };
-        if cte {
+        if cte || (unqualified && n.0.len() != 1) {
             return std::ops::ControlFlow::Continue(());
         }
         found = true;
@@ -360,6 +376,7 @@ fn bind_in(
         params: a.params,
         catalog_version: cx.names.version(),
         current: cx.current.map(|d| cx.names.db_name(d)),
+        lower_case: cx.names.lower_case(),
         top,
         lock,
         lock_each: None,
@@ -713,12 +730,12 @@ impl Engine {
         let fulltext = if dry {
             None
         } else {
-            crate::engine::fulltext::manager().and_then(|m| {
+            crate::engine::fulltext::manager().map(|m| {
                 let tables = g
                     .tables
                     .iter()
                     .zip(&spaces)
-                    .filter(|(t, _)| !t.def.fulltext.is_empty())
+                    .filter(|(t, _)| !t.def.fulltext.is_empty() || !t.def.search.is_empty())
                     .map(|(t, sp)| crate::engine::fulltext::StmtTable {
                         schema: t.plan.schema.clone(),
                         name: t.plan.name.clone(),
@@ -818,8 +835,13 @@ impl Engine {
             let mut ctx = Ctx::with_params(&session, a.params);
             if g.explain_note
                 && session.persona == sprig_exec::Persona::MySql
-                && let Some(text) =
-                    expanded::expanded(&g.stmt, &g.tables, g.current.as_deref(), &g.written)
+                && let Some(text) = expanded::expanded(
+                    &g.stmt,
+                    &g.tables,
+                    g.current.as_deref(),
+                    g.lower_case,
+                    &g.written,
+                )
             {
                 ctx.note(1003, text);
             }

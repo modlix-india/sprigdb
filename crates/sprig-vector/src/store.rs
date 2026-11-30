@@ -133,7 +133,9 @@ impl Store {
     }
 
     /// Removes every vector (the disk form becomes an empty graph in
-    /// memory; its files are replaced at its next generation).
+    /// memory). The disk form's files stay: the caller voids and removes
+    /// them (the gateway's `ondisk::clear_files`), or a restart would open
+    /// them again.
     pub fn clear(&mut self) {
         match self {
             Self::Mem(g) => g.clear(),
@@ -224,6 +226,22 @@ impl Items for GraphItems<'_> {
 }
 
 /// Writes the live vectors of an in-memory graph as an index file at
+/// `path` (through a temporary name, renamed when complete).
+///
+/// # Errors
+/// The file couldn't be written.
+pub fn write_disk(g: &Graph, path: &Path, o: &BuildOpts) -> io::Result<BuildStats> {
+    let p = g.params();
+    let items = GraphItems {
+        dims: p.dims,
+        items: g.live().collect(),
+    };
+    let mut o = o.clone();
+    o.metric = p.metric;
+    disk::build(&items, path, &o, None)
+}
+
+/// Writes the live vectors of an in-memory graph as an index file at
 /// `path` and opens it (`open`: the codes and mode to open with).
 ///
 /// # Errors
@@ -234,14 +252,7 @@ pub fn to_disk(
     o: &BuildOpts,
     open: &OpenOpts,
 ) -> io::Result<(DiskIndex, BuildStats)> {
-    let p = g.params();
-    let items = GraphItems {
-        dims: p.dims,
-        items: g.live().collect(),
-    };
-    let mut o = o.clone();
-    o.metric = p.metric;
-    let st = disk::build(&items, path, &o, None)?;
+    let st = write_disk(g, path, o)?;
     Ok((DiskIndex::open(path, open)?, st))
 }
 

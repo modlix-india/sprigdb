@@ -345,7 +345,18 @@ impl RocksStore {
             })
             .collect::<Vec<_>>();
         let db = DB::open_cf_descriptors(&db_opts, path, cfs).map_err(|e| rocks_err(&e, "open"))?;
-        let sst_opts = cf_options(&opts.tuning, opts.memtable_bytes, &cache, &wbm, None);
+        let mut sst_opts = cf_options(&opts.tuning, opts.memtable_bytes, &cache, &wbm, None);
+        // SST files written for ingestion (a snapshot restore stages GBs)
+        // go to disk as they are written, not in one burst of dirty pages
+        // that makes the kernel throttle every writer of the host.
+        sst_opts.set_bytes_per_sync(1 << 20);
+        // LZ4 throughout: an SST writer compresses on its caller's thread and
+        // would otherwise take the column family's bottom-level zstd (a 3.2 GB
+        // staged restore ran at about 56 MB/s). Compactions recompress what
+        // reaches the bottom anyway.
+        sst_opts.set_compression_per_level(&[]);
+        sst_opts.set_compression_type(DBCompressionType::Lz4);
+        sst_opts.set_bottommost_compression_type(DBCompressionType::Lz4);
         Ok(Self {
             point_iters: PointIters::new(),
             db,
@@ -412,6 +423,19 @@ impl RocksStore {
         w.finish().map_err(|e| rocks_err(&e, "sst finish"))
     }
 
+    /// A new SST file at `path` to fill entry by entry (ascending keys of the
+    /// data column family), with the data column family's table options,
+    /// so it can be ingested as it is ([`RocksStore::write_sst`] for a
+    /// whole list at once).
+    ///
+    /// # Errors
+    /// RocksDB failed to create the file.
+    pub fn sst_sink(&self, path: &Path) -> Result<SstSink<'_>> {
+        let mut w = SstFileWriter::create(&self.sst_opts);
+        w.open(path).map_err(|e| rocks_err(&e, "sst open"))?;
+        Ok(SstSink { w })
+    }
+
     /// Moves SST files into `cf` (they become part of the store at once,
     /// durable, without a rewrite).
     ///
@@ -429,6 +453,40 @@ impl RocksStore {
     #[must_use]
     pub fn statistics(&self) -> Option<String> {
         self.db.property_value("rocksdb.stats").ok().flatten()
+    }
+}
+
+/// An SST file being written for ingestion ([`RocksStore::sst_sink`]).
+pub struct SstSink<'a> {
+    w: SstFileWriter<'a>,
+}
+
+impl SstSink<'_> {
+    /// Adds an entry; keys must come in ascending order.
+    ///
+    /// # Errors
+    /// RocksDB refused it (a key out of order).
+    pub fn put(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
+        self.w.put(k, v).map_err(|e| rocks_err(&e, "sst put"))
+    }
+
+    /// Adds a range deletion of `[start, end)`. Once ingested it deletes the
+    /// store's older entries there, never this file's own.
+    ///
+    /// # Errors
+    /// RocksDB refused it.
+    pub fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<()> {
+        self.w
+            .delete_range(start, end)
+            .map_err(|e| rocks_err(&e, "sst delete range"))
+    }
+
+    /// Finishes the file.
+    ///
+    /// # Errors
+    /// RocksDB failed to write it.
+    pub fn finish(mut self) -> Result<()> {
+        self.w.finish().map_err(|e| rocks_err(&e, "sst finish"))
     }
 }
 

@@ -434,6 +434,7 @@ async fn offsets_and_groups_are_engine_records() {
         max_message_bytes: None,
         delete_retention_ms: Some(5 * 3_600_000),
         created_ms: 1,
+        key_columns: vec!["user_id".into(), "region".into()],
     };
     let made = r.create(5, t.clone()).await.unwrap().unwrap();
     assert_eq!(made.stream_id, 1);
@@ -442,6 +443,14 @@ async fn offsets_and_groups_are_engine_records() {
         r.topics(5).unwrap()[0].delete_retention_ms,
         Some(5 * 3_600_000)
     );
+    // So is its KEY (...) (SE986); a record without one reads as none.
+    assert_eq!(r.topics(5).unwrap()[0].key_columns, ["user_id", "region"]);
+    let old: records::TopicRecord = serde_json::from_str(
+        r#"{"name":"db.o","stream_id":9,"partitions":1,"retention_ms":null,
+            "retention_bytes":null,"compact":null,"max_message_bytes":null,"created_ms":1}"#,
+    )
+    .unwrap();
+    assert!(old.key_columns.is_empty());
     assert!(r.create(5, t.clone()).await.unwrap().is_none());
     let mut t2 = t.clone();
     t2.name = "db.t".into();

@@ -32,6 +32,10 @@ use crate::engine_snap::EngineSnapshots;
 use crate::error::RaftError;
 use crate::logstore::LogStore;
 use crate::node::{Node, NodeOptions, Observer};
+
+/// The longest wait between two asks for a preferred unit's leadership that
+/// didn't bring it ([`EngineNode::prefer_leaders`], SE826).
+const MAX_ASK_GAP: Duration = Duration::from_secs(8);
 use crate::transport::Transport;
 use crate::{GroupId, NodeId};
 
@@ -262,6 +266,7 @@ impl EngineNode {
         // The simulator steps every thread itself: snapshots stay on the
         // driver there.
         config.snapshot_off_driver &= !inline;
+        config.restore_off_driver &= !inline;
         // A unit's log is trimmed at open to what the store holds, never
         // past an observer's floor (the change log, the archive).
         if config.recovery_cap.is_none() {
@@ -435,7 +440,9 @@ impl EngineNode {
     /// held here whose `preferred` leader is this node, and that another
     /// replica leads while this one is caught up, asks for its leadership
     /// (a transfer through the current leader, at most once per
-    /// `3 * every` per unit). Nothing is asked during the first `settle`
+    /// `3 * every` per unit, and that gap doubles, up to [`MAX_ASK_GAP`],
+    /// each time an ask didn't bring the leadership: the leader declines a
+    /// replica that lags, SE826). Nothing is asked during the first `settle`
     /// (a restarted node catches up first). Units `preferred` names no
     /// node for are left wherever their elections put them. Runs on a
     /// thread of its own until the node closes.
@@ -453,7 +460,12 @@ impl EngineNode {
             .name(format!("sprig-raft-prefer-{}", node.id()))
             .spawn(move || {
                 let started = Instant::now();
-                let mut asked: HashMap<GroupId, Instant> = HashMap::new();
+                // Per unit: when it was last asked for, and how long to wait
+                // before asking again. The wait doubles each time an ask
+                // didn't bring the leadership (the leader declines a lagging
+                // replica, or the transfer aborted), up to `MAX_ASK_GAP`, and
+                // starts again at `every * 3` once this node leads (SE826).
+                let mut asked: HashMap<GroupId, (Instant, Duration)> = HashMap::new();
                 while !node.is_closed() {
                     std::thread::sleep(every);
                     if started.elapsed() < settle {
@@ -465,20 +477,26 @@ impl EngineNode {
                             continue;
                         }
                         let Some(st) = node.status(g) else { continue };
+                        if st.is_leader {
+                            asked.remove(&g);
+                            continue;
+                        }
                         let caught_up = st.applied >= st.committed;
-                        if st.is_leader
-                            || st.leader.is_none_or(|l| l == me)
+                        if st.leader.is_none_or(|l| l == me)
                             || !caught_up
                             || !st.voters.contains(&me)
-                            || asked.get(&g).is_some_and(|t| t.elapsed() < every * 3)
+                            || asked.get(&g).is_some_and(|(t, gap)| t.elapsed() < *gap)
                         {
                             continue;
                         }
-                        asked.insert(g, Instant::now());
+                        let gap = asked
+                            .get(&g)
+                            .map_or(every * 3, |(_, gap)| (*gap * 2).min(MAX_ASK_GAP));
+                        asked.insert(g, (Instant::now(), gap));
                         if let Err(e) = node.request_leadership(g) {
                             tracing::debug!(group = g, error = %e, "raft: asking for a preferred unit's leadership failed");
                         } else {
-                            tracing::debug!(group = g, from = ?st.leader, "raft: asking for a preferred unit's leadership");
+                            tracing::debug!(group = g, from = ?st.leader, next_ask_ms = u64::try_from(gap.as_millis()).unwrap_or(u64::MAX), "raft: asking for a preferred unit's leadership");
                         }
                     }
                 }

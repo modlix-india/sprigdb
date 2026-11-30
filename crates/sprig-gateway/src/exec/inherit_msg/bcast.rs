@@ -69,6 +69,18 @@ const LOG: u16 = 1;
 const FLOOR: u16 = 2;
 /// `C | 1 | def object`: the last seq.
 const SEQ: u16 = 1;
+/// `M | 3 | def object | member`: the member's stream deliveries as an
+/// idempotent producer ([`Producing`]).
+const PRODUCING: u16 = 3;
+
+/// Producer ids of broadcast deliveries: bit 62 set (bit 61 clear: the
+/// stream outbox's have it), which Kafka clients' ids
+/// (`(milliseconds << 16) | broker`) don't reach for millennia.
+const PRODUCER_BIT: i64 = 1 << 62;
+
+/// The longest a member waits after a retryable failure (a leader move,
+/// an election).
+const RETRYABLE_BACKOFF: Duration = Duration::from_secs(5);
 
 /// The longest a failed member waits before its next try.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -100,6 +112,72 @@ fn entry_key(tenant: u64, def: u64, seq: u64) -> Vec<u8> {
 
 fn group(def: u64) -> String {
     format!("__sprig_ib_{def}")
+}
+
+/// A member's stream deliveries of one definition, as an idempotent
+/// producer (SE983): each batch carries the definition's producer id, this
+/// epoch and the partition's next sequence, so a delivery made again after
+/// a crash (appended, mark not yet moved) is a duplicate the log answers
+/// without appending.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Producing {
+    /// The member's instance the sequences are for (a new instance starts
+    /// again at 0).
+    stream: u64,
+    /// The producer epoch.
+    epoch: i16,
+    /// Each partition's next sequence.
+    seqs: BTreeMap<u32, i32>,
+}
+
+/// One partition's batch.
+type KeyedBatch = (sprig_streams::seg::Key, Vec<u8>);
+
+fn producing_key(a: u64, def: u64, member: u64) -> Vec<u8> {
+    let mut v = keyed(a, PRODUCING, kind::META, def);
+    memcmp::put_u64(&mut v, member);
+    v
+}
+
+fn producer_id(def: u64) -> i64 {
+    PRODUCER_BIT | i64::try_from(def & ((1u64 << 61) - 1)).unwrap_or(0)
+}
+
+/// The batches of one delivery as producer `st` (each partition's records
+/// from its next sequence), and the state after them.
+fn producer_batches(
+    st: &Producing,
+    pid: i64,
+    key: (u64, u64),
+    by_part: &BTreeMap<u32, Vec<ProduceRecord>>,
+) -> Result<(Vec<KeyedBatch>, Producing)> {
+    let mut next = st.clone();
+    let mut out = Vec::with_capacity(by_part.len());
+    for (p, recs) in by_part {
+        let base = st.seqs.get(p).copied().unwrap_or(0);
+        let count = i32::try_from(recs.len()).unwrap_or(i32::MAX);
+        let batch = sprig_proto_kafka::broker::data::ProducerBatch {
+            producer_id: pid,
+            epoch: st.epoch,
+            base_sequence: base,
+            count,
+        };
+        out.push((
+            sprig_streams::seg::Key {
+                tenant: key.0,
+                stream: key.1,
+                partition: *p,
+            },
+            encode_records(recs, Some(batch))?,
+        ));
+        // Sequences wrap from i32::MAX to 0, as Kafka's do.
+        let after = i64::from(base) + i64::from(count);
+        next.seqs.insert(
+            *p,
+            i32::try_from(after % (i64::from(i32::MAX) + 1)).unwrap_or(0),
+        );
+    }
+    Ok((out, next))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -610,13 +688,22 @@ async fn fan_out(
     if def.state != DefState::Active {
         return Ok(());
     }
+    // The marks and the log are the declarer's: the node leading its unit
+    // fans out (another node's moves would be refused, SE983).
+    if !matches!(
+        crate::node_engine::unit_leader(a),
+        crate::node_engine::UnitLeader::Here | crate::node_engine::UnitLeader::Any
+    ) {
+        return Ok(());
+    }
     let floor_key = keyed(a, FLOOR, kind::META, key.object);
-    let (floor, list) = {
+    let (floor, newest, list) = {
         let mut t = begin(eng)?;
         let floor = read_u64(&mut t, &floor_key)?.max(1);
+        let newest = read_u64(&mut t, &keyed(a, SEQ, kind::COUNTERS, key.object))?;
         let list = entries(&mut t, a, key.object, floor, PASS_ENTRIES)?;
         t.rollback();
-        (floor, list)
+        (floor, newest, list)
     };
     if list.is_empty() {
         return unlist(svc, key).await;
@@ -646,6 +733,7 @@ async fn fan_out(
     let mut blocked: std::collections::HashSet<TenantId> = std::collections::HashSet::new();
     let mut new_floor = floor;
     let mut contiguous = true;
+    let mut tried: std::collections::BTreeSet<TenantId> = std::collections::BTreeSet::new();
     for (seq, entry) in &list {
         let seq = *seq;
         let members = inherited::broadcast::members(
@@ -669,11 +757,14 @@ async fn fan_out(
             {
                 all = false;
                 blocked.insert(m);
+                // Its lag keeps growing in the gauges while it waits.
+                tried.insert(m);
                 continue;
             }
             if entry.form.with_instance && !has_instance(svc, eng, m, &def).await? {
                 continue;
             }
+            tried.insert(m);
             let skip = kept_out(svc, strict, &def, TenantId(entry.publisher), m).await;
             let name = if let Some(n) = names.get(&m) {
                 n.clone()
@@ -694,9 +785,16 @@ async fn fan_out(
                     blocked.insert(m);
                 }
                 Err(e) => {
+                    // A leader move or an election clears within seconds:
+                    // never a long wait for one (SE983).
+                    let cap = if e.retryable {
+                        RETRYABLE_BACKOFF
+                    } else {
+                        MAX_BACKOFF
+                    };
                     let wait = backoff
                         .get(&(key, m))
-                        .map_or(Duration::from_secs(1), |(_, w)| (*w * 2).min(MAX_BACKOFF));
+                        .map_or(Duration::from_secs(1), |(_, w)| (*w * 2).min(cap));
                     backoff.insert((key, m), (Instant::now() + wait, wait));
                     tracing::warn!(def = %key, member = %m, seq, error = %e, retry_in = ?wait, "broadcast delivery failed; the member's later broadcasts wait behind it");
                     all = false;
@@ -711,6 +809,7 @@ async fn fan_out(
             contiguous = false;
         }
     }
+    lag(key, newest, &list, &marks, &tried);
     if new_floor > floor {
         let retention_ms = svc
             .settings
@@ -734,6 +833,49 @@ async fn fan_out(
     Ok(())
 }
 
+/// Each member's delivery lag after a pass (SE983):
+/// `sprig_inherit_broadcast_member_lag_entries{def, member}` (entries it
+/// has yet to take) and `sprig_inherit_broadcast_member_oldest_pending_seconds`
+/// (how long the first of them has waited), for the members the pass
+/// reached; and the largest of each over them, per definition.
+fn lag(
+    key: DefKey,
+    newest: u64,
+    list: &[(u64, Entry)],
+    marks: &HashMap<u64, i64>,
+    tried: &std::collections::BTreeSet<TenantId>,
+) {
+    let now = sprig_inherit::msg::store::now_ms();
+    let (mut most, mut oldest) = (0u64, 0f64);
+    for m in tried {
+        let mark = u64::try_from(marks.get(&m.0).copied().unwrap_or(1)).unwrap_or(1);
+        let behind = (newest + 1).saturating_sub(mark.max(1));
+        let age = if behind == 0 {
+            0.0
+        } else {
+            list.iter().find(|(s, _)| *s >= mark).map_or(0.0, |(_, e)| {
+                #[allow(clippy::cast_precision_loss)] // seconds, for a gauge
+                let secs = now.saturating_sub(e.committed_ms) as f64 / 1000.0;
+                secs
+            })
+        };
+        let (d, mm) = (key.to_string(), m.0.to_string());
+        #[allow(clippy::cast_precision_loss)] // a count, for a gauge
+        let behind_f = behind as f64;
+        metrics::gauge!("sprig_inherit_broadcast_member_lag_entries", "def" => d.clone(), "member" => mm.clone())
+            .set(behind_f);
+        metrics::gauge!("sprig_inherit_broadcast_member_oldest_pending_seconds", "def" => d, "member" => mm)
+            .set(age);
+        most = most.max(behind);
+        oldest = oldest.max(age);
+    }
+    #[allow(clippy::cast_precision_loss)] // a count, for a gauge
+    let most_f = most as f64;
+    metrics::gauge!("sprig_inherit_broadcast_lag_entries", "def" => key.to_string()).set(most_f);
+    metrics::gauge!("sprig_inherit_broadcast_oldest_pending_seconds", "def" => key.to_string())
+        .set(oldest);
+}
+
 /// Removes a dropped definition's log.
 async fn clear(eng: &EngineStreams, a: u64, def: u64) -> Result<()> {
     let mut t = begin(eng)?;
@@ -746,8 +888,9 @@ async fn clear(eng: &EngineStreams, a: u64, def: u64) -> Result<()> {
 }
 
 /// One member's copy of entry `seq`: the mark moves from `mark` to the
-/// next entry and the records go into its instance, in one transaction
-/// (with `skip`, only the mark moves). `false` when the mark had moved.
+/// next entry and the records go into its queue outbox, in one transaction
+/// (with `skip`, only the mark moves); a stream's records go through
+/// [`deliver_stream`]. `false` when the mark had moved.
 #[allow(clippy::too_many_arguments)]
 async fn deliver(
     svc: &Arc<TenantServices>,
@@ -762,39 +905,12 @@ async fn deliver(
     skip: bool,
 ) -> Result<bool> {
     let id = format!("{}.{seq}", def.object_id);
+    if !skip && def.kind == DefKind::Stream {
+        return deliver_stream(svc, eng, def, m, name, seq, mark, entry, lex, &id).await;
+    }
     let mut t = begin(eng)?;
     let mut queued = None;
-    if !skip && def.kind == DefKind::Stream {
-        super::streams::ensure_instance(svc, eng, m, def, lex).await?;
-        let full = format!("{}.{}", def.db_name, def.name);
-        let topic = eng
-            .topic(m.0, &full)?
-            .ok_or_else(|| SprigError::internal("an inherited stream instance went missing"))?;
-        let parts = u32::try_from(topic.partitions.max(1)).unwrap_or(1);
-        let mut by_part: BTreeMap<u32, Vec<ProduceRecord>> = BTreeMap::new();
-        for (n, r) in entry.records.iter().enumerate() {
-            let mut r = r.record();
-            super::streams::stamp(&mut r, super::streams::TENANT_HEADER, name);
-            super::streams::stamp(&mut r, super::streams::ORIGIN_HEADER, &entry.origin);
-            super::streams::stamp(&mut r, BROADCAST_HEADER, &id);
-            let p = match r.key.as_deref() {
-                Some(k) => sprig_streams::partition::for_key(k, parts).0,
-                None => u32::try_from(n).unwrap_or(0) % parts,
-            };
-            by_part.entry(p).or_default().push(r);
-        }
-        for (p, recs) in by_part {
-            eng.log().append_in(
-                &mut t,
-                sprig_streams::seg::Key {
-                    tenant: m.0,
-                    stream: topic.stream_id,
-                    partition: p,
-                },
-                &encode_records(&recs, None)?,
-            )?;
-        }
-    } else if !skip {
+    if !skip {
         // An exchange or queue: rows of the member's queue outbox on the
         // engine, which its vhost's forwarder routes with its bindings.
         let mcat = inherited::catalog(svc, m).await?;
@@ -836,6 +952,109 @@ async fn deliver(
     if let Some(v) = queued {
         v.committed();
     }
+    Ok(true)
+}
+
+/// One member's copy of entry `seq` into its stream instance (SE983).
+/// The instance's partitions are in partition groups any node may lead,
+/// and the mark in the declarer's unit, so the two can't be one
+/// transaction: the records go first, through each group's leader
+/// ([`crate::stream_peer::append_routed`]), as the definition's idempotent
+/// producer ([`Producing`]); then one transaction in the declarer's unit
+/// moves the mark and the producer's sequences. A crash between the two
+/// delivers the entry again with the same sequences, which the log answers
+/// as a duplicate: once per member, in broadcast order. `false` when the
+/// mark had moved.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_stream(
+    svc: &Arc<TenantServices>,
+    eng: &Arc<EngineStreams>,
+    def: &Definition,
+    m: TenantId,
+    name: &str,
+    seq: u64,
+    mark: i64,
+    entry: &Entry,
+    lex: &LexOptions,
+    id: &str,
+) -> Result<bool> {
+    super::streams::ensure_instance(svc, eng, m, def, lex).await?;
+    let full = format!("{}.{}", def.db_name, def.name);
+    let topic = eng
+        .topic(m.0, &full)?
+        .ok_or_else(|| SprigError::internal("an inherited stream instance went missing"))?;
+    let parts = u32::try_from(topic.partitions.max(1)).unwrap_or(1);
+    let mut by_part: BTreeMap<u32, Vec<ProduceRecord>> = BTreeMap::new();
+    for (n, r) in entry.records.iter().enumerate() {
+        let mut r = r.record();
+        super::streams::stamp(&mut r, super::streams::TENANT_HEADER, name);
+        super::streams::stamp(&mut r, super::streams::ORIGIN_HEADER, &entry.origin);
+        super::streams::stamp(&mut r, BROADCAST_HEADER, id);
+        let p = match r.key.as_deref() {
+            Some(k) => sprig_streams::partition::for_key(k, parts).0,
+            None => u32::try_from(n).unwrap_or(0) % parts,
+        };
+        by_part.entry(p).or_default().push(r);
+    }
+    let a = def.declarer.0;
+    let pkey = producing_key(a, def.object_id, m.0);
+    let mut st = {
+        let mut t = begin(eng)?;
+        let st = t
+            .read_current(&pkey)?
+            .and_then(|b| serde_json::from_slice::<Producing>(&b).ok())
+            .unwrap_or_default();
+        t.rollback();
+        st
+    };
+    if st.stream != topic.stream_id {
+        st = Producing {
+            stream: topic.stream_id,
+            ..Producing::default()
+        };
+    }
+    let (batches, next) = producer_batches(
+        &st,
+        producer_id(def.object_id),
+        (m.0, topic.stream_id),
+        &by_part,
+    )?;
+    if let Err(e) = crate::stream_peer::append_routed(eng, entry.publisher, batches).await {
+        if crate::stream_peer::producer_refused(&e) {
+            // The log keeps no state of this producer that fits (expired
+            // over a long stop, or the instance was made again): a new
+            // epoch, from sequence 0, on the next try.
+            let fresh = Producing {
+                stream: topic.stream_id,
+                epoch: st.epoch.saturating_add(1),
+                seqs: BTreeMap::new(),
+            };
+            let mut t = begin(eng)?;
+            t.put(pkey, serde_json::to_vec(&fresh).unwrap_or_default())?;
+            commit(t).await?;
+            metrics::counter!("sprig_inherit_broadcast_producer_epochs_total").increment(1);
+        }
+        return Err(e);
+    }
+    let mut t = begin(eng)?;
+    t.put(pkey, serde_json::to_vec(&next).unwrap_or_default())?;
+    if !sprig_streams::seg::records::move_offset_on(
+        &mut t,
+        a,
+        &group(def.object_id),
+        m.0,
+        0,
+        0,
+        if mark <= 1 { 0 } else { mark },
+        i64::try_from(seq + 1).unwrap_or(i64::MAX),
+        sprig_streams::seg::now_ms(),
+    )
+    .await?
+    {
+        t.rollback();
+        return Ok(false);
+    }
+    commit(t).await?;
     Ok(true)
 }
 

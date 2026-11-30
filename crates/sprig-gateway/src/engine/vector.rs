@@ -78,6 +78,32 @@ const COPY_RETRY: Duration = Duration::from_secs(10);
 /// One graph is shed for memory at a time on the node: the next waits this
 /// long, so the first one's memory counts before more go.
 const SHED_GAP: Duration = Duration::from_secs(5);
+/// A failed generation write (a move to the disk form, a merge, a
+/// rebuild) is tried again after this long, doubling with each failure in
+/// a row ...
+const MERGE_RETRY: Duration = Duration::from_secs(60);
+/// ... up to this (ED-117).
+const MERGE_RETRY_MAX: Duration = Duration::from_secs(3_600);
+/// A disk form's changes since its file (layer vectors and dead marks)
+/// may reach the file's nodes, and at least this many merge minimums,
+/// while no merge runs; past that the index fails and is built again from
+/// its rows, so the layer can't grow without bound while merges fail.
+const DELTA_CAP_MERGES: usize = 4;
+/// Plain read errors (not a checksum's) in a row before an index counts
+/// as damaged; a damaged block counts at once (ED-118).
+const READ_ERRORS_DAMAGED: u32 = 3;
+
+/// How long a generation write waits after `failures` failures in a row.
+fn merge_backoff(failures: u32) -> Duration {
+    let (first, max) = if cfg!(test) {
+        (Duration::from_millis(300), Duration::from_secs(3))
+    } else {
+        (MERGE_RETRY, MERGE_RETRY_MAX)
+    };
+    first
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(max)
+}
 /// A replica keeps the node's own (undeclared) graph of a unit it stopped
 /// leading this long before it drops it.
 const UNLED_KEEP: Duration = Duration::from_secs(300);
@@ -314,11 +340,25 @@ pub(crate) fn floats_of(d: &Datum) -> Option<Vec<f32>> {
 /// A change waiting to go into the graph.
 type Change = (Vec<u8>, Option<Vec<f32>>);
 
+/// A graph search's keys with the graph's distances, nearest first.
+type Found = Vec<(Arc<[u8]>, f32)>;
+
 /// A rebuild without the dead nodes, running beside the worker.
 struct Compaction {
     job: std::thread::JoinHandle<std::io::Result<Store>>,
     /// The changes made since its copy was taken, in order.
     delta: Vec<Change>,
+    /// Set when the index is cleared, dropped or failed: the job's file is
+    /// then never put in place.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The disk generation the job writes (0: an in-memory rebuild).
+    seq: u64,
+}
+
+impl Compaction {
+    fn cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -345,6 +385,11 @@ struct KindState {
     saving: Option<(std::thread::JoinHandle<std::io::Result<()>>, u64, Instant)>,
     /// When the node last refused room for a save's or rebuild's copy.
     copy_refused_at: Option<Instant>,
+    /// Generation writes that failed in a row, the last one's error, and
+    /// when the next may start ([`merge_backoff`]).
+    merge_failures: u32,
+    merge_error: Option<String>,
+    merge_retry_at: Option<Instant>,
 }
 
 /// Tests: the node is short of memory.
@@ -383,6 +428,13 @@ pub(crate) struct VecKind {
     pending: Mutex<Vec<Change>>,
     state: Mutex<KindState>,
     threads: usize,
+    /// Held while a generation's file is put in place or the disk form's
+    /// files are cleared, so the two never interleave.
+    files: Arc<Mutex<()>>,
+    /// Searches in a row that couldn't read the file.
+    read_errors: std::sync::atomic::AtomicU32,
+    /// Why the file counts as damaged, once it does.
+    damaged: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for VecKind {
@@ -610,7 +662,9 @@ impl VecKind {
     fn release_all(&self) {
         lock(&self.pending).clear();
         let mut st = lock(&self.state);
-        st.compaction = None;
+        if let Some(c) = st.compaction.take() {
+            c.cancel();
+        }
         *self.write_graph() = None;
         let _ = self.charge_to(&mut st, 0);
         st.permit = None;
@@ -622,24 +676,25 @@ impl VecKind {
     /// Starts a rebuild without the dead nodes when they pass a fifth, a
     /// move to the disk form past its size, or a disk form's merge into a
     /// new generation ([`ondisk`]); or puts a finished one in place.
+    ///
+    /// # Errors
+    /// The index must be built again from its rows: its file is damaged,
+    /// or its changes outgrew the file while no merge could run.
     #[allow(clippy::too_many_lines)] // the finished job, then the three kinds of start
-    fn maybe_compact(&self) {
+    fn maybe_compact(&self) -> Result<()> {
         let mut st = lock(&self.state);
         if let Some(c) = st.compaction.as_ref()
             && c.job.is_finished()
         {
             let Some(c) = st.compaction.take() else {
-                return;
+                return Ok(());
             };
             let mut fresh = match c.job.join() {
                 Ok(Ok(g)) => g,
-                Ok(Err(e)) => {
-                    tracing::warn!(index = %self.def.name, error = %e, "vector index rebuild failed; the old graph stays");
-                    return;
-                }
+                Ok(Err(e)) => return self.merge_failed(&mut st, &e),
                 Err(_) => {
-                    tracing::warn!(index = %self.def.name, "vector index rebuild failed; the old graph stays");
-                    return;
+                    return self
+                        .merge_failed(&mut st, &std::io::Error::other("its thread panicked"));
                 }
             };
             let mut last: HashMap<&[u8], usize> = HashMap::new();
@@ -662,9 +717,11 @@ impl VecKind {
                 fresh.insert_batch(&ins, self.threads).map(|_| ())
             };
             if let Err(e) = replay() {
-                tracing::warn!(index = %self.def.name, error = %e, "vector index rebuild not put in place; the old graph stays");
-                return;
+                return self.merge_failed(&mut st, &e);
             }
+            st.merge_failures = 0;
+            st.merge_error = None;
+            st.merge_retry_at = None;
             let disk = fresh.is_disk();
             *self.write_graph() = Some(fresh);
             st.dirty = true;
@@ -682,16 +739,22 @@ impl VecKind {
                 tracing::warn!(index = %self.def.name, error = %e, "vector index over budget after a rebuild");
             }
             tracing::info!(index = %self.def.name, disk, "vector index rebuilt");
-            return;
+            return Ok(());
         }
         if st.compaction.is_some() {
-            return;
+            return Ok(());
+        }
+        self.check_delta(&st)?;
+        if st.merge_retry_at.is_some_and(|t| Instant::now() < t) {
+            return Ok(());
         }
         let threads = self.threads;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut job_seq = 0;
         let job = {
             let g = self.read_graph();
             let Some(g) = g.as_ref() else {
-                return;
+                return Ok(());
             };
             let dir = self
                 .file
@@ -705,27 +768,29 @@ impl VecKind {
                 // the node first).
                 let Some(room) = self.copy_room(&mut st, g.charged_bytes() as u64, "disk form")
                 else {
-                    return;
+                    return Ok(());
                 };
                 let src = ondisk::source_of(g);
                 let (seq, metric) = (ondisk::next_seq(&dir), self.def.metric());
+                let (c, files) = (Arc::clone(&cancel), Arc::clone(&self.files));
+                job_seq = seq;
                 std::thread::Builder::new()
                     .name("sprig-vec-generation".into())
                     .spawn(move || {
                         let _room = room;
-                        ondisk::build(&dir, seq, src, metric, threads)
+                        ondisk::build(&dir, seq, src, metric, threads, &c, &files)
                     })
             } else {
                 let Store::Mem(m) = g else {
-                    return;
+                    return Ok(());
                 };
                 if m.nodes() < COMPACT_MIN || m.dead() * 5 <= m.nodes() {
-                    return;
+                    return Ok(());
                 }
                 // The live vectors' copy and the new graph: about twice the
                 // graph, asked of the node first.
                 let Some(room) = self.copy_room(&mut st, m.bytes() as u64 * 2, "rebuild") else {
-                    return;
+                    return Ok(());
                 };
                 let items: Vec<(Arc<[u8]>, Vec<f32>)> =
                     m.live().map(|(k, v)| (Arc::clone(k), v.to_vec())).collect();
@@ -751,24 +816,89 @@ impl VecKind {
                 st.compaction = Some(Compaction {
                     job,
                     delta: Vec::new(),
+                    cancel,
+                    seq: job_seq,
                 });
             }
             Err(e) => {
                 tracing::warn!(index = %self.def.name, error = %e, "vector index rebuild not started");
             }
         }
+        Ok(())
+    }
+
+    /// A generation write failed: the old graph stays, and the next is
+    /// tried after a backoff (1 min, doubling, up to 1 h). A damaged file
+    /// fails the index instead (it is built again from its rows).
+    fn merge_failed(&self, st: &mut KindState, e: &std::io::Error) -> Result<()> {
+        metrics::counter!("sprig_vector_merge_failures_total").increment(1);
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            metrics::counter!("sprig_vector_disk_read_errors_total").increment(1);
+            return Err(SprigError::internal(format!(
+                "vector index file damaged ({e}); built again from its rows"
+            )));
+        }
+        st.merge_failures = st.merge_failures.saturating_add(1);
+        st.merge_error = Some(e.to_string());
+        let wait = merge_backoff(st.merge_failures);
+        st.merge_retry_at = Some(Instant::now() + wait);
+        tracing::warn!(index = %self.def.name, error = %e, failures = st.merge_failures,
+            retry_in_secs = wait.as_secs_f64(), "vector index generation not written; the old graph stays and it is tried again later");
+        Ok(())
+    }
+
+    /// Fails the index when its disk form's changes since the file reach
+    /// the cap ([`DELTA_CAP_MERGES`]) while no merge runs.
+    fn check_delta(&self, st: &KindState) -> Result<()> {
+        let g = self.read_graph();
+        let Some(Store::Disk(d)) = g.as_ref() else {
+            return Ok(());
+        };
+        let (_, min) = ondisk::limits(self.def.tenant);
+        let changes = d.delta_len() + d.dead();
+        let cap = d.base_len().max(min.saturating_mul(DELTA_CAP_MERGES));
+        if changes < cap {
+            return Ok(());
+        }
+        Err(SprigError::internal(format!(
+            "vector index: {changes} changes since its file and no merge could run (last error: {}); built again from its rows",
+            st.merge_error.as_deref().unwrap_or("none")
+        )))
     }
 
     /// The `k` keys `search` finds nearest `q` in the graph (with the
     /// graph's distance), nearest first.
-    /// `None`: the disk form couldn't be read (the search is exact).
-    fn search(&self, q: &[f32], k: usize, ef: usize) -> Option<Vec<(Arc<[u8]>, f32)>> {
+    ///
+    /// # Errors
+    /// The disk form couldn't be read (the search is exact); counted in
+    /// `sprig_vector_disk_read_errors_total`. `Some(why)` the first time
+    /// the file counts as damaged: the caller fails the index, which is
+    /// then built again from its rows (ED-118).
+    fn search(&self, q: &[f32], k: usize, ef: usize) -> std::result::Result<Found, Option<String>> {
+        use std::sync::atomic::Ordering::Relaxed;
         match self.read_graph().as_ref().map(|g| g.search(q, k, ef, None)) {
-            None => Some(Vec::new()),
-            Some(Ok(found)) => Some(found),
+            None => Ok(Vec::new()),
+            Some(Ok(found)) => {
+                if self.read_errors.load(Relaxed) > 0 {
+                    self.read_errors.store(0, Relaxed);
+                }
+                Ok(found)
+            }
             Some(Err(e)) => {
+                metrics::counter!("sprig_vector_disk_read_errors_total").increment(1);
+                let n = self.read_errors.fetch_add(1, Relaxed).saturating_add(1);
+                let damaged =
+                    e.kind() == std::io::ErrorKind::InvalidData || n >= READ_ERRORS_DAMAGED;
+                let mut d = lock(&self.damaged);
+                if damaged && d.is_none() {
+                    let why = format!("vector index file damaged ({e}); built again from its rows");
+                    tracing::error!(index = %self.def.name, error = %e, "vector index file damaged; searches are exact until it is built again from its rows");
+                    *d = Some(why.clone());
+                    return Err(Some(why));
+                }
+                drop(d);
                 tracing::warn!(index = %self.def.name, error = %e, "vector index file unreadable; the search is exact");
-                None
+                Err(None)
             }
         }
     }
@@ -804,12 +934,33 @@ impl IndexStore for VecKind {
     fn clear(&self) -> Result<()> {
         lock(&self.pending).clear();
         let mut st = lock(&self.state);
-        // A rebuild under way is of rows that went.
-        st.compaction = None;
+        // A rebuild under way is of rows that went: it never lands.
+        let building = st.compaction.take().map_or(0, |c| {
+            c.cancel();
+            c.seq
+        });
+        // A save under way is of the old graph: it ends first, so it can't
+        // write the old state (or file) after the clear's removals. Its
+        // index isn't taken (the floor stays lower, which is safe).
+        if let Some((j, _, _)) = st.saving.take() {
+            let _ = j.join();
+        }
+        // The disk form's files go before the clear returns, voided first
+        // by a synced marker: a restart can't serve the old generation.
+        if let Some(dir) = self.file.parent() {
+            let _hold = lock(&self.files);
+            ondisk::clear_files(dir, building).map_err(io_error)?;
+        }
         if let Some(g) = self.write_graph().as_mut() {
             g.clear();
         }
         st.dirty = true;
+        // Saved at the next floor check, not a minute later.
+        st.saved_at = None;
+        // A new graph: no backoff carried over from the old file.
+        st.merge_failures = 0;
+        st.merge_error = None;
+        st.merge_retry_at = None;
         self.charge(&mut st)
     }
 
@@ -835,7 +986,7 @@ impl IndexStore for VecKind {
             drop(g);
             lock(&self.state).dirty = true;
         }
-        self.maybe_compact();
+        self.maybe_compact()?;
         if self.read_graph().as_ref().is_some_and(Store::is_disk) {
             return Ok(());
         }
@@ -1109,6 +1260,9 @@ fn kind_of(
             ..KindState::default()
         }),
         threads: build_threads(),
+        files: Arc::new(Mutex::new(())),
+        read_errors: std::sync::atomic::AtomicU32::new(0),
+        damaged: Mutex::new(None),
     });
     {
         let mut st = lock(&k.state);
@@ -1157,21 +1311,37 @@ impl Manager {
         for (def, dir) in on_disk(&self.root) {
             let mut seed = None;
             let opened = (|| -> Result<Option<(Arc<VecKind>, u64)>> {
-                // The disk form (its newest generation and the state beside
-                // it), else the in-memory graph's file.
-                let (g, saved) = if let Some(x) = ondisk::open(&dir).map_err(io_error)? {
-                    x
-                } else {
+                // The disk form (its newest generation no clear voided, with
+                // the state beside it) and the in-memory graph's file: the
+                // one that covers the later log index wins; a disk form that
+                // loses is voided, so it never comes back (ED-116).
+                let graph_file = dir.join("graph.bin");
+                let mem_form = || -> Result<Option<(Store, u64)>> {
                     // The whole graph comes into memory: only with room for it.
-                    let len = std::fs::metadata(dir.join("graph.bin")).map_or(0, |m| m.len());
+                    let len = std::fs::metadata(&graph_file).map_or(0, |m| m.len());
                     if mem::node_known() && mem::node_pressed_by(len) {
                         return Err(paged_out(&format!("its file holds {} MB", len >> 20)));
                     }
-                    let Ok((g, meta)) = Graph::load(&dir.join("graph.bin")) else {
+                    let Ok((g, meta)) = Graph::load(&graph_file) else {
                         return Ok(None);
                     };
                     let saved = <[u8; 8]>::try_from(meta.as_slice()).map_or(0, u64::from_le_bytes);
-                    (Store::Mem(Box::new(g)), saved)
+                    Ok(Some((Store::Mem(Box::new(g)), saved)))
+                };
+                let (g, saved) = match ondisk::open(&dir).map_err(io_error)? {
+                    Some(d) if graph_file.exists() => match mem_form()? {
+                        Some(m) if m.1 > d.1 => {
+                            tracing::info!(dir = %dir.display(), "vector index: its graph file is newer than its disk form; the disk form is voided");
+                            ondisk::clear_files(&dir, 0).map_err(io_error)?;
+                            m
+                        }
+                        _ => d,
+                    },
+                    Some(d) => d,
+                    None => match mem_form()? {
+                        Some(m) => m,
+                        None => return Ok(None),
+                    },
                 };
                 if saved == 0 && g.is_disk() {
                     // A file without the state of its changes: the rows are
@@ -1805,6 +1975,21 @@ pub(crate) struct Nearest {
 }
 
 impl VecIndex {
+    /// The graph's `k` nearest keys to `q`; `None` when its file couldn't
+    /// be read (the search is exact). A damaged file fails the index, so
+    /// it is built again from its rows when next used.
+    pub(crate) fn graph_search(&self, q: &[f32], k: usize, ef: usize) -> Option<Found> {
+        match self.kind.search(q, k, ef) {
+            Ok(found) => Some(found),
+            Err(damaged) => {
+                if let Some(why) = damaged {
+                    self.handle.fail_soon(why);
+                }
+                None
+            }
+        }
+    }
+
     /// See [`Manager::nearest`]. `None` when it isn't ready.
     fn nearest(
         &self,
@@ -1878,7 +2063,7 @@ impl VecIndex {
         let mut read: HashMap<Arc<[u8]>, Option<Hit>> = HashMap::new();
         let mut tx = Tx::begin(self.kind.eng_ref(), TxnOptions::default())?;
         loop {
-            let Some(found) = self.kind.search(q, want, ef.max(want)) else {
+            let Some(found) = self.graph_search(q, want, ef.max(want)) else {
                 return Ok(None);
             };
             // Shed or failed while it searched: its answer may be empty.

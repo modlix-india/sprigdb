@@ -5,7 +5,10 @@
 //! ([`plan`]: names, privileges, values, partitions) and then run
 //! ([`run`]) on [`EngineStreams`].
 //!
-//! Not built here (refused with 1235): `KEY (...)`, `ATTACHED TO GROUP`,
+//! `KEY (col, ...)` is kept on the stream's record and shown by `SHOW
+//! STREAMS` (SE986); a record's partition comes from its key either way.
+//!
+//! Not built here (refused with 1235): `ATTACHED TO GROUP`,
 //! stream settings (`SET (...)`), `INSERT ... SELECT` and values that
 //! aren't literals, and publishing inside a transaction.
 
@@ -158,9 +161,6 @@ pub fn plan(
             if !host.on_engine(&db) {
                 return Ok(None);
             }
-            if !c.key.is_empty() {
-                return Err(unsupported("CREATE STREAM ... KEY (...)"));
-            }
             if c.attached.is_some() {
                 return Err(unsupported("CREATE STREAM ... ATTACHED TO GROUP"));
             }
@@ -186,6 +186,7 @@ pub fn plan(
                     max_message_bytes: None,
                     delete_retention_ms: None,
                     created_ms: super::now_ms(),
+                    key_columns: c.key,
                 },
                 if_not_exists: c.if_not_exists,
             }))
@@ -264,7 +265,7 @@ pub fn plan(
                         Some(r.partitions.to_string()),
                         Some(if compact { "compact" } else { "delete" }.to_owned()),
                         None,
-                        Some(String::new()),
+                        Some(r.key_columns.join(", ")),
                         None,
                     ])
                 })
@@ -885,14 +886,53 @@ mod tests {
             .unwrap();
         let r2 = s.topic(3, "eng.orders").unwrap().unwrap();
         assert_eq!((r2.partitions, r2.compact), (5, Some(true)));
+        // KEY (...) is kept and shown (SE986); each keyed record goes to its
+        // key's partition (murmur2), as from Kafka.
+        go(
+            &s,
+            &h,
+            "CREATE STREAM users KEY (user_id, region) PARTITIONS 4",
+        )
+        .await
+        .unwrap();
+        let u = s.topic(3, "eng.users").unwrap().unwrap();
+        assert_eq!(u.key_columns, ["user_id", "region"]);
+        go(&s, &h, "ALTER STREAM users PARTITIONS 6").await.unwrap();
+        let u = s.topic(3, "eng.users").unwrap().unwrap();
+        assert_eq!((u.partitions, u.key_columns.len()), (6, 2));
+        let keys = ["7001", "7002", "7003", "7004", "7005", "7006", "7007"];
+        let values: Vec<String> = keys.iter().map(|k| format!("('{k}', 'v')")).collect();
+        go(
+            &s,
+            &h,
+            &format!(
+                "INSERT INTO users (key, value) VALUES {}",
+                values.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+        let mut want = [0i64; 6];
+        for k in keys {
+            want[usize::try_from(crate::partition::for_key(k.as_bytes(), 6).0).unwrap()] += 1;
+        }
+        let mut got = [0i64; 6];
+        for (p, b) in s.log().partitions(3, u.stream_id) {
+            got[usize::try_from(p).unwrap()] = b.high_watermark;
+        }
+        assert_eq!(got, want);
         match go(&s, &h, "SHOW STREAMS").await.unwrap() {
             Some(Answer::Rows { rows, .. }) => {
-                assert_eq!(rows.len(), 1);
+                assert_eq!(rows.len(), 2);
                 assert_eq!(rows[0][0].as_deref(), Some("orders"));
                 assert_eq!(rows[0][2].as_deref(), Some("5"));
+                assert_eq!(rows[0][5].as_deref(), Some(""));
+                assert_eq!(rows[1][0].as_deref(), Some("users"));
+                assert_eq!(rows[1][5].as_deref(), Some("user_id, region"));
             }
             other => panic!("{other:?}"),
         }
+        go(&s, &h, "DROP STREAM users").await.unwrap();
         go(&s, &h, "DROP STREAM orders").await.unwrap();
         // Gone: a missing stream is refused (39940), `IF EXISTS` is quiet.
         assert_eq!(

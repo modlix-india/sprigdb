@@ -1,0 +1,84 @@
+// sprig.internal.v1.StreamPeer: appends to engine stream partitions whose
+// partition group another node leads (SE939, SE981), gateway to gateway on
+// the peer listener, with mutual TLS from the internal CA like GatewayPeer.
+// Never exposed to clients.
+syntax = "proto3";
+
+package sprig.internal.v1;
+
+service StreamPeer {
+  // Appends batches to partitions of one tenant's stream whose groups this
+  // node leads now. The caller checked the publish (privileges, the
+  // definition, the records); the receiver checks again that the stream and
+  // partitions are the tenant's, that it leads every group (otherwise code
+  // 39110, retryable: the caller looks the leader up again), and, for a
+  // publish from another tenant, that the target is below it and the
+  // publisher's residency allows the target's home (never on the caller's
+  // word).
+  rpc Append(StreamAppendRequest) returns (StreamAppendReply);
+  // Makes a member's instance of an inherited stream definition on the node
+  // leading the member's unit (SE984), when the instance doesn't exist yet
+  // and another node's publish or broadcast needs it. The receiver resolves
+  // the definition in the member's own chain (never on the caller's word)
+  // and refuses unless it is the one named and active; 39110 when this node
+  // doesn't lead the member's unit now.
+  rpc EnsureInstance(StreamEnsureInstanceRequest) returns (StreamEnsureInstanceReply);
+}
+
+message StreamAppendBatch {
+  // The partition.
+  uint32 partition = 1;
+  // One Kafka record batch, as the stream log stores it.
+  bytes batch = 2;
+}
+
+message StreamAppendRequest {
+  // The tenant whose stream (or stream instance) takes the records.
+  uint64 tenant_id = 1;
+  // The stream's id in that tenant.
+  uint64 stream_id = 2;
+  // The batches, at most one per partition.
+  repeated StreamAppendBatch batches = 3;
+  // The tenant whose session published: `tenant_id` for its own streams.
+  uint64 origin_tenant_id = 4;
+  // The gateway sending the call (logs).
+  string from_gateway = 5;
+}
+
+message StreamAppendReply {
+  // Each batch's base offset, in request order, when `code` is 0.
+  repeated int64 base_offsets = 1;
+  // 0 when every batch was appended; else the refusal's number: a SprigCode
+  // (39110: this node doesn't lead a batch's group now) or a standard error
+  // number (1142 from the receiver's cross-tenant check).
+  uint32 code = 2;
+  // The refusal's message.
+  string message = 3;
+  // Whether the caller may retry (after looking the leader up again).
+  bool retryable = 4;
+}
+
+message StreamEnsureInstanceRequest {
+  // The member whose instance is wanted.
+  uint64 member_tenant_id = 1;
+  // The definition: its declaring tenant and object id there.
+  uint64 def_tenant_id = 2;
+  uint64 def_object_id = 3;
+  // The definition's database and name, resolved again in the member's chain.
+  string db = 4;
+  string name = 5;
+  // The gateway sending the call (logs).
+  string from_gateway = 6;
+}
+
+message StreamEnsureInstanceReply {
+  // Whether the instance was made by this call.
+  bool made = 1;
+  // 0 on success; else the error's number (a SprigCode, or a standard
+  // error number such as 1142).
+  uint32 code = 2;
+  // The error's message.
+  string message = 3;
+  // Whether the caller may retry (after looking the leader up again).
+  bool retryable = 4;
+}

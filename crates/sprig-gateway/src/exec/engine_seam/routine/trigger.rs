@@ -611,8 +611,11 @@ impl PassSession {
         if top_is_raw() || crate::exec::embed_ddl::write::active() {
             return Ok(None);
         }
+        // The logical (or client's) text, read as the engine reads it
+        // (SE668: skipped comments out, default-mode strings); `sql` is
+        // already.
         let text = match logical.or(self.eng.entry.as_deref()) {
-            Some(t) => String::from_utf8_lossy(t).into_owned(),
+            Some(t) => String::from_utf8_lossy(&self.engine_reading(t)?).into_owned(),
             None => String::from_utf8_lossy(sql).into_owned(),
         };
         let text = text.as_str();
@@ -845,7 +848,17 @@ impl PassSession {
             .tenant
             .as_deref_mut()
             .map(|ts| std::mem::replace(&mut ts.types.internal, true));
-        let r = self.sp_statement(cx, sql, None, true).await;
+        // Built from the engine's reading of the statement (default-mode
+        // strings): back in the session's rules, as it runs again through
+        // the session's text path.
+        let sql = sprig_sql::lex::versioned::respell(
+            sql.as_bytes(),
+            &self.reading_lex(),
+            &self.lex_opts().0,
+        )
+        .and_then(|v| String::from_utf8(v).ok())
+        .unwrap_or_else(|| sql.to_owned());
+        let r = self.sp_statement(cx, &sql, None, true).await;
         if let (Some(ts), Some(w)) = (self.tenant.as_deref_mut(), was) {
             ts.types.internal = w;
         }
@@ -1079,6 +1092,7 @@ impl PassSession {
                 affected: 0,
                 last_affected: 0,
                 definer: Some(t.cx.definer.clone()),
+                respell: self.body_rules(&t.cx.sql_mode),
             };
             self.sp_run(cx, &mut frame, None).await?;
             if has_new {
@@ -1703,7 +1717,7 @@ impl PassSession {
             .current_logical()
             .and_then(|d| cat.database(&database_key(&d, lctn)))
             .map(|r| r.db_id);
-        let lex = self.lex_opts().0;
+        let lex = self.reading_lex();
         let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
         let found = {
             let names = crate::engine::plan::CatalogNames {

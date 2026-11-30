@@ -494,6 +494,18 @@ impl Collation {
         if level >= self.levels() {
             return;
         }
+        if s.is_ascii()
+            && let Some(a) = self.ascii_weights(level)
+        {
+            a.extend(s, out);
+            return;
+        }
+        self.level_weights_by_char(s, level, out);
+    }
+
+    /// [`Collation::level_weights`] character by character, without the
+    /// ASCII table.
+    fn level_weights_by_char(self, s: &[u8], level: usize, out: &mut Vec<u32>) {
         match self.source() {
             Source::Bytes | Source::ByteIdentity => out.extend(s.iter().map(|&b| u32::from(b))),
             Source::ByteTable(t) => {
@@ -524,6 +536,24 @@ impl Collation {
         }
     }
 
+    /// The weights of each ASCII character at level index `level`, when an
+    /// ASCII string's weights are its characters' weights in a row (no
+    /// contraction is made of ASCII characters only). `None` for the
+    /// single-byte collations, which weigh bytes through a table already.
+    fn ascii_weights(self, level: usize) -> Option<&'static AsciiWeights> {
+        static T: OnceLock<Vec<Option<AsciiWeights>>> = OnceLock::new();
+        let all = Collation::all();
+        let at = all.iter().position(|c| *c == self)?;
+        T.get_or_init(|| {
+            all.iter()
+                .flat_map(|c| (0..3).map(move |l| (*c, l)))
+                .map(|(c, l)| AsciiWeights::of(c, l))
+                .collect()
+        })
+        .get(at * 3 + level)?
+        .as_ref()
+    }
+
     fn put_weight(self) -> fn(&mut Vec<u8>, u32) {
         match self.source() {
             Source::CodePoint => put_utf8,
@@ -536,14 +566,18 @@ impl Collation {
     /// where the collation drops them.
     fn later_level(self, s: &[u8], level: usize) -> Vec<u32> {
         let mut w = Vec::with_capacity(s.len());
-        self.level_weights(s, level, &mut w);
+        self.later_level_into(s, level, &mut w);
+        w
+    }
+
+    fn later_level_into(self, s: &[u8], level: usize, w: &mut Vec<u32>) {
+        self.level_weights(s, level, w);
         if self.trims_later_levels() {
             let space = self.space(level);
             while w.last() == Some(&space) {
                 w.pop();
             }
         }
-        w
     }
 
     /// Appends the memcomparable key of `s`.
@@ -552,26 +586,45 @@ impl Collation {
             memcmp::put_bytes(out, s);
             return;
         }
-        let mut w = Vec::with_capacity(s.len());
-        self.weights(s, &mut w);
+        // Sort and DISTINCT keys are built per row: the weight and byte
+        // buffers are the thread's, kept between calls.
+        SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut b) => {
+                let (w, raw) = &mut *b;
+                self.encode_key_in(s, out, w, raw);
+                if w.capacity() > SCRATCH_KEEP {
+                    *w = Vec::new();
+                }
+                if raw.capacity() > SCRATCH_KEEP {
+                    *raw = Vec::new();
+                }
+            }
+            Err(_) => self.encode_key_in(s, out, &mut Vec::new(), &mut Vec::new()),
+        });
+    }
+
+    fn encode_key_in(self, s: &[u8], out: &mut Vec<u8>, w: &mut Vec<u32>, raw: &mut Vec<u8>) {
+        w.clear();
+        self.weights(s, w);
         let put = self.put_weight();
         match self.pad() {
             Pad::NoPad => {
-                let mut raw = Vec::with_capacity(w.len() * 2);
-                for &x in &w {
-                    put(&mut raw, x);
+                raw.clear();
+                for &x in w.iter() {
+                    put(raw, x);
                 }
-                memcmp::put_bytes(out, &raw);
+                memcmp::put_bytes(out, raw);
             }
-            Pad::Space => encode_padded(&w, self.space(0), put, out),
+            Pad::Space => encode_padded(w, self.space(0), put, out),
         }
         for level in 1..self.levels() {
-            let w = self.later_level(s, level);
-            let mut raw = Vec::with_capacity(w.len() * 2);
-            for &x in &w {
-                put_u16(&mut raw, x);
+            w.clear();
+            self.later_level_into(s, level, w);
+            raw.clear();
+            for &x in w.iter() {
+                put_u16(raw, x);
             }
-            memcmp::put_bytes(out, &raw);
+            memcmp::put_bytes(out, raw);
         }
     }
 
@@ -681,6 +734,73 @@ impl Collation {
             }
         }
         out
+    }
+}
+
+/// A thread's buffers for [`Collation::encode_key`]: weights and the bytes
+/// of one level.
+type Scratch = (Vec<u32>, Vec<u8>);
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = const {
+        std::cell::RefCell::new((Vec::new(), Vec::new()))
+    };
+}
+
+/// Buffers that grew past this (a long string) are let go after the call.
+const SCRATCH_KEEP: usize = 64 << 10;
+
+/// One collation level's weights for each ASCII character.
+struct AsciiWeights {
+    /// The weights of byte `b` are `pool[off[b]..off[b + 1]]`.
+    off: [u16; 129],
+    pool: Vec<u32>,
+}
+
+impl AsciiWeights {
+    /// The table for `c` at level index `level`, if its ASCII strings weigh
+    /// character by character.
+    fn of(c: Collation, level: usize) -> Option<Self> {
+        if level >= c.levels() {
+            return None;
+        }
+        match c.source() {
+            Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => return None,
+            Source::CodePoint | Source::General => {}
+            Source::Uca => {
+                let ascii_only = uca_table()
+                    .contractions
+                    .values()
+                    .flatten()
+                    .any(|(cps, _)| cps.iter().all(|&u| u < 0x80));
+                if ascii_only {
+                    return None;
+                }
+            }
+            Source::Table(t, _) => {
+                if tables::table(t).ascii_contractions() {
+                    return None;
+                }
+            }
+        }
+        let mut off = [0u16; 129];
+        let mut pool = Vec::new();
+        for b in 0u8..0x80 {
+            c.level_weights_by_char(&[b], level, &mut pool);
+            off[usize::from(b) + 1] = u16::try_from(pool.len()).ok()?;
+        }
+        Some(Self { off, pool })
+    }
+
+    /// Appends the weights of `s`, all ASCII.
+    fn extend(&self, s: &[u8], out: &mut Vec<u32>) {
+        out.reserve(s.len());
+        for &b in s {
+            let i = usize::from(b & 0x7F);
+            out.extend_from_slice(
+                &self.pool[usize::from(self.off[i])..usize::from(self.off[i + 1])],
+            );
+        }
     }
 }
 
@@ -1043,6 +1163,27 @@ mod tests {
         }
 
         #[test]
+        fn ascii_strings_weigh_the_same_through_the_ascii_table(s in proptest::collection::vec(0u8..0x80, 0..40)) {
+            // Every collation, every level: the table's weights are the
+            // character-by-character ones, and a non-ASCII byte anywhere
+            // takes the character path.
+            for &c in Collation::all() {
+                for level in 0..c.levels() {
+                    let (mut fast, mut slow) = (Vec::new(), Vec::new());
+                    c.level_weights(&s, level, &mut fast);
+                    c.level_weights_by_char(&s, level, &mut slow);
+                    prop_assert_eq!(&fast, &slow, "{} level {} {:?}", c.name(), level, s);
+                }
+                let mut mixed = s.clone();
+                mixed.extend_from_slice("\u{e9}".as_bytes());
+                let (mut fast, mut slow) = (Vec::new(), Vec::new());
+                c.level_weights(&mixed, 0, &mut fast);
+                c.level_weights_by_char(&mixed, 0, &mut slow);
+                prop_assert_eq!(fast, slow, "{} {:?}", c.name(), mixed);
+            }
+        }
+
+        #[test]
         fn long_space_runs(k1 in 0usize..140, k2 in 0usize..140, hi in any::<bool>()) {
             let tail = if hi { "b" } else { "\t" };
             let a = format!("a{}{tail}", " ".repeat(k1));
@@ -1051,6 +1192,30 @@ mod tests {
                 prop_assert_eq!(c.compare(a.as_bytes(), b.as_bytes()), key(c, &a).cmp(&key(c, &b)), "{}", c.name());
             }
         }
+    }
+
+    /// The ASCII table is built for the UCA families sysbench-style tables
+    /// use (none of their contractions is ASCII only), and keys from it sort
+    /// as the comparison says.
+    #[test]
+    fn ascii_tables_exist_for_the_uca_collations() {
+        for c in [
+            Collation::Utf8mb4Mysql0900AiCi,
+            Collation::Utf8mb4Uca1400AiCi,
+            Collation::Utf8mb4GeneralCi,
+            Collation::Utf8mb4Bin,
+        ] {
+            assert!(c.ascii_weights(0).is_some(), "{}", c.name());
+        }
+        assert!(Collation::Binary.ascii_weights(0).is_none());
+        let c = Collation::Utf8mb4Mysql0900AiCi;
+        let a = "68487932199-96439406143-93774651418-41631865787-96406072701";
+        let b = "68487932199-96439406143-93774651418-41631865787-96406072702";
+        assert_eq!(
+            key(c, a).cmp(&key(c, b)),
+            c.compare(a.as_bytes(), b.as_bytes())
+        );
+        assert_eq!(key(c, "ABC"), key(c, "abc"));
     }
 
     fn ws(c: Collation, s: &[u8], flavor: Flavor) -> String {

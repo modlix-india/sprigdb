@@ -23,6 +23,12 @@ pub trait ApplyObserver: Send + Sync {
     /// callers; the engine goes on.
     fn applied(&self, unit: UnitId, entries: &[LogEntry]);
 
+    /// A name for logs (the engine names the slowest observer of a slow
+    /// apply step).
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// `unit`'s store took a snapshot covering its log up to `index`
     /// (entries the observer never saw through [`ApplyObserver::applied`]):
     /// whatever it derived from the unit's rows is stale. Called after the

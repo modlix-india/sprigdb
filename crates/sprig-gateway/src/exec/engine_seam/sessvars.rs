@@ -1179,7 +1179,8 @@ fn captured(col: &ColumnDef, v: Option<&[u8]>) -> Option<VarValue> {
 impl PassSession {
     fn var_snapshot(&mut self, cx: &ExecCtx<'_>) -> Snapshot {
         let persona = self.persona;
-        let nbe = self.lex_opts().0.no_backslash_escapes;
+        // Values are written into the engine's text: default-mode SQL.
+        let nbe = false;
         let mut persona_vars = self.persona_vars();
         persona_vars = persona_vars.with_tenant_globals(self.tenant_globals());
         let handshake = cx.proto.collation;
@@ -1278,7 +1279,7 @@ impl PassSession {
         if !sql.contains(&b'@') || self.backend_in_txn() || !all_engine(cat) {
             return None;
         }
-        let lex = self.lex_opts().0;
+        let lex = self.reading_lex();
         let snap = self.var_snapshot(cx);
         rewrite(sql, lex, &snap).map(Bytes::from)
     }
@@ -1298,7 +1299,7 @@ impl PassSession {
         if self.backend_in_txn() || !all_engine(cat) {
             return Ok(None);
         }
-        let lex = self.lex_opts().0;
+        let lex = self.reading_lex();
         let Some(sets) = user_sets(sql, lex) else {
             return Ok(None);
         };
@@ -1412,7 +1413,7 @@ impl PassSession {
         if self.backend_in_txn() || !all_engine(cat) {
             return Ok(None);
         }
-        let lex = self.lex_opts().0;
+        let lex = self.reading_lex();
         let Some(exprs) = do_exprs(sql, lex) else {
             return Ok(None);
         };
@@ -1475,6 +1476,7 @@ impl PassSession {
         if !all_engine(cat) {
             return Ok(None);
         }
+        // The client's own text (`eng.entry`): the session's rules.
         let lex = self.lex_opts().0;
         let Some(l) = super::locks::parse(sql, lex) else {
             return Ok(None);

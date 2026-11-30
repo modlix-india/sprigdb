@@ -8,15 +8,25 @@
 //!   written and failed with 1191: it has no `FULLTEXT` index there);
 //!   `DEALLOCATE` forgets the statement; a `PREPARE` without a search
 //!   still runs on MariaDB.
-//! - With `search.max_window` below the matches, a top-results statement
-//!   (`ORDER BY score DESC LIMIT n`) runs by reading the search a page at
-//!   a time, and its `EXPLAIN` now does too (it failed with 39827); a
-//!   statement that needs every hit fails, and so does its `EXPLAIN`.
+//! - On the MySQL port, `EXECUTE ... USING` takes user variables only and
+//!   there is no `EXECUTE IMMEDIATE`: both answer 1064, as MySQL does.
+//! - On engine databases (the default) `MATCH` reads the search index
+//!   through the table's apply-time full-text index (SE779): with
+//!   `search.max_window` below the matches, a top-results statement and a
+//!   statement that needs every hit both answer (the window bounds the
+//!   MariaDB-era search layer only), and the `EXPLAIN` of a `WHERE MATCH`
+//!   names the search index as its key. With
+//!   `SPRIG_TEST_SQLS_BACKEND=mariadb` (a tenant on MariaDB), the old
+//!   expectations: a top-results statement (`ORDER BY score DESC LIMIT
+//!   n`) runs by reading the search a page at a time, and its `EXPLAIN`
+//!   does too; a statement that needs every hit fails with 39827, and so
+//!   does its `EXPLAIN`.
 //!
 //! ```sh
 //! export SPRIG_TEST_SQLS_SQL=127.0.0.1:49506
 //! export SPRIG_TEST_SQLS_TENANT=acme              # user app
 //! export SPRIG_TEST_SQLS_SETTING='<script>'       # <script> <key> <json value> | <script> <key> -
+//! export SPRIG_TEST_SQLS_BACKEND=engine           # or mariadb
 //! cargo test -p sprig-gateway --test search_sql_paths_live -- --nocapture
 //! ```
 //!
@@ -103,6 +113,14 @@ async fn search_through_prepare_and_explain() {
         .ssl_opts(mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true));
     let mut c = mysql_async::Conn::new(opts).await.unwrap();
     let mut ck = Checks { failed: Vec::new() };
+    let maria = c
+        .query_first::<String, _>("SELECT VERSION()")
+        .await
+        .unwrap()
+        .is_some_and(|v| v.contains("MariaDB"));
+    let engine = std::env::var("SPRIG_TEST_SQLS_BACKEND").map_or(true, |b| b != "mariadb");
+    // MySQL's EXECUTE takes user variables only, and has no EXECUTE IMMEDIATE.
+    let mysql_1064 = |r: &Result<Vec<i64>, String>| r.as_ref().is_err_and(|e| e.contains("1064"));
     c.query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
         .await
         .unwrap();
@@ -164,8 +182,12 @@ async fn search_through_prepare_and_explain() {
     );
     let r = ints(&mut c, "EXECUTE p1 USING 'red'").await;
     ck.ok(
-        "EXECUTE USING a literal",
-        r.as_ref().is_ok_and(|v| *v == plain_ids),
+        "EXECUTE USING a literal (MySQL: 1064)",
+        if maria {
+            r.as_ref().is_ok_and(|v| *v == plain_ids)
+        } else {
+            mysql_1064(&r)
+        },
         format!("{r:?}"),
     );
     let r = match c
@@ -187,8 +209,9 @@ async fn search_through_prepare_and_explain() {
     )
     .await
     .unwrap();
+    c.query_drop("SET @red = 'red'").await.unwrap();
     let r = match c.query_drop("PREPARE p3 FROM @s").await {
-        Ok(()) => ints(&mut c, "EXECUTE p3 USING 'red'").await,
+        Ok(()) => ints(&mut c, "EXECUTE p3 USING @red").await,
         Err(e) => Err(e.to_string()),
     };
     let want3 = ints(
@@ -206,15 +229,19 @@ async fn search_through_prepare_and_explain() {
         "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM docs WHERE MATCH (body) AGAINST (?)' USING 'red'",
     )
     .await;
-    ck.ok("EXECUTE IMMEDIATE with USING", r == plain, format!("{r:?}"));
+    ck.ok(
+        "EXECUTE IMMEDIATE with USING (MySQL: 1064)",
+        if maria { r == plain } else { mysql_1064(&r) },
+        format!("{r:?}"),
+    );
     let r = ints(
         &mut c,
         "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM docs WHERE MATCH (body) AGAINST (''red'')'",
     )
     .await;
     ck.ok(
-        "EXECUTE IMMEDIATE of a literal",
-        r == plain,
+        "EXECUTE IMMEDIATE of a literal (MySQL: 1064)",
+        if maria { r == plain } else { mysql_1064(&r) },
         format!("{r:?}"),
     );
     let r: Result<Vec<i64>, String> = c
@@ -252,8 +279,44 @@ async fn search_through_prepare_and_explain() {
         let _ = c.query_drop(format!("DEALLOCATE PREPARE {p}")).await;
     }
 
+    // ---- search.max_window on engine databases: it doesn't bound MATCH
+    if engine && setting("search.max_window", "100").await {
+        let top = "SELECT id, MATCH (body) AGAINST ('shoe') AS s FROM docs ORDER BY s DESC LIMIT 3";
+        let direct = cells(&mut c, top).await;
+        ck.ok(
+            "the top-results statement answers",
+            direct.as_ref().is_ok_and(|v| v.len() == 6),
+            format!("{direct:?}"),
+        );
+        let every = "SELECT id FROM docs WHERE MATCH (body) AGAINST ('shoe')";
+        let s = ints(&mut c, every).await;
+        ck.ok(
+            "a statement that needs every hit answers every row",
+            s.as_ref().is_ok_and(|v| v.len() == ROWS as usize),
+            format!("{:?}", s.as_ref().map(Vec::len)),
+        );
+        let e = cells(&mut c, &format!("EXPLAIN {every}")).await;
+        ck.ok(
+            "its EXPLAIN names the search index",
+            e.as_ref()
+                .is_ok_and(|v| v.iter().any(|x| x.contains("docs_ix"))),
+            format!("{e:?}"),
+        );
+        let e = cells(&mut c, &format!("EXPLAIN FORMAT=JSON {every}")).await;
+        ck.ok(
+            "EXPLAIN FORMAT=JSON too",
+            e.as_ref()
+                .is_ok_and(|v| v.iter().any(|x| x.contains("docs_ix"))),
+            format!(
+                "{:?}",
+                e.map(|v| v.join(" ").chars().take(300).collect::<String>())
+            ),
+        );
+        setting("search.max_window", "-").await;
+    } else if engine {
+        println!("     (no SPRIG_TEST_SQLS_SETTING: the window part isn't run)");
     // ---- EXPLAIN of a top-results statement past search.max_window
-    if setting("search.max_window", "100").await {
+    } else if setting("search.max_window", "100").await {
         let top = "SELECT id, MATCH (body) AGAINST ('shoe') AS s FROM docs ORDER BY s DESC LIMIT 3";
         let direct = cells(&mut c, top).await;
         ck.ok(

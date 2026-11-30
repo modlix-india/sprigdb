@@ -306,8 +306,10 @@ pub trait Catalog {
 }
 
 /// A catalog of a fixed list of tables: `(database, table, definition)`.
-/// A name matches exactly first, then without case when only one table
-/// matches so.
+/// A name (database and table together) matches exactly first, then
+/// without case when only one table matches so: `CRM.t` and `crm.t`, both
+/// listed, are two tables (`lower_case_table_names = 0`). The list holds
+/// tables already resolved under the tenant's rule.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     /// The tables: database, table name, definition.
@@ -321,14 +323,17 @@ pub struct Snapshot {
 
 impl Catalog for Snapshot {
     fn table(&self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
-        let same_db = |d: &String| d.eq_ignore_ascii_case(schema);
-        if let Some((_, _, t)) = self.tables.iter().find(|(d, n, _)| same_db(d) && n == name) {
+        if let Some((_, _, t)) = self
+            .tables
+            .iter()
+            .find(|(d, n, _)| d == schema && n == name)
+        {
             return Some(t.clone());
         }
         let mut hits = self
             .tables
             .iter()
-            .filter(|(d, n, _)| same_db(d) && n.eq_ignore_ascii_case(name));
+            .filter(|(d, n, _)| d.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(name));
         match (hits.next(), hits.next()) {
             (Some((_, _, t)), None) => Some(t.clone()),
             _ => None,
@@ -422,5 +427,44 @@ mod tests {
         assert!(two.table("shop", "ab").is_none());
         assert_eq!(two.vector_distance("shop", "ab", "v"), None);
         assert_eq!(two.vector_distance("shop", "AB", "v"), Some("COSINE"));
+    }
+
+    /// Databases `CRM` and `crm` (`lower_case_table_names = 0`), each with
+    /// a table `t`, and one database `tw` with tables `T` and `t`: each
+    /// name finds its own table; a spelling matching neither exactly finds
+    /// the one table it matches without case, and none when two do.
+    #[test]
+    fn case_only_twins_are_two_tables() {
+        let def_in = |db: &str, name: &str| {
+            Arc::new(TableDef {
+                schema: db.into(),
+                name: name.into(),
+                columns: Vec::new(),
+                primary: None,
+                indexes: Vec::new(),
+            })
+        };
+        let s = Snapshot {
+            tables: vec![
+                ("CRM".into(), "t".into(), def_in("CRM", "t")),
+                ("crm".into(), "t".into(), def_in("crm", "t")),
+                ("tw".into(), "T".into(), def_in("tw", "T")),
+                ("tw".into(), "t".into(), def_in("tw", "t")),
+                ("Shop".into(), "Docs".into(), def_in("Shop", "Docs")),
+            ],
+            default: None,
+            vectors: Vec::new(),
+        };
+        let at = |db: &str, t: &str| s.table(db, t).map(|d| (d.schema.clone(), d.name.clone()));
+        assert_eq!(at("CRM", "t"), Some(("CRM".into(), "t".into())));
+        assert_eq!(at("crm", "t"), Some(("crm".into(), "t".into())));
+        assert_eq!(at("tw", "T"), Some(("tw".into(), "T".into())));
+        assert_eq!(at("tw", "t"), Some(("tw".into(), "t".into())));
+        // Under lower_case_table_names = 1 a statement may spell a name
+        // otherwise than the catalog holds it (one table matches).
+        assert_eq!(at("shop", "docs"), Some(("Shop".into(), "Docs".into())));
+        // Two tables match without case and neither exactly: none.
+        assert_eq!(at("Crm", "t"), None);
+        assert_eq!(at("TW", "t"), None);
     }
 }

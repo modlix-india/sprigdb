@@ -60,6 +60,16 @@ mod redis;
 const SCAN_BATCH: usize = 256;
 /// Entries read to estimate a range.
 const RANGE_PROBE: usize = 24;
+/// A range the table's statistics put at this many rows or more isn't
+/// probed: the probe could only say "at least [`RANGE_PROBE`]", and the
+/// estimate would be the statistics' anyway (SE822).
+const PROBE_SKIP_ROWS: u64 = 4 * RANGE_PROBE as u64;
+
+#[cfg(test)]
+thread_local! {
+    /// Range probes this thread ran (tests).
+    pub(crate) static RANGE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// Rows counted for a table's size; beyond it the table is "large".
 const COUNT_CAP: usize = 20_000;
 /// What a table past the cap is taken to hold.
@@ -98,10 +108,10 @@ pub(super) struct Bound {
 
 impl Bound {
     pub(super) fn new(t: &TableUse, sp: Space, lock: Option<(LockMode, Wait)>) -> Self {
-        // A table with `FULLTEXT` keys hands over its primary key too:
-        // `MATCH` finds a row's score by it.
+        // A table with `FULLTEXT` keys or search indexes hands over its
+        // primary key too: `MATCH` finds a row's score by it.
         let mut read = t.read.clone();
-        if !t.def.fulltext.is_empty() {
+        if !t.def.fulltext.is_empty() || !t.def.search.is_empty() {
             for &c in &t.def.pk {
                 if let Some(r) = read.get_mut(c) {
                     *r = true;
@@ -657,6 +667,16 @@ impl Storage for TxStorage {
         let Ok(Some(r)) = byte_range(b, key, range) else {
             return 0;
         };
+        // Statistics that put the range well past the probe answer without
+        // it: a probe is a second read of the rows the statement reads next.
+        if let Some(k) = self.inner.known(b)
+            && let Some(est) = range_rows(b, &k, key, range)
+            && est >= PROBE_SKIP_ROWS
+        {
+            return est.clamp(RANGE_PROBE as u64, k.rows.max(RANGE_PROBE as u64));
+        }
+        #[cfg(test)]
+        RANGE_PROBES.with(|c| c.set(c.get() + 1));
         let n = self.inner.count(&r.lo, &r.hi, RANGE_PROBE);
         if n < RANGE_PROBE {
             return n as u64;

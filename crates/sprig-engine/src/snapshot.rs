@@ -72,7 +72,96 @@ pub trait UnitSnapshotPart: Send + Sync {
 
 /// A part's bytes from an ingested snapshot, kept until the part registers:
 /// its name, the unit, the applied index and the bytes.
-pub(crate) type PendingPart = (String, UnitId, u64, Vec<u8>);
+pub(crate) type PendingPart = (String, UnitId, u64, PartBytes);
+
+/// Past this many bytes, a part kept for its registration goes to a file
+/// instead of memory (a vector index's part can be gigabytes).
+pub(crate) const SPOOL_PART_BYTES: usize = 64 << 20;
+
+/// The bytes of a part left aside for its registration: in memory, or
+/// spooled to a file under the engine's directory (deleted when dropped).
+pub(crate) enum PartBytes {
+    Mem(Vec<u8>),
+    File(SpoolFile),
+}
+
+/// A spooled part's file; it goes when this is dropped.
+pub(crate) struct SpoolFile {
+    path: PathBuf,
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl PartBytes {
+    /// A reader over the bytes.
+    fn reader(&self) -> std::io::Result<Box<dyn Read + '_>> {
+        match self {
+            PartBytes::Mem(v) => Ok(Box::new(v.as_slice())),
+            PartBytes::File(f) => Ok(Box::new(std::io::BufReader::with_capacity(
+                CHUNK,
+                std::fs::File::open(&f.path)?,
+            ))),
+        }
+    }
+}
+
+/// The folder a restore stages its SST files in; emptied when the engine
+/// opens.
+pub(crate) fn stage_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("snapshot-stage")
+}
+
+/// A staging directory, removed with whatever is left in it when dropped.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The folder spooled parts go to; emptied when the engine opens.
+pub(crate) fn spool_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("snapshot-parts")
+}
+
+/// Reads `input` to its end: in memory up to [`SPOOL_PART_BYTES`], then
+/// into a new file in `dir` (memory then holds one buffer, not the part).
+fn spool(input: &mut dyn Read, dir: &Path, limit: usize) -> Result<PartBytes> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut mem = Vec::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => return Ok(PartBytes::Mem(mem)),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io("read", e)),
+        };
+        mem.extend_from_slice(&buf[..n]);
+        if mem.len() > limit {
+            break;
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| io("create the spool directory", e))?;
+    let path = dir.join(format!(
+        "part-{}-{}.spool",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let spooled = SpoolFile { path };
+    let f = std::fs::File::create(&spooled.path).map_err(|e| io("create a spool file", e))?;
+    let mut w = std::io::BufWriter::with_capacity(CHUNK, f);
+    w.write_all(&mem).map_err(|e| io("write a spool file", e))?;
+    drop(mem);
+    std::io::copy(input, &mut w).map_err(|e| io("write a spool file", e))?;
+    w.flush().map_err(|e| io("write a spool file", e))?;
+    Ok(PartBytes::File(spooled))
+}
 
 /// Frames what a part writes as chunks.
 struct Chunks<'a> {
@@ -371,8 +460,104 @@ impl Engine {
     ///
     /// # Errors
     /// As for [`Engine::replace_unit_from`]; the flush failed.
+    ///
+    /// On RocksDB the snapshot's entries are first written to SST files
+    /// beside the store (no memtable, no write stall for the node's other
+    /// work), then switched in with one ingest that also deletes what the
+    /// unit held: until that moment the unit keeps its old state whole, and
+    /// a restore that fails or stops before it (a damaged stream, a crash)
+    /// leaves nothing of the new one.
     pub fn replace_unit_durably(&self, unit: UnitId, input: &mut dyn Read) -> Result<u64> {
+        if let Some(rocks) = self.rocks() {
+            let (rs, meta) = self.unit_ranges(unit)?;
+            if rs
+                .iter()
+                .chain(std::iter::once(&meta))
+                .all(|r| r.end.is_some())
+            {
+                return self.replace_unit_staged(rocks, unit, &rs, &meta, input);
+            }
+        }
         let index = self.replace_unit_from(unit, input)?;
+        self.store().flush_all()?;
+        Ok(index)
+    }
+
+    /// [`Engine::replace_unit_durably`] on RocksDB: staged SST files, one
+    /// atomic ingest. `rs` and `meta` are the unit's ranges here, each
+    /// bounded.
+    fn replace_unit_staged(
+        &self,
+        rocks: &crate::store::RocksStore,
+        unit: UnitId,
+        rs: &[keys::KeyRange],
+        meta: &keys::KeyRange,
+        input: &mut dyn Read,
+    ) -> Result<u64> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tenant = keys::tenant_range(crate::shards::unit_tenant(unit));
+        let dir = Staged(stage_dir(self.data_dir()).join(format!(
+            "u{}-{}",
+            unit.0,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).map_err(|e| io("create the staging directory", e))?;
+        let mut magic = [0u8; 8];
+        input.read_exact(&mut magic).map_err(|e| io("read", e))?;
+        if &magic != MAGIC {
+            return Err(bad("not a unit snapshot"));
+        }
+        let (data_path, meta_path) = (dir.0.join("data.sst"), dir.0.join("meta.sst"));
+        // Each file deletes the unit's old entries in its ranges first;
+        // those deletions never touch the file's own entries.
+        let mut data = rocks.sst_sink(&data_path)?;
+        for r in rs {
+            data.delete_range(&r.start, r.end.as_deref().unwrap_or_default())?;
+        }
+        let mut metaw = rocks.sst_sink(&meta_path)?;
+        metaw.delete_range(&meta.start, meta.end.as_deref().unwrap_or_default())?;
+        let mut all = SpanChecksum::default();
+        let mut crc = flate2::Crc::new();
+        let mut u32b = [0u8; 4];
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        loop {
+            input.read_exact(&mut u32b).map_err(|e| io("read", e))?;
+            let kl = u32::from_be_bytes(u32b);
+            if kl == END {
+                break;
+            }
+            k.resize(kl as usize, 0);
+            input.read_exact(&mut k).map_err(|e| io("read", e))?;
+            input.read_exact(&mut u32b).map_err(|e| io("read", e))?;
+            v.resize(u32::from_be_bytes(u32b) as usize, 0);
+            input.read_exact(&mut v).map_err(|e| io("read", e))?;
+            all.add(&mut crc, &k, &v);
+            if meta.contains(&k) {
+                metaw.put(&k, &v)?;
+            } else if tenant.contains(&k) {
+                data.put(&k, &v)?;
+            } else {
+                return Err(bad("an entry outside the unit"));
+            }
+        }
+        let mut n = [0u8; 8];
+        input.read_exact(&mut n).map_err(|e| io("read", e))?;
+        input.read_exact(&mut u32b).map_err(|e| io("read", e))?;
+        if u64::from_be_bytes(n) != all.entries || u32::from_be_bytes(u32b) != crc.sum() {
+            // Nothing was switched in: the unit keeps what it held.
+            return Err(bad("the snapshot's checksum doesn't match"));
+        }
+        data.finish()?;
+        metaw.finish()?;
+        // The switch: both files at once, or neither.
+        rocks.ingest_sst(Cf::Data, &[data_path, meta_path])?;
+        self.shards().load(self.store().as_ref(), Some(unit))?;
+        let index = self.finish_ingest(unit)?;
+        self.ingest_parts(unit, index, input)?;
+        // What the parts wrote to the store meanwhile (their log floors)
+        // goes to disk too: the store has no WAL, and a crash must not keep
+        // the parts' files while losing the floors that go with them.
         self.store().flush_all()?;
         Ok(index)
     }
@@ -472,7 +657,11 @@ impl Engine {
             mine
         };
         for (name, unit, index, bytes) in waiting {
-            if let Err(e) = p.ingest(unit, index, &mut bytes.as_slice()) {
+            let ingested = bytes
+                .reader()
+                .map_err(|e| io("open a spooled part", e))
+                .and_then(|mut r| p.ingest(unit, index, &mut r));
+            if let Err(e) = ingested {
                 tracing::error!(part = %name, unit = unit.0, error = %e, "a snapshot part left aside could not be ingested");
             }
         }
@@ -536,8 +725,7 @@ impl Engine {
                     left: 0,
                     done: false,
                 };
-                let mut bytes = Vec::new();
-                r.read_to_end(&mut bytes).map_err(|e| io("read", e))?;
+                let bytes = spool(&mut r, &spool_dir(self.data_dir()), SPOOL_PART_BYTES)?;
                 let mut pending = self
                     .pending_parts()
                     .lock()
@@ -701,5 +889,33 @@ impl Engine {
         self.txn_shared().observe(keys::Ts(max_ts));
         self.note_ingested(unit, index, max_ts);
         Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_part_goes_to_a_file_and_reads_back() {
+        let dir = std::env::temp_dir().join(format!("sprig-spool-{}", std::process::id()));
+        let data: Vec<u8> = (0..(3 * CHUNK + 17))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        // Small: stays in memory.
+        let small = spool(&mut &data[..100], &dir, 1024).unwrap();
+        assert!(matches!(small, PartBytes::Mem(ref v) if v.len() == 100));
+        // Above the limit: a file, read back whole.
+        let big = spool(&mut data.as_slice(), &dir, CHUNK).unwrap();
+        let path = match &big {
+            PartBytes::File(f) => f.path.clone(),
+            PartBytes::Mem(_) => panic!("expected a spooled file"),
+        };
+        let mut back = Vec::new();
+        big.reader().unwrap().read_to_end(&mut back).unwrap();
+        assert_eq!(back, data);
+        drop(big);
+        assert!(!path.exists(), "the spool file goes with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -309,16 +309,20 @@ impl<'a> Planner<'a> {
     /// collations), and 1235 for what the planner doesn't cover yet.
     pub fn plan(&self, statement: &ast::Statement, params: &[Value]) -> Result<Plan> {
         let mut statement = statement.clone();
-        // Number the parameters in the order they are written.
+        // Number the parameters in the order they are written. `AGAINST`'s
+        // text is a value, not an expression, so `MATCH` is looked into.
         let mut n = 0usize;
         let _ = ast::visit_expressions_mut(&mut statement, |e: &mut ast::Expr| {
-            if let ast::Expr::Value(v) = e {
-                if let ast::Value::Placeholder(p) = &mut v.value {
-                    if p == "?" {
-                        *p = format!("?{n}");
-                        n += 1;
-                    }
-                }
+            let v = match e {
+                ast::Expr::Value(v) => v,
+                ast::Expr::MatchAgainst { match_value, .. } => match_value,
+                _ => return ControlFlow::<()>::Continue(()),
+            };
+            if let ast::Value::Placeholder(p) = &mut v.value
+                && p == "?"
+            {
+                *p = format!("?{n}");
+                n += 1;
             }
             ControlFlow::<()>::Continue(())
         });

@@ -449,9 +449,19 @@ fn has_subquery(text: &str, opts: LexOptions) -> bool {
 
 /// Whether a subquery in `text` reads table `name` (by its last name
 /// part, after `FROM`, `JOIN` or a `,` of a `FROM` list).
+#[cfg(test)]
 fn subquery_reads(text: &str, name: &str, opts: LexOptions) -> bool {
+    subquery_tables(text, opts)
+        .iter()
+        .any(|parts| parts.last().is_some_and(|t| t.eq_ignore_ascii_case(name)))
+}
+
+/// The table names (their parts, as written) read in the `FROM` of a
+/// subquery of `text`.
+fn subquery_tables(text: &str, opts: LexOptions) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
     let Some(k) = Toks::new(text, opts) else {
-        return false;
+        return out;
     };
     let mut in_from = false;
     for i in 0..k.t.len() {
@@ -466,17 +476,46 @@ fn subquery_reads(text: &str, name: &str, opts: LexOptions) -> bool {
                 || (in_from && k.punct(i - 1, b",")));
         if after && k.depth[i] > 0 {
             let mut j = i;
+            let mut parts = vec![j];
             while j + 2 < k.t.len() && k.punct(j + 1, b".") {
                 j += 2;
+                parts.push(j);
             }
-            if k.t[j].kind.is_ident_like()
-                && String::from_utf8_lossy(&ident_value(k.bytes(j))).eq_ignore_ascii_case(name)
-            {
-                return true;
+            if parts.iter().all(|&p| k.t[p].kind.is_ident_like()) {
+                out.push(
+                    parts
+                        .iter()
+                        .map(|&p| String::from_utf8_lossy(&ident_value(k.bytes(p))).into_owned())
+                        .collect(),
+                );
             }
         }
     }
-    false
+    out
+}
+
+/// Whether the table a subquery names as `parts` is `target` (of database
+/// `db`): by the table the name resolves to, so `CRM.t` and `crm.t` are two
+/// tables under `lower_case_table_names = 0`. A name that is no engine
+/// table (a view, a common table expression, an unknown name) counts when
+/// its last part matches the target's name without case, as before.
+fn names_target(cx: &BindCtx<'_>, parts: &[String], target: &TableDef, db: DbId) -> bool {
+    let (d, name) = match parts {
+        [n] => (cx.current, n),
+        [.., d, n] => (
+            plan::physical_db(cx.tenant, d).or_else(|| cx.names.db_by_name(d)),
+            n,
+        ),
+        [] => return false,
+    };
+    let resolved = d.and_then(|d| cx.names.table(d, name).map(|p| (d, p)));
+    match resolved {
+        Some((d, p)) => match &*p {
+            Ok(def) => d == db && def.object == target.object,
+            Err(_) => d == db && name.eq_ignore_ascii_case(&target.name),
+        },
+        None => name.eq_ignore_ascii_case(&target.name),
+    }
 }
 
 /// Binds `text` as a multi-table or subquery `UPDATE`/`DELETE`; `None`
@@ -639,11 +678,16 @@ fn resolve_parts<'a>(
     if mysql {
         for &fi in &chosen {
             let f = &fs[fi];
+            let Some((def, db)) = &f.def else { continue };
             let read = p
                 .filter
                 .into_iter()
                 .chain(p.sets.iter().map(|(_, v)| *v))
-                .any(|t| subquery_reads(t, &f.table, opts));
+                .any(|t| {
+                    subquery_tables(t, opts)
+                        .iter()
+                        .any(|parts| names_target(cx, parts, def, *db))
+                });
             if read {
                 return Err(SprigError::standard(
                     1093,

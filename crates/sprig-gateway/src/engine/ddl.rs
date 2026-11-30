@@ -1598,7 +1598,11 @@ impl Engine {
                 .await
             {
                 Ok(got) => got,
-                Err(e) if matches!(errno(&e), Some(1205 | 1213)) && tries < 20 => {
+                Err(e)
+                    if matches!(errno(&e), Some(1205 | 1213))
+                        && tries < 20
+                        && !crate::node_engine::tenant_led_elsewhere(tenant) =>
+                {
                     tries += 1;
                     drop(sp);
                     tokio::time::sleep(Duration::from_millis(5 * u64::from(tries))).await;

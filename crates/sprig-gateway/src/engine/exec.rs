@@ -1294,7 +1294,9 @@ async fn conflict(
         let key = keys::row_key_of(sp, def, row)
             .ok_or_else(|| SprigError::internal("engine: a key value of the wrong type"))?;
         let key = Bytes::from(key);
-        if let Some(Some(raw)) = tx.lock_key(&key, LockMode::Exclusive).await? {
+        // The row collided with is checked against the snapshot (1020 on
+        // MariaDB's port, SE824); the unique entry below is not, its row is.
+        if let Some(Some(raw)) = tx.lock_read(&key, LockMode::Exclusive, Wait::Block).await? {
             let old = row::decode(def, sp, &key, &raw)?;
             return Ok(Some((key, old, def.pk.clone(), def.pk_name.clone())));
         }
@@ -1316,7 +1318,7 @@ async fn conflict(
         let mut rk = sp.rows();
         rk.extend_from_slice(t);
         let rk = Bytes::from(rk);
-        if let Some(Some(raw)) = tx.lock_key(&rk, LockMode::Exclusive).await? {
+        if let Some(Some(raw)) = tx.lock_read(&rk, LockMode::Exclusive, Wait::Block).await? {
             let old = row::decode(def, sp, &rk, &raw)?;
             return Ok(Some((rk, old, x.cols.clone(), x.name.clone())));
         }

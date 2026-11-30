@@ -53,6 +53,6 @@ pub mod wall;
 
 pub use backend::{Backend, Tenants};
 pub use db::{EngineDb, ScriptTxn, Uids, Versions, Waiters};
-pub use engine_unit::EngineUnit;
+pub use engine_unit::{EngineUnit, LeaderProbe};
 pub use store::{Batch, StoreError, StoreResult, Unit};
 pub use wall::{TenantWall, Walled};

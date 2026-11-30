@@ -30,16 +30,19 @@
 //! - Lock memory is charged per transaction; past the cap the request fails
 //!   with 1206.
 //!
-//! One mutex guards the table. Every critical section is a few map lookups;
-//! sharding the table is a later step if profiles show contention.
+//! One mutex guards the table. Every critical section is a few hash lookups:
+//! record locks are in a hash map, and the keys held exclusively are also
+//! kept in order (what a range read's gap lock stops at), so a gap lock
+//! looks only at those, not at every row other readers locked. A scan locks
+//! the rows of each chunk it reads under one latch ([`LockTable::acquire_run`])
+//! and a commit frees each key with one lookup (SE820).
 
 mod gaps;
 mod report;
 mod wait;
 
-use std::collections::btree_map::Entry as MapEntry;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ops::Bound;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::{Bound, RangeBounds};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -143,6 +146,19 @@ pub enum Acquire {
     TableFull,
 }
 
+/// What [`LockTable::try_grant`] did.
+enum TryGrant {
+    Granted {
+        fresh: bool,
+        upgrade: bool,
+    },
+    /// Another transaction's lock or waiter is in the way; the mode the
+    /// requester already held, if any.
+    Blocked(Option<LockMode>),
+    /// The transaction's lock memory can't take it.
+    Full,
+}
+
 /// The answer to a gap lock request. A gap lock never waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GapAcquire {
@@ -225,7 +241,10 @@ impl TxnLocks {
 
 #[derive(Default)]
 struct State {
-    keys: BTreeMap<Bytes, KeyLocks>,
+    keys: HashMap<Bytes, KeyLocks>,
+    /// The keys some transaction holds exclusively (at most one can), in
+    /// order: the only keys a range read's gap lock must stop at.
+    xkeys: BTreeSet<Bytes>,
     txns: HashMap<TxnId, TxnLocks>,
     /// Gap locks: index → transaction → its merged intervals. The empty
     /// index holds intervals that span more than one index.
@@ -288,10 +307,11 @@ impl LockTable {
             Some(e) => Bound::Excluded(Bytes::copy_from_slice(e)),
             None => Bound::Unbounded,
         };
-        for (_, kl) in st
-            .keys
-            .range((Bound::Included(Bytes::copy_from_slice(&range.start)), upper))
-        {
+        let lower = Bound::Included(Bytes::copy_from_slice(&range.start));
+        for (k, kl) in &st.keys {
+            if !RangeBounds::<Bytes>::contains(&(lower.as_ref(), upper.as_ref()), k) {
+                continue;
+            }
             hit.extend(kl.granted.iter().map(|(t, _)| *t));
             hit.extend(kl.waiters.iter().map(|w| w.txn));
         }
@@ -399,25 +419,27 @@ impl LockTable {
         (got, mode)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn acquire_in(
-        self: &Arc<Self>,
+    /// Grants `mode` on `key` to `txn` if nothing is in the way. Leaves no
+    /// empty entry behind when it doesn't.
+    fn try_grant(
+        &self,
         st: &mut State,
         txn: TxnId,
         writes: &Arc<AtomicUsize>,
         key: &Bytes,
         mode: LockMode,
-        enqueue: bool,
-        detect_deadlocks: bool,
-    ) -> Acquire {
-        let entry = st.keys.entry(key.clone()).or_default();
+    ) -> TryGrant {
+        let State {
+            keys, xkeys, txns, ..
+        } = st;
+        let entry = keys.entry(key.clone()).or_default();
         let held = entry
             .granted
             .iter()
             .find(|(t, _)| *t == txn)
             .map(|(_, m)| *m);
         if held.is_some_and(|m| m.covers(mode)) {
-            return Acquire::Granted {
+            return TryGrant::Granted {
                 fresh: false,
                 upgrade: false,
             };
@@ -430,34 +452,89 @@ impl LockTable {
                 .waiters
                 .iter()
                 .any(|w| w.txn != txn && !w.mode.compatible(mode));
-        let tl = st.txns.entry(txn).or_insert_with(|| TxnLocks::new(writes));
-        if held.is_none()
-            && tl.bytes + key.len() + LOCK_OVERHEAD_BYTES > self.config.max_lock_bytes_per_txn
-        {
-            if entry.granted.is_empty() && entry.waiters.is_empty() {
-                st.keys.remove(key);
+        let tl = txns.entry(txn).or_insert_with(|| TxnLocks::new(writes));
+        let full = held.is_none()
+            && tl.bytes + key.len() + LOCK_OVERHEAD_BYTES > self.config.max_lock_bytes_per_txn;
+        if full || blocked {
+            if full && entry.granted.is_empty() && entry.waiters.is_empty() {
+                keys.remove(key);
             }
-            return Acquire::TableFull;
-        }
-        if !blocked {
-            if let Some(g) = entry.granted.iter_mut().find(|(t, _)| *t == txn) {
-                g.1 = mode;
+            return if full {
+                TryGrant::Full
             } else {
-                entry.granted.push((txn, mode));
-                tl.keys.push(key.clone());
-                tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
-            }
-            return Acquire::Granted {
-                fresh: true,
-                upgrade: held.is_some(),
+                TryGrant::Blocked(held)
             };
         }
-        if !enqueue {
-            if entry.granted.is_empty() && entry.waiters.is_empty() {
-                st.keys.remove(key);
+        if let Some(g) = entry.granted.iter_mut().find(|(t, _)| *t == txn) {
+            g.1 = mode;
+        } else {
+            entry.granted.push((txn, mode));
+            tl.keys.push(key.clone());
+            tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
+        }
+        if mode == LockMode::Exclusive {
+            xkeys.insert(key.clone());
+        }
+        TryGrant::Granted {
+            fresh: true,
+            upgrade: held.is_some(),
+        }
+    }
+
+    /// Grants `mode` on each of `keys`, in order, to `txn` under one latch,
+    /// while nothing is in the way: stops, queuing nothing, at the first key
+    /// another transaction's lock or waiter blocks, or that the transaction's
+    /// lock memory can't take (the caller asks for that one alone, waiting
+    /// or failing as [`LockTable::acquire`] does). Pushes, for each key
+    /// granted, whether this request created the lock (not held before, not
+    /// an upgrade) onto `new`, and returns how many were granted. A scan
+    /// takes the locks of the rows it read in one go this way.
+    pub fn acquire_run<'a>(
+        &self,
+        txn: TxnId,
+        writes: &Arc<AtomicUsize>,
+        keys: impl IntoIterator<Item = &'a Bytes>,
+        mode: LockMode,
+        new: &mut Vec<bool>,
+    ) -> usize {
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        let mut n = 0;
+        for key in keys {
+            match self.try_grant(st, txn, writes, key, mode) {
+                TryGrant::Granted { fresh, upgrade } => new.push(fresh && !upgrade),
+                TryGrant::Blocked(_) | TryGrant::Full => {
+                    Self::drop_if_empty(st, key);
+                    break;
+                }
             }
+            n += 1;
+        }
+        n
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_in(
+        self: &Arc<Self>,
+        st: &mut State,
+        txn: TxnId,
+        writes: &Arc<AtomicUsize>,
+        key: &Bytes,
+        mode: LockMode,
+        enqueue: bool,
+        detect_deadlocks: bool,
+    ) -> Acquire {
+        let held = match self.try_grant(st, txn, writes, key, mode) {
+            TryGrant::Granted { fresh, upgrade } => return Acquire::Granted { fresh, upgrade },
+            TryGrant::Full => return Acquire::TableFull,
+            TryGrant::Blocked(held) => held,
+        };
+        if !enqueue {
+            Self::drop_if_empty(st, key);
             return Acquire::WouldWait;
         }
+        let entry = st.keys.entry(key.clone()).or_default();
+        let tl = st.txns.entry(txn).or_insert_with(|| TxnLocks::new(writes));
         let slot = Arc::new(Slot::default());
         entry.waiters.push_back(Waiter {
             txn,
@@ -498,6 +575,7 @@ impl LockTable {
             tl.keys.push(key.clone());
             tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
         }
+        st.xkeys.insert(key.clone());
     }
 
     // ----- gap locks ----------------------------------------------------------
@@ -533,7 +611,7 @@ impl LockTable {
         let st = &mut *guard;
         let (mut lo, mut hi) = (lo.clone(), hi.clone());
         let mut stopped = None;
-        if stop_at_foreign_x && !st.keys.is_empty() {
+        if stop_at_foreign_x && !st.xkeys.is_empty() {
             let from: Bound<&[u8]> = match &lo {
                 Pos::Key(k, false) => Bound::Included(&k[..]),
                 Pos::Key(k, true) => Bound::Excluded(&k[..]),
@@ -544,24 +622,26 @@ impl LockTable {
                 Pos::Key(k, true) => Bound::Included(&k[..]),
                 Pos::End => Bound::Unbounded,
             };
-            let txns = &st.txns;
-            let foreign = |(k, e): &(&Bytes, &KeyLocks)| {
-                e.granted.iter().any(|(t, m)| {
-                    *t != txn
-                        && *m == LockMode::Exclusive
-                        && !matches!(
-                            txns.get(t).and_then(|tl| tl.waiting_on.as_ref()),
-                            Some(WaitOn::Insert(w)) if w == *k
-                        )
+            let (txns, keys) = (&st.txns, &st.keys);
+            let foreign = |k: &&Bytes| {
+                keys.get(*k).is_some_and(|e| {
+                    e.granted.iter().any(|(t, m)| {
+                        *t != txn
+                            && *m == LockMode::Exclusive
+                            && !matches!(
+                                txns.get(t).and_then(|tl| tl.waiting_on.as_ref()),
+                                Some(WaitOn::Insert(w)) if w == *k
+                            )
+                    })
                 })
             };
-            let mut range = st.keys.range::<[u8], _>((from, to));
+            let mut range = st.xkeys.range::<[u8], _>((from, to));
             let hit = if reverse {
                 range.rfind(foreign)
             } else {
                 range.find(foreign)
             };
-            if let Some((k, _)) = hit {
+            if let Some(k) = hit {
                 stopped = Some(k.clone());
             }
         }
@@ -888,11 +968,38 @@ impl LockTable {
     }
 
     fn drop_if_empty(st: &mut State, key: &Bytes) {
-        if let MapEntry::Occupied(e) = st.keys.entry(key.clone())
-            && e.get().granted.is_empty()
-            && e.get().waiters.is_empty()
+        if st
+            .keys
+            .get(key)
+            .is_some_and(|e| e.granted.is_empty() && e.waiters.is_empty())
         {
-            e.remove();
+            st.keys.remove(key);
+        }
+    }
+
+    /// Takes `txn`'s grant off `key`'s entry, keeping the exclusive-key
+    /// index in step; regrants the key's waiters, or drops the entry when
+    /// nothing is left on it.
+    fn ungrant(st: &mut State, txn: TxnId, key: &Bytes) {
+        let Some(entry) = st.keys.get_mut(key) else {
+            return;
+        };
+        let mut had_x = false;
+        entry.granted.retain(|(t, m)| {
+            if *t == txn {
+                had_x |= *m == LockMode::Exclusive;
+                false
+            } else {
+                true
+            }
+        });
+        if had_x {
+            st.xkeys.remove(key);
+        }
+        if !entry.waiters.is_empty() {
+            Self::regrant(st, key);
+        } else if entry.granted.is_empty() {
+            st.keys.remove(key);
         }
     }
 
@@ -929,6 +1036,9 @@ impl LockTable {
                     tl.keys.push(key.clone());
                     tl.bytes += key.len() + LOCK_OVERHEAD_BYTES;
                 }
+            }
+            if w.mode == LockMode::Exclusive {
+                st.xkeys.insert(key.clone());
             }
             if let Some(tl) = st.txns.get_mut(&w.txn) {
                 tl.waiting_on = None;
@@ -987,9 +1097,6 @@ impl LockTable {
     pub fn unlock(&self, txn: TxnId, key: &Bytes) {
         let mut guard = self.lock();
         let st = &mut *guard;
-        if let Some(entry) = st.keys.get_mut(key) {
-            entry.granted.retain(|(t, _)| *t != txn);
-        }
         // The row being unlocked is nearly always the last one locked.
         if let Some(tl) = st.txns.get_mut(&txn)
             && let Some(pos) = tl.keys.iter().rposition(|k| k == key)
@@ -997,7 +1104,7 @@ impl LockTable {
             tl.keys.swap_remove(pos);
             tl.bytes = tl.bytes.saturating_sub(key.len() + LOCK_OVERHEAD_BYTES);
         }
-        Self::regrant(st, key);
+        Self::ungrant(st, txn, key);
     }
 
     /// Turns `txn`'s X lock on `key` into an S lock, granting waiters that
@@ -1009,6 +1116,9 @@ impl LockTable {
         if let Some(entry) = st.keys.get_mut(key)
             && let Some(g) = entry.granted.iter_mut().find(|(t, _)| *t == txn)
         {
+            if g.1 == LockMode::Exclusive {
+                st.xkeys.remove(key);
+            }
             g.1 = LockMode::Shared;
         }
         Self::regrant(st, key);
@@ -1030,11 +1140,8 @@ impl LockTable {
         let Some(tl) = st.txns.remove(&txn) else {
             return;
         };
-        for key in tl.keys {
-            if let Some(entry) = st.keys.get_mut(&key) {
-                entry.granted.retain(|(t, _)| *t != txn);
-            }
-            Self::regrant(st, &key);
+        for key in &tl.keys {
+            Self::ungrant(st, txn, key);
         }
         if had_gaps {
             Self::recheck_inserters(st);
@@ -1066,11 +1173,8 @@ impl LockTable {
             });
             tl.bytes = tl.bytes.saturating_sub(freed);
         }
-        for key in shared {
-            if let Some(entry) = st.keys.get_mut(&key) {
-                entry.granted.retain(|(t, _)| *t != txn);
-            }
-            Self::regrant(st, &key);
+        for key in &shared {
+            Self::ungrant(st, txn, key);
         }
         if had_gaps {
             Self::recheck_inserters(st);

@@ -2050,6 +2050,24 @@ impl PassSession {
         let engine_hook = self
             .engine_ddl_hook(cx, target)
             .map(|h| h.with_services(Arc::clone(&svc)));
+        // The engine parses the statement as the session read it (SE668): a
+        // comment the session skips stays out, and under
+        // `NO_BACKSLASH_ESCAPES` strings keep their values (default-mode
+        // text, which the definitions it stores are).
+        let (engine_physical, engine_logical);
+        let req = if engine_hook.is_some() {
+            engine_physical =
+                String::from_utf8_lossy(&self.engine_reading(physical.as_bytes())?).into_owned();
+            engine_logical =
+                String::from_utf8_lossy(&self.engine_reading(logical.as_bytes())?).into_owned();
+            DdlRequest {
+                sql: &engine_physical,
+                logical_sql: &engine_logical,
+                ..req
+            }
+        } else {
+            req
+        };
         self.tenant_bs(cx);
         // Gaps row 53: `VERSION()` in a body gives this persona's version.
         let version = self.settings.persona_version(self.persona);

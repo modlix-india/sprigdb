@@ -465,6 +465,13 @@ pub(crate) struct TableDef {
     /// The `FULLTEXT` keys: no entries in the keyspace, an apply-time
     /// full-text index each (`super::fulltext`).
     pub fulltext: Vec<FtKey>,
+    /// The search indexes on the table (`CREATE SEARCH INDEX`) whose
+    /// `TEXT` fields are columns: an apply-time full-text index each, as a
+    /// `FULLTEXT` key over those columns, which `MATCH` uses when no
+    /// `FULLTEXT` key covers its columns. Not part of the definition's
+    /// text: filled from the search catalog when the catalog loads
+    /// (`super::catalog`).
+    pub search: Vec<FtKey>,
     /// The `VECTOR` keys (at most one on MariaDB's rules): no entries in the
     /// keyspace; the graph of each is built from the rows by the
     /// apply-time framework.
@@ -2165,6 +2172,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
         fks: Vec::new(),
         partition: None,
         fulltext: Vec::new(),
+        search: Vec::new(),
         vectors: Vec::new(),
     };
     def.index_sigs = super::indexes::sigs(&def);

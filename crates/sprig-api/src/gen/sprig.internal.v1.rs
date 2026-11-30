@@ -4142,3 +4142,481 @@ pub mod node_forward_server {
         const NAME: &'static str = SERVICE_NAME;
     }
 }
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StreamAppendBatch {
+    /// The partition.
+    #[prost(uint32, tag = "1")]
+    pub partition: u32,
+    /// One Kafka record batch, as the stream log stores it.
+    #[prost(bytes = "vec", tag = "2")]
+    pub batch: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StreamAppendRequest {
+    /// The tenant whose stream (or stream instance) takes the records.
+    #[prost(uint64, tag = "1")]
+    pub tenant_id: u64,
+    /// The stream's id in that tenant.
+    #[prost(uint64, tag = "2")]
+    pub stream_id: u64,
+    /// The batches, at most one per partition.
+    #[prost(message, repeated, tag = "3")]
+    pub batches: ::prost::alloc::vec::Vec<StreamAppendBatch>,
+    /// The tenant whose session published: `tenant_id` for its own streams.
+    #[prost(uint64, tag = "4")]
+    pub origin_tenant_id: u64,
+    /// The gateway sending the call (logs).
+    #[prost(string, tag = "5")]
+    pub from_gateway: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StreamAppendReply {
+    /// Each batch's base offset, in request order, when `code` is 0.
+    #[prost(int64, repeated, tag = "1")]
+    pub base_offsets: ::prost::alloc::vec::Vec<i64>,
+    /// 0 when every batch was appended; else the refusal's number: a SprigCode
+    /// (39110: this node doesn't lead a batch's group now) or a standard error
+    /// number (1142 from the receiver's cross-tenant check).
+    #[prost(uint32, tag = "2")]
+    pub code: u32,
+    /// The refusal's message.
+    #[prost(string, tag = "3")]
+    pub message: ::prost::alloc::string::String,
+    /// Whether the caller may retry (after looking the leader up again).
+    #[prost(bool, tag = "4")]
+    pub retryable: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StreamEnsureInstanceRequest {
+    /// The member whose instance is wanted.
+    #[prost(uint64, tag = "1")]
+    pub member_tenant_id: u64,
+    /// The definition: its declaring tenant and object id there.
+    #[prost(uint64, tag = "2")]
+    pub def_tenant_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub def_object_id: u64,
+    /// The definition's database and name, resolved again in the member's chain.
+    #[prost(string, tag = "4")]
+    pub db: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub name: ::prost::alloc::string::String,
+    /// The gateway sending the call (logs).
+    #[prost(string, tag = "6")]
+    pub from_gateway: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StreamEnsureInstanceReply {
+    /// Whether the instance was made by this call.
+    #[prost(bool, tag = "1")]
+    pub made: bool,
+    /// 0 on success; else the error's number (a SprigCode, or a standard
+    /// error number such as 1142).
+    #[prost(uint32, tag = "2")]
+    pub code: u32,
+    /// The error's message.
+    #[prost(string, tag = "3")]
+    pub message: ::prost::alloc::string::String,
+    /// Whether the caller may retry (after looking the leader up again).
+    #[prost(bool, tag = "4")]
+    pub retryable: bool,
+}
+/// Generated client implementations.
+pub mod stream_peer_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    #[derive(Debug, Clone)]
+    pub struct StreamPeerClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl<T> StreamPeerClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> StreamPeerClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            StreamPeerClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// Appends batches to partitions of one tenant's stream whose groups this
+        /// node leads now. The caller checked the publish (privileges, the
+        /// definition, the records); the receiver checks again that the stream and
+        /// partitions are the tenant's, that it leads every group (otherwise code
+        /// 39110, retryable: the caller looks the leader up again), and, for a
+        /// publish from another tenant, that the target is below it and the
+        /// publisher's residency allows the target's home (never on the caller's
+        /// word).
+        pub async fn append(
+            &mut self,
+            request: impl tonic::IntoRequest<super::StreamAppendRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::StreamAppendReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.StreamPeer/Append",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sprig.internal.v1.StreamPeer", "Append"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Makes a member's instance of an inherited stream definition on the node
+        /// leading the member's unit (SE984), when the instance doesn't exist yet
+        /// and another node's publish or broadcast needs it. The receiver resolves
+        /// the definition in the member's own chain (never on the caller's word)
+        /// and refuses unless it is the one named and active; 39110 when this node
+        /// doesn't lead the member's unit now.
+        pub async fn ensure_instance(
+            &mut self,
+            request: impl tonic::IntoRequest<super::StreamEnsureInstanceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::StreamEnsureInstanceReply>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sprig.internal.v1.StreamPeer/EnsureInstance",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("sprig.internal.v1.StreamPeer", "EnsureInstance"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod stream_peer_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with StreamPeerServer.
+    #[async_trait]
+    pub trait StreamPeer: std::marker::Send + std::marker::Sync + 'static {
+        /// Appends batches to partitions of one tenant's stream whose groups this
+        /// node leads now. The caller checked the publish (privileges, the
+        /// definition, the records); the receiver checks again that the stream and
+        /// partitions are the tenant's, that it leads every group (otherwise code
+        /// 39110, retryable: the caller looks the leader up again), and, for a
+        /// publish from another tenant, that the target is below it and the
+        /// publisher's residency allows the target's home (never on the caller's
+        /// word).
+        async fn append(
+            &self,
+            request: tonic::Request<super::StreamAppendRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::StreamAppendReply>,
+            tonic::Status,
+        >;
+        /// Makes a member's instance of an inherited stream definition on the node
+        /// leading the member's unit (SE984), when the instance doesn't exist yet
+        /// and another node's publish or broadcast needs it. The receiver resolves
+        /// the definition in the member's own chain (never on the caller's word)
+        /// and refuses unless it is the one named and active; 39110 when this node
+        /// doesn't lead the member's unit now.
+        async fn ensure_instance(
+            &self,
+            request: tonic::Request<super::StreamEnsureInstanceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::StreamEnsureInstanceReply>,
+            tonic::Status,
+        >;
+    }
+    #[derive(Debug)]
+    pub struct StreamPeerServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> StreamPeerServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for StreamPeerServer<T>
+    where
+        T: StreamPeer,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/sprig.internal.v1.StreamPeer/Append" => {
+                    #[allow(non_camel_case_types)]
+                    struct AppendSvc<T: StreamPeer>(pub Arc<T>);
+                    impl<
+                        T: StreamPeer,
+                    > tonic::server::UnaryService<super::StreamAppendRequest>
+                    for AppendSvc<T> {
+                        type Response = super::StreamAppendReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::StreamAppendRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as StreamPeer>::append(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = AppendSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sprig.internal.v1.StreamPeer/EnsureInstance" => {
+                    #[allow(non_camel_case_types)]
+                    struct EnsureInstanceSvc<T: StreamPeer>(pub Arc<T>);
+                    impl<
+                        T: StreamPeer,
+                    > tonic::server::UnaryService<super::StreamEnsureInstanceRequest>
+                    for EnsureInstanceSvc<T> {
+                        type Response = super::StreamEnsureInstanceReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::StreamEnsureInstanceRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as StreamPeer>::ensure_instance(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = EnsureInstanceSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for StreamPeerServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "sprig.internal.v1.StreamPeer";
+    impl<T> tonic::server::NamedService for StreamPeerServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}

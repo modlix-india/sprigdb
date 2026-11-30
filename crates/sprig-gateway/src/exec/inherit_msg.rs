@@ -51,6 +51,8 @@ use crate::tenant::session::{LocalWarning, TenantSession};
 pub(crate) mod bcast;
 mod fanin;
 mod streams;
+pub(crate) use streams::peer_check as stream_peer_check;
+pub(crate) use streams::peer_ensure_instance as stream_peer_ensure_instance;
 
 /// What a statement answers.
 enum Reply {

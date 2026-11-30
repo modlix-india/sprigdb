@@ -80,6 +80,12 @@ pub(crate) trait Names {
     fn stream(&self, _db: DbId, _name: &str) -> Option<Arc<super::streamtable::StreamSource>> {
         None
     }
+    /// The tenant's `lower_case_table_names`: `true` when database and
+    /// table names compare in lower case, `false` (the default) when they
+    /// compare exactly as written.
+    fn lower_case(&self) -> bool {
+        false
+    }
 }
 
 /// [`Names`] over a catalog snapshot.
@@ -189,6 +195,9 @@ impl Names for CatalogNames<'_> {
             }
         }
         out
+    }
+    fn lower_case(&self) -> bool {
+        self.lower_case
     }
 }
 

@@ -1079,6 +1079,13 @@ impl Cx<'_> {
             SqlValue::Null => Expr::Null,
             SqlValue::Number(n, _) => number(n),
             SqlValue::Placeholder(p) => self.param(p)?,
+            // `X'..'`: the text's bytes (how bound values come written in
+            // on the gateway's text paths).
+            SqlValue::HexStringLiteral(h) => Expr::Str(
+                hex_bytes(h)
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .ok_or_else(bad)?,
+            ),
             _ => return Err(bad()),
         };
         let mut args = vec![Expr::Keyword(spec.encode()), text];

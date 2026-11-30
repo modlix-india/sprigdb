@@ -26,6 +26,7 @@ const PROTOS: &[&str] = &[
     "sprig/internal/v1/search.proto",
     "sprig/internal/v1/catalog.proto",
     "sprig/internal/v1/forward.proto",
+    "sprig/internal/v1/streams.proto",
     "grpc/health/v1/health.proto",
     "google/rpc/status.proto",
     "google/rpc/error_details.proto",

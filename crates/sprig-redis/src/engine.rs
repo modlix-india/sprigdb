@@ -98,6 +98,13 @@ pub trait EngineDatabase: Send + Sync + std::fmt::Debug {
     /// Whether the engine runs command `name` (lower case).
     fn runs(&self, name: &str) -> bool;
 
+    /// Whether another node is known to lead this database's data now: a
+    /// script refused as retryable then can't succeed here, so it is
+    /// answered at once instead of retried (SE831).
+    fn led_elsewhere(&self) -> bool {
+        false
+    }
+
     /// Runs `cmds` (each with its name first, every one passing
     /// [`EngineDatabase::runs`] and its arity check) in order as one
     /// batch: one transaction, one commit, a reply per command. The replies

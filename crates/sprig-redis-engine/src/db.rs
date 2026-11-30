@@ -564,6 +564,13 @@ impl<U: Unit> EngineDb<U> {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the unit holding `keys` is led by another node now: a batch
+    /// refused as retryable then is answered at once rather than retried
+    /// here, where it can't succeed (a hand-off's writes in flight; SE831).
+    fn moved(&self, keys: &[Bytes]) -> bool {
+        keys.first().is_some_and(|k| self.unit.led_elsewhere(k))
+    }
+
     /// The sorted keys `cmds` write.
     fn write_keys(&self, cmds: &[&[Bytes]], names: &[String]) -> Vec<Bytes> {
         let mut keys: Vec<Bytes> = cmds
@@ -728,7 +735,7 @@ impl<U: Unit> EngineDb<U> {
             self.uids.give_back(uids, epoch);
             // Lost a deadlock to a script: nothing changed, run it again.
             match out {
-                Err(e) if e.retryable && attempt < BATCH_RETRIES => {
+                Err(e) if e.retryable && attempt < BATCH_RETRIES && !self.moved(&keys) => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
                 }
@@ -949,7 +956,7 @@ impl<U: Unit> EngineDb<U> {
             let mut attempt = 0;
             loop {
                 match self.execute(keys.clone(), cmds, &names, &protos).await {
-                    Err(e) if e.retryable && attempt < BATCH_RETRIES => {
+                    Err(e) if e.retryable && attempt < BATCH_RETRIES && !self.moved(&keys) => {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
                     }
@@ -1039,7 +1046,11 @@ impl<U: Unit> EngineDb<U> {
                     .execute(vec![key.clone()], &cmds, &names, &protos)
                     .await
                 {
-                    Err(e) if e.retryable && attempt < BATCH_RETRIES => {
+                    Err(e)
+                        if e.retryable
+                            && attempt < BATCH_RETRIES
+                            && !self.moved(std::slice::from_ref(&key)) =>
+                    {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
                     }
@@ -1085,6 +1096,10 @@ impl<U: Unit> EngineDb<U> {
 
 #[async_trait]
 impl<U: Unit> EngineDatabase for EngineDb<U> {
+    fn led_elsewhere(&self) -> bool {
+        self.unit.led_elsewhere(&self.space.meta(b""))
+    }
+
     fn runs(&self, name: &str) -> bool {
         exec::runs(name) || search::handles(name)
     }
@@ -1278,6 +1293,41 @@ mod retry_tests {
         assert_eq!(
             d.run_batch(&[&g[..]]).await,
             vec![Frame::Bulk(Bytes::from_static(b"1"))]
+        );
+    }
+
+    /// Once another node leads the unit, a refused batch is answered at
+    /// once, not retried here (SE831): one refusal used, TRYAGAIN, nothing
+    /// changed; with this node leading again, retries resume.
+    #[tokio::test]
+    async fn a_refusal_after_the_leadership_moved_is_answered_at_once() {
+        let unit = Arc::new(MemUnit::new());
+        let d = db(&unit);
+        let c = cmd("INCR k");
+        let g = cmd("GET k");
+        assert_eq!(d.run_batch(&[&c[..]]).await, vec![Frame::Integer(1)]);
+        unit.set_led_elsewhere(true);
+        unit.fail_next_commits(3);
+        let r = d.run_batch(&[&c[..]]).await;
+        assert!(
+            matches!(&r[0], Frame::Error(e) if e.starts_with(b"TRYAGAIN")),
+            "{r:?}"
+        );
+        assert_eq!(unit.commits_left_to_fail(), 2, "retried after the move");
+        // A multi-key batch: the same.
+        let m = cmd("MSET a 1 b 2");
+        let r = d.run_batch(&[&m[..]]).await;
+        assert!(
+            matches!(&r[0], Frame::Error(e) if e.starts_with(b"TRYAGAIN")),
+            "{r:?}"
+        );
+        assert_eq!(unit.commits_left_to_fail(), 1);
+        unit.set_led_elsewhere(false);
+        assert_eq!(d.run_batch(&[&c[..]]).await, vec![Frame::Integer(2)]);
+        assert_eq!(unit.commits_left_to_fail(), 0);
+        assert_eq!(
+            d.run_batch(&[&g[..]]).await,
+            vec![Frame::Bulk(Bytes::from_static(b"2"))]
         );
     }
 }

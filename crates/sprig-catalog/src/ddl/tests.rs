@@ -352,10 +352,12 @@ async fn name_keys_follow_lower_case_table_names() {
     let mut r = req(create_db("Billing"), "CREATE DATABASE Billing");
     r.lower_case_table_names = true;
     env.engine().execute(&r, &env.exec).await.unwrap();
+    // Created in lower case under lower_case_table_names = 1, as both
+    // servers store and list it (SE778).
     let db = env.tables().databases[&DbId(1)].clone();
     assert_eq!(
         (db.name.as_str(), db.name_key.as_str()),
-        ("Billing", "billing")
+        ("billing", "billing")
     );
     let mut r = req(create_db("BILLING"), "CREATE DATABASE BILLING");
     r.lower_case_table_names = true;

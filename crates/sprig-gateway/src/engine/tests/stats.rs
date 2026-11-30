@@ -188,6 +188,31 @@ async fn analyze_collects_figures_of_every_column_and_index() {
     assert_eq!(st3.column("v").unwrap().histogram, v.histogram);
 }
 
+/// A key range the statistics put far past the probe is estimated from
+/// them alone, without reading its rows twice; a small one is still
+/// probed, and both answer the same rows.
+#[tokio::test]
+async fn ranges_the_statistics_size_are_not_probed() {
+    use crate::engine::general::storage::RANGE_PROBES;
+    let (e, _d) = mem();
+    let f = fake();
+    load(&e, &f).await;
+    collect::analyze_on(&e, TENANT.0, &def(&f, "skew"), &collect::Ask::default())
+        .await
+        .unwrap();
+    let probes = || RANGE_PROBES.with(std::cell::Cell::get);
+    let before = probes();
+    let sql = |lo: i64, hi: i64| {
+        format!("SELECT id FROM skew WHERE id BETWEEN {lo} AND {hi} ORDER BY v DESC")
+    };
+    let r = general(&e, &f, &sql(1000, 1999)).await;
+    assert_eq!(probes(), before, "a 1,000-row range was probed");
+    assert_eq!(r.rows.len(), 1000);
+    let r = general(&e, &f, &sql(5, 9)).await;
+    assert_eq!(probes(), before + 1, "a 5-row range wasn't probed");
+    assert_eq!(r.rows.len(), 5);
+}
+
 #[tokio::test]
 async fn row_writes_are_counted_per_table() {
     let (e, _d) = mem();

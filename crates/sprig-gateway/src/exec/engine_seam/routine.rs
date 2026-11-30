@@ -463,6 +463,10 @@ struct Frame {
     /// `SQL SECURITY DEFINER`: the account whose privileges the body runs
     /// with.
     definer: Option<(String, String)>,
+    /// The body's rules (its `sql_mode`'s `NO_BACKSLASH_ESCAPES` and
+    /// `ANSI_QUOTES`) and the running session's, when they differ: each
+    /// statement is re-spelled for the session ([`body_rules`]).
+    respell: Option<(sprig_sql::lex::LexOptions, sprig_sql::lex::LexOptions)>,
 }
 
 /// A handler that is running.
@@ -526,6 +530,21 @@ impl PassSession {
             now: now.to_string(),
             event: self.eng.event_eval.take(),
         })
+    }
+
+    /// A stored body's rules (`sql_mode`, as recorded when it was created)
+    /// and this session's, when they read strings or `"` differently.
+    pub(super) fn body_rules(
+        &self,
+        sql_mode: &str,
+    ) -> Option<(sprig_sql::lex::LexOptions, sprig_sql::lex::LexOptions)> {
+        let to = self.lex_opts().0;
+        let m = sql_mode.to_ascii_uppercase();
+        let from = to
+            .ansi_quotes(m.contains("ANSI_QUOTES") || m.contains("ANSI,") || m == "ANSI")
+            .no_backslash_escapes(m.contains("NO_BACKSLASH_ESCAPES"));
+        (from.ansi_quotes != to.ansi_quotes || from.no_backslash_escapes != to.no_backslash_escapes)
+            .then_some((from, to))
     }
 
     /// The routine `name` of kind `kind` in database `db` (the current one
@@ -863,6 +882,7 @@ impl PassSession {
                 Ok((c, _)) if c.chars.invoker == Some(true) => None,
                 _ => Some(r.cx.definer.clone()),
             },
+            respell: self.body_rules(&r.cx.sql_mode),
         };
         let mut conds = Vec::new();
         for (i, m) in prog.modes.iter().enumerate() {
@@ -1840,9 +1860,17 @@ fn store(
 
 /// A fragment with the frame's values put in.
 fn render(t: &subst::Text, frame: &Frame) -> String {
-    subst::render(t, &|slot| {
+    let text = subst::render(t, &|slot| {
         literal(&frame.vals[slot], frame.cols[slot].as_ref())
-    })
+    });
+    // As both servers do, a body runs with the rules it was written under,
+    // whatever the calling session's.
+    match &frame.respell {
+        Some((from, to)) => sprig_sql::lex::versioned::respell(text.as_bytes(), from, to)
+            .and_then(|v| String::from_utf8(v).ok())
+            .unwrap_or(text),
+        None => text,
+    }
 }
 
 /// The client sink, borrowed again for one statement.
@@ -2090,8 +2118,10 @@ impl PassSession {
         if !eng.routines.keys().any(|(_, k, _)| *k == Kind::Function) {
             return Ok(None);
         }
+        // Read as the engine reads it (SE668: skipped comments out,
+        // default-mode strings).
         let text = match logical.or(self.eng.entry.as_deref()) {
-            Some(t) => String::from_utf8_lossy(t).into_owned(),
+            Some(t) => String::from_utf8_lossy(&self.engine_reading(t)?).into_owned(),
             None => return Ok(None),
         };
         let calls = {
@@ -2159,6 +2189,15 @@ impl PassSession {
             refs,
         };
         let sql = subst::render(&t, &|i| values[i].clone());
+        // The engine's reading (default-mode strings) back in the session's
+        // rules: the statement runs again through the session's text path.
+        let sql = sprig_sql::lex::versioned::respell(
+            sql.as_bytes(),
+            &self.reading_lex(),
+            &self.lex_opts().0,
+        )
+        .and_then(|v| String::from_utf8(v).ok())
+        .unwrap_or(sql);
         let _ = STACK.try_with(|s| s.borrow_mut().push(" rewrite".into()));
         let attrs = QueryAttrs::default();
         let r = Box::pin(self.tenant_text(cx, &Bytes::from(sql), &attrs, more, format, out)).await;

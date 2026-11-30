@@ -22,7 +22,7 @@ use bytes::Bytes;
 use sprig_common::{Result, SprigError};
 
 pub use mem::MemStore;
-pub use rocks::{RocksOptions, RocksStore};
+pub use rocks::{RocksOptions, RocksStore, SstSink};
 
 use crate::keys::{self, KeyRange, Ts, VERSION_LEN};
 

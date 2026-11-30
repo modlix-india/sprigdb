@@ -591,6 +591,8 @@ impl SessionTxn {
             return Ok(Some(ended));
         }
         tx.finish().await?;
+        // Stream batches it put in the outbox go now (SE982).
+        crate::stream_outbox::after_commit();
         Ok(Some(ended))
     }
 

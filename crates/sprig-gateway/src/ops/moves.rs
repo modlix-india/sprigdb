@@ -71,6 +71,9 @@ static PROMOTED: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
 static WARMED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 /// How long the target gets to warm up before the leadership comes.
 const WARM_FOR: Duration = Duration::from_secs(2);
+/// How long a hand-off waits at most for the writes in flight to be applied
+/// before the leadership moves.
+const HAND_OFF_DRAIN: Duration = Duration::from_millis(200);
 
 fn busy() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
     BUSY.lock().unwrap_or_else(PoisonError::into_inner)
@@ -620,10 +623,16 @@ fn hand_off(unit: u64, to: u64) {
     };
     let node = raft.node();
     let started = Instant::now();
-    if let Err(e) = node.transfer_leader(unit, to) {
-        tracing::debug!(unit, to, error = %e, "move: leadership transfer refused");
-        return;
-    }
+    // The writes already proposed here are answered here first (new ones
+    // are refused as retryable meanwhile): left in flight, they would learn
+    // their outcome only from the new leader (SE830).
+    let drained = match node.transfer_leader_drained(unit, to, HAND_OFF_DRAIN) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::debug!(unit, to, error = %e, "move: leadership transfer refused");
+            return;
+        }
+    };
     while started.elapsed() < Duration::from_secs(2) {
         if node.status(unit).is_some_and(|s| s.leader == Some(to)) {
             break;
@@ -638,6 +647,7 @@ fn hand_off(unit: u64, to: u64) {
         unit,
         to,
         ms,
+        drain_ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX),
         "move: the leaving node handed the unit's leadership over"
     );
 }

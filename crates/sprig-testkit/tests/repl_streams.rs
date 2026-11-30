@@ -400,6 +400,7 @@ async fn create_topic(c: &Cluster, name: &str) -> bool {
         max_message_bytes: None,
         delete_retention_ms: None,
         created_ms: 1,
+        key_columns: Vec::new(),
     };
     matches!(
         c.replicas[&l].streams.create(TENANT, rec).await,

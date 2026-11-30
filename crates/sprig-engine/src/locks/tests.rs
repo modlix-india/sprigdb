@@ -686,3 +686,54 @@ fn a_million_row_locks_fit_the_default_lock_memory() {
     }
     t.release_all(1);
 }
+
+#[test]
+fn a_run_of_free_keys_is_locked_under_one_latch_and_stops_at_a_held_one() {
+    let t = table();
+    let (ka, kb, kc, kd) = (key("a"), key("b"), key("c"), key("d"));
+    // Transaction 1 already holds S on b; transaction 2 holds X on c.
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &kb,
+        LockMode::Shared,
+        true,
+        true
+    )));
+    assert!(granted(&x(&t, 2, "c")));
+    let mut new = Vec::new();
+    let got = t.acquire_run(1, &w(), [&ka, &kb, &kc, &kd], LockMode::Shared, &mut new);
+    // a is new, b was held already, c stops the run: nothing queued, d untouched.
+    assert_eq!(got, 2);
+    assert_eq!(new, vec![true, false]);
+    assert_eq!(t.mode_held(1, &ka), Some(LockMode::Shared));
+    assert_eq!(t.mode_held(1, &kc), None);
+    assert_eq!(t.mode_held(1, &kd), None);
+    assert!(t.waits_for().is_empty());
+    // A range read of transaction 3 stops at c, the only exclusively held key.
+    assert_eq!(
+        t.gap_acquire(3, &w(), &at("a"), &at("z"), false, true),
+        GapAcquire::StoppedAt(kc.clone())
+    );
+    t.release_all(2);
+    assert_eq!(
+        t.gap_acquire(3, &w(), &at("c"), &at("z"), false, true),
+        GapAcquire::Granted
+    );
+    let got = t.acquire_run(1, &w(), [&kc, &kd], LockMode::Shared, &mut new);
+    assert_eq!(got, 2);
+    // Memory: a run stops where the transaction's lock memory ends.
+    let small = Arc::new(LockTable::new(LockConfig {
+        max_lock_bytes_per_txn: 2 * (LOCK_OVERHEAD_BYTES + 1),
+    }));
+    let mut new = Vec::new();
+    assert_eq!(
+        small.acquire_run(9, &w(), [&ka, &kb, &kc], LockMode::Shared, &mut new),
+        2
+    );
+    t.release_all(1);
+    t.release_all(3);
+    small.release_all(9);
+    assert_eq!(t.key_count() + small.key_count(), 0);
+    assert_eq!(t.gap_count(), 0);
+}

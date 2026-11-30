@@ -14,11 +14,20 @@
 //!   permit but finished after it lapsed (the process was paused) is
 //!   answered with 39501 instead of OK, so nothing is acknowledged by a
 //!   fenced DC ([`GatedSink`]).
-//! - **Watchdog.** A plain OS thread watches a heartbeat the runtime
-//!   raises every 100 ms: a stall of `failover.watchdog_ms` fences the
-//!   gateway directly; at twice that the gateway stops the statements
-//!   holding a worker (`offload::on_stall`), and never aborts. A process that was paused as a whole (SIGSTOP, a
-//!   frozen VM) only fences on resume.
+//! - **Permit thread.** The renew loop runs on a thread of its own, with a
+//!   runtime of its own (its HTTP client's connections included), so a
+//!   busy or stuck gateway runtime doesn't hold renewals up: the permit
+//!   stays valid while it is renewed, and lapses (fencing writes) only
+//!   when renewals really stop.
+//! - **Watchdog.** A plain OS thread watches the permit thread's
+//!   heartbeat (raised every 100 ms): a stall of `failover.watchdog_ms`
+//!   fences the gateway directly. A second one watches a heartbeat the
+//!   gateway's runtime raises every 100 ms: stuck for twice that, the
+//!   gateway stops the statements holding a worker (`offload::on_stall`);
+//!   a stuck runtime alone doesn't fence (writes wait on that runtime
+//!   anyway, and the permit is still renewed). Neither aborts. A process
+//!   that was paused as a whole (SIGSTOP, a frozen VM) only fences on
+//!   resume.
 //! - **Opting out.** With `failover.self_fence = false` for the DC, the
 //!   gateway never refuses writes for a missing permit (such a DC skips
 //!   self-fencing and never fails over automatically).
@@ -60,6 +69,60 @@ pub struct GatewayFence {
     admission: Mutex<(u32, Admission)>,
     rate: AtomicU32,
     watchdog: Mutex<Option<Watchdog>>,
+    /// The runtime's own stall watch (diagnosis only, see the module docs).
+    runtime_watch: Mutex<Option<RuntimeWatch>>,
+}
+
+/// Watches a heartbeat the gateway's runtime raises every 100 ms: stuck for
+/// twice `stall`, it names and stops the statements holding a worker
+/// ([`crate::offload::on_stall`]), again every twice `stall` while stuck.
+/// Never fences. Stops when dropped.
+struct RuntimeWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RuntimeWatch {
+    fn start(stall: Duration, stop_token: CancellationToken) -> Option<Self> {
+        let beat = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let b = Arc::clone(&beat);
+        tokio::spawn(async move {
+            while !stop_token.is_cancelled() {
+                b.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let _detached = std::thread::Builder::new()
+            .name("sprig-rt-watch".into())
+            .spawn(move || {
+                let mut last = beat.load(Ordering::Relaxed);
+                let mut since = Instant::now();
+                let nap = (stall / 4).max(Duration::from_millis(5));
+                while !s.load(Ordering::SeqCst) {
+                    std::thread::sleep(nap);
+                    let t = beat.load(Ordering::Relaxed);
+                    if t != last {
+                        last = t;
+                        since = Instant::now();
+                        continue;
+                    }
+                    let stuck = since.elapsed();
+                    if stuck >= stall * 2 {
+                        crate::offload::on_stall(stuck, stall);
+                        since = Instant::now();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { stop })
+    }
+}
+
+impl Drop for RuntimeWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for GatewayFence {
@@ -119,13 +182,14 @@ pub fn start(
                 h2.force_fence();
             }
         }),
-        // Still stuck after twice the stall: the gateway never aborts, which
-        // would let one tenant's heavy statement take it down for everyone.
-        // It names and stops the statements holding a worker, and logs and
-        // counts the stall; writes stay fenced until the permit loop ticks
-        // again.
+        // Still stuck after twice the stall: the gateway never aborts.
+        // The permit thread holds no statement (the runtime's own watch
+        // handles those); writes stay fenced until it ticks again.
         Box::new(move || {
-            crate::offload::on_stall(stall * 2, stall);
+            tracing::error!(
+                ?stall,
+                "the permit thread is stuck; writes stay fenced until it renews again"
+            );
         }),
     );
     let fence = Arc::new(GatewayFence {
@@ -136,9 +200,10 @@ pub fn start(
         admission: Mutex::new((0, Admission::new(Instant::now(), seed()))),
         rate: AtomicU32::new(0),
         watchdog: Mutex::new(Some(watchdog)),
+        runtime_watch: Mutex::new(RuntimeWatch::start(stall, stop.clone())),
     });
     let fence = Arc::clone(FENCE.get_or_init(|| fence));
-    tokio::spawn(Arc::clone(&keeper).run(dc_store, RENEW_PERIOD, stop.clone()));
+    spawn_permit_loop(Arc::clone(&keeper), dc_store, stop.clone());
     let f2 = Arc::clone(&fence);
     tokio::spawn(async move {
         while !stop.is_cancelled() {
@@ -159,8 +224,46 @@ pub fn start(
         if let Some(w) = w {
             std::thread::spawn(move || drop(w));
         }
+        drop(
+            f2.runtime_watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
     });
     fence
+}
+
+/// Runs the permit loop on a thread of its own with a current-thread
+/// runtime of its own (see the module docs); on the gateway's runtime if
+/// that thread can't start.
+fn spawn_permit_loop(
+    keeper: Arc<PermitKeeper>,
+    dc_store: Arc<dyn MetaStore>,
+    stop: CancellationToken,
+) {
+    let (k, store, st) = (Arc::clone(&keeper), Arc::clone(&dc_store), stop.clone());
+    let host = tokio::runtime::Handle::try_current().ok();
+    let spawned = std::thread::Builder::new()
+        .name("sprig-permit".into())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(k.run(store, RENEW_PERIOD, st)),
+                Err(e) => {
+                    tracing::error!(error = %e, "the permit thread has no runtime; renewing on the gateway's runtime");
+                    if let Some(h) = host {
+                        h.spawn(k.run(store, RENEW_PERIOD, st));
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "the permit thread didn't start; renewing on the gateway's runtime");
+        tokio::spawn(keeper.run(dc_store, RENEW_PERIOD, stop));
+    }
 }
 
 fn seed() -> u64 {
@@ -182,6 +285,7 @@ impl GatewayFence {
             admission: Mutex::new((0, Admission::new(Instant::now(), 7))),
             rate: AtomicU32::new(0),
             watchdog: Mutex::new(None),
+            runtime_watch: Mutex::new(None),
         })
     }
 

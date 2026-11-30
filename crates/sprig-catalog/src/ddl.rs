@@ -1596,7 +1596,11 @@ where
                     .map_err(|_| SprigError::internal("shard ids exhausted"))?;
                 let row = DatabaseRow {
                     db_id: db,
-                    name: name.clone(),
+                    // Under lower_case_table_names = 1 the database is
+                    // created with its name in lower case, as both servers
+                    // store and list it (SE778); the name layer finds
+                    // databases by that name.
+                    name: if lctn { key.clone() } else { name.clone() },
                     name_key: key,
                     default_charset: charset.clone().unwrap_or_default(),
                     default_collation: collation.clone().unwrap_or_default(),

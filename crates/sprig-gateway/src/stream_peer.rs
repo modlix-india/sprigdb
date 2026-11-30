@@ -1,0 +1,546 @@
+//! SQL stream appends into partition groups another node leads (SE939,
+//! SE981).
+//!
+//! A stream's partitions live in its tenant's partition groups, whose
+//! leaders the leader preferrer spreads over the voters on purpose
+//! ([`crate::node_engine::preferred_leader`]) so Kafka producers can write
+//! to each partition's leader. A SQL publish picks its partitions by key
+//! (or round robin) without regard to where their groups are led, so on a
+//! cluster most of its batches belong to groups led elsewhere, which this
+//! node's log refuses (39110).
+//!
+//! ```text
+//! run / append_routed (the publishing node)
+//!     each batch's group: led here (or by no one alone) -> proposed here;
+//!     led by node n -> StreamPeer.Append to n, one call per node with all
+//!     of its batches; leader unknown, or a 39110 back -> looked up again
+//!     after a short wait, until ROUTE_WAIT
+//! StreamPeer.Append (the leader, on the peer listener, mutual TLS)
+//!     the stream is the tenant's, every partition is in it, this node
+//!     leads every batch's group now (39110 otherwise, retryable); from
+//!     another tenant: crate::exec::stream_peer_check (scope or consent,
+//!     residency); then the same proposal and wait as a local append
+//! StreamPeer.EnsureInstance (the member's unit leader, SE984)
+//!     a member's instance of an inherited stream, needed by a FOR TENANT
+//!     publish or a broadcast on a node that doesn't lead the member's
+//!     unit: the definition resolved again in the member's chain, the
+//!     instance made there; the caller waits until its copy shows it
+//! ```
+//!
+//! A statement whose batches all land in groups led by one node is one log
+//! entry there, all or nothing, as before. Batches in groups led by
+//! different nodes are appended per node: an error can leave the batches
+//! of the nodes that answered appended (each a whole batch, never part of
+//! one).
+//!
+//! A retry is only made after a refusal that says nothing was appended
+//! (39110 from the proposal or from the leader's check). A call that fails
+//! in transport, or a wait that times out, is answered as it is: its batch
+//! may still be appended.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use sprig_api::proto::internal::stream_peer_client::StreamPeerClient;
+use sprig_api::proto::internal::stream_peer_server::{StreamPeer, StreamPeerServer};
+use sprig_api::proto::internal::{
+    StreamAppendBatch, StreamAppendReply, StreamAppendRequest, StreamEnsureInstanceReply,
+    StreamEnsureInstanceRequest,
+};
+use sprig_common::ids::TenantId;
+use sprig_common::{Result, SprigCode, SprigError};
+use sprig_streams::seg::Key;
+use sprig_streams::seg::kafka::{EngineStreams, encode_records};
+use sprig_streams::seg::sql::{self as ssql, Answer, Plan};
+use tokio::time::Instant;
+
+use crate::node_engine::{self, UnitLeader};
+use crate::tenant::TenantServices;
+
+/// How long a publish keeps looking for its groups' leaders (an election's
+/// time, with margin).
+const ROUTE_WAIT: Duration = Duration::from_secs(5);
+
+/// The pause before looking a moved or unknown leader up again.
+const ROUTE_PAUSE: Duration = Duration::from_millis(100);
+
+/// How long an append waits to be applied (as a local SQL publish does).
+const APPLY_WAIT: Duration = Duration::from_secs(30);
+
+/// The node's tenant services, for the receiver's cross-tenant check.
+static SVC: OnceLock<Arc<TenantServices>> = OnceLock::new();
+
+/// Sets the tenant services the receiver checks cross-tenant appends with.
+pub fn init(svc: &Arc<TenantServices>) {
+    let _ = SVC.set(Arc::clone(svc));
+}
+
+/// Runs a planned statement of `tenant`'s stream for a session of tenant
+/// `origin` (`tenant` for its own streams): a publish goes to its groups'
+/// leaders ([`append_routed`]); anything else runs as
+/// [`ssql::run`] runs it.
+///
+/// # Errors
+/// [`append_routed`]'s, or [`ssql::run`]'s.
+pub async fn run(eng: &EngineStreams, tenant: u64, origin: u64, plan: Plan) -> Result<Answer> {
+    let Plan::Publish { stream_id, batches } = plan else {
+        return ssql::run(eng, tenant, plan).await;
+    };
+    let mut n = 0u64;
+    let mut encoded = Vec::with_capacity(batches.len());
+    for (p, recs) in &batches {
+        n += recs.len() as u64;
+        let key = Key {
+            tenant,
+            stream: stream_id,
+            partition: u32::try_from(*p).unwrap_or(0),
+        };
+        encoded.push((key, encode_records(recs, None)?));
+    }
+    append_routed(eng, origin, encoded).await?;
+    Ok(Answer::Ok(n))
+}
+
+/// Who appends a batch now.
+enum Route {
+    Here,
+    Node(u64),
+    Unknown,
+}
+
+fn route(eng: &EngineStreams, key: Key) -> Route {
+    match node_engine::unit_leader(eng.log().unit_of_part(key)) {
+        UnitLeader::Here | UnitLeader::Any => Route::Here,
+        UnitLeader::Node(n) => Route::Node(n),
+        UnitLeader::Unknown => Route::Unknown,
+    }
+}
+
+fn moved(e: &SprigError) -> bool {
+    e.code() == Some(SprigCode::ShardMoved)
+}
+
+/// Appends `batches` (one tenant's stream, at most one per partition)
+/// through each batch's group leader, for a session of tenant `origin`;
+/// each batch's base offset, in order.
+///
+/// # Errors
+/// 39110 when a group has no reachable leader for [`ROUTE_WAIT`]; the
+/// leader's refusal; the append's.
+pub async fn append_routed(
+    eng: &EngineStreams,
+    origin: u64,
+    batches: Vec<(Key, Vec<u8>)>,
+) -> Result<Vec<i64>> {
+    let deadline = Instant::now() + ROUTE_WAIT;
+    let mut out: Vec<Option<i64>> = vec![None; batches.len()];
+    let mut todo: Vec<usize> = (0..batches.len()).collect();
+    loop {
+        let mut here = Vec::new();
+        let mut by_node: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut again = Vec::new();
+        for i in todo {
+            match route(eng, batches[i].0) {
+                Route::Here => here.push(i),
+                Route::Node(n) => by_node.entry(n).or_default().push(i),
+                Route::Unknown => again.push(i),
+            }
+        }
+        let mut last: Option<SprigError> = None;
+        if !here.is_empty() {
+            let mine: Vec<(Key, Vec<u8>)> = here.iter().map(|i| batches[*i].clone()).collect();
+            match append_here(eng, &mine).await {
+                Ok(bases) => {
+                    for (i, b) in here.iter().zip(bases) {
+                        out[*i] = Some(b);
+                    }
+                }
+                Err(e) if moved(&e) => {
+                    again.extend(here);
+                    last = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let calls = by_node.into_iter().map(|(node, idx)| {
+            let batches = &batches;
+            async move {
+                let r = call(node, origin, &idx, batches).await;
+                (idx, r)
+            }
+        });
+        for (idx, r) in futures::future::join_all(calls).await {
+            match r {
+                Ok(bases) => {
+                    for (i, b) in idx.iter().zip(bases) {
+                        out[*i] = Some(b);
+                    }
+                }
+                Err(e) if moved(&e) => {
+                    again.extend(idx);
+                    last = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if again.is_empty() {
+            return Ok(out.into_iter().map(|b| b.unwrap_or(-1)).collect());
+        }
+        if Instant::now() + ROUTE_PAUSE > deadline {
+            let key = batches[again[0]].0;
+            return Err(last.unwrap_or_else(|| {
+                SprigError::new(
+                    SprigCode::ShardMoved,
+                    format!(
+                        "ER_SPRIG_SHARD_MOVED: no leader known for stream {} partition {}'s group; retry",
+                        key.stream, key.partition
+                    ),
+                )
+            }));
+        }
+        metrics::counter!("sprig_stream_appends_rerouted_total").increment(1);
+        tokio::time::sleep(ROUTE_PAUSE).await;
+        again.sort_unstable();
+        todo = again;
+    }
+}
+
+/// Whether `e` is the log refusing an idempotent producer's batch for its
+/// sequence or epoch (Kafka's `OUT_OF_ORDER_SEQUENCE_NUMBER` 45,
+/// `INVALID_PRODUCER_EPOCH` 47): it holds no state of the producer that
+/// fits (expired, or the stream was made again), and nothing was appended.
+#[must_use]
+pub fn producer_refused(e: &SprigError) -> bool {
+    e.message.starts_with("stream publish: ")
+        && (e.message.ends_with("(45)") || e.message.ends_with("(47)"))
+}
+
+/// Proposes `batches` here (one log entry per unit, all of them or none)
+/// and waits until they are applied: each base offset.
+async fn append_here(eng: &EngineStreams, batches: &[(Key, Vec<u8>)]) -> Result<Vec<i64>> {
+    let pending = eng.propose_many(batches)?;
+    let deadline = Instant::now() + APPLY_WAIT;
+    let mut bases = Vec::with_capacity(pending.len());
+    for p in pending {
+        bases.push(eng.outcome(p, deadline).await.map_err(|e| {
+            SprigError::internal(format!("stream publish: {} ({})", e.message, e.code))
+        })?);
+    }
+    Ok(bases)
+}
+
+/// `StreamPeer.Append` to node `node` with the batches at `idx`.
+async fn call(
+    node: u64,
+    origin: u64,
+    idx: &[usize],
+    batches: &[(Key, Vec<u8>)],
+) -> Result<Vec<i64>> {
+    let host = crate::forward::host().ok_or_else(|| {
+        SprigError::new(
+            SprigCode::ShardMoved,
+            "ER_SPRIG_SHARD_MOVED: this node can't reach the partition group's leader (no peer \
+             service); retry on the leader",
+        )
+    })?;
+    let addr = crate::forward::peer_addr(host, node).await?;
+    let ch = crate::forward::channel(host, &addr)?;
+    let first = batches[idx[0]].0;
+    let mut req = tonic::Request::new(StreamAppendRequest {
+        tenant_id: first.tenant,
+        stream_id: first.stream,
+        batches: idx
+            .iter()
+            .map(|i| StreamAppendBatch {
+                partition: batches[*i].0.partition,
+                batch: batches[*i].1.clone(),
+            })
+            .collect(),
+        origin_tenant_id: origin,
+        from_gateway: format!("node {}", node_engine::raft_id_from_env().unwrap_or(0)),
+    });
+    req.set_timeout(APPLY_WAIT + Duration::from_secs(5));
+    let reply = StreamPeerClient::new(ch)
+        .max_decoding_message_size(64 << 20)
+        .max_encoding_message_size(64 << 20)
+        .append(req)
+        .await;
+    let r = match reply {
+        Ok(r) => r.into_inner(),
+        Err(s) => {
+            crate::forward::forget_channel(&addr);
+            metrics::counter!("sprig_stream_appends_forwarded_total", "result" => "transport")
+                .increment(1);
+            return Err(SprigError::new(
+                SprigCode::StreamSequencingTimeout,
+                format!(
+                    "ER_SPRIG_STREAM_SEQUENCING_TIMEOUT: the partition group's leader (node \
+                     {node}) didn't answer the append ({}); it may still be appended",
+                    s.message()
+                ),
+            ));
+        }
+    };
+    if r.code == 0 && r.base_offsets.len() == idx.len() {
+        metrics::counter!("sprig_stream_appends_forwarded_total", "result" => "ok").increment(1);
+        return Ok(r.base_offsets);
+    }
+    metrics::counter!("sprig_stream_appends_forwarded_total", "result" => "refused").increment(1);
+    Err(refusal(r.code, r.message, r.retryable))
+}
+
+/// The error a peer answered: its `SprigCode`, or a standard error number of
+/// the receiver's (1142 from its own cross-tenant check, 1146), kept.
+fn refusal(code: u32, message: String, retryable: bool) -> SprigError {
+    let mut e = match u16::try_from(code) {
+        Ok(n) => match SprigCode::from_number(n) {
+            Some(c) => SprigError::new(c, message),
+            None if n > 0 && n < 39_000 => {
+                let state = match n {
+                    1142 => *b"42000",
+                    1146 => *b"42S02",
+                    _ => *b"HY000",
+                };
+                SprigError::standard(n, state, message)
+            }
+            None => SprigError::new(SprigCode::Internal, message),
+        },
+        Err(_) => SprigError::new(SprigCode::Internal, message),
+    };
+    e.retryable = retryable;
+    e
+}
+
+/// The number a reply carries for `e`.
+fn number_of(e: &SprigError) -> u32 {
+    e.code().map_or(u32::from(e.protocol().mysql_errno), |c| {
+        u32::from(c.number())
+    })
+}
+
+/// Member `member`'s instance of `def`, made by the node leading the
+/// member's unit (`StreamPeer.EnsureInstance`, SE984), then waited for here
+/// until this node's copy of the member's unit shows it. `Some(made)`;
+/// `None` when no leader is known yet (the caller looks again).
+///
+/// # Errors
+/// 39110 (retryable) when that node no longer leads the unit or the instance
+/// doesn't show here within [`ROUTE_WAIT`]; the receiver's refusal; 39946
+/// when the call fails in transport.
+pub async fn ensure_instance_remote(
+    eng: &EngineStreams,
+    member: TenantId,
+    def: &sprig_inherit::msg::Definition,
+) -> Result<Option<bool>> {
+    let node = match node_engine::unit_leader(member.0) {
+        UnitLeader::Node(n) => n,
+        UnitLeader::Unknown => return Ok(None),
+        // Led here (again): the caller's own attempt answers.
+        UnitLeader::Here | UnitLeader::Any => {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "ER_SPRIG_SHARD_MOVED: the member's unit moved; retry",
+            ));
+        }
+    };
+    let host = crate::forward::host().ok_or_else(|| {
+        SprigError::new(
+            SprigCode::ShardMoved,
+            "ER_SPRIG_SHARD_MOVED: this node can't reach the member's unit leader (no peer \
+             service); retry on the leader",
+        )
+    })?;
+    let addr = crate::forward::peer_addr(host, node).await?;
+    let ch = crate::forward::channel(host, &addr)?;
+    let mut req = tonic::Request::new(StreamEnsureInstanceRequest {
+        member_tenant_id: member.0,
+        def_tenant_id: def.declarer.0,
+        def_object_id: def.object_id,
+        db: def.db_name.clone(),
+        name: def.name.clone(),
+        from_gateway: format!("node {}", node_engine::raft_id_from_env().unwrap_or(0)),
+    });
+    req.set_timeout(APPLY_WAIT + Duration::from_secs(5));
+    let r = match StreamPeerClient::new(ch).ensure_instance(req).await {
+        Ok(r) => r.into_inner(),
+        Err(s) => {
+            crate::forward::forget_channel(&addr);
+            return Err(SprigError::new(
+                SprigCode::StreamSequencingTimeout,
+                format!(
+                    "ER_SPRIG_STREAM_SEQUENCING_TIMEOUT: tenant {member}'s unit leader (node \
+                     {node}) didn't answer making its stream instance ({})",
+                    s.message()
+                ),
+            ));
+        }
+    };
+    if r.code != 0 {
+        return Err(refusal(r.code, r.message, r.retryable));
+    }
+    // This node reads the member's records from its own copy of the unit.
+    let full = format!("{}.{}", def.db_name, def.name);
+    let deadline = Instant::now() + ROUTE_WAIT;
+    while eng.topic(member.0, &full)?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                format!(
+                    "ER_SPRIG_SHARD_MOVED: tenant {member}'s instance of {full} was made on node \
+                     {node} but isn't applied here yet; retry"
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(Some(r.made))
+}
+
+/// The service on the peer listener.
+#[derive(Debug, Default)]
+pub struct StreamPeerService;
+
+impl StreamPeerService {
+    /// The tonic server for the peer listener.
+    #[must_use]
+    pub fn server() -> StreamPeerServer<Self> {
+        StreamPeerServer::new(Self)
+            .max_decoding_message_size(64 << 20)
+            .max_encoding_message_size(64 << 20)
+    }
+}
+
+#[async_trait::async_trait]
+impl StreamPeer for StreamPeerService {
+    async fn append(
+        &self,
+        request: tonic::Request<StreamAppendRequest>,
+    ) -> std::result::Result<tonic::Response<StreamAppendReply>, tonic::Status> {
+        let r = request.into_inner();
+        let from = r.from_gateway.clone();
+        let reply = match serve(r).await {
+            Ok(base_offsets) => StreamAppendReply {
+                base_offsets,
+                ..StreamAppendReply::default()
+            },
+            Err(e) => {
+                tracing::debug!(from = %from, error = %e.message, "forwarded stream append refused");
+                StreamAppendReply {
+                    base_offsets: Vec::new(),
+                    code: number_of(&e),
+                    message: e.message,
+                    retryable: e.retryable,
+                }
+            }
+        };
+        Ok(tonic::Response::new(reply))
+    }
+
+    async fn ensure_instance(
+        &self,
+        request: tonic::Request<StreamEnsureInstanceRequest>,
+    ) -> std::result::Result<tonic::Response<StreamEnsureInstanceReply>, tonic::Status> {
+        let r = request.into_inner();
+        let made = match SVC.get() {
+            None => Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "ER_SPRIG_SHARD_MOVED: this node's tenant services are starting; retry",
+            )),
+            Some(svc) => {
+                crate::exec::stream_peer_ensure_instance(
+                    svc,
+                    TenantId(r.member_tenant_id),
+                    sprig_inherit::msg::DefKey {
+                        tenant: TenantId(r.def_tenant_id),
+                        object: r.def_object_id,
+                    },
+                    &r.db,
+                    &r.name,
+                )
+                .await
+            }
+        };
+        let reply = match made {
+            Ok(made) => StreamEnsureInstanceReply {
+                made,
+                ..StreamEnsureInstanceReply::default()
+            },
+            Err(e) => {
+                tracing::debug!(from = %r.from_gateway, error = %e.message, "stream instance request refused");
+                StreamEnsureInstanceReply {
+                    made: false,
+                    code: number_of(&e),
+                    message: e.message,
+                    retryable: e.retryable,
+                }
+            }
+        };
+        Ok(tonic::Response::new(reply))
+    }
+}
+
+/// The receiver's checks, then the append (see the module docs).
+async fn serve(r: StreamAppendRequest) -> Result<Vec<i64>> {
+    let eng = crate::kafka::engine::streams().ok_or_else(|| {
+        SprigError::new(
+            SprigCode::ShardMoved,
+            "ER_SPRIG_SHARD_MOVED: this node has no stream engine; retry",
+        )
+    })?;
+    let rec = eng.topic_by_id(r.tenant_id, r.stream_id)?.ok_or_else(|| {
+        SprigError::new(
+            SprigCode::StreamNotFound,
+            format!(
+                "ER_SPRIG_STREAM_NOT_FOUND: no stream {} in tenant {}",
+                r.stream_id, r.tenant_id
+            ),
+        )
+    })?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut batches = Vec::with_capacity(r.batches.len());
+    for b in r.batches {
+        if i64::from(b.partition) >= i64::from(rec.partitions) || !seen.insert(b.partition) {
+            return Err(SprigError::internal(format!(
+                "forwarded stream append: partition {} of stream {} ({} partitions) is out of \
+                 range or repeated",
+                b.partition, rec.name, rec.partitions
+            )));
+        }
+        let key = Key {
+            tenant: r.tenant_id,
+            stream: r.stream_id,
+            partition: b.partition,
+        };
+        if !matches!(route(&eng, key), Route::Here) {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                format!(
+                    "ER_SPRIG_SHARD_MOVED: this node doesn't lead stream {} partition {}'s group \
+                     now; retry",
+                    rec.name, b.partition
+                ),
+            ));
+        }
+        batches.push((key, b.batch));
+    }
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if r.origin_tenant_id != r.tenant_id {
+        let svc = SVC.get().ok_or_else(|| {
+            SprigError::new(
+                SprigCode::ShardMoved,
+                "ER_SPRIG_SHARD_MOVED: this node's tenant services are starting; retry",
+            )
+        })?;
+        crate::exec::stream_peer_check(
+            svc,
+            TenantId(r.origin_tenant_id),
+            TenantId(r.tenant_id),
+            &rec.name,
+        )
+        .await?;
+    }
+    append_here(&eng, &batches).await
+}

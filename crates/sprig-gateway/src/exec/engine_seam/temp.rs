@@ -96,6 +96,12 @@ impl PassSession {
         status: StatusFlags,
         out: &mut dyn ResultSink,
     ) -> Option<Result<Step>> {
+        // The engine reads the statement as the session read it (SE668).
+        let canonical = match self.engine_reading(text) {
+            Ok(t) => t,
+            Err(e) => return Some(Err(e)),
+        };
+        let text = canonical.as_slice();
         // `CREATE` / `ALTER EVENT`: the schedule, evaluated here.
         if let Some(r) = Box::pin(self.engine_event_prepare(cx, target, text, status, out)).await {
             return Some(r);
@@ -519,7 +525,7 @@ impl PassSession {
             .tenant
             .as_deref()
             .is_some_and(crate::tenant::session::TenantSession::lower_case_table_names);
-        let backslash = !self.lex_opts().0.no_backslash_escapes;
+        let backslash = true; // the engine's text is default-mode SQL (engine_text)
         let g = {
             let eng = catalog::of(&cat).ok_or_else(|| not_on_engine("no engine catalog"))?;
             let names = crate::engine::plan::CatalogNames {

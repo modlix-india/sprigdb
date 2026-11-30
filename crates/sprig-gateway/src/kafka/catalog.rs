@@ -59,6 +59,22 @@ fn no_database(name: &str) -> TopicError {
     )
 }
 
+/// A new topic's name without its `<database>.` (SE987): Kafka's
+/// `INVALID_TOPIC_EXCEPTION` naming the rule, as for any name the topic
+/// can't have; one with a database is [`no_database`].
+fn not_creatable(name: &str) -> TopicError {
+    match split(name) {
+        Ok(_) => no_database(name),
+        Err(_) => TopicError::new(
+            err::INVALID_TOPIC_EXCEPTION,
+            format!(
+                "topic '{name}' has no database: a topic is named <database>.<stream>, \
+                 for example shop.{name}"
+            ),
+        ),
+    }
+}
+
 impl StreamTopics {
     /// Topics of `svc`'s tenants.
     #[must_use]
@@ -109,7 +125,7 @@ impl Topics for StreamTopics {
         t: NewTopic,
         _validate_only: bool,
     ) -> Result<TopicInfo, TopicError> {
-        Err(no_database(&t.name))
+        Err(not_creatable(&t.name))
     }
 
     async fn delete(&self, _p: &Principal, name: &str) -> Result<TopicInfo, TopicError> {
@@ -241,5 +257,23 @@ impl GroupStore for CatalogGroups {
             .delete_group(tenant, group)
             .await
             .map_err(|e| store_err(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sprig_proto_kafka::protocol::err;
+
+    /// `CreateTopics` with a bare name answers `INVALID_TOPIC_EXCEPTION`
+    /// naming the `<database>.<stream>` rule (SE987); a name with a
+    /// database that isn't there keeps `UNKNOWN_TOPIC_OR_PARTITION` and 1049.
+    #[test]
+    fn a_bare_new_topic_name_is_invalid() {
+        let e = super::not_creatable("orders");
+        assert_eq!(e.code, err::INVALID_TOPIC_EXCEPTION);
+        assert!(e.message.contains("<database>.<stream>"), "{}", e.message);
+        let e = super::not_creatable("nodb.orders");
+        assert_eq!(e.code, err::UNKNOWN_TOPIC_OR_PARTITION);
+        assert!(e.message.starts_with("1049 "), "{}", e.message);
     }
 }

@@ -5,9 +5,17 @@
 //!
 //! ```text
 //! <index dir>/base-g<seq>.vg   the file of one generation (written once, renamed in)
+//!             base-g<seq>.new  a generation being written (its temporary: .tmp)
 //!             state.bin        the changes since: the in-memory layer and the dead
 //!                              marks, with the log index they cover (saved like graph.bin)
+//!             cleared          a clear's marker: generations up to the number it
+//!                              holds are void (never opened, removed when seen)
 //! ```
+//!
+//! - **Clear** (a range delete over the table, a snapshot install): the
+//!   marker is written and synced first, then every voided generation,
+//!   `state.bin` and leftover temporaries go; a build under way is
+//!   cancelled and its file is never put in place (ED-116).
 //!
 //! - **When:** an in-memory graph passes [`DISK_AT`] vectors (a small index
 //!   stays a graph in memory, saved to `graph.bin`); from then on the index
@@ -30,13 +38,10 @@ use sprig_vector::quant::CodeKind;
 use sprig_vector::store::{self, Store};
 use sprig_vector::vamana;
 
-/// Vectors past which an in-memory graph moves to the disk form.
-///
-/// Off (`usize::MAX`) until ai-review18's H1 is fixed: `Store::clear`
-/// leaves a generation's files, so TRUNCATE or a snapshot install followed
-/// by a restart brings the old generation back. The designed value is
-/// 100_000; `SPRIG_VECTOR_DISK_AT` still sets it for live tests.
-pub(crate) const DISK_AT: usize = usize::MAX;
+/// Vectors past which an in-memory graph moves to the disk form
+/// (`SPRIG_VECTOR_DISK_AT` sets it for live tests). Back on since a clear
+/// voids and removes the disk form's files (ai-review18 H1, ED-116).
+pub(crate) const DISK_AT: usize = 100_000;
 /// The fewest changes a merge waits for.
 pub(crate) const MERGE_MIN: usize = 10_000;
 /// The changes reach a quarter of the file's nodes before a merge.
@@ -100,8 +105,58 @@ pub(crate) fn base_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("base-g{seq}.vg"))
 }
 
-/// The newest generation's file in `dir` and its number.
+/// The marker of a clear: every generation up to the number it holds is
+/// void, whatever is still on disk.
+pub(crate) const CLEARED: &str = "cleared";
+
+/// Tests: generation writes into these directories fail (as on a full
+/// disk).
+#[cfg(test)]
+pub(crate) static FAIL_BUILDS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: stop a clear right after its marker, as a kill would.
+#[cfg(test)]
+pub(crate) static STOP_AFTER_MARKER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The generation a file of a generation belongs to: `base-g<n>.vg`, its
+/// staging name `base-g<n>.new` and their temporaries `base-g<n>.tmp`.
+fn seq_of(name: &str) -> Option<u64> {
+    let r = name.strip_prefix("base-g")?;
+    let n = r
+        .strip_suffix(".vg")
+        .or_else(|| r.strip_suffix(".new"))
+        .or_else(|| r.strip_suffix(".tmp"))?;
+    n.parse().ok()
+}
+
+/// The generation a clear voided up to (0: none).
+pub(crate) fn cleared_through(dir: &Path) -> u64 {
+    std::fs::read_to_string(dir.join(CLEARED))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The highest generation any file in `dir` belongs to.
+fn max_listed(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |rd| {
+        rd.flatten()
+            .filter_map(|e| seq_of(&e.file_name().to_string_lossy()))
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// The newest generation's file in `dir` that no clear voided, and its number.
 pub(crate) fn latest_base(dir: &Path) -> Option<(u64, PathBuf)> {
+    let void = cleared_through(dir);
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -112,7 +167,7 @@ pub(crate) fn latest_base(dir: &Path) -> Option<(u64, PathBuf)> {
                 .strip_suffix(".vg")?
                 .parse()
                 .ok()?;
-            Some((seq, e.path()))
+            (seq > void).then(|| (seq, e.path()))
         })
         .max_by_key(|x| x.0)
 }
@@ -125,23 +180,76 @@ pub(crate) fn remove_old(dir: &Path, keep: u64) {
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let old = name
-            .strip_prefix("base-g")
-            .and_then(|r| r.strip_suffix(".vg").or_else(|| r.strip_suffix(".tmp")))
-            .and_then(|n| n.parse::<u64>().ok())
-            .is_some_and(|n| n != keep);
+        let old = seq_of(&name).is_some_and(|n| n != keep);
         if old || name == "graph.bin" || name == "graph.tmp" {
             let _ = std::fs::remove_file(e.path());
         }
     }
+    sync_dir(dir);
+}
+
+/// Removes what a clear voided (generations up to its marker) and what no
+/// running build owns any more (staging and temporary files); the state
+/// goes too when no generation is left. Called at a clear and at open.
+fn remove_void(dir: &Path) {
+    let void = cleared_through(dir);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ext = Path::new(&name).extension().and_then(|x| x.to_str());
+        let leftover = ext == Some("new")
+            || (name.starts_with("base-g") && ext == Some("tmp"))
+            || name == "cleared.tmp";
+        if seq_of(&name).is_some_and(|n| n <= void) || leftover {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    if latest_base(dir).is_none() {
+        let _ = std::fs::remove_file(dir.join(STATE));
+    }
+    sync_dir(dir);
+}
+
+/// Voids the disk form in `dir` durably, then removes its files: a marker
+/// naming the highest generation present (or `building`, a build under
+/// way) is written and synced first, so a kill before the removals can't
+/// bring the old generation back (an open honours the marker). Nothing to
+/// do when no generation was ever written.
+///
+/// # Errors
+/// The marker couldn't be written (the clear fails, and the index with it).
+pub(crate) fn clear_files(dir: &Path, building: u64) -> std::io::Result<()> {
+    let upto = max_listed(dir).max(cleared_through(dir)).max(building);
+    if upto == 0 && !dir.join(STATE).exists() {
+        return Ok(());
+    }
+    let tmp = dir.join("cleared.tmp");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(upto.to_string().as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(CLEARED))?;
+    sync_dir(dir);
+    #[cfg(test)]
+    if STOP_AFTER_MARKER.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    remove_void(dir);
+    Ok(())
 }
 
 /// The disk form saved in `dir`, with the log index its state covers (0:
-/// no state, the rows are read again over it).
+/// no state, the rows are read again over it). Generations a clear voided
+/// are removed first, and never opened.
 ///
 /// # Errors
 /// The newest file is damaged or can't be read.
 pub(crate) fn open(dir: &Path) -> std::io::Result<Option<(Store, u64)>> {
+    remove_void(dir);
     let Some((_, path)) = latest_base(dir) else {
         return Ok(None);
     };
@@ -185,32 +293,63 @@ pub(crate) fn source_of(g: &Store) -> Source {
     }
 }
 
-/// The next generation's number in `dir`.
+/// The next generation's number in `dir`: past every file present and
+/// every generation a clear voided.
 pub(crate) fn next_seq(dir: &Path) -> u64 {
-    latest_base(dir).map_or(1, |x| x.0 + 1)
+    max_listed(dir).max(cleared_through(dir)) + 1
 }
 
-/// Builds generation `seq` in `dir` from `src` and opens it.
+/// Builds generation `seq` in `dir` from `src` and opens it. The file is
+/// written under a staging name and put in place under `files` only if the
+/// build wasn't `cancel`led and no clear voided `seq` meanwhile.
 ///
 /// # Errors
-/// The file couldn't be written or opened.
+/// The file couldn't be written or opened, or the build was cancelled.
 pub(crate) fn build(
     dir: &Path,
     seq: u64,
     src: Source,
     metric: Metric,
     threads: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    files: &std::sync::Mutex<()>,
 ) -> std::io::Result<Store> {
+    #[cfg(test)]
+    if FAIL_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|d| d == dir)
+    {
+        return Err(std::io::Error::other("test: no space left on device"));
+    }
+    let staging = dir.join(format!("base-g{seq}.new"));
     let path = base_path(dir, seq);
     let o = build_opts(metric, threads);
     let t = std::time::Instant::now();
-    let d = match src {
-        Source::Graph(g) => store::to_disk(&g, &path, &o, &open_opts())?.0,
-        Source::Disk(r) => {
-            r.build(&path, &o, None)?;
-            DiskIndex::open(&path, &open_opts())?
+    match src {
+        Source::Graph(g) => {
+            store::write_disk(&g, &staging, &o)?;
         }
-    };
+        Source::Disk(r) => {
+            r.build(&staging, &o, None)?;
+        }
+    }
+    {
+        let _hold = files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) || seq <= cleared_through(dir) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "vector index generation cancelled (the index was cleared or dropped)",
+            ));
+        }
+        std::fs::rename(&staging, &path)?;
+        sync_dir(dir);
+    }
+    let d = DiskIndex::open(&path, &open_opts())?;
     tracing::info!(file = %path.display(), vectors = d.len(), secs = t.elapsed().as_secs_f64(),
         "vector index generation written");
     Ok(Store::Disk(Box::new(d)))

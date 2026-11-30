@@ -42,6 +42,8 @@ mod docs;
 mod retrieval;
 pub(crate) use inherit_msg::bcast as inherited_bcast;
 pub(crate) use inherit_msg::bcast::start as start_inherited_broadcasts;
+pub(crate) use inherit_msg::stream_peer_check;
+pub(crate) use inherit_msg::stream_peer_ensure_instance;
 pub(crate) use retrieval::KEY_JSON_HINT as RETRIEVE_KEY_JSON_HINT;
 pub(crate) use retrieval::sync::spawn as spawn_retrieval_sync;
 mod fence;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use tokio::sync::OwnedMutexGuard;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::store::{Batch, StoreError, StoreResult, Ticket, Unit};
 
@@ -42,6 +42,8 @@ pub struct MemUnit {
     /// The next commit stops here before its writes apply (tests of what
     /// others see meanwhile).
     pause: Pause,
+    /// Another node is said to lead the unit (tests of a hand-off).
+    elsewhere: AtomicBool,
 }
 
 /// A commit held before its writes apply: it tells `reached`, then waits
@@ -76,6 +78,18 @@ impl MemUnit {
     /// Makes the next `n` commits fail as retryable, changing nothing.
     pub fn fail_next_commits(&self, n: usize) {
         self.fail_commits.store(n, Ordering::Release);
+    }
+
+    /// How many of the refusals [`MemUnit::fail_next_commits`] asked for
+    /// are still to come.
+    #[must_use]
+    pub fn commits_left_to_fail(&self) -> usize {
+        self.fail_commits.load(Ordering::Acquire)
+    }
+
+    /// Says another node leads the unit (`true`) or not.
+    pub fn set_led_elsewhere(&self, on: bool) {
+        self.elsewhere.store(on, Ordering::Release);
     }
 
     /// Stops the next commit before its writes apply, until
@@ -137,6 +151,11 @@ impl Unit for MemUnit {
             fail_commits: Arc::clone(&self.fail_commits),
             pause: Arc::clone(&self.pause),
         })
+    }
+
+    fn led_elsewhere(&self, key: &[u8]) -> bool {
+        let _ = key;
+        self.elsewhere.load(Ordering::Acquire)
     }
 
     fn now_ms(&self) -> i64 {

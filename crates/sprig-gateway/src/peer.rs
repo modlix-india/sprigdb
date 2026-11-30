@@ -27,6 +27,9 @@
 //! - `TailFeed`: the change feed of a tenant homed in this DC, for a
 //!   MongoDB change stream opened at a gateway of another DC
 //!   ([`crate::mongo::feed_relay`]).
+//! - `StreamPeer`: a SQL stream append into a partition group this node
+//!   leads, from the node that ran the statement ([`crate::stream_peer`],
+//!   SE981).
 //!
 //! **Transport.** With `[tls]` in `sprigdb.toml` (the process identity from
 //! the internal CA) the listener requires client certificates signed by
@@ -506,6 +509,8 @@ pub async fn serve(
     routes = routes.add_service(crate::tenant::catalog_records::CatalogService::server());
     // Client connections handed here by the node that accepted them.
     routes = routes.add_service(crate::forward::service::ForwardService::server());
+    // SQL stream appends into partition groups this node leads (SE981).
+    routes = routes.add_service(crate::stream_peer::StreamPeerService::server());
     let routes = routes.prepare();
     tracing::info!(bind = %local, mtls = acceptor.is_some(), "peer service listening");
     let task = tokio::spawn(async move {

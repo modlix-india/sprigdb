@@ -273,21 +273,21 @@ mod tests {
     }
 }
 
-/// The statement as the session read it, spelled so that a parser that
-/// runs every `/*! ... */` body and always takes `\` as an escape (the
-/// engine's, sqlparser) reads exactly that: each executable comment the
-/// session skips becomes spaces, the markers of each one it runs become
-/// spaces (their bodies are plain text: the names in them were checked),
-/// and under `ANSI_QUOTES` a `"x"` identifier becomes `` `x` ``. Strings
-/// are left as written: under `NO_BACKSLASH_ESCAPES` a string without a
-/// backslash reads the same either way, and one with a backslash is
-/// refused ([`EngineTextError::Backslash`]); the engine's readers of the
-/// text all honour the session's backslash rule otherwise.
+/// The statement as the session read it, spelled as default-mode SQL (no
+/// `sql_mode` but the persona's version), so that a parser that runs every
+/// `/*! ... */` body and always takes `\` as an escape (the engine's,
+/// sqlparser) reads exactly that: each executable comment the session
+/// skips becomes spaces, the markers of each one it runs become spaces
+/// (their bodies are plain text: the names in them were checked), under
+/// `ANSI_QUOTES` a `"x"` identifier becomes `` `x` ``, and under
+/// `NO_BACKSLASH_ESCAPES` each `\` in a string becomes `\\` (the same
+/// value under the default rule). Every engine reader of the result reads
+/// it with the default rule, and a definition stored from it (a view's,
+/// routine's or trigger's body, a default) is default-mode text.
 ///
 /// # Errors
 /// [`EngineTextError::Unterminated`] for a statement with an unterminated
-/// token, which no reading agrees on; [`EngineTextError::Backslash`] for a
-/// backslash in a string under `NO_BACKSLASH_ESCAPES`.
+/// token, which no reading agrees on.
 pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, EngineTextError> {
     let tokens = super::lex(src, opts).map_err(|_| EngineTextError::Unterminated)?;
     // An unterminated token anywhere is the servers' syntax error, before
@@ -305,7 +305,12 @@ pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, Engi
             TokenKind::String | TokenKind::NationalString
                 if opts.no_backslash_escapes && b.contains(&b'\\') =>
             {
-                return Err(EngineTextError::Backslash);
+                for &c in b {
+                    if c == b'\\' {
+                        out.push(b'\\');
+                    }
+                    out.push(c);
+                }
             }
             TokenKind::QuotedIdent if b.first() == Some(&b'"') => {
                 // `"a""b"` is the identifier a"b: `` `a"b` ``.
@@ -331,14 +336,65 @@ pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, Engi
     Ok(out)
 }
 
+/// `src`, written for a session reading with `from` (a stored routine's or
+/// trigger's `sql_mode`), spelled for one reading with `to` (the session
+/// that runs it): each string re-written with the same value under `to`'s
+/// backslash rule, and under `from`'s `ANSI_QUOTES` each `"x"` identifier
+/// as `` `x` ``. `None` when nothing needs re-spelling (the same rules),
+/// or the text can't be read (an unterminated token, a string that isn't
+/// UTF-8): the text then runs as written.
+#[must_use]
+pub fn respell(src: &[u8], from: &super::LexOptions, to: &super::LexOptions) -> Option<Vec<u8>> {
+    if from.no_backslash_escapes == to.no_backslash_escapes && from.ansi_quotes == to.ansi_quotes {
+        return None;
+    }
+    let tokens = super::lex(src, from).ok()?;
+    let mut out = Vec::with_capacity(src.len() + 8);
+    for t in &tokens {
+        let b = t.bytes(src);
+        match t.kind {
+            TokenKind::Unterminated => return None,
+            TokenKind::String | TokenKind::NationalString => {
+                let (prefix, quoted) = if t.kind == TokenKind::NationalString {
+                    b.split_at(1)
+                } else {
+                    (&b[..0], b)
+                };
+                let v = super::string_value(quoted, from.no_backslash_escapes)?;
+                let v = std::str::from_utf8(&v).ok()?;
+                out.extend_from_slice(prefix);
+                out.extend_from_slice(
+                    crate::names::rewrite::sql_string(v, to.no_backslash_escapes).as_bytes(),
+                );
+            }
+            TokenKind::QuotedIdent if b.first() == Some(&b'"') => {
+                let inner = &b[1..b.len().saturating_sub(1)];
+                out.push(b'`');
+                let mut i = 0;
+                while i < inner.len() {
+                    match inner[i] {
+                        b'"' if inner.get(i + 1) == Some(&b'"') => {
+                            out.push(b'"');
+                            i += 1;
+                        }
+                        b'`' => out.extend_from_slice(b"``"),
+                        c => out.push(c),
+                    }
+                    i += 1;
+                }
+                out.push(b'`');
+            }
+            _ => out.extend_from_slice(b),
+        }
+    }
+    Some(out)
+}
+
 /// Why [`engine_text`] gives no text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineTextError {
     /// An unterminated string, identifier or comment.
     Unterminated,
-    /// A backslash in a string under `NO_BACKSLASH_ESCAPES`: the engine's
-    /// parser would end the string elsewhere or read another value.
-    Backslash,
 }
 
 #[cfg(test)]
@@ -376,19 +432,54 @@ mod engine_text_tests {
     }
 
     #[test]
+    fn a_stored_body_runs_with_its_own_rules() {
+        use super::respell;
+        let mut nbe = LexOptions::mariadb();
+        nbe.no_backslash_escapes = true;
+        let plain = LexOptions::mariadb();
+        let r = |s: &str, f: &LexOptions, t: &LexOptions| {
+            respell(s.as_bytes(), f, t).map(|v| String::from_utf8(v).unwrap())
+        };
+        // Written under NO_BACKSLASH_ESCAPES, run by a default session.
+        assert_eq!(
+            r(
+                r"INSERT INTO t VALUES ('p\q', N'a\', 'it''s')",
+                &nbe,
+                &plain
+            )
+            .as_deref(),
+            Some(r"INSERT INTO t VALUES ('p\\q', N'a\\', 'it''s')")
+        );
+        // The other way: escapes undone, the value kept.
+        assert_eq!(
+            r(r"SELECT 'a\\b', 'c\'d', 'n\%'", &plain, &nbe).as_deref(),
+            Some(r"SELECT 'a\b', 'c''d', 'n\%'")
+        );
+        // The same rules: as written.
+        assert_eq!(r(r"SELECT 'a\b'", &nbe, &nbe), None);
+        // ANSI_QUOTES identifiers become backticks; strings stay strings.
+        let mut ansi = LexOptions::mariadb();
+        ansi.ansi_quotes = true;
+        assert_eq!(
+            r(r#"SELECT "c" FROM t WHERE x = 'y'"#, &ansi, &plain).as_deref(),
+            Some("SELECT `c` FROM t WHERE x = 'y'")
+        );
+        // A double-quoted string becomes a single-quoted one.
+        assert_eq!(
+            r(r#"SELECT "s\z""#, &plain, &nbe).as_deref(),
+            Some("SELECT 'sz'")
+        );
+    }
+
+    #[test]
     fn strings_and_identifiers_keep_the_sessions_reading() {
         let mut o = LexOptions::mariadb();
         o.no_backslash_escapes = true;
-        // 'a\' is the whole string a\ under NO_BACKSLASH_ESCAPES; sqlparser
-        // would read on past the quote: refused.
-        assert_eq!(
-            engine_text(br"SELECT 'a\', b", &o),
-            Err(super::EngineTextError::Backslash)
-        );
-        assert_eq!(
-            engine_text(br"SELECT N'a\b'", &o),
-            Err(super::EngineTextError::Backslash)
-        );
+        // 'a\' is the whole string a\ under NO_BACKSLASH_ESCAPES: spelled
+        // 'a\\' for the default rule, the same value.
+        assert_eq!(et(r"SELECT 'a\', b", o), r"SELECT 'a\\', b");
+        assert_eq!(et(r"SELECT N'a\b'", o), r"SELECT N'a\\b'");
+        assert_eq!(et(r"SELECT '\%' LIKE x", o), r"SELECT '\\%' LIKE x");
         // Without a backslash the string reads the same either way.
         assert_eq!(et("SELECT 'it''s', b", o), "SELECT 'it''s', b");
         // A backslash outside strings and in identifiers is no matter.

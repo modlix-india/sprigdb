@@ -116,6 +116,8 @@ pub mod session;
 // Reads a session on the leader sends to a copy.
 pub mod ship;
 pub mod sink_peer;
+pub mod stream_outbox;
+pub mod stream_peer;
 pub(crate) mod table_changes;
 pub mod tenant;
 pub mod tls;

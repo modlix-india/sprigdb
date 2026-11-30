@@ -59,6 +59,7 @@ mod snapfile;
 mod storage;
 pub mod toy;
 pub mod transport;
+mod turnwatch;
 mod wire;
 
 /// A Raft group: one unit (the engine's `UnitId`).

@@ -267,14 +267,17 @@ impl PassSession {
         let ran = if in_engine_txn {
             match self.eng.txn.open_tx() {
                 Some(tx) => {
-                    sprig_streams::seg::sql::publish_in(&eng, tenant, plan, tx.engine_txn()).await
+                    // Batches of groups led elsewhere go by the outbox (SE982).
+                    crate::stream_outbox::publish_in(&eng, tenant, tenant, plan, tx.engine_txn())
+                        .await
                 }
                 None => Err(SprigError::internal(
                     "stream publish: the session's engine transaction ended",
                 )),
             }
         } else {
-            sprig_streams::seg::sql::run(&eng, tenant, plan).await
+            // Each batch through its partition group's leader (SE981).
+            crate::stream_peer::run(&eng, tenant, tenant, plan).await
         };
         match ran {
             Err(e) => Ok(Some(self.fail(out, &e).await?)),

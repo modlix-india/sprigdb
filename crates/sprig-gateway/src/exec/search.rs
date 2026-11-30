@@ -419,6 +419,12 @@ impl PassSession {
         }
         let wire = out.wire();
         let r = self.search_ddl(cx, wire, ddl).await;
+        // On engine databases `MATCH` reads a search index through an
+        // apply-time full-text index of the table: built (and waited for)
+        // or dropped now, as after the engine's own DDL.
+        if r.is_ok() && engine_ft {
+            self.engine_search_sync().await;
+        }
         let mut status = self.status();
         if more {
             status |= StatusFlags::MORE_RESULTS_EXISTS;
@@ -901,6 +907,18 @@ impl PassSession {
                 .to_owned());
         }
         Ok(rows.join(" UNION ALL "))
+    }
+
+    /// Brings the engine's full-text indexes of the tenant's tables in line
+    /// with the catalog after a search index changed
+    /// (`crate::engine::fulltext::after_ddl`).
+    async fn engine_search_sync(&mut self) {
+        let Ok(cat) = self.snapshot().await else {
+            return;
+        };
+        if let Some(ec) = crate::engine::catalog::of(&cat) {
+            crate::engine::fulltext::after_ddl(cat.tenant.0, ec).await;
+        }
     }
 
     /// Whether the session's tenant has engine databases: their tables'

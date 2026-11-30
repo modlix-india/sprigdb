@@ -38,6 +38,7 @@ use crate::slot::Slot;
 use crate::sm::{StateMachine, StateMachineFactory};
 use crate::storage::GroupStorage;
 use crate::transport::Transport;
+use crate::turnwatch::Step;
 use crate::wire::{Frame, Item};
 use crate::{GroupId, INIT_INDEX, INIT_TERM, NodeId};
 
@@ -165,6 +166,9 @@ pub struct NodeStats {
     /// refused (nothing of it kept), and its group waits for the leader to
     /// send one again.
     pub snapshot_restore_failures: u64,
+    /// Leadership requests this node (as leader) declined because the
+    /// asking replica lagged or wasn't replicated to in step (SE826).
+    pub leadership_requests_declined: u64,
     /// Snapshots built into files off the driver thread.
     pub snapshots_built: u64,
     /// Snapshot bytes sent in chunks.
@@ -183,6 +187,15 @@ pub struct NodeStats {
     /// The longest turn of the driver loop since the node opened, in
     /// microseconds (a turn that runs long delays every group's ticks).
     pub max_turn_micros: u64,
+    /// Heartbeats and heartbeat responses dropped because a later one of
+    /// the same turn superseded them (a replica that was held up).
+    pub heartbeats_coalesced: u64,
+    /// Appends not sent because the same turn sent the same entries to the
+    /// same peer again (a probing leader's resends).
+    pub appends_deduplicated: u64,
+    /// Turns that left committed entries for the next turn to apply (their
+    /// apply budget ran out).
+    pub applies_deferred: u64,
 }
 
 #[derive(Default)]
@@ -198,6 +211,7 @@ struct Counters {
     lease_reads: AtomicU64,
     index_reads: AtomicU64,
     snapshot_restore_failures: AtomicU64,
+    leadership_requests_declined: AtomicU64,
     snapshots_built: AtomicU64,
     snapshot_bytes_sent: AtomicU64,
     snapshot_bytes_received: AtomicU64,
@@ -207,6 +221,9 @@ struct Counters {
     role_changes: AtomicU64,
     snapshots_abandoned: AtomicU64,
     max_turn_micros: AtomicU64,
+    heartbeats_coalesced: AtomicU64,
+    appends_deduplicated: AtomicU64,
+    applies_deferred: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -330,7 +347,23 @@ struct Group {
     /// build took its point): trims keep the log above it, as they do for
     /// the snapshot held to send ([`Node::compact_durable`]).
     building_at: Option<u64>,
+    /// Committed entries a turn handed out but didn't apply: its apply
+    /// budget ([`APPLY_BUDGET`]) ran out. The next turn applies them first.
+    deferred: Vec<Entry>,
+    /// A planned transfer waits for the writes already proposed: new
+    /// proposals are refused meanwhile ([`Node::transfer_leader_drained`]).
+    draining: bool,
 }
+
+/// The most time one driver turn spends applying committed entries: past
+/// it, what is left waits for the next turn, so the driver goes back to
+/// its messages and ticks (heartbeats, votes, replies) in between. A
+/// follower whose apply ran for seconds under a bulk load stopped
+/// answering its leader, which then lost its quorum (check-quorum).
+const APPLY_BUDGET: Duration = Duration::from_millis(100);
+/// The most bytes of entries one state machine apply call takes, so the
+/// budget is checked between calls of bounded size.
+const APPLY_CHUNK: usize = 1 << 20;
 
 /// [`Node::prepare_group`]'s answer.
 struct Prepared {
@@ -357,6 +390,12 @@ struct Cell {
     /// leader's own term applied, cleared when the lease is given up.
     /// Readers check it without taking `g`.
     lease_until: Arc<AtomicU64>,
+    /// Held by a restore thread for its whole import
+    /// ([`Node::start_restore`]): a departed replica's state is dropped
+    /// only after it ([`Node::drop_state_when_durable`]), so a restore that
+    /// was still running when the replica left can't write the unit back
+    /// after its state went.
+    restore_gate: Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -504,6 +543,10 @@ struct Inner {
     /// ([`Node::drop_state_when_durable`]): no new replica of them starts
     /// until that is done. Taken before `groups`, never after.
     dropping: Mutex<BTreeSet<GroupId>>,
+    /// Where the driver's turns spend their time ([`crate::turnwatch`]).
+    watch: crate::turnwatch::TurnWatch,
+    /// Until when the running turn may apply entries ([`APPLY_BUDGET`]).
+    apply_deadline: Mutex<Instant>,
 }
 
 /// A node hosting Raft groups. Clones share the node.
@@ -528,6 +571,8 @@ struct Collected {
     snapshot_index: Option<u64>,
     /// The group was removed from this node while applying.
     removed: bool,
+    /// No ready: only entries an earlier turn deferred ([`Group::deferred`]).
+    deferred_only: bool,
 }
 
 /// The payload bytes of `entries`.
@@ -544,6 +589,13 @@ fn is_conf(e: &Entry) -> bool {
 
 /// Snapshots built off the driver at once, at most, per node.
 const MAX_SNAPSHOT_BUILDS: usize = 2;
+
+/// The most entries a replica may lag its leader by and still be handed the
+/// leadership it asks for ([`Node::request_leadership`]): beyond it, or when
+/// it isn't replicated to in step, the request is declined (SE826). A
+/// transfer refuses every proposal until it ends, and a replica this far
+/// behind (or needing a snapshot) can't take over within an election timeout.
+const TRANSFER_MAX_LAG: u64 = 1024;
 
 /// Entries proposed with a relaxed durability class carry this context
 /// byte; every other entry is synced before it is acknowledged.
@@ -642,6 +694,8 @@ impl Node {
             host: Mutex::new(None),
             whole_peers: Mutex::new(whole),
             dropping: Mutex::new(BTreeSet::new()),
+            watch: crate::turnwatch::TurnWatch::new(),
+            apply_deadline: Mutex::new(now),
         });
         let node = Node { inner };
         // Each group's state machine is created while the log is read, so
@@ -957,8 +1011,11 @@ impl Node {
                 restoring: None,
                 prerestored: None,
                 building_at: None,
+                deferred: Vec::new(),
+                draining: false,
             }),
             progress: Arc::new(Progress::default()),
+            restore_gate: Mutex::new(()),
         });
         cell.progress.set(applied, applied);
         {
@@ -1085,7 +1142,16 @@ impl Node {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RaftError::Closed);
         }
-        let g = lock(&cell.g);
+        let g = match cell.g.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let began = Instant::now();
+                let g = lock(&cell.g);
+                crate::turnwatch::waited_for_group(self.inner.id, g.id, began.elapsed());
+                g
+            }
+        };
         if g.raw.raft.state != StateRole::Leader {
             return Err(RaftError::NotLeader {
                 leader: known(g.raw.raft.leader_id),
@@ -1134,7 +1200,7 @@ impl Node {
                 leader: Some(self.inner.id),
             });
         }
-        if g.raw.raft.lead_transferee.is_some() {
+        if g.raw.raft.lead_transferee.is_some() || g.draining {
             return Err(RaftError::Busy("a leader transfer is running"));
         }
         let index = g.raw.raft.raft_log.last_index() + 1;
@@ -1397,7 +1463,7 @@ impl Node {
         if g.raw.raft.has_pending_conf() || !g.applied_conf.voters_outgoing.is_empty() {
             return Err(RaftError::Busy("a membership change is pending"));
         }
-        if g.raw.raft.lead_transferee.is_some() {
+        if g.raw.raft.lead_transferee.is_some() || g.draining {
             return Err(RaftError::Busy("a leader transfer is running"));
         }
         let index = g.raw.raft.raft_log.last_index() + 1;
@@ -1438,6 +1504,46 @@ impl Node {
         drop(g);
         self.mark_dirty(group);
         Ok(())
+    }
+
+    /// [`Node::transfer_leader`] once the writes already proposed here are
+    /// applied: from the call on, new proposals are refused as during a
+    /// transfer ([`RaftError::Busy`], retryable), and the transfer starts
+    /// when nothing proposed is pending any more, or after `drain`. A write
+    /// still in flight when the leadership moves learns its outcome only
+    /// from the new leader, once it is elected and has committed in its
+    /// term (about 100 ms on the build VM, SE830); drained, the old leader
+    /// answers it itself first. Returns how long the drain took.
+    ///
+    /// # Errors
+    /// As for [`Node::transfer_leader`]; [`RaftError::NotLeader`] when the
+    /// leadership moved meanwhile.
+    pub fn transfer_leader_drained(
+        &self,
+        group: GroupId,
+        to: NodeId,
+        drain: Duration,
+    ) -> Result<Duration, RaftError> {
+        let cell = self.cell(group).ok_or(RaftError::NoGroup(group))?;
+        self.leading(&cell)?.draining = true;
+        let started = Instant::now();
+        let ready = loop {
+            {
+                let g = lock(&cell.g);
+                if g.raw.raft.state != StateRole::Leader {
+                    break Err(RaftError::NotLeader {
+                        leader: known(g.raw.raft.leader_id),
+                    });
+                }
+                if g.pending.is_empty() || started.elapsed() >= drain {
+                    break Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let r = ready.and_then(|()| self.transfer_leader(group, to));
+        lock(&cell.g).draining = false;
+        r.map(|()| started.elapsed())
     }
 
     /// Asks `group`'s leader to hand its leadership to this replica (a
@@ -1773,6 +1879,7 @@ impl Node {
             groups: self.read_groups().len() as u64,
             active: lock(&self.inner.active).len() as u64,
             snapshot_restore_failures: ld(&c.snapshot_restore_failures),
+            leadership_requests_declined: ld(&c.leadership_requests_declined),
             snapshots_built: ld(&c.snapshots_built),
             snapshot_bytes_sent: ld(&c.snapshot_bytes_sent),
             snapshot_bytes_received: ld(&c.snapshot_bytes_received),
@@ -1780,6 +1887,9 @@ impl Node {
             role_changes: ld(&c.role_changes),
             snapshots_abandoned: ld(&c.snapshots_abandoned),
             max_turn_micros: ld(&c.max_turn_micros),
+            heartbeats_coalesced: ld(&c.heartbeats_coalesced),
+            appends_deduplicated: ld(&c.appends_deduplicated),
+            applies_deferred: ld(&c.applies_deferred),
         }
     }
 
@@ -1900,6 +2010,7 @@ impl Node {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(100));
+                        node.inner.watch.check(node.inner.id);
                     }
                     node.inner.store.maintain();
                     let now = node.stats();
@@ -2246,6 +2357,7 @@ impl Node {
             }
             let began = Instant::now();
             let turned = self.turn(now, ticks, live).await;
+            self.inner.watch.end(self.inner.id);
             self.inner
                 .counters
                 .max_turn_micros
@@ -2286,18 +2398,37 @@ impl Node {
             mut created,
             restored,
         } = std::mem::take(&mut *lock(&self.inner.inbox));
+        let w = &self.inner.watch;
+        w.begin(frames.len());
+        *lock(&self.inner.apply_deadline) = self.inner.clock.now() + APPLY_BUDGET;
         let mut out: BTreeMap<NodeId, Vec<Item>> = BTreeMap::new();
         let mut early: BTreeMap<NodeId, Vec<Item>> = BTreeMap::new();
         let mut ctrl: BTreeMap<NodeId, Vec<Item>> = BTreeMap::new();
         let threaded = lock(&self.inner.writer.tx).is_some();
         if threaded {
+            w.mark(Step::Persisted, 0);
             self.take_persisted(now, &mut writes, &mut dirty)?;
         }
         bump(&self.inner.counters.frames_received, frames.len() as u64);
+        w.mark(Step::Restored, 0);
         for r in restored {
             self.on_restored(r, &mut dirty);
         }
-        for f in &frames {
+        w.mark(Step::Frames, 0);
+        let mut decoded: Vec<Frame> = Vec::with_capacity(frames.len());
+        for bytes in &frames {
+            match Frame::decode(bytes) {
+                Some(f) if f.to == self.inner.id => decoded.push(f),
+                Some(_) => {}
+                None => tracing::debug!(node = self.inner.id, "raft: malformed frame dropped"),
+            }
+        }
+        drop(frames);
+        let superseded = coalesce_heartbeats(&mut decoded);
+        if superseded > 0 {
+            bump(&self.inner.counters.heartbeats_coalesced, superseded as u64);
+        }
+        for f in decoded {
             self.on_frame(f, now, &mut dirty, &mut out);
         }
         // Groups the frames created: their first state goes in this turn's
@@ -2309,18 +2440,26 @@ impl Node {
             dirty.append(&mut ib.dirty);
         }
         if live {
+            w.mark(Step::Liveness, 0);
             self.check_liveness(now, &mut dirty);
         }
         if ticks > 0 {
+            w.mark(Step::Ticks, 0);
             self.tick_groups(ticks, &mut dirty, &mut ctrl);
         }
         if threaded {
             // What the frames answered doesn't wait for a log write.
+            w.mark(Step::Flush, 0);
             self.flush(&mut out, &mut BTreeMap::new(), now);
         }
         drop(entered_pre);
-        for _ in 0..8 {
+        for pass in 0..8 {
             if dirty.is_empty() && writes.is_empty() {
+                break;
+            }
+            // Out of apply time: what is left goes to the next turn, after
+            // this one's messages and ticks.
+            if pass > 0 && self.inner.clock.now() >= *lock(&self.inner.apply_deadline) {
                 break;
             }
             let mut batch = WriteBatch {
@@ -2330,6 +2469,7 @@ impl Node {
             let mut done = Vec::new();
             let entered = host.as_ref().map(tokio::runtime::Handle::enter);
             for gid in std::mem::take(&mut dirty) {
+                w.mark(Step::Collect, gid);
                 if let Some(cell) = self.cell(gid)
                     && let Some(c) =
                         self.collect(cell, &mut batch, &mut early, &mut out, &mut need_sync)
@@ -2338,6 +2478,7 @@ impl Node {
                 }
             }
             // The leader's appends go out while its own sync runs.
+            w.mark(Step::Flush, 0);
             self.flush(&mut early, &mut BTreeMap::new(), now);
             // Committed entries are applied (and their proposers answered)
             // before this pass's write: a ready's committed entries are
@@ -2347,10 +2488,12 @@ impl Node {
             // old order: everything after its write.
             for c in &mut done {
                 if c.snapshot_index.is_none() {
+                    w.mark(Step::Apply, 0);
                     self.apply_committed(c, &mut writes)?;
                 }
             }
             if threaded {
+                w.mark(Step::HandOver, 0);
                 self.hand_over(
                     now,
                     batch,
@@ -2361,12 +2504,14 @@ impl Node {
                     &mut writes,
                     &mut dirty,
                 )?;
+                w.mark(Step::Flush, 0);
                 self.flush(&mut BTreeMap::new(), &mut ctrl, now);
                 // The next pass starts when the write is done (or new
                 // work arrives): the loop doesn't wait for the sync.
                 break;
             }
             drop(entered);
+            w.mark(Step::WriteOnLoop, 0);
             if !self.write_on_loop(&batch, need_sync).await? {
                 return Ok(());
             }
@@ -2375,6 +2520,7 @@ impl Node {
                 s.set(Ok(()));
             }
             self.flush(&mut out, &mut ctrl, now);
+            w.mark(Step::Finish, 0);
             for c in done {
                 self.finish(c, &mut writes, &mut dirty)?;
             }
@@ -2386,6 +2532,7 @@ impl Node {
             ib.dirty.extend(dirty);
             ib.writes.extend(writes);
         }
+        w.mark(Step::Flush, 0);
         if live {
             self.ping_peers(now, &mut out);
         }
@@ -2468,18 +2615,11 @@ impl Node {
     #[allow(clippy::too_many_lines)] // one pass over a frame's items, kind by kind
     fn on_frame(
         &self,
-        bytes: &[u8],
+        frame: Frame,
         now: Instant,
         dirty: &mut BTreeSet<GroupId>,
         out: &mut BTreeMap<NodeId, Vec<Item>>,
     ) {
-        let Some(frame) = Frame::decode(bytes) else {
-            tracing::debug!(node = self.inner.id, "raft: malformed frame dropped");
-            return;
-        };
-        if frame.to != self.inner.id {
-            return;
-        }
         {
             let mut peers = lock(&self.inner.peers);
             let peer = peers.entry(frame.from).or_default();
@@ -2566,6 +2706,18 @@ impl Node {
                         && m.term == g.raw.raft.term
                         && g.raw.raft.state == StateRole::Leader;
                     let mut m = m;
+                    if t == MessageType::MsgTransferLeader
+                        && g.raw.raft.state == StateRole::Leader
+                        && m.from != self.inner.id
+                        && self.declines_transfer(&g, m.from)
+                    {
+                        // A replica that lags (or needs a snapshot) asks for
+                        // the leadership: it couldn't take over within an
+                        // election timeout, and while a transfer runs every
+                        // proposal is refused (SE826). Declined; it asks again
+                        // later, once caught up.
+                        continue;
+                    }
                     if t == MessageType::MsgTransferLeader
                         && g.raw.raft.state == StateRole::Leader
                         && m.from != self.inner.id
@@ -2850,6 +3002,32 @@ impl Node {
         }
     }
 
+    /// Whether the leader declines `from`'s request for the leadership:
+    /// `from` isn't being replicated to in step (probing, or waiting for a
+    /// snapshot) or lags by more than [`TRANSFER_MAX_LAG`] entries. Counted
+    /// in [`NodeStats::leadership_requests_declined`] and logged (SE826).
+    fn declines_transfer(&self, g: &Group, from: NodeId) -> bool {
+        let r = &g.raw.raft;
+        let last = r.raft_log.last_index();
+        let lagging = r.prs().get(from).is_none_or(|pr| {
+            pr.state != ProgressState::Replicate
+                || last.saturating_sub(pr.matched) > TRANSFER_MAX_LAG
+        });
+        if lagging {
+            bump(&self.inner.counters.leadership_requests_declined, 1);
+            let pr = r.prs().get(from);
+            tracing::debug!(
+                group = g.id,
+                from,
+                matched = pr.map(|p| p.matched),
+                last,
+                state = ?pr.map(|p| p.state),
+                "raft: a lagging replica asked for the leadership: declined"
+            );
+        }
+        lagging
+    }
+
     fn can_quiesce(&self, g: &Group, alive: &BTreeSet<NodeId>) -> bool {
         let r = &g.raw.raft;
         let last = r.raft_log.last_index();
@@ -2978,6 +3156,7 @@ impl Node {
     }
 
     /// Step 2 for one group.
+    #[allow(clippy::too_many_lines)] // one ready, part by part
     fn collect(
         &self,
         cell: Arc<Cell>,
@@ -2989,9 +3168,21 @@ impl Node {
         let mut g = lock(&cell.g);
         let gid = g.id;
         if !g.raw.has_ready() {
+            let deferred = !g.deferred.is_empty();
             drop(g);
-            // Reads may be waiting on an index applied meanwhile.
-            return None;
+            if !deferred {
+                // Reads may be waiting on an index applied meanwhile.
+                return None;
+            }
+            // Entries an earlier turn had no time to apply.
+            return Some(Collected {
+                cell,
+                number: 0,
+                committed: Vec::new(),
+                snapshot_index: None,
+                removed: false,
+                deferred_only: true,
+            });
         }
         let mut rd = g.raw.ready();
         let mut snapshot_index = None;
@@ -3001,7 +3192,10 @@ impl Node {
             let restored = match crate::snapfile::parse_token(&snap.data) {
                 // Restored off the driver before its message was stepped.
                 Some((id, _)) if g.prerestored == Some((id, meta.index)) => Ok(()),
-                Some((id, len)) => self.restore_file(&mut g, meta.index, id, len),
+                Some((id, len)) => {
+                    self.inner.watch.mark(Step::RestoreFile, gid);
+                    self.restore_file(&mut g, meta.index, id, len)
+                }
                 None => g.sm.restore(meta.index, &snap.data),
             };
             g.prerestored = None;
@@ -3018,6 +3212,8 @@ impl Node {
                 return None;
             }
             g.raw.mut_store().install(&snap);
+            // Entries deferred from an earlier turn are below the snapshot.
+            g.deferred.clear();
             g.applied = meta.index;
             g.applied_term = meta.term;
             g.applied_conf = meta.get_conf_state().clone();
@@ -3093,6 +3289,7 @@ impl Node {
             committed,
             snapshot_index,
             removed: false,
+            deferred_only: false,
         })
     }
 
@@ -3168,7 +3365,12 @@ impl Node {
                         }
                         dropping.insert(gid);
                     }
+                    // A restore of this replica that is still running
+                    // finishes first: its import would otherwise write the
+                    // unit back after the state went.
+                    let gate = lock(&cell.restore_gate);
                     lock(&cell.g).sm.removed();
+                    drop(gate);
                     lock(&node.inner.dropping).remove(&gid);
                 }
                 other => {
@@ -3271,6 +3473,9 @@ impl Node {
         let spawned = std::thread::Builder::new()
             .name(format!("sprig-raft-restore-{gid}"))
             .spawn(move || {
+                // Held for the whole import: a departure meanwhile drops the
+                // unit's state only after it.
+                let gate = lock(&cell.restore_gate);
                 let started = Instant::now();
                 node.restore_delay();
                 let outcome = std::fs::File::open(&inc.path)
@@ -3288,6 +3493,7 @@ impl Node {
                     "raft: snapshot restored from its file off the driver"
                 );
                 drop(inc);
+                drop(gate);
                 lock(&node.inner.inbox).restored.push(Restored {
                     cell,
                     msg,
@@ -3351,8 +3557,10 @@ impl Node {
             return;
         }
         // A copy the leader sent again meanwhile isn't needed any more.
-        if let Some((_, len)) = crate::snapfile::parse_token(&r.msg.get_snapshot().data) {
-            drop(self.inner.snaps.take(gid, r.id, len));
+        if let Some((_, len)) = crate::snapfile::parse_token(&r.msg.get_snapshot().data)
+            && let Some(again) = self.inner.snaps.take(gid, r.id, len)
+        {
+            crate::snapfile::retire(vec![again]);
         }
         g.prerestored = Some((r.id, r.index));
         let _ = g.raw.step(r.msg);
@@ -3552,7 +3760,10 @@ impl Node {
         {
             return;
         }
-        lock(&self.inner.snaps.outgoing).remove(&g.id);
+        // The file goes off the driver (a large one's removal takes long).
+        if let Some(file) = lock(&self.inner.snaps.outgoing).remove(&g.id) {
+            crate::snapfile::drop_later(file);
+        }
         if g.raw
             .store()
             .cached_data()
@@ -3743,14 +3954,14 @@ impl Node {
                 }
             }
             self.apply_committed(&mut c, writes)?;
-        } else if !c.removed {
+        } else if !c.removed && !c.deferred_only {
             lock(&c.cell.g).raw.on_persist_ready(c.number);
         }
         if c.removed {
             return Ok(());
         }
         let g = lock(&c.cell.g);
-        if g.raw.has_ready() {
+        if g.raw.has_ready() || !g.deferred.is_empty() {
             dirty.insert(g.id);
         }
         Ok(())
@@ -3758,6 +3969,7 @@ impl Node {
 
     /// Applies a ready's committed entries (they are durable here), answers
     /// reads waiting on them and handles this replica's removal.
+    #[allow(clippy::too_many_lines)] // the entries in order, kind by kind
     fn apply_committed(
         &self,
         c: &mut Collected,
@@ -3765,9 +3977,15 @@ impl Node {
     ) -> Result<(), RaftError> {
         let mut g = lock(&c.cell.g);
         let gid = g.id;
+        self.inner.watch.mark(Step::Apply, gid);
         let mut run: Vec<Entry> = Vec::new();
+        let mut run_bytes = 0usize;
         let mut removed = None;
-        for e in std::mem::take(&mut c.committed) {
+        let mut entries = std::mem::take(&mut g.deferred);
+        entries.append(&mut c.committed);
+        let deadline = *lock(&self.inner.apply_deadline);
+        let mut left = entries.into_iter();
+        while let Some(e) = left.next() {
             if e.index <= g.applied {
                 continue;
             }
@@ -3803,7 +4021,20 @@ impl Node {
                 self.inner.observer.on_apply(gid, e.index, e.term);
                 resolve(&mut g, e.index, e.term, true);
             } else {
+                run_bytes += e.data.len();
                 run.push(e);
+                if run_bytes >= APPLY_CHUNK {
+                    self.apply_run(&mut g, &mut run)?;
+                    run_bytes = 0;
+                    // Out of time: the rest waits for the next turn.
+                    if removed.is_none() && self.inner.clock.now() >= deadline {
+                        g.deferred = left.collect();
+                        if !g.deferred.is_empty() {
+                            bump(&self.inner.counters.applies_deferred, 1);
+                        }
+                        break;
+                    }
+                }
             }
         }
         self.apply_run(&mut g, &mut run)?;
@@ -3879,6 +4110,7 @@ impl Node {
             .cloned()
             .collect();
         if !data.is_empty() {
+            self.inner.watch.applied(data.len(), payload_bytes(&data));
             g.sm.apply(&data)?;
         }
         let mut applied = Vec::with_capacity(run.len());
@@ -3927,6 +4159,10 @@ impl Node {
                     other => Some(other),
                 })
                 .collect();
+            let (items, dropped) = drop_repeated_appends(items);
+            if dropped > 0 {
+                bump(&self.inner.counters.appends_deduplicated, dropped as u64);
+            }
             if items.is_empty() {
                 continue;
             }
@@ -4036,7 +4272,10 @@ fn write_snapshot_file(
 ) -> Result<(SnapshotMetadata, u64), RaftError> {
     let io = |e: std::io::Error| RaftError::Storage(format!("a snapshot file: {e}"));
     let f = std::fs::File::create(path).map_err(io)?;
-    let mut w = std::io::BufWriter::with_capacity(crate::snapfile::CHUNK, f);
+    let mut w = std::io::BufWriter::with_capacity(
+        crate::snapfile::CHUNK,
+        crate::snapfile::SyncedFile::new(f),
+    );
     let mut guard = Some(lock(&cell.g));
     let mut meta = None;
     let r = ex.export(
@@ -4056,9 +4295,85 @@ fn write_snapshot_file(
     drop(guard);
     r?;
     std::io::Write::flush(&mut w).map_err(io)?;
-    let len = w.get_ref().metadata().map_err(io)?.len();
+    let len = w.get_ref().get_ref().metadata().map_err(io)?.len();
     let meta = meta.ok_or_else(|| RaftError::Storage("the export never fixed its point".into()))?;
     Ok((meta, len))
+}
+
+/// Heartbeats (and their responses) that a later one of the same pass
+/// supersedes: same sender, group, kind and term. A replica whose driver
+/// was held up finds one per heartbeat interval waiting (a 65 s snapshot
+/// restore left over 300); answering each made its leader send an append
+/// per response (a probing peer's resends the same entries every time),
+/// hundreds of megabytes in one turn. Only the newest of each counts: it
+/// carries the newest commit index and read context, and dropping a
+/// message is always safe in Raft. Returns how many were dropped.
+fn coalesce_heartbeats(frames: &mut [Frame]) -> usize {
+    let mut seen: std::collections::HashSet<(NodeId, GroupId, i32, u64)> =
+        std::collections::HashSet::new();
+    let mut dropped = 0;
+    for f in frames.iter_mut().rev() {
+        let from = f.from;
+        let before = f.items.len();
+        let mut keep: Vec<Item> = Vec::with_capacity(before);
+        for it in std::mem::take(&mut f.items).into_iter().rev() {
+            if let Item::Raft(g, _, m) = &it {
+                let t = m.get_msg_type();
+                if (t == MessageType::MsgHeartbeat || t == MessageType::MsgHeartbeatResponse)
+                    && m.from == from
+                    && !seen.insert((from, *g, t as i32, m.term))
+                {
+                    continue;
+                }
+            }
+            keep.push(it);
+        }
+        keep.reverse();
+        dropped += before - keep.len();
+        f.items = keep;
+    }
+    dropped
+}
+
+/// A peer's appends that repeat an earlier one of the same pass (same group,
+/// term, previous index and term, and entries): a probing leader resends
+/// the same entries for every heartbeat response it handles. The first of
+/// each is kept where it was, with the newest commit index of its repeats.
+/// Returns the items left and how many were dropped.
+fn drop_repeated_appends(items: Vec<Item>) -> (Vec<Item>, usize) {
+    let appends = items
+        .iter()
+        .filter(
+            |it| matches!(it, Item::Raft(_, _, m) if m.get_msg_type() == MessageType::MsgAppend),
+        )
+        .count();
+    if appends < 2 {
+        return (items, 0);
+    }
+    let before = items.len();
+    let mut first: std::collections::HashMap<(GroupId, u64, u64, u64, u64), usize> =
+        std::collections::HashMap::new();
+    let mut keep: Vec<Item> = Vec::with_capacity(before);
+    for it in items {
+        if let Item::Raft(g, _, m) = &it
+            && m.get_msg_type() == MessageType::MsgAppend
+            && !m.entries.is_empty()
+        {
+            let last = m.entries.last().map_or(0, |e| e.index);
+            let key = (*g, m.term, m.index, m.log_term, last);
+            if let Some(&at) = first.get(&key) {
+                let commit = m.commit;
+                if let Some(Item::Raft(_, _, kept)) = keep.get_mut(at) {
+                    kept.commit = kept.commit.max(commit);
+                }
+                continue;
+            }
+            first.insert(key, keep.len());
+        }
+        keep.push(it);
+    }
+    let dropped = before - keep.len();
+    (keep, dropped)
 }
 
 fn make_snapshot(g: &Group) -> Result<Snapshot, RaftError> {

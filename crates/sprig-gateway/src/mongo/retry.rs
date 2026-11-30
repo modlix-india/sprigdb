@@ -391,7 +391,12 @@ async fn run_inner(
                 Ok(o) => reply_conflict(&o.reply),
                 Err(e) => conflict(e),
             };
-        if transient && attempt <= cfg.write_conflict_retries {
+        // A write refused after the tenant's leadership moved to another
+        // node can't succeed here: answered now (SE831).
+        if transient
+            && attempt <= cfg.write_conflict_retries
+            && !crate::node_engine::tenant_led_elsewhere(who.tenant)
+        {
             rollback(s).await;
             metrics::counter!("sprig_mongo_write_conflict_retries_total", "command" => name.to_owned())
                 .increment(1);

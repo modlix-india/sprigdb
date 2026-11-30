@@ -3,15 +3,26 @@
 //! session does (its persona, version and `sql_mode`). Random statements of
 //! executable comments at many versions, quotes and escapes: the words the
 //! session reads must be exactly the words sqlparser reads in
-//! `engine_text`'s output, so no check of the name layer can be skipped by
-//! the engine.
+//! `engine_text`'s output, and every string the same value (sqlparser
+//! reading that default-mode text with `\` escapes, also when the session
+//! is under `NO_BACKSLASH_ESCAPES`), so no check of the name layer can be
+//! skipped by the engine and no value changes.
 
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
 use sprig_sql::lex::versioned::{EngineTextError, engine_text};
-use sprig_sql::lex::{LexOptions, TokenKind, ident_value, lex};
+use sprig_sql::lex::{LexOptions, TokenKind, ident_value, lex, string_value};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+
+const M: MySqlDialect = MySqlDialect {};
+
+/// A word (keyword or identifier, unquoted) or a string's value.
+#[derive(Debug, PartialEq, Eq)]
+enum Item {
+    W(String),
+    S(Vec<u8>),
+}
 
 struct Rng(u64);
 
@@ -42,6 +53,8 @@ const STRINGS: &[&str] = &[
     r"'x\''",
     r"'y\\'",
     r"'z\'",
+    r"'p\%q\_'",
+    r"'n\nz'",
     "'o''p'",
     "\"dq\"",
     r#""d\"q""#,
@@ -89,27 +102,43 @@ fn fragment(r: &mut Rng, depth: u8) -> String {
     }
 }
 
-/// The words (keywords and identifiers, unquoted) the session reads.
-fn session_words(src: &str, opts: LexOptions) -> Option<Vec<String>> {
-    let toks = lex(src.as_bytes(), &opts).ok()?;
+/// The words and string values the session reads.
+fn session_words(src: &str, opts: LexOptions) -> Option<Vec<Item>> {
+    let b = src.as_bytes();
+    let toks = lex(b, &opts).ok()?;
     if toks.iter().any(|t| t.kind == TokenKind::Unterminated) {
         return None;
     }
-    Some(
-        toks.iter()
-            .filter(|t| t.kind.is_ident_like())
-            .map(|t| String::from_utf8_lossy(&ident_value(t.bytes(src.as_bytes()))).into_owned())
-            .collect(),
-    )
+    let mut out = Vec::new();
+    for t in &toks {
+        let tb = t.bytes(b);
+        match t.kind {
+            TokenKind::String => out.push(Item::S(string_value(tb, opts.no_backslash_escapes)?)),
+            TokenKind::NationalString => {
+                out.push(Item::S(string_value(&tb[1..], opts.no_backslash_escapes)?));
+            }
+            k if k.is_ident_like() => {
+                out.push(Item::W(
+                    String::from_utf8_lossy(&ident_value(tb)).into_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
-/// The words sqlparser reads in `text`.
-fn parser_words(text: &str) -> Option<Vec<String>> {
-    let toks = Tokenizer::new(&MySqlDialect {}, text).tokenize().ok()?;
+/// The words and string values sqlparser reads in `text` (strings with
+/// `\` escapes, as the engine reads its text).
+fn parser_words(text: &str) -> Option<Vec<Item>> {
+    let toks = Tokenizer::new(&M, text).tokenize().ok()?;
     Some(
         toks.into_iter()
             .filter_map(|t| match t {
-                Token::Word(w) => Some(w.value),
+                Token::Word(w) => Some(Item::W(w.value)),
+                Token::SingleQuotedString(s)
+                | Token::DoubleQuotedString(s)
+                | Token::NationalStringLiteral(s) => Some(Item::S(s.into_bytes())),
                 _ => None,
             })
             .collect(),
@@ -125,7 +154,7 @@ fn the_engine_reads_the_words_the_session_reads() {
         LexOptions::mariadb().version(100_611),
     ];
     let mut r = Rng(0x5eed_1234_abcd_9876);
-    let (mut checked, mut leaks_raw, mut refused) = (0usize, 0usize, 0usize);
+    let (mut checked, mut leaks_raw, mut with_backslash) = (0usize, 0usize, 0usize);
     for _ in 0..4000 {
         let n = 2 + r.next() % 6;
         let src = format!(
@@ -150,13 +179,11 @@ fn the_engine_reads_the_words_the_session_reads() {
                 };
                 let text = match engine_text(src.as_bytes(), &opts) {
                     Ok(t) => String::from_utf8(t).unwrap(),
-                    // Refused: nothing for the engine to misread.
-                    Err(EngineTextError::Backslash) if nobs => {
-                        refused += 1;
-                        continue;
-                    }
                     Err(e) => panic!("{src}: {e:?}"),
                 };
+                if nobs && text.contains('\\') {
+                    with_backslash += 1;
+                }
                 let got = parser_words(&text);
                 assert_eq!(
                     got.as_ref(),
@@ -174,8 +201,9 @@ fn the_engine_reads_the_words_the_session_reads() {
         }
     }
     assert!(checked > 20_000, "{checked}");
-    // Some strings under NO_BACKSLASH_ESCAPES held a backslash.
-    assert!(refused > 100, "{refused}");
+    // Many statements under NO_BACKSLASH_ESCAPES held a backslash, and
+    // read the same values once spelled for the default rule.
+    assert!(with_backslash > 100, "{with_backslash}");
     // The raw text disagrees with the session in many of them: the test
     // exercises what it is meant to.
     assert!(leaks_raw > 100, "{leaks_raw}");

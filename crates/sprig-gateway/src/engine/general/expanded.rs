@@ -30,6 +30,9 @@ struct From<'a> {
 struct Printer<'a> {
     tables: &'a [TableUse],
     current: Option<&'a str>,
+    /// The tenant's `lower_case_table_names` (database names compare
+    /// without case only then).
+    lower_case: bool,
     /// The next `select#` number.
     next: usize,
     /// The `FROM` lists in scope, innermost last.
@@ -51,6 +54,7 @@ pub(crate) fn expanded(
     stmt: &Statement,
     tables: &[TableUse],
     current: Option<&str>,
+    lower_case: bool,
     written: &[Option<String>],
 ) -> Option<String> {
     let query = match stmt {
@@ -64,6 +68,7 @@ pub(crate) fn expanded(
     let mut p = Printer {
         tables,
         current,
+        lower_case,
         next: 1,
         scopes: Vec::new(),
     };
@@ -128,12 +133,9 @@ impl<'a> Printer<'a> {
                     [d, t] => (Some(d.value.clone()), t.value.clone()),
                     _ => return None,
                 };
-                let table = self.tables.iter().find(|u| {
-                    u.def.name.eq_ignore_ascii_case(&t)
-                        && db
-                            .as_deref()
-                            .is_some_and(|d| u.db_name.eq_ignore_ascii_case(d))
-                });
+                let table = db
+                    .as_deref()
+                    .and_then(|d| super::names::find_table(self.tables, self.lower_case, d, &t));
                 let qual = alias.as_ref().map_or(t, |a| a.name.value.clone());
                 Some(From { qual, db, table })
             }
@@ -500,6 +502,7 @@ mod tests {
                 &s,
                 &[],
                 Some("rg_a"),
+                false,
                 &[Some("1 + 2".into()), None, None, Some("NOW()".into())]
             )
             .as_deref(),

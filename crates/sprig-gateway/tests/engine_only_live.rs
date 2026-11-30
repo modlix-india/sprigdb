@@ -1596,6 +1596,1400 @@ async fn kill9_restart_keeps_indexes_and_change_log() {
     );
 }
 
+/// `units` report of gateway `n` (`SPRIG_LIVE_GW<n>_HTTP`): each unit's
+/// leader as that gateway knows it, and the gateway's own Raft node id.
+async fn units_of(n: u32) -> (Option<u64>, std::collections::HashMap<u64, Option<u64>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = var(&format!("SPRIG_LIVE_GW{n}_HTTP"));
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    s.write_all(format!("GET /admin/v1/engine/units HTTP/1.0\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut b = Vec::new();
+    s.read_to_end(&mut b).await.unwrap();
+    let text = String::from_utf8_lossy(&b);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let units = v["units"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|u| Some((u["unit"].as_u64()?, u["leader"].as_u64())))
+                .collect()
+        })
+        .unwrap_or_default();
+    (v["node"].as_u64(), units)
+}
+
+/// Runs `qs` in order, retrying all of them on 39110 for up to 15 s:
+/// (ok, attempts, last error).
+async fn xt_attempt(c: &mut Conn, qs: &[String]) -> (bool, u32, String) {
+    let t = std::time::Instant::now();
+    let mut n = 0;
+    loop {
+        n += 1;
+        let mut last = String::new();
+        let mut ok = true;
+        for q in qs {
+            if let Err(e) = c.query_drop(q).await {
+                last = e.to_string();
+                ok = false;
+                let _ = c.query_drop("ROLLBACK").await;
+                break;
+            }
+        }
+        if ok {
+            return (true, n, String::new());
+        }
+        if !last.contains("39110") || t.elapsed() > std::time::Duration::from_secs(15) {
+            return (false, n, last);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// SE939 (reproduction): on 3 gateways, the parent tenant's session writes
+/// into members' units that another gateway may lead: `INSERT ... FOR
+/// TENANT` outside and inside a transaction, and a targeted queue publish.
+/// Each is retried on 39110 for up to 15 s (what a driver's retry would
+/// do). A write refused for as long as its member's leader sits elsewhere
+/// is the bug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs a 3-gateway stack (SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1..3_HTTP, SPRIG_LIVE_ADMIN, SPRIG_LIVE_TENANT, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD); tools/live/README.md"]
+async fn cross_tenant_writes_reach_members_led_elsewhere() {
+    const DB: &str = "nonly_xt";
+    let parent = var("SPRIG_LIVE_TENANT");
+    let members: Vec<String> = (0..6).map(|i| format!("{parent}x{i}")).collect();
+    for m in &members {
+        let _ = sprigctl(&["tenant", "create", m, "--under", &parent, "--yes"]);
+    }
+    let ids: Vec<u64> = members.iter().map(|m| tenant_id(m)).collect();
+    let mut conn = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    for q in [
+        format!("CREATE DATABASE {DB}"),
+        format!("CREATE STREAM {DB}.ev FOR EACH TENANT PARTITIONS 1"),
+        format!("CREATE EXCHANGE {DB}.jobs TYPE topic FOR EACH TENANT"),
+        format!("CREATE QUEUE {DB}.inbox FOR EACH TENANT"),
+        format!("BIND QUEUE {DB}.inbox TO EXCHANGE {DB}.jobs KEY 'k.#' FOR EACH TENANT"),
+    ] {
+        must(&mut conn, &q).await;
+    }
+    let mut bad = Vec::new();
+    // Writes that succeeded only after a 39110 (SE981's bar: none once the
+    // groups' leaders are known).
+    let mut retried: Vec<String> = Vec::new();
+    for (m, id) in members.iter().zip(&ids) {
+        let outside = vec![format!(
+            "INSERT INTO {DB}.ev FOR TENANT {m} (key, value) VALUES ('k', 'outside')"
+        )];
+        let inside = vec![
+            "BEGIN".to_owned(),
+            format!("INSERT INTO {DB}.ev FOR TENANT {m} (key, value) VALUES ('k', 'inside')"),
+            "COMMIT".to_owned(),
+        ];
+        let queue = vec![format!(
+            "CALL sprig.mq_publish('jobs', '@{m}:k.a', 'q', '{{}}', 0, '{DB}')"
+        )];
+        let mut leaders = Vec::new();
+        for n in 1..=3 {
+            let (node, units) = units_of(n).await;
+            leaders.push(format!(
+                "gw{n}(node {node:?}) sees leader {:?}",
+                units.get(id).copied().flatten()
+            ));
+        }
+        for (what, qs) in [
+            ("outside", &outside),
+            ("inside", &inside),
+            ("queue", &queue),
+        ] {
+            let (ok, n, last) = xt_attempt(&mut conn, qs).await;
+            println!(
+                "XT {m} ({id}) {what}: ok {ok} after {n} attempts {last}; {}",
+                leaders.join(", ")
+            );
+            if !ok {
+                bad.push(format!("{m} {what}: {last}"));
+            } else if n > 1 {
+                retried.push(format!("{m} {what}: {n} attempts"));
+            }
+        }
+    }
+    // The parent's own stream: 6 partitions spread over the groups, keyed
+    // (each key to its partition) and keyless, outside and inside a
+    // transaction.
+    must(&mut conn, &format!("CREATE STREAM {DB}.own PARTITIONS 6")).await;
+    for k in 0..12 {
+        for (what, qs) in [
+            (
+                "own keyed outside",
+                vec![format!(
+                    "INSERT INTO {DB}.own (key, value) VALUES ('k{k}', 'v')"
+                )],
+            ),
+            (
+                "own keyed inside",
+                vec![
+                    "BEGIN".to_owned(),
+                    format!("INSERT INTO {DB}.own (key, value) VALUES ('k{k}', 'v')"),
+                    "COMMIT".to_owned(),
+                ],
+            ),
+            (
+                "own keyless outside",
+                vec![format!("INSERT INTO {DB}.own (value) VALUES ('v{k}')")],
+            ),
+            (
+                "own keyless inside",
+                vec![
+                    "BEGIN".to_owned(),
+                    format!("INSERT INTO {DB}.own (value) VALUES ('w{k}')"),
+                    "COMMIT".to_owned(),
+                ],
+            ),
+        ] {
+            let (ok, n, last) = xt_attempt(&mut conn, &qs).await;
+            println!("XT own k{k} {what}: ok {ok} after {n} attempts {last}");
+            if !ok {
+                bad.push(format!("own k{k} {what}: {last}"));
+            } else if n > 1 {
+                retried.push(format!("own k{k} {what}: {n} attempts"));
+            }
+        }
+    }
+    // Rolled back: never lands, in a member's instance or the own stream
+    // (the outbox's rows go with the transaction, SE982).
+    for m in &members {
+        let qs = vec![
+            "BEGIN".to_owned(),
+            format!("INSERT INTO {DB}.ev FOR TENANT {m} (key, value) VALUES ('k', 'rolledback')"),
+            "ROLLBACK".to_owned(),
+        ];
+        let (ok, _, last) = xt_attempt(&mut conn, &qs).await;
+        if !ok {
+            bad.push(format!("{m} rollback: {last}"));
+        }
+    }
+    for k in 0..6 {
+        let qs = vec![
+            "BEGIN".to_owned(),
+            format!("INSERT INTO {DB}.own (key, value) VALUES ('k{k}', 'rolledback')"),
+            "ROLLBACK".to_owned(),
+        ];
+        let (ok, _, last) = xt_attempt(&mut conn, &qs).await;
+        if !ok {
+            bad.push(format!("own k{k} rollback: {last}"));
+        }
+    }
+    // A broadcast reaches every member's instance (read back by fan-in).
+    let _ = conn.query_drop("GRANT SPRIG_FAN_IN ON *.* TO app").await;
+    let (ok, n, last) = xt_attempt(
+        &mut conn,
+        &[format!(
+            "INSERT INTO {DB}.ev FOR ALL TENANTS (key, value) VALUES ('b', 'broadcast')"
+        )],
+    )
+    .await;
+    println!("XT broadcast: ok {ok} after {n} attempts {last}");
+    if ok {
+        let t = std::time::Instant::now();
+        let q = format!(
+            "SELECT tenant, COUNT(*) FROM {DB}.ev FAN IN WHERE CAST(value AS CHAR) = 'broadcast' GROUP BY tenant"
+        );
+        let mut got = 0;
+        while t.elapsed() < std::time::Duration::from_secs(30) {
+            let rows: Vec<(String, u64)> = conn.query(q.as_str()).await.unwrap_or_default();
+            got = rows.len();
+            if got >= members.len() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        println!(
+            "XT broadcast delivered to {got} of {} members in {:?}",
+            members.len(),
+            t.elapsed()
+        );
+        if got < members.len() {
+            bad.push(format!(
+                "broadcast reached {got} of {} members",
+                members.len()
+            ));
+        }
+    } else {
+        bad.push(format!("broadcast: {last}"));
+    }
+    // Every committed write once, none rolled back (after the outbox's
+    // forwards, which the broadcast's wait covered).
+    let fanned: Vec<(String, String, u64)> = conn
+        .query(format!(
+            "SELECT tenant, CAST(value AS CHAR), COUNT(*) FROM {DB}.ev FAN IN \
+             GROUP BY tenant, CAST(value AS CHAR)"
+        ))
+        .await
+        .unwrap_or_default();
+    let own: Vec<(String, u64)> = conn
+        .query(format!(
+            "SELECT CAST(value AS CHAR), COUNT(*) FROM {DB}.own GROUP BY CAST(value AS CHAR)"
+        ))
+        .await
+        .unwrap_or_default();
+    for (t, v, n) in &fanned {
+        if v == "rolledback" || (v != "broadcast" && *n != 1) {
+            bad.push(format!("{t}: '{v}' read {n} times"));
+        }
+    }
+    for (v, n) in &own {
+        let want = if v == "v" { 24 } else { 1 };
+        if v == "rolledback" || *n != want {
+            bad.push(format!("own stream: '{v}' read {n} times (want {want})"));
+        }
+    }
+    println!(
+        "XT read back: {} (member, value) pairs by fan-in, {} distinct values in the own stream",
+        fanned.len(),
+        own.len()
+    );
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.own IMMEDIATE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP EXCHANGE {DB}.jobs IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP QUEUE {DB}.inbox IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    println!("XT retried after a 39110: {} {retried:?}", retried.len());
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// SQL publishes into partitions whose groups other gateways lead keep
+/// order and land once through a `kill -9` of one of them (SE981, SE982):
+/// a keyed loop from gw1, outside and inside transactions, over 6
+/// partitions; gw2 is killed a third of the way and started again at two
+/// thirds. Every acknowledged record is read back exactly once, in its
+/// key's order; a statement that failed is there at most once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs a 3-gateway stack this test may kill -9 (tools/live/stack.sh up 3); tools/live/README.md"]
+async fn routed_stream_publishes_keep_order_and_land_once_through_a_kill() {
+    const DB: &str = "nonly_ord";
+    const N: u32 = 300;
+    let mut conn = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ord IMMEDIATE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut conn, &format!("CREATE STREAM {DB}.ord PARTITIONS 6")).await;
+    let mut acked: Vec<(String, u32)> = Vec::new();
+    let mut failed: Vec<(String, u32, String)> = Vec::new();
+    for i in 0..N {
+        if i == N / 3 {
+            stack(&["kill", "gw2"]).unwrap();
+        }
+        if i == 2 * N / 3 {
+            stack(&["start", "gw2"]).unwrap();
+        }
+        let key = format!("k{}", i % 6);
+        let ins = format!("INSERT INTO {DB}.ord (key, value) VALUES ('{key}', '{i}')");
+        let r = if i % 3 == 2 {
+            async {
+                conn.query_drop("BEGIN").await?;
+                conn.query_drop(&ins).await?;
+                conn.query_drop("COMMIT").await
+            }
+            .await
+        } else {
+            conn.query_drop(&ins).await
+        };
+        match r {
+            Ok(()) => acked.push((key, i)),
+            Err(e) => {
+                failed.push((key, i, e.to_string()));
+                if conn.query_drop("ROLLBACK").await.is_err() {
+                    // The session was handed to the killed gateway.
+                    conn = reconnect(30).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+    // The outbox's rows go within seconds.
+    let want: std::collections::HashSet<u32> = acked.iter().map(|a| a.1).collect();
+    let t = std::time::Instant::now();
+    let mut rows: Vec<(String, String, u64, u64)> = Vec::new();
+    while t.elapsed() < std::time::Duration::from_secs(30) {
+        rows = conn
+            .query(format!(
+                "SELECT CAST(key AS CHAR), CAST(value AS CHAR), partition_no, offset_no \
+                 FROM {DB}.ord ORDER BY partition_no, offset_no"
+            ))
+            .await
+            .unwrap_or_default();
+        let have: std::collections::HashSet<u32> =
+            rows.iter().filter_map(|r| r.1.parse().ok()).collect();
+        if want.is_subset(&have) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let mut problems = Vec::new();
+    let mut seen: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut last: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for (k, v, p, o) in &rows {
+        let Ok(v) = v.parse::<u32>() else { continue };
+        *seen.entry(v).or_default() += 1;
+        if let Some(prev) = last.insert(k.clone(), v)
+            && prev > v
+        {
+            problems.push(format!("{k}: {v} after {prev} (partition {p} offset {o})"));
+        }
+    }
+    for (k, i) in &acked {
+        match seen.get(i).copied().unwrap_or(0) {
+            1 => {}
+            n => problems.push(format!("acknowledged {k}={i} read {n} times")),
+        }
+    }
+    for (k, i, _) in &failed {
+        if seen.get(i).copied().unwrap_or(0) > 1 {
+            problems.push(format!("failed {k}={i} read more than once"));
+        }
+    }
+    println!(
+        "ORD acknowledged {} failed {} read {} rows; failures: {:?}",
+        acked.len(),
+        failed.len(),
+        rows.len(),
+        failed
+            .iter()
+            .map(|f| f.2.chars().take(120).collect::<String>())
+            .collect::<Vec<_>>()
+    );
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ord IMMEDIATE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(
+        failed.len() < (N / 10) as usize,
+        "{} of {N} publishes failed",
+        failed.len()
+    );
+}
+
+/// Logs in to gateway `n` (`SPRIG_LIVE_GW<n>_MYSQL`), for up to `secs`.
+async fn connect_gw(n: u32, secs: u64) -> Conn {
+    let t = std::time::Instant::now();
+    loop {
+        let addr = var(&format!("SPRIG_LIVE_GW{n}_MYSQL"));
+        let (host, port) = addr.rsplit_once(':').unwrap();
+        let o = OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port.parse().unwrap())
+            .user(Some(user()))
+            .pass(Some(password()))
+            .ssl_opts(Some(
+                SslOpts::default().with_danger_accept_invalid_certs(true),
+            ))
+            .prefer_socket(false);
+        match Conn::new(o).await {
+            Ok(c) => return c,
+            Err(_) if t.elapsed().as_secs() < secs => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("no login at gw{n} after {secs} s: {e}"),
+        }
+    }
+}
+
+/// The gateway (1..=3) whose node leads unit `unit` now, as the gateways
+/// report it.
+async fn gateway_leading(unit: u64) -> Option<u32> {
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(20) {
+        let mut nodes = Vec::new();
+        let mut leader = None;
+        for n in 1..=3 {
+            let (node, units) = units_of(n).await;
+            nodes.push((n, node));
+            if leader.is_none() {
+                leader = units.get(&unit).copied().flatten();
+            }
+        }
+        if let Some(l) = leader
+            && let Some((n, _)) = nodes.iter().find(|(_, node)| *node == Some(l))
+        {
+            return Some(*n);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    None
+}
+
+/// Each (member, value) of `db.ev` read by fan-in, with its count.
+async fn fan_in_counts(c: &mut Conn, db: &str) -> Result<Vec<(String, String, u64)>, String> {
+    c.query(format!(
+        "SELECT tenant, CAST(value AS CHAR), COUNT(*) FROM {db}.ev FAN IN \
+         GROUP BY tenant, CAST(value AS CHAR)"
+    ))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// A broadcast's fan-out survives a `kill -9` of the gateway running it
+/// (SE983): broadcasts from a session, and the gateway leading the
+/// declarer's unit (where the fan-out runs) is killed a third of the way
+/// and started again at the end. Every acknowledged broadcast reaches
+/// every member exactly once (read back by fan-in); a broadcast whose
+/// statement failed reaches a member at most once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs a 3-gateway stack this test may kill -9 (tools/live/stack.sh up 3); tools/live/README.md"]
+async fn broadcast_fan_out_survives_a_kill_of_its_gateway() {
+    const DB: &str = "nonly_bk";
+    const N: u32 = 45;
+    let parent = var("SPRIG_LIVE_TENANT");
+    let members: Vec<String> = (0..6).map(|i| format!("{parent}x{i}")).collect();
+    for m in &members {
+        let _ = sprigctl(&["tenant", "create", m, "--under", &parent, "--yes"]);
+    }
+    let mut conn = connect_gw(1, 30).await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut conn,
+        &format!("CREATE STREAM {DB}.ev FOR EACH TENANT PARTITIONS 3"),
+    )
+    .await;
+    let _ = conn.query_drop("GRANT SPRIG_FAN_IN ON *.* TO app").await;
+    // The members' instances first (a broadcast makes them), so the kill
+    // falls in the fan-out, not in instance creation.
+    must_retrying(
+        &mut conn,
+        &format!("INSERT INTO {DB}.ev FOR ALL TENANTS (key, value) VALUES ('w', 'warm')"),
+        39110,
+    )
+    .await;
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(30) {
+        let rows = fan_in_counts(&mut conn, DB).await.unwrap_or_default();
+        if rows.iter().filter(|r| r.1 == "warm").count() >= members.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let fan = gateway_leading(tenant_id(&parent))
+        .await
+        .expect("no gateway leads the parent's unit");
+    println!("BK the fan-out runs on gw{fan}");
+    let mut acked: Vec<u32> = Vec::new();
+    let mut failed: Vec<(u32, String)> = Vec::new();
+    let mut at = 1u32;
+    for i in 0..N {
+        if i == N / 3 {
+            stack(&["kill", &format!("gw{fan}")]).unwrap();
+            println!("BK killed gw{fan} after {i} broadcasts");
+        }
+        let q = format!("INSERT INTO {DB}.ev FOR ALL TENANTS (key, value) VALUES ('b{i}', 'b{i}')");
+        match conn.query_drop(&q).await {
+            Ok(()) => acked.push(i),
+            Err(e) => {
+                failed.push((i, e.to_string()));
+                if conn.query_drop("SELECT 1").await.is_err() {
+                    // The session's gateway (or the one it was handed to)
+                    // was killed: another one.
+                    at = (1..=3).find(|n| *n != fan).unwrap_or(1);
+                    conn = connect_gw(at, 30).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+    let killed_at = std::time::Instant::now();
+    stack(&["start", &format!("gw{fan}")]).unwrap();
+    // Every acknowledged broadcast in every member, within seconds.
+    let t = std::time::Instant::now();
+    let mut rows: Vec<(String, String, u64)> = Vec::new();
+    let full = |rows: &[(String, String, u64)]| {
+        acked
+            .iter()
+            .all(|i| rows.iter().filter(|r| r.1 == format!("b{i}")).count() >= members.len())
+    };
+    while t.elapsed() < std::time::Duration::from_secs(60) {
+        match fan_in_counts(&mut conn, DB).await {
+            Ok(r) => rows = r,
+            Err(_) => conn = connect_gw(at, 30).await,
+        }
+        if full(&rows) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let took = killed_at.elapsed();
+    let mut problems = Vec::new();
+    for i in &acked {
+        let v = format!("b{i}");
+        let per: Vec<&(String, String, u64)> = rows.iter().filter(|r| r.1 == v).collect();
+        if per.len() < members.len() {
+            problems.push(format!(
+                "acknowledged {v} reached {} of {} members",
+                per.len(),
+                members.len()
+            ));
+        }
+        for r in per {
+            if r.2 != 1 {
+                problems.push(format!("acknowledged {v} read {} times in {}", r.2, r.0));
+            }
+        }
+    }
+    for (i, _) in &failed {
+        let v = format!("b{i}");
+        for r in rows.iter().filter(|r| r.1 == v) {
+            if r.2 > 1 {
+                problems.push(format!("failed {v} read {} times in {}", r.2, r.0));
+            }
+        }
+    }
+    println!(
+        "BK acknowledged {} failed {}; every acknowledged one in all {} members: {} ({:?} after the restart began); failures: {:?}",
+        acked.len(),
+        failed.len(),
+        members.len(),
+        full(&rows),
+        took,
+        failed
+            .iter()
+            .map(|f| f.1.chars().take(120).collect::<String>())
+            .collect::<Vec<_>>()
+    );
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(
+        failed.len() < (N / 5) as usize,
+        "{} of {N} broadcasts failed",
+        failed.len()
+    );
+}
+
+/// A Kafka connection to `addr` logged in as the live user (SCRAM-SHA-256,
+/// else PLAIN).
+async fn kafka_conn(addr: &str) -> sprig_proto_kafka::client::Client<tokio::net::TcpStream> {
+    use sprig_proto_kafka::client::Client;
+    let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut c = Client::new(s, "se939");
+    if c.sasl_scram(
+        sprig_proto_kafka::sasl::ScramMechanism::Sha256,
+        &user(),
+        &password(),
+    )
+    .await
+    .is_ok()
+    {
+        return c;
+    }
+    let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut c = Client::new(s, "se939");
+    c.sasl_plain(&user(), &password()).await.unwrap();
+    c
+}
+
+/// Kafka produces and SQL inserts into the same partition, at once
+/// (SE981): the partition's group is led by another gateway than the SQL
+/// session's, so each SQL batch goes through `StreamPeer.Append` to the
+/// gateway the Kafka producer writes to. An idempotent producer with
+/// `acks = -1` gets every batch acknowledged on the first try with
+/// increasing offsets (no change for Kafka), and the partition holds each
+/// producer's records once, each in its own order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs a 3-gateway stack (tools/live/stack.sh up 3) with Kafka listeners; tools/live/README.md"]
+async fn kafka_and_sql_publishes_interleave_on_one_partition() {
+    use sprig_proto_kafka::messages::*;
+    use sprig_proto_kafka::records::{Record, RecordBatch};
+    const DB: &str = "nonly_kx";
+    const N: i32 = 200;
+    let topic = format!("{DB}.kx");
+    let mut conn = connect_gw(1, 30).await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {topic} IMMEDIATE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 6")).await;
+    // Metadata: each partition's leader, and gw1's broker id.
+    // The SQL session runs where the tenant's unit is led (a session is
+    // handed there): pick a partition whose group another gateway leads.
+    let home = gateway_leading(tenant_id(&var("SPRIG_LIVE_TENANT")))
+        .await
+        .expect("no gateway leads the tenant's unit");
+    let home_kafka = var(&format!("SPRIG_LIVE_GW{home}_KAFKA"));
+    let req = MetadataRequest {
+        topics: Some(vec![metadata_request::MetadataRequestTopic {
+            name: Some(topic.clone()),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    let (part, leader_addr, me) = {
+        let t = std::time::Instant::now();
+        let mut first = true;
+        loop {
+            // Every gateway's answer (the first time: printed).
+            let mut answers = Vec::new();
+            for n in 1..=3u32 {
+                let addr = var(&format!("SPRIG_LIVE_GW{n}_KAFKA"));
+                let mut c = kafka_conn(&addr).await;
+                let m: MetadataResponse = c.call(12, &req).await.unwrap();
+                answers.push((addr, m));
+            }
+            if first {
+                for (a, m) in &answers {
+                    println!(
+                        "KX Metadata at {a}: {:?}",
+                        m.topics
+                            .iter()
+                            .map(|t| (t.error_code, t.partitions.len()))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                first = false;
+            }
+            let found = answers.iter().find_map(|(_, m)| {
+                let brokers: std::collections::HashMap<i32, String> = m
+                    .brokers
+                    .iter()
+                    .map(|b| (b.node_id, format!("{}:{}", b.host, b.port)))
+                    .collect();
+                let home_port = home_kafka.rsplit_once(':').unwrap().1;
+                let me = brokers
+                    .iter()
+                    .find(|(_, a)| a.ends_with(&format!(":{home_port}")))
+                    .map(|(n, _)| *n)?;
+                let p = m
+                    .topics
+                    .iter()
+                    .flat_map(|t| t.partitions.iter())
+                    .find(|p| p.error_code == 0 && p.leader_id >= 0 && p.leader_id != me)?;
+                Some((p.partition_index, brokers.get(&p.leader_id)?.clone(), me))
+            });
+            if let Some(f) = found {
+                break f;
+            }
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(30),
+                "no partition led away from gw{home}: {:?}",
+                answers
+                    .iter()
+                    .map(|(a, m)| (a.clone(), m.topics.clone()))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+    println!(
+        "KX partition {part} led at {leader_addr}; the SQL session runs on gw{home} (broker {me})"
+    );
+    let mut prod = kafka_conn(&leader_addr).await;
+    let ip: InitProducerIdResponse = prod
+        .call(
+            4,
+            &InitProducerIdRequest {
+                transactional_id: None,
+                transaction_timeout_ms: -1,
+                producer_id: -1,
+                producer_epoch: -1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ip.error_code, 0, "InitProducerId");
+    let (pid, epoch) = (ip.producer_id, ip.producer_epoch);
+    let topic2 = topic.clone();
+    let kafka = tokio::spawn(async move {
+        let mut offsets = Vec::new();
+        let mut errors = Vec::new();
+        let mut retried = 0u32;
+        for i in 0..N {
+            let batch = RecordBatch {
+                last_offset_delta: 0,
+                producer_id: pid,
+                producer_epoch: epoch,
+                base_sequence: i,
+                records: vec![Record {
+                    offset_delta: 0,
+                    value: Some(format!("k{i}").into_bytes()),
+                    ..Record::default()
+                }],
+                ..RecordBatch::default()
+            }
+            .to_bytes()
+            .unwrap();
+            let req = ProduceRequest {
+                acks: -1,
+                timeout_ms: 10_000,
+                topic_data: vec![produce_request::TopicProduceData {
+                    name: topic2.clone(),
+                    partition_data: vec![produce_request::PartitionProduceData {
+                        index: part,
+                        records: Some(batch),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            // A retriable answer (the partition's leadership still moving
+            // just after a gateway's restart: NOT_LEADER_OR_FOLLOWER,
+            // LEADER_NOT_AVAILABLE) is retried with the same sequence, as
+            // a Kafka producer does, for up to 10 s.
+            let t = std::time::Instant::now();
+            loop {
+                let r: ProduceResponse = prod.call(9, &req).await.unwrap();
+                let p = &r.responses[0].partition_responses[0];
+                if p.error_code == 0 {
+                    offsets.push(p.base_offset);
+                } else if [5, 6].contains(&p.error_code)
+                    && t.elapsed() < std::time::Duration::from_secs(10)
+                {
+                    retried += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                } else {
+                    errors.push((i, p.error_code));
+                }
+                break;
+            }
+        }
+        (offsets, errors, retried)
+    });
+    let mut sql_failed = Vec::new();
+    for j in 0..N {
+        let q =
+            format!("INSERT INTO {topic} (partition_no, key, value) VALUES ({part}, 's', 's{j}')");
+        if let Err(e) = conn.query_drop(&q).await {
+            sql_failed.push((j, e.to_string()));
+        }
+    }
+    let (offsets, kafka_errors, kafka_retried) = kafka.await.unwrap();
+    // The partition, read back through SQL.
+    let rows: Vec<(String, u64)> = conn
+        .query(format!(
+            "SELECT CAST(value AS CHAR), offset_no FROM {topic} WHERE partition_no = {part} \
+             ORDER BY offset_no"
+        ))
+        .await
+        .unwrap();
+    let mut problems = Vec::new();
+    let (mut last_k, mut last_s) = (-1i64, -1i64);
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut kafka_at: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    for (v, o) in &rows {
+        *seen.entry(v.clone()).or_default() += 1;
+        kafka_at.insert(i64::try_from(*o).unwrap(), v.clone());
+        let (tag, n) = v.split_at(1);
+        let Ok(n) = n.parse::<i64>() else { continue };
+        let last = if tag == "k" { &mut last_k } else { &mut last_s };
+        if n <= *last {
+            problems.push(format!("{v} at offset {o} after {tag}{last}"));
+        }
+        *last = n;
+    }
+    for i in 0..N {
+        for tag in ["k", "s"] {
+            let v = format!("{tag}{i}");
+            if seen.get(&v).copied().unwrap_or(0) != 1 {
+                problems.push(format!(
+                    "{v} read {} times",
+                    seen.get(&v).copied().unwrap_or(0)
+                ));
+            }
+        }
+    }
+    // Each Kafka acknowledgement names its record's offset, increasing.
+    for (i, o) in offsets.iter().enumerate() {
+        if kafka_at.get(o).map(String::as_str) != Some(&format!("k{i}")) {
+            problems.push(format!(
+                "k{i} acknowledged at offset {o}, which holds {:?}",
+                kafka_at.get(o)
+            ));
+        }
+    }
+    if offsets.windows(2).any(|w| w[1] <= w[0]) {
+        problems.push("Kafka acknowledgements' offsets don't increase".to_owned());
+    }
+    let interleaved = rows
+        .windows(2)
+        .filter(|w| w[0].0.as_bytes()[0] != w[1].0.as_bytes()[0])
+        .count();
+    println!(
+        "KX {} rows, Kafka acks {} errors {kafka_errors:?} (retried answers {kafka_retried}), SQL failed {sql_failed:?}, producer switches {interleaved}",
+        rows.len(),
+        offsets.len()
+    );
+    let _ = conn
+        .query_drop(format!("DROP STREAM {topic} IMMEDIATE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert!(
+        kafka_errors.is_empty(),
+        "Kafka produce errors: {kafka_errors:?}"
+    );
+    assert!(sql_failed.is_empty(), "SQL inserts failed: {sql_failed:?}");
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// A Kafka login at `addr`, retried for up to `secs` (a gateway starting).
+async fn kafka_conn_within(
+    addr: &str,
+    secs: u64,
+) -> sprig_proto_kafka::client::Client<tokio::net::TcpStream> {
+    let t = std::time::Instant::now();
+    loop {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return kafka_conn(addr).await;
+        }
+        assert!(
+            t.elapsed().as_secs() < secs,
+            "no Kafka listener at {addr} after {secs} s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// Kafka Metadata (v12) for `topics` at `c`.
+async fn kafka_metadata(
+    c: &mut sprig_proto_kafka::client::Client<tokio::net::TcpStream>,
+    topics: &[&str],
+) -> sprig_proto_kafka::messages::MetadataResponse {
+    use sprig_proto_kafka::messages::{MetadataRequest, metadata_request};
+    let req = MetadataRequest {
+        topics: Some(
+            topics
+                .iter()
+                .map(|t| metadata_request::MetadataRequestTopic {
+                    name: Some((*t).to_owned()),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    c.call(12, &req).await.unwrap()
+}
+
+/// Whether `m` lists `topic` with `parts` partitions, each with a leader.
+fn kafka_listed(
+    m: &sprig_proto_kafka::messages::MetadataResponse,
+    topic: &str,
+    parts: usize,
+) -> bool {
+    m.topics.iter().any(|t| {
+        t.name.as_deref() == Some(topic)
+            && t.error_code == 0
+            && t.partitions.len() == parts
+            && t.partitions
+                .iter()
+                .all(|p| p.error_code == 0 && p.leader_id >= 0)
+    })
+}
+
+/// How long after now each gateway (1..=3) takes to list `topic` with
+/// `parts` partitions in Kafka Metadata, polled every 25 ms by each
+/// gateway's own connection; `None`: not within `limit`. Also the last
+/// answer of a gateway that never listed it.
+async fn kafka_seen_everywhere(
+    topic: &str,
+    parts: usize,
+    limit: std::time::Duration,
+) -> Vec<(u32, Option<std::time::Duration>, String)> {
+    kafka_seen_at(&[1, 2, 3], topic, parts, limit).await
+}
+
+/// [`kafka_seen_everywhere`] on gateways `gws` only.
+async fn kafka_seen_at(
+    gws: &[u32],
+    topic: &str,
+    parts: usize,
+    limit: std::time::Duration,
+) -> Vec<(u32, Option<std::time::Duration>, String)> {
+    let started = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for &n in gws {
+        let topic = topic.to_owned();
+        tasks.push(tokio::spawn(async move {
+            let addr = var(&format!("SPRIG_LIVE_GW{n}_KAFKA"));
+            let mut c = kafka_conn_within(&addr, 30).await;
+            loop {
+                let m = kafka_metadata(&mut c, &[&topic]).await;
+                if kafka_listed(&m, &topic, parts) {
+                    return (n, Some(started.elapsed()), String::new());
+                }
+                if started.elapsed() > limit {
+                    let last = m
+                        .topics
+                        .iter()
+                        .map(|t| {
+                            format!("error {} partitions {}", t.error_code, t.partitions.len())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return (n, None, last);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }));
+    }
+    let mut out = Vec::new();
+    for t in tasks {
+        out.push(t.await.unwrap());
+    }
+    out
+}
+
+/// Brokers of `m` by id: `host:port`.
+fn kafka_brokers(
+    m: &sprig_proto_kafka::messages::MetadataResponse,
+) -> std::collections::HashMap<i32, String> {
+    m.brokers
+        .iter()
+        .map(|b| (b.node_id, format!("{}:{}", b.host, b.port)))
+        .collect()
+}
+
+/// Each partition's leader address for `topic`, as a client bootstrapped at
+/// gateway `n` learns it.
+async fn kafka_leaders(n: u32, topic: &str) -> std::collections::BTreeMap<i32, String> {
+    let addr = var(&format!("SPRIG_LIVE_GW{n}_KAFKA"));
+    let mut c = kafka_conn(&addr).await;
+    let m = kafka_metadata(&mut c, &[topic]).await;
+    let brokers = kafka_brokers(&m);
+    m.topics
+        .iter()
+        .flat_map(|t| t.partitions.iter())
+        .filter_map(|p| Some((p.partition_index, brokers.get(&p.leader_id)?.clone())))
+        .collect()
+}
+
+/// A stream made by SQL is in Kafka Metadata on every gateway within about
+/// a second, not only on the gateway leading the tenant's unit (SE985):
+/// before, when the tenant read a `FOR EACH TENANT` stream by fan-in, a
+/// gateway that didn't lead the unit failed its whole topic listing (a
+/// fan-in topic's id is given on first listing, a write it can't make) and
+/// answered `UNKNOWN_TOPIC_OR_PARTITION` for every topic until the leader
+/// listed them, 30 s and more when nobody asked there. Also after a
+/// `kill -9` and restart of a gateway that doesn't lead the unit, and of the
+/// one that does. Then a producer bootstrapped at gw2 and a consumer
+/// bootstrapped at gw3 write and read it, and `CreateTopics` answers 17
+/// `INVALID_TOPIC_EXCEPTION` for a name without its database (SE987) while
+/// `<database>.<stream>` names are made and listed everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs a 3-gateway stack (tools/live/stack.sh up 3) with Kafka listeners, SPRIG_LIVE_STATE and a stack this test may kill -9; tools/live/README.md"]
+async fn kafka_metadata_finds_sql_streams_on_every_gateway() {
+    use sprig_proto_kafka::messages::*;
+    use sprig_proto_kafka::records::{Record, RecordBatch};
+    const DB: &str = "nonly_kmd";
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+    const FAST: std::time::Duration = std::time::Duration::from_millis(1500);
+    let mut conn = connect_gw(1, 30).await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    let home = gateway_leading(tenant_id(&var("SPRIG_LIVE_TENANT")))
+        .await
+        .expect("no gateway leads the tenant's unit");
+    println!("KM the tenant's unit is led at gw{home}");
+    let mut problems = Vec::new();
+    let check = |problems: &mut Vec<String>,
+                 what: &str,
+                 seen: &[(u32, Option<std::time::Duration>, String)]| {
+        println!("KM {what}: {seen:?}");
+        for (n, d, last) in seen {
+            match d {
+                Some(d) if *d <= FAST => {}
+                Some(d) => problems.push(format!("{what}: gw{n} listed it after {d:?}")),
+                None => problems.push(format!("{what}: gw{n} never listed it: {last}")),
+            }
+        }
+    };
+    // 0. The tenant reads a FOR EACH TENANT stream's members by fan-in
+    // (SPRIG_FAN_IN), so its listing has fan-in topics whose ids are given
+    // on first listing. Asked only at the gateways that don't lead the unit
+    // (nobody lists at the leader), a new SQL stream must still show up.
+    let parent = var("SPRIG_LIVE_TENANT");
+    let members: Vec<String> = (0..2).map(|i| format!("{parent}k{i}")).collect();
+    for m in &members {
+        let _ = sprigctl(&["tenant", "create", m, "--under", &parent, "--yes"]);
+    }
+    must(
+        &mut conn,
+        &format!("CREATE STREAM {DB}.ev FOR EACH TENANT PARTITIONS 2"),
+    )
+    .await;
+    let _ = conn.query_drop("GRANT SPRIG_FAN_IN ON *.* TO app").await;
+    must_retrying(
+        &mut conn,
+        &format!("INSERT INTO {DB}.ev FOR ALL TENANTS (key, value) VALUES ('w', 'warm')"),
+        39110,
+    )
+    .await;
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(30) {
+        let rows = fan_in_counts(&mut conn, DB).await.unwrap_or_default();
+        if rows.iter().filter(|r| r.1 == "warm").count() >= members.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let followers: Vec<u32> = (1..=3).filter(|n| *n != home).collect();
+    let topic = format!("{DB}.f0");
+    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+    let seen = kafka_seen_at(&followers, &topic, 3, LIMIT).await;
+    check(
+        &mut problems,
+        &format!("{topic} asked only at the followers (fan-in topics in the tenant)"),
+        &seen,
+    );
+    // This test's members' fan-in topics: once the leader has listed them
+    // (their ids given there), on every gateway.
+    let mine: Vec<String> = members.iter().map(|m| format!("__t.{m}.{DB}.ev")).collect();
+    let fan_in_names = |m: &MetadataResponse| {
+        m.topics
+            .iter()
+            .filter_map(|t| t.name.clone())
+            .filter(|n| mine.contains(n))
+            .count()
+    };
+    let all_topics = MetadataRequest {
+        topics: None,
+        ..Default::default()
+    };
+    let mut order = vec![home];
+    order.extend(followers.iter().copied());
+    for n in order {
+        let mut c = kafka_conn(&var(&format!("SPRIG_LIVE_GW{n}_KAFKA"))).await;
+        let t = std::time::Instant::now();
+        let limit = if n == home { LIMIT } else { FAST };
+        loop {
+            let m: MetadataResponse = c.call(12, &all_topics).await.unwrap();
+            let k = fan_in_names(&m);
+            if k == mine.len() {
+                println!(
+                    "KM gw{n} lists this test's {k} fan-in topics after {:?}",
+                    t.elapsed()
+                );
+                break;
+            }
+            if t.elapsed() > limit {
+                problems.push(format!(
+                    "gw{n} lists {k} of this test's {} fan-in topics",
+                    mine.len()
+                ));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    // 1. Streams made by SQL through gw1 (the session runs where the unit
+    // is led), looked for on every gateway at once.
+    for i in 0..5 {
+        let topic = format!("{DB}.s{i}");
+        must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+        let seen = kafka_seen_everywhere(&topic, 3, LIMIT).await;
+        check(&mut problems, &topic, &seen);
+    }
+    // 2. kill -9 and restart a gateway that doesn't lead the unit; once it
+    // lists an older stream again, new streams show up there as fast.
+    let victim = if home == 2 { 3 } else { 2 };
+    let vname = format!("gw{victim}");
+    stack(&["kill", &vname]).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    stack(&["start", &vname]).unwrap();
+    let restarted = std::time::Instant::now();
+    {
+        let addr = var(&format!("SPRIG_LIVE_GW{victim}_KAFKA"));
+        let mut c = kafka_conn_within(&addr, 60).await;
+        loop {
+            let m = kafka_metadata(&mut c, &[&format!("{DB}.s0")]).await;
+            if kafka_listed(&m, &format!("{DB}.s0"), 3) {
+                break;
+            }
+            assert!(
+                restarted.elapsed() < std::time::Duration::from_secs(60),
+                "{vname} never listed {DB}.s0 after its restart: {:?}",
+                m.topics
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    println!(
+        "KM {vname} restarted; it lists {DB}.s0 again {:?} after the start",
+        restarted.elapsed()
+    );
+    let mut conn = connect_gw(1, 60).await;
+    for i in 5..8 {
+        let topic = format!("{DB}.s{i}");
+        must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+        let seen = kafka_seen_everywhere(&topic, 3, LIMIT).await;
+        check(
+            &mut problems,
+            &format!("{topic} after {vname}'s restart"),
+            &seen,
+        );
+    }
+    // 2b. kill -9 and restart the gateway leading the unit (as a broadcast
+    // kill test does): the unit's leadership moves, the old leader comes back
+    // as a follower, and new streams still show up on every gateway.
+    let old_home = gateway_leading(tenant_id(&var("SPRIG_LIVE_TENANT")))
+        .await
+        .expect("no gateway leads the tenant's unit");
+    let hname = format!("gw{old_home}");
+    stack(&["kill", &hname]).unwrap();
+    let other = if old_home == 1 { 2 } else { 1 };
+    let mut conn = connect_gw(other, 60).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    stack(&["start", &hname]).unwrap();
+    let restarted = std::time::Instant::now();
+    {
+        let addr = var(&format!("SPRIG_LIVE_GW{old_home}_KAFKA"));
+        let mut c = kafka_conn_within(&addr, 60).await;
+        loop {
+            let m = kafka_metadata(&mut c, &[&format!("{DB}.s0")]).await;
+            if kafka_listed(&m, &format!("{DB}.s0"), 3) {
+                break;
+            }
+            assert!(
+                restarted.elapsed() < std::time::Duration::from_secs(60),
+                "{hname} never listed {DB}.s0 after its restart: {:?}",
+                m.topics
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    let new_home = gateway_leading(tenant_id(&var("SPRIG_LIVE_TENANT"))).await;
+    println!(
+        "KM {hname} (the unit's leader) killed and restarted; it lists {DB}.s0 again {:?} after the start; the unit is now led at {new_home:?}",
+        restarted.elapsed()
+    );
+    for i in 8..12 {
+        let topic = format!("{DB}.s{i}");
+        let mut made = false;
+        for _ in 0..40 {
+            match conn
+                .query_drop(format!("CREATE STREAM {topic} PARTITIONS 3"))
+                .await
+            {
+                Ok(()) => {
+                    made = true;
+                    break;
+                }
+                Err(e) => {
+                    println!("KM CREATE STREAM {topic}: {e} (retried)");
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+        assert!(made, "CREATE STREAM {topic} never succeeded");
+        let seen = kafka_seen_everywhere(&topic, 3, LIMIT).await;
+        check(
+            &mut problems,
+            &format!("{topic} after {hname}'s (the leader's) restart"),
+            &seen,
+        );
+    }
+    // 3. A producer bootstrapped at gw2 and a consumer bootstrapped at gw3,
+    // on a stream they haven't seen before.
+    let topic = format!("{DB}.pc");
+    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+    let made = std::time::Instant::now();
+    let mut produced = 0usize;
+    let mut produce_errors = Vec::new();
+    let mut first_ack = None;
+    for p in 0..3i32 {
+        for i in 0..10 {
+            let value = format!("p{p}v{i}");
+            let mut done = false;
+            while made.elapsed() < LIMIT {
+                let leaders = kafka_leaders(2, &topic).await;
+                let Some(addr) = leaders.get(&p) else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
+                let mut c = kafka_conn(addr).await;
+                let batch = RecordBatch {
+                    last_offset_delta: 0,
+                    records: vec![Record {
+                        offset_delta: 0,
+                        value: Some(value.clone().into_bytes()),
+                        ..Record::default()
+                    }],
+                    ..RecordBatch::default()
+                }
+                .to_bytes()
+                .unwrap();
+                let req = ProduceRequest {
+                    acks: -1,
+                    timeout_ms: 10_000,
+                    topic_data: vec![produce_request::TopicProduceData {
+                        name: topic.clone(),
+                        partition_data: vec![produce_request::PartitionProduceData {
+                            index: p,
+                            records: Some(batch),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let r: ProduceResponse = c.call(9, &req).await.unwrap();
+                let code = r.responses[0].partition_responses[0].error_code;
+                if code == 0 {
+                    first_ack.get_or_insert(made.elapsed());
+                    produced += 1;
+                    done = true;
+                    break;
+                }
+                produce_errors.push((p, i, code));
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(done, "{value} never acknowledged: {produce_errors:?}");
+        }
+    }
+    let mut consumed: Vec<String> = Vec::new();
+    for (p, addr) in kafka_leaders(3, &topic).await {
+        let mut c = kafka_conn(&addr).await;
+        let r: FetchResponse = c
+            .call(
+                11,
+                &FetchRequest {
+                    replica_id: -1,
+                    max_wait_ms: 0,
+                    min_bytes: 1,
+                    max_bytes: 1 << 20,
+                    isolation_level: 1,
+                    session_epoch: -1,
+                    topics: vec![fetch_request::FetchTopic {
+                        topic: topic.clone(),
+                        partitions: vec![fetch_request::FetchPartition {
+                            partition: p,
+                            current_leader_epoch: -1,
+                            fetch_offset: 0,
+                            partition_max_bytes: 1 << 20,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fp = &r.responses[0].partitions[0];
+        assert_eq!(fp.error_code, 0, "fetch {topic}/{p} at {addr}");
+        for b in
+            RecordBatch::decode_all(fp.records.as_deref().unwrap_or(&[]), 1 << 26, true).unwrap()
+        {
+            for rec in b.records {
+                consumed.push(String::from_utf8(rec.value.unwrap_or_default()).unwrap());
+            }
+        }
+    }
+    consumed.sort();
+    let mut want: Vec<String> = (0..3)
+        .flat_map(|p| (0..10).map(move |i| format!("p{p}v{i}")))
+        .collect();
+    want.sort();
+    println!(
+        "KM {topic}: produced {produced} through gw2's metadata (first ack {first_ack:?} after CREATE STREAM, retried errors {produce_errors:?}), consumed {} through gw3's",
+        consumed.len()
+    );
+    if consumed != want {
+        problems.push(format!("{topic}: consumed {consumed:?}"));
+    }
+    if first_ack.is_none_or(|d| d > FAST) {
+        problems.push(format!(
+            "{topic}: first produce acknowledged after {first_ack:?}"
+        ));
+    }
+    // 4. CreateTopics at the controller gw2's Metadata names: a bare name
+    // answers 17 naming the rule, a `<database>.<stream>` name is made.
+    let made_name = format!("{DB}.k1");
+    let ctl = {
+        let mut c = kafka_conn(&var("SPRIG_LIVE_GW2_KAFKA")).await;
+        let m = kafka_metadata(&mut c, &[]).await;
+        kafka_brokers(&m)[&m.controller_id].clone()
+    };
+    let mut c = kafka_conn(&ctl).await;
+    let r: CreateTopicsResponse = c
+        .call(
+            7,
+            &CreateTopicsRequest {
+                topics: ["kmd_bare", made_name.as_str()]
+                    .iter()
+                    .map(|n| create_topics_request::CreatableTopic {
+                        name: (*n).to_owned(),
+                        num_partitions: 2,
+                        replication_factor: -1,
+                        ..Default::default()
+                    })
+                    .collect(),
+                timeout_ms: 30_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let res: Vec<(String, i16, Option<String>)> = r
+        .topics
+        .iter()
+        .map(|t| (t.name.clone(), t.error_code, t.error_message.clone()))
+        .collect();
+    println!("KM CreateTopics at {ctl}: {res:?}");
+    let bare = res.iter().find(|t| t.0 == "kmd_bare").unwrap();
+    assert_eq!(bare.1, 17, "a bare name: {bare:?}");
+    assert!(
+        bare.2
+            .as_deref()
+            .is_some_and(|m| m.contains("<database>.<stream>")),
+        "{bare:?}"
+    );
+    let made = res.iter().find(|t| t.0 == made_name).unwrap();
+    assert_eq!(made.1, 0, "{made:?}");
+    let seen = kafka_seen_everywhere(&made_name, 2, LIMIT).await;
+    check(&mut problems, &format!("{made_name} (CreateTopics)"), &seen);
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE CASCADE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
 // ---- 5. Redis FCALL of logic functions ------------------------------------------
 
 /// `FCALL` and `FCALL_RO` of logic-layer functions exposed to Redis, on an

@@ -18,9 +18,12 @@
 //!
 //! The server stamps `x-sprig-tenant` (the member) and
 //! `x-sprig-origin-tenant` (the publisher) on every record. A `FOR TENANT`
-//! or `IN TENANT` publish inside an engine transaction joins it (a
-//! transaction across units); outside one, and for each member of a
-//! broadcast, the append is its own transaction on the member's unit.
+//! or `IN TENANT` publish inside an engine transaction joins it: batches
+//! of partition groups led here as notes of the transaction, the others
+//! through the publisher's stream outbox after the commit
+//! ([`crate::stream_outbox`], SE982). Outside one, each batch goes to its
+//! group's leader ([`crate::stream_peer`], SE981), and a broadcast's
+//! deliveries the same way ([`super::bcast`], SE983).
 
 use std::sync::Arc;
 
@@ -91,11 +94,44 @@ fn no_definition(db: &str, name: &str) -> SprigError {
 
 /// Member `member`'s instance of stream definition `def`, made from the
 /// definition's template when it has none (its database too). `true`
-/// when it was made now.
+/// when it was made now. The instance is written in the member's unit: when
+/// another node leads it, that node makes it
+/// ([`crate::stream_peer::ensure_instance_remote`], SE984).
 ///
 /// # Errors
-/// The catalog's, the stream log's.
+/// The catalog's, the stream log's; 39110 when the member's unit has no
+/// reachable leader for a few seconds.
 pub(crate) async fn ensure_instance(
+    svc: &Arc<TenantServices>,
+    eng: &EngineStreams,
+    member: TenantId,
+    def: &Definition,
+    lex: &LexOptions,
+) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let e = match ensure_instance_here(svc, eng, member, def, lex).await {
+            Err(e) if e.code() == Some(SprigCode::ShardMoved) => e,
+            r => return r,
+        };
+        match crate::stream_peer::ensure_instance_remote(eng, member, def).await {
+            Err(e) if e.code() == Some(SprigCode::ShardMoved) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+            Ok(None) if tokio::time::Instant::now() >= deadline => return Err(e),
+            Ok(None) => {}
+            Ok(Some(made)) => return Ok(made),
+            Err(e) => return Err(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// [`ensure_instance`] on this node: writes into the member's unit, so 39110
+/// when another node leads it.
+async fn ensure_instance_here(
     svc: &Arc<TenantServices>,
     eng: &EngineStreams,
     member: TenantId,
@@ -458,7 +494,7 @@ impl PassSession {
                 stamp(r, ORIGIN_HEADER, &origin);
                 Ok(())
             })?;
-            if let ssql::Answer::Ok(n) = self.append(&eng, t.0, plan, join).await? {
+            if let ssql::Answer::Ok(n) = self.append(&eng, t.0, me, plan, join).await? {
                 affected += n;
             }
         }
@@ -538,13 +574,15 @@ impl PassSession {
         }
     }
 
-    /// Appends a planned publish into `tenant`'s stream: inside the
-    /// session's engine transaction (`join`, a transaction across units
-    /// when `tenant` isn't the session's), else on its own.
+    /// Appends a planned publish of the session's tenant `origin` into
+    /// `tenant`'s stream: inside the session's engine transaction (`join`,
+    /// a transaction across units when `tenant` isn't the session's), else
+    /// on its own, each batch through its partition group's leader (SE981).
     async fn append(
         &mut self,
         eng: &EngineStreams,
         tenant: u64,
+        origin: TenantId,
         plan: ssql::Plan,
         join: bool,
     ) -> Result<ssql::Answer> {
@@ -552,9 +590,10 @@ impl PassSession {
             let tx = self.eng.txn.open_tx().ok_or_else(|| {
                 SprigError::internal("stream publish: the session's engine transaction ended")
             })?;
-            return ssql::publish_in(eng, tenant, plan, tx.engine_txn()).await;
+            return crate::stream_outbox::publish_in(eng, tenant, origin.0, plan, tx.engine_txn())
+                .await;
         }
-        ssql::run(eng, tenant, plan).await
+        crate::stream_peer::run(eng, tenant, origin.0, plan).await
     }
 
     /// `INSERT INTO s IN TENANT a ...`: into ancestor `a`'s ordinary stream
@@ -603,7 +642,7 @@ impl PassSession {
                 },
             )?
             .ok_or_else(|| SprigError::internal("a publish isn't a stream publish"))?;
-            return match self.append(&eng, me.0, plan, join).await? {
+            return match self.append(&eng, me.0, me, plan, join).await? {
                 ssql::Answer::Ok(n) => Ok(Reply::Ok(n, Vec::new())),
                 _ => Ok(Reply::Ok(0, Vec::new())),
             };
@@ -675,13 +714,118 @@ impl PassSession {
             stamp(r, ORIGIN_HEADER, &origin);
             Ok(())
         })?;
-        let n = match self.append(&eng, anc.0, plan, join).await? {
+        let n = match self.append(&eng, anc.0, me, plan, join).await? {
             ssql::Answer::Ok(n) => n,
             _ => 0,
         };
         tracing::debug!(tenant = %me, into = %anc, stream = %it.name, records = n, "published into an ancestor's stream");
         Ok(Reply::Ok(n, Vec::new()))
     }
+}
+
+/// The receiving node's side of `StreamPeer.EnsureInstance` (SE984):
+/// member `member`'s instance of the stream definition `def` (declarer and
+/// object) named `<db>.<name>`, made here. The definition is resolved in
+/// the member's own chain, never taken from the caller: it must be the one
+/// named, and active. `true` when it was made now.
+///
+/// # Errors
+/// 39110 when this node doesn't lead the member's unit now; 1146 when the
+/// member's chain has no such definition; the catalog's, the stream log's.
+pub(crate) async fn peer_ensure_instance(
+    svc: &Arc<TenantServices>,
+    member: TenantId,
+    def: sprig_inherit::msg::DefKey,
+    db: &str,
+    name: &str,
+) -> Result<bool> {
+    if !matches!(
+        crate::node_engine::unit_leader(member.0),
+        crate::node_engine::UnitLeader::Here | crate::node_engine::UnitLeader::Any
+    ) {
+        return Err(SprigError::new(
+            SprigCode::ShardMoved,
+            format!(
+                "ER_SPRIG_SHARD_MOVED: this node doesn't lead tenant {member}'s unit now; retry"
+            ),
+        ));
+    }
+    let eng = streams()?;
+    let mcat = inherited::catalog(svc, member).await?;
+    let chain = inherited::chain(svc, &mcat).await?;
+    let found = chain
+        .resolve(db, DefKind::Stream, name)
+        .filter(|d| d.key() == def)
+        .ok_or_else(|| no_definition(db, name))?;
+    if found.state != DefState::Active {
+        return Err(inherited::dropping(format!("stream {db}.{name}")));
+    }
+    ensure_instance_here(svc, &eng, member, &found, &LexOptions::mariadb()).await
+}
+
+/// The receiving node's check of a publish another node forwarded
+/// (`StreamPeer.Append`, SE981) from tenant `origin` into tenant `target`'s
+/// stream `<db>.<name>` (`stream`): never on the sender's word. Either
+/// `target` is a member below `origin` that the stream's definition reaches
+/// from a declarer at or above `origin` (`FOR TENANT`, a broadcast's
+/// delivery), or `target` is an ancestor of `origin` that consents
+/// (`stream.descendant_publish = on`, `IN TENANT`); and, under
+/// `residency.cross_tenant_messaging_strict = on`, `origin`'s residency
+/// allows `target`'s home (39949).
+///
+/// # Errors
+/// 1142 when neither holds; 39949; the catalog's.
+pub(crate) async fn peer_check(
+    svc: &TenantServices,
+    origin: TenantId,
+    target: TenantId,
+    stream: &str,
+) -> Result<()> {
+    let refused = || {
+        SprigError::standard(
+            1142,
+            *b"42000",
+            format!("INSERT command denied for a forwarded publish into stream '{stream}'"),
+        )
+    };
+    if origin == target {
+        return Ok(());
+    }
+    let (db, name) = stream.split_once('.').ok_or_else(refused)?;
+    let ocat = inherited::catalog(svc, origin).await?;
+    if ocat.ancestry.iter().any(|a| a.id == target) {
+        // Up into an ancestor's ordinary stream, with its consent.
+        let acat = inherited::catalog(svc, target).await?;
+        let adb = acat
+            .databases
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(db))
+            .ok_or_else(refused)?;
+        let ctx = acat.setting_ctx(&svc.dc).with_db(adb.db_id);
+        if !svc
+            .settings
+            .get(&s::STREAM_DESCENDANT_PUBLISH, &ctx, Some(&acat.settings))
+            .eq_ignore_ascii_case("on")
+        {
+            return Err(refused());
+        }
+    } else {
+        // Down into a member's instance.
+        let tcat = inherited::catalog(svc, target).await?;
+        let chain = inherited::chain(svc, &tcat).await?;
+        let anc = chain.ancestry();
+        let at = anc.iter().position(|a| *a == origin).ok_or_else(refused)?;
+        let def = chain
+            .resolve(db, DefKind::Stream, name)
+            .ok_or_else(refused)?;
+        if def.state != DefState::Active {
+            return Err(inherited::dropping(format!("stream {stream}")));
+        }
+        if !anc[..=at].contains(&def.declarer) {
+            return Err(refused());
+        }
+    }
+    strict_residency(svc, &ocat, origin, target).await
 }
 
 /// Under `residency.cross_tenant_messaging_strict = on`: 39949 for a

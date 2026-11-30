@@ -98,8 +98,7 @@ fn search(
             def: Arc::clone(def),
             sp: sp.clone(),
         }],
-    )
-    .unwrap_or_else(|| panic!("no search"));
+    );
     let spec = FtSpec {
         schema: "db".into(),
         table: "docs".into(),
@@ -213,7 +212,6 @@ async fn a_page_of_the_best_rows_is_the_start_of_the_whole_answer() {
                 sp: sp.clone(),
             }],
         )
-        .unwrap_or_else(|| panic!("no search"))
     };
     for q in ["red apple", "note", "apple pie", "note red"] {
         let all = stmt()
@@ -371,6 +369,140 @@ async fn builds_follows_and_recovers() {
         }));
         m.shutdown();
     }
+}
+
+/// The hits of `spec` through a statement over `def`: the index's name
+/// and (id, score) per row, best first; or the error.
+fn hits_of(
+    m: &Arc<Manager>,
+    def: &Arc<TableDef>,
+    sp: &Space,
+    spec: &FtSpec,
+    q: &str,
+) -> Result<(String, Vec<(i64, f64)>), SqlError> {
+    let s = StmtSearch::new(
+        m,
+        vec![StmtTable {
+            schema: "db".into(),
+            name: "docs".into(),
+            tenant: TENANT,
+            def: Arc::clone(def),
+            sp: sp.clone(),
+        }],
+    );
+    s.check(spec)?;
+    let (name, keys) = s.hits(spec, q.as_bytes())?.unwrap_or_default();
+    let mut out = Vec::new();
+    for k in &keys {
+        let Datum::Int(id) = k[0] else {
+            panic!("{k:?}")
+        };
+        out.push((id, s.score(spec, q.as_bytes(), k)?));
+    }
+    Ok((name, out))
+}
+
+/// A search index on a table (lead-ft, SE1011): `MATCH` over exactly its
+/// `TEXT` columns reads its own apply-time index, with the same rows and
+/// scores as a `FULLTEXT` key over those columns; a key and a search index
+/// of one name live side by side; `MATCH` over other columns is 39821, and
+/// on a table with neither 1191. Columns that can't be in a `FULLTEXT` key
+/// leave the index out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_index_serves_match_like_a_key() {
+    let dir = TempDir::new();
+    let keyed = def();
+    let eng = open(&dir.0);
+    let m = Manager::open(&eng, false).unwrap_or_else(|e| panic!("{e}"));
+    let sp = Space::plain(TENANT, 40, Vec::new(), false, &keyed);
+    let rows = [
+        (1, "red apple", "a note on apples"),
+        (2, "green", "red red pie"),
+        (3, "blue", "nothing here"),
+        (4, "apple pie", "red apple pie with apples"),
+    ];
+    put(&eng, &keyed, &sp, &rows).await;
+    // Both: the key `ft` (title, body) and a search index also named `ft`
+    // over (title, body), plus `sb` over body alone.
+    let mut both = (*keyed).clone();
+    both.search = search_keys(
+        &both,
+        &[
+            ("ft".into(), vec!["title".into(), "body".into()]),
+            ("sb".into(), vec!["body".into()]),
+            // An INT column: left out.
+            ("bad".into(), vec!["id".into()]),
+        ],
+    );
+    assert_eq!(
+        both.search
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect::<Vec<_>>(),
+        ["ft", "sb"]
+    );
+    let both = Arc::new(both);
+    let spec = |cols: &[&str], mode| FtSpec {
+        schema: "db".into(),
+        table: "docs".into(),
+        columns: cols.iter().map(|c| (*c).to_owned()).collect(),
+        mode,
+    };
+    let built = m
+        .sync_table(TENANT, &both, &sp)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(built.len(), 3);
+    assert_ne!(
+        built[0].dir, built[1].dir,
+        "a key and a search index of one name"
+    );
+    // Only search indexes: the same answers as the key.
+    let mut only = (*both).clone();
+    only.fulltext.clear();
+    let only = Arc::new(only);
+    for (mode, q) in [
+        (FtMode::Natural, "red apple"),
+        (FtMode::Boolean, "+red -green"),
+        (FtMode::Boolean, "appl*"),
+        (FtMode::Expansion, "pie"),
+    ] {
+        let want = hits_of(&m, &keyed, &sp, &spec(&["title", "body"], mode), q)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let got = hits_of(&m, &only, &sp, &spec(&["body", "title"], mode), q)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(want.0, "ft");
+        assert_eq!(got, want, "{q}");
+    }
+    let body = hits_of(&m, &only, &sp, &spec(&["body"], FtMode::Natural), "red")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(body.0, "sb");
+    assert_eq!(body.1.iter().map(|h| h.0).collect::<Vec<_>>(), [2, 4]);
+    // Other columns: 39821 with a search index on the table, 1191 without.
+    let e = hits_of(&m, &only, &sp, &spec(&["title"], FtMode::Natural), "red")
+        .err()
+        .unwrap_or_else(|| panic!("no error"));
+    assert_eq!(e.code, 39821, "{e:?}");
+    let mut none = (*only).clone();
+    none.search.clear();
+    let e = hits_of(
+        &m,
+        &Arc::new(none),
+        &sp,
+        &spec(&["body"], FtMode::Natural),
+        "red",
+    )
+    .err()
+    .unwrap_or_else(|| panic!("no error"));
+    assert_eq!(e.code, 1191, "{e:?}");
+    // A search index replaced by one of the same name over other columns,
+    // at the same table version: built again.
+    let mut moved = (*only).clone();
+    moved.search = search_keys(&moved, &[("sb".into(), vec!["title".into()])]);
+    let moved = Arc::new(moved);
+    let t = hits_of(&m, &moved, &sp, &spec(&["title"], FtMode::Natural), "red")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(t.1.iter().map(|h| h.0).collect::<Vec<_>>(), [1]);
+    m.shutdown();
 }
 
 #[test]

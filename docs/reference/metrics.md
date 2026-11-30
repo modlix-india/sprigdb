@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-515 metrics in 59 groups.
+529 metrics in 60 groups.
 
 ## `sprig_advisor_*`
 
@@ -404,7 +404,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_inherit_adopted_types_total` | counter | - | sprig-gateway | Types written into a child tenant with the type trees it inherits. Unit: count. |
 | `sprig_inherit_blocked_instances` | gauge | - | sprig-gateway | Inherited trigger and sink instances blocked because a member revoked a privilege they need. Unit: count. |
 | `sprig_inherit_broadcast_deliveries_total` | counter | `result` | sprig-gateway | Deliveries of broadcasts into member tenants' instances; `result` is `delivered` or `failed`. Unit: count. |
+| `sprig_inherit_broadcast_lag_entries` | gauge | `def` | sprig-gateway | The most broadcast log entries any member of a stream, queue or exchange definition has yet to take, after the definition's last fan-out pass; `def` is the definition. Unit: entries. |
 | `sprig_inherit_broadcast_lag_seconds` | histogram | - | sprig-gateway | Time from a broadcast's commit until its last member was reached. Unit: seconds. |
+| `sprig_inherit_broadcast_member_lag_entries` | gauge | `def`, `member` | sprig-gateway | Broadcast log entries one member has yet to take, after the definition's last fan-out pass; `def` is the definition, `member` the member tenant's id (bounded by `inherit.broadcast_max_members`). Unit: entries. |
+| `sprig_inherit_broadcast_member_oldest_pending_seconds` | gauge | `def`, `member` | sprig-gateway | How long the oldest broadcast one member has yet to take has waited since its commit, after the definition's last fan-out pass; `def` is the definition, `member` the member tenant's id. Unit: seconds. |
+| `sprig_inherit_broadcast_oldest_pending_seconds` | gauge | `def` | sprig-gateway | The longest any member of a definition has waited for a broadcast, after the definition's last fan-out pass; `def` is the definition. Unit: seconds. |
+| `sprig_inherit_broadcast_producer_epochs_total` | counter | - | sprig-gateway | Times a broadcast's stream deliveries to a member started a new idempotent producer epoch because the partition kept no state of the old one (expired, or the instance was made again). Unit: count. |
 | `sprig_inherit_broadcasts_total` | counter | `form` | sprig-gateway | Broadcasts published to the members of an inherited definition; `form` is the broadcast's form. Unit: count. |
 | `sprig_inherit_copy_exact_reads_total` | counter | `outcome` | sprig-gateway | Materialised copies of inherited tables on engine databases that a statement considered, by outcome: `current` (the copy had applied every commit the statement could see), `waited` (it caught up within inherit.copy_wait_ms) or `read_through` (it was behind, or in a transaction, so the statement read the levels above instead). Unit: count. |
 | `sprig_inherit_copy_kept_serving_total` | counter | - | sprig-inherit | Materialised copies of inherited tables that kept serving after the child tenant added columns of its own. Unit: count. |
@@ -539,6 +544,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_forwarded_connections_total` | counter | `protocol`, `result` | sprig-gateway | Client connections this node handed to the node leading their tenant's unit at the login message (`NodeForward.Splice` on the peer listener); `protocol` is the listener's protocol, `result` is `ok`, `unreachable`, `refused` or `redirect_loop`. Unit: count. |
 | `sprig_node_leader_transfers_total` | counter | `reason` | sprig-gateway | Unit leaderships this node handed to another voter because it is draining, stopping, its clock is out of bounds or a planned replica move takes the unit off it; `reason` is `drain`, `clock` or `move`. Unit: count. |
 | `sprig_node_leaders` | gauge | - | sprig-gateway | Engine units this node leads. Unit: units. |
+| `sprig_node_leadership_requests_declined_total` | counter | - | sprig-gateway | Requests for a unit's leadership this node, leading the unit, declined because the asking replica (its preferred leader, a home after `unit home`) lagged by more than 1024 entries or needed a snapshot: a transfer then could not finish within an election timeout and would refuse every write meanwhile. The replica asks again, at most every 8 s, once caught up (SE826). Rising while a unit stays away from its home: that copy is not catching up. Unit: count. |
 | `sprig_node_locator_corrections_total` | counter | `reason` | sprig-gateway | Forwarded connections this node sent on to another node than the one it tried first: `reason` is `not_leader` when the node tried named the unit's leader (a redirect followed) and `no_leader` when it held a copy of the tenant's unit but knew no leader (cut off, or an election running), so another voter was tried. Unit: count. |
 | `sprig_node_replication_lag_entries` | gauge | - | sprig-gateway | The largest gap, over the units this node leads, between the commit index and a voter's matched index. Unit: entries. |
 | `sprig_node_rereplication_seconds` | histogram | - | sprig-gateway | How long one re-replication took on the unit's leader: the new copy added as a learner, sent a snapshot and the log, and made a voter in place of the lost one. Unit: seconds. |
@@ -575,9 +581,9 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_process_malloc_free_bytes` | gauge | - | sprig-common | Free memory glibc's allocator holds in its arenas, taken from the system (RocksDB's allocations are glibc's; Rust code allocates with mimalloc). Above 64 MiB and a quarter of what is in use it is given back every 5 s (SE680). Unit: bytes. |
+| `sprig_process_malloc_free_bytes` | gauge | - | sprig-common | Free memory glibc's allocator holds in its arenas, taken from the system (RocksDB's allocations are glibc's; Rust code allocates with mimalloc). Read only when a trim is due (reading it walks every arena). Above 64 MiB and a quarter of what is in use it is given back when the process's RSS reaches 80% of its memory limit (SE680, SE825). Unit: bytes. |
 | `sprig_process_malloc_in_use_bytes` | gauge | - | sprig-common | Memory glibc's allocator has handed out and not had back: mostly RocksDB's block cache and memtables. Unit: bytes. |
-| `sprig_process_malloc_trims_total` | counter | - | sprig-common | Times glibc's free memory was given back to the system (malloc_trim) because it held more than 64 MiB and a quarter of what is in use. Unit: count. |
+| `sprig_process_malloc_trims_total` | counter | - | sprig-common | Times glibc's free memory was given back to the system (malloc_trim): with the process's RSS at 80% of its memory limit, glibc holding more than 64 MiB and a quarter of what is in use, after 64 MiB of growth and at least 30 s since the last trim (any growth and 5 s above 92%), and never sooner than 50 times the last trim's duration (a trim stalls the threads that allocate with glibc). Unit: count. |
 
 ## `sprig_provision_*`
 
@@ -721,6 +727,17 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_sql_event_failures_total` | counter | - | sprig-gateway | - |
 | `sprig_sql_event_runs_total` | counter | - | sprig-gateway | - |
 
+## `sprig_stream_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_stream_appends_forwarded_total` | counter | `result` | sprig-gateway | SQL stream publishes sent to the node leading their partition's group (`StreamPeer.Append`); `result` is `ok`, `refused` (the leader's answer, such as 39110 after a move) or `transport` (no answer: the batch may still be appended). Unit: calls. |
+| `sprig_stream_appends_rerouted_total` | counter | - | sprig-gateway | Times a SQL stream publish looked its partition groups' leaders up again, after a 39110 or while no leader was known. Unit: count. |
+| `sprig_stream_outbox_forwarded_total` | counter | - | sprig-gateway | Rows of the in-transaction stream outbox appended to their partitions (or found already appended) and removed. Unit: rows. |
+| `sprig_stream_outbox_producer_epochs_total` | counter | - | sprig-gateway | Times the stream outbox's producer on a partition started a new epoch because the partition kept no state of the old one. Unit: count. |
+| `sprig_stream_outbox_retries_total` | counter | - | sprig-gateway | Stream outbox rows whose forward failed and wait for the next pass, with the later rows of their partition behind them. Unit: count. |
+| `sprig_stream_outbox_rows_total` | counter | - | sprig-gateway | Transactions that put stream batches in the outbox because another node leads their partition's group. Unit: count. |
+
 ## `sprig_studio_*`
 
 | Metric | Type | Labels | Recorded by | Description |
@@ -793,7 +810,9 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_vector_auto_graphs` | gauge | `state` | sprig-gateway | Automatic vector graphs of the tenants this node leads, by `state`: `recommended` (waiting in the approvals inbox), `building`, `validating` (recall and gain checked before plans read it) or `serving`. Unit: graphs. |
 | `sprig_vector_builds_running` | gauge | - | sprig-gateway | Vector graphs this node is building now (a first build from the table's rows; declared, automatic and the node's own). Unit: graphs. |
+| `sprig_vector_disk_read_errors_total` | counter | - | sprig-gateway | Reads of a vector index's disk form that failed (a damaged block, or an I/O error); the search answers exactly. A damaged block, or three failed reads in a row, marks the index failed, and it is built again from its rows when next used. Unit: count. |
 | `sprig_vector_graph_bytes` | gauge | `unit` | sprig-gateway | Memory the vector graphs of one engine unit hold on this node, charged to the apply-time index budget; `unit` is the unit (the tenant's id). Unit: bytes. |
+| `sprig_vector_merge_failures_total` | counter | - | sprig-gateway | Generation writes of vector indexes that failed (a move to the disk form, a merge of its changes, a rebuild without removed vectors); the old graph stays and the next try waits 1 minute, doubling to 1 hour. Past as many changes as its file has nodes while no merge runs, an index is built again from its rows. Unit: count. |
 | `sprig_vector_overfetch_retries_total` | counter | - | sprig-gateway | Extra queries vector searches ran to fill `k` results after filtering (limit `vector.max_overfetch`). Unit: count. |
 | `sprig_vector_recall_ratio` | gauge | `index`, `unit` | sprig-gateway | Recall at k of one vector index: the mean over its last 200 sampled searches (`vector.recall_sample_rate`) re-run exactly against the graph's live vectors; `unit` is the engine unit, `index` the index (a `VECTOR INDEX`, an automatic `sprig_auto_v...` graph, or the column's name for the node's own). Below `vector.min_recall` an automatic graph walks wider or is rebuilt; a declared one raises an alert. Unit: 0 to 1. |
 | `sprig_vector_removed_ratio` | gauge | `unit` | sprig-gateway | Share of the nodes in one engine unit's vector graphs that belong to deleted or replaced vectors (a graph is rebuilt past a fifth); `unit` is the unit. Unit: 0 to 1. |

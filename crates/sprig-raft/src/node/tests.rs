@@ -593,6 +593,114 @@ fn leadership_moves_by_transfer() {
     assert_eq!(c.get(1, 1), Some(2));
 }
 
+/// A drained transfer answers the write in flight on the old leader first
+/// and refuses new writes while it waits; then the leadership moves.
+#[test]
+fn a_drained_transfer_answers_the_writes_in_flight_before_the_leadership_moves() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    let l = c.leader(1);
+    let to = c.members.keys().copied().find(|id| *id != l).expect("f");
+    // Cut off briefly, so the next write stays in flight.
+    c.net.isolate(l, true);
+    let slot = c
+        .node(l)
+        .propose(1, toy::put(1, 2), Durability::Strict)
+        .expect("propose");
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            c.node(l)
+                .transfer_leader_drained(1, to, Duration::from_secs(2))
+        });
+        until("new writes refused while draining", || {
+            matches!(
+                c.node(l).propose(1, toy::put(9, 9), Durability::Strict),
+                Err(RaftError::Busy(_))
+            )
+            .then_some(())
+        });
+        // The leadership hasn't moved while the write is in flight.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(c.node(l).status(1).is_some_and(|st| st.is_leader));
+        c.net.isolate(l, false);
+        let drained = h.join().expect("thread").expect("transfer");
+        assert!(drained >= Duration::from_millis(20), "{drained:?}");
+    });
+    // Answered by the old leader: applied there, not left to the new one.
+    assert!(matches!(slot.wait_timeout(WAIT), Some(Ok(_))));
+    until("the transfer", || {
+        c.node(to).status(1).filter(|s| s.is_leader).map(|_| ())
+    });
+    assert_eq!(c.get(1, 1), Some(2));
+    // A transfer from a replica that doesn't lead is refused.
+    assert!(matches!(
+        c.node(l)
+            .transfer_leader_drained(1, to, Duration::from_millis(10)),
+        Err(RaftError::NotLeader { .. })
+    ));
+}
+
+/// SE826: a replica that lags more than `TRANSFER_MAX_LAG` entries asks
+/// for the leadership. The leader declines instead of starting a transfer
+/// that couldn't finish, so its proposals aren't refused meanwhile; once the
+/// replica caught up, the same request moves the leadership. Deterministic:
+/// only the leader's frames to the replica are cut (it still reaches the
+/// leader), and the election timeout is long enough that it keeps knowing
+/// the leader while cut off.
+#[test]
+fn a_lagging_replicas_leadership_request_is_declined() {
+    let cfg = RaftConfig {
+        election_ticks: 300,
+        ..fast()
+    };
+    let c = Cluster::new(&[1, 2, 3], cfg);
+    c.create(1, &[1, 2, 3]);
+    c.node(1).campaign(1).expect("campaign");
+    c.put(1, 0, 0);
+    let l = c.leader(1);
+    let lagging = c.members.keys().copied().find(|id| *id != l).expect("f");
+    until("the replica knows the leader", || {
+        c.node(lagging)
+            .status(1)
+            .and_then(|s| (s.leader == Some(l)).then_some(()))
+    });
+    c.net.set_cut(l, lagging, true);
+    let n = TRANSFER_MAX_LAG + 100;
+    let slots: Vec<_> = (0..n)
+        .map(|i| {
+            c.node(l)
+                .propose(1, toy::put(i % 5, i), Durability::Strict)
+                .expect("propose")
+        })
+        .collect();
+    for s in slots {
+        assert!(matches!(s.wait_timeout(WAIT), Some(Ok(_))));
+    }
+    let declined = c.node(l).stats().leadership_requests_declined;
+    c.node(lagging).request_leadership(1).expect("asked");
+    until("the leader declined", || {
+        (c.node(l).stats().leadership_requests_declined > declined).then_some(())
+    });
+    // Not refused as during a transfer: written and applied.
+    let slot = c
+        .node(l)
+        .propose(1, toy::put(7, 7), Durability::Strict)
+        .expect("no transfer runs, so the proposal is taken");
+    assert!(matches!(slot.wait_timeout(WAIT), Some(Ok(_))));
+    assert!(c.node(l).status(1).is_some_and(|s| s.is_leader));
+    // Caught up: the request moves the leadership.
+    c.net.set_cut(l, lagging, false);
+    until("the replica caught up and leads", || {
+        let _ = c.node(lagging).request_leadership(1);
+        std::thread::sleep(Duration::from_millis(50));
+        c.node(lagging)
+            .status(1)
+            .filter(|s| s.is_leader)
+            .map(|_| ())
+    });
+}
+
 #[test]
 fn proposals_on_a_closed_node_fail_and_waiters_learn() {
     let mut c = Cluster::new(&[1, 2, 3], fast());
@@ -1078,4 +1186,170 @@ fn a_restarted_node_learns_quiesced_leaders_at_once() {
             }
         }
     }
+}
+
+fn raft_msg(t: MessageType, from: u64, to: u64, term: u64) -> Message {
+    let mut m = Message::default();
+    m.set_msg_type(t);
+    m.from = from;
+    m.to = to;
+    m.term = term;
+    m
+}
+
+#[test]
+fn a_held_up_replicas_waiting_heartbeats_count_once() {
+    // A replica held up for a while finds a heartbeat per interval: only
+    // the newest per (sender, group, kind, term) is stepped; appends,
+    // other groups and other terms stay.
+    let mut frames: Vec<Frame> = (0..5u64)
+        .map(|i| {
+            let mut hb = raft_msg(MessageType::MsgHeartbeat, 2, 1, 7);
+            hb.commit = 10 + i;
+            Frame {
+                from: 2,
+                to: 1,
+                seq: i + 1,
+                items: vec![
+                    Item::Raft(9, 0, hb),
+                    Item::Raft(8, 0, raft_msg(MessageType::MsgHeartbeat, 2, 1, 7)),
+                ],
+                ..Frame::default()
+            }
+        })
+        .collect();
+    frames[1]
+        .items
+        .push(Item::Raft(9, 0, raft_msg(MessageType::MsgAppend, 2, 1, 7)));
+    frames[2].items.push(Item::Raft(
+        9,
+        0,
+        raft_msg(MessageType::MsgHeartbeat, 2, 1, 6),
+    ));
+    let dropped = coalesce_heartbeats(&mut frames);
+    // Groups 9 and 8: 4 superseded heartbeats each at term 7.
+    assert_eq!(dropped, 8);
+    let left: Vec<(u64, u64, MessageType, u64, u64)> = frames
+        .iter()
+        .flat_map(|f| {
+            f.items.iter().filter_map(move |it| match it {
+                Item::Raft(g, _, m) => Some((f.seq, *g, m.get_msg_type(), m.term, m.commit)),
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(
+        left,
+        vec![
+            (2, 9, MessageType::MsgAppend, 7, 0),
+            (3, 9, MessageType::MsgHeartbeat, 6, 0),
+            (5, 9, MessageType::MsgHeartbeat, 7, 14),
+            (5, 8, MessageType::MsgHeartbeat, 7, 0),
+        ]
+    );
+    // Every frame is still there (its sequence number is acknowledged).
+    assert_eq!(frames.len(), 5);
+}
+
+#[test]
+fn a_probing_leaders_repeated_appends_go_once() {
+    let append = |index: u64, last: u64, commit: u64| {
+        let mut m = raft_msg(MessageType::MsgAppend, 1, 2, 3);
+        m.index = index;
+        m.log_term = 3;
+        m.commit = commit;
+        let mut e = Entry::default();
+        e.index = last;
+        e.term = 3;
+        m.entries = vec![e].into();
+        Item::Raft(5, 0, m)
+    };
+    let items = vec![
+        append(10, 11, 20),
+        Item::Raft(5, 0, raft_msg(MessageType::MsgHeartbeat, 1, 2, 3)),
+        append(10, 11, 21),
+        append(11, 12, 21),
+        append(10, 11, 22),
+    ];
+    let (left, dropped) = drop_repeated_appends(items);
+    assert_eq!(dropped, 2);
+    let kinds: Vec<(MessageType, u64, u64)> = left
+        .iter()
+        .filter_map(|it| match it {
+            Item::Raft(_, _, m) => Some((m.get_msg_type(), m.index, m.commit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (MessageType::MsgAppend, 10, 22),
+            (MessageType::MsgHeartbeat, 0, 0),
+            (MessageType::MsgAppend, 11, 21),
+        ]
+    );
+}
+
+/// A machine whose every apply call takes 40 ms (a store that is slow to
+/// write under a bulk load).
+struct SlowApply {
+    inner: KvMachine,
+}
+
+impl StateMachine for SlowApply {
+    fn apply(&mut self, _entries: &[Entry]) -> Result<(), RaftError> {
+        std::thread::sleep(Duration::from_millis(40));
+        Ok(())
+    }
+    fn query(&self, q: &[u8]) -> Vec<u8> {
+        self.inner.query(q)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, RaftError> {
+        self.inner.snapshot()
+    }
+    fn restore(&mut self, index: u64, data: &[u8]) -> Result<(), RaftError> {
+        self.inner.restore(index, data)
+    }
+}
+
+/// A turn applies for at most `APPLY_BUDGET`, in calls of at most
+/// `APPLY_CHUNK` bytes: a burst of large commits on slow stores is applied
+/// over several turns, the driver answering its peers in between, and
+/// leadership stays where it was.
+#[test]
+fn a_slow_apply_is_spread_over_turns() {
+    let mut c = Cluster {
+        net: MemNetwork::new(),
+        // Elections and heartbeats at production speed.
+        cfg: RaftConfig::default(),
+        members: BTreeMap::new(),
+        machines: Arc::new(|_| {
+            Box::new(SlowApply {
+                inner: KvMachine::new(),
+            }) as Box<dyn StateMachine>
+        }),
+    };
+    for id in [1, 2, 3] {
+        c.start(id, MemLogStore::new());
+    }
+    c.create(4, &[1, 2, 3]);
+    let l = c.leader(4);
+    let n = c.node(l).clone();
+    // 40 entries of 1 MiB: 40 apply calls (1.6 s) per node, far more than a
+    // turn's budget.
+    let slots: Vec<_> = (0..40u8)
+        .map(|i| n.propose(4, vec![i; 1 << 20], Durability::Strict).unwrap())
+        .collect();
+    for s in slots {
+        assert!(
+            s.wait_timeout(Duration::from_secs(30))
+                .is_some_and(|r| r.is_ok())
+        );
+    }
+    let deferred: u64 = [1, 2, 3]
+        .iter()
+        .map(|id| c.node(*id).stats().applies_deferred)
+        .sum();
+    assert!(deferred > 0, "some turn ran out of apply time");
+    assert_eq!(c.leader(4), l, "leadership stayed put");
 }

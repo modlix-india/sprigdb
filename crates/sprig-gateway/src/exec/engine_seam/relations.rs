@@ -166,7 +166,6 @@ impl PassSession {
                 Err(EngineTextError::Unterminated) => {
                     return Err(super::sqlprep::near(self.persona, text, 0));
                 }
-                Err(EngineTextError::Backslash) => return Ok(false),
             }
         };
         let ro = self.reading_lex();

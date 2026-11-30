@@ -74,6 +74,15 @@ pub trait Unit: Send + Sync + 'static {
         1
     }
 
+    /// Whether another node is known to lead the unit holding `key`. A
+    /// batch refused as retryable while this holds can't succeed here, so
+    /// it is answered at once (the client reconnects to the new leader)
+    /// instead of being retried here (SE831).
+    fn led_elsewhere(&self, key: &[u8]) -> bool {
+        let _ = key;
+        false
+    }
+
     /// The unit's clock, in ms since the epoch: it decides expiry.
     fn now_ms(&self) -> i64 {
         std::time::SystemTime::now()

@@ -1284,6 +1284,29 @@ impl Txn {
         Ok(grant)
     }
 
+    /// Takes `mode` on the live rows of `rows`, in order, under one latch,
+    /// as far as nothing is in the way ([`LockTable::acquire_run`]); `new`
+    /// gets, per row locked, whether this request created the lock. The
+    /// rest are locked one by one, waiting as they must.
+    fn acquire_rows(&mut self, rows: &[Seen], mode: LockMode, new: &mut Vec<bool>) {
+        new.clear();
+        self.sync_weight();
+        let live = || rows.iter().filter(|r| r.value.is_some()).map(|r| &r.key);
+        self.shared()
+            .locks
+            .acquire_run(self.id, &self.weight, live(), mode, new);
+        for (key, &fresh) in live().zip(new.iter()) {
+            self.note_grant(
+                key,
+                mode,
+                Grant {
+                    new: fresh,
+                    waited: false,
+                },
+            );
+        }
+    }
+
     /// Takes a record lock only if nobody is in the way. `None`: it would
     /// have to wait.
     fn try_acquire(&mut self, key: &Bytes, mode: LockMode) -> Result<Option<Grant>> {
@@ -1742,6 +1765,15 @@ impl Txn {
                     rows.clear();
                 }
             }
+            // The rows read are locked in one go as far as nobody is in the
+            // way (`rows` holds at most what this round may return, so
+            // every live row is visited below).
+            let mut run = Vec::new();
+            if !semi {
+                self.check_doomed()?;
+                self.acquire_rows(&rows, req.mode, &mut run);
+            }
+            let mut run = run.into_iter();
             for Seen { key, ts, value } in rows {
                 if out.len() >= limit {
                     break;
@@ -1750,8 +1782,8 @@ impl Txn {
                 let Some(mut val) = value else {
                     continue;
                 };
-                let mut grant = None;
-                if semi {
+                let mut grant = run.next().map(|new| Grant { new, waited: false });
+                if grant.is_none() && semi {
                     grant = self.try_acquire(&key, req.mode)?;
                     if grant.is_none()
                         && let Some(k) = keep.as_mut()

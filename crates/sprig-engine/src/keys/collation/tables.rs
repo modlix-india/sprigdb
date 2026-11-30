@@ -157,6 +157,15 @@ impl WeightTable {
         }
     }
 
+    /// Whether some contraction is made of ASCII characters only: then an
+    /// ASCII string's weights are not each character's weights in a row.
+    pub(super) fn ascii_contractions(&self) -> bool {
+        self.contractions
+            .values()
+            .flatten()
+            .any(|c| c.units.iter().all(|&u| u < 0x80))
+    }
+
     /// The space's weight at physical level `level` (from 0).
     pub(super) fn space(&self, level: usize) -> u32 {
         self.space[level]

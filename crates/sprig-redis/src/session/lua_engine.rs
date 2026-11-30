@@ -589,7 +589,7 @@ impl Session {
                     sf
                 }
             };
-            if failed.retry && attempt < retries {
+            if failed.retry && attempt < retries && !e.led_elsewhere() {
                 attempt += 1;
                 backoff(attempt).await;
                 continue;
@@ -817,7 +817,7 @@ impl Session {
                     sf
                 }
             };
-            if failed.retry && attempt < retries {
+            if failed.retry && attempt < retries && !e.led_elsewhere() {
                 attempt += 1;
                 backoff(attempt).await;
                 continue;

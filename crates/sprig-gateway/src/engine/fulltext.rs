@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use sprig_common::{Result, SprigError};
+use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::UnitId;
 use sprig_engine::keys::collation::Collation;
 use sprig_engine::keys::typed;
@@ -126,6 +126,11 @@ pub(crate) struct FtDef {
     /// has it (hex): how rows are read when the table has no record.
     #[serde(default)]
     pub first: String,
+    /// A search index's (`TableDef::search`), not a `FULLTEXT` key's: its
+    /// own names for files and floor, so a key and a search index of one
+    /// name never meet.
+    #[serde(default)]
+    pub search: bool,
 }
 
 impl FtDef {
@@ -172,15 +177,27 @@ impl FtDef {
         sprig_engine::Engine::unit_of_tenant(self.tenant)
     }
 
+    /// `k` for a `FULLTEXT` key, `s` for a search index.
+    fn mark(&self) -> &'static str {
+        if self.search { "s" } else { "k" }
+    }
+
     fn dir(&self, root: &Path) -> PathBuf {
         root.join(format!("u{}", self.unit().0))
             .join(format!("t{}", self.object))
-            .join(format!("k{}-g{}", hex(&self.key), self.generation))
+            .join(format!(
+                "{}{}-g{}",
+                self.mark(),
+                hex(&self.key),
+                self.generation
+            ))
     }
 
     fn floor_name(&self) -> String {
+        // A key's floor keeps the name it always had.
+        let mark = if self.search { "s" } else { "" };
         format!(
-            "ai/ft/{}/{}/{}/{}",
+            "ai/ft/{}/{}/{mark}{}/{}",
             self.tenant,
             self.object,
             hex(&self.key),
@@ -202,8 +219,16 @@ fn hex(s: &str) -> String {
     o
 }
 
-/// The definition `key` of `def` asks for, under layout `layout`.
-fn wanted(tenant: u64, object: u32, def: &TableDef, layout: &Layout, key: &FtKey) -> Option<FtDef> {
+/// The definition `key` of `def` asks for, under layout `layout`;
+/// `search`: a search index's (`TableDef::search`).
+fn wanted(
+    tenant: u64,
+    object: u32,
+    def: &TableDef,
+    layout: &Layout,
+    key: &FtKey,
+    search: bool,
+) -> Option<FtDef> {
     let cols = layout.current.columns();
     let id_of = |pos: usize| cols.get(pos).map(|c| c.id);
     let ids: Option<Vec<u32>> = key.cols.iter().map(|&p| id_of(p)).collect();
@@ -237,7 +262,52 @@ fn wanted(tenant: u64, object: u32, def: &TableDef, layout: &Layout, key: &FtKey
         ngram,
         generation: 0,
         first: hex_bytes(&LayoutRecord::first(def).encode()),
+        search,
     })
+}
+
+/// The keys `MATCH` can use for search indexes on a table: for each index
+/// (its name and its `TEXT` fields' columns, in field order), the columns'
+/// positions in `def`, when every one is a character column with a
+/// collation and all are of one character set, as a `FULLTEXT` key's must
+/// be, and none is `VIRTUAL` (an index with any other column is left out:
+/// `MATCH` can't use it).
+pub(crate) fn search_keys(def: &TableDef, indexes: &[(String, Vec<String>)]) -> Vec<FtKey> {
+    use sprig_engine::row::ColumnType as T;
+    let mut out = Vec::new();
+    'index: for (name, cols) in indexes {
+        let mut at: Vec<usize> = Vec::with_capacity(cols.len());
+        let mut charset = None;
+        for c in cols {
+            let Some(i) = def.column(c) else {
+                continue 'index;
+            };
+            let col = &def.columns[i];
+            let Some(coll) = col.collation else {
+                continue 'index;
+            };
+            // A `VIRTUAL` column isn't in the stored rows the index reads.
+            if !matches!(col.ty, T::Char { .. } | T::VarChar { .. } | T::Text { .. })
+                || col.generated.as_ref().is_some_and(|g| !g.stored)
+                || coll == Collation::Binary
+                || charset.is_some_and(|cs| cs != coll.charset())
+            {
+                continue 'index;
+            }
+            charset = Some(coll.charset());
+            if !at.contains(&i) {
+                at.push(i);
+            }
+        }
+        if !at.is_empty() {
+            out.push(FtKey {
+                name: name.clone(),
+                cols: at,
+                parser: None,
+            });
+        }
+    }
+    out
 }
 
 fn hex_bytes(b: &[u8]) -> String {
@@ -449,7 +519,19 @@ struct TableIdx {
     /// The catalog version of the definition last synced (0: recovered
     /// from disk, not checked yet).
     version: u64,
+    /// The keys last synced: name, search index or not, columns (search
+    /// indexes change without a new table version).
+    keys: Vec<(String, bool, Vec<usize>)>,
     indexes: Vec<Arc<FtIndex>>,
+}
+
+/// A table's keys `MATCH` can use, in order: its `FULLTEXT` keys, then its
+/// search indexes (`true`).
+fn keys_of(def: &TableDef) -> impl Iterator<Item = (&FtKey, bool)> {
+    def.fulltext
+        .iter()
+        .map(|k| (k, false))
+        .chain(def.search.iter().map(|k| (k, true)))
 }
 
 /// The node's full-text indexes.
@@ -644,6 +726,7 @@ impl Manager {
                 t.entry((ix.def.tenant, ix.def.object))
                     .or_insert_with(|| TableIdx {
                         version: 0,
+                        keys: Vec::new(),
                         indexes: Vec::new(),
                     })
                     .indexes
@@ -663,9 +746,9 @@ impl Manager {
         remove_dir(&ix.dir);
     }
 
-    /// Brings `def`'s indexes in line with its `FULLTEXT` keys: builds the
-    /// missing ones (started; not waited for), drops the ones that went.
-    /// Returns them, in the definition's key order.
+    /// Brings `def`'s indexes in line with its `FULLTEXT` keys and search
+    /// indexes: builds the missing ones (started; not waited for), drops
+    /// the ones that went. Returns them, in [`keys_of`]'s order.
     ///
     /// # Errors
     /// An index couldn't be created.
@@ -677,9 +760,15 @@ impl Manager {
     ) -> Result<Vec<Arc<FtIndex>>> {
         let object = sp.object;
         let mut tables = lock(&self.tables);
+        let count = def.fulltext.len() + def.search.len();
         if let Some(t) = tables.get(&(tenant, object))
             && t.version == def.version
-            && t.indexes.len() == def.fulltext.len()
+            && t.indexes.len() == count
+            && t.keys.len() == count
+            && t.keys
+                .iter()
+                .zip(keys_of(def))
+                .all(|((n, s, c), (k, search))| *n == k.name && *s == search && *c == k.cols)
             && !t.indexes.iter().any(|x| x.handle.retry_due())
         {
             return Ok(t.indexes.clone());
@@ -688,11 +777,11 @@ impl Manager {
             .remove(&(tenant, object))
             .map(|t| t.indexes)
             .unwrap_or_default();
-        let mut keep: Vec<Arc<FtIndex>> = Vec::with_capacity(def.fulltext.len());
+        let mut keep: Vec<Arc<FtIndex>> = Vec::with_capacity(count);
         let mut used = vec![false; had.len()];
-        let mut out = Vec::with_capacity(def.fulltext.len());
-        for key in &def.fulltext {
-            let Some(mut want) = wanted(tenant, object, def, &sp.layout, key) else {
+        let mut out = Vec::with_capacity(count);
+        for (key, search) in keys_of(def) {
+            let Some(mut want) = wanted(tenant, object, def, &sp.layout, key, search) else {
                 return Err(SprigError::internal(
                     "full-text index: a key column without a collation",
                 ));
@@ -719,7 +808,7 @@ impl Manager {
             }
             want.generation = had
                 .iter()
-                .filter(|x| x.def.key.eq_ignore_ascii_case(&want.key))
+                .filter(|x| x.def.search == search && x.def.key.eq_ignore_ascii_case(&want.key))
                 .map(|x| x.def.generation + 1)
                 .max()
                 .unwrap_or(0);
@@ -737,6 +826,9 @@ impl Manager {
                 (tenant, object),
                 TableIdx {
                     version: def.version,
+                    keys: keys_of(def)
+                        .map(|(k, s)| (k.name.clone(), s, k.cols.clone()))
+                        .collect(),
                     indexes: keep,
                 },
             );
@@ -825,9 +917,10 @@ impl FtIndex {
     }
 }
 
-/// Brings the `FULLTEXT` indexes of `tenant`'s engine tables in line with
-/// the catalog `cat` after a DDL statement, and waits for the builds it
-/// started (the servers build a `FULLTEXT` key before they answer).
+/// Brings the `FULLTEXT` and search indexes of `tenant`'s engine tables in
+/// line with the catalog `cat` after a DDL statement, and waits for the
+/// builds it started (the servers build a `FULLTEXT` key before they
+/// answer).
 pub(crate) async fn after_ddl(tenant: u64, cat: &super::catalog::EngineCatalog) {
     let Some(m) = manager() else {
         return;
@@ -841,7 +934,7 @@ pub(crate) async fn after_ddl(tenant: u64, cat: &super::catalog::EngineCatalog) 
         let Ok(def) = parsed.as_ref().as_ref() else {
             continue;
         };
-        if def.fulltext.is_empty() {
+        if def.fulltext.is_empty() && def.search.is_empty() {
             continue;
         }
         let Ok(object) = u32::try_from(obj.0) else {
@@ -939,16 +1032,31 @@ fn no_index() -> SqlError {
     )
 }
 
+/// `MATCH` on a table with search indexes, none of which (and no
+/// `FULLTEXT` key) covers exactly its columns.
+fn no_search_index(spec: &FtSpec) -> SqlError {
+    SqlError::new(
+        SprigCode::SearchNoIndexForMatch.number(),
+        "HY000",
+        format!(
+            "No FULLTEXT key or search index of `{}`.`{}` covers exactly the columns of MATCH ({}); \
+             a search index serves MATCH over the very columns of its TEXT fields",
+            spec.schema,
+            spec.table,
+            spec.columns.join(", ")
+        ),
+    )
+}
+
 impl StmtSearch {
-    /// The searches of a statement reading `tables`; `None` when none of
-    /// them has a `FULLTEXT` key.
-    pub(crate) fn new(m: &Arc<Manager>, tables: Vec<StmtTable>) -> Option<Arc<Self>> {
-        tables.iter().any(|t| !t.def.fulltext.is_empty()).then(|| {
-            Arc::new(Self {
-                m: Arc::clone(m),
-                tables,
-                answers: Mutex::new(HashMap::new()),
-            })
+    /// The searches of a statement reading `tables` (those with a
+    /// `FULLTEXT` key or a search index; `MATCH` on any other table is
+    /// 1191, as on the servers).
+    pub(crate) fn new(m: &Arc<Manager>, tables: Vec<StmtTable>) -> Arc<Self> {
+        Arc::new(Self {
+            m: Arc::clone(m),
+            tables,
+            answers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -958,20 +1066,32 @@ impl StmtSearch {
             .find(|t| t.schema == spec.schema && t.name == spec.table)
     }
 
-    /// The key of `t` covering exactly `spec`'s columns.
-    fn key<'t>(t: &'t StmtTable, spec: &FtSpec) -> Option<&'t FtKey> {
+    /// The key of `t` covering exactly `spec`'s columns: a `FULLTEXT` key,
+    /// else a search index (`true`). 1191 when there is none, as on the
+    /// servers; 39821 when the table has search indexes but none fits.
+    fn key<'t>(t: &'t StmtTable, spec: &FtSpec) -> Result<(&'t FtKey, bool), SqlError> {
+        let miss = || {
+            if t.def.search.is_empty() {
+                no_index()
+            } else {
+                no_search_index(spec)
+            }
+        };
         let mut want: Vec<usize> = spec
             .columns
             .iter()
             .map(|c| t.def.column(c))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(miss)?;
         want.sort_unstable();
         want.dedup();
-        t.def.fulltext.iter().find(|k| {
-            let mut have = k.cols.clone();
-            have.sort_unstable();
-            have == want
-        })
+        keys_of(&t.def)
+            .find(|(k, _)| {
+                let mut have = k.cols.clone();
+                have.sort_unstable();
+                have == want
+            })
+            .ok_or_else(miss)
     }
 
     fn answer(&self, spec: &FtSpec, query: &[u8]) -> Result<Arc<AnswerBox>, SqlError> {
@@ -1005,14 +1125,14 @@ impl StmtSearch {
             return Ok(Arc::clone(a));
         }
         let t = self.table(spec).ok_or_else(no_index)?;
-        let key = Self::key(t, spec).ok_or_else(no_index)?;
+        let (key, search) = Self::key(t, spec)?;
         let m = &self.m;
         let ixs = m
             .sync_table(t.tenant, &t.def, &t.sp)
             .map_err(|e| sql_err(&e))?;
         let ix = ixs
             .into_iter()
-            .find(|x| x.def.key == key.name)
+            .find(|x| x.def.search == search && x.def.key == key.name)
             .ok_or_else(no_index)?;
         let wait = || ix.ready(m.dispatcher());
         let on_runtime = tokio::runtime::Handle::try_current()
@@ -1103,7 +1223,7 @@ impl StmtSearch {
 impl FullText for StmtSearch {
     fn check(&self, spec: &FtSpec) -> Result<(), SqlError> {
         let t = self.table(spec).ok_or_else(no_index)?;
-        Self::key(t, spec).map(|_| ()).ok_or_else(no_index)
+        Self::key(t, spec).map(|_| ())
     }
 
     fn score(

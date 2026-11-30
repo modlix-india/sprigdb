@@ -119,6 +119,10 @@ impl<U: Unit> Unit for Walled<U> {
         self.unit.leader_epoch(key)
     }
 
+    fn led_elsewhere(&self, key: &[u8]) -> bool {
+        self.unit.led_elsewhere(key)
+    }
+
     fn now_ms(&self) -> i64 {
         self.unit.now_ms()
     }

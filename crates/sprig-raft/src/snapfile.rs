@@ -33,6 +33,53 @@ use crate::{GroupId, NodeId};
 /// The bytes sent per chunk.
 pub(crate) const CHUNK: usize = 1 << 20;
 
+/// A snapshot file is synced after every this many bytes written. Unsynced,
+/// a whole unit's file sits in the page cache as dirty data, and on ext4
+/// (ordered mode) the next fsync of the Raft log on the same file system
+/// writes it out first: every write of the node waits that long (SE830).
+pub(crate) const SYNC_EVERY: u64 = 4 << 20;
+
+/// A file written in order, synced every [`SYNC_EVERY`] bytes.
+#[derive(Debug)]
+pub(crate) struct SyncedFile {
+    file: File,
+    unsynced: u64,
+    /// Syncs so far.
+    syncs: u64,
+}
+
+impl SyncedFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file,
+            unsynced: 0,
+            syncs: 0,
+        }
+    }
+
+    /// The file.
+    pub(crate) fn get_ref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl std::io::Write for SyncedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.unsynced += n as u64;
+        if self.unsynced >= SYNC_EVERY {
+            self.file.sync_data()?;
+            self.unsynced = 0;
+            self.syncs += 1;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 const MAGIC: &[u8; 8] = b"SPRGSNAP";
 
 /// The data of a snapshot whose bytes are file `id`, `len` bytes long.
@@ -82,7 +129,7 @@ pub(crate) struct Incoming {
     pub(crate) from: NodeId,
     pub(crate) total: u64,
     pub(crate) written: u64,
-    pub(crate) file: Option<File>,
+    pub(crate) file: Option<SyncedFile>,
     pub(crate) path: PathBuf,
     /// A chunk went missing or a write failed: the rest is ignored until
     /// the leader starts the transfer again.
@@ -180,9 +227,15 @@ impl Snaps {
         if offset == 0 {
             // A transfer (re)starts: transfers of the group that didn't
             // finish go; complete files stay until restored or replaced.
-            inc.retain(|(g, i), x| *g != group || (*i != id && x.written >= x.total));
+            let gone: Vec<Incoming> = inc
+                .extract_if(|&(g, i), x| g == group && (i == id || x.written < x.total))
+                .map(|(_, x)| x)
+                .collect();
+            if !gone.is_empty() {
+                retire(gone);
+            }
             let path = self.in_path(group, from, id);
-            let file = File::create(&path).ok();
+            let file = File::create(&path).ok().map(SyncedFile::new);
             let broken = file.is_none();
             inc.insert(
                 (group, id),
@@ -214,7 +267,13 @@ impl Snaps {
             // Complete: close it (the restore opens it again); older
             // complete files of the group go.
             drop(i.file.take());
-            inc.retain(|(g, i), _| *g != group || *i >= id);
+            let gone: Vec<Incoming> = inc
+                .extract_if(|&(g, i), _| g == group && i < id)
+                .map(|(_, x)| x)
+                .collect();
+            if !gone.is_empty() {
+                retire(gone);
+            }
         }
         data.len()
     }
@@ -289,6 +348,51 @@ impl Pace {
 }
 
 /// Removes `path`, ignoring a missing file.
+/// Removes snapshot files that are no longer wanted, off the caller's
+/// thread ([`drop_later`]). Each is first renamed to a name of its own
+/// (cheap): a transfer that starts again reuses the old file's path, and a
+/// late removal under that path would take the new file with it.
+pub(crate) fn retire(mut files: Vec<Incoming>) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for f in &mut files {
+        drop(f.file.take());
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let gone = f.path.with_extension(format!("gone{n}"));
+        if std::fs::rename(&f.path, &gone).is_ok() {
+            f.path = gone;
+        }
+    }
+    drop_later(files);
+}
+
+pub(crate) fn drop_later<T: Send + 'static>(x: T) {
+    // If the thread can't start, the closure (and `x` with it) is dropped
+    // right here instead.
+    let _detached = std::thread::Builder::new()
+        .name("sprig-raft-unlink".into())
+        .spawn(move || drop(x));
+}
+
 pub(crate) fn remove(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_file_is_synced_as_it_grows() {
+        let path = std::env::temp_dir().join(format!("sprig-synced-{}", std::process::id()));
+        let mut f = SyncedFile::new(File::create(&path).unwrap());
+        let chunk = vec![7u8; CHUNK];
+        for _ in 0..9 {
+            f.write_all(&chunk).unwrap();
+        }
+        // 9 MiB: synced at 4 and 8 MiB, the rest left to the caller.
+        assert_eq!(f.syncs, 2);
+        assert_eq!(f.get_ref().metadata().unwrap().len(), 9 * CHUNK as u64);
+        drop(f);
+        remove(&path);
+    }
 }

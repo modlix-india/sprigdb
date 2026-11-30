@@ -2436,6 +2436,42 @@ fn written_name(cx: &BindCtx<'_>, tables: &[TableUse], e: &Expr, text: &str) -> 
     Some(t)
 }
 
+/// Whether database `held` (a name as the catalog holds it) is the one a
+/// statement writes as `written`: exactly as written under
+/// `lower_case_table_names = 0`, so that `CRM` and `crm` are two
+/// databases; without case under 1, where the catalog holds one spelling.
+pub(crate) fn same_db(lower_case: bool, held: &str, written: &str) -> bool {
+    if lower_case {
+        held.eq_ignore_ascii_case(written)
+    } else {
+        held == written
+    }
+}
+
+/// The table of `tables` that `schema`.`name` means: the database as
+/// [`same_db`] compares it, then the table named exactly, else the one
+/// table whose name matches without case (none when several do). The
+/// tables were resolved under the tenant's rule already; this only finds
+/// which of them a name of the statement is.
+pub(crate) fn find_table<'t>(
+    tables: &'t [TableUse],
+    lower_case: bool,
+    schema: &str,
+    name: &str,
+) -> Option<&'t TableUse> {
+    let in_db = tables
+        .iter()
+        .filter(|t| same_db(lower_case, &t.db_name, schema));
+    if let Some(t) = in_db.clone().find(|t| t.def.name == name) {
+        return Some(t);
+    }
+    let mut hits = in_db.filter(|t| t.def.name.eq_ignore_ascii_case(name));
+    match (hits.next(), hits.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
+}
+
 /// The planner's catalog for one statement: exactly the tables [`analyze`]
 /// resolved, under the names the statement uses.
 pub(super) struct PlanCatalog<'a> {
@@ -2450,21 +2486,7 @@ impl<'a> PlanCatalog<'a> {
 
 impl Catalog for PlanCatalog<'_> {
     fn table(&self, schema: &str, name: &str) -> Option<Arc<PlanTable>> {
-        // Database names compare without case here; a statement names a
-        // database in one spelling, and the tables were resolved under the
-        // tenant's own rule before.
-        let mut hits = self.g.tables.iter().filter(|t| {
-            t.db_name.eq_ignore_ascii_case(schema) && t.def.name.eq_ignore_ascii_case(name)
-        });
-        let exact = self
-            .g
-            .tables
-            .iter()
-            .find(|t| t.db_name.eq_ignore_ascii_case(schema) && t.def.name == name);
-        match (exact, hits.next(), hits.next()) {
-            (Some(t), _, _) | (None, Some(t), None) => Some(Arc::clone(&t.plan)),
-            _ => None,
-        }
+        find_table(&self.g.tables, self.g.lower_case, schema, name).map(|t| Arc::clone(&t.plan))
     }
 
     fn default_schema(&self) -> Option<String> {
@@ -2479,7 +2501,9 @@ impl Catalog for PlanCatalog<'_> {
         self.g
             .sequences
             .iter()
-            .find(|s| s.db_name.eq_ignore_ascii_case(schema) && s.name.eq_ignore_ascii_case(name))
+            .find(|s| {
+                same_db(self.g.lower_case, &s.db_name, schema) && s.name.eq_ignore_ascii_case(name)
+            })
             .map_or_else(
                 || Err((4091, format!("Unknown SEQUENCE: '{name}'"))),
                 |s| s.id.clone(),
@@ -2488,30 +2512,10 @@ impl Catalog for PlanCatalog<'_> {
     }
 
     fn vector_distance(&self, schema: &str, name: &str, column: &str) -> Option<&'static str> {
-        // The table `table` resolves (an exact name first, then the one
-        // matching without case), so `T` and `t` keep their own indexes.
-        // An `IGNORED` index still gives its distance (MariaDB 11.8).
-        let same = |t: &&TableUse| t.db_name.eq_ignore_ascii_case(schema);
-        let exact = self
-            .g
-            .tables
-            .iter()
-            .filter(same)
-            .find(|t| t.def.name == name);
-        let t = if let Some(t) = exact {
-            t
-        } else {
-            let mut hits = self
-                .g
-                .tables
-                .iter()
-                .filter(same)
-                .filter(|t| t.def.name.eq_ignore_ascii_case(name));
-            let (Some(t), None) = (hits.next(), hits.next()) else {
-                return None;
-            };
-            t
-        };
+        // The table `table` resolves, so `T` and `t` (and the databases
+        // `CRM` and `crm`) keep their own indexes. An `IGNORED` index still
+        // gives its distance (MariaDB 11.8).
+        let t = find_table(&self.g.tables, self.g.lower_case, schema, name)?;
         crate::engine::table::vector_distance_of(&t.def, column)
     }
 

@@ -146,6 +146,48 @@ pub(crate) fn empty() -> &'static EngineCatalog {
     E.get_or_init(EngineCatalog::default)
 }
 
+/// The search indexes on tables (`CREATE SEARCH INDEX`, the search
+/// catalog's records), by table: each index's name and the columns of its
+/// `TEXT` fields, in field order. Empty when the catalog isn't on records
+/// or they can't be read (`MATCH` then finds no search index).
+async fn search_fields(tx: &mut SnapshotTx<'_>) -> HashMap<ObjectId, Vec<(String, Vec<String>)>> {
+    use sprig_search::def::{FieldKind, IndexDef, Source};
+    let mut out: HashMap<ObjectId, Vec<(String, Vec<String>)>> = HashMap::new();
+    if !tx.catalog_records() {
+        return out;
+    }
+    let Ok(rec) = tx.records() else {
+        return out;
+    };
+    let rows = match crate::search::catalog::SearchTables::indexes(rec).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "search indexes not read for MATCH");
+            return out;
+        }
+    };
+    for r in rows {
+        if r.state == "dropping" || r.model != "table" {
+            continue;
+        }
+        let Ok(d) = serde_json::from_value::<IndexDef>(r.definition) else {
+            continue;
+        };
+        let cols: Vec<String> = d
+            .fields
+            .iter()
+            .filter(|f| f.source == Source::Column && f.kind == FieldKind::Text)
+            .map(|f| f.source_ref.clone())
+            .collect();
+        if !cols.is_empty() {
+            out.entry(ObjectId(r.object_id))
+                .or_default()
+                .push((r.name, cols));
+        }
+    }
+    out
+}
+
 /// The catalog module.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct EngineExtension;
@@ -292,14 +334,19 @@ impl CatalogExtension for EngineExtension {
             state.created.insert(o.object_id, o.created_at);
             rows.push((o.object_id, o.db_id, o.name, o.schema_version, create_sql));
         }
+        let search = search_fields(tx).await;
         for (object, db, name, version, create_sql) in rows {
             if let Some(sql) = &create_sql {
                 state.texts.insert(object, Arc::from(sql.as_str()));
             }
-            let parsed = match create_sql {
+            let mut parsed = match create_sql {
                 Some(sql) => table::parse(object, version, db, &sql),
                 None => Err("table definition not served by the engine: no definition text".into()),
             };
+            if let (Ok(def), Some(ixs)) = (&mut parsed, search.get(&object)) {
+                let keys = super::fulltext::search_keys(def, ixs);
+                Arc::make_mut(def).search = keys;
+            }
             state.by_lower.insert((db, name.to_lowercase()), object);
             state.by_name.insert((db, name), object);
             if let Ok(def) = &parsed {

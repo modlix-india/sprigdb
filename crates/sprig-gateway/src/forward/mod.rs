@@ -368,7 +368,7 @@ fn channels() -> &'static Channels {
 }
 
 /// The peer address (`host:port`) of the node with Raft id `node`.
-async fn peer_addr(host: &Host, node: u64) -> Result<String> {
+pub(crate) async fn peer_addr(host: &Host, node: u64) -> Result<String> {
     let c = channels();
     {
         let a = c.addrs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -391,7 +391,7 @@ async fn peer_addr(host: &Host, node: u64) -> Result<String> {
     found.ok_or_else(|| failed(format!("node {node} has no peer listener registered")))
 }
 
-fn channel(host: &Host, addr: &str) -> Result<Channel> {
+pub(crate) fn channel(host: &Host, addr: &str) -> Result<Channel> {
     let c = channels();
     let scheme = if host.tls.is_some() { "https" } else { "http" };
     let uri = format!("{scheme}://{addr}");
@@ -420,7 +420,7 @@ fn channel(host: &Host, addr: &str) -> Result<Channel> {
     Ok(ch)
 }
 
-fn forget_channel(addr: &str) {
+pub(crate) fn forget_channel(addr: &str) {
     let c = channels();
     c.channels
         .lock()
