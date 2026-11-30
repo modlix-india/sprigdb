@@ -67,6 +67,10 @@ pub(crate) struct Env {
     /// The session's connection id (0: none), which keeps what a
     /// statement's `LAST_INSERT_ID(expr)` sets.
     pub conn: u64,
+    /// `character_set_connection` is `latin1`: the statement's strings are
+    /// `latin1` strings, so a binary column takes their `latin1` bytes
+    /// (SE1014).
+    pub conn_latin1: bool,
 }
 
 impl Env {
@@ -84,6 +88,7 @@ impl Env {
         no_fk_checks: false,
         last_insert_id: 0,
         conn: 0,
+        conn_latin1: false,
     };
 
     /// The session's rules from its `sql_mode` (as the backend spells it;
@@ -103,6 +108,7 @@ impl Env {
             no_fk_checks: false,
             last_insert_id: 0,
             conn: 0,
+            conn_latin1: false,
         };
         if let Some(m) = sql_mode {
             let has = |f: &str| m.split(',').any(|x| x.trim().eq_ignore_ascii_case(f));
@@ -1385,6 +1391,18 @@ fn too_long(cx: &mut Store<'_>, c: &Column) -> Result<()> {
 
 fn binary(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
     let b = match d {
+        // A statement's string (UTF-8) of a latin1 connection: its latin1
+        // bytes, as the servers store a latin1 literal (SE1014). Text
+        // latin1 can't hold, or bytes that aren't UTF-8, as they are.
+        Datum::Str(s) if cx.env.conn_latin1 && !s.is_ascii() => {
+            match std::str::from_utf8(&s)
+                .ok()
+                .and_then(|t| t.chars().map(latin1_byte).collect::<Option<Vec<u8>>>())
+            {
+                Some(l) => Bytes::from(l),
+                None => s,
+            }
+        }
         Datum::Str(s) | Datum::Bytes(s) | Datum::Json(s) => s,
         Datum::Timestamp(t) => Bytes::from(temporal::from_timestamp(t, zone(cx.env)?).to_string()),
         other => text_of(&other),

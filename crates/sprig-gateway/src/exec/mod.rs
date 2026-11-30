@@ -630,15 +630,20 @@ impl PassSession {
         // One statement per execute: probes allowed.
         self.wl_multi = false;
         self.wl_text = None;
+        // A latin1 client's text values as UTF-8, as the engine reads them
+        // (SE1012).
+        let converted;
+        let params = match literal::client_params(params, &self.client_charset()) {
+            Some(p) if self.converts_client_text() => {
+                converted = p;
+                &converted
+            }
+            _ => params,
+        };
         // The bound values of a statement run as text are written in for
         // the client's character set, as no `sql_mode` reads them as SQL
         // (`literal`, SE776).
-        let client = literal::Client::of(
-            self.bs
-                .as_ref()
-                .and_then(|b| b.vars().vars.get("character_set_client").cloned())
-                .as_deref(),
-        );
+        let client = self.text_client();
         let s = self.stmts.get_mut(stmt)?;
         if let Some(text) = s.deferred.clone() {
             // A search text: the bound values as literals.
@@ -1745,6 +1750,62 @@ impl PassSession {
         }
     }
 
+    /// The session's `character_set_client`: what the client's text and
+    /// bound values are written in.
+    fn client_charset(&self) -> literal::Client {
+        literal::Client::of(
+            self.bs
+                .as_ref()
+                .and_then(|b| b.vars().vars.get("character_set_client").cloned())
+                .as_deref(),
+        )
+    }
+
+    /// Whether the client's text and bound values are converted to UTF-8
+    /// before anything here reads them (SE1012): a `latin1` client of a
+    /// tenant without MariaDB, whose engine reads UTF-8. (MariaDB converts
+    /// for itself what is relayed to it.)
+    fn converts_client_text(&self) -> bool {
+        self.engine_only() && self.client_charset() == literal::Client::Latin1
+    }
+
+    /// Whether the client's statement text is read as the engine needs it
+    /// first (SE1012): a `latin1` client's converted, or a `binary`
+    /// client's strings (`SET NAMES binary`) written as their bytes.
+    fn rewrites_client_text(&self) -> bool {
+        self.engine_only()
+            && match self.client_charset() {
+                literal::Client::Latin1 => true,
+                literal::Client::Binary => self
+                    .bs
+                    .as_ref()
+                    .and_then(|b| b.vars().vars.get("character_set_connection"))
+                    .is_some_and(|c| c.eq_ignore_ascii_case("binary")),
+                _ => false,
+            }
+    }
+
+    /// The character set of bound values when they are written into a
+    /// statement's text (`literal::sql`, SE776): UTF-8 once they were
+    /// converted (SE1012).
+    pub(super) fn text_client(&self) -> literal::Client {
+        if self.converts_client_text() {
+            literal::Client::Utf8
+        } else {
+            self.client_charset()
+        }
+    }
+
+    /// A client's statement text as this session reads it (SE1012).
+    fn client_text(&self, sql: &Bytes) -> Bytes {
+        if !self.rewrites_client_text() {
+            return sql.clone();
+        }
+        let (lex, _) = self.lex_opts();
+        literal::client_text(sql, &self.client_charset(), lex)
+            .map_or_else(|| sql.clone(), Bytes::from)
+    }
+
     /// One request, dispatched (see `SessionExec::execute`).
     async fn run_request(
         &mut self,
@@ -1759,14 +1820,16 @@ impl PassSession {
             // engine's prepared execute doesn't carry the text path's state.
             Request::Query { sql, attrs } => {
                 if self.tenant.is_some() {
-                    Box::pin(self.tenant_query(cx, sql.clone(), attrs, out)).await
+                    let sql = self.client_text(sql);
+                    Box::pin(self.tenant_query(cx, sql, attrs, out)).await
                 } else {
                     Box::pin(self.query(cx, sql.clone(), out)).await
                 }
             }
             Request::Prepare { sql } => {
                 if self.tenant.is_some() {
-                    Box::pin(self.tenant_prepare(cx, sql.clone())).await
+                    let sql = self.client_text(sql);
+                    Box::pin(self.tenant_prepare(cx, sql)).await
                 } else {
                     Box::pin(self.prepare(cx, sql.clone())).await
                 }

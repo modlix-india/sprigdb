@@ -513,19 +513,81 @@ fn is_latin1(id: u16) -> bool {
     matches!(id, 5 | 8 | 15 | 31 | 47 | 48 | 49 | 94)
 }
 
-/// A stored string in the results' character set: a `latin1` column's
-/// bytes as UTF-8, unless the results are `latin1` too.
+/// The character set results of collation id `id` are converted to, and
+/// whether it is `utf8mb3` (UTF-8 without characters past the basic
+/// plane). `None`: `binary`, or a set the engine doesn't hold (as they
+/// are).
+fn results_charset(id: u16, mbmax: u32) -> Option<(Charset, bool)> {
+    match id {
+        63 => None,
+        _ if is_latin1(id) => Some((Charset::Latin1, false)),
+        11 | 65 => Some((Charset::Ascii, false)),
+        _ => match charset::by_id(id).map(|(n, _)| charset::charset_of(n)) {
+            Some("utf8mb4") => Some((Charset::Utf8mb4, false)),
+            Some("utf8mb3" | "utf8") => Some((Charset::Utf8mb4, true)),
+            // An id past the table's (the uca1400 collations): by width.
+            None if mbmax == 4 => Some((Charset::Utf8mb4, false)),
+            None if mbmax == 3 => Some((Charset::Utf8mb4, true)),
+            Some(_) | None => None,
+        },
+    }
+}
+
+/// A string of character set `from` in the results' character set
+/// (SE1013): as it is when the results are `NULL` or `binary`, or the
+/// string is binary or ASCII; otherwise converted, a character the
+/// results' set lacks sent as `?` (as both servers send it).
+pub(crate) fn to_results(s: &Bytes, from: Charset, results: Results) -> Bytes {
+    if from == Charset::Binary || s.is_ascii() {
+        return s.clone();
+    }
+    let Some(r) = results.cs else {
+        return s.clone();
+    };
+    let Some((to, mb3)) = results_charset(r.id, r.mbmax) else {
+        return s.clone();
+    };
+    if from == to && !(mb3 && from == Charset::Utf8mb4) {
+        return s.clone();
+    }
+    let text: std::borrow::Cow<'_, str> = match from {
+        Charset::Utf8mb4 => match std::str::from_utf8(s) {
+            Ok(t) => t.into(),
+            // Not UTF-8 (written before it was checked): as stored.
+            Err(_) => return s.clone(),
+        },
+        _ => s
+            .iter()
+            .map(|b| assign::latin1_char(*b))
+            .collect::<String>()
+            .into(),
+    };
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for ch in text.chars() {
+        match to {
+            Charset::Utf8mb4 if mb3 && u32::from(ch) > 0xFFFF => out.push(b'?'),
+            Charset::Utf8mb4 => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            Charset::Latin1 => out.push(assign::latin1_byte(ch).unwrap_or(b'?')),
+            _ => out.push(
+                u8::try_from(u32::from(ch))
+                    .ok()
+                    .filter(u8::is_ascii)
+                    .unwrap_or(b'?'),
+            ),
+        }
+    }
+    Bytes::from(out)
+}
+
+/// A stored string in the results' character set (SE1013).
 fn in_results(c: &Column, s: &Bytes, results: Results) -> Bytes {
-    // The column's character set first: only a latin1 column's bytes are
-    // ever looked at.
-    if c.collation.map(Collation::charset) != Some(Charset::Latin1) || s.is_ascii() {
-        return s.clone();
+    match c.collation {
+        Some(coll) => to_results(s, coll.charset(), results),
+        None => s.clone(),
     }
-    if results.cs.is_none_or(|r| is_latin1(r.id)) {
-        return s.clone();
-    }
-    let t: String = s.iter().map(|b| assign::latin1_char(*b)).collect();
-    Bytes::from(t)
 }
 
 /// A `FLOAT` or `DOUBLE` value's text: `plain` for a column without

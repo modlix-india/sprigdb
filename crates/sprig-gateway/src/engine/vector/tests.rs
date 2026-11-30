@@ -1567,3 +1567,62 @@ async fn a_damaged_file_fails_the_index_and_it_is_built_again() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|x| x.0 != T7);
 }
+
+/// SE1020: `TRUNCATE TABLE` moves a table's rows to a new generation
+/// under the same definition version. The index follows the new
+/// generation at its next use (the old one, emptied, is dropped with its
+/// files) and holds exactly the rows written after the switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_row_generation_moves_the_index() {
+    const T8: u64 = 61_306_000_785;
+    let _one = pressure().lock().await;
+    ROOMY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = TempDir::new();
+    let def = def();
+    let sp = Space::plain(T8, 41, Vec::new(), false, &def);
+    let eng = open(&dir.0);
+    let m = Manager::open_alone(&eng).unwrap_or_else(|e| panic!("{e}"));
+    let first = rows_of(0, 300, 0);
+    put(&eng, &def, &sp, &first).await;
+    let mut old_model = Model::new();
+    note(&mut old_model, &first);
+    let ix = m
+        .ensure_column(T8, &def, &sp, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    wait_size(&ix, &old_model, "the first generation");
+    // The truncate's switch: the same definition, rows under a new
+    // generation.
+    let sp2 = Space {
+        layout: Arc::new(crate::engine::layout::Layout {
+            row_gen: sp.layout.row_gen + 1,
+            ..(*sp.layout).clone()
+        }),
+        ..sp.clone()
+    };
+    let fresh = rows_of(1_000_000, 1_000_200, 1);
+    put(&eng, &def, &sp2, &fresh).await;
+    let mut model = Model::new();
+    note(&mut model, &fresh);
+    let moved = m
+        .index_of(T8, &def, &sp2, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index after the switch"));
+    assert_eq!(
+        moved.def.row_gen, sp2.layout.row_gen,
+        "still on the old rows"
+    );
+    assert!(moved.def.generation > ix.def.generation);
+    wait_size(&moved, &model, "the new generation");
+    check_tenant(&m, T8, &def, &sp2, &model, "after the switch", 1_000_000);
+    // The old index went, with its files.
+    assert_eq!(ix.phase(), Phase::Stopped);
+    assert!(!ix.dir.exists(), "the old index's files stayed");
+    // A later use keeps the moved index.
+    let again = m
+        .index_of(T8, &def, &sp2, 2, Metric::Euclidean)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no index"));
+    assert!(Arc::ptr_eq(&again, &moved));
+    m.shutdown();
+}

@@ -1194,7 +1194,13 @@ impl DdlExecutor for EngineDdl<'_> {
                 self.hook
                     .eng
                     .truncate(self.hook.tenant.0, &def, &self.hook.sess)
-                    .await
+                    .await?;
+                // The rows moved to a new generation under the same
+                // definition: the apply-time indexes follow them before
+                // the statement answers (SE1020).
+                super::fulltext::after_truncate(self.hook.tenant.0, &def).await;
+                super::vector::after_truncate(self.hook.tenant.0, &def).await;
+                Ok(())
             }
             Effect::Drop {
                 kind: ObjectKind::Table,

@@ -82,6 +82,8 @@ struct Load {
     /// The table as written (`t` or `db.t`).
     table: String,
     binary: bool,
+    /// `CHARACTER SET latin1`: each byte is its latin1 character (SE1016).
+    latin1: bool,
     format: Format,
     ignore_lines: u64,
     targets: Option<Vec<Target>>,
@@ -165,6 +167,7 @@ fn read(sql: &[u8], opts: LexOptions, persona: Persona) -> Result<Option<Load>> 
         ));
     }
     let mut binary = false;
+    let mut latin1 = false;
     if (is(k, b"CHARACTER") && is(k + 1, b"SET")) || is(k, b"CHARSET") {
         k += if is(k, b"CHARSET") { 1 } else { 2 };
         let cs = sig
@@ -174,6 +177,7 @@ fn read(sql: &[u8], opts: LexOptions, persona: Persona) -> Result<Option<Load>> 
         let cs = cs.trim_matches(['\'', '"', '`']);
         match cs {
             "binary" => binary = true,
+            "latin1" => latin1 = true,
             "utf8mb4" | "utf8" | "utf8mb3" | "ascii" => {}
             _ => {
                 return Err(crate::engine::not_on_engine(
@@ -340,6 +344,7 @@ fn read(sql: &[u8], opts: LexOptions, persona: Persona) -> Result<Option<Load>> 
         dup,
         table,
         binary,
+        latin1,
         format,
         ignore_lines,
         targets,
@@ -509,10 +514,18 @@ fn next_field(buf: &[u8], i: &mut usize, f: &Format, done: bool) -> Option<bool>
     next_field(buf, i, f, done)
 }
 
-/// A field as a literal of the `INSERT`.
-fn literal(v: &Field, binary: bool, nbe: bool) -> String {
+/// A field as a literal of the `INSERT`: text of a `latin1` file as its
+/// characters (SE1016).
+fn literal(v: &Field, binary: bool, latin1: bool, nbe: bool) -> String {
     match v {
         None => "NULL".to_owned(),
+        Some(b) if latin1 && !binary => {
+            let t: String = b
+                .iter()
+                .map(|x| crate::engine::assign::latin1_char(*x))
+                .collect();
+            sprig_sql::names::rewrite::sql_string(&t, nbe)
+        }
         Some(b) => match std::str::from_utf8(b) {
             Ok(t) if !binary => sprig_sql::names::rewrite::sql_string(t, nbe),
             _ => {
@@ -625,7 +638,7 @@ impl Run {
         for (k, c) in self.columns.iter().enumerate() {
             let lit = fields
                 .get(k)
-                .map(|f| literal(f, self.load.binary, self.nbe));
+                .map(|f| literal(f, self.load.binary, self.load.latin1, self.nbe));
             match (c, &self.load.targets) {
                 (Some(_), _) => row_values.push(lit.unwrap_or_else(|| "DEFAULT".to_owned())),
                 (None, Some(t)) => {
@@ -866,6 +879,16 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn a_latin1_files_fields_are_its_characters() {
+        let v: Field = Some(b"caf\xe9 \x80".to_vec());
+        // SE1016: each byte its latin1 character, written as text.
+        assert_eq!(literal(&v, false, true, false), "'caf\u{e9} \u{20ac}'");
+        // Without the clause, bytes that aren't UTF-8 stay bytes.
+        assert_eq!(literal(&v, false, false, false), "X'636166E92080'");
+        assert_eq!(literal(&None, false, true, false), "NULL");
     }
 
     #[test]

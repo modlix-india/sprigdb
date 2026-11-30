@@ -1537,8 +1537,12 @@ impl Manager {
         {
             wants.push(w.clone());
         }
+        // A table whose rows moved to a new generation (`TRUNCATE TABLE`, a
+        // copying `ALTER TABLE`) keeps its definition's version: its
+        // indexes still follow the old, emptied rows (SE1020).
         if let Some(t) = tables.get(&(tenant, object))
             && t.version == def.version
+            && t.indexes.iter().all(|x| x.def.row_gen == sp.layout.row_gen)
             && !t.indexes.iter().any(|x| x.handle.retry_due())
             && wants.iter().all(|w| {
                 t.indexes.iter().any(|x| {
@@ -2173,6 +2177,47 @@ pub(crate) async fn after_ddl(tenant: u64, cat: &super::catalog::EngineCatalog) 
         }
     }
     m.retain_tables(tenant, &|o| with.contains(&o) || docs::is_collection(o));
+    for ix in builds {
+        if ix.handle.phase() == Phase::Building {
+            let h = Arc::clone(&ix.handle);
+            let _ =
+                tokio::task::spawn_blocking(move || h.wait_built(Duration::from_secs(3600))).await;
+        }
+    }
+}
+
+/// After `TRUNCATE TABLE` of `def` (its rows under a new generation, the
+/// definition unchanged): its vector indexes are moved to the new rows,
+/// the old ones dropped with their files, and the builds waited for, as
+/// after a DDL statement (SE1020).
+pub(crate) async fn after_truncate(tenant: u64, def: &TableDef) {
+    let Some(m) = manager() else {
+        return;
+    };
+    let Ok(eng) = super::engine() else {
+        return;
+    };
+    let Ok(object) = u32::try_from(def.object.0) else {
+        return;
+    };
+    let has = lock(&m.tables).contains_key(&(tenant, object));
+    if declared(def).is_empty() && !has {
+        return;
+    }
+    let sp = match eng.space(tenant, def).await {
+        Ok(sp) => sp,
+        Err(e) => {
+            tracing::warn!(tenant, object, error = %e, "vector indexes not moved after TRUNCATE; their next use moves them");
+            return;
+        }
+    };
+    let builds = match m.sync_table(tenant, def, &sp, None) {
+        Ok(ixs) => ixs,
+        Err(e) => {
+            tracing::warn!(tenant, object, error = %e, "vector index not built after TRUNCATE");
+            return;
+        }
+    };
     for ix in builds {
         if ix.handle.phase() == Phase::Building {
             let h = Arc::clone(&ix.handle);

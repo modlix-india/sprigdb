@@ -565,6 +565,68 @@ fn member_texts(
     Some(out)
 }
 
+/// `INSERT ... SELECT`: the query's strings as the insert stores them
+/// (SE1017). A binary column takes a string's own bytes (the servers keep
+/// them: a latin1 column's latin1 bytes, a utf8mb4 one's UTF-8); any other
+/// column takes a `latin1` or `ascii` string as its characters (UTF-8, a
+/// statement's strings, which the column converts). `None`: nothing to
+/// turn.
+fn charset_rows(
+    columns: &[sprig_plan::Column],
+    target: &crate::engine::table::TableDef,
+    cols: &[usize],
+    rows: &[Vec<Datum>],
+) -> Option<Vec<Vec<Datum>>> {
+    use crate::engine::table::ColType;
+    use sprig_engine::keys::collation::Charset;
+    // Per position: `true` to hand over bytes, `false` to read latin1.
+    let mut turn: Vec<(usize, bool)> = Vec::new();
+    for (pos, c) in columns.iter().enumerate() {
+        if c.ty.kind != sprig_exec::Kind::Str {
+            continue;
+        }
+        let Some(dst) = cols.get(pos).and_then(|ci| target.columns.get(*ci)) else {
+            continue;
+        };
+        let binary = matches!(
+            dst.ty,
+            ColType::Binary { .. } | ColType::VarBinary { .. } | ColType::Blob { .. }
+        );
+        if binary {
+            turn.push((pos, true));
+        } else if matches!(c.ty.coll.charset(), Charset::Latin1 | Charset::Ascii) {
+            turn.push((pos, false));
+        }
+    }
+    let needed = rows.iter().any(|r| {
+        turn.iter()
+            .any(|(pos, _)| matches!(r.get(*pos), Some(Datum::Str(s)) if !s.is_ascii()))
+    });
+    if !needed {
+        return None;
+    }
+    let mut out = rows.to_vec();
+    for row in &mut out {
+        for (pos, bytes) in &turn {
+            let Some(d) = row.get_mut(*pos) else { continue };
+            let Datum::Str(s) = &*d else { continue };
+            if s.is_ascii() {
+                continue;
+            }
+            *d = if *bytes {
+                Datum::Bytes(s.clone())
+            } else {
+                let t: String = s
+                    .iter()
+                    .map(|x| crate::engine::assign::latin1_char(*x))
+                    .collect();
+                Datum::Str(bytes::Bytes::from(t))
+            };
+        }
+    }
+    Some(out)
+}
+
 /// The engine's prefix of a database's physical schema names.
 fn schema_prefix(tenant: u64, db: DbId) -> String {
     format!("t{tenant}_d{}_", db.0)
@@ -618,9 +680,24 @@ impl PassSession {
         // `SET` column as its text, which the target checks against its
         // own members (1265); only a number column takes its member
         // number (SE773). The query hands over member numbers.
+        let mut given: Option<Vec<Vec<Datum>>> = None;
         if let crate::engine::plan::Op::Insert { cols, .. } = &p.op
             && let Some(texts) = member_texts(&g, &p.table, cols, &rows.rows)
         {
+            given = Some(texts);
+        }
+        // Strings as the target stores them (SE1017).
+        if let crate::engine::plan::Op::Insert { cols, .. } = &p.op
+            && let Some(turned) = charset_rows(
+                &rows.columns,
+                &p.table,
+                cols,
+                given.as_deref().unwrap_or(&rows.rows),
+            )
+        {
+            given = Some(turned);
+        }
+        if let Some(texts) = given {
             match plan::bind_insert_rows(&bcx, &ins, &texts, rows.columns.len())? {
                 Some(q) => p = q,
                 None => return Err(not_on_engine("INSERT ... SELECT")),
@@ -814,6 +891,8 @@ impl PassSession {
                 ),
                 env: crate::engine::assign::Env {
                     no_fk_checks: off(get("foreign_key_checks")),
+                    conn_latin1: get("character_set_connection")
+                        .is_some_and(|c| c.trim().eq_ignore_ascii_case("latin1")),
                     ..crate::engine::assign::Env::from_vars(
                         persona == sprig_proto_mysql::Persona::MySql84,
                         get("sql_mode"),
@@ -3062,12 +3141,7 @@ impl PassSession {
         {
             // The bound values as literals (`literal`, SE776), then the
             // text path.
-            let client = crate::exec::literal::Client::of(
-                self.bs
-                    .as_ref()
-                    .and_then(|b| b.vars().vars.get("character_set_client").cloned())
-                    .as_deref(),
-            );
+            let client = self.text_client();
             let values: Vec<String> = self
                 .stmts
                 .get_mut(stmt)?

@@ -1164,14 +1164,29 @@ impl ResultSink for Capture {
 }
 
 /// A captured column's value as a user variable's, or `None` when the
-/// text isn't UTF-8 or ASCII (its character set isn't the variable's).
+/// text isn't UTF-8, `latin1` or ASCII (its character set isn't the
+/// variable's). A `latin1` session's results come as `latin1`: the
+/// variable keeps their characters as UTF-8 (SE1013).
 fn captured(col: &ColumnDef, v: Option<&[u8]>) -> Option<VarValue> {
     if let Some(b) = v
         && !b.is_ascii()
         && col.charset != 63
-        && !charset::by_id(col.charset).is_some_and(|(n, _)| n.starts_with("utf8"))
     {
-        return None;
+        match charset::by_id(col.charset).map(|(n, _)| n) {
+            Some(n) if n.starts_with("utf8") => {}
+            Some(n) if n.starts_with("latin1") => {
+                let t: String = b
+                    .iter()
+                    .map(|x| crate::engine::assign::latin1_char(*x))
+                    .collect();
+                return Some(VarValue::from_column(
+                    col.col_type,
+                    col.charset,
+                    Some(t.as_bytes()),
+                ));
+            }
+            _ => return None,
+        }
     }
     Some(VarValue::from_column(col.col_type, col.charset, v))
 }
@@ -1359,7 +1374,14 @@ impl PassSession {
             let Some(v) = captured(col, row.first().and_then(|c| c.as_deref())) else {
                 return Ok(None);
             };
-            let v = if collated {
+            // A latin1 session's text is kept as text (UTF-8): the
+            // variable's own collation would be latin1's, which the
+            // engine's variable reads don't take (SE1013).
+            let latin1 = row
+                .get(1)
+                .and_then(|c| c.as_deref())
+                .is_some_and(|c| c.starts_with(b"latin1_") || c.starts_with(b"ascii_"));
+            let v = if collated && !latin1 {
                 v.with_collation(row.get(1).and_then(|c| c.as_deref()))
             } else {
                 v

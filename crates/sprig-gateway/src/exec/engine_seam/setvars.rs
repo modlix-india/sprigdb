@@ -16,6 +16,7 @@
 //! | `SET max_recursive_iterations = n \| DEFAULT` (3307; 3306's `cte_max_recursion_depth` arrives under this name) | as is (`WITH RECURSIVE`'s limit) |
 //! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
 //! | `SET NAMES cs [COLLATE c]` (a character set the engine knows) | `character_set_client`, `_connection`, `_results`, `collation_connection` (without `COLLATE`: the session's `character_set_collations` entry, else the default) |
+//! | `SET character_set_client \| character_set_results = cs` (a character set the engine knows; `_results` also `NULL`), `SET character_set_connection = cs` (with `collation_connection` as `SET NAMES cs` gives it), `SET collation_connection = c` (with its character set) (SE1015) | as is; `NULL` as `NULL` |
 //!
 //! Switches: `autocommit`, `foreign_key_checks`, `unique_checks`,
 //! `sql_notes`, `sql_warnings`, `sql_safe_updates`, `sql_auto_is_null`,
@@ -196,6 +197,18 @@ pub(super) enum Assign {
     /// `default_storage_engine`: the engine as written (`DEFAULT`:
     /// `InnoDB`); each persona checks it against its own engines.
     Engine(String),
+    /// `SET character_set_client | _connection | _results = cs`, `SET
+    /// collation_connection = c` (SE1015): the variable, and the character
+    /// set (`NULL` for `character_set_results`) or the collation and its
+    /// character set.
+    Charset {
+        /// The variable.
+        var: &'static str,
+        /// The character set as the server names it, or `NULL`.
+        charset: &'static str,
+        /// `collation_connection`'s value.
+        collation: Option<String>,
+    },
     /// `SET NAMES cs [COLLATE c]`: the character set as the server names
     /// it, and the collation (checked to belong to it) when one is given.
     Names {
@@ -375,6 +388,17 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
         .ok()?;
         return Some(Assign::SqlMode(v));
     }
+    if let Some(var) = [
+        "character_set_client",
+        "character_set_connection",
+        "character_set_results",
+        "collation_connection",
+    ]
+    .into_iter()
+    .find(|v| *v == name)
+    {
+        return charset_var(var, value, sql, opts);
+    }
     if name == "time_zone" {
         if value.kind != TokenKind::String {
             return None;
@@ -517,6 +541,54 @@ fn names(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
         _ => return None,
     };
     Some(Assign::Names { charset, collation })
+}
+
+/// `SET character_set_* = cs` or `collation_connection = c` (SE1015): a
+/// character set (collation) the engine knows, as a word or a string;
+/// `character_set_results` also takes `NULL`. Anything else (`DEFAULT`, a
+/// set the engine lacks) stays MariaDB's.
+fn charset_var(var: &'static str, value: &Token, sql: &[u8], opts: LexOptions) -> Option<Assign> {
+    let text = match value.kind {
+        TokenKind::Word | TokenKind::QuotedIdent => {
+            String::from_utf8_lossy(&lex::ident_value(value.bytes(sql))).into_owned()
+        }
+        TokenKind::String => String::from_utf8(lex::string_value(
+            value.bytes(sql),
+            opts.no_backslash_escapes,
+        )?)
+        .ok()?,
+        _ => return None,
+    };
+    if var == "collation_connection" {
+        let (name, of) = crate::engine::define::collation(&text)?;
+        if !matches!(of, "utf8mb4" | "utf8mb3" | "latin1" | "ascii" | "binary") {
+            return None;
+        }
+        return Some(Assign::Charset {
+            var,
+            charset: of,
+            collation: Some(name),
+        });
+    }
+    if value.kind == TokenKind::Word && text.eq_ignore_ascii_case("null") {
+        return (var == "character_set_results").then_some(Assign::Charset {
+            var,
+            charset: "NULL",
+            collation: None,
+        });
+    }
+    if text.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    // Only the sets the gateway reads and converts text of (SE1012,
+    // SE1013); the servers refuse `ucs2`, `utf16` and `utf32` for a client.
+    let charset = crate::engine::define::charset_name(&text)
+        .filter(|c| matches!(*c, "utf8mb4" | "utf8mb3" | "latin1" | "ascii" | "binary"))?;
+    Some(Assign::Charset {
+        var,
+        charset,
+        collation: None,
+    })
 }
 
 /// The collation `SET NAMES cs` gives without `COLLATE`: the session's
@@ -763,6 +835,42 @@ impl PassSession {
                             });
                         }
                     }
+                    Assign::Charset {
+                        var,
+                        charset,
+                        collation,
+                    } => {
+                        let mut set = vec![(*var, (*charset).to_owned())];
+                        match *var {
+                            "character_set_connection" => set.push((
+                                "collation_connection",
+                                names_collation(
+                                    charset,
+                                    bs.vars()
+                                        .vars
+                                        .get("character_set_collations")
+                                        .map(String::as_str),
+                                ),
+                            )),
+                            "collation_connection" => {
+                                set = vec![
+                                    (
+                                        "collation_connection",
+                                        collation.clone().unwrap_or_default(),
+                                    ),
+                                    ("character_set_connection", (*charset).to_owned()),
+                                ];
+                            }
+                            _ => {}
+                        }
+                        for (n, v) in set {
+                            bs.vars_mut().vars.insert(n.to_owned(), v.clone());
+                            changes.push(SessionChange::SystemVariable {
+                                name: Bytes::from_static(n.as_bytes()),
+                                value: Bytes::from(v),
+                            });
+                        }
+                    }
                     Assign::Gateway { name, value } => {
                         bs.vars_mut()
                             .gateway_vars
@@ -787,8 +895,19 @@ impl PassSession {
         }
         // From here on MySQL reports the results character set's
         // collation, not the handshake's.
-        if assigns.iter().any(|a| matches!(a, Assign::Names { .. })) {
+        if assigns.iter().any(|a| {
+            matches!(a, Assign::Names { .. })
+                || matches!(a, Assign::Charset { var, .. } if *var == "character_set_results")
+        }) {
             self.eng.results_set = true;
+        }
+        // The login's character set is settled: the session named its own
+        // (with no MariaDB, nothing else settles it; SE1015).
+        if assigns
+            .iter()
+            .any(|a| matches!(a, Assign::Names { .. } | Assign::Charset { .. }))
+        {
+            self.bs(cx).vars_mut().login_charset = None;
         }
         for a in &assigns {
             if let Assign::LockWait(n) = a {
@@ -944,6 +1063,39 @@ mod tests {
             "utf8mb4_bin"
         );
         assert_eq!(names_collation("latin1", None), "latin1_swedish_ci");
+    }
+
+    #[test]
+    fn set_character_set_variables() {
+        let c = |var: &'static str, charset: &'static str, coll: Option<&str>| Assign::Charset {
+            var,
+            charset,
+            collation: coll.map(str::to_owned),
+        };
+        assert_eq!(
+            p("SET character_set_client = latin1"),
+            Some(vec![c("character_set_client", "latin1", None)])
+        );
+        assert_eq!(
+            p("SET SESSION character_set_results = NULL, character_set_connection = 'utf8'"),
+            Some(vec![
+                c("character_set_results", "NULL", None),
+                c("character_set_connection", "utf8mb3", None)
+            ])
+        );
+        assert_eq!(
+            p("SET @@collation_connection = latin1_bin"),
+            Some(vec![c(
+                "collation_connection",
+                "latin1",
+                Some("latin1_bin")
+            )])
+        );
+        // NULL only for the results; DEFAULT and unknown sets stay MariaDB's.
+        assert_eq!(p("SET character_set_client = NULL"), None);
+        assert_eq!(p("SET character_set_results = DEFAULT"), None);
+        assert_eq!(p("SET character_set_client = gbk"), None);
+        assert_eq!(p("SET character_set_results = latin2"), None);
     }
 
     #[test]

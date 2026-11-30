@@ -21,6 +21,11 @@ use crate::engine::table;
 
 const TENANT: u64 = 61_306_000_777;
 
+/// Taken by the tests that build indexes while others search: run beside
+/// each other, `builds_follows_and_recovers` fails now and then (a race of
+/// its own, seen before SE1020's test existed, 1 run in 6 on the build VM).
+static BUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -89,12 +94,24 @@ fn search(
     mode: FtMode,
     q: &str,
 ) -> Vec<(i64, f32)> {
+    search_of(TENANT, m, def, sp, mode, q)
+}
+
+/// [`search`] of tenant `tenant`'s table.
+fn search_of(
+    tenant: u64,
+    m: &Arc<Manager>,
+    def: &Arc<TableDef>,
+    sp: &Space,
+    mode: FtMode,
+    q: &str,
+) -> Vec<(i64, f32)> {
     let s = StmtSearch::new(
         m,
         vec![StmtTable {
             schema: "db".into(),
             name: "docs".into(),
-            tenant: TENANT,
+            tenant,
             def: Arc::clone(def),
             sp: sp.clone(),
         }],
@@ -247,6 +264,7 @@ async fn a_page_of_the_best_rows_is_the_start_of_the_whole_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)] // one scenario: build, follow, restart, drop
 async fn builds_follows_and_recovers() {
+    let _one = BUILDS.lock().await;
     let dir = TempDir::new();
     let def = def();
     assert_eq!(def.fulltext.len(), 1);
@@ -516,4 +534,68 @@ fn collation_terms_fold_and_keep_prefixes() {
     let bin =
         CollationFold::new(Collation::from_name("utf8mb4_bin").unwrap_or_else(|| panic!("coll")));
     assert_ne!(bin.term("Cafe"), bin.term("cafe"));
+}
+
+/// SE1020: `TRUNCATE TABLE` moves the rows to a new generation under the
+/// same definition version. `MATCH` then searches an index of the new
+/// generation: the old rows are never found, the new ones are (before,
+/// the index stayed on the old, emptied rows and found nothing new).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_row_generation_moves_the_index() {
+    // A tenant of its own: the other tests in this module run at the same
+    // time on `TENANT`'s indexes.
+    const T9: u64 = 61_306_000_790;
+    let _one = BUILDS.lock().await;
+    let dir = TempDir::new();
+    let def = def();
+    let eng = open(&dir.0);
+    let m = Manager::open(&eng, false).unwrap_or_else(|e| panic!("{e}"));
+    let sp = Space::plain(T9, 40, Vec::new(), false, &def);
+    let old = [
+        (1, "MySQL tutorial", "DBMS stands for DataBase"),
+        (2, "Optimizing MySQL", "In this tutorial we show"),
+    ];
+    put(&eng, &def, &sp, &old).await;
+    let first = m
+        .sync_table(T9, &def, &sp)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        by_id(search_of(T9, &m, &def, &sp, FtMode::Natural, "tutorial"))
+            .iter()
+            .map(|x| x.0)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let sp2 = Space {
+        layout: Arc::new(crate::engine::layout::Layout {
+            row_gen: sp.layout.row_gen + 1,
+            ..(*sp.layout).clone()
+        }),
+        ..sp.clone()
+    };
+    let fresh = [
+        (7, "A tutorial on vectors", "after the truncate"),
+        (8, "Postgres", "nothing about it"),
+    ];
+    put(&eng, &def, &sp2, &fresh).await;
+    let hist: Vec<(i64, Option<(&str, &str)>)> =
+        fresh.iter().map(|(i, t, b)| (*i, Some((*t, *b)))).collect();
+    for (mode, q) in [
+        (FtMode::Natural, "tutorial"),
+        (FtMode::Boolean, "+truncate"),
+        (FtMode::Natural, "postgres mysql"),
+    ] {
+        assert_eq!(
+            by_id(search_of(T9, &m, &def, &sp2, mode, q)),
+            by_id(expect(&hist, mode, q)),
+            "{q}"
+        );
+    }
+    let moved = m
+        .sync_table(T9, &def, &sp2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(moved[0].def.row_gen, sp2.layout.row_gen);
+    assert!(moved[0].def.generation > first[0].def.generation);
+    assert!(!first[0].dir.exists(), "the old index's files stayed");
+    m.shutdown();
 }

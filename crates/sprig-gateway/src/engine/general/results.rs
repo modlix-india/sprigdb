@@ -19,7 +19,7 @@ use sprig_proto_mysql::resultset::{ColumnFlags, column_type};
 use sprig_proto_mysql::{ColumnDef, Value};
 
 use super::General;
-use crate::engine::assign::{self, Env};
+use crate::engine::assign::Env;
 use crate::engine::meta::{self, Results};
 use crate::engine::row::Datum;
 use crate::engine::temporal;
@@ -567,30 +567,16 @@ pub(crate) fn layout(g: &General, cols: &[sprig_plan::Column], results: Results)
     Layout { shapes, defs }
 }
 
-/// A `latin1` string in the results character set: as UTF-8, unless the
-/// results are `latin1` too.
-fn from_latin1(s: Bytes, coll: Collation, results: Results) -> Bytes {
-    if coll.charset() != Charset::Latin1 || s.is_ascii() {
-        return s;
-    }
-    if results
-        .cs
-        .is_none_or(|r| matches!(r.id, 5 | 8 | 15 | 31 | 47 | 48 | 49 | 94))
-    {
-        return s;
-    }
-    Bytes::from(
-        s.iter()
-            .map(|b| assign::latin1_char(*b))
-            .collect::<String>(),
-    )
-}
-
 /// A computed value's text.
 fn value_text(v: &Datum, ty: &ExprType, results: Results) -> Option<Bytes> {
     let t = sprig_exec::value_text(v, ty, exec_persona(results))?;
     Some(if ty.kind == Kind::Str {
-        from_latin1(t, ty.coll, results)
+        // `value_text` gives latin1 and ascii text as UTF-8 already.
+        let from = match ty.coll.charset() {
+            Charset::Binary => Charset::Binary,
+            _ => Charset::Utf8mb4,
+        };
+        meta::to_results(&t, from, results)
     } else {
         t
     })
