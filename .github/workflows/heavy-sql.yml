@@ -1,6 +1,5 @@
 # Heavy SQL suites (tier 1 and 2 SQL suites, differential against MySQL
-# 8.4, mysql-test-run subsets), which are too big for a laptop and run on CI
-# runners:
+# 8.4), which are too big for a laptop and run on CI runners:
 #
 #   clients          the tier 1 drivers' own suites (deploy/compose/clients):
 #                    MySQL Connector/J in its five chunks plus DateTimeTest,
@@ -9,8 +8,6 @@
 #                    MariaDB Connector/J
 #   hibernate-orm    Hibernate ORM 6.6.33's own hibernate-core suite
 #                    (-Pdb=mysql_ci), in shards by package
-#   mysql-test-run   MySQL 8.4.11's own mysql-test-run.pl, the curated list
-#                    in deploy/compose/clients/mysql-test-run/tests.txt
 #
 # Each job starts a SprigDB stack (.github/actions/sprig-stack: Compose's
 # MariaDB 11.8 node and a release gateway, tenant acme) and a reference
@@ -19,9 +16,13 @@
 # same persona (deploy/compose/ci/sql-suite.sh). It fails only on an outcome
 # that neither the expected file (deploy/compose/clients/expected/) nor the
 # reference run explains. Every download (images, repositories, Maven,
-# Gradle, pip and npm packages, MySQL's test package) happens on the runner;
+# Gradle, pip and npm packages) happens on the runner;
 # each is pinned in deploy/compose/clients/versions.txt, run.sh or the
 # files it names.
+#
+# The servers' own test suites (MySQL's mysql-test-run, MariaDB's mysql-test)
+# are not run: they are GPL, and the clean-room rule (29 Nov 2026) keeps
+# their tests out of the project.
 #
 # Nightly, and on demand with a choice of jobs. The protocol suites (AMQP,
 # Kafka, MongoDB, Bolt) are in heavy-protocols.yml.
@@ -33,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: "Which jobs: all, or a comma-separated list of clients, hibernate-orm, mysql-test-run, tier2"
+        description: "Which jobs: all, or a comma-separated list of clients, hibernate-orm, tier2"
         required: false
         default: all
 
@@ -149,40 +150,6 @@ jobs:
         if: always()
         with:
           name: heavy-sql-hibernate-orm-${{ matrix.shard }}
-          path: |
-            target/ci-results
-            deploy/compose/.gateway-dev/*.log
-          if-no-files-found: ignore
-      - name: Stop
-        if: always()
-        run: deploy/compose/ci/stack-down.sh
-
-  mysql-test-run:
-    name: mysql-test-run subsets (${{ matrix.persona }})
-    if: >-
-      github.event_name == 'schedule' ||
-      inputs.jobs == 'all' || contains(inputs.jobs, 'mysql-test-run')
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        # MySQL's tests through 3306 against MySQL 8.4; through 3307 against
-        # MariaDB 11.8, where they show what a MariaDB server itself fails.
-        persona: [mysql, mariadb]
-    env:
-      SPRIG_CLIENTS_MEMORY: 2g
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/sprig-stack
-      - name: Start the reference server
-        run: deploy/compose/ci/refs.sh up ${{ matrix.persona }}
-      - name: Run the tests (reference, then gateway)
-        run: deploy/compose/ci/sql-suite.sh mysql-test-run ${{ matrix.persona }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: heavy-sql-mysql-test-run-${{ matrix.persona }}
           path: |
             target/ci-results
             deploy/compose/.gateway-dev/*.log

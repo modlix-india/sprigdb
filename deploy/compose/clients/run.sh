@@ -6,12 +6,10 @@
 #
 # <suite>    go-sql-driver, mysql2, pymysql, mysqlclient, mariadb-connector-j,
 #            mysql-connector-j, php-mysqli, php-pdo-mysql, sqlalchemy,
-#            hibernate-orm or mysql-test-run (versions.txt pins each to a
-#            release tag; the PHP suites come from the source tarball inside
-#            the connector matrix's PHP image, mysql-test-run from MySQL's
-#            test package in an image built from mysql-test-run/Dockerfile).
-#            hibernate-orm and mysql-test-run need more memory than a
-#            laptop's 768 MB rule allows: they run in CI
+#            or hibernate-orm (versions.txt pins each to a release tag; the
+#            PHP suites come from the source tarball inside the connector
+#            matrix's PHP image). hibernate-orm needs more memory than a
+#            laptop's 768 MB rule allows: it runs in CI
 #            (.github/workflows/heavy-sql.yml)
 # <persona>  mysql or mariadb: which server the endpoint stands for
 #
@@ -49,8 +47,6 @@
 #   SPRIG_CLIENTS_BASELINE    the target label of a reference run of the
 #                             same suite (baseline-mysql): a test that didn't
 #                             pass there isn't counted here (summarize.py)
-#   SPRIG_CLIENTS_TESTS       mysql-test-run: the test list (default
-#                             mysql-test-run/tests.txt)
 #
 # Expected files can `exclude` tests per target. They keep statements of
 # 16 MiB and more away from gateways: the development clusters keep MariaDB's
@@ -99,8 +95,8 @@ if [[ $REPO == image:* ]]; then
   # The suite ships inside an image (the PHP extensions' tests are in the
   # official image's /usr/src/php.tar.xz): nothing to clone.
   mkdir -p "$SRC"
-  # Built from the suite's own directory when it has a Dockerfile
-  # (mysql-test-run), else the connector matrix's PHP image.
+  # Built from the suite's own directory when it has a Dockerfile, else the
+  # connector matrix's PHP image.
   ctx=$HERE/../connectors/php
   [[ -f $HERE/$SUITE/Dockerfile ]] && ctx=$HERE/$SUITE
   docker image inspect "${REPO#image:}" >/dev/null 2>&1 ||
@@ -330,23 +326,6 @@ case $SUITE in
                :hibernate-core:test $T > /out/gradle.log 2>&1;
              mkdir -p /out/junit && find . -path "*/test-results/*" -name "TEST-*.xml" -exec cp {} /out/junit/ \; ; true' ||
       true
-    ;;
-  mysql-test-run)
-    # MySQL's own mysql-test-run.pl, from the mysql-community-test package
-    # of the pinned 8.4 release (mysql-test-run/Dockerfile), run against the
-    # target as an external server (--extern): the curated test list in
-    # mysql-test-run/tests.txt, a database test, no restarts (tests that
-    # need one skip themselves). Each test compares its output with the
-    # .result MySQL recorded, so a run against the MySQL 8.4 reference
-    # first (SPRIG_CLIENTS_BASELINE) separates the tests extern mode can't
-    # run from SprigDB's differences.
-    if [[ $setup == 1 ]]; then
-      sql -e "DROP DATABASE IF EXISTS test; CREATE DATABASE test; DROP DATABASE IF EXISTS mtr; CREATE DATABASE mtr"
-    fi
-    FORMAT=mtr
-    suite_run --entrypoint bash -v "$HERE:/clients:ro" \
-      -e TESTS_FILE="${SPRIG_CLIENTS_TESTS:-/clients/mysql-test-run/tests.txt}" -- "${REPO#image:}" \
-      /clients/mysql-test-run/run-mtr.sh
     ;;
   *)
     echo "suite $SUITE: not wired yet" >&2

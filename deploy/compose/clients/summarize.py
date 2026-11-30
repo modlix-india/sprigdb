@@ -5,8 +5,7 @@ expected/<suite>.txt.
 
 <format> is gojson (go test -json), junit (JUnit XML files anywhere under
 <results-dir>/raw: pytest, Maven Surefire, Gradle), poku (the mysql2
-runner's output, one result per test file) or mtr (mysql-test-run.pl's
-log, raw/mtr.log, one result per test case).
+runner's output, one result per test file).
 
 With SPRIG_CLIENTS_BASELINE=<tests.tsv> (CI's heavy-suite jobs, which run
 each suite on a reference server first, in the same job), a test the
@@ -147,40 +146,6 @@ def parse_poku(raw):
     return result
 
 
-MTR_LINE = re.compile(
-    r"^\[\s*\d+%\]\s+(\S+)(?:\s+'([^']*)')?\s+\[\s*(pass|fail|skipped|disabled)\s*\]\s*(.*)$"
-)
-
-
-def parse_mtr(raw):
-    """mysql-test-run.pl prints `[ 12%] main.group_by  [ pass ]  1234` per
-    test case (with a combination in quotes when the suite has several).
-    A failure's reason is the first `mysqltest: ...` or diff line after it."""
-    result = {}
-    path = os.path.join(raw, "mtr.log")
-    with open(path, encoding="utf-8", errors="replace") as f:
-        lines = [ANSI.sub("", l.rstrip("\n")) for l in f]
-    for i, line in enumerate(lines):
-        m = MTR_LINE.match(line.strip())
-        if not m:
-            continue
-        name, combo, mark, tail = m.groups()
-        tid = f"{name}:{combo}" if combo else name
-        status = {"pass": "pass", "fail": "fail"}.get(mark, "skip")
-        msg = ""
-        if status == "fail":
-            for nxt in lines[i + 1 : i + 60]:
-                s = nxt.strip()
-                if s.startswith("mysqltest:") or s.startswith(("+", "-")) and not s.startswith(("+++", "---")):
-                    msg = s[:240]
-                    break
-        elif status == "skip":
-            msg = tail.strip()[:240]
-        # A retried test reports again: the last report wins.
-        result[tid] = (status, msg)
-    return result
-
-
 def load_baseline(path):
     """tests.tsv of the same suite on the reference: test -> status."""
     base = {}
@@ -230,7 +195,7 @@ def main():
         return
     suite, target, fmt, results, expected = sys.argv[1:6]
     raw = os.path.join(results, "raw")
-    parser = {"gojson": parse_gojson, "junit": parse_junit, "poku": parse_poku, "mtr": parse_mtr}[fmt]
+    parser = {"gojson": parse_gojson, "junit": parse_junit, "poku": parse_poku}[fmt]
     tests = parser(raw)
     rules = load_expected(expected, target)
     baseline = load_baseline(os.environ.get("SPRIG_CLIENTS_BASELINE", ""))
