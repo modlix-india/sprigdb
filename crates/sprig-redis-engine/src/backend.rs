@@ -53,6 +53,8 @@ impl Tenants {
 /// collection uids. Each tenant's are on a unit walled to its own keys.
 struct Open<U: Unit> {
     dbs: HashMap<(u64, u32), Arc<EngineDb<Walled<U>>>>,
+    /// `KeyValue` API namespaces, by tenant and object ([`crate::kvdir`]).
+    namespaces: HashMap<(u64, u32), Arc<EngineDb<Walled<U>>>>,
     uids: HashMap<u64, Arc<Uids<Walled<U>>>>,
     waiters: HashMap<u64, Arc<Waiters>>,
     notify: HashMap<u64, Arc<Notifier>>,
@@ -88,6 +90,7 @@ impl<U: Unit> Backend<U> {
             databases: databases.max(1),
             open: Mutex::new(Open {
                 dbs: HashMap::new(),
+                namespaces: HashMap::new(),
                 uids: HashMap::new(),
                 waiters: HashMap::new(),
                 notify: HashMap::new(),
@@ -166,13 +169,49 @@ impl<U: Unit> Backend<U> {
     }
 
     /// The node's unit, for `tenant`'s keys alone.
-    fn walled(&self, tenant: u64) -> Arc<Walled<U>> {
+    pub fn walled(&self, tenant: u64) -> Arc<Walled<U>> {
         Arc::new(Walled::new(Arc::clone(&self.unit), tenant))
+    }
+
+    /// The `KeyValue` API namespace of `tenant` in `object` (one of
+    /// [`crate::kvdir`]'s), as a database of its own: `SELECT 0` is the
+    /// only database it sees, it shares the tenant's collection uids, and
+    /// it records no keyspace events. `None` for another object.
+    pub fn namespace_db(&self, tenant: u64, object: u32) -> Option<Arc<EngineDb<Walled<U>>>> {
+        if !crate::kvdir::is_namespace(object) {
+            return None;
+        }
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = &mut *open;
+        let uids = open
+            .uids
+            .entry(tenant)
+            .or_insert_with(|| Uids::new(self.walled(tenant), tenant));
+        let waiters = open.waiters.entry(tenant).or_default();
+        let d = open.namespaces.entry((tenant, object)).or_insert_with(|| {
+            let space = Space { tenant, object };
+            EngineDb::new(
+                self.walled(tenant),
+                space,
+                Arc::from(vec![space]),
+                Arc::clone(uids),
+                Arc::clone(&self.versions),
+                Arc::clone(waiters),
+            )
+        });
+        Some(Arc::clone(d))
     }
 
     /// The databases opened so far, with their tenants' notifications.
     fn spaces(&self) -> Vec<(Space, Arc<Notifier>)> {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        // Namespaces record no events: a notifier of their own, never on.
+        let quiet = Arc::new(Notifier::new(Arc::clone(&self.sink)));
+        let namespaces: Vec<(Space, Arc<Notifier>)> = open
+            .namespaces
+            .values()
+            .map(|d| (d.space(), Arc::clone(&quiet)))
+            .collect();
         open.dbs
             .values()
             .map(|d| {
@@ -184,6 +223,7 @@ impl<U: Unit> Backend<U> {
                     .unwrap_or_else(|| Arc::new(Notifier::new(Arc::clone(&self.sink))));
                 (s, n)
             })
+            .chain(namespaces)
             .collect()
     }
 

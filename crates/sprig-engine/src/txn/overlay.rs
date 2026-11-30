@@ -40,6 +40,17 @@ impl PendingVersion {
 pub struct Overlay {
     map: RwLock<BTreeMap<Bytes, Vec<PendingVersion>>>,
     versions: AtomicUsize,
+    /// About what the pending versions hold in memory: keys, values and
+    /// [`VERSION_OVERHEAD`] each (the memory governor's view, SE900).
+    bytes: AtomicUsize,
+}
+
+/// What one pending version costs beside its key and value: its slot in
+/// the map, the version itself and its ticket.
+pub const VERSION_OVERHEAD: usize = 96;
+
+fn version_bytes(key: &[u8], v: &PendingVersion) -> usize {
+    key.len() + v.value.as_ref().map_or(0, Bytes::len) + VERSION_OVERHEAD
 }
 
 impl Overlay {
@@ -67,6 +78,12 @@ impl Overlay {
         self.versions.load(Ordering::Acquire)
     }
 
+    /// About how many bytes the pending versions hold.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Acquire)
+    }
+
     /// Adds one commit's versions.
     pub fn insert<'a>(
         &self,
@@ -76,15 +93,19 @@ impl Overlay {
     ) {
         let mut m = self.write();
         let mut n = 0;
+        let mut b = 0;
         for (k, v) in writes {
-            m.entry(k.clone()).or_default().push(PendingVersion {
+            let pv = PendingVersion {
                 ts,
                 value: v.clone(),
                 ticket: ticket.clone(),
-            });
+            };
+            b += version_bytes(k, &pv);
+            m.entry(k.clone()).or_default().push(pv);
             n += 1;
         }
         self.versions.fetch_add(n, Ordering::AcqRel);
+        self.bytes.fetch_add(b, Ordering::AcqRel);
     }
 
     /// The newest pending version of `key` with `ts <= at`.
@@ -169,12 +190,15 @@ impl Overlay {
             .map(|(k, _)| k.clone())
             .collect();
         let mut n = 0;
+        let mut b = 0;
         for k in gone {
             if let Some(vs) = m.remove(&k) {
                 n += vs.len();
+                b += vs.iter().map(|v| version_bytes(&k, v)).sum::<usize>();
             }
         }
         self.versions.fetch_sub(n, Ordering::AcqRel);
+        self.bytes.fetch_sub(b, Ordering::AcqRel);
         n
     }
 
@@ -189,11 +213,17 @@ impl Overlay {
     ) {
         let mut m = self.write();
         let mut n = 0;
+        let mut b = 0;
         for k in keys {
             if let Some(vs) = m.get_mut(k) {
                 let before = vs.len();
                 vs.retain(|v| {
-                    v.index() != index || v.ticket.unit_key().unwrap_or(u64::MAX) != unit
+                    let keep =
+                        v.index() != index || v.ticket.unit_key().unwrap_or(u64::MAX) != unit;
+                    if !keep {
+                        b += version_bytes(k, v);
+                    }
+                    keep
                 });
                 n += before - vs.len();
                 if vs.is_empty() {
@@ -202,5 +232,6 @@ impl Overlay {
             }
         }
         self.versions.fetch_sub(n, Ordering::AcqRel);
+        self.bytes.fetch_sub(b, Ordering::AcqRel);
     }
 }

@@ -1639,9 +1639,12 @@ fn a_restart_holds_only_what_the_store_lacks() {
     {
         let r = &c.replicas[&victim];
         r.engine.checkpoint().unwrap();
+        // SE895: the floor keeps the whole log on disk, not in memory: a
+        // group holds only its 4 MiB tail of written entries.
+        let held = r.node.node().log_mem_bytes();
         assert!(
-            r.node.node().log_mem_bytes() > 20 << 20,
-            "the log should still be whole before the restart"
+            held < 6 << 20,
+            "a lagging floor held {held} bytes of log in memory"
         );
         let first = r.node.node().log_first_index(unit.0);
         assert!(

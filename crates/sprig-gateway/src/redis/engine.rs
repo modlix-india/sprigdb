@@ -17,6 +17,31 @@ use sprig_proto_redis::Frame;
 use sprig_redis::engine::{EngineBackend, EngineDatabase, session_command};
 use sprig_redis_engine::{Backend, EngineUnit, Tenants};
 
+/// The node's [`NodeEngine`], for the `KeyValue` API's namespaces stored
+/// on the engine (the last one the Redis front end made).
+fn node() -> &'static std::sync::Mutex<std::sync::Weak<NodeEngine>> {
+    static N: OnceLock<std::sync::Mutex<std::sync::Weak<NodeEngine>>> = OnceLock::new();
+    N.get_or_init(|| std::sync::Mutex::new(std::sync::Weak::new()))
+}
+
+/// Makes `n` the node's engine backend for the `KeyValue` API.
+pub(crate) fn register(n: &Arc<NodeEngine>) {
+    *node()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(n);
+}
+
+/// The node's Redis-layout backend on the engine (opened on first use),
+/// for the `KeyValue` API's namespaces (LLD 33 step 1); `None` when the
+/// engine didn't open.
+pub(crate) fn node_backend() -> Option<Arc<Backend<EngineUnit>>> {
+    let n = node()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()?;
+    n.backend().cloned()
+}
+
 /// The node's Redis databases on the engine, started on first use.
 #[derive(Debug)]
 pub struct NodeEngine {

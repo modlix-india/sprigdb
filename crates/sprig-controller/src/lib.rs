@@ -489,7 +489,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         // definitions gets their catalog modules at creation.
         Arc::new(inherit_loop::WithMessagingModules::new(
             balancer_loop::WithDecisions(users::AuthHooks),
-            locator.clone(),
+            Arc::clone(&auth_records),
         )),
         Arc::clone(&clock),
         Some(settings.live.clone()),

@@ -368,8 +368,12 @@ impl<U: Unit> EngineScript for ScriptTxn<U> {
         touched.sort_unstable();
         touched.dedup();
         // In flight from the bump until the commit returned (SE640).
-        let writing = self.db.versions.writing(&touched, self.flushed);
         let mut b = b;
+        // A namespace's keys carry the API's version (SE951).
+        if self.db.is_namespace() {
+            super::kv::stamp_touched(&mut b, &touched).map_err(|e| script_failed(&e))?;
+        }
+        let writing = self.db.versions.writing(&touched, self.flushed);
         crate::notify::add_note(&mut b, self.db.space.tenant, &self.events)
             .map_err(|e| script_failed(&e))?;
         let ticket = b.commit().map_err(|e| script_failed(&e))?;

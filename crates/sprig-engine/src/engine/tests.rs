@@ -778,3 +778,81 @@ fn plain_writes_commit_with_the_transaction_or_not_at_all() {
     assert_eq!(read(5), None);
     assert_eq!(read(1).as_deref(), Some(&b"one"[..]));
 }
+
+/// SE446 / SE890: under a governor, write sets are charged to the
+/// transaction pool; it grows into the block cache, and past what the
+/// governor can make room for the statement is refused retryably (39003),
+/// the transaction stays open, and the memory comes back at the end.
+#[test]
+fn governed_write_sets_take_room_from_caches_then_refuse_retryably() {
+    use sprig_common::memgov::{Class, Config, Governor};
+    let dir = TempDir::new("gov-txn");
+    let mut conf = cfg(dir.path(), StoreKind::Rocks);
+    // Small floors: a 64 MiB engine starts below the default ones.
+    let gov = Governor::new(
+        0,
+        Config {
+            floors: Config::parse_floors("block_cache=16,memtables=8").unwrap(),
+            ..Config::default()
+        },
+    );
+    conf.governor = Some(Arc::clone(&gov));
+    let e = Engine::open(conf).unwrap();
+    // 64 MiB: block cache 25.6, memtables 9.6, txn 6.4, query 12.8,
+    // index 6.4.
+    assert_eq!(gov.budget(), 64 << 20);
+    let block_start = gov.view(Class::BlockCache).cap;
+    let (rocks_block, _) = e.inner.rocks.as_ref().unwrap().memory_limits();
+    assert_eq!(
+        rocks_block as u64, block_start,
+        "the cache was sized by the governor"
+    );
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let value = vec![7u8; 64 << 10];
+    // 3 MiB written cost 12 MiB at commit (the buffer and three copies,
+    // SE901): past the pool's 6.4, taken from the block cache.
+    for i in 0..48 {
+        t.put(row_key(i), value.clone()).unwrap();
+    }
+    assert!(t.charged_bytes() >= 12 << 20);
+    let block_now = gov.view(Class::BlockCache).cap;
+    assert!(block_now < block_start, "the block cache gave room");
+    let (rocks_block, _) = e.inner.rocks.as_ref().unwrap().memory_limits();
+    assert_eq!(
+        rocks_block as u64, block_now,
+        "and RocksDB's cache shrank with it"
+    );
+    // Keep writing until the governor can make no more room.
+    let mut refused = None;
+    for i in 48..2000 {
+        // One statement per row, as a session's statements are: a refusal
+        // rolls back only its own statement.
+        t.begin_statement();
+        if let Err(err) = t.put(row_key(i), value.clone()) {
+            refused = Some((i, err));
+            break;
+        }
+    }
+    let (at, err) = refused.expect("refused before 125 MiB written on a 64 MiB budget");
+    assert_eq!(err.code(), Some(sprig_common::SprigCode::MemoryLimit));
+    assert!(err.retryable, "{err}");
+    // Every cache gave what it could first: what is left above its floor
+    // is less than one charge step.
+    for class in [Class::BlockCache, Class::Memtables] {
+        let view = gov.view(class);
+        assert!(
+            view.cap.saturating_sub(view.floor) < 1 << 20,
+            "{class}: {view:?}"
+        );
+    }
+    // The transaction is still open and holds what it wrote before.
+    let before = t
+        .get(&row_key(at - 1), ReadMode::Snapshot)
+        .unwrap()
+        .expect_ready()
+        .unwrap();
+    assert!(before.is_some());
+    let held = t.charged_bytes();
+    t.rollback();
+    assert_eq!(e.budgets().txn.used(), 0, "{held} bytes given back");
+}

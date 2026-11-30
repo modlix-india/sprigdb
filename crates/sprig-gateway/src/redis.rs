@@ -335,6 +335,8 @@ impl RedisFrontend {
         // Tenants whose Redis databases live on the storage engine.
         let node = Arc::new(engine::NodeEngine::from_env(env.config().databases));
         env.set_engine(Arc::clone(&node) as Arc<dyn sprig_redis::engine::EngineBackend>);
+        // The `KeyValue` API's namespaces on the engine share it (LLD 33).
+        engine::register(&node);
         // `sprig_redis_commands_total`, from the connection loop's counts,
         // while this front end exists.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -877,6 +879,13 @@ pub(crate) struct SqlSession {
 }
 
 impl SqlSession {
+    /// Whether the session's user holds `action` on `name` of database
+    /// `db` (a grant on the name or on the database): the `KeyValue` API's
+    /// check on a namespace stored on the engine, where no statement runs.
+    pub(crate) fn may(&self, action: sprig_auth::authz::Action, db: &str, name: &str) -> bool {
+        self.exec.holds_privilege_on(action, db, Some(name)) == Some(true)
+    }
+
     /// Opens the principal's own executor session.
     pub(crate) fn open(
         sessions: &Arc<SessionTable>,

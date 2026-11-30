@@ -54,6 +54,11 @@ use crate::target::BackupTarget;
 /// The engine log floor the archiver holds.
 pub const FLOOR: &str = "backup";
 const MAGIC: &[u8; 8] = b"SPRBKL1\0";
+/// Indexes an archive pass reads first; later reads are sized from what
+/// the earlier ones brought ([`MAX_READ`] at most).
+const FIRST_READ: u64 = 16;
+/// The most indexes one read of the log asks for.
+const MAX_READ: u64 = 1024;
 
 /// When segments close.
 #[derive(Debug, Clone)]
@@ -448,13 +453,18 @@ impl Archiver {
         let key = keys.key_for(u.0)?;
         let replicated = engine.is_replicated_unit(u);
         let (mut segs, mut n, mut bytes, mut gap) = (0u64, 0u64, 0u64, false);
+        // Indexes per read, sized from the entries read so far so that one
+        // read brings about what the segment has room for (SE903): a bulk
+        // load's entries are up to 1 MiB each, and 1024 of them in one read
+        // held a gigabyte at once.
+        let mut step: u64 = FIRST_READ;
         'segments: while floor < applied {
             // Read in steps, cutting the segment at its size limits.
             let mut seg: Vec<LogEntry> = Vec::new();
             let mut seg_bytes = 0usize;
             let mut next = floor + 1;
             'fill: while next <= applied {
-                let to = (next + 1024).min(applied + 1);
+                let to = (next + step).min(applied + 1);
                 let first_held = engine.log_first_index_of(u);
                 if seg.is_empty() && first_held.is_some_and(|f| f > next) {
                     // The log was trimmed past the floor (it was set too
@@ -479,6 +489,14 @@ impl Archiver {
                 if !replicated && got.is_empty() {
                     break;
                 }
+                let read: usize = got.iter().map(|e| e.data.len()).sum();
+                let per_index = (read as u64 / (to - next).max(1)).max(1);
+                let room = self
+                    .cfg
+                    .segment_bytes
+                    .saturating_sub(seg_bytes + read)
+                    .max(1) as u64;
+                step = (room / per_index).clamp(1, MAX_READ);
                 for e in got {
                     if e.index < next || (!replicated && e.index != next) {
                         return Err(SprigError::internal(format!(

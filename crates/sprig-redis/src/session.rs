@@ -129,6 +129,9 @@ pub struct Session {
     ns_override: Option<sprig_kv::Namespace>,
     /// The selected database, when it lives on the storage engine.
     engine: Option<Arc<dyn crate::engine::EngineDatabase>>,
+    /// A fixed `engine`: the API's namespace object on the engine (no
+    /// `SELECT` or login changes it).
+    engine_fixed: Option<Arc<dyn crate::engine::EngineDatabase>>,
     /// Keys watched on the storage engine, with what `EXEC` checks (only
     /// those still in `watched` count).
     engine_watched: Vec<crate::engine::Watched>,
@@ -192,6 +195,7 @@ impl Session {
             dc_hint: None,
             ns_override: None,
             engine: None,
+            engine_fixed: None,
             engine_watched: Vec::new(),
         }
     }
@@ -206,6 +210,23 @@ impl Session {
         let mut s = Self::new(env, auth, "api");
         s.login = Some(login);
         s.ns_override = Some(ns);
+        s
+    }
+
+    /// A logged-in session on one namespace that is an object of the
+    /// storage engine (the API's `Exec` on an engine database, LLD 33 step
+    /// 1): its data commands run on `db`; privileges are checked on the
+    /// namespace's database.
+    pub fn with_engine_namespace(
+        env: Arc<Env>,
+        auth: Arc<dyn Auth>,
+        login: Login,
+        ns: sprig_kv::Namespace,
+        db: Arc<dyn crate::engine::EngineDatabase>,
+    ) -> Self {
+        let mut s = Self::with_login(env, auth, login, ns);
+        s.engine = Some(Arc::clone(&db));
+        s.engine_fixed = Some(db);
         s
     }
 
@@ -433,10 +454,13 @@ impl Session {
             return false;
         };
         let rights = crate::authz::need(name, args, spec, e.runs(name)).rights();
-        !rights.is_empty()
-            && l.sql
-                .holds_on_database(rights, &self.env.config().logical_database)
-                == Some(false)
+        let cfg = self.env.config();
+        // An API namespace's rights are on its own database.
+        let database = self
+            .ns_override
+            .as_ref()
+            .map_or(cfg.logical_database.as_str(), |n| n.database.as_str());
+        !rights.is_empty() && l.sql.holds_on_database(rights, database) == Some(false)
     }
 
     /// The `-NOPERM` reply when the user may not run command `name`.
@@ -519,6 +543,10 @@ impl Session {
     /// Looks up whether the selected database lives on the storage engine
     /// (after a login and on `SELECT`).
     fn refresh_engine(&mut self) {
+        if let Some(e) = &self.engine_fixed {
+            self.engine = Some(Arc::clone(e));
+            return;
+        }
         self.engine = match (&self.login, &self.ns_override, self.env.engine()) {
             (Some(l), None, Some(b)) => {
                 let placed = l.sql.engine_placed(&self.env.config().logical_database);
@@ -825,7 +853,13 @@ impl Session {
                 let Some(n) = parse_i64(&a[1]) else {
                     return one(reply::not_int());
                 };
-                if n < 0 || n >= i64::from(self.env.config().databases) {
+                // An API namespace on the engine is one database, 0.
+                let count = if self.engine_fixed.is_some() {
+                    1
+                } else {
+                    i64::from(self.env.config().databases)
+                };
+                if n < 0 || n >= count {
                     return one(Frame::err("DB index is out of range"));
                 }
                 self.db = u32::try_from(n).unwrap_or(0);

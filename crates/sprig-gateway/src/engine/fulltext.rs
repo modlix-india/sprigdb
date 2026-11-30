@@ -374,6 +374,8 @@ pub(crate) struct FtKind {
     store: FtStore,
     an: Analyzer,
     ex: Mutex<Extract>,
+    /// The writer's buffer, charged to the node's memory governor.
+    _mem: super::memgov::Charge,
 }
 
 /// The table's layout as its record says now (`None`: it has none).
@@ -488,6 +490,10 @@ impl IndexStore for FtKind {
 
     fn commit(&self, applied: u64) -> Result<()> {
         self.store.commit(applied)
+    }
+
+    fn flush_build(&self) -> Result<()> {
+        self.store.flush_build()
     }
 }
 
@@ -660,6 +666,10 @@ fn kind_of(
         def: def.clone(),
         store,
         ex: Mutex::new(ex),
+        _mem: super::memgov::Charge::new(
+            sprig_common::memgov::Class::FulltextWriter,
+            MIN_WRITER_BYTES as u64,
+        ),
     }))
 }
 

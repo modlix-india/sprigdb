@@ -1111,12 +1111,13 @@ async fn long_loops_over_rows_go_back_to_the_runtime() {
         "  KEY `ka` (`a`)\n",
         "  KEY `ka` (`a`),\n  KEY `ks` (`s`)\n",
     );
-    let (r, n) = polled(change(
+    // Boxed: a DDL change's future is larger than clippy's limit.
+    let (r, n) = polled(Box::pin(change(
         &e,
         &mut f,
         "ALTER TABLE t ADD INDEX ks (s)",
         &with_s,
-    ))
+    )))
     .await;
     r.unwrap();
     assert!(
@@ -1124,12 +1125,13 @@ async fn long_loops_over_rows_go_back_to_the_runtime() {
         "an index build over {ROWS} rows was polled {n} times"
     );
     let rekeyed = with_s.replace("PRIMARY KEY (`id`)", "PRIMARY KEY (`n`,`id`)");
-    let (r, n) = polled(change(
+    // Boxed: a DDL change's future is larger than clippy's limit.
+    let (r, n) = polled(Box::pin(change(
         &e,
         &mut f,
         "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (n, id)",
         &rekeyed,
-    ))
+    )))
     .await;
     r.unwrap();
     assert!(n > least, "a {ROWS}-row table copy was polled {n} times");

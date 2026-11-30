@@ -362,7 +362,13 @@ impl KvSvc {
         body: serde_json::Value,
     ) -> std::result::Result<serde_json::Value, Status> {
         metrics::counter!("sprig_api_requests_total", "service" => "sprig.v1.KeyValue", "method" => rpc.to_owned(), "protocol" => "grpc").increment(1);
-        super::kv::call(&self.0.engine, c, &format!("KeyValue.{rpc}"), &body)
+        let method = format!("KeyValue.{rpc}");
+        // A tenant another node leads: the call runs there, as over REST
+        // (only the leader commits the namespace's writes).
+        if let Some(v) = forward(&self.0, c, &method, "", body.clone(), None).await? {
+            return Ok(v);
+        }
+        super::kv::call(&self.0.engine, c, &method, &body)
             .await
             .map_err(|e| st(&e))
     }

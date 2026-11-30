@@ -61,6 +61,7 @@ pub(crate) mod infoschema_static;
 pub(crate) mod keys;
 pub(crate) mod layout;
 pub(crate) mod locking;
+pub(crate) mod memgov;
 pub(crate) mod meta;
 pub(crate) mod multiwrite;
 pub(crate) mod paramtype;

@@ -392,6 +392,28 @@ impl FtStore {
         Ok(())
     }
 
+    /// Writes what is pending of a build to the files without claiming
+    /// any log position (the commit's payload is empty, so a reopen finds
+    /// the index never committed and builds it again), and forgets the
+    /// pending rows. A build calls it every so many rows: the pending rows
+    /// of 3M documents held about 2 GB until the build's one commit
+    /// (SE909).
+    ///
+    /// # Errors
+    /// Tantivy's.
+    pub fn flush_build(&self) -> Result<()> {
+        let mut p = lock(&self.pending);
+        {
+            let mut w = self.w();
+            let mut c = w.prepare_commit().map_err(|e| terr("prepare", e))?;
+            c.set_payload("");
+            c.commit().map_err(|e| terr("commit", e))?;
+        }
+        self.reader.reload().map_err(|e| terr("reload", e))?;
+        *p = Pending::default();
+        Ok(())
+    }
+
     /// The last commit, to search.
     #[must_use]
     pub fn snapshot(&self) -> FtSnapshot {
@@ -732,5 +754,27 @@ mod tests {
         assert_eq!(snap.raw_df(&a.term("mysql").0), 4);
         let h = snap.hits(&rank(&parse_natural("mysql", &a), &snap));
         assert_eq!(h.iter().find(|h| h.key == [0]).map(|h| h.seq), Some(2));
+    }
+
+    /// SE909: a build's flush writes its rows without claiming a log
+    /// position (a reopen builds again), and forgets the pending rows.
+    #[test]
+    fn a_build_flush_claims_no_position() {
+        let a = Analyzer::new(Rules::default(), Arc::new(LowerFold));
+        let st = FtStore::open(None, MIN_WRITER_BYTES).unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..10u8 {
+            st.upsert(&[i], &[i], u64::from(i), toks(&a, "mysql tutorial"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        st.flush_build().unwrap_or_else(|e| panic!("{e}"));
+        assert!(lock(&st.pending).rows.is_empty(), "pending rows forgotten");
+        assert_eq!(st.applied().unwrap_or_else(|e| panic!("{e}")), None);
+        assert_eq!(st.snapshot().num_docs(), 10);
+        // The same row again: found in the files, no new version.
+        st.upsert(&[3], &[3], 3, toks(&a, "mysql tutorial"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        st.commit(9).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(st.applied().unwrap_or_else(|e| panic!("{e}")), Some(9));
+        assert_eq!(st.snapshot().num_docs(), 10);
     }
 }

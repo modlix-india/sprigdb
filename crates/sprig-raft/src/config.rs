@@ -38,7 +38,11 @@ pub struct RaftConfig {
     pub liveness_timeout: Duration,
     /// The most entry bytes in one append message.
     pub max_size_per_msg: u64,
-    /// The most append messages in flight to one follower.
+    /// The most append messages in flight to one follower. With
+    /// [`RaftConfig::max_size_per_msg`] this bounds what a leader builds
+    /// and queues for a follower that fell behind: 32 x 1 MiB. At 256 a
+    /// capped leader built 256 MiB of appends per lagging follower in one
+    /// turn (and as much again in frames) and was OOM-killed (SE905).
     pub max_inflight_msgs: usize,
     /// For state machines that don't keep their own state across a
     /// restart: once this many entries are applied past the last snapshot,
@@ -137,6 +141,11 @@ pub struct RaftConfig {
     /// while the entries above it come to at most this; past it the leader
     /// trims anyway and builds a newer snapshot when the replica asks.
     pub snapshot_pin_bytes: u64,
+    /// The most bytes of written log entries a group holds in memory (the
+    /// newest: what a leader sends next). Older ones are read back from the
+    /// log store when needed (SE890). The node's memory governor may lower
+    /// it (`raft_tail`). Zero keeps every entry in memory, as before.
+    pub memory_tail_bytes: u64,
 }
 
 /// [`RaftConfig::recovery_cap`]: `None` for a group means no cap.
@@ -174,7 +183,7 @@ impl Default for RaftConfig {
             liveness_interval: Duration::from_millis(300),
             liveness_timeout: Duration::from_millis(1500),
             max_size_per_msg: 1 << 20,
-            max_inflight_msgs: 256,
+            max_inflight_msgs: 32,
             compact_after: 1024,
             snapshot_retry_ticks: 30,
             auto_create: true,
@@ -191,6 +200,7 @@ impl Default for RaftConfig {
             recovery_cap: None,
             retain_log_bytes: 64 << 20,
             snapshot_pin_bytes: 256 << 20,
+            memory_tail_bytes: 4 << 20,
         }
     }
 }

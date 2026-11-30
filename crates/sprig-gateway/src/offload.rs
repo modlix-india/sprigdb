@@ -116,6 +116,10 @@ async fn run_inner<F: Future>(
     }
     // A closed semaphore can't happen (it is never closed); run anyway.
     let _permit = permits().acquire().await.ok();
+    // A large request's working set is charged to the node's memory
+    // governor before it is parsed; while the node is short it waits,
+    // holding only its text (SE900, SE906).
+    let _mem = crate::engine::memgov::admit_large(size).await;
     metrics::counter!("sprig_gateway_large_requests_total").increment(1);
     let started = std::time::Instant::now();
     let out = tokio::task::block_in_place(|| Handle::current().block_on(fut));

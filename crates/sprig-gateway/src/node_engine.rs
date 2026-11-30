@@ -1094,6 +1094,9 @@ pub fn engine() -> Result<Engine> {
     ENGINE
         .get_or_init(|| {
             let mut cfg = config_from_env().map_err(|e| e.message.clone())?;
+            // SE890: one memory governor per node sizes the engine's caches
+            // and pools from the node's load, starting at the engine's share.
+            cfg.governor = Some(crate::engine::memgov::governor(cfg.budget.engine_bytes()));
             simulate_syncs_from_env();
             let raft = raft_from(|k| std::env::var(k).ok()).map_err(|e| e.message.clone())?;
             let dir = cfg.data_dir.display().to_string();
@@ -1118,6 +1121,7 @@ pub fn engine() -> Result<Engine> {
                     // only MongoDB, Redis or Kafka had none until something
                     // opened the SQL backend (SE937).
                     crate::engine::fulltext::start(&e);
+                    crate::engine::memgov::report_on(&e);
                     Ok(e)
                 }
                 Err(e) => {

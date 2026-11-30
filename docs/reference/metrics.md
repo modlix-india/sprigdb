@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-529 metrics in 60 groups.
+544 metrics in 61 groups.
 
 ## `sprig_advisor_*`
 
@@ -475,6 +475,26 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_lookup_orphans_removed_total` | counter | - | sprig-shard | Orphan entries removed from unique lookup indexes, whose owner row no longer exists, by the orphan scan that runs every `lookup.orphan_scan_hours` and after a lookup index is rebuilt. Unit: count. |
 | `sprig_lookup_publish_fenced_total` | counter | - | sprig-shard | Gateways fenced because they didn't acknowledge a lookup change within `lookup.publish_timeout_ms`: their leases were revoked, so they reload the tenant's catalog before their next statement of it. Unit: gateways. |
 | `sprig_lookup_publish_seconds` | histogram | - | sprig-shard | How long a lookup change waited for every gateway of the DC to load the new catalog version (fenced gateways included). Unit: seconds. |
+
+## `sprig_memory_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_memory_budget_bytes` | gauge | - | sprig-common | Memory the node's memory governor gives the engine's caches and pools now. It starts at the engine's share and follows the node: it grows while more than the reserve is free and a cache wants more, up to `memory.max_pct` of the limit, and shrinks when less than the reserve is free. Unit: bytes. |
+| `sprig_memory_class_cap_bytes` | gauge | `class` | sprig-common | What the governor gives one class of memory now; `class` is block_cache, memtables, vector_hot, vector_links, vector_compressed, fulltext_writer, raft_tail, query, txn or index. A cache evicts down to it; a pool refuses past it only when no cache can give room. Unit: bytes. |
+| `sprig_memory_class_hit_ratio` | gauge | `class` | sprig-common | Hits over hits and misses of one cache in the governor's last tick (1 s); `class` as for `sprig_memory_class_cap_bytes`. Absent for classes that don't read. Unit: ratio. |
+| `sprig_memory_class_miss_read_bytes_per_second` | gauge | `class` | sprig-common | Bytes one cache read from disk because of misses, per second, smoothed: the cost the governor weighs when it moves memory toward a cache. Unit: bytes per second. |
+| `sprig_memory_class_miss_read_bytes_total` | counter | `class` | sprig-common | Bytes one cache read from disk because of misses since the process started. Unit: bytes. |
+| `sprig_memory_class_used_bytes` | gauge | `class` | sprig-common | What one class of memory holds now; `class` as for `sprig_memory_class_cap_bytes`. Unit: bytes. |
+| `sprig_memory_free_bytes` | gauge | - | sprig-common | The governor's budget not given to any cache or pool. Unit: bytes. |
+| `sprig_memory_large_request_waits_total` | counter | - | sprig-gateway | Large requests (at least `gateway.large_statement_bytes`, such as a bulk load's multi-row statements) that waited before they were parsed, under write admission: the node was short of memory, or the governor could not yet make room for the request's working set. Unit: count. |
+| `sprig_memory_limit_bytes` | gauge | - | sprig-common | The process's memory limit as the governor reads it: its cgroup's, else the machine's. Unit: bytes. |
+| `sprig_memory_moved_bytes_total` | counter | `from`, `reason`, `to` | sprig-common | Bytes moved by the node's memory governor; labels as for `sprig_memory_moves_total`. Unit: bytes. |
+| `sprig_memory_moves_total` | counter | `from`, `reason`, `to` | sprig-common | Moves of memory by the node's governor; `from` and `to` are classes (or `free`, the unspent budget), `reason` is request (a pool or cache asked for room), grow (free budget to a cache whose misses cost reads), rebalance (a step from a cheap cache to a costly one), pressure (the node was short of its reserve) or decay (a pool gave back what it didn't use). Unit: count. |
+| `sprig_memory_refusals_total` | counter | `class` | sprig-common | Requests for room the governor could not meet after shrinking every cache before the class to its floor; `class` is the class that asked. A pool's request then fails with its error (39003 for transactions). Unit: count. |
+| `sprig_memory_write_wait_seconds` | histogram | - | sprig-common | How long a statement's first write waited for memory under write admission: the node was short of a quarter or more of its memory governor's reserve, so the write waited for commits to apply and caches to give memory back. Unit: seconds. |
+| `sprig_memory_write_waits_total` | counter | - | sprig-common | Statements whose first write waited for memory under write admission. Unit: count. |
+| `sprig_memory_writes_refused_total` | counter | - | sprig-common | Writes refused with 39003 (retryable) after waiting `memory.write_wait_ms` for memory under write admission: the statement was rolled back, the transaction stayed open. Unit: count. |
 
 ## `sprig_meta_*`
 

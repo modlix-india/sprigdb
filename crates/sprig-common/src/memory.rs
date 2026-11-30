@@ -114,12 +114,38 @@ mod glibc {
         pub(super) keepcost: usize,
     }
 
-    // SAFETY: both are glibc's own functions with these exact C
-    // signatures (malloc.h, glibc 2.33 and later); the binary links glibc.
+    // SAFETY: these are glibc's own functions with these exact C
+    // signatures (malloc.h, glibc 2.33 and later; sys/prctl.h); the binary
+    // links glibc.
     #[allow(unsafe_code)]
     unsafe extern "C" {
         pub(super) fn mallinfo2() -> MallInfo2;
         pub(super) fn malloc_trim(pad: usize) -> i32;
+        pub(super) fn prctl(option: i32, ...) -> i32;
+    }
+
+    /// `PR_SET_THP_DISABLE` (linux/prctl.h).
+    pub(super) const PR_SET_THP_DISABLE: i32 = 41;
+}
+
+/// Turns transparent huge pages off for this process (Linux,
+/// `PR_SET_THP_DISABLE`), before its heaps grow: mimalloc asks for huge
+/// pages on its arenas, and on the capped bulk load they made its share of
+/// the resident set about 200 MB larger than the same heap in 4 KiB pages
+/// (SE908). True if the kernel took it.
+#[must_use = "whether the kernel took it"]
+pub fn disable_thp() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: prctl with PR_SET_THP_DISABLE takes integer arguments only
+        // and changes nothing but the process's THP flag.
+        #[allow(unsafe_code)]
+        let r = unsafe { glibc::prctl(glibc::PR_SET_THP_DISABLE, 1u64, 0u64, 0u64, 0u64) };
+        r == 0
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
     }
 }
 
@@ -185,6 +211,25 @@ pub fn rss_bytes() -> Option<u64> {
         .parse()
         .ok()?;
     Some(kb << 10)
+}
+
+/// The process's anonymous and shared resident memory in bytes (`RssAnon`
+/// plus `RssShmem`), on Linux: what a cgroup can't take back. Mapped files
+/// (`RssFile`: full-text indexes, read-only maps) are page cache the kernel
+/// reclaims first, so the memory governor leaves them out (SE890).
+#[must_use]
+pub fn anon_rss_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        s.lines()
+            .find_map(|l| l.strip_prefix(name))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    Some((field("RssAnon:")? + field("RssShmem:").unwrap_or(0)) << 10)
 }
 
 /// The total memory of the machine in bytes (`MemTotal`), on Linux.
@@ -256,7 +301,18 @@ pub fn under_pressure(rss: u64, limit: u64) -> bool {
 /// growth is what says glibc took memory from the system again.
 #[must_use]
 pub fn trim_due(rss: u64, limit: u64, last: Option<LastTrim>) -> bool {
-    if !under_pressure(rss, limit) {
+    trim_due_asked(rss, limit, last, false)
+}
+
+/// [`trim_due`], where `asked` says the node's memory governor found the
+/// node under pressure ([`request_trim`]). Pressure then needs no RSS share
+/// and no growth since the last trim (the governor holds writes back while
+/// it is short, so the process may not grow again): only
+/// [`URGENT_TRIM_GAP`] and the last trim's cost ([`TRIM_COST_FACTOR`])
+/// hold, and [`worth_trimming`] still decides.
+#[must_use]
+pub fn trim_due_asked(rss: u64, limit: u64, last: Option<LastTrim>, asked: bool) -> bool {
+    if !asked && !under_pressure(rss, limit) {
         return false;
     }
     let Some(last) = last else {
@@ -265,10 +321,25 @@ pub fn trim_due(rss: u64, limit: u64, last: Option<LastTrim>) -> bool {
     if last.ago < last.took.saturating_mul(TRIM_COST_FACTOR) {
         return false;
     }
+    if asked {
+        return last.ago >= URGENT_TRIM_GAP;
+    }
     if rss >= limit / 100 * URGENT_PERCENT {
         return rss > last.rss && last.ago >= URGENT_TRIM_GAP;
     }
     rss >= last.rss.saturating_add(TRIM_FLOOR) && last.ago >= TRIM_GAP
+}
+
+/// Set by [`request_trim`], taken by the trimmer's next check.
+static TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the trimmer ([`start_trimmer`]) to treat its next check as under
+/// pressure: the node's memory governor calls it when less than its reserve
+/// is available (`Governor::on_pressure`). The trimmer still trims only
+/// when [`trim_due_asked`] and [`worth_trimming`] say so: the governor
+/// never trims the allocator itself (SE825, SE891).
+pub fn request_trim() {
+    TRIM_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Starts a thread that reads the process's RSS and its memory limit every
@@ -299,8 +370,9 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                 // moved into its cgroup after it started, or a limit changed
                 // while it runs (`systemctl set-property`), is seen at once.
                 let limit = memory_limit();
+                let asked = TRIM_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed);
                 let due = match (rss, limit) {
-                    (Some(r), Some(l)) => trim_due(
+                    (Some(r), Some(l)) => trim_due_asked(
                         r,
                         l,
                         last.map(|(rss, at, took)| LastTrim {
@@ -308,6 +380,7 @@ pub fn start_trimmer(every: Duration, also: Option<fn()>) {
                             ago: at.elapsed(),
                             took,
                         }),
+                        asked,
                     ),
                     _ => false,
                 };
@@ -493,10 +566,45 @@ mod tests {
         assert!(trim_due(mb(4000), mb(4096), slow(119)));
     }
 
+    #[test]
+    fn a_governor_request_counts_as_pressure_but_keeps_the_gaps() {
+        let mb = |n: u64| n << 20;
+        let limit = mb(1280);
+        // 900 MiB of 1,280 is under SE825's 80%: no trim of its own...
+        assert!(!trim_due(mb(900), limit, None));
+        // ...but the governor's request (its reserve breached) is pressure.
+        assert!(trim_due_asked(mb(900), limit, None, true));
+        // After a trim: no growth needed (writes are held), but the urgent
+        // gap and the last trim's cost still hold.
+        let last = |ago_ms: u64, took_ms: u64| {
+            Some(LastTrim {
+                rss: mb(900),
+                ago: Duration::from_millis(ago_ms),
+                took: Duration::from_millis(took_ms),
+            })
+        };
+        assert!(
+            !trim_due_asked(mb(900), limit, last(4_000, 20), true),
+            "within 5 s"
+        );
+        assert!(trim_due_asked(mb(900), limit, last(5_000, 20), true));
+        assert!(
+            !trim_due_asked(mb(900), limit, last(9_000, 200), true),
+            "a 200 ms trim: 10 s"
+        );
+        assert!(
+            !trim_due(mb(900), limit, last(60_000, 20)),
+            "not asked: SE825's rule"
+        );
+        request_trim();
+        assert!(TRIM_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_rss_and_the_machine_memory_are_read() {
         assert!(rss_bytes().is_some_and(|r| r > 0));
+        assert!(anon_rss_bytes().is_some_and(|r| r > 0 && Some(r) <= rss_bytes()));
         assert!(mem_total().is_some_and(|m| m > 0));
         assert!(memory_limit().is_some_and(|m| m > 0));
     }
@@ -507,5 +615,6 @@ mod tests {
         let s = malloc_stats().expect("glibc");
         assert!(s.in_use > 0);
         let _ = trim();
+        assert!(disable_thp(), "PR_SET_THP_DISABLE");
     }
 }

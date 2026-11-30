@@ -52,6 +52,11 @@ pub struct RocksOptions {
     pub tuning: crate::config::RocksTuning,
     /// The version GC rule compactions of `data` run, if any.
     pub gc: Option<GcRule>,
+    /// The cache is resized live (a node memory governor sizes it): an LRU
+    /// cache, which evicts at once when its capacity drops. Otherwise a
+    /// `HyperClock` cache, which evicts only when something is inserted
+    /// (SE904).
+    pub resizable: bool,
 }
 
 impl std::fmt::Debug for RocksOptions {
@@ -61,6 +66,7 @@ impl std::fmt::Debug for RocksOptions {
             .field("memtable_bytes", &self.memtable_bytes)
             .field("tuning", &self.tuning)
             .field("gc", &self.gc.is_some())
+            .field("resizable", &self.resizable)
             .finish()
     }
 }
@@ -72,6 +78,7 @@ impl Default for RocksOptions {
             memtable_bytes: 128 << 20,
             tuning: crate::config::RocksTuning::default(),
             gc: None,
+            resizable: false,
         }
     }
 }
@@ -119,6 +126,15 @@ pub struct RocksStore {
     /// The data column family's options, for SST files written to be
     /// ingested ([`RocksStore::write_sst`]).
     sst_opts: Options,
+    /// The database's options: they hold the statistics the block cache's
+    /// hit and miss counts come from.
+    db_opts: Options,
+    /// The block cache's share of the cache's capacity, bytes.
+    block_bytes: AtomicUsize,
+    /// The memtables' budget, bytes (also charged to the cache).
+    memtable_bytes: AtomicUsize,
+    /// Serialises capacity changes.
+    resize: Mutex<()>,
 }
 
 impl std::fmt::Debug for RocksStore {
@@ -306,7 +322,12 @@ impl RocksStore {
             SprigError::internal(format!("storage: create {}", path.display())).with_source(e)
         })?;
         // The cache's capacity covers the memtables charged to it.
-        let cache = Cache::new_hyper_clock_cache(opts.block_cache_bytes + opts.memtable_bytes, 0);
+        let capacity = opts.block_cache_bytes + opts.memtable_bytes;
+        let cache = if opts.resizable {
+            Cache::new_lru_cache(capacity)
+        } else {
+            Cache::new_hyper_clock_cache(capacity, 0)
+        };
         // No write stall: past its budget the manager flushes the largest
         // memtable instead. (A stall waits for a flush, and empty memtables'
         // arena reservations alone can exceed a small budget, so a stall
@@ -326,9 +347,15 @@ impl RocksStore {
         db_opts.set_bytes_per_sync(1 << 20);
         db_opts.set_write_buffer_manager(&wbm);
         db_opts.set_avoid_flush_during_shutdown(opts.tuning.avoid_flush_on_close);
-        if opts.tuning.statistics {
-            db_opts.enable_statistics();
-        }
+        // Tickers only (cheap): the memory governor reads the block
+        // cache's hits, misses and bytes read; `statistics` asks for the
+        // histograms and timers too.
+        db_opts.enable_statistics();
+        db_opts.set_statistics_level(if opts.tuning.statistics {
+            rust_rocksdb::statistics::StatsLevel::ExceptTimers
+        } else {
+            rust_rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers
+        });
 
         let cfs = Cf::ALL
             .iter()
@@ -363,7 +390,71 @@ impl RocksStore {
             cache,
             wbm,
             sst_opts,
+            db_opts,
+            block_bytes: AtomicUsize::new(opts.block_cache_bytes),
+            memtable_bytes: AtomicUsize::new(opts.memtable_bytes),
+            resize: Mutex::new(()),
         })
+    }
+
+    /// Sets the block cache's size, live: past it the cache evicts at once.
+    pub fn set_block_cache_bytes(&self, bytes: usize) {
+        let _g = self.resize.lock().unwrap_or_else(PoisonError::into_inner);
+        self.block_bytes.store(bytes, Ordering::Relaxed);
+        self.apply_capacity();
+    }
+
+    /// Sets the memtables' budget, live: past it the write buffer manager
+    /// flushes the largest memtable.
+    pub fn set_memtable_bytes(&self, bytes: usize) {
+        let _g = self.resize.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = bytes.max(1 << 20);
+        self.memtable_bytes.store(bytes, Ordering::Relaxed);
+        self.wbm.set_buffer_size(bytes);
+        self.apply_capacity();
+    }
+
+    fn apply_capacity(&self) {
+        // The cache's capacity covers the memtables charged to it.
+        let cap =
+            self.block_bytes.load(Ordering::Relaxed) + self.memtable_bytes.load(Ordering::Relaxed);
+        let mut c = self.cache.clone();
+        c.set_capacity(cap);
+    }
+
+    /// The block cache's size and the memtables' budget now, bytes.
+    #[must_use]
+    pub fn memory_limits(&self) -> (usize, usize) {
+        (
+            self.block_bytes.load(Ordering::Relaxed),
+            self.memtable_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The block cache for the memory governor: bytes held (without the
+    /// memtables' reservations), hits, misses, and bytes read into it.
+    #[must_use]
+    pub fn block_cache_stats(&self) -> sprig_common::memgov::Stats {
+        use rust_rocksdb::statistics::Ticker;
+        let used = self
+            .cache
+            .get_usage()
+            .saturating_sub(self.wbm.get_dummy_entries_in_cache_usage());
+        sprig_common::memgov::Stats {
+            used: used as u64,
+            hits: self.db_opts.get_ticker_count(Ticker::BlockCacheHit),
+            misses: self.db_opts.get_ticker_count(Ticker::BlockCacheMiss),
+            miss_bytes: self.db_opts.get_ticker_count(Ticker::BlockCacheBytesWrite),
+        }
+    }
+
+    /// The memtables for the memory governor: bytes held.
+    #[must_use]
+    pub fn memtable_stats(&self) -> sprig_common::memgov::Stats {
+        sprig_common::memgov::Stats {
+            used: self.wbm.get_usage() as u64,
+            ..sprig_common::memgov::Stats::default()
+        }
     }
 
     fn cf(&self, cf: Cf) -> &ColumnFamily {

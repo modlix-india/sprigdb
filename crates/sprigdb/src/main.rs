@@ -145,6 +145,8 @@ fn default_model_threads() -> Vec<(&'static str, String, bool)> {
 }
 
 fn main() -> ExitCode {
+    // Before the heaps grow: no transparent huge pages (SE908).
+    let thp_off = sprig_common::memory::disable_thp();
     let model_threads = default_model_threads();
     let cli = Cli::parse();
     let Some(role) = cli.role.role() else {
@@ -161,6 +163,7 @@ fn main() -> ExitCode {
         eprintln!("sprigdb {role}: {e}");
         return ExitCode::FAILURE;
     }
+    tracing::debug!(%role, thp_off, "transparent huge pages turned off for the process");
     for (var, value, defaulted) in &model_threads {
         tracing::info!(%role, var, value = %value, defaulted, "embedding model threads");
     }

@@ -52,7 +52,7 @@ Each tenant on three nodes, failover by election, tenants spread over the nodes 
 | M6 Catalog and placement | Every node finds every tenant; new tenants on three nodes in distinct failure domains | Built; the creation-rate gate passed |
 | M7 Routing | Any node accepts any connection and hands it to the leader | Built; throughput and single-connection latency passed; latency at eight connections to be measured again |
 | M8 Follower reads | Copies answer reads, never older than what the client last wrote | Built; the read-scaling gate passed |
-| M9 Operations | Re-replication, node drain and removal, rolling upgrades, clock checks, a Kubernetes chart | Built; recovery from a killed node passed; the 24-hour chaos soak on cloud VMs is under way |
+| M9 Operations | Re-replication, node drain and removal, rolling upgrades, clock checks, a Kubernetes chart | Built; recovery from a killed node passed; the 24-hour chaos soak on cloud VMs ran with no unsettled faults in its first 20 hours, but its final results were lost, so it runs again in the next cloud window |
 | M10 Placement and moves | Copies and leaders moved between nodes; a node added by starting it | Built; a sixth node joining passed; a large move with a pause under 50 ms is still to pass |
 
 ## N2: big tenants (for Alpha 3)

@@ -216,6 +216,8 @@ impl TenantServices {
         crate::reader::set_settings(live);
         // `apply_index.*` for the node's apply-time index builds.
         crate::engine::applyidx::set_settings(live);
+        // `memory.*` for the node's memory governor.
+        crate::engine::memgov::follow(live);
         let stores = live.stores();
         let dc = stores.dc_id().clone();
         let global = Arc::clone(&stores.global);

@@ -27,6 +27,12 @@
 //!   for a stream: `SELECT` on the table's name or on the database.
 //! - **Rows** come in primary-key order (keys in byte order; a key's
 //!   elements by field, position or member).
+//! - **`KeyValue` API namespaces** on the engine (LLD 33 step 1, SE955)
+//!   read the same way under the namespace's name, in its own database:
+//!   `<ns>`, `<ns>__hash`, `__list`, `__set`, `__zset`, found through the
+//!   tenant's namespace directory (`sprig_redis_engine::kvdir`) at the
+//!   newest committed state; a table, view, sequence, collection or stream
+//!   of the same name comes first.
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -39,6 +45,10 @@ use super::table;
 /// Where Redis tables' objects are numbered (apart from tables',
 /// collections', streams', queues' and temporary tables').
 const REDIS_BASE: u64 = 0x9000_0000;
+
+/// Where `KeyValue` API namespaces' tables are numbered (namespace object
+/// `kvdir::NAMESPACE_BASE + i` gives `NAMESPACE_TABLES + 8i + rel`).
+const NAMESPACE_TABLES: u64 = 0x9400_0000;
 
 /// One of a Redis database's tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,9 +185,11 @@ pub(crate) fn find(
         db_name == home
     };
     if !same_db {
-        return None;
+        return namespace(tenant, db, name, lower_case);
     }
-    let (n, rel) = parse_name(name, lower_case, databases)?;
+    let Some((n, rel)) = parse_name(name, lower_case, databases) else {
+        return namespace(tenant, db, name, lower_case);
+    };
     let object = ObjectId(REDIS_BASE + (u64::from(n) << 3) + rel.number());
     let def = table::parse(object, 1, db, &table_text(name, rel)).ok()?;
     let t = RedisTable {
@@ -188,6 +200,75 @@ pub(crate) fn find(
         def,
         storage: Arc::new(Unread),
         redis: Some(t),
+    }))
+}
+
+/// The names a table name may be of a namespace: the whole name as its
+/// keys, then the name without a known suffix as that relation.
+fn namespace_names(name: &str, lower_case: bool) -> Vec<(String, Rel)> {
+    let valid = |n: &str| {
+        !n.is_empty() && n.len() <= 40 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let fold = |n: &str| {
+        if lower_case {
+            n.to_ascii_lowercase()
+        } else {
+            n.to_owned()
+        }
+    };
+    let mut out = Vec::new();
+    if valid(name) {
+        out.push((fold(name), Rel::Keys));
+    }
+    for (rel, suffix) in Rel::ALL.iter().skip(1) {
+        let base = if lower_case {
+            let l = name.to_ascii_lowercase();
+            l.strip_suffix(suffix).map(str::to_owned)
+        } else {
+            name.strip_suffix(suffix).map(str::to_owned)
+        };
+        if let Some(b) = base.filter(|b| valid(b)) {
+            out.push((b, *rel));
+        }
+    }
+    out
+}
+
+/// Table `name` of database `db` when it is one of a `KeyValue` API
+/// namespace's (its directory entry read at the newest committed state).
+fn namespace(tenant: u64, db: DbId, name: &str, lower_case: bool) -> Option<Arc<StreamSource>> {
+    use sprig_redis_engine::kvdir;
+    let candidates = namespace_names(name, lower_case);
+    if candidates.is_empty() {
+        return None;
+    }
+    let eng = crate::node_engine::engine().ok()?;
+    let mut t = eng.begin(sprig_engine::txn::TxnOptions::default()).ok()?;
+    let mut hit = None;
+    for (base, rel) in candidates {
+        let key = kvdir::entry_key(tenant, u64::from(db.0), &base);
+        if let Some(object) = t
+            .get_snapshot(&key)
+            .ok()
+            .flatten()
+            .and_then(|v| kvdir::active_object(&v))
+        {
+            hit = Some((object, rel));
+            break;
+        }
+    }
+    t.rollback();
+    let (object, rel) = hit?;
+    let i = u64::from(object.checked_sub(kvdir::NAMESPACE_BASE)?);
+    let id = ObjectId(NAMESPACE_TABLES + (i << 3) + rel.number());
+    let def = table::parse(id, 1, db, &table_text(name, rel)).ok()?;
+    Some(Arc::new(StreamSource {
+        def,
+        storage: Arc::new(Unread),
+        redis: Some(RedisTable {
+            space: Space { tenant, object },
+            rel,
+        }),
     }))
 }
 
@@ -254,7 +335,7 @@ pub(crate) fn read_only(name: &str) -> sprig_common::SprigError {
     sprig_common::SprigError::new(
         sprig_common::SprigCode::KvSqlReadOnly,
         format!(
-            "'{name}' is a Redis database read as a table: it is read-only from SQL (write it with Redis commands)"
+            "'{name}' is a Redis database or key-value namespace read as a table: it is read-only from SQL (write it with Redis commands or the KeyValue API)"
         ),
     )
 }
@@ -274,6 +355,34 @@ mod tests {
         assert_eq!(parse_name("db", true, 16), None);
         assert_eq!(parse_name("db1__other", true, 16), None);
         assert_eq!(parse_name("orders", true, 16), None);
+    }
+
+    #[test]
+    fn names_of_namespace_tables() {
+        assert_eq!(
+            namespace_names("carts", true),
+            vec![("carts".to_owned(), Rel::Keys)]
+        );
+        assert_eq!(
+            namespace_names("Carts__Hash", true),
+            vec![
+                ("carts__hash".to_owned(), Rel::Keys),
+                ("carts".to_owned(), Rel::Hash)
+            ]
+        );
+        assert_eq!(
+            namespace_names("Carts__Hash", false),
+            vec![("Carts__Hash".to_owned(), Rel::Keys)]
+        );
+        assert_eq!(
+            namespace_names("c__zset", false),
+            vec![
+                ("c__zset".to_owned(), Rel::Keys),
+                ("c".to_owned(), Rel::ZSet)
+            ]
+        );
+        assert!(namespace_names("bad-name", false).is_empty());
+        assert!(namespace_names("__set", false).len() == 1);
     }
 
     #[test]

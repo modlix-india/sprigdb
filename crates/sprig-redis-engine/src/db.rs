@@ -28,8 +28,10 @@ use crate::exec::{self, Cx};
 use crate::layout::Space;
 use crate::store::{Batch, StoreError, Ticket, Unit};
 
+mod kv;
 mod script;
 mod search;
+pub use kv::{KvEntry, KvPre, check_key, fresh_version, store_error, version_of};
 pub use script::ScriptTxn;
 
 /// A batch's replies and the ticket they wait for.
@@ -676,6 +678,10 @@ impl<U: Unit> EngineDb<U> {
         let mut touched = std::mem::take(&mut cx.touched);
         touched.sort_unstable();
         touched.dedup();
+        // A namespace's keys carry the API's version (SE951).
+        if self.is_namespace() {
+            kv::stamp_touched(&mut b, &touched)?;
+        }
         // In flight from the bump until the commit returned: the writes
         // are readable then (SE640).
         let writing = self
@@ -1101,7 +1107,9 @@ impl<U: Unit> EngineDatabase for EngineDb<U> {
     }
 
     fn runs(&self, name: &str) -> bool {
-        exec::runs(name) || search::handles(name)
+        // A namespace runs no `FT.*`: search indexes are the tenant's
+        // Redis databases'.
+        exec::runs(name) || (search::handles(name) && !self.is_namespace())
     }
 
     async fn run(&self, cmds: &[&[Bytes]], resp3: bool) -> Vec<Frame> {

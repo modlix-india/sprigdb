@@ -8,6 +8,13 @@
 //! and `__zset` views) are created on first use. `Exec` runs one Redis
 //! command through `sprig-redis` on the namespace instead of a Redis
 //! database, its reply mapped to JSON.
+//!
+//! A namespace of a database stored on the engine is an engine object of
+//! its own on the Redis layout instead ([`engine`], LLD 33 step 1): the
+//! verbs run on it through `sprig-redis-engine`, and its SQL-era tables, if
+//! any, are copied into it once and dropped.
+
+mod engine;
 
 use std::sync::{Arc, OnceLock};
 
@@ -167,6 +174,10 @@ pub async fn call(
         caller.peer,
         caller.tls.clone(),
     )?;
+    // A database on the storage engine: the namespace is an object there.
+    if sprig_kv::SqlRunner::engine_placed(&sql, &ns.database) {
+        return engine::call(engine, caller, rpc, body, &ns, sql).await;
+    }
     let scope = caller
         .principal
         .tenant
@@ -199,27 +210,8 @@ pub async fn call(
             })
         }
         "KeyValue.Put" => {
-            let value = match body.get("value").and_then(Value::as_str) {
-                Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| {
-                        SprigError::new(
-                            SprigCode::KvValueInvalid,
-                            format!("value isn't base64: {e}"),
-                        )
-                    })?,
-                _ => s(body, "text").into_bytes(),
-            };
-            let pre = match (
-                version_of(body, "if_version"),
-                body.get("if_absent").and_then(Value::as_bool),
-                body.get("if_exists").and_then(Value::as_bool),
-            ) {
-                (Some(0), _, _) | (None, Some(true), _) => Pre::Absent,
-                (Some(v), _, _) => Pre::Version(v),
-                (None, _, Some(true)) => Pre::Exists,
-                _ => Pre::None,
-            };
+            let value = put_value(body)?;
+            let pre = put_pre(body);
             let ttl = int_of(body, "ttl_ms");
             // A location, with its columns.
             let loc = lat_lng(body.get("location"));
@@ -261,24 +253,7 @@ pub async fn call(
             }))
         }
         "KeyValue.Exec" => {
-            let cmd: Vec<Bytes> = body
-                .get("command")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .map(|x| match x {
-                            Value::String(s) => Bytes::from(s.clone()),
-                            other => Bytes::from(other.to_string()),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if cmd.is_empty() {
-                return Err(SprigError::new(
-                    SprigCode::AdminRequestInvalid,
-                    "command is empty",
-                ));
-            }
+            let cmd = command_of(body)?;
             let login = Login {
                 sql: Box::new(sql),
                 scope,
@@ -287,16 +262,11 @@ pub async fn call(
             let mut sess =
                 sprig_redis::Session::with_login(Arc::clone(env), Arc::new(NoAuth), login, ns);
             sess.proto = sprig_proto_redis::Proto::Resp3;
-            let mut frames = sess
+            let frames = sess
                 .handle(sprig_proto_redis::Command::from_parts(cmd.iter()))
                 .await;
             sess.close().await;
-            let f = if frames.len() == 1 {
-                frames.remove(0)
-            } else {
-                Frame::Array(frames)
-            };
-            Ok(json!({"reply": frame_json(&f)}))
+            Ok(exec_reply(frames))
         }
         "KeyValue.GeoSearch" => {
             let limit = usize::try_from(int_of(body, "limit"))
@@ -338,6 +308,68 @@ pub async fn call(
             format!("no key-value call {other}"),
         )),
     }
+}
+
+/// A `Put`'s value: `value` (base64) or `text`.
+fn put_value(body: &Value) -> Result<Vec<u8>> {
+    Ok(match body.get("value").and_then(Value::as_str) {
+        Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| {
+                SprigError::new(
+                    SprigCode::KvValueInvalid,
+                    format!("value isn't base64: {e}"),
+                )
+            })?,
+        _ => s(body, "text").into_bytes(),
+    })
+}
+
+/// A `Put`'s precondition (`if_version` 0 means absent).
+fn put_pre(body: &Value) -> Pre {
+    match (
+        version_of(body, "if_version"),
+        body.get("if_absent").and_then(Value::as_bool),
+        body.get("if_exists").and_then(Value::as_bool),
+    ) {
+        (Some(0), _, _) | (None, Some(true), _) => Pre::Absent,
+        (Some(v), _, _) => Pre::Version(v),
+        (None, _, Some(true)) => Pre::Exists,
+        _ => Pre::None,
+    }
+}
+
+/// An `Exec`'s command.
+fn command_of(body: &Value) -> Result<Vec<Bytes>> {
+    let cmd: Vec<Bytes> = body
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|x| match x {
+                    Value::String(s) => Bytes::from(s.clone()),
+                    other => Bytes::from(other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if cmd.is_empty() {
+        return Err(SprigError::new(
+            SprigCode::AdminRequestInvalid,
+            "command is empty",
+        ));
+    }
+    Ok(cmd)
+}
+
+/// An `Exec`'s replies as its answer.
+fn exec_reply(mut frames: Vec<Frame>) -> Value {
+    let f = if frames.len() == 1 {
+        frames.remove(0)
+    } else {
+        Frame::Array(frames)
+    };
+    json!({"reply": frame_json(&f)})
 }
 
 /// `{latitude, longitude}`.

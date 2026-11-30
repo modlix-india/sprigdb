@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-722 settings in 62 groups.
+728 settings in 63 groups.
 
 ## `advisor`
 
@@ -626,6 +626,17 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `lookup.lock_wait_seconds` | int | `5` | object, database, tenant, global | 1 to 3600 | live | Lock wait for claims and owner checks |
 | `lookup.orphan_scan_hours` | int | `24` | tenant, dc, global | 0 to 8760 | live | Hours between orphan scans of each lookup (0: off) |
 | `lookup.publish_timeout_ms` | int | `10000` | tenant, dc, global | 100 to 600000 | live | Wait for every gateway to acknowledge a lookup state change |
+
+## `memory`
+
+| Key | Type | Default | Scopes | Bounds | Applies | Description |
+|---|---|---|---|---|---|---|
+| `memory.floors_mb` | text | `block_cache=32,memtables=32,query=16,txn=8` | dc, global (operator only) | - | live | The least memory each class keeps, as class=MiB pairs (the classes of memory.shrink_order, and query, txn, index) |
+| `memory.max_pct` | int | `75` | dc, global (operator only) | 10 to 95 | live | The most of the process's memory limit the node's memory governor gives the engine's caches and pools, percent |
+| `memory.reserve_min_mb` | int | `512` | dc, global (operator only) | 0 to 1048576 | live | The least memory the governor keeps free, MiB (never more than a quarter of the limit) |
+| `memory.reserve_pct` | int | `15` | dc, global (operator only) | 0 to 50 | live | Memory the governor keeps free on the node, percent of the limit; below it caches shrink in memory.shrink_order |
+| `memory.shrink_order` | text | `vector_hot,block_cache,vector_links,fulltext_writer,raft_tail,vector_compressed,memtables` | dc, global (operator only) | - | live | The order caches give memory back under pressure, first first (vector_hot, block_cache, vector_links, fulltext_writer, raft_tail, vector_compressed, memtables); the query, txn and index pools come after every cache |
+| `memory.write_wait_ms` | int | `30000` | dc, global (operator only) | 0 to 600000 | live | The longest a write waits while the node is short of memory before it is refused with 39003, retryably, ms (write admission) |
 
 ## `meta`
 

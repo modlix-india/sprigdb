@@ -153,6 +153,9 @@ pub(crate) fn set_settings(live: &sprig_settings::LiveSettings) {
 }
 /// Rows a build reads per transaction.
 const BUILD_BATCH: usize = 1024;
+/// A build flushes what it wrote every this many rows
+/// ([`IndexStore::flush_build`]).
+const BUILD_FLUSH_ROWS: u64 = 64 * 1024;
 /// The age of every change that came through the log is above every
 /// row a build wrote.
 const SEQ_LOG: u64 = 1 << 40;
@@ -248,6 +251,15 @@ pub(crate) trait IndexStore: Send + Sync + 'static {
     /// minute) answers its last saved position, and may save now.
     fn durable(&self, applied: u64) -> u64 {
         applied
+    }
+    /// A build has written [`BUILD_FLUSH_ROWS`] rows since its start or
+    /// its last flush: write them out without claiming a log position, so
+    /// what the build holds stays bounded (SE909).
+    ///
+    /// # Errors
+    /// The index failed.
+    fn flush_build(&self) -> Result<()> {
+        Ok(())
     }
     /// The index failed and serves nothing until it is built again: give
     /// back what it holds (memory, budget). Its log floor is already gone.
@@ -982,6 +994,9 @@ impl Worker {
             for (k, v) in &batch {
                 n += 1;
                 self.store.upsert(&k[keys::PREFIX_LEN..], v, n)?;
+                if n.is_multiple_of(BUILD_FLUSH_ROWS) {
+                    self.store.flush_build()?;
+                }
             }
             // Progress for the readers' "being built" answers.
             lock(&self.h.state).built = n;

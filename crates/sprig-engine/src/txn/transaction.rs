@@ -426,6 +426,34 @@ pub struct Txn {
     /// Units this read view has already caught up on (see
     /// [`Txn::follow`]).
     followed: Vec<u64>,
+    /// The write set's bytes held from the engine's transaction pool, in
+    /// [`CHARGE_CHUNK`] steps (SE446).
+    charge: Option<crate::budget::Permit>,
+    /// The statement (`stmt_seq`) whose first write passed the node's write
+    /// admission (SE900); 0: none yet.
+    admitted_seq: u32,
+}
+
+/// The transaction pool is charged in steps of this many bytes, so most
+/// writes don't touch the node-wide counter.
+pub(crate) const CHARGE_CHUNK: usize = 256 << 10;
+
+/// What a buffered write costs beside its key and value: its map entry,
+/// its undo entry and the two allocations (SE901).
+pub(crate) const ENTRY_OVERHEAD: usize = 160;
+
+/// A commit holds its write set's bytes this many more times while it
+/// replicates: the log payload, and a frame for each of two replicas
+/// (SE901).
+pub(crate) const COMMIT_COPIES: usize = 3;
+
+/// The memory a write set of `bytes` in `entries` writes holds at its
+/// commit: the buffer (bytes and [`ENTRY_OVERHEAD`] a write) and the
+/// commit's copies ([`COMMIT_COPIES`]).
+pub(crate) fn write_set_cost(bytes: usize, entries: usize) -> usize {
+    bytes
+        .saturating_mul(1 + COMMIT_COPIES)
+        .saturating_add(entries.saturating_mul(ENTRY_OVERHEAD))
 }
 
 /// What a commit's log entry carries beside the versioned writes.
@@ -484,6 +512,8 @@ impl Txn {
             stmt_notes: 0,
             follows,
             followed: Vec::new(),
+            charge: None,
+            admitted_seq: 0,
         };
         // A consistent snapshot opens the view at once. (SERIALIZABLE with
         // snapshot isolation opens it when the first statement starts: see
@@ -606,6 +636,7 @@ impl Txn {
         self.notes.truncate(self.stmt_notes);
         self.undo_insert_locks(self.stmt_mark);
         self.sync_weight();
+        self.trim_charge();
     }
 
     /// The locks of inserts undone back to `mark`. A row whose insert is
@@ -669,6 +700,86 @@ impl Txn {
             self.stmt_mark = sp.0;
         }
         self.sync_weight();
+        self.trim_charge();
+    }
+
+    /// Holds what a write set of `bytes` in `entries` writes costs
+    /// ([`write_set_cost`]) from the engine's transaction pool (rounded up
+    /// to [`CHARGE_CHUNK`]). `false`: the pool is full and the governor
+    /// could make no room.
+    fn charge_for(&mut self, bytes: usize, entries: usize) -> bool {
+        let bytes = write_set_cost(bytes, entries);
+        let held = self.charge.as_ref().map_or(0, crate::budget::Permit::bytes);
+        if (bytes as u64) <= held {
+            return true;
+        }
+        let Some(pool) = self.shared().txn_pool().cloned() else {
+            return true;
+        };
+        let want = bytes.div_ceil(CHARGE_CHUNK) as u64 * CHARGE_CHUNK as u64;
+        match self.charge.as_mut() {
+            Some(p) => p.grow(want - held),
+            None => match pool.try_acquire(want) {
+                Some(p) => {
+                    self.charge = Some(p);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Write admission (SE900), at a statement's first write: while the node
+    /// is short of memory the statement waits (commits already made apply
+    /// and leave memory meanwhile); still short after the governor's wait,
+    /// it is refused retryably and rolled back, and the transaction stays
+    /// open. On a runtime worker the wait gives the worker's other tasks to
+    /// another thread first.
+    fn admit_write(&mut self) -> Result<()> {
+        let Some(gov) = self.shared().txn_pool().and_then(|p| p.governor()).cloned() else {
+            return Ok(());
+        };
+        if !gov.pressed() {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let wait = || gov.admit_write(|| path.shared().prune(&*path));
+        let multi = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let got = if multi {
+            tokio::task::block_in_place(wait)
+        } else {
+            wait()
+        };
+        match got {
+            Ok(()) => Ok(()),
+            Err(waited) => Err(self.statement_error(SprigError::new(
+                sprig_common::SprigCode::MemoryLimit,
+                format!(
+                    "the node is short of memory: the write waited {} ms and was refused; retry it",
+                    waited.as_millis()
+                ),
+            ))),
+        }
+    }
+
+    /// Gives back what the write set no longer holds (after a rollback).
+    fn trim_charge(&mut self) {
+        let keep = (write_set_cost(self.writes.bytes(), self.writes.undo_len())
+            .div_ceil(CHARGE_CHUNK)
+            * CHARGE_CHUNK) as u64;
+        if let Some(p) = self.charge.as_mut()
+            && p.bytes() > keep
+        {
+            let less = p.bytes() - keep;
+            p.shrink(less);
+        }
+    }
+
+    /// Bytes this transaction holds from the transaction pool.
+    #[must_use]
+    pub fn charged_bytes(&self) -> u64 {
+        self.charge.as_ref().map_or(0, crate::budget::Permit::bytes)
     }
 
     fn sync_weight(&self) {
@@ -2063,6 +2174,10 @@ impl Txn {
     fn write_entry(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
         let key = self.path.place_key(&key).map_or(key, Bytes::from);
         self.ensure_active()?;
+        if self.admitted_seq != self.stmt_seq {
+            self.admit_write()?;
+            self.admitted_seq = self.stmt_seq;
+        }
         let (passed, took) = if let Some(passed) = self.xlocked.get(&key) {
             (*passed == self.stmt_seq, false)
         } else {
@@ -2074,11 +2189,21 @@ impl Txn {
             self.insert_check(&key, took)?;
         }
         let max = self.shared().max_txn_bytes.load(Ordering::Relaxed);
-        if self.writes.bytes() + key.len() + value.as_ref().map_or(0, Bytes::len) > max {
+        let after = self.writes.bytes() + key.len() + value.as_ref().map_or(0, Bytes::len);
+        if after > max {
             return Err(self.statement_error(SprigError::standard(
                 1197,
                 *b"HY000",
                 "Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage",
+            )));
+        }
+        // The node's transaction pool (SE446): grown before the entry is
+        // buffered; full after the governor shrank every cache it could,
+        // the statement is refused, retryably.
+        if !self.charge_for(after, self.writes.undo_len() + 1) {
+            return Err(self.statement_error(SprigError::new(
+                sprig_common::SprigCode::MemoryLimit,
+                "the node's transaction memory is full: the statement was rolled back; retry it, or commit smaller transactions",
             )));
         }
         self.writes.put(key, value);

@@ -11,6 +11,9 @@
 //! - [`exec`]: the commands;
 //! - [`db`]: one database: a pipeline's commands as one batch;
 //! - [`sweep`]: active expiry;
+//! - [`kvdir`]: the `KeyValue` API's namespaces as objects of their own,
+//!   and the directory that names them (their verbs: [`EngineDb::kv_get`]
+//!   and the rest);
 //! - [`notify`]: keyspace notifications' events, recorded with each batch;
 //! - [`backend`]: which tenants are on the engine;
 //! - [`wall`]: the tenant wall: a tenant's databases are on a unit that
@@ -44,6 +47,7 @@ pub mod backend;
 pub mod db;
 pub mod engine_unit;
 pub mod exec;
+pub mod kvdir;
 pub mod layout;
 pub mod mem;
 pub mod notify;
@@ -52,7 +56,7 @@ pub mod sweep;
 pub mod wall;
 
 pub use backend::{Backend, Tenants};
-pub use db::{EngineDb, ScriptTxn, Uids, Versions, Waiters};
+pub use db::{EngineDb, KvEntry, KvPre, ScriptTxn, Uids, Versions, Waiters};
 pub use engine_unit::{EngineUnit, LeaderProbe};
 pub use store::{Batch, StoreError, StoreResult, Unit};
 pub use wall::{TenantWall, Walled};

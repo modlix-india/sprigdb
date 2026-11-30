@@ -111,6 +111,8 @@ pub struct TxnShared {
     queues: RwLock<HashMap<u64, Arc<CommitQueue>>>,
     min_retention_ms: AtomicU64,
     pub(crate) max_txn_bytes: AtomicUsize,
+    /// The engine's transaction pool: write sets are charged to it (SE446).
+    pool: OnceLock<Arc<crate::budget::Pool>>,
     /// With early lock release off: commits whose locks wait for durability.
     held: Arc<HeldQueue>,
     releaser: OnceLock<()>,
@@ -323,6 +325,7 @@ impl TxnShared {
             queues: RwLock::new(HashMap::new()),
             min_retention_ms: AtomicU64::new(config.min_retention_ms),
             max_txn_bytes: AtomicUsize::new(config.max_txn_bytes),
+            pool: OnceLock::new(),
             held: Arc::default(),
             releaser: OnceLock::new(),
             recovered: OnceLock::new(),
@@ -341,6 +344,18 @@ impl TxnShared {
     #[must_use]
     pub fn commit_batching(&self) -> bool {
         self.commit_batching.load(Ordering::Relaxed)
+    }
+
+    /// Charges transactions' write sets to `pool` from now on (the engine
+    /// sets its transaction pool at open; the first call wins).
+    pub fn set_txn_pool(&self, pool: Arc<crate::budget::Pool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    /// The pool write sets are charged to, if set.
+    #[must_use]
+    pub fn txn_pool(&self) -> Option<&Arc<crate::budget::Pool>> {
+        self.pool.get()
     }
 
     /// Turns early lock release on or off (benchmarks compare the two).
@@ -383,6 +398,13 @@ impl TxnShared {
     #[must_use]
     pub fn pending_versions(&self) -> usize {
         self.overlay.len()
+    }
+
+    /// About how many bytes the versions queued in the log and not yet
+    /// applied hold (the pending overlay).
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.overlay.bytes()
     }
 
     /// Transactions not yet committed or rolled back.

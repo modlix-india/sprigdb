@@ -55,8 +55,10 @@ fn check_key(k: &[u8]) -> Result<(), SprigError> {
 }
 
 /// A fresh version: random, 63 bits, never 0. Versions only need to
-/// differ from the key's earlier ones.
-fn version() -> u64 {
+/// differ from the key's earlier ones. (Engine namespaces stamp the same
+/// kind of version into a key's metadata entry, SE951.)
+#[must_use]
+pub fn version() -> u64 {
     let r = getrandom::u64().unwrap_or_else(|_| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -498,6 +498,11 @@ struct Writer {
 }
 
 struct Inner {
+    /// The memory governor's limit for every group's in-memory log tail
+    /// together (`raft_tail`); `u64::MAX`: none.
+    tail_budget: AtomicU64,
+    /// The node's log tails as the governor's member (it holds it weakly).
+    tail_member: Mutex<Option<Arc<dyn sprig_common::memgov::Member>>>,
     id: NodeId,
     cfg: RaftConfig,
     store: Arc<dyn LogStore>,
@@ -553,6 +558,36 @@ struct Inner {
 #[derive(Clone)]
 pub struct Node {
     inner: Arc<Inner>,
+}
+
+/// A node's in-memory log tails as a member of the memory governor: it
+/// reports what they hold; its limit is shared out among the groups.
+struct TailMember(std::sync::Weak<Inner>);
+
+impl sprig_common::memgov::Member for TailMember {
+    fn stats(&self) -> sprig_common::memgov::Stats {
+        let used = self
+            .0
+            .upgrade()
+            .map_or(0, |inner| Node { inner }.log_mem_bytes() as u64);
+        let (misses, miss_bytes) = crate::storage::read_backs();
+        sprig_common::memgov::Stats {
+            used,
+            hits: 0,
+            misses,
+            miss_bytes,
+        }
+    }
+
+    fn set_limit(&self, bytes: u64) {
+        if let Some(inner) = self.0.upgrade() {
+            // The governor's floor for the tails is 0: keep at least 1 MiB
+            // a group, or every append would be read back at once.
+            inner
+                .tail_budget
+                .store(bytes.max(1 << 20), Ordering::Relaxed);
+        }
+    }
 }
 
 impl std::fmt::Debug for Node {
@@ -640,6 +675,7 @@ impl Node {
     ///
     /// # Errors
     /// The log store could not be read, or a group could not be rebuilt.
+    #[allow(clippy::too_many_lines)] // the node's state, then recovery, in order
     pub fn open(opts: NodeOptions) -> Result<Node, RaftError> {
         let now = opts.clock.now();
         let mut seed = opts.seed ^ opts.id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -696,8 +732,11 @@ impl Node {
             dropping: Mutex::new(BTreeSet::new()),
             watch: crate::turnwatch::TurnWatch::new(),
             apply_deadline: Mutex::new(now),
+            tail_budget: AtomicU64::new(u64::MAX),
+            tail_member: Mutex::new(None),
         });
         let node = Node { inner };
+        node.join_governor();
         // Each group's state machine is created while the log is read, so
         // a durable one's group holds in memory only what its store lacks:
         // the log below the store's applied index (and the observers' cap)
@@ -983,6 +1022,12 @@ impl Node {
         applied_term: u64,
         applied_conf: ConfState,
     ) -> Result<Arc<Cell>, RaftError> {
+        let mut storage = storage;
+        // SE890: written entries past a short tail are read back from the
+        // log store instead of held.
+        if self.inner.cfg.memory_tail_bytes > 0 && self.inner.store.reads_ranges() {
+            storage.read_from(Arc::clone(&self.inner.store), id, self.tail_bytes());
+        }
         let mut raw = RawNode::new(&self.raft_config(applied), storage, &self.inner.logger)?;
         self.reseed_timeout(&mut raw);
         let role = (raw.raft.term, raw.raft.state);
@@ -1900,6 +1945,30 @@ impl Node {
         self.inner.counters.appended_bytes.load(Ordering::Relaxed)
     }
 
+    /// The most bytes of written log one group holds in memory: the
+    /// configured tail, or its share of the governor's limit if lower.
+    fn tail_bytes(&self) -> usize {
+        let cfg = self.inner.cfg.memory_tail_bytes;
+        let budget = self.inner.tail_budget.load(Ordering::Relaxed);
+        let groups = self.read_groups().len().max(1) as u64;
+        usize::try_from(cfg.min(budget / groups)).unwrap_or(usize::MAX)
+    }
+
+    /// Registers the node's log tails with the process's memory governor,
+    /// if there is one (class `raft_tail`).
+    fn join_governor(&self) {
+        let Some(g) = sprig_common::memgov::global() else {
+            return;
+        };
+        let m: Arc<dyn sprig_common::memgov::Member> =
+            Arc::new(TailMember(Arc::downgrade(&self.inner)));
+        // Start with room for eight groups' tails; the governor grows it
+        // when read-backs cost reads, and takes it back under pressure.
+        let start = self.inner.cfg.memory_tail_bytes.saturating_mul(8);
+        g.register(sprig_common::memgov::Class::RaftTail, &m, start);
+        *lock(&self.inner.tail_member) = Some(m);
+    }
+
     /// Bytes of log entries and cached snapshots held in memory.
     #[must_use]
     pub fn log_mem_bytes(&self) -> usize {
@@ -1910,6 +1979,30 @@ impl Node {
             .iter()
             .map(|c| lock(&c.g).raw.store().mem_bytes())
             .sum()
+    }
+
+    /// Committed entries waiting for a later turn's apply budget, and their
+    /// bytes, over every group ([`Group::deferred`]).
+    #[must_use]
+    pub fn apply_backlog(&self) -> (usize, u64) {
+        let cells: Vec<Arc<Cell>> = self.read_groups().values().cloned().collect();
+        cells.iter().fold((0, 0), |(n, b), c| {
+            let g = lock(&c.g);
+            (
+                n + g.deferred.len(),
+                b + g.deferred.iter().map(|e| e.data.len() as u64).sum::<u64>(),
+            )
+        })
+    }
+
+    /// Frames delivered and not yet stepped by the driver, and their bytes.
+    #[must_use]
+    pub fn inbox_backlog(&self) -> (usize, u64) {
+        let ib = lock(&self.inner.inbox);
+        (
+            ib.frames.len(),
+            ib.frames.iter().map(|f| f.len() as u64).sum(),
+        )
     }
 
     /// Whether the node was closed.
@@ -3956,6 +4049,15 @@ impl Node {
             self.apply_committed(&mut c, writes)?;
         } else if !c.removed && !c.deferred_only {
             lock(&c.cell.g).raw.on_persist_ready(c.number);
+        }
+        if !c.removed {
+            // Written entries past the tail leave memory (SE890).
+            let tail = self.tail_bytes();
+            let mut g = lock(&c.cell.g);
+            let persisted = g.raw.raft.raft_log.persisted;
+            let st = g.raw.mut_store();
+            st.set_tail_bytes(tail);
+            st.set_written(persisted);
         }
         if c.removed {
             return Ok(());

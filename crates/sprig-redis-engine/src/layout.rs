@@ -883,6 +883,10 @@ const TAG_HASH_SPLIT_TTL: u8 = 11;
 const TAG_STR_CHUNKED: u8 = 12;
 const TAG_STREAM: u8 = 13;
 const FLAG_EXP: u8 = 1;
+/// The entry carries a `KeyValue` API version after its expiry (a
+/// namespace's keys, SE951): [`Meta::decode`] skips it, [`stamped`] sets
+/// it, [`version_of`] reads it.
+const FLAG_VER: u8 = 2;
 
 fn put_varint(b: &mut BytesMut, mut v: u64) {
     while v >= 0x80 {
@@ -1061,6 +1065,9 @@ impl Meta {
         } else {
             None
         };
+        if flags & FLAG_VER != 0 {
+            get_u64(src, &mut at)?;
+        }
         let body = match tag {
             TAG_STR => Body::Str(src.slice(at..)),
             TAG_STR_CHUNKED => Body::Chunked {
@@ -1149,10 +1156,114 @@ impl Meta {
     }
 }
 
+/// Metadata entry `src` with `KeyValue` API version `ver` (SE951): the
+/// version flag set and the version after the expiry, replacing any
+/// version it had. `src` unchanged when it is too short to be an entry.
+#[must_use]
+pub fn stamped(src: &[u8], ver: u64) -> Bytes {
+    let (Some(&tag), Some(&flags)) = (src.first(), src.get(1)) else {
+        return Bytes::copy_from_slice(src);
+    };
+    let exp_len = if flags & FLAG_EXP != 0 { 8 } else { 0 };
+    let ver_len = if flags & FLAG_VER != 0 { 8 } else { 0 };
+    let body_at = 2 + exp_len + ver_len;
+    if src.len() < body_at {
+        return Bytes::copy_from_slice(src);
+    }
+    let mut b = BytesMut::with_capacity(src.len() + 8 - ver_len);
+    b.put_u8(tag);
+    b.put_u8(flags | FLAG_VER);
+    b.put_slice(&src[2..2 + exp_len]);
+    b.put_u64(ver);
+    b.put_slice(&src[body_at..]);
+    b.freeze()
+}
+
+/// The `KeyValue` API version stamped in metadata entry `src`, if any.
+#[must_use]
+pub fn version_of(src: &[u8]) -> Option<u64> {
+    let flags = *src.get(1)?;
+    if flags & FLAG_VER == 0 {
+        return None;
+    }
+    let at = if flags & FLAG_EXP != 0 { 10 } else { 2 };
+    Some(u64::from_be_bytes(src.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// Appends `s` escaped as [`put_str`] does, without the terminator: every
+/// stored string that starts with `s` starts with these bytes.
+pub fn put_str_prefix(b: &mut BytesMut, s: &[u8]) {
+    let mut rest = s;
+    while let Some(i) = rest.iter().position(|&c| c == 0) {
+        b.put_slice(&rest[..i]);
+        b.put_slice(&[0, 0xff]);
+        rest = &rest[i + 1..];
+    }
+    b.put_slice(rest);
+}
+
+impl Space {
+    /// The metadata entries of the keys that start with `prefix`:
+    /// `[start, end)`, in key order.
+    #[must_use]
+    pub fn meta_prefix_range(&self, prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut lo = BytesMut::with_capacity(19 + prefix.len() + 2);
+        self.put_prefix(&mut lo, KIND_META);
+        put_str_prefix(&mut lo, prefix);
+        let lo = lo.to_vec();
+        let hi = after(&lo);
+        (lo, hi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn versions_ride_along_and_decode_skips_them() {
+        let m = Meta {
+            exp: Some(1_700_000_000_000),
+            body: Body::Str(Bytes::from_static(b"hello")),
+        };
+        let raw = m.encode();
+        assert_eq!(version_of(&raw), None);
+        let v = stamped(&raw, 42);
+        assert_eq!(version_of(&v), Some(42));
+        assert_eq!(Meta::decode(&v), Some(m.clone()));
+        let v2 = stamped(&v, 7);
+        assert_eq!(version_of(&v2), Some(7));
+        assert_eq!(v2.len(), v.len());
+        assert_eq!(Meta::decode(&v2), Some(m));
+        let n = Meta {
+            exp: None,
+            body: Body::Hash(HashBody::Split {
+                uid: 9,
+                count: 3,
+                ttl: false,
+            }),
+        };
+        let v = stamped(&n.encode(), u64::MAX >> 1);
+        assert_eq!(version_of(&v), Some(u64::MAX >> 1));
+        assert_eq!(Meta::decode(&v), Some(n));
+    }
+
+    #[test]
+    fn prefix_ranges_hold_exactly_the_keys_with_the_prefix() {
+        let s = Space::redis(7, 0);
+        let keys: [&[u8]; 9] = [
+            b"", b"a", b"a\x00", b"a\x00b", b"ab", b"abc", b"b", b"a\xff", b"\xff",
+        ];
+        for p in [&b""[..], b"a", b"a\x00", b"ab", b"\xff", b"z"] {
+            let (lo, hi) = s.meta_prefix_range(p);
+            for k in keys {
+                let m = s.meta(k);
+                let inside = m.as_ref() >= lo.as_slice() && m.as_ref() < hi.as_slice();
+                assert_eq!(inside, k.starts_with(p), "{p:?} {k:?}");
+            }
+        }
+    }
 
     fn arb_meta() -> impl Strategy<Value = Meta> {
         let blob = proptest::collection::vec(any::<u8>(), 0..80).prop_map(Bytes::from);

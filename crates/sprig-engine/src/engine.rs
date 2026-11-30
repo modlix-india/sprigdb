@@ -33,6 +33,8 @@ pub const NODE_UNIT: UnitId = UnitId(keys::META_TENANT - 1);
 
 /// Before units, a node had one unit, numbered 1, holding every tenant.
 const LEGACY_UNIT: UnitId = UnitId(1);
+/// About how many payload bytes one read of an observer's catch-up brings.
+const CATCH_UP_BYTES: u64 = 16 << 20;
 
 /// The node bookkeeping field that records the data layout.
 const LAYOUT: &[u8] = b"layout";
@@ -504,6 +506,9 @@ struct Inner {
     /// units of a replicated engine.
     router: crate::repl::Router,
     budgets: Budgets,
+    /// The block cache and memtables as the memory governor's members
+    /// (it holds them weakly).
+    _gov_members: Vec<Arc<dyn sprig_common::memgov::Member>>,
     unit: UnitId,
     /// The version GC rule compactions of `data` run, and its watermark.
     gc: Arc<GcSlot>,
@@ -651,7 +656,10 @@ impl Engine {
     /// The store or the log failed to open, or replay failed.
     #[allow(clippy::too_many_lines)]
     pub fn open(cfg: EngineConfig) -> Result<Engine> {
-        let budgets = Budgets::new(&cfg.budget);
+        let budgets = match &cfg.governor {
+            Some(g) => Budgets::governed(&cfg.budget, g),
+            None => Budgets::new(&cfg.budget),
+        };
         let gc = Arc::new(GcSlot::default());
         let rule: GcRule = Arc::clone(&gc) as GcRule;
         let (store, rocks): (Arc<dyn SortedStore>, Option<Arc<RocksStore>>) = match cfg.store {
@@ -665,11 +673,16 @@ impl Engine {
                             .unwrap_or(usize::MAX),
                         tuning: cfg.rocks.clone(),
                         gc: Some(rule),
+                        resizable: cfg.governor.is_some(),
                     },
                 )?);
                 (r.clone(), Some(r))
             }
             StoreKind::Mem => (Arc::new(MemStore::with_gc(Some(rule))), None),
+        };
+        let gov_members = match (&cfg.governor, &rocks) {
+            (Some(g), Some(r)) => crate::budget::govern_rocks(g, r, &budgets),
+            _ => Vec::new(),
         };
         let max_ts = max_ts_of_units(store.as_ref())?;
         let prepared = scan_prepared(store.as_ref(), None)?;
@@ -714,6 +727,11 @@ impl Engine {
             None => txn::TxnShared::with_config(cfg.txn, Arc::new(txn::hlc::SystemClock)),
         });
         txn_shared.observe(keys::Ts(sm.max_ts.load(Ordering::Acquire)));
+        // Under a governor the pool grows into the caches; a fixed pool
+        // (no governor) would cut transactions below their own cap.
+        if cfg.governor.is_some() {
+            txn_shared.set_txn_pool(Arc::clone(&budgets.txn));
+        }
         // Compactions drop versions by the transaction layer's rule, at the
         // watermark it computes when each compaction starts.
         let txn_gc = Arc::new(TxnGc(Arc::downgrade(&txn_shared)));
@@ -733,6 +751,7 @@ impl Engine {
                 ),
                 log,
                 budgets,
+                _gov_members: gov_members,
                 unit: NODE_UNIT,
                 gc,
                 checkpoints: AtomicU64::new(0),
@@ -1408,9 +1427,15 @@ impl Engine {
         {
             return Err(gone(next));
         }
+        // Indexes per read, sized from what the reads so far brought so a
+        // read holds about CATCH_UP_BYTES (SE903): 512 bulk-load entries
+        // of up to 1 MiB each held half a gigabyte at once.
+        let mut step: u64 = 16;
         while next <= top {
-            let end = (next + 512).min(top + 1);
+            let end = (next + step).min(top + 1);
             let got = self.inner.router.entries(unit, next, end)?;
+            let read: u64 = got.iter().map(|e| e.data.len() as u64).sum();
+            step = (CATCH_UP_BYTES / (read / (end - next).max(1)).max(1)).clamp(1, 512);
             if replicated {
                 if !got.is_empty() {
                     o.applied(unit, &got);

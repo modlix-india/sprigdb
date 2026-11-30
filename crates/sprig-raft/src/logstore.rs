@@ -244,6 +244,13 @@ pub trait LogStore: Send + Sync {
     /// Housekeeping between turns (deleting trimmed files).
     fn maintain(&self) {}
 
+    /// Whether [`LogStore::entries`] reads a range without reading the
+    /// whole log, so groups may drop written entries from memory and read
+    /// them back (the default reads everything: no).
+    fn reads_ranges(&self) -> bool {
+        false
+    }
+
     /// The lowest entry index of `group` the log holds. The default
     /// recovers the whole log (the simulated disk).
     fn first_index(&self, group: GroupId) -> Option<u64> {
@@ -837,6 +844,10 @@ impl LogStore for EngineLogStore {
 
     fn first_index(&self, group: GroupId) -> Option<u64> {
         self.engine.first_index(group)
+    }
+
+    fn reads_ranges(&self) -> bool {
+        true
     }
 
     fn entries(&self, group: GroupId, from: u64, to: u64) -> Result<Vec<Entry>, RaftError> {

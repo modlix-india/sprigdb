@@ -58,6 +58,10 @@ pub struct EngineConfig {
     /// The transaction layer's settings (version retention, lock memory
     /// and write-set bytes per transaction).
     pub txn: crate::txn::UnitConfig,
+    /// The node's memory governor (SE890): it sizes the block cache, the
+    /// memtables and the pools from the node's load. `None`: the split in
+    /// `budget` is fixed.
+    pub governor: Option<std::sync::Arc<sprig_common::memgov::Governor>>,
 }
 
 /// The clock an engine takes its commit timestamps from.
@@ -87,6 +91,7 @@ impl EngineConfig {
             clock: None,
             replicated: false,
             txn: crate::txn::UnitConfig::default(),
+            governor: None,
         }
     }
 }

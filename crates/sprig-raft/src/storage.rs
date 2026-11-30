@@ -1,14 +1,51 @@
-//! raft-rs's view of one group's log: an in-memory copy of what the log
-//! store holds for the group (entries since the last snapshot point, the
-//! hard state, and the snapshot point itself).
+//! raft-rs's view of one group's log: the hard state, the snapshot point,
+//! and the entries since it.
+//!
+//! **Entries are read on demand** (SE890; SE621's and SE682's "left"). With
+//! a log store to read from ([`GroupStorage::read_from`]), memory holds only
+//! the entries not yet written and a short tail of written ones (what a
+//! leader sends its followers next). Older entries are read back from the
+//! log store when raft-rs asks for them (a replica that fell behind, a
+//! snapshot pin, an observer's lagging floor), so the log a node keeps no
+//! longer costs memory. Every entry's term and size stay in memory (a term
+//! per run of equal terms, four bytes per entry), so term checks and the
+//! trimming decisions never read the disk. Without a log store (tests, the
+//! simulator), every entry stays in memory as before.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use raft::prelude::{ConfState, Entry, HardState, Snapshot, SnapshotMetadata};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 
+use crate::GroupId;
+use crate::logstore::LogStore;
+
+/// Entries read back from the log store, and their bytes, in this process.
+static READ_BACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Entries read back from the log store since the process started, and
+/// their payload bytes (the memory governor's misses for `raft_tail`).
+pub(crate) fn read_backs() -> (u64, u64) {
+    (
+        READ_BACK[0].load(Ordering::Relaxed),
+        READ_BACK[1].load(Ordering::Relaxed),
+    )
+}
+
+/// Where a group's written entries are read back from.
+#[derive(Clone)]
+struct Reader {
+    log: Arc<dyn LogStore>,
+    group: GroupId,
+    /// Entries up to here are written to the log store.
+    written: u64,
+}
+
 /// One group's log as raft-rs reads it. The driver keeps it equal to what it
-/// has written to the log store.
+/// has written to the log store, plus what it is writing.
 #[derive(Default, Clone)]
 pub(crate) struct GroupStorage {
     hs: HardState,
@@ -16,8 +53,19 @@ pub(crate) struct GroupStorage {
     cs: ConfState,
     /// The snapshot point: entries at or below it are gone.
     snap: SnapshotMetadata,
-    /// Entries from `snap.index + 1`.
-    entries: Vec<Entry>,
+    /// The entries held in memory: `held_from()` to `last()`.
+    entries: VecDeque<Entry>,
+    /// Terms of the entries in `(snap.index, last()]`, one per run of equal
+    /// terms: `(first index of the run, term)`, in order.
+    terms: Vec<(u64, u64)>,
+    /// Payload bytes of each entry in `(snap.index, last()]`.
+    sizes: VecDeque<u32>,
+    /// Payload bytes of the entries held in memory.
+    held_bytes: usize,
+    /// Written entries past this many held bytes are dropped from memory
+    /// (oldest first) and read back on demand.
+    tail_bytes: usize,
+    reader: Option<Reader>,
     /// The newest snapshot of the state machine, for followers that need
     /// one.
     cached: Option<Snapshot>,
@@ -25,22 +73,71 @@ pub(crate) struct GroupStorage {
     wanted: Cell<bool>,
 }
 
+fn size_of(e: &Entry) -> u32 {
+    u32::try_from(e.data.len()).unwrap_or(u32::MAX)
+}
+
 impl GroupStorage {
     /// A log rebuilt from what the log store recovered.
     pub(crate) fn recovered(hs: HardState, snap: &Snapshot, entries: Vec<Entry>) -> Self {
         let meta = snap.get_metadata().clone();
-        let entries = entries
-            .into_iter()
-            .filter(|e| e.index > meta.index)
-            .collect();
-        Self {
+        let mut s = Self {
             hs,
             cs: meta.get_conf_state().clone(),
             snap: meta,
-            entries,
-            cached: None,
-            wanted: Cell::new(false),
+            ..Self::default()
+        };
+        let index = s.snap.index;
+        let kept: Vec<Entry> = entries.into_iter().filter(|e| e.index > index).collect();
+        s.append(&kept);
+        s
+    }
+
+    /// Reads written entries back from `log` (as `group`) instead of
+    /// holding them: what is recovered counts as written, and from now on
+    /// at most `tail_bytes` of written entries stay in memory.
+    pub(crate) fn read_from(&mut self, log: Arc<dyn LogStore>, group: GroupId, tail_bytes: usize) {
+        self.reader = Some(Reader {
+            log,
+            group,
+            written: self.last(),
+        });
+        self.tail_bytes = tail_bytes;
+        self.evict();
+    }
+
+    /// Entries up to `index` are written: those past the tail leave memory.
+    pub(crate) fn set_written(&mut self, index: u64) {
+        if let Some(r) = self.reader.as_mut() {
+            r.written = index.min(self.snap.index + self.sizes.len() as u64);
+            self.evict();
         }
+    }
+
+    /// Sets how many bytes of written entries stay in memory.
+    pub(crate) fn set_tail_bytes(&mut self, bytes: usize) {
+        if self.tail_bytes != bytes {
+            self.tail_bytes = bytes;
+            self.evict();
+        }
+    }
+
+    fn evict(&mut self) {
+        let Some(r) = &self.reader else {
+            return;
+        };
+        while self.held_bytes > self.tail_bytes
+            && let Some(front) = self.entries.front()
+            && front.index <= r.written
+        {
+            self.held_bytes -= front.data.len();
+            self.entries.pop_front();
+        }
+    }
+
+    /// The first index held in memory.
+    fn held_from(&self) -> u64 {
+        self.last() + 1 - self.entries.len() as u64
     }
 
     pub(crate) fn hard_state(&self) -> &HardState {
@@ -56,7 +153,7 @@ impl GroupStorage {
     }
 
     pub(crate) fn last(&self) -> u64 {
-        self.snap.index + self.entries.len() as u64
+        self.snap.index + self.sizes.len() as u64
     }
 
     /// The term of the entry at `index`, if the log holds it.
@@ -64,29 +161,82 @@ impl GroupStorage {
         if index == self.snap.index {
             return Some(self.snap.term);
         }
-        if index < self.snap.index {
+        if index < self.snap.index || index > self.last() {
             return None;
         }
-        let i = usize::try_from(index - self.snap.index - 1).ok()?;
-        self.entries.get(i).map(|e| e.term)
+        let run = self.terms.partition_point(|(first, _)| *first <= index);
+        run.checked_sub(1).map(|i| self.terms[i].1)
     }
 
     /// Appends `ents`, replacing every entry from the first one's index on.
     pub(crate) fn append(&mut self, ents: &[Entry]) {
-        let Some(first) = ents.first() else {
+        let Some(first) = ents.first().map(|e| e.index) else {
             return;
         };
-        let keep = usize::try_from(first.index.saturating_sub(self.snap.index + 1)).unwrap_or(0);
-        self.entries.truncate(keep.min(self.entries.len()));
-        self.entries.extend_from_slice(ents);
+        let first = first.max(self.snap.index + 1);
+        // Drop what the new entries replace.
+        let keep = usize::try_from(first - self.snap.index - 1).unwrap_or(usize::MAX);
+        self.sizes.truncate(keep.min(self.sizes.len()));
+        let run = self.terms.partition_point(|(f, _)| *f < first);
+        self.terms.truncate(run);
+        let held_from = self.held_from();
+        if first >= held_from {
+            let k = usize::try_from(first - held_from).unwrap_or(usize::MAX);
+            for e in self.entries.drain(k.min(self.entries.len())..) {
+                self.held_bytes -= e.data.len();
+            }
+        } else {
+            self.entries.clear();
+            self.held_bytes = 0;
+        }
+        if let Some(r) = self.reader.as_mut() {
+            r.written = r.written.min(first - 1);
+        }
+        for e in ents.iter().filter(|e| e.index >= first) {
+            self.sizes.push_back(size_of(e));
+            if self.terms.last().is_none_or(|(_, t)| *t != e.term) {
+                self.terms.push((e.index, e.term));
+            }
+            self.held_bytes += e.data.len();
+            self.entries.push_back(e.clone());
+        }
+    }
+
+    /// Drops every entry at or below `index` (the new snapshot point).
+    fn drop_to(&mut self, index: u64) {
+        let d = usize::try_from(index.saturating_sub(self.snap.index)).unwrap_or(usize::MAX);
+        self.sizes.drain(..d.min(self.sizes.len()));
+        let cut = index.saturating_add(1);
+        let run = self.terms.partition_point(|(f, _)| *f <= index);
+        // The run holding `index + 1`, if any, now starts there.
+        if run > 0 && (run == self.terms.len() || self.terms[run].0 > cut) {
+            self.terms[run - 1].0 = cut;
+            self.terms.drain(..run - 1);
+        } else {
+            self.terms.drain(..run);
+        }
+        while self.entries.front().is_some_and(|e| e.index <= index) {
+            if let Some(e) = self.entries.pop_front() {
+                self.held_bytes -= e.data.len();
+            }
+        }
+        if self.sizes.is_empty() {
+            self.terms.clear();
+        }
     }
 
     /// Replaces the whole log with `snap` (a follower installing one).
     pub(crate) fn install(&mut self, snap: &Snapshot) {
         let meta = snap.get_metadata();
         self.entries.clear();
+        self.sizes.clear();
+        self.terms.clear();
+        self.held_bytes = 0;
         self.snap = meta.clone();
         self.cs = meta.get_conf_state().clone();
+        if let Some(r) = self.reader.as_mut() {
+            r.written = meta.index;
+        }
         if self.hs.commit < meta.index {
             self.hs.commit = meta.index;
         }
@@ -103,10 +253,17 @@ impl GroupStorage {
         if meta.index <= self.snap.index {
             return;
         }
-        let drop = usize::try_from(meta.index - self.snap.index).unwrap_or(usize::MAX);
-        self.entries.drain(..drop.min(self.entries.len()));
+        let last = self.last();
+        self.drop_to(meta.index);
         self.snap = meta.clone();
         self.cs = meta.get_conf_state().clone();
+        if meta.index >= last {
+            self.entries.clear();
+            self.held_bytes = 0;
+        }
+        if let Some(r) = self.reader.as_mut() {
+            r.written = r.written.max(meta.index);
+        }
         self.cached = Some(snap);
     }
 
@@ -155,22 +312,90 @@ impl GroupStorage {
         self.wanted.replace(false)
     }
 
-    /// Payload bytes of the entries in `(low, high]` this log holds.
+    /// Payload bytes of the entries in `(low, high]` this log holds (in
+    /// memory or on disk).
     pub(crate) fn bytes_between(&self, low: u64, high: u64) -> u64 {
-        self.entries
-            .iter()
-            .filter(|e| e.index > low && e.index <= high)
-            .map(|e| e.data.len() as u64)
-            .sum()
+        let base = self.snap.index;
+        let lo = usize::try_from(low.saturating_sub(base)).unwrap_or(usize::MAX);
+        let hi = usize::try_from(high.saturating_sub(base)).unwrap_or(usize::MAX);
+        let hi = hi.min(self.sizes.len());
+        if lo >= hi {
+            return 0;
+        }
+        self.sizes.range(lo..hi).map(|s| u64::from(*s)).sum()
     }
 
-    /// Bytes held in memory, roughly (for the idle-cost figures).
+    /// Bytes held in memory, roughly (for the idle-cost figures and the
+    /// memory governor's `raft_tail`).
     pub(crate) fn mem_bytes(&self) -> usize {
         self.entries
             .iter()
             .map(|e| e.data.len() + 64)
             .sum::<usize>()
+            + self.sizes.len() * 4
+            + self.terms.len() * 16
             + self.cached.as_ref().map_or(0, |s| s.data.len())
+    }
+
+    /// The entries in `[low, high)` (`low` above the snapshot point,
+    /// `high` at most `last() + 1`): from the log store below what memory
+    /// holds, then from memory.
+    fn read(&self, low: u64, high: u64, max_size: Option<u64>) -> raft::Result<Vec<Entry>> {
+        let held_from = self.held_from();
+        let mut ents = Vec::new();
+        if low < held_from {
+            let Some(r) = &self.reader else {
+                return Err(store_err(StorageError::Unavailable));
+            };
+            let to = high.min(held_from);
+            // Read no more than the size limit needs, at most 4 MiB a call.
+            let mut from = low;
+            let mut budget = max_size.unwrap_or(u64::MAX);
+            while from < to {
+                let mut end = from;
+                let mut bytes = 0u64;
+                while end < to && (end == from || (bytes < budget && bytes < 4 << 20)) {
+                    bytes += self.bytes_between(end - 1, end) + 64;
+                    end += 1;
+                }
+                let got = r.log.entries(r.group, from, end).map_err(|e| {
+                    tracing::warn!(group = r.group, from, to = end, error = %e, "raft: reading the log back failed");
+                    store_err(StorageError::Unavailable)
+                })?;
+                if got.len() as u64 != end - from || got.first().is_some_and(|e| e.index != from) {
+                    tracing::warn!(
+                        group = r.group,
+                        from,
+                        to = end,
+                        got = got.len(),
+                        "raft: the log store doesn't hold entries the group counts as written"
+                    );
+                    return Err(store_err(StorageError::Unavailable));
+                }
+                READ_BACK[0].fetch_add(got.len() as u64, Ordering::Relaxed);
+                READ_BACK[1].fetch_add(
+                    got.iter().map(|e| e.data.len() as u64).sum(),
+                    Ordering::Relaxed,
+                );
+                ents.extend(got);
+                budget = budget.saturating_sub(bytes);
+                from = end;
+                if budget == 0 {
+                    break;
+                }
+            }
+            if from < to {
+                raft::util::limit_size(&mut ents, max_size);
+                return Ok(ents);
+            }
+        }
+        if high > held_from {
+            let lo = usize::try_from(low.max(held_from) - held_from).unwrap_or(usize::MAX);
+            let hi = usize::try_from(high - held_from).unwrap_or(usize::MAX);
+            ents.extend(self.entries.range(lo..hi).cloned());
+        }
+        raft::util::limit_size(&mut ents, max_size);
+        Ok(ents)
     }
 }
 
@@ -200,12 +425,7 @@ impl Storage for GroupStorage {
         if low >= high {
             return Ok(Vec::new());
         }
-        let off = self.snap.index + 1;
-        let lo = usize::try_from(low - off).unwrap_or(usize::MAX);
-        let hi = usize::try_from(high - off).unwrap_or(usize::MAX);
-        let mut ents = self.entries[lo..hi].to_vec();
-        raft::util::limit_size(&mut ents, max_size.into());
-        Ok(ents)
+        self.read(low, high, max_size.into())
     }
 
     fn term(&self, idx: u64) -> raft::Result<u64> {
@@ -245,3 +465,6 @@ impl Storage for GroupStorage {
         Err(store_err(StorageError::SnapshotTemporarilyUnavailable))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -606,6 +606,19 @@ impl VecKind {
             if st.unbudgeted == 0 && permit.grow(more) {
                 return Ok(());
             }
+            // The disk form's memory is its least (compressed vectors and the
+            // layer of changes): it is held, never shed; its cache shrinks.
+            let disk = self.read_graph().as_ref().is_some_and(Store::is_disk);
+            // Under the node's memory governor the pool's grow already asked
+            // for room and every cache before the index pool shrank: a graph
+            // in memory is shed (SE897).
+            if !disk && self.eng.budgets().governor().is_some() {
+                return Err(paged_out(&format!(
+                    "the graph on {} needs {} MB",
+                    self.def.column_name,
+                    bytes >> 20
+                )));
+            }
             // Past the budget: the node's load decides.
             let room = pool.limit().saturating_sub(pool.used());
             let from_pool = if st.unbudgeted == 0 {
@@ -613,9 +626,6 @@ impl VecKind {
             } else {
                 0
             };
-            // The disk form's memory is its least (compressed vectors and the
-            // layer of changes): it is held, never shed; its cache shrinks.
-            let disk = self.read_graph().as_ref().is_some_and(Store::is_disk);
             if !disk && (!mem::node_known() || mem::node_pressed_by(more - from_pool)) {
                 return Err(paged_out(&format!(
                     "the graph on {} needs {} MB",
@@ -642,7 +652,12 @@ impl VecKind {
     /// commit, before the node runs short.
     fn shed_if_pressed(st: &KindState) -> Result<()> {
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        if st.unbudgeted == 0 || !mem::caches_exhausted_and_pressed() {
+        // Under the governor a graph holding index-pool memory goes too once
+        // every cache is at its floor and the node is still short (the
+        // governor's real state, never the tests' switch).
+        let governed = st.permit.as_ref().is_some_and(|p| p.bytes() > 0)
+            && super::memgov::caches_exhausted_and_pressed();
+        if !governed && (st.unbudgeted == 0 || !mem::caches_exhausted_and_pressed()) {
             return Ok(());
         }
         // Only as many as it takes: one graph at a time, the pressure
