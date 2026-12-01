@@ -1509,6 +1509,67 @@ pub fn note_blobs() -> Option<Arc<sprig_engine::log::blobs::NoteBlobs>> {
     NOTE_BLOBS.get().cloned()
 }
 
+/// What a unit's Raft log holds on this replica, and which observer's floor
+/// holds it (SE1151).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UnitLog {
+    /// The index the log is trimmed to: entries above it are held.
+    pub trimmed_to: u64,
+    /// The last index in the log.
+    pub last: u64,
+    /// Payload bytes of the entries held (in memory or on disk).
+    pub bytes: u64,
+    /// Every observer floor on the unit: the highest index each lets a
+    /// trim reach.
+    pub floors: std::collections::BTreeMap<String, u64>,
+    /// The floor that holds the log now: the lowest one, when it is below
+    /// the applied index (checkpoints trim no further). `None`: the log is
+    /// trimmed up to the applied index (as checkpoints run, and less what
+    /// a leader keeps for a lagging replica).
+    pub held_by: Option<String>,
+    /// Payload bytes between `held_by`'s floor and the applied index: what
+    /// the floor keeps that a checkpoint could otherwise trim.
+    pub held_bytes: u64,
+}
+
+/// [`UnitLog`] for `group` at `applied` (`None`: no such group here).
+#[must_use]
+pub fn unit_log(
+    node: &sprig_raft::Node,
+    eng: Option<&Engine>,
+    group: u64,
+    applied: u64,
+) -> Option<UnitLog> {
+    let held = node.log_held(group)?;
+    let floors = eng.map_or_else(Vec::new, |e| e.log_floors_on(sprig_engine::UnitId(group)));
+    let holder = floors.first().filter(|(_, f)| *f < applied).cloned();
+    let held_bytes = holder.as_ref().map_or(0, |(_, f)| {
+        node.log_bytes_above(group, *f)
+            .unwrap_or(0)
+            .saturating_sub(node.log_bytes_above(group, applied).unwrap_or(0))
+    });
+    Some(UnitLog {
+        trimmed_to: held.trimmed_to,
+        last: held.last,
+        bytes: held.bytes,
+        floors: floors.into_iter().collect(),
+        held_by: holder.map(|(n, _)| n),
+        held_bytes,
+    })
+}
+
+/// A floor's family for the metrics: `backup`, `changes`, `streams`,
+/// `ai/ft`, `ai/vec`, ... (a floor name without the index it is for).
+#[must_use]
+pub fn floor_family(name: &str) -> &str {
+    let mut parts = name.splitn(3, '/');
+    match (parts.next(), parts.next()) {
+        (Some("ai"), Some(kind)) => &name[..3 + kind.len()],
+        (Some(head), _) => head,
+        _ => name,
+    }
+}
+
 /// The node-local Admin API route that lists the engine units this node
 /// holds ([`units_report`]).
 pub const UNITS_PATH: &str = "/admin/v1/engine/units";
@@ -1516,8 +1577,10 @@ pub const UNITS_PATH: &str = "/admin/v1/engine/units";
 /// The units this node holds a replica of, with their membership and
 /// leader as this node knows them: `{"node": id, "placed": bool,
 /// "units": [{"unit", "home", "voters", "learners", "leader", "leading", "term",
-/// "committed", "applied"}], "stats": {"role_changes", "late_ticks",
+/// "committed", "applied", "log"}], "stats": {"role_changes", "late_ticks",
 /// "max_turn_ms", "turns", "syncs"}}` (the driver's counters since start).
+/// `log` is the unit's [`UnitLog`] here: where it is trimmed to, its bytes,
+/// every observer floor and the one holding it (SE1151).
 /// On a one-node engine, `{"node": null}`.
 #[must_use]
 pub fn units_report() -> serde_json::Value {
@@ -1525,6 +1588,7 @@ pub fn units_report() -> serde_json::Value {
         return serde_json::json!({"node": null, "placed": false, "units": []});
     };
     let node = raft.node.node();
+    let eng = engine().ok();
     let mut groups = node.groups();
     groups.sort_unstable();
     let units: Vec<serde_json::Value> = groups
@@ -1544,6 +1608,7 @@ pub fn units_report() -> serde_json::Value {
                 "term": st.term,
                 "committed": st.committed,
                 "applied": st.applied,
+                "log": unit_log(node, eng.as_ref(), st.group, st.applied),
             })
         })
         .collect();

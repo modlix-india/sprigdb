@@ -47,6 +47,14 @@ pub trait ReplicatedLog: Consensus {
     /// The lowest index of `unit` the log still holds.
     fn first_index(&self, unit: UnitId) -> Option<u64>;
 
+    /// Payload bytes of `unit`'s entries above `index` the log holds here
+    /// (`None`: not known), so an observer can bound what its floor keeps
+    /// (SE1150). `None` by default.
+    fn bytes_above(&self, unit: UnitId, index: u64) -> Option<u64> {
+        let _ = (unit, index);
+        None
+    }
+
     /// Payload bytes appended to the units' logs held here since the log
     /// opened, a running total (the checkpointer trims by bytes written).
     /// 0 by default.

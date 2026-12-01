@@ -951,6 +951,17 @@ impl MariaBackend {
         }
     }
 
+    /// The catalog on the engine's catalog records (`records`) and nowhere
+    /// else: every change is one engine transaction, and no MariaDB catalog
+    /// is ever reached. What still asks a change for the catalog schema's
+    /// MariaDB tables ([`MariaTx::sql`]) gets 39070 at once, as it got
+    /// from an engine tenant's never-connecting pool before (SE911). The
+    /// server processes' catalogs are built this way.
+    #[must_use]
+    pub fn records_only(records: Arc<dyn RecordStore>) -> Self {
+        Self::new(Arc::new(RecordsOnly)).with_records(records)
+    }
+
     /// The same backend with the catalog on the engine's catalog records
     /// (`records`): every change is one engine transaction.
     #[must_use]
@@ -1032,6 +1043,21 @@ impl MariaBackend {
     /// As [`next_ids`](Self::next_ids).
     pub async fn next_object_id(&self, tenant: TenantId) -> Result<ObjectId> {
         Ok(ObjectId(self.next_ids(tenant, Counter::Object, 1).await?))
+    }
+}
+
+/// The locator of a catalog kept only in engine records
+/// ([`MariaBackend::records_only`]): there is no MariaDB catalog to find.
+#[derive(Debug)]
+struct RecordsOnly;
+
+#[async_trait::async_trait]
+impl CatalogLocator for RecordsOnly {
+    async fn writer(&self, tenant: TenantId) -> Result<crate::store::CatalogEndpoint> {
+        Err(SprigError::new(
+            SprigCode::CatalogUnavailable,
+            format!("catalog unavailable: tenant {tenant}'s catalog is engine records only"),
+        ))
     }
 }
 

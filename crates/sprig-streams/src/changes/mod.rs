@@ -68,6 +68,9 @@ const UNITS: &str = "units.log";
 /// Consumers' version holds that outlive a restart ([`ChangeLog::hold_for`]).
 const HOLDS: &str = "holds.json";
 const EXT: &str = "chg";
+/// The most commit log a stopped unit's floor keeps above its files
+/// (SE1152).
+const FAILED_HOLD_BYTES: u64 = 1 << 30;
 
 /// Settings.
 #[derive(Debug, Clone)]
@@ -1031,6 +1034,8 @@ impl ChangeLog {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut taken: Vec<(Unit, Vec<(u64, u64)>)> = Vec::new();
         let mut floors: Vec<(UnitId, u64)> = Vec::new();
+        // Units whose change log stopped: (index in `floors`, applied, durable).
+        let mut stopped: Vec<(usize, u64, u64)> = Vec::new();
         let mut any = false;
         for (u, st) in &units {
             let mut s = lock(st);
@@ -1068,7 +1073,34 @@ impl ChangeLog {
             );
             let durable = self.inner.engine.consensus().durable_index(UnitId(*u));
             floors.push((UnitId(*u), s.applied.min(durable)));
+            if s.failed {
+                stopped.push((floors.len() - 1, s.applied, durable));
+            }
             taken.push((Arc::clone(st), synced));
+        }
+        // A unit whose change log stopped (a failed write) takes nothing
+        // until a restart, which finds the log trimmed past its files and
+        // answers "history lost" before the gap. Its floor holds the log
+        // only up to FAILED_HOLD_BYTES (asked with no unit's lock held: the
+        // Raft group's lock is taken): a stopped change log must not keep
+        // the unit's whole log on disk (SE1152).
+        for (i, applied, durable) in stopped {
+            let u = floors[i].0;
+            if durable > applied
+                && self
+                    .inner
+                    .engine
+                    .log_bytes_above(u, applied)
+                    .is_some_and(|b| b > FAILED_HOLD_BYTES)
+            {
+                tracing::warn!(
+                    unit = u.0,
+                    floor = applied,
+                    to = durable,
+                    "change log: a stopped unit's floor lets the commit log go; after a restart readers before {durable} get history lost"
+                );
+                floors[i].1 = durable;
+            }
         }
         let e = &self.inner.engine;
         let raise = |floors: Vec<(UnitId, u64)>| {

@@ -289,9 +289,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         tracing::warn!("catalog records were set before the controller started");
     }
     let versioner = Versioner::new(
-        MariaBackend::new(Arc::new(locator.clone()))
-            .with_clock(Arc::clone(&clock))
-            .with_records(Arc::clone(&auth_records)),
+        // The catalog is engine records only: no MariaDB catalog (SE911).
+        MariaBackend::records_only(Arc::clone(&auth_records)).with_clock(Arc::clone(&clock)),
         Arc::new(DirectoryAllocator::new(Arc::clone(&stores.global))),
     );
     let reconciler = Arc::new(

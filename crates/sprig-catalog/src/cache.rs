@@ -18,7 +18,7 @@
 //! ```
 //!
 //! The pieces: [`TenantCatalog`] (immutable snapshots), [`CatalogSource`]
-//! ([`MariaSource`]; [`mem::MemSource`] for tests), [`DirectoryFeed`]
+//! ([`RecordsSource`]; [`MariaSource`]; [`mem::MemSource`] for tests), [`DirectoryFeed`]
 //! ([`DirectoryWatch`]) and [`CatalogExtension`]s for other crates'
 //! modules. [`TenantCache`] ties them together:
 //!
@@ -81,7 +81,7 @@ mod tests;
 pub use directory::{DirectoryFeed, DirectoryWatch};
 pub use ext::{CatalogExtension, ExtState, ExtensionStates, SnapshotTx, module_of};
 pub use snapshot::{DatabaseIndex, Loaded, ObjectIndex, TenantCatalog, TenantRef};
-pub use source::{CatalogSource, MariaSource, Node};
+pub use source::{CatalogSource, MariaSource, Node, RecordsSource};
 
 use crate::version::DirectoryVersions;
 

@@ -140,6 +140,17 @@ pub struct GroupStatus {
     pub learners: Vec<NodeId>,
 }
 
+/// What a group's log holds here ([`Node::log_held`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogHeld {
+    /// The index the log is trimmed to: entries above it are held.
+    pub trimmed_to: u64,
+    /// The last index in the log.
+    pub last: u64,
+    /// Payload bytes of the entries held (in memory or on disk).
+    pub bytes: u64,
+}
+
 /// Counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NodeStats {
@@ -621,6 +632,9 @@ struct Inner {
     next_snapshot: AtomicU64,
     /// Tests: each snapshot restore from a file waits this long first (ms).
     restore_delay_ms: AtomicU64,
+    /// Tests: each snapshot built off the driver waits this long before it
+    /// is offered (ms).
+    offer_delay_ms: AtomicU64,
     /// Ticks the driver has counted since the node opened (at most
     /// [`RaftConfig::max_turn_ticks`] a turn).
     ticks: AtomicU64,
@@ -829,6 +843,7 @@ impl Node {
             snapshot_rate: AtomicU64::new(rate),
             next_snapshot: AtomicU64::new(1),
             restore_delay_ms: AtomicU64::new(0),
+            offer_delay_ms: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             turn_stall_ms: AtomicU64::new(0),
             host: Mutex::new(None),
@@ -1843,6 +1858,35 @@ impl Node {
     #[must_use]
     pub fn log_first_index(&self, group: GroupId) -> Option<u64> {
         self.inner.store.first_index(group)
+    }
+
+    /// The group's log here: the index it is trimmed to (its snapshot
+    /// point), its last index, and the payload bytes of the entries in
+    /// between, held in memory or on disk (SE1151). Takes the group's
+    /// lock; for reports, not for the apply path.
+    #[must_use]
+    pub fn log_held(&self, group: GroupId) -> Option<LogHeld> {
+        let cell = self.cell(group)?;
+        let g = lock(&cell.g);
+        let s = g.raw.store();
+        let trimmed_to = s.snapshot_index();
+        let last = s.last();
+        Some(LogHeld {
+            trimmed_to,
+            last,
+            bytes: s.bytes_between(trimmed_to + 1, last + 1),
+        })
+    }
+
+    /// Payload bytes of `group`'s entries above `index` held here, in
+    /// memory or on disk (`None`: no such group). For an observer that
+    /// bounds what its floor holds (SE1150).
+    #[must_use]
+    pub fn log_bytes_above(&self, group: GroupId, index: u64) -> Option<u64> {
+        let cell = self.cell(group)?;
+        let g = lock(&cell.g);
+        let s = g.raw.store();
+        Some(s.bytes_between(index.max(s.snapshot_index()) + 1, s.last() + 1))
     }
 
     /// On the group's leader: the highest index `peer`'s log is known to
@@ -4130,6 +4174,24 @@ impl Node {
         self.inner.wake.notify_one();
     }
 
+    /// Tests: every snapshot built off the driver waits `d` after its
+    /// file is written, before it is offered (a slow host after a large
+    /// export, while the driver goes on turning).
+    #[doc(hidden)]
+    pub fn set_snapshot_offer_delay(&self, d: Duration) {
+        self.inner.offer_delay_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn offer_delay(&self) {
+        let ms = self.inner.offer_delay_ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+
     fn restore_delay(&self) {
         let ms = self.inner.restore_delay_ms.load(Ordering::Relaxed);
         if ms > 0 {
@@ -4414,7 +4476,18 @@ impl Node {
         let started = Instant::now();
         let path = self.inner.snaps.out_path(gid, id);
         let built = self.write_snapshot_file(cell, ex, &path);
-        lock(&self.inner.snaps.building).remove(&gid);
+        self.offer_delay();
+        // The group stays marked as building until the snapshot is offered
+        // (or given up) under its lock below: cleared before, a driver turn
+        // in between that found raft-rs's asks (made while this one was
+        // built) started a second build of the whole unit at once, which
+        // then replaced this one and trimmed the log past it while the
+        // target was still restoring it (SE999's second 3.2 GB snapshot,
+        // SE1140).
+        let done_building = |g: &mut Group| {
+            g.building_at = None;
+            lock(&self.inner.snaps.building).remove(&gid);
+        };
         let (meta, len) = match built {
             Ok(x) => x,
             Err(e) => {
@@ -4422,10 +4495,12 @@ impl Node {
                 tracing::warn!(group = gid, error = %e, "raft: a snapshot build failed; it is asked for again");
                 if let Some(c) = self.cell(gid) {
                     let mut g = lock(&c.g);
-                    g.building_at = None;
+                    done_building(&mut g);
                     g.raw.store().want();
                     drop(g);
                     self.mark_dirty(gid);
+                } else {
+                    lock(&self.inner.snaps.building).remove(&gid);
                 }
                 return;
             }
@@ -4433,7 +4508,7 @@ impl Node {
         let file = Arc::new(crate::snapfile::SnapFile { path, len });
         let same = self.cell(gid).is_some_and(|c| Arc::ptr_eq(&c, cell));
         if !same || self.is_closed() {
-            lock(&cell.g).building_at = None;
+            done_building(&mut lock(&cell.g));
             return;
         }
         bump(&self.inner.counters.snapshots_built, 1);
@@ -4452,7 +4527,7 @@ impl Node {
         // was trimmed past it meanwhile (the pin was let go, or this
         // replica stopped leading), it is stale: a replica couldn't catch
         // up from it, so it isn't offered.
-        g.building_at = None;
+        done_building(&mut g);
         if g.raw.store().snapshot_index() > snap.get_metadata().index {
             g.raw.store().want();
             drop(g);

@@ -115,3 +115,91 @@ fn a_follower_takes_no_daily_backup() {
     assert!(svc.list(T).unwrap().is_empty());
     assert_eq!(svc.oldest_backup_ms(), None);
 }
+
+/// SE1150: a follower's floor that no head read moves (here: past
+/// `follower_hold_age`, zero) is let go to the applied index, so the log
+/// isn't kept forever; a later takeover reports the gap after the head and
+/// continues after its floor.
+#[test]
+fn a_followers_floor_is_let_go_past_its_bound_and_a_takeover_reports_the_gap() {
+    let d = Dir::new("follower-bound");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let leading = Arc::new(AtomicBool::new(true));
+    let mut cfg = backup_cfg(&d);
+    cfg.archive = ArchiveConfig {
+        close_after: std::time::Duration::ZERO,
+        follow_every: std::time::Duration::ZERO,
+        follower_hold_age: std::time::Duration::ZERO,
+        ..ArchiveConfig::default()
+    };
+    let l = Arc::clone(&leading);
+    cfg.leads = Some(Arc::new(move |_| l.load(Ordering::SeqCst)));
+    let a = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    a.backup_now(T).unwrap();
+    let p = a.archive_pass(true).unwrap();
+    assert!(p.segments >= 1 && p.led == 1, "{p:?}");
+    let target = a.target(T).unwrap();
+    let head1 = read_head(target.as_ref(), &common::TestKeys, UnitId(T))
+        .unwrap()
+        .unwrap();
+
+    // A follower now; no leader archives (no head moves).
+    leading.store(false, Ordering::SeqCst);
+    for i in 50..100u32 {
+        commit(&e, &[(key(T, i), Some(format!("b{i}")))]);
+    }
+    settle(&e, T);
+    let p = a.archive_pass(false).unwrap();
+    assert_eq!(
+        p.floors_let_go, 0,
+        "the first pass only notes the floor: {p:?}"
+    );
+    assert_eq!(e.log_floor_of(UnitId(T), "backup"), Some(head1));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let p = a.archive_pass(false).unwrap();
+    assert_eq!(p.floors_let_go, 1, "{p:?}");
+    let applied = e.last_applied_of(UnitId(T));
+    let floor = e.log_floor_of(UnitId(T), "backup").unwrap();
+    assert!(
+        floor > head1 && floor <= applied,
+        "floor {floor}, head {head1}, applied {applied}"
+    );
+
+    // Leading again: the head is behind the floor, so the archive has a gap.
+    for i in 100..120u32 {
+        commit(&e, &[(key(T, i), Some(format!("c{i}")))]);
+    }
+    settle(&e, T);
+    leading.store(true, Ordering::SeqCst);
+    let p = a.archive_pass(true).unwrap();
+    assert_eq!(p.gaps, vec![T], "{p:?}");
+    assert!(p.segments >= 1, "{p:?}");
+    let segs = segments(target.as_ref(), T, T).unwrap();
+    assert_eq!(
+        segs.last().map(|s| s.0),
+        Some(floor + 1),
+        "continues after its floor: {segs:?}"
+    );
+}
+
+/// SE1150's bound: bytes past `follower_hold_bytes`, or a floor that stayed
+/// put past `follower_hold_age`.
+#[test]
+fn the_follower_bound_is_bytes_or_age() {
+    let cfg = ArchiveConfig::default();
+    let expired = sprig_backup::archive::follower_floor_expired;
+    let min = std::time::Duration::from_secs(60);
+    assert!(!expired(&cfg, Some(1 << 20), min));
+    assert!(!expired(&cfg, None, min));
+    assert!(expired(&cfg, Some((1 << 30) + 1), min));
+    assert!(expired(&cfg, None, std::time::Duration::from_secs(3601)));
+    assert!(!expired(
+        &cfg,
+        Some(1 << 30),
+        std::time::Duration::from_secs(3600)
+    ));
+}

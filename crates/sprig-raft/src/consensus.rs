@@ -758,6 +758,10 @@ impl ReplicatedLog for RaftConsensus {
         self.node.log_first_index(unit.0)
     }
 
+    fn bytes_above(&self, unit: UnitId, index: u64) -> Option<u64> {
+        self.node.log_bytes_above(unit.0, index)
+    }
+
     fn bytes_appended(&self) -> u64 {
         self.node.appended_bytes()
     }

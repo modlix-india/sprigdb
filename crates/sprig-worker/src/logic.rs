@@ -469,7 +469,7 @@ impl LogicTrigger {
             // event checked while the table's policies bind it).
             guard: match (
                 b.object_id,
-                crate::sinks::RlsCatalogs::new(Arc::clone(&env.locator)).map(|r| env.with_tree(r)),
+                crate::sinks::RlsCatalogs::new().map(|r| env.with_tree(r)),
             ) {
                 (Some(object), Some(rls)) => Some(Arc::new(DefinerGuard {
                     rls,
@@ -695,7 +695,7 @@ impl JobHandler for LogicSchedule {
         // Row-level security: the run applies its definer's policies in
         // MariaDB (policy views and write triggers), not an internal
         // session's (every row).
-        let rls = crate::sinks::RlsCatalogs::new(Arc::clone(&env.locator))
+        let rls = crate::sinks::RlsCatalogs::new()
             .map(|r| env.with_tree(r))
             .ok_or("the worker can't load row-level security catalogs")?;
         let guard = DefinerGuard {

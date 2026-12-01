@@ -1366,6 +1366,34 @@ impl Engine {
         self.inner.router.first_index(unit)
     }
 
+    /// Payload bytes of `unit`'s log entries above `index` held on this
+    /// replica (`None`: not known, as on a unit that isn't replicated).
+    /// Takes the unit's Raft lock: not for the apply path (SE1150).
+    #[must_use]
+    pub fn log_bytes_above(&self, unit: UnitId, index: u64) -> Option<u64> {
+        if !self.is_replicated_unit(unit) {
+            return None;
+        }
+        self.replicated_log()?.bytes_above(unit, index)
+    }
+
+    /// Every observer floor held on `unit`, lowest first (SE1151: which
+    /// floor holds a unit's log).
+    #[must_use]
+    pub fn log_floors_on(&self, unit: UnitId) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = self
+            .inner
+            .floors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|((u, _), _)| *u == unit)
+            .map(|((_, n), f)| (n.clone(), *f))
+            .collect();
+        out.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
     /// The highest index of `unit` the store has applied.
     #[must_use]
     pub fn last_applied_of(&self, unit: UnitId) -> u64 {

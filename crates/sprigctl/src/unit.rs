@@ -158,7 +158,7 @@ fn ids(v: &Value) -> String {
     })
 }
 
-fn row(u: &Value) -> [String; 8] {
+fn row(u: &Value) -> [String; 10] {
     let n = |k: &str| {
         u.get(k)
             .filter(|v| !v.is_null())
@@ -178,6 +178,14 @@ fn row(u: &Value) -> [String; 8] {
         n("term"),
         n("committed"),
         n("applied"),
+        // The unit's Raft log here and the floor holding it (SE1151).
+        u["log"]["bytes"].as_u64().map_or_else(
+            || "-".to_owned(),
+            |b| format!("{}.{}", b >> 20, ((b & 0xF_FFFF) * 10) >> 20),
+        ),
+        u["log"]["held_by"]
+            .as_str()
+            .map_or_else(|| "-".to_owned(), ToOwned::to_owned),
     ]
 }
 
@@ -192,7 +200,7 @@ fn render(v: &Value, leading_only: bool) -> String {
         .iter()
         .filter(|u| !leading_only || u["leading"].as_bool().unwrap_or(false))
         .collect();
-    let rows: Vec<[String; 8]> = units.iter().map(|u| row(u)).collect();
+    let rows: Vec<[String; 10]> = units.iter().map(|u| row(u)).collect();
     let placed = if v["placed"].as_bool().unwrap_or(false) {
         "placed per tenant"
     } else {
@@ -216,6 +224,8 @@ fn render(v: &Value, leading_only: bool) -> String {
             "TERM",
             "COMMITTED",
             "APPLIED",
+            "LOG MB",
+            "HELD BY",
         ],
         &rows,
     ));
@@ -292,7 +302,9 @@ mod tests {
             {"unit": 0, "voters": [1, 2, 3], "learners": [], "home": null, "leader": 1,
              "leading": false, "term": 6, "committed": 40, "applied": 40},
             {"unit": 7, "voters": [2, 4, 5], "learners": [], "home": 2, "leader": 2,
-             "leading": true, "term": 6, "committed": 12, "applied": 11}]});
+             "leading": true, "term": 6, "committed": 12, "applied": 11,
+             "log": {"trimmed_to": 5, "last": 12, "bytes": 3_145_728, "floors": {"backup": 5},
+                     "held_by": "backup", "held_bytes": 3_000_000}}]});
         let t = render(&v, false);
         assert!(
             t.starts_with("node 2 (placed per tenant): 2 unit(s), leading 1\n"),
@@ -300,6 +312,10 @@ mod tests {
         );
         assert!(t.contains("2,4,5"), "{t}");
         assert!(t.contains("2 (here)"), "{t}");
+        assert!(
+            t.contains("HELD BY") && t.contains("3.0") && t.contains("backup"),
+            "{t}"
+        );
         let only = render(&v, true);
         assert!(
             only.contains("1 unit(s)") && !only.contains("1,2,3"),

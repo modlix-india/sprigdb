@@ -494,3 +494,59 @@ fn namespace_bytes_are_fixed_and_distinct() {
         assert_eq!(usize::from(ns_code(*ns)), i, "{ns:?}");
     }
 }
+
+#[tokio::test]
+async fn a_records_only_backend_needs_no_mariadb_catalog() {
+    let recs = Arc::new(MemRecords::new());
+    let b = MariaBackend::records_only(Arc::clone(&recs) as Arc<dyn RecordStore>);
+    assert!(b.records().is_some());
+    let (mut tx, v) = b.begin_locked(T, VersionKind::Catalog).await.unwrap();
+    assert!(tx.on_records());
+    DdlTx::insert_database(&mut tx, &db(1, "x", DbState::Active, v + 1))
+        .await
+        .unwrap();
+    // The catalog schema's MariaDB tables: refused at once with 39070,
+    // as an engine tenant's never-connecting pool refused them.
+    let sql = tx.sql().await.map(|_| ());
+    assert_eq!(
+        sql.as_ref().err().and_then(sprig_common::SprigError::code),
+        Some(sprig_common::SprigCode::CatalogUnavailable)
+    );
+    let rows = DdlTx::query_rows(&mut tx, "SELECT 1 FROM {catalog}.t").await;
+    assert_eq!(code(&rows), code(&sql));
+    b.commit(tx, VersionKind::Catalog, v + 1).await.unwrap();
+    assert!(!recs.dump(T).is_empty());
+    let first = b.next_ids(T, Counter::Object, 2).await.unwrap();
+    assert_eq!(b.next_ids(T, Counter::Object, 1).await.unwrap(), first + 2);
+}
+
+#[tokio::test]
+async fn a_records_source_loads_the_catalog_from_records_alone() {
+    use crate::cache::{CatalogSource, Node, RecordsSource};
+    let recs = Arc::new(MemRecords::new());
+    let source = RecordsSource::new(Arc::clone(&recs) as Arc<dyn RecordStore>, Vec::new()).unwrap();
+    // No format in the records: the catalog can't be read (39070).
+    let none = source.load(T, None, Node::Replica).await.map(|_| ());
+    assert_eq!(
+        none.err().and_then(|e| e.code()),
+        Some(sprig_common::SprigCode::CatalogUnavailable)
+    );
+    crate::migrate::Migrator::new(&[])
+        .unwrap()
+        .bootstrap_records(&*recs, T, "test")
+        .await
+        .unwrap();
+    let b = MariaBackend::records_only(Arc::clone(&recs) as Arc<dyn RecordStore>);
+    let (mut tx, v) = b.begin_locked(T, VersionKind::Catalog).await.unwrap();
+    DdlTx::insert_database(&mut tx, &db(1, "x", DbState::Active, v + 1))
+        .await
+        .unwrap();
+    b.commit(tx, VersionKind::Catalog, v + 1).await.unwrap();
+    for node in [Node::Replica, Node::Writer] {
+        let loaded = source.load(T, None, node).await.unwrap();
+        assert_eq!(loaded.snapshot.versions.catalog, v + 1);
+        assert!(loaded.snapshot.since.is_none());
+        assert_eq!(loaded.snapshot.databases.len(), 1);
+        assert_eq!(source.committed(T, node).await.unwrap(), Some((v + 1, 0)));
+    }
+}

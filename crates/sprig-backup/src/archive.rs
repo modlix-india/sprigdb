@@ -72,6 +72,16 @@ pub struct ArchiveConfig {
     /// How often a replica that doesn't lead a unit reads the unit's head
     /// to raise its own floor (only while its log grows).
     pub follow_every: Duration,
+    /// The most log bytes a replica that doesn't lead a unit keeps above
+    /// its floor for a leader it might become. Past it the floor moves to
+    /// what the replica applied, and if it leads later its archive has a
+    /// gap: a new backup is taken at once (SE1150).
+    pub follower_hold_bytes: u64,
+    /// The longest a follower's floor stays put while its log grows and
+    /// no head read moves it (the head isn't where this node reads it, or
+    /// the leader's archive stalled); then it moves as past
+    /// `follower_hold_bytes` (SE1150).
+    pub follower_hold_age: Duration,
 }
 
 impl Default for ArchiveConfig {
@@ -81,8 +91,18 @@ impl Default for ArchiveConfig {
             segment_bytes: 16 << 20,
             segment_entries: 50_000,
             follow_every: Duration::from_secs(60),
+            follower_hold_bytes: 1 << 30,
+            follower_hold_age: Duration::from_secs(3600),
         }
     }
+}
+
+/// Whether a follower's archive floor has held its log long enough: more
+/// than `follower_hold_bytes` above it (`bytes`, when the log can tell),
+/// or longer than `follower_hold_age` since it last moved (SE1150).
+#[must_use]
+pub fn follower_floor_expired(cfg: &ArchiveConfig, bytes: Option<u64>, held: Duration) -> bool {
+    bytes.is_some_and(|b| b > cfg.follower_hold_bytes) || held > cfg.follower_hold_age
 }
 
 /// One archived entry.
@@ -163,6 +183,10 @@ pub struct PassReport {
     /// Units whose archive got a gap in this pass (the log no longer held
     /// entries after the archive's head).
     pub gaps: Vec<u64>,
+    /// Followed units whose floor this pass moved to the applied index:
+    /// it had held more than `follower_hold_bytes` of log, or for longer
+    /// than `follower_hold_age` (SE1150).
+    pub floors_let_go: u64,
 }
 
 /// Archives tenant units' log entries.
@@ -178,6 +202,9 @@ pub struct Archiver {
     /// Units followed here: when their head was last read, and the applied
     /// index then.
     checked: Mutex<HashMap<UnitId, (Instant, u64)>>,
+    /// Units followed here: when this node's floor on each last moved (or
+    /// was first seen), for `follower_hold_age` (SE1150).
+    floor_moved: Mutex<HashMap<UnitId, (Instant, u64)>>,
     /// Tenants whose archive has a gap from this node: a new backup is due.
     rebase: Mutex<std::collections::HashSet<u64>>,
 }
@@ -207,6 +234,7 @@ impl Archiver {
             running: Mutex::new(()),
             led: Mutex::new(std::collections::HashSet::new()),
             checked: Mutex::new(HashMap::new()),
+            floor_moved: Mutex::new(HashMap::new()),
             rebase: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -322,6 +350,11 @@ impl Archiver {
                 {
                     tracing::debug!(unit = u.0, error = %e, "reading the archive's head failed; the log stays held");
                 }
+                match self.bound_follower(engine, u, applied) {
+                    Ok(true) => report.floors_let_go += 1,
+                    Ok(false) => {}
+                    Err(e) => report.failed.push((u.0, e.to_string())),
+                }
                 continue;
             }
             let Some(target) = targets.get(&u) else {
@@ -334,7 +367,13 @@ impl Archiver {
             if !prev_led.contains(&u) {
                 // Taken over (or the first pass): continue after the head.
                 match Self::take_over(engine, target.as_ref(), keys, u, floor, applied) {
-                    Ok(Some(f)) => floor = f,
+                    Ok(Some((f, gap))) => {
+                        floor = f;
+                        if gap {
+                            report.gaps.push(u.0);
+                            lock(&self.rebase).insert(u.0);
+                        }
+                    }
                     Ok(None) => continue,
                     Err(e) => {
                         report.failed.push((u.0, e.to_string()));
@@ -402,14 +441,63 @@ impl Archiver {
         let to = head.min(applied);
         if engine.log_floor_of(u, FLOOR).is_some_and(|f| f < to) {
             engine.set_log_floors(FLOOR, &[(u, to)])?;
+            lock(&self.floor_moved).insert(u, (Instant::now(), to));
         }
         Ok(())
+    }
+
+    /// A follower's bound (SE1150): a floor that holds more than
+    /// `follower_hold_bytes` of this replica's log, or stayed put longer
+    /// than `follower_hold_age` while the log grew, moves to `applied`. The
+    /// head it waits for may never come where this node reads it (each
+    /// node archiving to a directory of its own: SE1118's 7.8 GB log on
+    /// every follower), and a floor that never moves keeps the whole log
+    /// on disk and makes every start read it. If this replica leads later,
+    /// its archive continues after a gap and a new backup is taken at once
+    /// (as after a snapshot, SE762). Returns whether it moved the floor.
+    fn bound_follower(&self, engine: &Engine, u: UnitId, applied: u64) -> Result<bool> {
+        let Some(floor) = engine.log_floor_of(u, FLOOR) else {
+            return Ok(false);
+        };
+        let now = Instant::now();
+        let since = {
+            let mut m = lock(&self.floor_moved);
+            let e = m.entry(u).or_insert((now, floor));
+            if e.1 != floor {
+                // Moved by another step (a head read, a lead).
+                *e = (now, floor);
+            }
+            e.0
+        };
+        if floor >= applied {
+            lock(&self.floor_moved).insert(u, (now, floor));
+            return Ok(false);
+        }
+        let bytes = engine.log_bytes_above(u, floor);
+        if !follower_floor_expired(&self.cfg, bytes, now.saturating_duration_since(since)) {
+            return Ok(false);
+        }
+        engine.set_log_floors(FLOOR, &[(u, applied)])?;
+        lock(&self.floor_moved).insert(u, (now, applied));
+        tracing::warn!(
+            unit = u.0,
+            floor,
+            to = applied,
+            log_bytes = bytes,
+            held_s = now.saturating_duration_since(since).as_secs(),
+            "archive: a follower's floor held its log too long (no archive head moved it); it moves to the applied index. \
+             If this node leads the unit later, its archive has a gap and a new backup is taken"
+        );
+        Ok(true)
     }
 
     /// A unit this node starts archiving: the floor moves up to the
     /// archive's head (the head object, else the newest segment), so the
     /// archive continues right after it. `None`: this replica hasn't
-    /// applied the head yet; it tries again next pass.
+    /// applied the head yet; it tries again next pass. With the floor
+    /// returned, whether the archive has a gap after the head: this
+    /// replica's floor had moved past it (SE1150, or backups turned off
+    /// and on), so it continues after its floor and a new backup is due.
     fn take_over(
         engine: &Engine,
         target: &dyn BackupTarget,
@@ -417,7 +505,7 @@ impl Archiver {
         u: UnitId,
         floor: u64,
         applied: u64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, bool)>> {
         let head = match read_head(target, keys, u)? {
             Some(h) => Some(h),
             None => segments(target, u.0, u.0)?.last().map(|(_, last, _)| *last),
@@ -431,9 +519,18 @@ impl Archiver {
                     from = h + 1,
                     "archive: this node continues the unit's archive"
                 );
-                Ok(Some(h))
+                Ok(Some((h, false)))
             }
-            _ => Ok(Some(floor)),
+            Some(h) if h < floor => {
+                tracing::warn!(
+                    unit = u.0,
+                    from = h + 1,
+                    to = floor,
+                    "archive gap: this node's floor had moved past the archive's head; it continues after its floor"
+                );
+                Ok(Some((floor, true)))
+            }
+            _ => Ok(Some((floor, false))),
         }
     }
 

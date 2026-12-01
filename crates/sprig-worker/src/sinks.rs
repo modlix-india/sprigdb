@@ -54,7 +54,7 @@ pub(crate) const WORKER_SUBTREE_MAX: usize = 100_000;
 /// grants, row-level security), cached two seconds per tenant: what a change
 /// sink's owner may see, checked before each batch.
 pub(crate) struct RlsCatalogs {
-    source: sprig_catalog::cache::MariaSource,
+    source: sprig_catalog::cache::RecordsSource,
     /// The global tier (the tenant directory) and the worker's settings:
     /// definers' subtree sets. `None`: they stay empty.
     tree: Option<(Arc<dyn MetaStore>, crate::settings::WorkerSettings)>,
@@ -92,7 +92,7 @@ pub(crate) fn catalog_records() -> Arc<dyn sprig_catalog::RecordStore> {
 }
 
 impl RlsCatalogs {
-    pub(crate) fn new(locator: Arc<ShardMapLocator>) -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         // Policies from MongoDB filters get this build's SQL when loaded.
         sprig_auth::authz::rls::set_mongo_compiler(sprig_doc::policy::stored_sql);
         let ext: Vec<Arc<dyn sprig_catalog::CatalogExtension>> = vec![
@@ -100,9 +100,9 @@ impl RlsCatalogs {
             Arc::new(sprig_auth::authz::AuthzExtension),
             Arc::new(sprig_auth::authz::rls::RlsExtension),
         ];
-        sprig_catalog::cache::MariaSource::new(locator as Arc<dyn CatalogLocator>, ext)
+        // The catalog is engine records only: no MariaDB catalog (SE911).
+        sprig_catalog::cache::RecordsSource::new(catalog_records(), ext)
             .ok()
-            .map(|source| source.with_records(catalog_records()))
             .map(|source| Self {
                 source,
                 tree: None,
@@ -353,7 +353,7 @@ impl SinksEnv {
             worker: worker.to_owned(),
             settings: env.settings.clone(),
             peer: None,
-            rls: RlsCatalogs::new(Arc::clone(&env.locator)).map(Arc::new),
+            rls: RlsCatalogs::new().map(Arc::new),
         }
     }
 

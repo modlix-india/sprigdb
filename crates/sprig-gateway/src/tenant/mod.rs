@@ -4,8 +4,9 @@
 //! [`TenantServices`] is the process-wide half, built once in
 //! [`crate::run`] when `[gateway] login_mode` is `catalog`:
 //!
-//! - the [`TenantCache`] of catalog snapshots, loading through a
-//!   [`MariaSource`] with the [`AuthExtension`] registered, invalidated by
+//! - the [`TenantCache`] of catalog snapshots, loading from the engine's
+//!   catalog records through a [`RecordsSource`] with the
+//!   [`AuthExtension`] registered, invalidated by
 //!   the global tier's directory watch, and telling [`Settings`] about
 //!   every load (so resolved-setting watches follow tenant, database and
 //!   object rows);
@@ -53,9 +54,9 @@ use sprig_auth::revoke::AuthChanges;
 use sprig_catalog::ddl::DdlEngine;
 use sprig_catalog::records::{RecBackend, RecordStore};
 use sprig_catalog::{
-    AllowAll, AuthCatalog, CacheConfig, CatalogExtension, CatalogLocator, DirectoryAllocator,
-    DirectoryWatch, LogDecisions, MariaBackend, MariaCatalog, MariaSource, TenantCache,
-    TenantSettingsWriter, Versioner,
+    AllowAll, AuthCatalog, CacheConfig, CatalogExtension, DirectoryAllocator, DirectoryWatch,
+    LogDecisions, MariaBackend, MariaCatalog, RecordsSource, TenantCache, TenantSettingsWriter,
+    Versioner,
 };
 use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::Result;
@@ -238,7 +239,6 @@ impl TenantServices {
             Arc::clone(&stores.dc),
             Some(live.clone()),
         ));
-        let dyn_locator: Arc<dyn CatalogLocator> = locator.clone();
         // Policies from MongoDB filters get this build's SQL when loaded.
         sprig_auth::authz::rls::set_mongo_compiler(sprig_doc::policy::stored_sql);
         let extensions: Vec<Arc<dyn CatalogExtension>> = vec![
@@ -270,8 +270,11 @@ impl TenantServices {
         // Migrations run here keep each tenant's catalog format in its
         // records too, where cache loads read it (EC-90).
         sprig_catalog::migrate::mirror_formats(Arc::clone(&records));
-        let source = MariaSource::new(Arc::clone(&dyn_locator), extensions)?
-            .with_records(Arc::clone(&records));
+        // The catalog is engine records only: no MariaDB catalog (SE911).
+        let source = LocatedSource {
+            inner: RecordsSource::new(Arc::clone(&records), extensions)?,
+            locator: Arc::clone(&locator),
+        };
         let feed = DirectoryWatch::start(Arc::clone(&global))?;
         let settings = Settings::new(live.clone());
         let cache = TenantCache::start(
@@ -298,9 +301,7 @@ impl TenantServices {
             Arc::clone(&stores.dc),
         ));
         let catalog = Versioner::new(
-            MariaBackend::new(Arc::clone(&dyn_locator))
-                .with_clock(Arc::clone(&clock))
-                .with_records(Arc::clone(&writers)),
+            MariaBackend::records_only(Arc::clone(&writers)).with_clock(Arc::clone(&clock)),
             Arc::new(DirectoryAllocator::new(Arc::clone(&global))),
         );
         // One replica of several: the two-version rule across nodes.
@@ -578,4 +579,36 @@ fn close_revoked_sessions(
             }
         }
     });
+}
+
+/// The cache's source: the engine's catalog records ([`RecordsSource`]),
+/// after the locator's read of the tenant's catalog map
+/// ([`GatewayLocator::cluster`]). That read notes the tenant's home DC for
+/// routing and the cluster logins name ([`GatewayLocator::cached_cluster`]),
+/// and gives 39072 for a tenant with no catalog in this DC, as the MariaDB
+/// source's endpoint lookup did before every load (SE911).
+struct LocatedSource {
+    inner: RecordsSource,
+    locator: Arc<GatewayLocator>,
+}
+
+#[async_trait::async_trait]
+impl sprig_catalog::CatalogSource for LocatedSource {
+    async fn load(
+        &self,
+        tenant: TenantId,
+        prev: Option<&sprig_catalog::TenantCatalog>,
+        node: sprig_catalog::Node,
+    ) -> Result<sprig_catalog::cache::Loaded> {
+        self.locator.cluster(tenant).await?;
+        self.inner.load(tenant, prev, node).await
+    }
+
+    async fn committed(
+        &self,
+        tenant: TenantId,
+        node: sprig_catalog::Node,
+    ) -> Result<Option<(u64, u64)>> {
+        self.inner.committed(tenant, node).await
+    }
 }

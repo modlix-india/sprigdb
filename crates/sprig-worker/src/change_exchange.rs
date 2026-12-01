@@ -591,7 +591,7 @@ async fn serve(env: &LogicEnv, cx: &JobCtx, tenant: TenantId, name: &str) -> Res
         .gateways
         .clone()
         .ok_or_else(|| SprigError::internal("this worker reaches no gateway"))?;
-    let rls = crate::sinks::RlsCatalogs::new(Arc::clone(&env.locator))
+    let rls = crate::sinks::RlsCatalogs::new()
         .ok_or_else(|| SprigError::internal("the worker can't load row-level security catalogs"))?;
     let tenant_name = sprig_sinks::peer::tenant_name(global.as_ref(), tenant.0).await?;
     let start = match subs.checkpoint(tenant, name).await? {

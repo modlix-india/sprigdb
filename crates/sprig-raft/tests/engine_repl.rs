@@ -1870,3 +1870,116 @@ fn a_snapshot_for_a_lagging_replica_is_sent_and_used_while_writes_and_trims_go_o
     assert_eq!(n, 1, "the leader built {n} snapshots for one replica");
     c.converged(unit);
 }
+
+/// SE1140: a snapshot that takes a while to be offered once its file is
+/// written (a large unit's export on a busy host) is still the only one
+/// built for the replica. The group was marked as no longer building
+/// before the snapshot was offered: a driver turn in between found
+/// raft-rs's asks from during the build and started a second build of the
+/// whole unit at once (the build VM's 3 GB moves: a second 3.2 GB snapshot
+/// built while the first was being sent, which then trimmed the log past
+/// the first while the target restored it, and was sent too).
+#[test]
+fn a_snapshot_slow_to_be_offered_is_the_only_one_built_for_its_replica() {
+    let mut c = Cluster::with_config("snap-offer", |_| RaftConfig {
+        retain_log_bytes: 64 << 10,
+        ..fast()
+    });
+    let tenant = TENANT + 35;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    fill(&c, unit, tenant, 8);
+    c.converged(unit);
+    let leader = c.leader(unit);
+    let away = VOTERS.into_iter().find(|id| *id != leader).unwrap();
+    c.kill(away);
+    for i in 0..400u64 {
+        c.put(unit, &key(tenant, 1 << 30 | i), &[3u8; 1024]);
+    }
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+        r.node
+            .node()
+            .set_snapshot_offer_delay(Duration::from_millis(1500));
+    }
+    let built = |c: &Cluster| -> u64 {
+        c.replicas
+            .values()
+            .map(|r| r.node.node().stats().snapshots_built)
+            .sum()
+    };
+    let before = built(&c);
+    c.start(away);
+    let started = Instant::now();
+    let mut i = 0u64;
+    let caught_up = loop {
+        c.put(unit, &key(tenant, 1 << 31 | i), b"w");
+        if i > 20
+            && c.try_get(away, &key(tenant, 1 << 31 | (i - 5)))
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            break true;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            break false;
+        }
+        i += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Builds still running finish (and are counted) before the count.
+    std::thread::sleep(Duration::from_millis(2500));
+    let n = built(&c) - before;
+    eprintln!(
+        "snap-offer: caught up {caught_up} after {:?}, {i} writes, {n} snapshots built",
+        started.elapsed()
+    );
+    assert!(
+        caught_up,
+        "the replica never caught up ({n} snapshots built)"
+    );
+    assert_eq!(n, 1, "the leader built {n} snapshots for one replica");
+    c.converged(unit);
+}
+
+/// SE1151: a replica reports what its unit's log holds (trim point, last
+/// index, bytes) and the floors on it; a floor below the applied index
+/// keeps the log above it through checkpoints, and once it moves the next
+/// checkpoint trims (SE1150: what a follower's archive floor now does).
+#[test]
+fn a_replica_reports_its_log_and_the_floor_holding_it() {
+    let c = Cluster::with_config("log-held", |_| fast());
+    let tenant = TENANT + 41;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    for r in c.replicas.values() {
+        r.engine.set_log_floors("test", &[(unit, 1)]).unwrap();
+    }
+    fill(&c, unit, tenant, 4);
+    c.converged(unit);
+    let f = VOTERS.into_iter().find(|id| *id != c.leader(unit)).unwrap();
+    let r = &c.replicas[&f];
+    let node = r.node.node();
+    r.engine.checkpoint().unwrap();
+    let applied = node.applied(unit.0);
+    let held = node.log_held(unit.0).unwrap();
+    // The group starts after its first few entries (its creation); the
+    // floor at 1 keeps everything after that through the checkpoint.
+    assert!(held.trimmed_to < 8, "{held:?}");
+    assert!(held.last >= applied, "{held:?} applied {applied}");
+    assert!(held.bytes >= 4 << 20, "{held:?}");
+    assert_eq!(
+        r.engine.log_bytes_above(unit, 1),
+        Some(held.bytes),
+        "all of it is above the floor"
+    );
+    assert_eq!(node.log_bytes_above(unit.0, held.last), Some(0));
+    assert_eq!(r.engine.log_floors_on(unit), vec![("test".to_owned(), 1)]);
+    // The floor moves to the applied index: the next checkpoint trims.
+    r.engine.set_log_floors("test", &[(unit, applied)]).unwrap();
+    r.engine.checkpoint().unwrap();
+    let after = node.log_held(unit.0).unwrap();
+    assert!(after.trimmed_to >= applied, "{after:?} applied {applied}");
+    assert!(after.bytes < 1 << 20, "{after:?}");
+}

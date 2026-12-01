@@ -575,6 +575,23 @@ impl<U: Unit> EngineDb<U> {
         keys.first().is_some_and(|k| self.unit.led_elsewhere(k))
     }
 
+    /// Waits before retry `attempt` of a batch on `keys` refused as
+    /// retryable (`1 << attempt` ms at most), looking each millisecond
+    /// whether another node leads their unit now: during a planned
+    /// hand-off the refusal is the transfer's (new proposals wait for it),
+    /// and once the new leader is known the next try fails at once and the
+    /// client hears TRYAGAIN, rather than after the rest of the backoff
+    /// (2 + 4 + 8 ms before, SE1141).
+    async fn back_off(&self, keys: &[Bytes], attempt: u32) {
+        let until = tokio::time::Instant::now() + Duration::from_millis(1 << attempt);
+        while tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if self.moved(keys) {
+                return;
+            }
+        }
+    }
+
     /// The sorted keys `cmds` write.
     fn write_keys(&self, cmds: &[&[Bytes]], names: &[String]) -> Vec<Bytes> {
         let mut keys: Vec<Bytes> = cmds
@@ -745,7 +762,7 @@ impl<U: Unit> EngineDb<U> {
             match out {
                 Err(e) if e.retryable && attempt < BATCH_RETRIES && !self.moved(&keys) => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
+                    self.back_off(&keys, attempt).await;
                 }
                 other => break other,
             }
@@ -966,7 +983,7 @@ impl<U: Unit> EngineDb<U> {
                 match self.execute(keys.clone(), cmds, &names, &protos).await {
                     Err(e) if e.retryable && attempt < BATCH_RETRIES && !self.moved(&keys) => {
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
+                        self.back_off(&keys, attempt).await;
                     }
                     other => break other,
                 }
@@ -1060,7 +1077,7 @@ impl<U: Unit> EngineDb<U> {
                             && !self.moved(std::slice::from_ref(&key)) =>
                     {
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
+                        self.back_off(std::slice::from_ref(&key), attempt).await;
                     }
                     other => break other,
                 }
@@ -1339,5 +1356,39 @@ mod retry_tests {
             d.run_batch(&[&g[..]]).await,
             vec![Frame::Bulk(Bytes::from_static(b"2"))]
         );
+    }
+
+    /// A batch refused while a hand-off runs (no other leader known yet)
+    /// waits between tries, but hears TRYAGAIN within a millisecond or two
+    /// of the new leader becoming known, not after the rest of its backoff
+    /// (SE1141): 2 + 4 + 8 + 16 + 32 ms of waits before.
+    #[tokio::test]
+    async fn a_refusal_during_a_hand_off_is_answered_once_the_new_leader_is_known() {
+        let unit = Arc::new(MemUnit::new());
+        let d = db(&unit);
+        let c = cmd("INCR k");
+        assert_eq!(d.run_batch(&[&c[..]]).await, vec![Frame::Integer(1)]);
+        unit.fail_next_commits(6);
+        let u = Arc::clone(&unit);
+        // Tries at 0, 2, 6, 14 and 30 ms before: the move at 20 ms was
+        // heard at the try at 30.
+        let moved_at = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            u.set_led_elsewhere(true);
+            std::time::Instant::now()
+        });
+        let r = d.run_batch(&[&c[..]]).await;
+        let answered = std::time::Instant::now();
+        let moved_at = moved_at.await.unwrap();
+        assert!(
+            matches!(&r[0], Frame::Error(e) if e.starts_with(b"TRYAGAIN")),
+            "{r:?}"
+        );
+        let late = answered.saturating_duration_since(moved_at);
+        assert!(
+            late < Duration::from_millis(5),
+            "answered {late:?} after the new leader was known"
+        );
+        unit.set_led_elsewhere(false);
     }
 }

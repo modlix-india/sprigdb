@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-539 metrics in 59 groups.
+541 metrics in 59 groups.
 
 ## `sprig_advisor_*`
 
@@ -559,6 +559,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_leaders` | gauge | - | sprig-gateway | Engine units this node leads. Unit: units. |
 | `sprig_node_leadership_requests_declined_total` | counter | - | sprig-gateway | Requests for a unit's leadership this node, leading the unit, declined because the asking replica (its preferred leader, a home after `unit home`) lagged by more than 1024 entries or needed a snapshot: a transfer then could not finish within an election timeout and would refuse every write meanwhile. The replica asks again, at most every 8 s, once caught up (SE826). Rising while a unit stays away from its home: that copy is not catching up. Unit: count. |
 | `sprig_node_locator_corrections_total` | counter | `reason` | sprig-gateway | Forwarded connections this node sent on to another node than the one it tried first: `reason` is `not_leader` when the node tried named the unit's leader (a redirect followed) and `no_leader` when it held a copy of the tenant's unit but knew no leader (cut off, or an election running), so another voter was tried. Unit: count. |
+| `sprig_node_log_bytes` | gauge | - | sprig-gateway | Payload bytes of the Raft logs of the units this node holds, in memory or on disk: what a restart reads back. Checkpoints trim each log below its applied index, no further than the lowest observer floor (`sprig_node_log_held_bytes`). Unit: bytes. |
+| `sprig_node_log_held_bytes` | gauge | `holder` | sprig-gateway | Of `sprig_node_log_bytes`, the bytes an observer's floor keeps above it and below the applied index, summed over the units whose lowest floor it is; `holder` is the floor's family: `backup` (the archive), `changes` (the change log), `streams` (the stream log), `ai/ft` or `ai/vec` (apply-time indexes). A holder that keeps growing is an observer that fell behind; `sprigctl -o json unit list` shows each unit's floors (`log`). Unit: bytes. |
 | `sprig_node_replication_lag_entries` | gauge | - | sprig-gateway | The largest gap, over the units this node leads, between the commit index and a voter's matched index. Unit: entries. |
 | `sprig_node_rereplication_seconds` | histogram | - | sprig-gateway | How long one re-replication took on the unit's leader: the new copy added as a learner, sent a snapshot and the log, and made a voter in place of the lost one. Unit: seconds. |
 | `sprig_node_rereplications_total` | counter | `result` | sprig-gateway | Units whose copy on a dead or removed node this node (their leader) replaced on another node; `result` is `ok` or `failed` (retried). Unit: count. |

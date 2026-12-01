@@ -15,6 +15,8 @@
 //! | `sprig_node_snapshot_restore_failures_total` | snapshots this node received and could not restore (each refused and asked for again) |
 //! | `sprig_node_leadership_requests_declined_total` | requests for a unit's leadership this node, leading it, declined because the asking replica lagged or needed a snapshot (SE826) |
 //! | `sprig_node_stale_snapshots_refused_total` | unit snapshots this node refused because they were taken before its replica's removal from the unit (a replica added back; SE1104) |
+//! | `sprig_node_log_bytes` | payload bytes of the units' Raft logs held here, in memory or on disk (SE1151) |
+//! | `sprig_node_log_held_bytes` | of those, the bytes above an observer's floor and below the applied index, by the floor's family (`holder`: `backup`, `changes`, `streams`, `ai/ft`, `ai/vec`, ...): what that observer keeps that a checkpoint could otherwise trim (SE1151) |
 //!
 //! The same loop applies `replication.snapshot_mb_per_second` to the node's
 //! Raft driver.
@@ -166,10 +168,45 @@ pub fn count() -> UnitCounts {
     c
 }
 
+/// The node's units' Raft logs: payload bytes held, and the bytes each
+/// family of observer floors keeps above it (SE1151).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LogCounts {
+    /// Payload bytes of every unit's log held here.
+    pub bytes: u64,
+    /// Bytes kept by a floor below the applied index, per floor family.
+    pub held: std::collections::BTreeMap<String, u64>,
+}
+
+/// Counts what the node's units' logs hold now.
+#[must_use]
+pub fn log_counts() -> LogCounts {
+    let Some(raft) = node_engine::engine_raft() else {
+        return LogCounts::default();
+    };
+    let node = raft.node();
+    let eng = node_engine::engine().ok();
+    let mut c = LogCounts::default();
+    for g in node.groups() {
+        let applied = node.applied(g);
+        let Some(l) = node_engine::unit_log(node, eng.as_ref(), g, applied) else {
+            continue;
+        };
+        c.bytes += l.bytes;
+        if let Some(h) = &l.held_by {
+            *c.held
+                .entry(node_engine::floor_family(h).to_owned())
+                .or_default() += l.held_bytes;
+        }
+    }
+    c
+}
+
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn start(stop: sprig_common::CancellationToken) {
     tokio::spawn(async move {
         let mut last_state = String::new();
+        let mut holders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
@@ -184,6 +221,17 @@ pub(super) fn start(stop: sprig_common::CancellationToken) {
             metrics::gauge!("sprig_node_units_leaderless").set(c.leaderless as f64);
             metrics::gauge!("sprig_node_apply_queue_entries").set(c.apply_queue as f64);
             metrics::gauge!("sprig_node_replication_lag_entries").set(c.max_lag as f64);
+            let l = tokio::task::spawn_blocking(log_counts)
+                .await
+                .unwrap_or_default();
+            metrics::gauge!("sprig_node_log_bytes").set(l.bytes as f64);
+            for gone in holders.iter().filter(|h| !l.held.contains_key(*h)) {
+                metrics::gauge!("sprig_node_log_held_bytes", "holder" => gone.clone()).set(0.0);
+            }
+            for (h, b) in &l.held {
+                metrics::gauge!("sprig_node_log_held_bytes", "holder" => h.clone()).set(*b as f64);
+            }
+            holders = l.held.into_keys().collect();
             let state = nodes::state_of(nodes::me()).unwrap_or_default();
             if state != last_state {
                 if !last_state.is_empty() {

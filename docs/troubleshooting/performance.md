@@ -91,6 +91,16 @@ A session reads from a copy only when it asked to (see [Read routing](../perform
 | A `follower` read costs the leader anyway | Exact reads take a read barrier per read view | Use `nearest` with a bound where the data allows |
 | Reads run on the leader although the session asked for copies | No copy could be reached, or the tenant isn't replicated | Check `sprigctl unit list` on the nodes; `sprig_unit_shipped_reads_total` and `sprig_unit_follower_reads_total` count reads served on copies |
 
+## A node's Raft log keeps growing
+
+Each node trims a unit's Raft log below what it applied, but no further than the lowest observer floor on the unit: the backup archive, the change log, the stream log and apply-time indexes each keep the entries they still need. A large log costs disk and makes a restart slower, because the node reads it back.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `sprig_node_log_bytes` grows with writes and doesn't fall | One floor stays behind; `sprig_node_log_held_bytes` names its family (`holder`) | `sprigctl --endpoint <node> -o json unit list`: each unit's `log` shows its trim point, its bytes, every floor and the one holding it (`held_by`) |
+| `holder="backup"` on nodes that don't lead the unit | A copy keeps the log until the archive's head moves past it, and it reads the head from the backup location | Set `SPRIGDB_BACKUP_LOCATION` to storage every node reaches, with the same key file. Without it, a copy keeps at most 1 GiB, or one hour, of log for the archive, then lets it go |
+| `holder="changes"` | The change log on that node stopped after a failed write | Look for `change log: a write failed` in the node's log and restart the node; past 1 GiB of log the change log lets it go, and readers before the gap get history lost |
+
 ## Timeouts and caps
 
 These limits stop a statement rather than let it hurt everyone else. Each fails with its own error.
