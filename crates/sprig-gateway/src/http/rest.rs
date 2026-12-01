@@ -196,7 +196,8 @@ pub async fn handle(core: &Arc<Core>, info: &ConnInfo, req: Request<Incoming>) -
 
 /// `POST /admin/v1/engine/replicas:replace` (this gateway's own engine,
 /// not a controller route): `{"dead": 1, "new": 4, "new_addr":
-/// "host:port"}` replaces a lost replica in every unit this node holds.
+/// "host:port", "timeout_seconds": 600}` replaces a lost replica in every
+/// unit this node holds, answering within `timeout_seconds` (all units).
 /// `POST /admin/v1/engine/drain` (body `{"deadline_seconds", "reason"}`)
 /// and `/admin/v1/engine/undrain`: this gateway's own engine node; see
 /// [`crate::ops::drain`].
@@ -258,16 +259,12 @@ async fn replace_replica(
                 .map_err(|_| bad(format!("'new_addr' must be host:port, not '{a}'")))?,
         ),
     };
-    let timeout = std::time::Duration::from_secs(
-        body.get("timeout_seconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(120),
+    // The whole replacement's limit (every unit), answered by then.
+    let timeout = body.get("timeout_seconds").and_then(Value::as_u64).map_or(
+        crate::ops::replicate::REPLACE_LOST_TIMEOUT,
+        std::time::Duration::from_secs,
     );
-    let report = tokio::task::spawn_blocking(move || {
-        crate::node_engine::replace_replica(dead, new, addr, timeout)
-    })
-    .await
-    .map_err(|e| SprigError::internal(format!("replacing a replica: {e}")))??;
+    let report = crate::ops::replicate::replace_lost(dead, new, addr, timeout).await?;
     Ok(json_response(
         200,
         &serde_json::to_value(report).unwrap_or_default(),

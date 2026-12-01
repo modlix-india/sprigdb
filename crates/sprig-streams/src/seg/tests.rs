@@ -1051,6 +1051,43 @@ async fn a_unit_snapshot_carries_the_tenants_streams() {
     }
 }
 
+/// The index a unit snapshot brought the partitions through is in the
+/// manifest and back after a restart (SE1133): a node stopped after a
+/// snapshot's state was made durable but before its Raft log recorded the
+/// install still counts that floor as durable, and its stream log opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshots_floor_stays_durable_across_a_restart() {
+    let (da, db) = (TempDir::new("ingested-src"), TempDir::new("ingested-dst"));
+    let a = open(da.path());
+    for i in 0..10 {
+        put(&a, key(i % 2), &batch_bytes(2, i64::from(i), 10)).await;
+    }
+    let b = open(db.path());
+    let mut bytes = Vec::new();
+    a.engine().export_unit_to(U5, &mut bytes).unwrap();
+    b.engine()
+        .ingest_unit_from(U5, &mut bytes.as_slice())
+        .unwrap();
+    let at = *lock(&b.inner.apply).ingested.get(&U5.0).expect("ingested");
+    assert!(at > 0);
+    let listed = |dir: &Path| {
+        read_manifest(&dir.join("streams"))
+            .unwrap()
+            .unwrap()
+            .ingested
+    };
+    assert!(listed(db.path()).contains(&(U5.0, at)));
+    let eb = b.engine().clone();
+    drop(eb);
+    drop(b);
+    let b = open(db.path());
+    assert_eq!(lock(&b.inner.apply).ingested.get(&U5.0), Some(&at));
+    // A unit that leaves the node takes it along.
+    b.forget_unit(U5.0);
+    assert!(lock(&b.inner.apply).ingested.is_empty());
+    assert!(!listed(db.path()).iter().any(|(u, _)| *u == U5.0));
+}
+
 /// Partition groups: partition `p` rides on its tenant's group unit
 /// `p % n`, and a log holding partitions keeps the groups it was written
 /// with when reopened with another setting.

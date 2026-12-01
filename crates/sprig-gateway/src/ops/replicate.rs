@@ -26,6 +26,15 @@
 //! node never drops a replica Raft still counts; and the replacement is in
 //! the descriptor (as a learner) before it joins, so it never drops the
 //! replica it is being given.
+//!
+//! An operator's replacement (`POST /admin/v1/engine/replicas:replace`,
+//! [`replace_lost`]) takes the same steps for each unit holding the lost
+//! node, right away (the node needn't be marked lost first), with the
+//! unit's leadership moved to the node that runs it. A unit being
+//! replaced (by either) is claimed here ([`replacing`]): the other one, and
+//! the read copies' reconciler ([`crate::read_copies`]), leave it alone
+//! until it is done, so none of them removes the learner another just
+//! added (SE1132).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,6 +56,57 @@ static BUSY: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 fn busy() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
     BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `unit` is being replaced from this node now (re-replication or
+/// an operator's replacement): its learners are the replacement's.
+#[must_use]
+pub fn replacing(unit: u64) -> bool {
+    busy().as_ref().is_some_and(|s| s.contains(&unit))
+}
+
+/// Claims `unit` for an operator's replacement, waiting (until `deadline`)
+/// while re-replication works on it. Whether it was claimed.
+async fn claim(unit: u64, deadline: Instant) -> bool {
+    loop {
+        if busy().get_or_insert_with(HashSet::new).insert(unit) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn release(unit: u64) {
+    busy().get_or_insert_with(HashSet::new).remove(&unit);
+}
+
+/// Nodes an operator's replacement took out of units here, and when: unit
+/// 0's copy keeper ([`super::peers`]) doesn't give them a copy back while
+/// their records still say active (a node is marked dead only after
+/// `replication.dead_node_minutes`).
+static REPLACED: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
+const REPLACED_FOR: Duration = Duration::from_secs(900);
+
+fn note_replaced(node: u64) {
+    let mut g = REPLACED.lock().unwrap_or_else(PoisonError::into_inner);
+    let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, t| t.elapsed() < REPLACED_FOR);
+    m.insert(node, Instant::now());
+}
+
+/// Whether an operator's replacement took `node` out of units here
+/// lately (see [`note_replaced`]).
+#[must_use]
+pub fn replaced_away(node: u64) -> bool {
+    REPLACED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|m| m.get(&node))
+        .is_some_and(|t| t.elapsed() < REPLACED_FOR)
 }
 
 /// Replacements that failed: (unit, node) → when; that node isn't chosen
@@ -189,7 +249,7 @@ fn work() -> Vec<Work> {
 }
 
 /// Raft ids whose gateway registration is ready now.
-async fn ready_nodes(dc: &dyn MetaStore) -> sprig_common::Result<BTreeSet<u64>> {
+pub(super) async fn ready_nodes(dc: &dyn MetaStore) -> sprig_common::Result<BTreeSet<u64>> {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Gw {
         state: String,
@@ -414,16 +474,7 @@ async fn rebuild(
         return Ok(());
     };
     if w.own && !desc.learners.contains(&new) && !desc.voters.contains(&new) {
-        units::update(dc.as_ref(), w.tenant, |d| {
-            if d.learners.contains(&new) || d.voters.contains(&new) {
-                return false;
-            }
-            d.learners.push(new);
-            true
-        })
-        .await?;
-        // The new node follows the descriptor by watch; give it a moment
-        // to learn that it is the unit's learner before frames arrive.
+        list_learner(dc.as_ref(), w.tenant, new).await?;
     }
     tracing::info!(
         event = "decision",
@@ -483,20 +534,7 @@ async fn rebuild(
         }
     };
     if w.own {
-        let home_lost = nodes::is_lost(desc.home) || !voters.contains(&desc.home);
-        units::update(dc.as_ref(), w.tenant, |d| {
-            let mut v = voters.clone();
-            v.sort_unstable();
-            let changed = d.voters != v || d.learners.iter().any(|l| v.contains(l));
-            d.voters = v;
-            d.learners.retain(|l| !d.voters.contains(l));
-            if home_lost || !d.voters.contains(&d.home) {
-                d.home = me;
-                return true;
-            }
-            changed
-        })
-        .await?;
+        take_voters(dc.as_ref(), w.tenant, &voters, me, None).await?;
     }
     metrics::counter!("sprig_node_rereplications_total", "result" => "ok").increment(1);
     metrics::histogram!("sprig_node_rereplication_seconds").record(started.elapsed().as_secs_f64());
@@ -511,6 +549,247 @@ async fn rebuild(
         "a unit is back at full copies"
     );
     Ok(())
+}
+
+/// Lists `new` as a learner of `tenant`'s descriptor (unless it is a member
+/// already): before it joins the group, so its node keeps the replica it is
+/// given (the stale-replica sweep drops what the descriptor doesn't list).
+async fn list_learner(dc: &dyn MetaStore, tenant: u64, new: u64) -> sprig_common::Result<()> {
+    units::update(dc, tenant, |d| {
+        if d.learners.contains(&new) || d.voters.contains(&new) {
+            return false;
+        }
+        d.learners.push(new);
+        true
+    })
+    .await?;
+    Ok(())
+}
+
+/// After Raft's change: `tenant`'s descriptor takes the group's `voters`
+/// (its learners lose them), and its home is `me` when the home left. With
+/// `home_back`, the home an operator's replacement moved here goes back to
+/// that node if it is still a voter and not lost.
+async fn take_voters(
+    dc: &dyn MetaStore,
+    tenant: u64,
+    voters: &[u64],
+    me: u64,
+    home_back: Option<u64>,
+) -> sprig_common::Result<()> {
+    units::update(dc, tenant, |d| {
+        let mut v = voters.to_vec();
+        v.sort_unstable();
+        let mut changed = d.voters != v || d.learners.iter().any(|l| v.contains(l));
+        d.voters = v;
+        d.learners.retain(|l| !d.voters.contains(l));
+        if let Some(h) = home_back
+            && d.home != h
+            && d.voters.contains(&h)
+            && !nodes::is_lost(h)
+        {
+            d.home = h;
+            changed = true;
+        }
+        if nodes::is_lost(d.home) || !d.voters.contains(&d.home) {
+            d.home = me;
+            return true;
+        }
+        changed
+    })
+    .await?;
+    Ok(())
+}
+
+/// Makes `me` the home of `tenant`'s unit while an operator's replacement
+/// runs here: the old home's preferred-leader thread would otherwise ask
+/// for the leadership back mid-change, and on that node the read copies'
+/// reconciler would drop the new learner. Returns the old home (`None`
+/// when it already was `me`).
+async fn home_here(dc: &dyn MetaStore, tenant: u64, me: u64) -> sprig_common::Result<Option<u64>> {
+    let mut old = None;
+    units::update(dc, tenant, |d| {
+        if d.home == me {
+            old = None;
+            return false;
+        }
+        old = Some(d.home);
+        d.home = me;
+        true
+    })
+    .await?;
+    Ok(old)
+}
+
+/// The longest an operator's replacement runs when the request names no
+/// `timeout_seconds`: every unit holding the lost node, in all.
+pub const REPLACE_LOST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// An operator's replacement of `dead`, a lost replica, by `new` (a node
+/// started with `SPRIGDB_ENGINE_RAFT_JOIN=true`, reachable at `new_addr`)
+/// in every unit this node holds with `dead` among its voters, all within
+/// `timeout`; the units go side by side. For each: claimed here (it waits
+/// while re-replication works on the unit), its leadership moved here, the
+/// new node listed as a learner in its tenant's descriptor (placed units),
+/// Raft's replacement (learner, snapshot and log, one joint change), then
+/// the descriptor takes Raft's voters. Idempotent: run on each surviving
+/// node (each learns the new node's address); the first does the work
+/// (SE1130).
+///
+/// # Errors
+/// This node doesn't replicate, or the arguments name the same node.
+pub async fn replace_lost(
+    dead: u64,
+    new: u64,
+    new_addr: Option<std::net::SocketAddr>,
+    timeout: Duration,
+) -> sprig_common::Result<node_engine::ReplaceReport> {
+    let deadline = Instant::now() + timeout;
+    let work = tokio::task::spawn_blocking(move || node_engine::replace_work(dead, new, new_addr))
+        .await
+        .map_err(|e| sprig_common::SprigError::internal(e.to_string()))??;
+    // From now on unit 0's copy keeper doesn't add the lost node back.
+    note_replaced(dead);
+    let me = node_engine::raft_node().map_or(0, |n| n.id());
+    let one = |unit: u64| async move {
+        if !claim(unit, deadline).await {
+            return (
+                unit,
+                Err("re-replication of the unit is still running here".to_owned()),
+            );
+        }
+        let r = replace_one(unit, dead, new, me, deadline).await;
+        release(unit);
+        (unit, r)
+    };
+    let done = futures::future::join_all(work.units.iter().map(|u| one(*u))).await;
+    let mut report = node_engine::ReplaceReport {
+        already: work.already,
+        ..node_engine::ReplaceReport::default()
+    };
+    for (unit, r) in done {
+        match r {
+            Ok(()) => report.replaced.push(unit),
+            Err(e) => report.failed.push((unit, e)),
+        }
+    }
+    tracing::info!(
+        dead,
+        new,
+        replaced = report.replaced.len(),
+        already = report.already,
+        failed = report.failed.len(),
+        "engine: replaced a lost replica"
+    );
+    Ok(report)
+}
+
+/// One unit of [`replace_lost`], claimed.
+async fn replace_one(
+    unit: u64,
+    dead: u64,
+    new: u64,
+    me: u64,
+    deadline: Instant,
+) -> Result<(), String> {
+    // A placed unit: its tenant's descriptor lists the new node before it
+    // joins (partition groups follow their tenant's descriptor); a tenant's
+    // own unit has its home here meanwhile (`home_here`).
+    let tenant = node_engine::tenant_of_unit(unit);
+    let placed = unit < sprig_engine::NODE_UNIT.0
+        && tenant != 0
+        && node_engine::unit_directory().is_some_and(|d| d.get(tenant).is_some());
+    let dc = super::dc().filter(|_| placed);
+    let mut home_back = None;
+    if let Some(dc) = &dc
+        && unit == tenant
+    {
+        home_back = home_here(dc.as_ref(), tenant, me)
+            .await
+            .map_err(|e| format!("making this node the unit's home: {e}"))?;
+    }
+    let changed = change_with_retries(unit, dead, new, deadline, dc.as_deref(), tenant).await;
+    let voters = match changed {
+        Ok(v) => v,
+        Err(e) => {
+            // The home goes back to where it was (Raft's voters didn't change).
+            if let (Some(dc), Some(h)) = (&dc, home_back) {
+                let _ = units::update(dc.as_ref(), tenant, |d| {
+                    if d.home == me && d.voters.contains(&h) {
+                        d.home = h;
+                        return true;
+                    }
+                    false
+                })
+                .await;
+            }
+            return Err(e);
+        }
+    };
+    if let Some(dc) = &dc
+        && unit == tenant
+    {
+        take_voters(dc.as_ref(), tenant, &voters, me, home_back)
+            .await
+            .map_err(|e| format!("the unit's descriptor after the change: {e}"))?;
+    }
+    tracing::info!(
+        event = "decision",
+        kind = "unit.replaced",
+        unit,
+        lost = dead,
+        new,
+        voters = ?voters,
+        "an operator's replacement of a lost replica is done for the unit"
+    );
+    Ok(())
+}
+
+/// [`replace_one`]'s Raft part: the leadership here, the new node listed in
+/// the descriptor (`dc`: a placed unit), Raft's replacement. The leadership
+/// can move away while the change runs (a node asking for it back): it is
+/// taken again and the change goes on, until `deadline`. Returns the
+/// group's voters after the change.
+async fn change_with_retries(
+    unit: u64,
+    dead: u64,
+    new: u64,
+    deadline: Instant,
+    dc: Option<&dyn MetaStore>,
+    tenant: u64,
+) -> Result<Vec<u64>, String> {
+    let join = |e: tokio::task::JoinError| e.to_string();
+    loop {
+        tokio::task::spawn_blocking(move || node_engine::lead_for_replace(unit, dead, deadline))
+            .await
+            .map_err(join)??;
+        if let Some(dc) = dc {
+            list_learner(dc, tenant, new)
+                .await
+                .map_err(|e| format!("listing the new node in the unit's descriptor: {e}"))?;
+        }
+        let r = tokio::task::spawn_blocking(move || {
+            node_engine::replace_in_raft(unit, dead, new, deadline)
+        })
+        .await
+        .map_err(join)?;
+        let again = matches!(
+            r,
+            Err(sprig_raft::RaftError::NotLeader { .. } | sprig_raft::RaftError::Busy(_))
+        );
+        match r {
+            Ok(v) => return Ok(v),
+            Err(e) if again && Instant::now() < deadline => {
+                tracing::info!(
+                    unit,
+                    error = %e,
+                    "replacing a lost replica: the leadership moved or a change is pending; again"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// Removes learner `l` (on a lost node) from `unit`'s group; on its leader.

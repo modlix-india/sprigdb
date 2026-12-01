@@ -398,9 +398,14 @@ impl EngineNode {
             slot.wait_timeout(left("adding the learner")?)
                 .ok_or_else(|| RaftError::Invalid("replacing a replica: no answer".into()))??;
         }
-        // The learner catches up from a snapshot and the log.
+        // The learner catches up from a snapshot and the log. A leadership
+        // that moved away meanwhile ends the wait: the caller takes it back
+        // and goes on (SE1130); waiting out the timeout helped nobody.
         loop {
             let st = self.node.status(g).ok_or(RaftError::NoGroup(g))?;
+            if !st.is_leader {
+                return Err(RaftError::NotLeader { leader: st.leader });
+            }
             if self.node.matched(g, new).is_some_and(|m| m >= st.committed) {
                 break;
             }

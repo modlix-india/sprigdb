@@ -383,10 +383,175 @@ pub async fn activate<U: Unit>(unit: &U, tenant: u64, db: u64, name: &str) -> St
     Ok(true)
 }
 
+/// Entries deleted per engine batch while a namespace is purged.
+const PURGE_PAGE: usize = 1000;
+
+/// The namespaces of `tenant` as recorded, `(database id, name, record)`,
+/// of database `db` only when given, in key order.
+///
+/// # Errors
+/// The engine's; a malformed entry.
+pub async fn list<U: Unit>(
+    unit: &U,
+    tenant: u64,
+    db: Option<u64>,
+) -> StoreResult<Vec<(u64, String, Record)>> {
+    let mut start = prefix(tenant, KIND_DIR);
+    if let Some(d) = db {
+        start.put_u64(d);
+    }
+    let end = crate::layout::after(&start);
+    let mut from = start.to_vec();
+    let mut out = Vec::new();
+    let mut b = unit.begin(Vec::new()).await?;
+    loop {
+        let got = b.scan(&from, &end, 512)?;
+        let Some((last, _)) = got.last() else {
+            break;
+        };
+        from = crate::layout::after(last);
+        let n = got.len();
+        for (k, v) in got {
+            let (d, name) = parse_entry_key(tenant, &k).ok_or_else(corrupt)?;
+            out.push((d, name, Record::decode(&v).ok_or_else(corrupt)?));
+        }
+        if n < 512 {
+            break;
+        }
+    }
+    commit(b).await?;
+    Ok(out)
+}
+
+/// The first and the after-last key of namespace object `object` of
+/// `tenant`: every entry it holds.
+#[must_use]
+pub fn object_range(tenant: u64, object: u32) -> (Vec<u8>, Vec<u8>) {
+    let at = |o: u32| {
+        let mut b = BytesMut::with_capacity(16);
+        b.put_u64(tenant);
+        b.put_u32(0);
+        b.put_u32(o);
+        b.to_vec()
+    };
+    (at(object), at(object + 1))
+}
+
+/// Deletes every entry of namespace object `object` of `tenant`, a page
+/// of [`PURGE_PAGE`] per engine batch; how many it deleted.
+///
+/// # Errors
+/// The engine's; `object` isn't a namespace's.
+pub async fn purge_object<U: Unit>(unit: &U, tenant: u64, object: u32) -> StoreResult<u64> {
+    if !is_namespace(object) {
+        return Err(StoreError::fatal("not a key-value namespace object"));
+    }
+    let (start, end) = object_range(tenant, object);
+    let mut deleted = 0u64;
+    loop {
+        let mut b = unit.begin(Vec::new()).await?;
+        let got = b.scan_latest(&start, &end, PURGE_PAGE)?;
+        let n = got.len();
+        for (k, _) in got {
+            b.delete(k)?;
+        }
+        commit(b).await?;
+        deleted += n as u64;
+        if n < PURGE_PAGE {
+            return Ok(deleted);
+        }
+    }
+}
+
+/// Removes namespace `name` of database `db` (a dropped database's): the
+/// keys of its object and of the copies it gave up, then its directory
+/// entry, which goes last so that a purge cut short is found and finished
+/// by the next one. The objects purged (`[]`: it had no record).
+///
+/// # Errors
+/// The engine's.
+pub async fn purge<U: Unit>(unit: &U, tenant: u64, db: u64, name: &str) -> StoreResult<Vec<u32>> {
+    let Some(r) = get(unit, tenant, db, name).await? else {
+        return Ok(Vec::new());
+    };
+    let mut objects = r.abandoned.clone();
+    objects.push(r.object);
+    for o in &objects {
+        purge_object(unit, tenant, *o).await?;
+    }
+    let k = entry_key(tenant, db, name);
+    let mut b = unit.begin(vec![k.clone()]).await?;
+    // Only the record purged: one made again meanwhile (it can't be:
+    // the database id is gone) stays.
+    if b.get(&k)?.and_then(|v| Record::decode(&v)) == Some(r) {
+        b.delete(k)?;
+        commit(b).await?;
+    }
+    Ok(objects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mem::MemUnit;
+
+    #[tokio::test]
+    async fn a_dropped_databases_namespaces_are_purged_and_others_stay() {
+        use crate::store::Batch as _;
+        let u = MemUnit::new();
+        let a = create(&u, 1, 10, "a").await.unwrap();
+        let b = create(&u, 1, 10, "b").await.unwrap();
+        let other = create(&u, 1, 11, "a").await.unwrap();
+        let t2 = create(&u, 2, 10, "a").await.unwrap();
+        // Some keys in each object (more than a page in `a`).
+        let mut batch = u.begin(Vec::new()).await.unwrap();
+        for (t, o, n) in [
+            (1, a.object, PURGE_PAGE + 7),
+            (1, b.object, 3),
+            (1, other.object, 2),
+            (2, t2.object, 2),
+        ] {
+            let (lo, _) = object_range(t, o);
+            for i in 0..n {
+                let mut k = lo.clone();
+                k.extend_from_slice(format!("M{i:06}").as_bytes());
+                batch.put(Bytes::from(k), Bytes::from_static(b"x")).unwrap();
+            }
+        }
+        commit(batch).await.unwrap();
+        let count = |t: u64, o: u32| {
+            let u = &u;
+            async move {
+                let (lo, hi) = object_range(t, o);
+                let mut b = u.begin(Vec::new()).await.unwrap();
+                let n = b.scan(&lo, &hi, 1_000_000).unwrap().len();
+                drop(b);
+                n
+            }
+        };
+        let listed = list(&u, 1, Some(10)).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|(_, n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(list(&u, 1, None).await.unwrap().len(), 3);
+        for (_, name, _) in &listed {
+            purge(&u, 1, 10, name).await.unwrap();
+        }
+        assert_eq!(count(1, a.object).await, 0);
+        assert_eq!(count(1, b.object).await, 0);
+        assert_eq!(count(1, other.object).await, 2);
+        assert_eq!(count(2, t2.object).await, 2);
+        assert!(list(&u, 1, Some(10)).await.unwrap().is_empty());
+        assert_eq!(get(&u, 1, 11, "a").await.unwrap(), Some(other));
+        // Purging what has no record does nothing.
+        assert!(purge(&u, 1, 10, "a").await.unwrap().is_empty());
+        // A new namespace never reuses a purged object.
+        assert_ne!(create(&u, 1, 10, "a").await.unwrap().object, a.object);
+    }
 
     #[test]
     fn records_round_trip() {

@@ -202,6 +202,16 @@ impl<U: Unit> Backend<U> {
         Some(Arc::clone(d))
     }
 
+    /// Forgets namespace `object` of `tenant` on this node (its database
+    /// was dropped and its keys purged): the sweeper stops visiting it.
+    pub fn forget_namespace(&self, tenant: u64, object: u32) {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .namespaces
+            .remove(&(tenant, object));
+    }
+
     /// The databases opened so far, with their tenants' notifications.
     fn spaces(&self) -> Vec<(Space, Arc<Notifier>)> {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);

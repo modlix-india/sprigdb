@@ -854,13 +854,20 @@ impl Node {
         let store = Arc::clone(&node.inner.store);
         let mut prepared: BTreeMap<GroupId, Prepared> = BTreeMap::new();
         let mut trims: Vec<GroupWrite> = Vec::new();
-        let recovered =
-            store.recover_from(&mut |rg: &RecoveredGroup| -> Result<u64, RaftError> {
-                let p = node.prepare_group(rg)?;
-                let from = p.trim.as_ref().map_or(0, |t| t.get_metadata().index + 1);
-                prepared.insert(rg.group, p);
-                Ok(from)
-            })?;
+        let mut prepare = |rg: &RecoveredGroup| -> Result<u64, RaftError> {
+            let p = node.prepare_group(rg)?;
+            let from = p.trim.as_ref().map_or(0, |t| t.get_metadata().index + 1);
+            prepared.insert(rg.group, p);
+            Ok(from)
+        };
+        // Groups that read written entries back (SE890) hold only their
+        // newest ones from the start too: the rest of what the store must
+        // apply again is read back a ready at a time (SE1113).
+        let recovered = if node.inner.cfg.memory_tail_bytes > 0 && store.reads_ranges() {
+            store.recover_lean(&mut prepare, node.tail_bytes())?
+        } else {
+            store.recover_from(&mut prepare)?
+        };
         for rg in recovered {
             if let Some(t) = rg.tombstone {
                 lock(&node.inner.tombstones).insert(rg.group, t);
@@ -874,7 +881,8 @@ impl Node {
             };
             let snapshot = p.trim.as_ref().unwrap_or(&rg.snapshot);
             let meta = snapshot.get_metadata().clone();
-            let storage = GroupStorage::recovered(rg.hard_state, snapshot, rg.entries);
+            let storage =
+                GroupStorage::recovered_from(rg.hard_state, snapshot, &rg.skipped, rg.entries);
             node.insert_group(
                 rg.group,
                 storage,
@@ -1238,6 +1246,14 @@ impl Node {
     #[must_use]
     pub fn id(&self) -> NodeId {
         self.inner.id
+    }
+
+    /// Whether received snapshot chunks wait for this node's receive thread
+    /// past what it queues freely: a transport holds back its connection's
+    /// next frame meanwhile (SE1136).
+    #[must_use]
+    pub fn snapshot_chunks_backlogged(&self) -> bool {
+        self.inner.snaps.backlogged()
     }
 
     /// Hands the node a frame another node sent (transports call this).
@@ -2204,8 +2220,10 @@ impl Node {
         drop(ib);
         // The apply threads finish the batch they hold and exit.
         lock(&self.inner.appliers).clear();
-        // The snapshot sender stops at its next chunk.
+        // The snapshot sender stops at its next chunk; the receive thread
+        // after the chunk it writes.
         self.inner.snaps.cv.notify_all();
+        self.inner.snaps.close_receiving();
         if self.inner.cfg.snapshot_dir.is_none() && self.inner.cfg.snapshot_off_driver {
             let _ = std::fs::remove_dir_all(&self.inner.snaps.dir);
         }
@@ -3250,10 +3268,22 @@ impl Node {
                     total,
                     data,
                 } => {
-                    let n = self
-                        .inner
-                        .snaps
-                        .receive(frame.from, group, id, offset, total, &data);
+                    // Written by the receive thread, not here (SE1136); on
+                    // the driver where snapshots are (the simulator).
+                    let n = if self.inner.cfg.snapshot_off_driver && self.start_receiver() {
+                        self.inner.snaps.queue_chunk(crate::snapfile::Chunk {
+                            from: frame.from,
+                            group,
+                            id,
+                            offset,
+                            total,
+                            data,
+                        })
+                    } else {
+                        self.inner
+                            .snaps
+                            .receive(frame.from, group, id, offset, total, &data)
+                    };
                     bump(&self.inner.counters.snapshot_bytes_received, n as u64);
                 }
                 Item::Raft(gid, sender_applied, m) => {
@@ -3263,11 +3293,18 @@ impl Node {
                     }
                     let t = m.get_msg_type();
                     // A snapshot whose file didn't arrive whole is dropped:
-                    // the leader sends it again after its retry window.
+                    // the leader sends it again after its retry window. Its
+                    // chunks came before it; the receive thread writes what
+                    // is left of them first (the last few, at most
+                    // QUEUED_MAX bytes).
                     if t == MessageType::MsgSnapshot
                         && let Some((id, len)) =
                             crate::snapfile::parse_token(&m.get_snapshot().data)
-                        && !self.inner.snaps.has(gid, id, len)
+                        && !(self
+                            .inner
+                            .snaps
+                            .wait_written(gid, id, Duration::from_secs(5))
+                            && self.inner.snaps.has(gid, id, len))
                     {
                         tracing::debug!(
                             group = gid,
@@ -3614,12 +3651,17 @@ impl Node {
     /// `from` isn't being replicated to in step (probing, or waiting for a
     /// snapshot) or lags by more than [`TRANSFER_MAX_LAG`] entries. Counted
     /// in [`NodeStats::leadership_requests_declined`] and logged (SE826).
+    /// A probing replica that holds every entry is not declined: in an idle
+    /// group nothing is appended, so its progress stays `Probe` however
+    /// long it has been caught up, and its requests were declined forever
+    /// (a replacement's 300 s wait for unit 0's leadership, SE1130).
     fn declines_transfer(&self, g: &Group, from: NodeId) -> bool {
         let r = &g.raw.raft;
         let last = r.raft_log.last_index();
-        let lagging = r.prs().get(from).is_none_or(|pr| {
-            pr.state != ProgressState::Replicate
-                || last.saturating_sub(pr.matched) > TRANSFER_MAX_LAG
+        let lagging = r.prs().get(from).is_none_or(|pr| match pr.state {
+            ProgressState::Replicate => last.saturating_sub(pr.matched) > TRANSFER_MAX_LAG,
+            ProgressState::Probe => pr.matched < last,
+            ProgressState::Snapshot => true,
         });
         if lagging {
             bump(&self.inner.counters.leadership_requests_declined, 1);
@@ -4002,9 +4044,32 @@ impl Node {
         lock(&self.inner.inbox).created.push(slot.clone());
         self.mark_dirty(gid);
         let node = self.clone();
+        // The answer, or none: within 120 s, and within a second of the
+        // node closing (its writer finishes what it was handed; a slot the
+        // closing driver took but never handed on gets no answer, and the
+        // node, its machines and their engine must not be held for the rest
+        // of the 120 s: SE1135).
+        let wait = move |node: &Node| {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut closed_at = None;
+            loop {
+                if let Some(r) = slot.wait_timeout(Duration::from_millis(100)) {
+                    return Some(r);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                if node.is_closed()
+                    && now.duration_since(*closed_at.get_or_insert(now)) >= Duration::from_secs(1)
+                {
+                    return None;
+                }
+            }
+        };
         let spawned = std::thread::Builder::new()
             .name(format!("sprig-raft-drop-{gid}"))
-            .spawn(move || match slot.wait_timeout(Duration::from_secs(120)) {
+            .spawn(move || match wait(&node) {
                 Some(Ok(())) => {
                     // No new replica starts here while the old one's state
                     // goes: the group is marked as dropping (checked against
@@ -4535,6 +4600,29 @@ impl Node {
     }
 
     /// The snapshot sender thread: one transfer at a time, paced.
+    /// Starts the thread that writes received snapshot chunks, once.
+    /// Whether it runs.
+    fn start_receiver(&self) -> bool {
+        let mut r = lock(&self.inner.snaps.receiver);
+        if r.is_some() {
+            return true;
+        }
+        let node = self.clone();
+        match std::thread::Builder::new()
+            .name(format!("sprig-raft-snap-recv-{}", self.inner.id))
+            .spawn(move || node.inner.snaps.receive_loop())
+        {
+            Ok(h) => {
+                *r = Some(h);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "raft: the snapshot receive thread didn't start; chunks are written on the driver");
+                false
+            }
+        }
+    }
+
     fn send_loop(&self) {
         let mut pace = crate::snapfile::Pace::new();
         loop {
@@ -4721,9 +4809,20 @@ impl Node {
                 }
                 g.held_persist = Some(n);
                 lock(&self.inner.held).insert(g.id);
+                // Holding the persisted mark stops only entries not yet
+                // persisted: a restarted node's log is persisted to its end,
+                // so raft-rs would go on handing out its whole unapplied
+                // stretch, a ready (64 MiB) per turn, into the apply queue
+                // (1 GB and more at a gateway's start). Its readies carry at
+                // most one committed entry until the queue is back under the
+                // bound (SE1114).
+                g.raw.raft.set_max_committed_size_per_ready(0);
             } else {
                 g.held_persist = None;
                 g.raw.on_persist_ready(n);
+                g.raw
+                    .raft
+                    .set_max_committed_size_per_ready(self.inner.cfg.max_apply_bytes.max(1));
             }
         }
         if !c.removed {

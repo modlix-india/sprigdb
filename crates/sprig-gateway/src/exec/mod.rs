@@ -1364,6 +1364,24 @@ impl SessionExec for PassSession {
         )
     }
 
+    async fn row_policy_predicate(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        using: &[sprig_sql::rls::Cmd],
+        check: Option<u8>,
+    ) -> Option<Result<Option<String>>> {
+        // The KeyValue API's guard on a namespace (`http::kv::guard`), at
+        // the snapshot the session's next statement reads.
+        let ts = self.tenant.as_deref_mut()?;
+        if let Err(e) = ts.refresh().await {
+            return Some(Err(e));
+        }
+        Some(Box::pin(self.rls_row_predicate(session, db, name, qual, using, check)).await)
+    }
+
     fn engine_database(&self, name: &str) -> bool {
         // Every new database is an engine database (SE79): one the catalog
         // doesn't have yet (a MongoDB or Redis front end's first use makes

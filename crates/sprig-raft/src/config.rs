@@ -98,12 +98,11 @@ pub struct RaftConfig {
     /// a large unit's ingest doesn't hold up the driver: the node's other
     /// groups, its heartbeats and its own replies go on, and the group
     /// itself takes no message until the restore ends (nothing piles up
-    /// for it). Off (the default): restored on the driver. Still off by
-    /// default: with it on, a read copy removed, dropped and its node
-    /// restarted right after a restore found its stream log refusing to
-    /// open (its floor above the Raft log's commit index) in 3 of 5 runs of
-    /// `repl_streams::a_read_copy_removed_and_added_again_catches_up`
-    /// (0 of 5 with it off); SE999.
+    /// for it). On by default (SE1134); off: restored on the driver. The
+    /// restored state is durable before the Raft log records the install,
+    /// so a node stopped in between restarts with its stream log's floor
+    /// above the log's commit index: the stream log keeps the snapshot's
+    /// index in its manifest and counts that floor as durable (SE1133).
     pub restore_off_driver: bool,
     /// The peers that can't take a snapshot in chunks (a node of an older
     /// build, during a rolling upgrade): this node sends them the file's
@@ -210,7 +209,7 @@ impl Default for RaftConfig {
             snapshot_off_driver: true,
             snapshot_dir: None,
             snapshot_bytes_per_second: 0,
-            restore_off_driver: false,
+            restore_off_driver: true,
             whole_snapshot_peers: Vec::new(),
             max_frame_bytes: 64 << 20,
             max_apply_bytes: 64 << 20,

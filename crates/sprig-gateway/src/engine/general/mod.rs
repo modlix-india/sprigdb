@@ -596,7 +596,26 @@ pub(crate) struct Rows {
     pub full_scan: bool,
     /// `SQL_CALC_FOUND_ROWS`: the rows found without the `LIMIT`.
     pub found: Option<u64>,
+    /// What the rows hold, charged to the node's memory governor while
+    /// they are kept (a statement past [`INLINE_ROWS`] rows; SE1111).
+    _held: Option<super::memgov::Charge>,
 }
+
+/// What an answer's row holds in memory, roughly: the vector, each value,
+/// and the bytes of its strings (for the governor's charge, SE1111).
+fn answer_row_bytes(row: &[Datum]) -> u64 {
+    let heap: usize = row
+        .iter()
+        .map(|d| match d {
+            Datum::Str(b) | Datum::Bytes(b) | Datum::Json(b) => b.len() + 32,
+            _ => 0,
+        })
+        .sum();
+    (48 + std::mem::size_of_val(row) + heap) as u64
+}
+
+/// The step in which a long answer's rows are charged.
+const ROWS_CHARGE_STEP: u64 = 4 << 20;
 
 /// An executor error as the gateway's.
 pub(crate) fn sql_error(e: SqlError) -> SprigError {
@@ -815,7 +834,14 @@ impl Engine {
         if let Some(v) = vectors {
             session.info.vectors = Some(v as Arc<dyn sprig_exec::VectorIndexes>);
         }
-        let run = || -> std::result::Result<Rows, SqlError> {
+        // A long answer's rows are charged as they come (SE1111): the
+        // statement is refused (39003) when the node has no room for them,
+        // instead of the process growing past its limit (an `UPDATE`
+        // through joins or subqueries holds every row it found, locked,
+        // before it writes the first).
+        let mut held: Option<super::memgov::Charge> = None;
+        let mut refused: Option<SprigError> = None;
+        let mut run = || -> std::result::Result<Rows, SqlError> {
             let mut planner = Planner::new(&catalog, storage.shared(), &session);
             planner.options = PlanOptions {
                 only_full_group_by: a.seed.only_full_group_by,
@@ -858,8 +884,30 @@ impl Engine {
             }
             if !done {
                 let mut rest = || -> std::result::Result<(), SqlError> {
+                    let mut bytes: u64 = rows.iter().map(|r| answer_row_bytes(r)).sum();
                     while let Some(r) = plan.source.next(&mut ctx)? {
+                        bytes += answer_row_bytes(&r);
                         rows.push(r);
+                        let have = held.as_ref().map_or(0, super::memgov::Charge::bytes);
+                        if bytes >= have + ROWS_CHARGE_STEP {
+                            let ok = match held.as_mut() {
+                                Some(h) => h.grow(ROWS_CHARGE_STEP),
+                                None => super::memgov::Charge::with_room(bytes)
+                                    .map(|h| held = Some(h))
+                                    .is_some(),
+                            };
+                            if !ok {
+                                refused = Some(SprigError::new(
+                                    sprig_common::SprigCode::MemoryLimit,
+                                    format!(
+                                        "the node is short of memory for the {} rows this statement found; it was rolled back; retry it, or read or change fewer rows at a time",
+                                        rows.len()
+                                    ),
+                                ));
+                                rows.clear();
+                                return Ok(());
+                            }
+                        }
                     }
                     Ok(())
                 };
@@ -904,6 +952,7 @@ impl Engine {
                     .found_rows
                     .as_ref()
                     .map(|f| f.load(std::sync::atomic::Ordering::Relaxed)),
+                _held: held.take(),
             })
         };
         let r = if off_worker {
@@ -923,6 +972,9 @@ impl Engine {
         let r = match (failed, r) {
             // The store's or the time limit's own error, not its stand-in.
             (Some(e), _) => Err(e),
+            (None, _) if refused.is_some() => Err(refused.take().unwrap_or_else(|| {
+                SprigError::internal("engine: a refused statement lost its error")
+            })),
             (None, Ok(ran)) => Ok(ran),
             (None, Err(e)) => Err(sql_error(e)),
         };

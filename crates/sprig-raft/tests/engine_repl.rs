@@ -1365,10 +1365,12 @@ fn a_unit_of_several_gb_goes_in_chunks() {
     copy_to_a_new_replica("gb", mb, rate);
 }
 
-/// Node 4's settings with snapshots restored on its driver thread (the
-/// default).
+/// Node 4's settings with snapshots restored on its driver thread.
 fn restore_on_driver(_id: u64) -> RaftConfig {
-    fast()
+    RaftConfig {
+        restore_off_driver: false,
+        ..fast()
+    }
 }
 
 /// Snapshots restored off the driver thread.

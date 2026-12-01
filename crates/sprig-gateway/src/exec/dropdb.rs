@@ -9,7 +9,8 @@
 //! published its catalog version. A failure there is logged and the
 //! client still gets the drop's OK: the database is gone either way, and
 //! the jobs also end on their own checks (a trigger whose module or
-//! database is gone).
+//! database is gone). Its key-value namespaces' keys on the engine are
+//! purged too (`engine::kvcat::database_dropped`).
 
 use std::sync::Arc;
 
@@ -85,6 +86,18 @@ impl DbDrop {
         {
             tracing::warn!(tenant = %self.tenant, db = %self.name, error = %e,
                 "DROP DATABASE: the database's inherited instances were not all dropped");
+        }
+        // Its key-value namespaces' keys and directory entries (P8 slice
+        // 2b): unreachable once the database id is gone, purged here.
+        if let Err(e) = Box::pin(crate::engine::kvcat::database_dropped(
+            svc,
+            self.tenant,
+            self.db,
+        ))
+        .await
+        {
+            tracing::warn!(tenant = %self.tenant, db = %self.name, error = %e,
+                "DROP DATABASE: the database's key-value namespaces were not all purged; the next DROP DATABASE of the tenant finishes them");
         }
         AfterDrop {
             version: sinks,

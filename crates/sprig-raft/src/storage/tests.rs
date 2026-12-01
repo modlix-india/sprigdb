@@ -257,3 +257,66 @@ fn a_snapshot_older_than_the_applied_membership_is_not_offered() {
     s.set_cached(newer);
     assert_eq!(s.snapshot(0, 1).unwrap().get_metadata().index, 38);
 }
+
+/// SE1113: a log store that reads ranges recovers a long log holding only
+/// its newest entries (the rest as terms and sizes), and the group's log
+/// built from that reads every entry back as it was written.
+#[test]
+fn a_lean_recovery_holds_only_the_tail_and_reads_the_rest_back() {
+    use crate::logstore::{EngineLogStore, GroupWrite, RecoveredGroup};
+    use sprig_engine::log::SyncMode;
+    let dir = std::env::temp_dir().join(format!("sprig-raft-lean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // 300 entries of 64 KiB (terms change every 10): about 19 MiB.
+    let ents: Vec<Entry> = (1..=300).map(|i| ent(i, 1 + i / 10, 64 << 10)).collect();
+    {
+        let s = EngineLogStore::open(&dir, SyncMode::Full, None).unwrap();
+        for chunk in ents.chunks(50) {
+            let mut b = WriteBatch::default();
+            b.groups.push(GroupWrite {
+                group: 7,
+                entries: chunk.to_vec(),
+                ..GroupWrite::default()
+            });
+            s.write(&b, true).unwrap();
+        }
+    }
+    let s: Arc<dyn LogStore> = EngineLogStore::open(&dir, SyncMode::Full, None).unwrap();
+    // The usual recovery holds every entry.
+    let full = s.recover_from(&mut |_: &RecoveredGroup| Ok(0)).unwrap();
+    assert_eq!(full[0].entries.len(), 300);
+    assert!(full[0].skipped.sizes.is_empty());
+    drop(full);
+    // A lean one with a 1 MiB tail: the 16 newest are held, 284 skipped.
+    let lean = s
+        .recover_lean(&mut |_: &RecoveredGroup| Ok(0), 1 << 20)
+        .unwrap();
+    let rg = lean.into_iter().next().unwrap();
+    assert_eq!(rg.entries.len(), 16);
+    assert_eq!(rg.entries[0].index, 285);
+    assert_eq!(rg.skipped.first, 1);
+    assert_eq!(rg.skipped.sizes.len(), 284);
+    assert_eq!(rg.skipped.terms[0], (1, 1));
+    let mut g =
+        GroupStorage::recovered_from(rg.hard_state.clone(), &rg.snapshot, &rg.skipped, rg.entries);
+    g.read_from(Arc::clone(&s), 7, 1 << 20);
+    assert!(g.mem_bytes() < 2 << 20, "{}", g.mem_bytes());
+    assert_eq!(g.last(), 300);
+    for i in [1, 9, 10, 11, 150, 284, 285, 300] {
+        assert_eq!(g.term_at(i), Some(1 + i / 10), "term of {i}");
+    }
+    assert_eq!(g.bytes_between(0, 300), 300 * (64 << 10));
+    // Every entry reads back as written, across the boundary.
+    let got = g
+        .entries(1, 301, None, GetEntriesContext::empty(false))
+        .unwrap();
+    assert_eq!(got.len(), 300);
+    assert!(got.iter().zip(&ents).all(|(a, b)| a == b));
+    // And a recovered log appends after its last entry as usual.
+    g.append(&[ent(301, 31, 10)]);
+    assert_eq!(g.last(), 301);
+    assert_eq!(read(&g, 299, 302), vec![299, 300, 301]);
+    drop(g);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}

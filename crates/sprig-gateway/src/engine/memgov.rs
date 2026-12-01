@@ -394,6 +394,32 @@ pub(crate) fn transient(bytes: u64) -> Option<Charge> {
 }
 
 impl Charge {
+    /// `bytes` of the query class, only with room (the caches before the
+    /// pools shrink for it first): a guard, or `None` when none could be
+    /// made. Without a governor, a guard holding nothing (SE1111).
+    pub(crate) fn with_room(bytes: u64) -> Option<Self> {
+        let class = memgov::Class::Query;
+        match memgov::global() {
+            Some(g) => g
+                .charge(class, bytes, false)
+                .then_some(Self { class, bytes }),
+            None => Some(Self { class, bytes: 0 }),
+        }
+    }
+
+    /// `more` bytes on top, only with room. `false`: none could be made
+    /// (what the guard holds stays). Without a governor, always room.
+    pub(crate) fn grow(&mut self, more: u64) -> bool {
+        let Some(g) = memgov::global() else {
+            return true;
+        };
+        if !g.charge(self.class, more, false) {
+            return false;
+        }
+        self.bytes += more;
+        true
+    }
+
     /// Bytes this guard holds from the governor (0 without one).
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes

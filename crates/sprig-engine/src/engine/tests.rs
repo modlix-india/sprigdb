@@ -856,3 +856,56 @@ fn governed_write_sets_take_room_from_caches_then_refuse_retryably() {
     t.rollback();
     assert_eq!(e.budgets().txn.used(), 0, "{held} bytes given back");
 }
+
+/// SE1112: a transaction's record locks past the free ones are charged to
+/// the transaction pool like its writes; with no room left, the statement
+/// that takes more is refused retryably (39003) and the transaction stays
+/// open with its locks; the end gives the charge back.
+#[test]
+fn governed_row_locks_are_charged_and_refused_retryably() {
+    use crate::txn::LockRequest;
+    use sprig_common::memgov::{Config, Governor};
+    let dir = TempDir::new("gov-locks");
+    let mut conf = cfg(dir.path(), StoreKind::Rocks);
+    // Floors as high as the caches: no cache can give the pool room.
+    let gov = Governor::new(
+        0,
+        Config {
+            floors: Config::parse_floors("block_cache=64,memtables=64").unwrap(),
+            ..Config::default()
+        },
+    );
+    conf.governor = Some(Arc::clone(&gov));
+    let e = Engine::open(conf).unwrap();
+    let rows = 40_000;
+    for chunk in 0..rows / 2_000 {
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        for i in chunk * 2_000..(chunk + 1) * 2_000 {
+            t.put(row_key(i), vec![1u8; 8]).unwrap();
+        }
+        t.commit().unwrap().wait().unwrap();
+    }
+    let mut t = e.begin(TxnOptions::default()).unwrap();
+    let mut refused = None;
+    for i in 0..rows {
+        let key = bytes::Bytes::from(row_key(i));
+        if let Err(err) = t.lock_get_blocking(&key, LockRequest::for_update()) {
+            refused = Some((i, err));
+            break;
+        }
+        if i == 4_000 {
+            assert_eq!(t.charged_bytes(), 0, "the first locks are free");
+        }
+    }
+    let (at, err) = refused.expect("refused before 40,000 locks on a 64 MiB engine");
+    assert_eq!(err.code(), Some(sprig_common::SprigCode::MemoryLimit));
+    assert!(err.retryable, "{err}");
+    // The pool's 6.4 MiB and the budget's 3.2 MiB not yet given to any class
+    // (no cache gives room past its floor), in 512-byte locks past the 4,096
+    // free ones: about 23,000.
+    assert!((15_000..30_000).contains(&at), "refused at lock {at}");
+    assert!(t.state().is_open, "the transaction stays open");
+    assert!(t.charged_bytes() > 4 << 20);
+    t.rollback();
+    assert_eq!(e.budgets().txn.used(), 0, "given back at the end");
+}

@@ -443,8 +443,13 @@ impl PassSession {
         // are filtered by the rewrite. Only its invisible columns and the
         // version the checks are current for are recorded.
         // A MongoDB collection likewise: the document store applies its
-        // policies itself (`sprig_doc::docstore::guard`).
-        let collection = obj.kind == sprig_catalog::store::ObjectKind::Collection;
+        // policies itself (`sprig_doc::docstore::guard`); and a key-value
+        // namespace on the engine (its guard: `http::kv::guard`).
+        let collection = matches!(
+            obj.kind,
+            sprig_catalog::store::ObjectKind::Collection
+                | sprig_catalog::store::ObjectKind::KvNamespace
+        );
         if let Some(text) = crate::engine::catalog::of(&cat)
             .filter(|e| e.tables.contains_key(&object))
             .map(|e| e.texts.get(&object).map(ToString::to_string))
@@ -755,13 +760,16 @@ impl PassSession {
         let Some(sec) = RlsState::of(&cat).and_then(|s| s.security(object).copied()) else {
             return Ok(());
         };
-        // An engine table or a MongoDB collection: nothing in MariaDB to
-        // verify (see `deploy_checks`).
+        // An engine table, a MongoDB collection or a key-value namespace:
+        // nothing in MariaDB to verify (see `deploy_checks`).
         if crate::engine::catalog::of(&cat).is_some_and(|e| e.tables.contains_key(&object))
-            || cat
-                .objects
-                .get(object)
-                .is_some_and(|o| o.kind == sprig_catalog::store::ObjectKind::Collection)
+            || cat.objects.get(object).is_some_and(|o| {
+                matches!(
+                    o.kind,
+                    sprig_catalog::store::ObjectKind::Collection
+                        | sprig_catalog::store::ObjectKind::KvNamespace
+                )
+            })
         {
             return Ok(());
         }
@@ -1074,6 +1082,25 @@ impl PassSession {
         qual: &str,
         cmds: &[sprig_sql::rls::Cmd],
     ) -> Result<Option<String>> {
+        Box::pin(self.rls_row_predicate(session, db, table, qual, cmds, None)).await
+    }
+
+    /// [`Self::rls_predicate`], or with `check` some command bit
+    /// (`sprig_auth::authz::rls::cmd`) the `WITH CHECK` condition on the
+    /// rows that command writes into `db.table` (`Resolve::new_row_check`):
+    /// the `KeyValue` API's guard on a namespace evaluates both.
+    ///
+    /// # Errors
+    /// The policy's (39364), the subtree binding's.
+    pub(super) async fn rls_row_predicate(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        table: &str,
+        qual: &str,
+        cmds: &[sprig_sql::rls::Cmd],
+        check: Option<u8>,
+    ) -> Result<Option<String>> {
         if crate::tenant::rls::is_exempt(session) {
             return Ok(None);
         }
@@ -1103,7 +1130,10 @@ impl PassSession {
         let Some(k) = sprig_sql::rls::Resolver::protected(&r, Some(db), table) else {
             return Ok(None);
         };
-        sprig_sql::rls::Resolver::predicate(&r, k, cmds, qual).map(Some)
+        match check {
+            Some(bit) => r.new_row_check(k, bit, qual).map(Some),
+            None => sprig_sql::rls::Resolver::predicate(&r, k, cmds, qual).map(Some),
+        }
     }
 
     /// The names a statement of the session may not name under its

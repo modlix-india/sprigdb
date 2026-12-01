@@ -1256,6 +1256,20 @@ impl SessionExec for LimitedSession {
         self.inner.row_policy_binds(object)
     }
 
+    async fn row_policy_predicate(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        using: &[sprig_sql::rls::Cmd],
+        check: Option<u8>,
+    ) -> Option<Result<Option<String>>> {
+        self.inner
+            .row_policy_predicate(session, db, name, qual, using, check)
+            .await
+    }
+
     fn engine_database(&self, name: &str) -> bool {
         self.inner.engine_database(name)
     }

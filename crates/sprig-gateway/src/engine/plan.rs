@@ -115,10 +115,18 @@ impl Names for CatalogNames<'_> {
     }
     fn other_relation(&self, db: DbId, name: &str) -> bool {
         // A MongoDB collection's catalog object isn't one: the collection
-        // reads and writes through its own path.
+        // reads and writes through its own path. Nor is a key-value
+        // namespace's (`engine::kvcat`): its relations read as Redis
+        // tables (`engine::redistable`).
         self.cat
             .object(db, Namespace::Relation, &self.key(name))
-            .is_some_and(|o| o.kind != sprig_catalog::store::ObjectKind::Collection)
+            .is_some_and(|o| {
+                !matches!(
+                    o.kind,
+                    sprig_catalog::store::ObjectKind::Collection
+                        | sprig_catalog::store::ObjectKind::KvNamespace
+                )
+            })
     }
     fn db_name(&self, db: DbId) -> String {
         self.cat

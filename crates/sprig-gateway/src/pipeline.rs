@@ -361,6 +361,26 @@ pub trait SessionExec: Send {
         None
     }
 
+    /// The session's row-level security predicate on relation `db`.`name`
+    /// (a key-value namespace's, for the `KeyValue` API's guard), its
+    /// columns qualified with `qual` and the session's values bound:
+    /// `check` some command bit (`sprig_auth::authz::rls::cmd`), the
+    /// `WITH CHECK` condition on the new rows it writes; else the `USING`
+    /// condition of `using` (AND-ed). `Some(Ok(None))`: no policy binds the
+    /// session there. `None` when the executor can't tell: callers refuse.
+    async fn row_policy_predicate(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        using: &[sprig_sql::rls::Cmd],
+        check: Option<u8>,
+    ) -> Option<Result<Option<String>>> {
+        let _ = (session, db, name, qual, using, check);
+        None
+    }
+
     /// Whether the tenant's logical database `name` is placed on the
     /// storage engine (`storage.placement = 'engine'`), or doesn't exist yet
     /// (a new database is the engine's). The Redis and MongoDB front ends
@@ -789,6 +809,20 @@ impl SessionExec for HookedSession {
 
     fn row_policy_binds(&self, object: u64) -> Option<bool> {
         self.inner.row_policy_binds(object)
+    }
+
+    async fn row_policy_predicate(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        using: &[sprig_sql::rls::Cmd],
+        check: Option<u8>,
+    ) -> Option<Result<Option<String>>> {
+        self.inner
+            .row_policy_predicate(session, db, name, qual, using, check)
+            .await
     }
 
     fn engine_database(&self, name: &str) -> bool {

@@ -84,13 +84,44 @@ pub struct RecoveredGroup {
     pub hard_state: HardState,
     /// Its latest snapshot record (index 0: none).
     pub snapshot: Snapshot,
-    /// Entries after the snapshot.
+    /// Entries after the snapshot (after [`RecoveredGroup::skipped`]'s,
+    /// when the log store left some on disk).
     pub entries: Vec<Entry>,
     /// Set when the group was removed from this node: the removal's index.
     /// Kept until a snapshot is installed, also when a replica created
     /// again wrote its hard state meanwhile (the group then recovers as
     /// removed, and a leader creates the replica again).
     pub tombstone: Option<u64>,
+    /// Entries read at open but left on disk ([`LogStore::recover_lean`]):
+    /// their terms and sizes. They come just before `entries`.
+    pub skipped: Skipped,
+}
+
+/// The entries of a recovered group left on disk at open
+/// ([`LogStore::recover_lean`]): from index `first` on, a term per run of
+/// equal terms and each entry's payload bytes, which is all a group's log
+/// keeps in memory for entries it doesn't hold (SE1113).
+#[derive(Debug, Clone, Default)]
+pub struct Skipped {
+    /// The first entry's index (0: none skipped).
+    pub first: u64,
+    /// `(first index of the run, term)`, in order.
+    pub terms: Vec<(u64, u64)>,
+    /// Each entry's payload bytes, from `first` on.
+    pub sizes: Vec<u32>,
+}
+
+impl Skipped {
+    fn push(&mut self, e: &Entry) {
+        if self.sizes.is_empty() {
+            self.first = e.index;
+        }
+        self.sizes
+            .push(u32::try_from(e.data.len()).unwrap_or(u32::MAX));
+        if self.terms.last().is_none_or(|(_, t)| *t != e.term) {
+            self.terms.push((e.index, e.term));
+        }
+    }
 }
 
 impl RecoveredGroup {
@@ -223,6 +254,25 @@ pub trait LogStore: Send + Sync {
             }
         }
         Ok(all)
+    }
+
+    /// [`LogStore::recover_from`], holding in memory only the newest
+    /// `tail_bytes` of each group's entries: the older ones are read once,
+    /// a bounded batch at a time, and only their terms and sizes are kept
+    /// ([`RecoveredGroup::skipped`]); the group reads them back when it
+    /// needs them. For stores that read ranges cheaply
+    /// ([`LogStore::reads_ranges`]); the default holds everything, as
+    /// `recover_from` does (SE1113).
+    ///
+    /// # Errors
+    /// As for [`LogStore::recover_from`].
+    fn recover_lean(
+        &self,
+        from: &mut dyn FnMut(&RecoveredGroup) -> Result<u64, RaftError>,
+        tail_bytes: usize,
+    ) -> Result<Vec<RecoveredGroup>, RaftError> {
+        let _ = tail_bytes;
+        self.recover_from(from)
     }
 
     /// Calls `f` on each entry `from..to` of `group` the log holds, in
@@ -714,6 +764,171 @@ fn on_fresh_thread<T: Send>(
 }
 
 impl EngineLogStore {
+    /// [`LogStore::recover_from`] (`tail` `None`), or
+    /// [`LogStore::recover_lean`] holding only the newest `tail` bytes of
+    /// each group's entries.
+    fn recover_groups(
+        &self,
+        from: &mut dyn FnMut(&RecoveredGroup) -> Result<u64, RaftError>,
+        tail: Option<usize>,
+    ) -> Result<Vec<RecoveredGroup>, RaftError> {
+        // The groups' records on a fresh thread (raft-engine's read cache);
+        // `from` runs here, between them (it may read the log itself).
+        let heads = on_fresh_thread(|| {
+            let mut out = Vec::new();
+            let mut groups = self.engine.raft_groups();
+            groups.sort_unstable();
+            for g in groups {
+                let read = |e: raft_engine::Error| engine_err("read", &e);
+                let tomb = self.engine.get(g, KEY_TOMB);
+                if let Some(t) = tomb {
+                    let mut b = [0u8; 8];
+                    let n = t.len().min(8);
+                    b[..n].copy_from_slice(&t[..n]);
+                    out.push(RecoveredGroup {
+                        group: g,
+                        tombstone: Some(u64::from_le_bytes(b)),
+                        ..RecoveredGroup::default()
+                    });
+                    continue;
+                }
+                let hard_state = self
+                    .engine
+                    .get_message::<HardState>(g, KEY_HS)
+                    .map_err(read)?
+                    .unwrap_or_default();
+                let snapshot = self
+                    .engine
+                    .get_message::<Snapshot>(g, KEY_SNAP)
+                    .map_err(read)?
+                    .unwrap_or_default();
+                out.push(RecoveredGroup {
+                    group: g,
+                    hard_state,
+                    snapshot,
+                    entries: Vec::new(),
+                    tombstone: None,
+                    skipped: Skipped::default(),
+                });
+            }
+            Ok(out)
+        })?;
+        let mut out = Vec::with_capacity(heads.len());
+        for mut rg in heads {
+            if rg.tombstone.is_some() {
+                out.push(rg);
+                continue;
+            }
+            let keep_from = from(&rg)?;
+            let g = rg.group;
+            let si = rg.snapshot.get_metadata().index;
+            let (lo, last) = match (self.engine.first_index(g), self.engine.last_index(g)) {
+                (Some(first), Some(last)) => (first.max(keep_from).max(si + 1), last),
+                _ => (1, 0),
+            };
+            let cut = if let Some(tail) = tail {
+                self.read_lean(g, lo, last, tail, &mut rg)?
+            } else {
+                let mut entries = on_fresh_thread(|| {
+                    let mut entries = Vec::new();
+                    if lo <= last {
+                        self.engine
+                            .fetch_entries_to::<EntryExt>(g, lo, last + 1, None, &mut entries)
+                            .map_err(|e| engine_err("read", &e))?;
+                    }
+                    Ok(entries)
+                })?;
+                entries.retain(|e| e.index > si);
+                let cut = self.put_back_recovered(g, &mut entries)?;
+                rg.entries = entries;
+                cut
+            };
+            if let Some(cut) = cut {
+                // Never reported persisted: raft-rs re-fetches them.
+                // The commit index learned with them may not pass the
+                // log's end.
+                rg.hard_state.commit = rg.hard_state.commit.min(cut - 1);
+            }
+            out.push(rg);
+        }
+        Ok(out)
+    }
+
+    /// A recovered group's entries `lo..=last`, read [`SCAN_BATCH`] bytes at
+    /// a time with their notes put back one by one: the newest `tail` bytes
+    /// go to `rg.entries`, the older ones only into `rg.skipped` (their
+    /// terms and sizes). So a node whose store lost much (a WAL-off store's
+    /// memtables) or whose observers' floors hold much of the log opens
+    /// with a bounded memory, not the whole unapplied log twice over
+    /// (SE1113). Returns where the last write's entries were cut off, as
+    /// [`EngineLogStore::put_back_recovered`] does.
+    fn read_lean(
+        &self,
+        g: GroupId,
+        lo: u64,
+        last: u64,
+        tail: usize,
+        rg: &mut RecoveredGroup,
+    ) -> Result<Option<u64>, RaftError> {
+        let blobs = self.blobs.get();
+        let mut held: std::collections::VecDeque<Entry> = std::collections::VecDeque::new();
+        let mut held_bytes = 0usize;
+        let mut skipped = Skipped::default();
+        let mut cut = None;
+        let mut from = lo;
+        'read: while from <= last {
+            let batch = on_fresh_thread(|| {
+                let mut v = Vec::new();
+                self.engine
+                    .fetch_entries_to::<EntryExt>(g, from, last + 1, Some(SCAN_BATCH), &mut v)
+                    .map_err(|e| engine_err("read", &e))?;
+                Ok(v)
+            })?;
+            let Some(next) = batch.last().map(|e| e.index + 1) else {
+                break;
+            };
+            let n = batch.len();
+            for (i, mut e) in batch.into_iter().enumerate() {
+                if let Some(b) = blobs {
+                    match b.put_back(g, e.index, e.term, &e.data) {
+                        Ok(Some(d)) => e.data = d.into(),
+                        Ok(None) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            cut = Some(e.index);
+                            tracing::warn!(group = g, index = e.index, dropped = (n - i) as u64 + last.saturating_sub(next - 1), error = %err, "raft log: entries of the last write lost their notes in a crash; cut off (they were never reported persisted)");
+                            break 'read;
+                        }
+                        Err(err) => return Err(RaftError::Storage(format!("note blobs: {err}"))),
+                    }
+                }
+                held_bytes += e.data.len();
+                held.push_back(e);
+                while held_bytes > tail
+                    && let Some(f) = held.pop_front()
+                {
+                    held_bytes -= f.data.len();
+                    skipped.push(&f);
+                }
+            }
+            from = next;
+        }
+        if !skipped.sizes.is_empty() {
+            tracing::info!(
+                group = g,
+                from = skipped.first,
+                skipped = skipped.sizes.len(),
+                skipped_mb = skipped.sizes.iter().map(|s| u64::from(*s)).sum::<u64>() >> 20,
+                held = held.len(),
+                "raft: recovered a group's log, holding only its newest entries (the rest are read back when needed)"
+            );
+        }
+        rg.skipped = skipped;
+        rg.entries = held.into();
+        Ok(cut)
+    }
+}
+
+impl EngineLogStore {
     /// Writes raft-engine batches in order, the sync with the last one that
     /// writes anything (raft-engine skips an empty one, sync and all).
     fn write_lbs(&self, lbs: Vec<LogBatch>, sync: bool) -> Result<(), (usize, RaftError)> {
@@ -885,80 +1100,15 @@ impl LogStore for EngineLogStore {
         &self,
         from: &mut dyn FnMut(&RecoveredGroup) -> Result<u64, RaftError>,
     ) -> Result<Vec<RecoveredGroup>, RaftError> {
-        // The groups' records on a fresh thread (raft-engine's read cache);
-        // `from` runs here, between them (it may read the log itself).
-        let heads = on_fresh_thread(|| {
-            let mut out = Vec::new();
-            let mut groups = self.engine.raft_groups();
-            groups.sort_unstable();
-            for g in groups {
-                let read = |e: raft_engine::Error| engine_err("read", &e);
-                let tomb = self.engine.get(g, KEY_TOMB);
-                if let Some(t) = tomb {
-                    let mut b = [0u8; 8];
-                    let n = t.len().min(8);
-                    b[..n].copy_from_slice(&t[..n]);
-                    out.push(RecoveredGroup {
-                        group: g,
-                        tombstone: Some(u64::from_le_bytes(b)),
-                        ..RecoveredGroup::default()
-                    });
-                    continue;
-                }
-                let hard_state = self
-                    .engine
-                    .get_message::<HardState>(g, KEY_HS)
-                    .map_err(read)?
-                    .unwrap_or_default();
-                let snapshot = self
-                    .engine
-                    .get_message::<Snapshot>(g, KEY_SNAP)
-                    .map_err(read)?
-                    .unwrap_or_default();
-                out.push(RecoveredGroup {
-                    group: g,
-                    hard_state,
-                    snapshot,
-                    entries: Vec::new(),
-                    tombstone: None,
-                });
-            }
-            Ok(out)
-        })?;
-        let mut out = Vec::with_capacity(heads.len());
-        for mut rg in heads {
-            if rg.tombstone.is_some() {
-                out.push(rg);
-                continue;
-            }
-            let keep_from = from(&rg)?;
-            let g = rg.group;
-            let si = rg.snapshot.get_metadata().index;
-            let mut entries = on_fresh_thread(|| {
-                let mut entries = Vec::new();
-                if let (Some(first), Some(last)) =
-                    (self.engine.first_index(g), self.engine.last_index(g))
-                {
-                    let lo = first.max(keep_from).max(si + 1);
-                    if lo <= last {
-                        self.engine
-                            .fetch_entries_to::<EntryExt>(g, lo, last + 1, None, &mut entries)
-                            .map_err(|e| engine_err("read", &e))?;
-                    }
-                }
-                Ok(entries)
-            })?;
-            entries.retain(|e| e.index > si);
-            if let Some(cut) = self.put_back_recovered(g, &mut entries)? {
-                // Never reported persisted: raft-rs re-fetches them.
-                // The commit index learned with them may not pass the
-                // log's end.
-                rg.hard_state.commit = rg.hard_state.commit.min(cut - 1);
-            }
-            rg.entries = entries;
-            out.push(rg);
-        }
-        Ok(out)
+        self.recover_groups(from, None)
+    }
+
+    fn recover_lean(
+        &self,
+        from: &mut dyn FnMut(&RecoveredGroup) -> Result<u64, RaftError>,
+        tail_bytes: usize,
+    ) -> Result<Vec<RecoveredGroup>, RaftError> {
+        self.recover_groups(from, Some(tail_bytes))
     }
 
     fn scan(

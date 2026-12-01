@@ -236,15 +236,36 @@ pub(super) async fn call(
     else {
         return Ok(empty(rpc));
     };
+    // Its catalog objects (P8 slice 2b): made with it, or added now for
+    // one made before them; a failure leaves the namespace usable.
+    let catalog_db = sprig_common::ids::DbId(u32::try_from(db_id).unwrap_or(u32::MAX));
+    if !crate::engine::kvcat::has_objects(&cat, object)
+        && !crate::engine::kvcat::plan(&cat, catalog_db, &ns.table, object, lctn).is_empty()
+        && let Err(e) =
+            crate::engine::kvcat::ensure(&svc, tenant, catalog_db, &ns.table, object).await
+    {
+        tracing::warn!(tenant = t, database = %ns.database, namespace = %ns.table, error = %e,
+            "a key-value namespace's catalog objects not added; the next call tries again");
+    }
     let db = backend
         .namespace_db(t, object)
         .ok_or_else(|| SprigError::internal("a key-value namespace's object is out of range"))?;
+    // Row-level security per key (P8 slice 3), when policies bind the
+    // caller.
+    let mut guard = super::guard::Guard::of(engine, caller, &cat, ns, object).await?;
     let key = super::s(body, "key").into_bytes();
     match rpc {
-        "KeyValue.Get" => Ok(match db.kv_get(&key).await? {
-            Some(e) => json!({"entry": entry_json(&e), "found": true}),
-            None => json!({"found": false}),
-        }),
+        "KeyValue.Get" => {
+            if let Some(g) = guard.as_mut()
+                && !g.visible(std::slice::from_ref(&key)).await?.contains(&key)
+            {
+                return Ok(json!({"found": false}));
+            }
+            Ok(match db.kv_get(&key).await? {
+                Some(e) => json!({"entry": entry_json(&e), "found": true}),
+                None => json!({"found": false}),
+            })
+        }
         "KeyValue.Put" => {
             let value = super::put_value(body)?;
             if value.len() > ns.max_value_bytes {
@@ -263,12 +284,24 @@ pub(super) async fn call(
                 Pre::Exists => KvPre::Exists,
             };
             let ttl = super::int_of(body, "ttl_ms");
+            if let Some(g) = guard.as_mut() {
+                g.check_write(&db, std::slice::from_ref(&key), Some(&value))
+                    .await?;
+            }
             let v = db
                 .kv_put(&key, &value, pre, (ttl > 0).then_some(ttl))
                 .await?;
             Ok(json!({"version": v.to_string()}))
         }
         "KeyValue.Delete" => {
+            if let Some(g) = guard.as_mut()
+                && !g
+                    .deletable(std::slice::from_ref(&key))
+                    .await?
+                    .contains(&key)
+            {
+                return Ok(json!({"deleted": false}));
+            }
             let d = db
                 .kv_delete(&key, super::version_of(body, "if_version"))
                 .await?;
@@ -279,13 +312,17 @@ pub(super) async fn call(
                 .ok()
                 .filter(|l| *l > 0)
                 .unwrap_or(100);
-            let (entries, next) = db
-                .kv_scan(
-                    super::s(body, "prefix").as_bytes(),
-                    super::s(body, "page_token").as_bytes(),
-                    limit,
-                )
-                .await?;
+            let prefix = super::s(body, "prefix");
+            let token = super::s(body, "page_token");
+            let (entries, next) = if let Some(g) = guard.as_mut() {
+                g.scan(&db, prefix.as_bytes(), token.into_bytes(), limit)
+                    .await?
+            } else {
+                let (e, n) = db
+                    .kv_scan(prefix.as_bytes(), token.as_bytes(), limit)
+                    .await?;
+                (e, n.map(|n| n.to_vec()))
+            };
             Ok(json!({
                 "entries": entries.iter().map(entry_json).collect::<Vec<_>>(),
                 "next_page_token": next.map(|n| String::from_utf8_lossy(&n).into_owned()).unwrap_or_default(),
@@ -293,7 +330,14 @@ pub(super) async fn call(
         }
         _ => {
             // Exec.
-            let cmd = super::command_of(body)?;
+            let mut cmd = super::command_of(body)?;
+            let mut after = super::guard::After::Nothing;
+            if let Some(g) = guard.as_mut() {
+                (cmd, after) = g.exec(&db, cmd).await?;
+                if let super::guard::After::Answer(f) = after {
+                    return Ok(super::exec_reply(vec![f]));
+                }
+            }
             let login = Login {
                 sql: Box::new(sql),
                 scope: t.to_string(),
@@ -307,10 +351,13 @@ pub(super) async fn call(
                 db as Arc<dyn sprig_redis::engine::EngineDatabase>,
             );
             sess.proto = sprig_proto_redis::Proto::Resp3;
-            let frames = sess
+            let mut frames = sess
                 .handle(sprig_proto_redis::Command::from_parts(cmd.iter()))
                 .await;
             sess.close().await;
+            if let Some(g) = guard.as_mut() {
+                frames = g.after(after, frames).await?;
+            }
             Ok(super::exec_reply(frames))
         }
     }
@@ -378,6 +425,16 @@ async fn resolve(
         None if writes => {
             if !sql.may(Action::Create, &ns.database, &ns.table) {
                 return Err(denied("CREATE", caller, ns));
+            }
+            // The name is a relation's (a table, view, sequence,
+            // collection...): as CREATE TABLE of it answers (P8 slice 2b).
+            let db = sprig_common::ids::DbId(u32::try_from(f.db).unwrap_or(u32::MAX));
+            if crate::engine::kvcat::name_taken(cat, db, &ns.table, lctn) {
+                return Err(SprigError::standard(
+                    1050,
+                    *b"42S01",
+                    format!("Table '{}' already exists", ns.table),
+                ));
             }
             let r = kvdir::create(&*unit, f.tenant, f.db, &f.name)
                 .await

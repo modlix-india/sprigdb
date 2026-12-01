@@ -37,6 +37,10 @@
 //!   keeps stepping groups (and answering) while a sync runs, and writes
 //!   queued meanwhile share the next sync (default `true`; `false` writes
 //!   on the loop, as before).
+//! - `SPRIGDB_ENGINE_RAFT_RESTORE_THREAD`: on a replicated node, a unit's
+//!   snapshot that arrived as a file is restored on a thread of its own,
+//!   so the Raft loop goes on with the node's other units meanwhile
+//!   (default `true`; `false` restores it on the loop, as before SE1134).
 //! - `SPRIGDB_ENGINE_STREAM_WRITE_ONCE`: on a replicated node, each stream
 //!   append's batch is written once: the Raft log keeps it in a note blob
 //!   file (`<engine dir>/raft-notes`) with only a reference in the log, and
@@ -135,6 +139,10 @@ pub const RAFT_LOG_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_LOG_THREAD";
 /// The variable that turns the Raft apply threads off (`false`): the
 /// driver applies committed entries itself, as before SE1090.
 pub const RAFT_APPLY_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_APPLY_THREAD";
+/// The variable that turns restoring snapshots off the driver off
+/// (`false`): a follower restores a unit's snapshot on its Raft driver, as
+/// before SE1134.
+pub const RAFT_RESTORE_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_RESTORE_THREAD";
 /// The variable that turns writing stream appends once off (`false`).
 pub const STREAM_WRITE_ONCE_VAR: &str = "SPRIGDB_ENGINE_STREAM_WRITE_ONCE";
 /// The variable that turns LZ4 on uncompressed stream batches off
@@ -1225,6 +1233,9 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
                 // Committed entries applied on threads of their own (SE1090).
                 apply_off_driver: !std::env::var(RAFT_APPLY_THREAD_VAR)
                     .is_ok_and(|v| v.trim().eq_ignore_ascii_case("false")),
+                // Snapshots restored on a thread of their own (SE1134).
+                restore_off_driver: !std::env::var(RAFT_RESTORE_THREAD_VAR)
+                    .is_ok_and(|v| v.trim().eq_ignore_ascii_case("false")),
                 // Unit snapshots built, sent and received as files beside
                 // the Raft log; paced by `replication.snapshot_mb_per_second`
                 // (its default until the ops loop reads the setting).
@@ -1558,7 +1569,8 @@ pub fn units_report() -> serde_json::Value {
     })
 }
 
-/// What [`replace_replica`] did.
+/// What a replacement of a lost replica did
+/// ([`crate::ops::replicate::replace_lost`], the route [`REPLACE_PATH`]).
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ReplaceReport {
     /// Units whose lost replica was replaced from here.
@@ -1569,23 +1581,26 @@ pub struct ReplaceReport {
     pub failed: Vec<(u64, String)>,
 }
 
-/// Replaces `dead`, a lost replica, with `new` (a node started with
-/// `SPRIGDB_ENGINE_RAFT_JOIN=true`, reachable at `new_addr`) in every unit
-/// this node holds: the unit's leadership moves here if it is elsewhere,
-/// the new replica joins as a learner, gets the unit from a snapshot and
-/// the log, and one joint change makes it a voter in place of `dead`.
-/// Idempotent: run it on each surviving node (each learns the new node's
-/// address); the first does the work. Blocks; waits up to `timeout` per
-/// unit.
+/// The units a replacement of `dead` by `new` works on
+/// ([`crate::ops::replicate::replace_lost`]).
+#[derive(Debug, Default)]
+pub(crate) struct ReplaceWork {
+    /// Units this node holds that count `dead` as a voter.
+    pub units: Vec<u64>,
+    /// Units that already have `new` in place of `dead`.
+    pub already: usize,
+}
+
+/// Checks a replacement's arguments, learns the new node's address, and
+/// lists the units this node holds with `dead` among their voters.
 ///
 /// # Errors
 /// This node doesn't replicate, or the arguments name the same node.
-pub fn replace_replica(
+pub(crate) fn replace_work(
     dead: u64,
     new: u64,
     new_addr: Option<SocketAddr>,
-    timeout: std::time::Duration,
-) -> Result<ReplaceReport> {
+) -> Result<ReplaceWork> {
     let bad = |m: &str| SprigError::new(sprig_common::SprigCode::AdminRequestInvalid, m);
     let raft = RAFT
         .get()
@@ -1599,46 +1614,101 @@ pub fn replace_replica(
     if let Some(a) = new_addr {
         raft.transport.set_peer(new, a);
     }
-    let engine = engine()?;
     let node = raft.node.node();
-    let mut report = ReplaceReport::default();
-    for g in node.groups() {
+    let mut work = ReplaceWork::default();
+    let mut groups = node.groups();
+    groups.sort_unstable();
+    for g in groups {
         let Some(st) = node.status(g) else { continue };
-        let has_dead = st.voters.contains(&dead) || st.voters_outgoing.contains(&dead);
-        if !has_dead {
-            if st.voters.contains(&new) {
-                report.already += 1;
-            }
-            continue;
-        }
-        let unit = sprig_engine::UnitId(g);
-        let deadline = std::time::Instant::now() + timeout;
-        // The unit's leader runs the change: move it here first.
-        while engine.leader_epoch(unit) == 0 && std::time::Instant::now() < deadline {
-            let _ = node.request_leadership(g);
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        if engine.leader_epoch(unit) == 0 {
-            report
-                .failed
-                .push((g, "its leadership didn't move here in time".to_owned()));
-            continue;
-        }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match raft.node.replace_replica(unit, dead, new, left) {
-            Ok(()) => report.replaced.push(g),
-            Err(e) => report.failed.push((g, e.to_string())),
+        if st.voters.contains(&dead) || st.voters_outgoing.contains(&dead) {
+            work.units.push(g);
+        } else if st.voters.contains(&new) {
+            work.already += 1;
         }
     }
-    tracing::info!(
-        dead,
-        new,
-        replaced = report.replaced.len(),
-        already = report.already,
-        failed = report.failed.len(),
-        "engine: replaced a lost replica"
-    );
-    Ok(report)
+    Ok(work)
+}
+
+/// Moves `unit`'s leadership to this node (a replacement runs on the
+/// unit's leader), waiting until `deadline`. A unit whose leader is the
+/// lost node (or no leader known) has its followers elect one first; this
+/// node then asks for it. Blocks.
+///
+/// # Errors
+/// Why the leadership isn't here by the deadline.
+pub(crate) fn lead_for_replace(
+    unit: u64,
+    dead: u64,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), String> {
+    let raft = RAFT
+        .get()
+        .ok_or_else(|| "this gateway's engine doesn't replicate".to_owned())?;
+    let engine = engine().map_err(|e| e.to_string())?;
+    let node = raft.node.node();
+    let u = sprig_engine::UnitId(unit);
+    loop {
+        if engine.leader_epoch(u) > 0 {
+            return Ok(());
+        }
+        let st = node
+            .status(unit)
+            .ok_or_else(|| "the unit left this node".to_owned())?;
+        let last = if st.is_leader {
+            // Raft leads here; the engine is told once the leader's first
+            // entry is applied.
+            "this node leads the unit's Raft group; its first entry isn't applied yet".to_owned()
+        } else {
+            match st.leader {
+                Some(l) if l == dead => {
+                    // The lost node still counts as the leader here until
+                    // the followers' election timeout runs out: campaign.
+                    let _ = node.campaign(unit);
+                    format!("the unit's leader is the lost node {dead}; campaigning")
+                }
+                None => {
+                    let _ = node.campaign(unit);
+                    "no leader known; campaigning".to_owned()
+                }
+                Some(l) => match node.request_leadership(unit) {
+                    Err(e) => format!("asked node {l} for the leadership: {e}"),
+                    Ok(()) => format!("asked node {l} for the leadership"),
+                },
+            }
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("its leadership didn't move here in time ({last})"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Replaces `dead` with `new` in `unit`'s Raft group, on its leader (this
+/// node), within `deadline`: learner, snapshot and log, one joint change.
+/// Returns the group's voters after it. Blocks.
+///
+/// # Errors
+/// What Raft refused or didn't finish in time; [`sprig_raft::RaftError::NotLeader`]
+/// when the leadership moved away meanwhile (the caller takes it back and
+/// tries again).
+pub(crate) fn replace_in_raft(
+    unit: u64,
+    dead: u64,
+    new: u64,
+    deadline: std::time::Instant,
+) -> std::result::Result<Vec<u64>, sprig_raft::RaftError> {
+    let raft = RAFT.get().ok_or_else(|| {
+        sprig_raft::RaftError::Invalid("this gateway's engine doesn't replicate".into())
+    })?;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    raft.node
+        .replace_replica(sprig_engine::UnitId(unit), dead, new, left)?;
+    Ok(raft
+        .node
+        .node()
+        .status(unit)
+        .map(|s| s.voters)
+        .unwrap_or_default())
 }
 
 /// On one replica of several: drops a tenant's cached catalog whenever its

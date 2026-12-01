@@ -146,9 +146,11 @@ impl PassSession {
                 continue;
             }
             let db_key = database_key(&t.db_name, ts.lower_case_table_names());
-            // A stream: `SELECT` on it by name, or on its database.
+            // A stream: `SELECT` on it by name, or on its database; a
+            // key-value namespace's relation also on its catalog object
+            // (`engine::kvcat`).
             if t.stream.is_some() {
-                if stream_readable(cp, &db_key, &t.def.name, ts.lower_case_table_names()) {
+                if stream_readable(cp, &db_key, &t.def, ts.lower_case_table_names()) {
                     continue;
                 }
                 return Err(table_denied(
@@ -782,9 +784,28 @@ impl PassSession {
     }
 }
 
-/// Whether `cp` may read stream `name` of the database keyed `db_key`:
-/// `SELECT` on it by name, or on the database.
-fn stream_readable(cp: &CompiledPrivileges, db_key: &str, name: &str, lctn: bool) -> bool {
+/// Whether `cp` may read stream `def` of the database keyed `db_key`:
+/// `SELECT` on it by name, or on the database; a key-value namespace's
+/// relation also on its catalog object (`engine::kvcat`; namespace ids
+/// only, so a stream's id never matches another object's grant).
+fn stream_readable(
+    cp: &CompiledPrivileges,
+    db_key: &str,
+    def: &crate::engine::table::TableDef,
+    lctn: bool,
+) -> bool {
+    if crate::engine::kvcat::namespace_of(def.object).is_some()
+        && cp
+            .actions_on(Target::Object {
+                db_key,
+                db: def.db,
+                object: def.object,
+            })
+            .has(Action::Select)
+    {
+        return true;
+    }
+    let name = &def.name;
     let name_key =
         sprig_catalog::ddl::object_key(sprig_catalog::store::ObjectKind::Table, name, lctn);
     cp.actions_on(Target::Named {

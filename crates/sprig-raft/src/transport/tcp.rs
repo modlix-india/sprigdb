@@ -623,6 +623,15 @@ async fn read_frames<S: AsyncRead + Unpin>(
         }) {
             continue;
         }
+        // Snapshot chunks the node's receive thread hasn't written yet fill
+        // its queue: this connection waits (the sender, paced or not, is held
+        // back by TCP), not the node's driver (SE1136).
+        while node.snapshot_chunks_backlogged() {
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                () = &mut gone => return,
+            }
+        }
         node.deliver(buf);
     }
 }

@@ -52,6 +52,9 @@ pub(crate) struct AdminClient {
     http: Client<HttpConnector, Full<Bytes>>,
     /// For an `https://` endpoint.
     tls: Option<std::sync::Arc<sprig_common::https::ClientConfig>>,
+    /// How long one call may take ([`CALL_TIMEOUT`] unless
+    /// [`AdminClient::with_timeout`] says otherwise).
+    timeout: Duration,
 }
 
 /// TLS options for an `https://` endpoint.
@@ -115,6 +118,7 @@ impl AdminClient {
             token,
             http: Client::builder(TokioExecutor::new()).build_http(),
             tls,
+            timeout: CALL_TIMEOUT,
         })
     }
 
@@ -126,6 +130,17 @@ impl AdminClient {
             token: self.token.clone(),
             http: self.http.clone(),
             tls: self.tls.clone(),
+            timeout: self.timeout,
+        }
+    }
+
+    /// The same client, its calls allowed `timeout` each: for a call the
+    /// server itself bounds by a longer time than [`CALL_TIMEOUT`] (a
+    /// replica replacement waits for whole units to be copied).
+    pub(crate) fn with_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            timeout,
+            ..self.clone()
         }
     }
 
@@ -199,9 +214,10 @@ impl AdminClient {
                 None => self.http.request(req).await.map_err(|e| e.to_string()),
             }
         };
-        let resp = tokio::time::timeout(CALL_TIMEOUT, sent)
+        let limit = self.timeout;
+        let resp = tokio::time::timeout(limit, sent)
             .await
-            .map_err(|_| CallError::Transport(format!("{url}: no answer within {CALL_TIMEOUT:?}")))?
+            .map_err(|_| CallError::Transport(format!("{url}: no answer within {limit:?}")))?
             .map_err(|e| CallError::Transport(format!("{url}: {e}")))?;
         let status = resp.status();
         let bytes = resp

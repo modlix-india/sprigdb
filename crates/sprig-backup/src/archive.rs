@@ -458,6 +458,7 @@ impl Archiver {
         // load's entries are up to 1 MiB each, and 1024 of them in one read
         // held a gigabyte at once.
         let mut step: u64 = FIRST_READ;
+        let mut per_index_est: u64 = 0;
         'segments: while floor < applied {
             // Read in steps, cutting the segment at its size limits.
             let mut seg: Vec<LogEntry> = Vec::new();
@@ -490,7 +491,13 @@ impl Archiver {
                     break;
                 }
                 let read: usize = got.iter().map(|e| e.data.len()).sum();
-                let per_index = (read as u64 / (to - next).max(1)).max(1);
+                // Never below half the last estimate: a read of indexes
+                // without payloads (a replicated log's) made the next step
+                // 472 bulk entries, 266 MB in one read (SE1115).
+                let per_index = (read as u64 / (to - next).max(1))
+                    .max(per_index_est / 2)
+                    .max(1);
+                per_index_est = per_index;
                 let room = self
                     .cfg
                     .segment_bytes

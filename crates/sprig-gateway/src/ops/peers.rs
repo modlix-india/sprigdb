@@ -8,7 +8,11 @@
 //!   reaches a node that wasn't in SPRIGDB_ENGINE_RAFT_PEERS when it
 //!   started)
 //!   on the leader of unit 0 (data no tenant owns, on every node): one
-//!   active node that holds no copy of it joins it as a learner
+//!   active node whose gateway is registered ready and that holds no copy
+//!   of it joins it as a learner; none while a replacement of unit 0 runs
+//!   here, and never a node an operator's replacement just took out (it
+//!   is down, though its record says active until it is marked dead):
+//!   SE1132
 //! ```
 //!
 //! A new node starts with `SPRIGDB_ENGINE_RAFT_PEERS` listing every node
@@ -38,7 +42,11 @@ pub(super) fn start(stop: sprig_common::CancellationToken) {
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
             learn();
-            let _ = tokio::task::spawn_blocking(unit_zero_copies).await;
+            let ready = match super::dc() {
+                Some(dc) => super::replicate::ready_nodes(dc.as_ref()).await.ok(),
+                None => None,
+            };
+            let _ = tokio::task::spawn_blocking(move || unit_zero_copies(ready.as_ref())).await;
         }
     });
 }
@@ -83,9 +91,10 @@ fn learn() {
 }
 
 /// On unit 0's leader: one active node with no copy of unit 0 joins it as
-/// a learner (it then reads tenant 0's records locally). Returns whether
-/// it asked.
-fn unit_zero_copies() -> bool {
+/// a learner (it then reads tenant 0's records locally): among those whose
+/// gateways are registered ready (`ready`; `None`: unknown, any), and not
+/// one an operator's replacement just took out. Returns whether it asked.
+fn unit_zero_copies(ready: Option<&std::collections::BTreeSet<u64>>) -> bool {
     use sprig_raft::{ConfChangeSingle, ConfChangeType, ConfChangeV2};
     let (Some(raft), Some(dir)) = (node_engine::engine_raft(), nodes::directory()) else {
         return false;
@@ -97,7 +106,7 @@ fn unit_zero_copies() -> bool {
     let Some(st) = node.status(0) else {
         return false;
     };
-    if !st.is_leader || !st.voters_outgoing.is_empty() {
+    if !st.is_leader || !st.voters_outgoing.is_empty() || super::replicate::replacing(0) {
         return false;
     }
     let known = KNOWN
@@ -110,6 +119,8 @@ fn unit_zero_copies() -> bool {
         .into_values()
         .filter(|n| n.state == NODE_ACTIVE && n.placement)
         .filter(|n| known.contains_key(&n.id) || n.id == node.id())
+        .filter(|n| ready.is_none_or(|r| r.contains(&n.id)) || n.id == node.id())
+        .filter(|n| !super::replicate::replaced_away(n.id))
         .map(|n| n.id)
         .find(|id| !st.voters.contains(id) && !st.learners.contains(id))
     else {

@@ -59,6 +59,7 @@ pub(crate) mod infoschema;
 pub(crate) mod infoschema_mysql;
 pub(crate) mod infoschema_static;
 pub(crate) mod keys;
+pub(crate) mod kvcat;
 pub(crate) mod layout;
 pub(crate) mod locking;
 pub(crate) mod memgov;

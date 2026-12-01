@@ -866,85 +866,59 @@ impl Engine {
                 )?;
                 let embed_write = crate::exec::embed_ddl::write::active();
                 let mut o = Outcome::default();
-                let matched = locked_rows(
-                    sp,
-                    tx,
-                    plan,
-                    a,
-                    &mut o,
-                    Locking::WRITE,
-                    plan.limit.unwrap_or(u64::MAX),
-                    true,
-                )
-                .await?;
-                let (mut changed, n) = (0u64, matched.len());
+                let fks = plan.fks.as_deref().filter(|_| !a.env.no_fk_checks);
+                let w = RowWrite {
+                    sets,
+                    embed_write,
+                    fks,
+                };
+                let max = plan.limit.unwrap_or(u64::MAX);
+                let mut cur = Current::new(sp, plan, a, &mut o, max)?;
+                let (mut changed, mut n) = (0u64, 0usize);
                 let mut conds = Vec::new();
-                {
-                    let mut cx = store_cx(plan, a.env, &mut conds);
-                    for (ci, e) in sets {
-                        let c = &def.columns[*ci];
-                        assign::check_source(&mut cx, c, source_type(def, e).as_deref())?;
-                    }
-                }
                 let mut pace = Pace::default();
-                for (ri, (key, old)) in matched.into_iter().enumerate() {
-                    pace.add(1).await;
-                    // Left to right, as MariaDB assigns: a later assignment
-                    // sees the values earlier ones stored.
-                    let mut new = old.clone();
-                    let mut cx = store_cx(plan, a.env, &mut conds);
-                    cx.row = ri + 1;
-                    for (ci, e) in sets {
-                        if def.columns[*ci].generated.is_some() {
-                            generated_given(plan, &def.columns[*ci], a, cx.conds)?;
-                            continue;
+                if fks.is_none() && update_streams(plan, sets) {
+                    // Each batch of rows is written before the next is read
+                    // (SE1110).
+                    let mut checked = false;
+                    loop {
+                        let batch = cur
+                            .next(sp, tx, plan, a, &mut o, Locking::WRITE, true)
+                            .await?;
+                        if !checked {
+                            checked = true;
+                            check_sources(plan, a, sets, &mut conds)?;
                         }
-                        let v = typed_read(def, e, &def.columns[*ci], expr::eval(e, &new, a)?);
-                        new[*ci] = assign::store(&mut cx, &def.columns[*ci], v)?;
-                    }
-                    // Generated columns follow the columns they read.
-                    for &ci in &def.generated_cols {
-                        let c = &def.columns[ci];
-                        if let Some(g) = &c.generated {
-                            let v = expr::eval(&g.expr, &new, a)?;
-                            new[ci] = assign::store(&mut cx, c, v)?;
-                        }
-                    }
-                    if new != old && !embed_write {
-                        // `ON UPDATE CURRENT_TIMESTAMP` columns the
-                        // statement didn't set follow a row that changes
-                        // (not a vector the runner fills).
-                        for (ci, c) in def.columns.iter().enumerate() {
-                            if c.on_update_now && !sets.iter().any(|(s, _)| *s == ci) {
-                                new[ci] = now_value(c, a)?;
+                        let Some(batch) = batch else { break };
+                        for (key, old) in batch {
+                            pace.add(1).await;
+                            n += 1;
+                            if self
+                                .update_row(sp, tx, plan, a, &w, n, key, old, &mut conds)
+                                .await?
+                            {
+                                changed += 1;
                             }
                         }
                     }
-                    check_new_row(plan, &new, a)?;
-                    if new == old {
-                        continue;
+                } else {
+                    // Every row is found and locked before the first is
+                    // written (its key may move into the stretch still to
+                    // read, or a cascade may reach it): what they hold is
+                    // charged to the node's memory governor (SE1111).
+                    let (matched, _held) =
+                        gather(&mut cur, sp, tx, plan, a, &mut o, Locking::WRITE, true).await?;
+                    check_sources(plan, a, sets, &mut conds)?;
+                    for (key, old) in matched {
+                        pace.add(1).await;
+                        n += 1;
+                        if self
+                            .update_row(sp, tx, plan, a, &w, n, key, old, &mut conds)
+                            .await?
+                        {
+                            changed += 1;
+                        }
                     }
-                    check_constraints(plan, &new, a)?;
-                    changed += 1;
-                    if let Some(g) = plan.fks.as_deref().filter(|_| !a.env.no_fk_checks) {
-                        let mut chain = super::fk::Chain::of(def.object, &key, true);
-                        self.fk_children(
-                            sp.tenant,
-                            tx,
-                            g,
-                            def.object,
-                            &old,
-                            Some(&new),
-                            0,
-                            &mut chain,
-                        )
-                        .await?;
-                        replace_row(sp, def, tx, key, &old, &new).await?;
-                        self.fk_parents(sp.tenant, tx, g, def.object, &new, Some(&old))
-                            .await?;
-                        continue;
-                    }
-                    replace_row(sp, def, tx, key, &old, &new).await?;
                 }
                 o.affected = if found_rows { n as u64 } else { changed };
                 o.info = Some(format!(
@@ -956,23 +930,18 @@ impl Engine {
             }
             Op::Delete => {
                 let mut o = Outcome::default();
-                let matched = locked_rows(
-                    sp,
-                    tx,
-                    plan,
-                    a,
-                    &mut o,
-                    Locking::WRITE,
-                    plan.limit.unwrap_or(u64::MAX),
-                    false,
-                )
-                .await?;
                 let fks = plan.fks.as_deref().filter(|_| !a.env.no_fk_checks);
+                let max = plan.limit.unwrap_or(u64::MAX);
+                let mut cur = Current::new(sp, plan, a, &mut o, max)?;
                 let mut deleted = 0u64;
                 let mut pace = Pace::default();
-                for (key, old) in matched {
-                    pace.add(1).await;
-                    if let Some(g) = fks {
+                if let Some(g) = fks {
+                    // A cascade may reach rows still to read: every row is
+                    // found and locked first, held under a charge (SE1111).
+                    let (matched, _held) =
+                        gather(&mut cur, sp, tx, plan, a, &mut o, Locking::WRITE, false).await?;
+                    for (key, old) in matched {
+                        pace.add(1).await;
                         // A cascade of an earlier row may have taken this
                         // one already (a table that references itself).
                         if g.refers_to_itself(def.object)
@@ -986,14 +955,101 @@ impl Engine {
                         let mut chain = super::fk::Chain::of(def.object, &key, false);
                         self.fk_children(sp.tenant, tx, g, def.object, &old, None, 0, &mut chain)
                             .await?;
+                        delete_row(sp, def, tx, key, &old).await?;
+                        deleted += 1;
                     }
-                    delete_row(sp, def, tx, key, &old).await?;
-                    deleted += 1;
+                } else {
+                    // Each batch of rows is deleted before the next is read
+                    // (SE1110).
+                    while let Some(batch) = cur
+                        .next(sp, tx, plan, a, &mut o, Locking::WRITE, false)
+                        .await?
+                    {
+                        for (key, old) in batch {
+                            pace.add(1).await;
+                            delete_row(sp, def, tx, key, &old).await?;
+                            deleted += 1;
+                        }
+                    }
                 }
                 o.affected = deleted;
                 o
             }
         })
+    }
+
+    /// One row of an `UPDATE`: its new values, checks and write. `ri`: its
+    /// number in the statement, from 1 (for warnings). `true`: it changed.
+    #[allow(clippy::too_many_arguments)]
+    async fn update_row(
+        &self,
+        sp: &Space,
+        tx: &mut Tx,
+        plan: &Plan,
+        a: &Args<'_>,
+        w: &RowWrite<'_>,
+        ri: usize,
+        key: Bytes,
+        old: Vec<Datum>,
+        conds: &mut Vec<Condition>,
+    ) -> Result<bool> {
+        let def = &*plan.table;
+        // Left to right, as MariaDB assigns: a later assignment sees the
+        // values earlier ones stored.
+        let mut new = old.clone();
+        let mut cx = store_cx(plan, a.env, conds);
+        cx.row = ri;
+        for (ci, e) in w.sets {
+            if def.columns[*ci].generated.is_some() {
+                generated_given(plan, &def.columns[*ci], a, cx.conds)?;
+                continue;
+            }
+            let v = typed_read(def, e, &def.columns[*ci], expr::eval(e, &new, a)?);
+            new[*ci] = assign::store(&mut cx, &def.columns[*ci], v)?;
+        }
+        // Generated columns follow the columns they read.
+        for &ci in &def.generated_cols {
+            let c = &def.columns[ci];
+            if let Some(g) = &c.generated {
+                let v = expr::eval(&g.expr, &new, a)?;
+                new[ci] = assign::store(&mut cx, c, v)?;
+            }
+        }
+        if new != old && !w.embed_write {
+            // `ON UPDATE CURRENT_TIMESTAMP` columns the statement didn't
+            // set follow a row that changes (not a vector the runner
+            // fills).
+            for (ci, c) in def.columns.iter().enumerate() {
+                if c.on_update_now && !w.sets.iter().any(|(s, _)| *s == ci) {
+                    new[ci] = now_value(c, a)?;
+                }
+            }
+        }
+        check_new_row(plan, &new, a)?;
+        if new == old {
+            return Ok(false);
+        }
+        check_constraints(plan, &new, a)?;
+        if let Some(g) = w.fks {
+            let mut chain = super::fk::Chain::of(def.object, &key, true);
+            self.fk_children(
+                sp.tenant,
+                tx,
+                g,
+                def.object,
+                &old,
+                Some(&new),
+                0,
+                &mut chain,
+            )
+            .await?;
+            replace_row(sp, def, tx, key, &old, &new).await?;
+            self.fk_parents(sp.tenant, tx, g, def.object, &new, Some(&old))
+                .await?;
+            return Ok(true);
+        }
+        replace_row(sp, def, tx, key, &old, &new).await?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1743,6 +1799,124 @@ async fn lock_candidate(
     Ok(true)
 }
 
+/// What an `UPDATE` writes into each row it matched.
+struct RowWrite<'p> {
+    sets: &'p [(usize, CExpr)],
+    /// The embedded-column runner's write (`crate::exec::embed_ddl::write`).
+    embed_write: bool,
+    /// The foreign keys to keep, unless `foreign_key_checks` is off.
+    fks: Option<&'p super::fk::Graph>,
+}
+
+/// The `SET` sources' types against their columns, once per statement.
+fn check_sources(
+    plan: &Plan,
+    a: &Args<'_>,
+    sets: &[(usize, CExpr)],
+    conds: &mut Vec<Condition>,
+) -> Result<()> {
+    let def = &*plan.table;
+    let mut cx = store_cx(plan, a.env, conds);
+    for (ci, e) in sets {
+        let c = &def.columns[*ci];
+        assign::check_source(&mut cx, c, source_type(def, e).as_deref())?;
+    }
+    Ok(())
+}
+
+/// Whether an `UPDATE` may write its rows a batch at a time, as it reads
+/// them ([`Current`]): no column it can change is part of the primary key
+/// or of the secondary index it reads through, so no row it writes moves
+/// into the stretch it has still to read (SE1110). The columns it can
+/// change: those it sets, generated columns, and `ON UPDATE
+/// CURRENT_TIMESTAMP` ones.
+pub(super) fn update_streams(plan: &Plan, sets: &[(usize, CExpr)]) -> bool {
+    let def = &*plan.table;
+    let index_cols: &[usize] = match &plan.access {
+        Access::IndexEq { ix, .. } => &def.indexes[*ix].cols,
+        _ => &[],
+    };
+    let in_key = |ci: usize| def.pk.contains(&ci) || index_cols.contains(&ci);
+    !(sets.iter().any(|(ci, _)| in_key(*ci))
+        || def.generated_cols.iter().any(|&ci| in_key(ci))
+        || def
+            .columns
+            .iter()
+            .enumerate()
+            .any(|(ci, c)| c.on_update_now && in_key(ci)))
+}
+
+/// What a row found by a current read holds while its statement keeps it:
+/// its key, its values and their bytes (an estimate, for the governor).
+fn row_bytes(key: &Bytes, row: &[Datum]) -> u64 {
+    let heap: usize = row
+        .iter()
+        .map(|d| match d {
+            Datum::Str(b) | Datum::Bytes(b) | Datum::Json(b) => b.len() + 32,
+            _ => 0,
+        })
+        .sum();
+    (key.len() + 64 + std::mem::size_of_val(row) + heap) as u64
+}
+
+/// Every row of a current read ([`Current`]), for a statement that must
+/// lock them all before it writes the first: what they hold is charged to
+/// the node's memory governor as they come (the query class: caches give
+/// room for it), and the guard gives it back when dropped. Without room,
+/// the statement is refused with 39003 (retryable), its locks kept as
+/// after any failed statement (SE1111).
+#[allow(clippy::too_many_arguments)]
+async fn gather(
+    cur: &mut Current<'_>,
+    sp: &Space,
+    tx: &mut Tx,
+    plan: &Plan,
+    a: &Args<'_>,
+    o: &mut Outcome,
+    lk: Locking,
+    dml: bool,
+) -> Result<(Vec<(Bytes, Vec<Datum>)>, Option<super::memgov::Charge>)> {
+    let mut out = Vec::new();
+    let mut held: Option<super::memgov::Charge> = None;
+    let mut bytes = 0u64;
+    while let Some(batch) = cur.next(sp, tx, plan, a, o, lk, dml).await? {
+        bytes += batch.iter().map(|(k, r)| row_bytes(k, r)).sum::<u64>();
+        if bytes >= GATHER_CHARGE_STEP || held.is_some() {
+            let more = bytes.saturating_sub(held.as_ref().map_or(0, super::memgov::Charge::bytes));
+            if more > 0 {
+                let step = more.div_ceil(GATHER_CHARGE_STEP) * GATHER_CHARGE_STEP;
+                match held.as_mut() {
+                    Some(h) => {
+                        if !h.grow(step) {
+                            return Err(gather_refused(out.len() + batch.len()));
+                        }
+                    }
+                    None => match super::memgov::Charge::with_room(step) {
+                        Some(h) => held = Some(h),
+                        None => return Err(gather_refused(out.len() + batch.len())),
+                    },
+                }
+            }
+        }
+        out.extend(batch);
+    }
+    Ok((out, held))
+}
+
+/// The step in which [`gather`] charges what it holds: a statement over a
+/// few thousand rows charges nothing.
+const GATHER_CHARGE_STEP: u64 = 4 << 20;
+
+fn gather_refused(rows: usize) -> SprigError {
+    SprigError::new(
+        sprig_common::SprigCode::MemoryLimit,
+        format!(
+            "the node is short of memory for the {rows} rows this statement must lock before it \
+             writes them: it was rolled back; retry it, or change fewer rows at a time"
+        ),
+    )
+}
+
 /// The rows of a current read (an `UPDATE`'s or `DELETE`'s, a locking
 /// `SELECT`'s), in key order, up to `max`: every row the access path
 /// reaches is locked and read as it is now, and those whose `WHERE` holds
@@ -1757,7 +1931,11 @@ async fn lock_candidate(
 ///   REPEATABLE READ and SERIALIZABLE also keeps other transactions from
 ///   inserting into the stretch it read.
 /// - A secondary index: its entries by a locking scan, then each row.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+///
+/// Every row found is held until the end: an `UPDATE` or `DELETE` that
+/// can work through its rows as they come reads them with [`Current`]
+/// instead, a batch at a time (SE1110).
+#[allow(clippy::too_many_arguments)]
 async fn locked_rows(
     sp: &Space,
     tx: &mut Tx,
@@ -1768,47 +1946,146 @@ async fn locked_rows(
     max: u64,
     dml: bool,
 ) -> Result<Vec<(Bytes, Vec<Datum>)>> {
-    let def = &*plan.table;
+    let mut cur = Current::new(sp, plan, a, o, max)?;
     let mut out = Vec::new();
-    if max == 0 {
-        return Ok(out);
+    while let Some(batch) = cur.next(sp, tx, plan, a, o, lk, dml).await? {
+        out.extend(batch);
     }
-    let mut row = Vec::with_capacity(def.columns.len());
-    let mut pace = Pace::default();
-    let (found, filter) = locate(sp, plan, a)?;
-    match found {
-        Found::Nothing => {}
-        Found::Point(k) => {
-            o.examined += 1;
-            let k = Bytes::from(k);
-            if lock_candidate(sp, tx, plan, filter, a, lk, &k, None, &mut row).await? {
-                out.push((k, row));
-            }
+    Ok(out)
+}
+
+/// Where a current read ([`locked_rows`]) stands.
+enum Cursor {
+    Done,
+    /// One row key, not read yet.
+    Point(Vec<u8>),
+    /// Row keys still to read, in order.
+    Points(std::vec::IntoIter<Vec<u8>>),
+    /// The entries of secondary index `ix` from `from` to `hi`.
+    Index {
+        ix: usize,
+        from: Vec<u8>,
+        hi: Vec<u8>,
+    },
+    /// The rows `[lo, hi)` still to read.
+    Rows {
+        lo: Vec<u8>,
+        hi: Vec<u8>,
+    },
+}
+
+/// A current read taken a batch at a time: each [`Current::next`] locks and
+/// reads the rows of at most one store batch ([`SCAN_BATCH`] entries) and
+/// returns those whose `WHERE` holds on their locked version, in key order,
+/// with their keys. The rows, and the locks, are the same as
+/// [`locked_rows`]'s; only the caller's memory differs: an `UPDATE` or
+/// `DELETE` writes each batch before it reads the next, so a statement over
+/// a million rows never holds them all (SE1110).
+struct Current<'p> {
+    cursor: Cursor,
+    filter: Option<&'p CExpr>,
+    /// Rows still wanted (the `LIMIT`).
+    left: u64,
+    row: Vec<Datum>,
+    pace: Pace,
+}
+
+impl<'p> Current<'p> {
+    /// Resolves the plan's access path with this execution's constants.
+    fn new(sp: &Space, plan: &'p Plan, a: &Args<'_>, o: &mut Outcome, max: u64) -> Result<Self> {
+        let def = &*plan.table;
+        let (cursor, filter) = if max == 0 {
+            (Cursor::Done, None)
+        } else {
+            let (found, filter) = locate(sp, plan, a)?;
+            let cursor = match found {
+                Found::Nothing => Cursor::Done,
+                Found::Point(k) => Cursor::Point(k),
+                Found::Points(ks) => Cursor::Points(ks.into_iter()),
+                Found::Index { ix, lo, hi } => {
+                    // The index's entries are locked in ascending order
+                    // only: a descending answer would come out in the
+                    // wrong order.
+                    if plan.reverse {
+                        return Err(super::not_on_engine(
+                            "a locking read in descending key order through a secondary index",
+                        ));
+                    }
+                    Cursor::Index { ix, from: lo, hi }
+                }
+                Found::Rows { lo, hi, all } => {
+                    // MySQL doesn't report a scan in primary-key order for
+                    // an `ORDER BY` as one that used no index.
+                    if all && !(plan.ordered && a.env.mysql) {
+                        o.no_index = true;
+                    }
+                    Cursor::Rows { lo, hi }
+                }
+            };
+            (cursor, filter)
+        };
+        Ok(Self {
+            cursor,
+            filter,
+            left: max,
+            row: Vec::with_capacity(def.columns.len()),
+            pace: Pace::default(),
+        })
+    }
+
+    /// The next batch of rows (possibly none, with more to come); `None`
+    /// once the read is over.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn next(
+        &mut self,
+        sp: &Space,
+        tx: &mut Tx,
+        plan: &Plan,
+        a: &Args<'_>,
+        o: &mut Outcome,
+        lk: Locking,
+        dml: bool,
+    ) -> Result<Option<Vec<(Bytes, Vec<Datum>)>>> {
+        let def = &*plan.table;
+        if self.left == 0 {
+            self.cursor = Cursor::Done;
         }
-        Found::Points(ks) => {
-            for k in ks {
+        let Self {
+            cursor,
+            filter,
+            left,
+            row,
+            pace,
+        } = self;
+        let filter = *filter;
+        let mut out = Vec::new();
+        match std::mem::replace(cursor, Cursor::Done) {
+            Cursor::Done => return Ok(None),
+            Cursor::Point(k) => {
                 o.examined += 1;
                 let k = Bytes::from(k);
-                if lock_candidate(sp, tx, plan, filter, a, lk, &k, None, &mut row).await? {
-                    out.push((k, row.clone()));
-                    if out.len() as u64 >= max {
-                        return Ok(out);
-                    }
+                if lock_candidate(sp, tx, plan, filter, a, lk, &k, None, row).await? {
+                    out.push((k, std::mem::take(row)));
                 }
-                pace.add(1).await;
             }
-        }
-        Found::Index { ix, lo, hi } => {
-            // The index's entries are locked in ascending order only: a
-            // descending answer would come out in the wrong order.
-            if plan.reverse {
-                return Err(super::not_on_engine(
-                    "a locking read in descending key order through a secondary index",
-                ));
+            Cursor::Points(mut ks) => {
+                for k in ks.by_ref().take(SCAN_BATCH) {
+                    o.examined += 1;
+                    let k = Bytes::from(k);
+                    if lock_candidate(sp, tx, plan, filter, a, lk, &k, None, row).await? {
+                        out.push((k, row.clone()));
+                        if out.len() as u64 >= *left {
+                            break;
+                        }
+                    }
+                    pace.add(1).await;
+                }
+                if !ks.as_slice().is_empty() && (out.len() as u64) < *left {
+                    *cursor = Cursor::Points(ks);
+                }
             }
-            let mut from = lo;
-            let rowp = sp.rows();
-            loop {
+            Cursor::Index { ix, from, hi } => {
+                let rowp = sp.rows();
                 let batch = tx
                     .scan_lock_entries(&from, &hi, SCAN_BATCH, lk.mode, lk.wait)
                     .await?;
@@ -1824,35 +2101,29 @@ async fn locked_rows(
                     let rk = Bytes::from(rk);
                     o.examined += 1;
                     let entry = Some((ix, &ik[..]));
-                    if lock_candidate(sp, tx, plan, filter, a, lk, &rk, entry, &mut row).await? {
+                    if lock_candidate(sp, tx, plan, filter, a, lk, &rk, entry, row).await? {
                         out.push((rk, row.clone()));
-                        if out.len() as u64 >= max {
-                            return Ok(out);
+                        if out.len() as u64 >= *left {
+                            *left = 0;
+                            return Ok(Some(out));
                         }
                     }
                 }
                 pace.add(batch.len()).await;
                 match batch.last() {
-                    Some((k, _)) if more => from = keys::prefix_end(k),
-                    _ => break,
+                    Some((k, _)) if more => {
+                        *cursor = Cursor::Index {
+                            ix,
+                            from: keys::prefix_end(k),
+                            hi,
+                        };
+                    }
+                    _ => {}
                 }
             }
-        }
-        Found::Rows {
-            mut lo,
-            mut hi,
-            all,
-        } => {
-            // MySQL doesn't report a scan in primary-key order for an
-            // `ORDER BY` as one that used no index.
-            if all && !(plan.ordered && a.env.mysql) {
-                o.no_index = true;
-            }
-            let rev = plan.reverse;
-            loop {
-                let want = usize::try_from(max - out.len() as u64)
-                    .unwrap_or(usize::MAX)
-                    .min(SCAN_BATCH);
+            Cursor::Rows { mut lo, mut hi } => {
+                let rev = plan.reverse;
+                let want = usize::try_from(*left).unwrap_or(usize::MAX).min(SCAN_BATCH);
                 // The `WHERE`, on each row as the scan holds it; its first
                 // error ends the statement.
                 let mut failed: Option<SprigError> = None;
@@ -1864,9 +2135,9 @@ async fn locked_rows(
                             return false;
                         }
                         let raw = Bytes::copy_from_slice(raw);
-                        let kept = row::decode_into(def, sp, key, &raw, &mut row).and_then(|()| {
+                        let kept = row::decode_into(def, sp, key, &raw, row).and_then(|()| {
                             Ok(match filter {
-                                Some(fl) => row::truth(&expr::eval(fl, &row, a)?) == Some(true),
+                                Some(fl) => row::truth(&expr::eval(fl, row, a)?) == Some(true),
                                 None => true,
                             })
                         });
@@ -1889,8 +2160,9 @@ async fn locked_rows(
                 for (k, raw) in &batch {
                     out.push((k.clone(), row::decode(def, sp, k, raw)?));
                 }
-                if out.len() as u64 >= max {
-                    return Ok(out);
+                if out.len() as u64 >= *left {
+                    *left = 0;
+                    return Ok(Some(out));
                 }
                 pace.add(usize::try_from(seen).unwrap_or(usize::MAX)).await;
                 match batch.last() {
@@ -1900,13 +2172,15 @@ async fn locked_rows(
                         } else {
                             lo = keys::prefix_end(k);
                         }
+                        *cursor = Cursor::Rows { lo, hi };
                     }
-                    _ => break,
+                    _ => {}
                 }
             }
         }
+        *left = left.saturating_sub(out.len() as u64);
+        Ok(Some(out))
     }
-    Ok(out)
 }
 
 /// Calls `f(key, row)` for each row the plan's access path and filter

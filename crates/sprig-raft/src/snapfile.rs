@@ -14,11 +14,14 @@
 //!    ([`crate::wire`] item `SnapChunk`), at most
 //!    [`crate::RaftConfig::snapshot_bytes_per_second`] over all transfers,
 //!    then the message itself on the same connection.
-//! 3. The follower writes the chunks to `in-<group>-<id>.part`. A
-//!    `MsgSnapshot` whose file isn't complete here is dropped (the leader
-//!    sends again after its retry window); otherwise raft-rs takes it, and
-//!    the driver restores the state from the file (durably) before the
-//!    snapshot's record is written, then deletes the file.
+//! 3. The follower writes the chunks to `in-<group>-<id>.part`, on a
+//!    thread of its own ([`Snaps::receive_loop`]): the driver only queues
+//!    them, so a large transfer's writes and syncs don't hold up its turns
+//!    (SE1136). A `MsgSnapshot` waits for its file's queued chunks first; one
+//!    whose file isn't complete then is dropped (the leader sends again
+//!    after its retry window); otherwise raft-rs takes it, and the state is
+//!    restored from the file (durably) before the snapshot's record is
+//!    written, then the file is deleted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -164,6 +167,37 @@ pub(crate) struct Transfer {
 /// Transfers waiting, and the (follower, group) pairs queued or being sent.
 pub(crate) type Queue = (VecDeque<Transfer>, HashSet<(NodeId, GroupId)>);
 
+/// One received chunk waiting to be written ([`Snaps::queue_chunk`]).
+#[derive(Debug)]
+pub(crate) struct Chunk {
+    pub(crate) from: NodeId,
+    pub(crate) group: GroupId,
+    pub(crate) id: u64,
+    pub(crate) offset: u64,
+    pub(crate) total: u64,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Received chunks waiting for the receive thread, in arrival order.
+#[derive(Debug, Default)]
+pub(crate) struct Chunks {
+    items: VecDeque<Chunk>,
+    /// Their bytes.
+    bytes: usize,
+    /// The snapshot (group, id) whose chunk is being written now.
+    writing: Option<(GroupId, u64)>,
+    closed: bool,
+}
+
+/// Chunk bytes queued for the receive thread past which a transport holds
+/// back the frames of its connection ([`Snaps::backlogged`]): a disk slower
+/// than the transfer slows the sender, not the driver.
+const QUEUED_MAX: usize = 16 << 20;
+
+/// Queued chunk bytes past which the driver itself waits for room: only a
+/// transport that doesn't hold back (the in-memory one of tests) gets here.
+const QUEUED_HARD_MAX: usize = 4 * QUEUED_MAX;
+
 /// A node's snapshot files and transfers.
 #[derive(Default)]
 pub(crate) struct Snaps {
@@ -182,6 +216,12 @@ pub(crate) struct Snaps {
     pub(crate) cv: Condvar,
     /// The sender thread runs.
     pub(crate) sender: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Received chunks for the receive thread, and its wake-ups (both
+    /// ways: chunks queued, chunks written).
+    pub(crate) chunks: Mutex<Chunks>,
+    pub(crate) chunks_cv: Condvar,
+    /// The receive thread runs.
+    pub(crate) receiver: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Snaps {
@@ -278,6 +318,97 @@ impl Snaps {
         data.len()
     }
 
+    /// Whether [`QUEUED_MAX`] chunk bytes wait for the receive thread.
+    pub(crate) fn backlogged(&self) -> bool {
+        let q = crate::node::lock(&self.chunks);
+        q.bytes >= QUEUED_MAX && !q.closed
+    }
+
+    /// Queues a received chunk for the receive thread (in order), waiting
+    /// while [`QUEUED_HARD_MAX`] bytes are queued already. Returns its bytes.
+    pub(crate) fn queue_chunk(&self, c: Chunk) -> usize {
+        let n = c.data.len();
+        let mut q = crate::node::lock(&self.chunks);
+        while q.bytes >= QUEUED_HARD_MAX && !q.closed {
+            q = self
+                .chunks_cv
+                .wait_timeout(q, std::time::Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        if q.closed {
+            return 0;
+        }
+        q.bytes += n;
+        q.items.push_back(c);
+        drop(q);
+        self.chunks_cv.notify_all();
+        n
+    }
+
+    /// Waits (up to `limit`) until no chunk of snapshot `id` of `group` is
+    /// queued or being written. Whether none is.
+    pub(crate) fn wait_written(&self, group: GroupId, id: u64, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        let mut q = crate::node::lock(&self.chunks);
+        loop {
+            let pending = q.writing == Some((group, id))
+                || q.items.iter().any(|c| c.group == group && c.id == id);
+            if !pending {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline || q.closed {
+                return false;
+            }
+            q = self
+                .chunks_cv
+                .wait_timeout(q, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The receive thread: writes queued chunks in order ([`Snaps::receive`])
+    /// until [`Snaps::close_receiving`].
+    pub(crate) fn receive_loop(&self) {
+        loop {
+            let c = {
+                let mut q = crate::node::lock(&self.chunks);
+                loop {
+                    if q.closed {
+                        return;
+                    }
+                    if let Some(c) = q.items.pop_front() {
+                        q.writing = Some((c.group, c.id));
+                        break c;
+                    }
+                    q = self
+                        .chunks_cv
+                        .wait_timeout(q, std::time::Duration::from_millis(200))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
+                }
+            };
+            self.receive(c.from, c.group, c.id, c.offset, c.total, &c.data);
+            let mut q = crate::node::lock(&self.chunks);
+            q.writing = None;
+            q.bytes = q.bytes.saturating_sub(c.data.len());
+            drop(q);
+            self.chunks_cv.notify_all();
+        }
+    }
+
+    /// Stops the receive thread (the node closes): queued chunks go.
+    pub(crate) fn close_receiving(&self) {
+        let mut q = crate::node::lock(&self.chunks);
+        q.closed = true;
+        q.items.clear();
+        q.bytes = 0;
+        drop(q);
+        self.chunks_cv.notify_all();
+    }
+
     /// Whether snapshot `id` (`len` bytes) of `group` is here in full.
     pub(crate) fn has(&self, group: GroupId, id: u64, len: u64) -> bool {
         crate::node::lock(&self.incoming)
@@ -298,6 +429,22 @@ impl Snaps {
 
     /// Forgets everything of `group` (its replica left this node).
     pub(crate) fn forget(&self, group: GroupId) {
+        {
+            let mut q = crate::node::lock(&self.chunks);
+            let before = q.items.len();
+            let mut gone = 0;
+            q.items.retain(|c| {
+                let keep = c.group != group;
+                if !keep {
+                    gone += c.data.len();
+                }
+                keep
+            });
+            q.bytes = q.bytes.saturating_sub(gone);
+            if q.items.len() != before {
+                self.chunks_cv.notify_all();
+            }
+        }
         crate::node::lock(&self.incoming).retain(|(g, _), _| *g != group);
         crate::node::lock(&self.outgoing).remove(&group);
     }

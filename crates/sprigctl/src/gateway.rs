@@ -5,7 +5,10 @@
 //! (`--endpoint`), which moves each unit's leadership to itself and puts
 //! the new node (started with `SPRIGDB_ENGINE_RAFT_JOIN=true`) in place of
 //! the lost one. Run it against each survivor so every one learns the new
-//! node's address; the first does the work.
+//! node's address; the first does the work. `--timeout` bounds the whole
+//! replacement on the gateway, and the command waits for the gateway's
+//! answer that long and a minute more, so it reports what the gateway did
+//! (SE1131).
 //! Any gateway answers; a drain reaches the named gateway through the peer
 //! service, which then finishes its work, closes its listeners and exits.
 //! A gateway with a part off (its record's `degraded`, such as a peer
@@ -70,11 +73,20 @@ pub(crate) fn group() -> Command {
                     Arg::new("timeout")
                         .long("timeout")
                         .value_parser(clap::value_parser!(u64))
-                        .default_value("120")
-                        .help("Seconds to wait per unit"),
+                        .default_value(REPLACE_TIMEOUT_DEFAULT)
+                        .help("Seconds the whole replacement may take on the gateway"),
                 ),
         )
 }
+
+/// `replace-replica`'s default `--timeout`, in seconds: the gateway's own
+/// default for the whole replacement.
+const REPLACE_TIMEOUT_DEFAULT: &str = "600";
+
+/// How much longer than the replacement's `--timeout` the command waits
+/// for the gateway's answer: the gateway answers by its deadline, so the
+/// command never gives up on a replacement the gateway finishes.
+const REPLACE_ANSWER_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The text `replace-replica` prints for the gateway's report.
 fn replace_text(v: &Value) -> String {
@@ -195,8 +207,18 @@ pub(crate) async fn run(c: &AdminClient, group: &ArgMatches, out: Output) -> Res
             if let Some(a) = sub.get_one::<String>("new-addr") {
                 body["new_addr"] = Value::String(a.clone());
             }
-            let v: Value = c.post("/admin/v1/engine/replicas:replace", &body).await?;
+            let wait = std::time::Duration::from_secs(num("timeout")) + REPLACE_ANSWER_MARGIN;
+            let v: Value = c
+                .with_timeout(wait)
+                .post("/admin/v1/engine/replicas:replace", &body)
+                .await?;
             print(out, &v, replace_text);
+            if v["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+                return Err(Failed(format!(
+                    "{} unit(s) were not replaced",
+                    v["failed"].as_array().map_or(0, Vec::len)
+                )));
+            }
         }
         other => return Err(Failed(format!("unknown subcommand {other}"))),
     }

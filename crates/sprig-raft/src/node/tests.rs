@@ -817,6 +817,38 @@ fn a_lagging_replicas_leadership_request_is_declined() {
     });
 }
 
+/// SE1130: in an idle group, a follower the leader once took for
+/// unreachable stays `Probe` in the leader's progress however long it has
+/// held every entry (nothing is appended to move it to `Replicate`). Its
+/// requests for the leadership were declined as a lagging replica's,
+/// forever: a replacement waited 300 s for unit 0's leadership. Caught up,
+/// it gets the leadership.
+#[test]
+fn a_caught_up_probing_replica_gets_the_leadership() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    let l = c.leader(1);
+    let f = c.members.keys().copied().find(|id| *id != l).expect("f");
+    until("the follower knows the leader", || {
+        c.node(f).status(1).and_then(|s| {
+            (s.leader == Some(l) && s.applied >= c.node(l).committed(1)).then_some(())
+        })
+    });
+    // Unreachable past the liveness timeout: the leader reports it so, and
+    // its progress goes to `Probe`. Nothing is written afterwards.
+    c.net.isolate(f, true);
+    std::thread::sleep(Duration::from_millis(500));
+    c.net.isolate(f, false);
+    std::thread::sleep(Duration::from_millis(500));
+    until("the caught-up follower leads", || {
+        let _ = c.node(f).request_leadership(1);
+        std::thread::sleep(Duration::from_millis(50));
+        c.node(f).status(1).filter(|s| s.is_leader).map(|_| ())
+    });
+    assert_eq!(c.get(1, 1), Some(1));
+}
+
 #[test]
 fn proposals_on_a_closed_node_fail_and_waiters_learn() {
     let mut c = Cluster::new(&[1, 2, 3], fast());

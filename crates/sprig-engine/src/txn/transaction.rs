@@ -432,6 +432,10 @@ pub struct Txn {
     /// The statement (`stmt_seq`) whose first write passed the node's write
     /// admission (SE900); 0: none yet.
     admitted_seq: u32,
+    /// Record locks this transaction made (roughly: those given back early
+    /// are taken off), for the charge of what the lock table holds for it
+    /// (SE1112).
+    locks_made: usize,
 }
 
 /// The transaction pool is charged in steps of this many bytes, so most
@@ -454,6 +458,22 @@ pub(crate) fn write_set_cost(bytes: usize, entries: usize) -> usize {
     bytes
         .saturating_mul(1 + COMMIT_COPIES)
         .saturating_add(entries.saturating_mul(ENTRY_OVERHEAD))
+}
+
+/// What one record lock holds in memory: its entry in the lock table's
+/// map (key, holders and waiters), in the ordered set of exclusive keys,
+/// in the transaction's key lists there and here, and the key's bytes
+/// (SE1112).
+pub(crate) const LOCK_COST: usize = 512;
+
+/// Record locks a transaction holds without a charge: a transaction that
+/// locks a few rows (every `SERIALIZABLE` read takes one) never touches the
+/// node-wide pool for them (SE1112).
+pub(crate) const FREE_LOCKS: usize = 4096;
+
+/// What `locks` record locks cost beyond [`FREE_LOCKS`].
+pub(crate) fn lock_cost(locks: usize) -> usize {
+    locks.saturating_sub(FREE_LOCKS).saturating_mul(LOCK_COST)
 }
 
 /// What a commit's log entry carries beside the versioned writes.
@@ -514,6 +534,7 @@ impl Txn {
             followed: Vec::new(),
             charge: None,
             admitted_seq: 0,
+            locks_made: 0,
         };
         // A consistent snapshot opens the view at once. (SERIALIZABLE with
         // snapshot isolation opens it when the first statement starts: see
@@ -678,6 +699,7 @@ impl Txn {
                 if let Some(pos) = self.stmt_fresh.iter().rposition(|k| *k == key) {
                     self.stmt_fresh.swap_remove(pos);
                 }
+                self.locks_made = self.locks_made.saturating_sub(1);
                 self.shared().locks.unlock(self.id, &key);
             }
         }
@@ -704,11 +726,12 @@ impl Txn {
     }
 
     /// Holds what a write set of `bytes` in `entries` writes costs
-    /// ([`write_set_cost`]) from the engine's transaction pool (rounded up
-    /// to [`CHARGE_CHUNK`]). `false`: the pool is full and the governor
-    /// could make no room.
+    /// ([`write_set_cost`]), and what the transaction's record locks hold
+    /// ([`lock_cost`]), from the engine's transaction pool (rounded up to
+    /// [`CHARGE_CHUNK`]). `false`: the pool is full and the governor could
+    /// make no room.
     fn charge_for(&mut self, bytes: usize, entries: usize) -> bool {
-        let bytes = write_set_cost(bytes, entries);
+        let bytes = write_set_cost(bytes, entries).saturating_add(lock_cost(self.locks_made));
         let held = self.charge.as_ref().map_or(0, crate::budget::Permit::bytes);
         if (bytes as u64) <= held {
             return true;
@@ -766,6 +789,7 @@ impl Txn {
     /// Gives back what the write set no longer holds (after a rollback).
     fn trim_charge(&mut self) {
         let keep = (write_set_cost(self.writes.bytes(), self.writes.undo_len())
+            .saturating_add(lock_cost(self.locks_made))
             .div_ceil(CHARGE_CHUNK)
             * CHARGE_CHUNK) as u64;
         if let Some(p) = self.charge.as_mut()
@@ -774,6 +798,28 @@ impl Txn {
             let less = p.bytes() - keep;
             p.shrink(less);
         }
+    }
+
+    /// Charges the record locks taken since the last charge (a locking read
+    /// over many rows, which may write nothing): past [`FREE_LOCKS`] they
+    /// come from the transaction pool too. Full after the governor shrank
+    /// every cache it could, the statement is refused retryably (39003) and
+    /// rolled back; its locks stay, as after any failed statement (SE1112).
+    fn charge_locks(&mut self) -> Result<()> {
+        if self.locks_made <= FREE_LOCKS
+            || self.charge_for(self.writes.bytes(), self.writes.undo_len())
+        {
+            return Ok(());
+        }
+        Err(self.statement_error(SprigError::new(
+            sprig_common::SprigCode::MemoryLimit,
+            format!(
+                "the node's transaction memory is full: the transaction's {} row locks and {} writes ({} MiB) don't fit; the statement was rolled back; retry it, or lock fewer rows at a time",
+                self.locks_made,
+                self.writes.undo_len(),
+                self.charged_bytes() >> 20
+            ),
+        )))
     }
 
     /// Bytes this transaction holds from the transaction pool.
@@ -1443,6 +1489,9 @@ impl Txn {
     }
 
     fn note_grant(&mut self, key: &Bytes, mode: LockMode, g: Grant) {
+        if g.new {
+            self.locks_made += 1;
+        }
         if mode == LockMode::Exclusive && !self.xlocked.contains_key(key) {
             self.xlocked.insert(key.clone(), 0);
         }
@@ -1456,6 +1505,7 @@ impl Txn {
         if !g.new {
             return;
         }
+        self.locks_made = self.locks_made.saturating_sub(1);
         self.xlocked.remove(key);
         if let Some(pos) = self.stmt_fresh.iter().rposition(|k| k == key) {
             self.stmt_fresh.swap_remove(pos);
@@ -1495,6 +1545,7 @@ impl Txn {
         if grant.is_some() {
             // An active writer we waited for may have committed meanwhile.
             self.check_snapshot(key, req)?;
+            self.charge_locks()?;
         }
         Ok(grant)
     }
@@ -1587,6 +1638,7 @@ impl Txn {
         if let Some(pos) = self.stmt_fresh.iter().rposition(|k| k == key) {
             self.stmt_fresh.swap_remove(pos);
             self.xlocked.remove(key);
+            self.locks_made = self.locks_made.saturating_sub(1);
             self.shared().locks.unlock(self.id, key);
         }
     }
@@ -1971,6 +2023,7 @@ impl Txn {
             }
             pos = reach;
         }
+        self.charge_locks()?;
         Ok(out)
     }
 

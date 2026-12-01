@@ -890,7 +890,11 @@ async fn collection_named(
     let Some(db) = db.as_deref().or(current) else {
         return Ok(None);
     };
-    crate::mongo::collcat::ensure_named(ts, cat, db, name).await
+    match crate::mongo::collcat::ensure_named(ts, cat, db, name).await? {
+        Some(c) => Ok(Some(c)),
+        // A key-value namespace's relation (P8 slice 2b).
+        None => crate::engine::kvcat::ensure_named(ts, cat, db, name).await,
+    }
 }
 
 /// Runs an account statement for the session; waits until this gateway's

@@ -2123,6 +2123,118 @@ async fn a_write_that_read_the_whole_table_says_so() {
 }
 
 /// Column types: definitions, storage, assignment rules, keys.
+/// SE1110: an `UPDATE` or `DELETE` over more rows than one store batch
+/// writes them a batch at a time when no row it writes can move into what
+/// it has still to read, and gathers them all first when one can (its key
+/// changes): both give the servers' answers, `LIMIT` and order included.
+#[tokio::test]
+async fn large_updates_and_deletes_go_a_batch_at_a_time() {
+    let (e, mut f, _d) = sysbench(1000).await;
+    let ids = |rows: Vec<Vec<Datum>>| -> Vec<i64> {
+        rows.into_iter()
+            .map(|r| match r[0] {
+                Datum::Int(i) => i,
+                ref d => panic!("{d:?}"),
+            })
+            .collect()
+    };
+    let streams = |f: &Fake, sql: &str| {
+        let p = bind(f, sql).unwrap().unwrap();
+        let super::plan::Op::Update { sets } = &p.op else {
+            panic!("{sql}")
+        };
+        super::exec::update_streams(&p, sets)
+    };
+    assert!(streams(&f, "UPDATE sbtest1 SET pad = 'x' WHERE id <= 900"));
+    assert!(!streams(
+        &f,
+        "UPDATE sbtest1 SET id = id + 2000 WHERE id <= 600"
+    ));
+    // Over four batches.
+    let u = run(&e, &f, "UPDATE sbtest1 SET pad = 'x' WHERE id <= 900", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        u.info.as_deref(),
+        Some("Rows matched: 900  Changed: 900  Warnings: 0")
+    );
+    let x = run(&e, &f, "SELECT id FROM sbtest1 WHERE pad = 'x'", &[])
+        .await
+        .unwrap();
+    assert_eq!(ids(x.rows), (1..=900).collect::<Vec<_>>());
+    // A LIMIT across batches stops at its row, in key order.
+    let u = run(
+        &e,
+        &f,
+        "UPDATE sbtest1 SET pad = 'y' WHERE id > 100 LIMIT 300",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(u.affected, 300);
+    let y = run(&e, &f, "SELECT id FROM sbtest1 WHERE pad = 'y'", &[])
+        .await
+        .unwrap();
+    assert_eq!(ids(y.rows), (101..=400).collect::<Vec<_>>());
+    // Keys that move forward: every row once.
+    let u = run(
+        &e,
+        &f,
+        "UPDATE sbtest1 SET id = id + 2000 WHERE id <= 600",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        u.info.as_deref(),
+        Some("Rows matched: 600  Changed: 600  Warnings: 0")
+    );
+    let moved = run(&e, &f, "SELECT id FROM sbtest1 WHERE id > 2000", &[])
+        .await
+        .unwrap();
+    assert_eq!(ids(moved.rows), (2001..=2600).collect::<Vec<_>>());
+    // Deletes: with a LIMIT, then the rest.
+    let d = run(&e, &f, "DELETE FROM sbtest1 WHERE id > 2000 LIMIT 500", &[])
+        .await
+        .unwrap();
+    assert_eq!(d.affected, 500);
+    let d = run(&e, &f, "DELETE FROM sbtest1 WHERE id > 600", &[])
+        .await
+        .unwrap();
+    assert_eq!(d.affected, 400 + 100);
+    let left = run(&e, &f, "SELECT id FROM sbtest1", &[]).await.unwrap();
+    assert!(left.rows.is_empty(), "{:?}", left.rows.len());
+    // Through a secondary index whose column the UPDATE changes: gathered
+    // first, so no row is seen twice.
+    let (e, _d2) = mem();
+    f.tables.insert(
+        "sbtest1".into(),
+        Arc::new(table::parse(ObjectId(10), 2, DB, WITH_K)),
+    );
+    let mut sql = String::from("INSERT INTO sbtest1(k, c, pad) VALUES ");
+    for i in 1..=700 {
+        if i > 1 {
+            sql.push(',');
+        }
+        let _ = write!(sql, "(7, 'c-{i}', 'pad-{i}')");
+    }
+    run(&e, &f, &sql, &[]).await.unwrap();
+    assert!(!streams(&f, "UPDATE sbtest1 SET k = k + 1 WHERE k = 7"));
+    assert!(streams(&f, "UPDATE sbtest1 SET pad = 'z' WHERE k = 7"));
+    let u = run(&e, &f, "UPDATE sbtest1 SET k = k + 1 WHERE k = 7", &[])
+        .await
+        .unwrap();
+    assert_eq!(u.affected, 700);
+    let u = run(&e, &f, "UPDATE sbtest1 SET pad = 'z' WHERE k = 8", &[])
+        .await
+        .unwrap();
+    assert_eq!(u.affected, 700);
+    let d = run(&e, &f, "DELETE FROM sbtest1 WHERE k = 8", &[])
+        .await
+        .unwrap();
+    assert_eq!(d.affected, 700);
+}
+
 mod ddl;
 mod embedwrite;
 mod fk;

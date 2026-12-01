@@ -241,6 +241,12 @@ struct Manifest {
     /// manifests written before groups: 0).
     #[serde(default)]
     groups: Option<u32>,
+    /// Per unit, the index through which a unit snapshot brought its
+    /// partitions here ([`ApplyState::ingested`]): kept across a restart,
+    /// so a floor a snapshot set counts as durable while this node's Raft
+    /// log of the unit is behind it (SE1133).
+    #[serde(default)]
+    ingested: Vec<(u64, u64)>,
 }
 
 /// One partition.
@@ -277,7 +283,11 @@ struct ApplyState {
     epoch_at_start: i32,
     /// Per unit, the index through which a unit snapshot brought the
     /// unit's partitions here: durable in their files, whatever this
-    /// node's log holds.
+    /// node's log holds. In the manifest too: a snapshot's state is made
+    /// durable before the Raft log records its install (restored off the
+    /// driver, well before), so a node stopped in between restarts with a
+    /// floor above its log's commit index; the floor is the snapshot's,
+    /// committed on the leader, and it holds (SE1133).
     ingested: HashMap<u64, u64>,
     /// Dropped streams (ids are never reused).
     dropped: BTreeSet<(u64, u64)>,
@@ -1071,6 +1081,7 @@ impl SegLog {
             let mut a = lock(&inner.apply);
             a.applied.clone_from(&from);
             a.floored = from.keys().copied().collect();
+            a.ingested.retain(|u, _| from.contains_key(u));
         }
         let listed: Vec<(sprig_engine::UnitId, u64)> = from
             .iter()
@@ -1796,6 +1807,11 @@ impl SegLog {
                 dropped: a.dropped.iter().copied().collect(),
                 parts: metas,
                 groups: Some(self.inner.groups),
+                ingested: {
+                    let mut v: Vec<(u64, u64)> = a.ingested.iter().map(|(u, i)| (*u, *i)).collect();
+                    v.sort_unstable();
+                    v
+                },
             };
             (m, files, dirs)
         };
@@ -2226,6 +2242,7 @@ fn restore(inner: &Inner, m: &Manifest) -> Result<()> {
     a.epoch = m.epoch;
     a.epoch_at_start = m.epoch;
     a.dropped = m.dropped.iter().copied().collect();
+    a.ingested = m.ingested.iter().copied().collect();
     Ok(())
 }
 

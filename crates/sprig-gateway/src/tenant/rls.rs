@@ -106,14 +106,32 @@ fn table_of(
         .filter(|d| d.state == DbState::Active)
         .ok_or_else(|| SprigError::standard(1049, *b"42000", format!("Unknown database '{db}'")))?;
     let okey = object_key(ObjectKind::Table, &t.name, lctn);
-    // A MongoDB collection's catalog object takes policies as a table does.
+    // A MongoDB collection's catalog object takes policies as a table does;
+    // so does a key-value namespace's key table (`engine::kvcat`), whose
+    // element relations follow its policies.
     let obj = cat
         .object(row.db_id, Namespace::Relation, &okey)
         .filter(|o| {
             o.state == ObjectState::Active
-                && matches!(o.kind, ObjectKind::Table | ObjectKind::Collection)
+                && matches!(
+                    o.kind,
+                    ObjectKind::Table | ObjectKind::Collection | ObjectKind::KvNamespace
+                )
         })
         .ok_or_else(|| no_table(db, &t.name))?;
+    if obj.kind == ObjectKind::KvNamespace
+        && let Some(k) = crate::engine::kvcat::key_object(obj.object_id)
+        && k != obj.object_id
+    {
+        let key = cat
+            .objects
+            .get(k)
+            .map_or("its key table", |o| o.name.as_str());
+        return Err(invalid(format!(
+            "'{db}.{}' is an element relation of a key-value namespace: put policies on the namespace's key table `{key}`; its elements follow them",
+            t.name
+        )));
+    }
     Ok((row.db_id, key, obj.object_id, obj.name.clone()))
 }
 
@@ -310,7 +328,11 @@ pub async fn statement(
             .map(|d| (d, table.name.as_str())),
     };
     let fresh = match named {
-        Some((d, n)) => crate::mongo::collcat::ensure_named(ts, cat, d, n).await?,
+        Some((d, n)) => match crate::mongo::collcat::ensure_named(ts, cat, d, n).await? {
+            Some(c) => Some(c),
+            // A key-value namespace named before its catalog objects.
+            None => crate::engine::kvcat::ensure_named(ts, cat, d, n).await?,
+        },
         None => None,
     };
     let cat = fresh.as_ref().unwrap_or(cat);
@@ -1011,12 +1033,22 @@ impl<'a> Resolve<'a> {
             .tables
             .keys()
             .filter_map(|o| cat.objects.get(*o))
-            .map(|o| o.name.to_lowercase())
-            .flat_map(|n| {
-                let e: Vec<String> = KV_ELEMENT_PREFIXES
-                    .iter()
-                    .map(|p| format!("{p}{n}"))
-                    .collect();
+            .flat_map(|o| {
+                let n = o.name.to_lowercase();
+                // A key-value namespace on the engine: its element
+                // relations `<ns>__hash` ... (`engine::kvcat`).
+                let e: Vec<String> = if o.kind == ObjectKind::KvNamespace {
+                    crate::engine::kvcat::RELS
+                        .iter()
+                        .skip(1)
+                        .map(|(_, s)| format!("{n}{s}"))
+                        .collect()
+                } else {
+                    KV_ELEMENT_PREFIXES
+                        .iter()
+                        .map(|p| format!("{p}{n}"))
+                        .collect()
+                };
                 std::iter::once(n).chain(e)
             })
             .collect();
@@ -1198,10 +1230,24 @@ impl Resolver for Resolve<'_> {
             .iter()
             .find_map(|p| lower.strip_prefix(p).map(|_| &table[p.len()..]));
         let okey = object_key(ObjectKind::Table, element.unwrap_or(table), self.lctn);
-        let obj = self
+        let mut obj = self
             .cat
             .object(row.db_id, Namespace::Relation, &okey)
             .filter(|o| o.state == ObjectState::Active)?;
+        // An element relation of a key-value namespace on the engine
+        // (`<ns>__hash` ...): its key table's policies (`engine::kvcat`).
+        let mut element = element;
+        if obj.kind == ObjectKind::KvNamespace
+            && let Some(k) = crate::engine::kvcat::key_object(obj.object_id)
+            && k != obj.object_id
+        {
+            obj = self
+                .cat
+                .objects
+                .get(k)
+                .filter(|o| o.state == ObjectState::Active)?;
+            element = Some(table);
+        }
         if !self.rls.tables.contains_key(&obj.object_id) {
             return None;
         }

@@ -103,8 +103,9 @@ async fn apply_settings(dir: &UnitDirectory, store: &dyn MetaStore) {
             continue;
         }
         // A voter on a lost node: the unit is being re-replicated, and its
-        // learner is the replacement catching up, not a read copy.
-        if crate::ops::replicate::short_of_copies(g) {
+        // learner is the replacement catching up, not a read copy. Likewise
+        // while a replacement of it runs here (SE1132).
+        if crate::ops::replicate::short_of_copies(g) || crate::ops::replicate::replacing(g) {
             continue;
         }
         // A replica move lists its target as a learner until it is done.
@@ -259,9 +260,13 @@ fn reconcile(dir: &UnitDirectory) -> usize {
             continue;
         }
         let Some(d) = dir.get(g) else { continue };
-        // (Re-replication, or a replica move's leader, owns the unit's
-        // learners meanwhile.)
-        if d.unit != g || crate::ops::replicate::short_of_copies(g) || d.moving.is_some() {
+        // (Re-replication, an operator's replacement, or a replica move's
+        // leader, owns the unit's learners meanwhile: SE1132.)
+        if d.unit != g
+            || crate::ops::replicate::short_of_copies(g)
+            || crate::ops::replicate::replacing(g)
+            || d.moving.is_some()
+        {
             continue;
         }
         let Some(st) = node.status(g) else { continue };

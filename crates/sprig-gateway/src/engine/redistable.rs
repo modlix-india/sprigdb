@@ -47,8 +47,9 @@ use super::table;
 const REDIS_BASE: u64 = 0x9000_0000;
 
 /// Where `KeyValue` API namespaces' tables are numbered (namespace object
-/// `kvdir::NAMESPACE_BASE + i` gives `NAMESPACE_TABLES + 8i + rel`).
-const NAMESPACE_TABLES: u64 = 0x9400_0000;
+/// `kvdir::NAMESPACE_BASE + i` gives `NAMESPACE_TABLES + 8i + rel`, the
+/// ids of their catalog objects too: `engine::kvcat`).
+use super::kvcat::NAMESPACE_TABLES;
 
 /// One of a Redis database's tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

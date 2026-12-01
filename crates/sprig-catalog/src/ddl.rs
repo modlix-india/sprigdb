@@ -2529,6 +2529,18 @@ async fn find<T: DdlTx + ?Sized>(
                 ),
             ))
         }
+        // A key-value namespace's relation (P8): changed through the
+        // KeyValue API only, and gone with its database.
+        Some(o) if o.kind == ObjectKind::KvNamespace && kind != ObjectKind::KvNamespace => {
+            Err(std_err(
+                1347,
+                *b"HY000",
+                format!(
+                    "'{}.{}' is not of type 'BASE TABLE' (it is a key-value namespace: write it with the KeyValue API; it goes with its database)",
+                    d.name, o.name
+                ),
+            ))
+        }
         // A view named in DROP TABLE, a table in ALTER VIEW: MariaDB's
         // own errors.
         Some(o) if o.kind == kind || kind.namespace() == Namespace::Relation => {

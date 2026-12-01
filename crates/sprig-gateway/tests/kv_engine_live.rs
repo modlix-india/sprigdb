@@ -13,6 +13,15 @@
 //! - `kv_namespace_through_a_leader_change` (`up 3`): writes through every
 //!   gateway, the leader stopped, every key read back through the others,
 //!   writes again, the old leader back.
+//! - `kv_namespaces_are_catalog_objects` (P8 slice 2b): names reserved
+//!   (CREATE TABLE / VIEW of one 1050, DDL on one 1347, a namespace named
+//!   as a table 1050), grants on the namespace's name, SQL reads equal to
+//!   Exec's on both SQL ports, `DROP DATABASE` releasing the names.
+//! - `kv_row_level_security` (P8 slice 3): a key policy hides other users'
+//!   keys from Get, Scan, Delete, Exec (reads, writes, KEYS, SCAN, DBSIZE),
+//!   gRPC and the SQL relations; writes outside it 39363; scripts and
+//!   commands the guard can't tell 39366; a value policy reaches the
+//!   element relations through the key row.
 //! - `kv_transcript` / `kv_dump`: the REST and gRPC differential and the
 //!   upgrade check: each writes what the API answered (versions numbered by
 //!   first appearance) to `SPRIG_KV_TRANSCRIPT` / `SPRIG_KV_DUMP`, to be
@@ -931,9 +940,21 @@ fn resolve(body: &Value, versions: &[String]) -> Value {
 /// gRPC `KeyValue.<rpc>` with `body` (the REST request's fields), as REST
 /// would answer it (status and the JSON of the reply).
 async fn grpc(ch: Channel, db: &str, ns: &str, rpc: &str, body: &Value) -> (u16, Value) {
+    grpc_as(ch, (&user(), &password()), db, ns, rpc, body).await
+}
+
+/// [`grpc`] as the login `who` (user, password).
+async fn grpc_as(
+    ch: Channel,
+    who: (&str, &str),
+    db: &str,
+    ns: &str,
+    rpc: &str,
+    body: &Value,
+) -> (u16, Value) {
     let auth = format!(
         "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user(), password()))
+        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", who.0, who.1))
     );
     let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
     let mut c = KeyValueClient::new(ch);
@@ -1160,4 +1181,603 @@ async fn kv_dump() {
     let text = out.join("\n") + "\n";
     println!("{} lines", out.len());
     std::fs::write(var("SPRIG_KV_DUMP"), text).unwrap();
+}
+
+/// A login of the stack's tenant (`<tenant>.<name>`).
+fn login_of(name: &str) -> String {
+    let u = user();
+    let prefix = u
+        .split_once('.')
+        .map_or(String::new(), |(t, _)| format!("{t}."));
+    format!("{prefix}{name}")
+}
+
+async fn sql_conn_as(addr: &str, who: &str, pw: &str) -> Conn {
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let o = OptsBuilder::default()
+        .ip_or_hostname(host)
+        .tcp_port(port.parse().unwrap())
+        .user(Some(who))
+        .pass(Some(pw))
+        .ssl_opts(Some(
+            SslOpts::default().with_danger_accept_invalid_certs(true),
+        ))
+        .prefer_socket(false);
+    Conn::new(o).await.unwrap()
+}
+
+fn code_of(r: &Result<(), mysql_async::Error>) -> Option<u16> {
+    r.as_ref().err().map(server_code)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_HTTP, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn kv_namespaces_are_catalog_objects() {
+    const DB: &str = "kvc_one";
+    let mut c = sql_conn().await;
+    let _ = c.query_drop(format!("DROP DATABASE IF EXISTS {DB}")).await;
+    c.query_drop(format!("CREATE DATABASE {DB}")).await.unwrap();
+    c.query_drop(format!("CREATE TABLE {DB}.orders (id INT PRIMARY KEY)"))
+        .await
+        .unwrap();
+    let h = http();
+    // Keys of every type.
+    let (st, v) = kv(
+        &h,
+        1,
+        DB,
+        "carts",
+        "put",
+        &json!({"key": "a", "text": "one"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    for cmd in [
+        &["HSET", "h", "f", "v", "g", "w"][..],
+        &["RPUSH", "l", "x", "y"],
+        &["SADD", "s", "m1", "m2"],
+        &["ZADD", "z", "1.5", "m", "-inf", "n"],
+    ] {
+        exec(&h, DB, "carts", cmd).await;
+    }
+    // The names are taken, the five relations' too.
+    for st in [
+        format!("CREATE TABLE {DB}.carts (id INT PRIMARY KEY)"),
+        format!("CREATE TABLE {DB}.carts__hash (id INT PRIMARY KEY)"),
+        format!("CREATE TABLE {DB}.carts__zset (id INT PRIMARY KEY)"),
+        format!("CREATE VIEW {DB}.carts AS SELECT 1 AS x"),
+        format!("RENAME TABLE {DB}.orders TO {DB}.carts__set"),
+    ] {
+        let r = c.query_drop(&st).await;
+        assert_eq!(code_of(&r), Some(1050), "{st}: {r:?}");
+    }
+    for st in [
+        format!("DROP TABLE {DB}.carts"),
+        format!("ALTER TABLE {DB}.carts ADD COLUMN x INT"),
+        format!("TRUNCATE TABLE {DB}.carts__hash"),
+    ] {
+        let r = c.query_drop(&st).await;
+        assert!(matches!(code_of(&r), Some(1347 | 39729)), "{st}: {r:?}");
+    }
+    // A namespace can't take a relation's name.
+    let (st, v) = kv(
+        &h,
+        1,
+        DB,
+        "orders",
+        "put",
+        &json!({"key": "a", "text": "x"}),
+    )
+    .await;
+    assert!(st >= 400 && v.to_string().contains("1050"), "{st} {v}");
+    // The SQL relations answer what Exec answers, on both SQL ports.
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        let mut s = sql_conn_as(&var(port), &user(), &password()).await;
+        let keys: Vec<(Vec<u8>, String)> = s
+            .query(format!("SELECT k, type FROM {DB}.carts ORDER BY k"))
+            .await
+            .unwrap();
+        let types: Vec<(String, String)> = keys
+            .iter()
+            .map(|(k, t)| (String::from_utf8_lossy(k).into_owned(), t.clone()))
+            .collect();
+        let mut want = Vec::new();
+        for k in ["a", "h", "l", "s", "z"] {
+            let t = exec(&h, DB, "carts", &["TYPE", k]).await;
+            want.push((k.to_owned(), t.as_str().unwrap_or_default().to_owned()));
+        }
+        assert_eq!(types, want, "{port}");
+        let hv: Vec<(Vec<u8>, Vec<u8>)> = s
+            .query(format!(
+                "SELECT field, value FROM {DB}.carts__hash WHERE k = 'h' ORDER BY field"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            hv,
+            vec![
+                (b"f".to_vec(), b"v".to_vec()),
+                (b"g".to_vec(), b"w".to_vec())
+            ],
+            "{port}"
+        );
+        let l: Vec<Vec<u8>> = s
+            .query(format!(
+                "SELECT item FROM {DB}.carts__list WHERE k = 'l' ORDER BY idx"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(l, vec![b"x".to_vec(), b"y".to_vec()], "{port}");
+        let m: Vec<Vec<u8>> = s
+            .query(format!(
+                "SELECT member FROM {DB}.carts__set WHERE k = 's' ORDER BY member"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(m, vec![b"m1".to_vec(), b"m2".to_vec()], "{port}");
+        let z: Vec<(Vec<u8>, Option<f64>, i64)> = s
+            .query(format!(
+                "SELECT member, score, score_class FROM {DB}.carts__zset WHERE k = 'z' ORDER BY member"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            z,
+            vec![(b"m".to_vec(), Some(1.5), 0), (b"n".to_vec(), None, -1)],
+            "{port}"
+        );
+    }
+    // A grant on the namespace's name.
+    let ro = "kvc_reader";
+    let _ = c
+        .query_drop(format!("DROP USER IF EXISTS '{ro}'@'%'"))
+        .await;
+    c.query_drop(format!(
+        "CREATE USER '{ro}'@'%' IDENTIFIED BY 'Kvc-read-pw-1'"
+    ))
+    .await
+    .unwrap();
+    let who = login_of(ro);
+    let (st, v) = call_as(
+        &h,
+        1,
+        (&who, "Kvc-read-pw-1"),
+        &format!("/v1/databases/{DB}/namespaces/carts:get"),
+        &json!({"key": "a"}),
+    )
+    .await;
+    assert!(st >= 400 && v.to_string().contains("1142"), "{st} {v}");
+    c.query_drop(format!("GRANT SELECT ON {DB}.carts TO '{ro}'@'%'"))
+        .await
+        .unwrap();
+    let (st, g) = call_as(
+        &h,
+        1,
+        (&who, "Kvc-read-pw-1"),
+        &format!("/v1/databases/{DB}/namespaces/carts:get"),
+        &json!({"key": "a"}),
+    )
+    .await;
+    assert_eq!((st, &g["found"]), (200, &json!(true)), "{g}");
+    let mut s = sql_conn_as(&var("SPRIG_LIVE_GW1_MYSQL"), &who, "Kvc-read-pw-1").await;
+    let n: Option<i64> = s
+        .query_first(format!("SELECT COUNT(*) FROM {DB}.carts"))
+        .await
+        .unwrap();
+    assert_eq!(n, Some(5));
+    drop(s);
+    let _ = c
+        .query_drop(format!("DROP USER IF EXISTS '{ro}'@'%'"))
+        .await;
+    // DROP DATABASE takes the namespace: the names are free again and a
+    // database made again has no keys.
+    c.query_drop(format!("DROP DATABASE {DB}")).await.unwrap();
+    c.query_drop(format!("CREATE DATABASE {DB}")).await.unwrap();
+    let (_, s) = kv(&h, 1, DB, "carts", "scan", &json!({"prefix": ""})).await;
+    assert_eq!(s["entries"].as_array().map_or(0, Vec::len), 0, "{s}");
+    c.query_drop(format!(
+        "CREATE TABLE {DB}.carts__hash (id INT PRIMARY KEY)"
+    ))
+    .await
+    .unwrap();
+    c.query_drop(format!("CREATE TABLE {DB}.carts (id INT PRIMARY KEY)"))
+        .await
+        .unwrap();
+    let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
+}
+
+/// The keys of a `KEYS`/`SCAN`/`SMEMBERS`... reply as text (REST's JSON).
+fn reply_keys(v: &Value) -> std::collections::BTreeSet<String> {
+    let list = v
+        .as_array()
+        .map(|a| {
+            // SCAN: [cursor, [keys]].
+            if a.len() == 2 && a[1].is_array() {
+                a[1].as_array().unwrap().clone()
+            } else {
+                a.clone()
+            }
+        })
+        .or_else(|| v.get("set").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn set_of(v: &[&str]) -> std::collections::BTreeSet<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_HTTP, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn kv_row_level_security() {
+    const DB: &str = "kvr_one";
+    const PW: &str = "Kvr-suite-pw-1";
+    let mut c = sql_conn().await;
+    let _ = c.query_drop(format!("DROP DATABASE IF EXISTS {DB}")).await;
+    c.query_drop(format!("CREATE DATABASE {DB}")).await.unwrap();
+    let h = http();
+    // The owner's keys: alice's, bob's.
+    for (k, t) in [
+        ("kvr_alice:s1", "v"),
+        ("kvr_alice:s2", "v"),
+        ("kvr_bob:s1", "v"),
+    ] {
+        let (st, v) = kv(&h, 1, DB, "keys", "put", &json!({"key": k, "text": t})).await;
+        assert_eq!(st, 200, "{v}");
+    }
+    for cmd in [
+        &["HSET", "kvr_alice:h", "f1", "a", "f2", "b"][..],
+        &["HSET", "kvr_bob:h", "f1", "a", "f2", "b"],
+        &["SADD", "kvr_bob:set", "m1", "m2"],
+        &["ZADD", "kvr_bob:z", "1", "m1"],
+        &["ZADD", "kvr_alice:z", "2", "m2"],
+    ] {
+        exec(&h, DB, "keys", cmd).await;
+    }
+    for u in ["kvr_alice", "kvr_bob"] {
+        let _ = c.query_drop(format!("DROP USER IF EXISTS '{u}'@'%'")).await;
+        c.query_drop(format!("CREATE USER '{u}'@'%' IDENTIFIED BY '{PW}'"))
+            .await
+            .unwrap();
+        c.query_drop(format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON {DB}.* TO '{u}'@'%'"
+        ))
+        .await
+        .unwrap();
+    }
+    // A policy on an element relation is refused; on the key table it
+    // binds the whole namespace.
+    let r = c
+        .query_drop(format!(
+            "CREATE POLICY kvr_bad ON {DB}.keys__hash USING (k = 'x')"
+        ))
+        .await;
+    assert_eq!(code_of(&r), Some(39364), "{r:?}");
+    for st in [
+        format!(
+            "CREATE POLICY kvr_own ON {DB}.keys USING (k LIKE CONCAT(SUBSTRING_INDEX(CURRENT_USER(), '@', 1), ':%'))"
+        ),
+        format!("ALTER TABLE {DB}.keys ENABLE ROW LEVEL SECURITY"),
+    ] {
+        c.query_drop(&st)
+            .await
+            .unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    let alice = login_of("kvr_alice");
+    let a = (alice.as_str(), PW);
+    let ak = |rpc: &str, body: Value| {
+        let h = h.clone();
+        let rpc = rpc.to_owned();
+        async move {
+            call_as(
+                &h,
+                1,
+                a,
+                &format!("/v1/databases/{DB}/namespaces/keys:{rpc}"),
+                &body,
+            )
+            .await
+        }
+    };
+    let ax = |cmd: &[&str]| ak("exec", json!({ "command": cmd }));
+    // Get, Scan, Delete, Put.
+    let (st, g) = ak("get", json!({"key": "kvr_bob:s1"})).await;
+    assert_eq!((st, &g["found"]), (200, &json!(false)), "hidden Get: {g}");
+    let (st, g) = ak("get", json!({"key": "kvr_alice:s1"})).await;
+    assert_eq!((st, &g["found"]), (200, &json!(true)), "own Get: {g}");
+    let (_, sc) = ak("scan", json!({"prefix": "kvr_", "limit": 2})).await;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut page = sc;
+    loop {
+        for e in page["entries"].as_array().unwrap() {
+            seen.insert(e["key"].as_str().unwrap().to_owned());
+        }
+        let t = page["next_page_token"].as_str().unwrap_or("").to_owned();
+        if t.is_empty() {
+            break;
+        }
+        page = ak(
+            "scan",
+            json!({"prefix": "kvr_", "limit": 2, "page_token": t}),
+        )
+        .await
+        .1;
+    }
+    assert_eq!(
+        seen,
+        set_of(&["kvr_alice:h", "kvr_alice:s1", "kvr_alice:s2", "kvr_alice:z"]),
+        "Scan"
+    );
+    let (st, d) = ak("delete", json!({"key": "kvr_bob:s1"})).await;
+    assert_eq!(
+        (st, &d["deleted"]),
+        (200, &json!(false)),
+        "hidden Delete: {d}"
+    );
+    for k in ["kvr_bob:s1", "kvr_bob:new"] {
+        let (st, v) = ak("put", json!({"key": k, "text": "x"})).await;
+        assert!(
+            st >= 400 && v.to_string().contains("39363"),
+            "Put {k}: {st} {v}"
+        );
+    }
+    let (st, v) = ak("put", json!({"key": "kvr_alice:new", "text": "x"})).await;
+    assert_eq!(st, 200, "own Put: {v}");
+    // Exec reads.
+    let r = |v: (u16, Value)| {
+        assert_eq!(v.0, 200, "{}", v.1);
+        v.1["reply"].clone()
+    };
+    assert_eq!(
+        r(ax(&["GET", "kvr_bob:s1"]).await),
+        Value::Null,
+        "GET hidden"
+    );
+    assert_eq!(r(ax(&["GET", "kvr_alice:s1"]).await), json!("v"), "GET own");
+    assert_eq!(
+        r(ax(&["EXISTS", "kvr_bob:s1", "kvr_bob:h"]).await),
+        json!(0)
+    );
+    assert_eq!(r(ax(&["HGET", "kvr_bob:h", "f1"]).await), Value::Null);
+    assert!(reply_keys(&r(ax(&["HGETALL", "kvr_bob:h"]).await)).is_empty());
+    assert!(reply_keys(&r(ax(&["SMEMBERS", "kvr_bob:set"]).await)).is_empty());
+    assert!(reply_keys(&r(ax(&["ZRANGE", "kvr_bob:z", "0", "-1"]).await)).is_empty());
+    assert_eq!(
+        reply_keys(&r(ax(&["ZRANGE", "kvr_alice:z", "0", "-1"]).await)),
+        set_of(&["m2"])
+    );
+    assert_eq!(
+        r(ax(&["MGET", "kvr_alice:s1", "kvr_bob:s1"]).await),
+        json!(["v", null])
+    );
+    assert_eq!(r(ax(&["TYPE", "kvr_bob:h"]).await), json!("none"));
+    assert!(reply_keys(&r(ax(&["SUNION", "kvr_bob:set"]).await)).is_empty());
+    let own = set_of(&[
+        "kvr_alice:h",
+        "kvr_alice:new",
+        "kvr_alice:s1",
+        "kvr_alice:s2",
+        "kvr_alice:z",
+    ]);
+    assert_eq!(reply_keys(&r(ax(&["KEYS", "kvr_*"]).await)), own, "KEYS");
+    assert_eq!(
+        reply_keys(&r(
+            ax(&["SCAN", "0", "MATCH", "kvr_*", "COUNT", "1000"]).await
+        )),
+        own,
+        "SCAN"
+    );
+    assert_eq!(r(ax(&["DBSIZE"]).await), json!(5), "DBSIZE");
+    // Exec writes.
+    assert_eq!(
+        r(ax(&["DEL", "kvr_bob:s1", "kvr_bob:h"]).await),
+        json!(0),
+        "DEL hidden"
+    );
+    for cmd in [
+        &["SET", "kvr_bob:new", "x"][..],
+        &["HSET", "kvr_bob:h", "f9", "z"],
+        &["APPEND", "kvr_bob:s1", "z"],
+        &["EXPIRE", "kvr_bob:s1", "100"],
+        &["RENAME", "kvr_bob:s1", "kvr_alice:stolen"],
+        &["COPY", "kvr_bob:s1", "kvr_alice:copy"],
+        &["SUNIONSTORE", "kvr_alice:u", "kvr_bob:set"],
+        &["MSET", "kvr_alice:m", "1", "kvr_bob:m", "2"],
+    ] {
+        let (st, v) = ax(cmd).await;
+        assert!(
+            st >= 400 && v.to_string().contains("39363"),
+            "{cmd:?}: {st} {v}"
+        );
+    }
+    for cmd in [
+        &[
+            "EVAL",
+            "return redis.call('GET', KEYS[1])",
+            "1",
+            "kvr_bob:s1",
+        ][..],
+        &["SORT", "kvr_bob:set", "BY", "nosort", "GET", "kvr_bob:s1"],
+        &["RANDOMKEY"],
+        &["FLUSHDB"],
+    ] {
+        let (st, v) = ax(cmd).await;
+        assert!(
+            st >= 400 && v.to_string().contains("39366"),
+            "{cmd:?}: {st} {v}"
+        );
+    }
+    assert_eq!(r(ax(&["SET", "kvr_alice:new2", "x"]).await), json!("OK"));
+    assert_eq!(r(ax(&["DEL", "kvr_alice:new2"]).await), json!(1));
+    // gRPC as alice.
+    let ch = Endpoint::from_shared(format!("http://{}", var("SPRIG_LIVE_GW1_HTTP")))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (st, g) = grpc_as(
+        ch.clone(),
+        a,
+        DB,
+        "keys",
+        "get",
+        &json!({"key": "kvr_bob:s1"}),
+    )
+    .await;
+    assert_eq!((st, &g["found"]), (200, &json!(false)), "gRPC Get: {g}");
+    let (_, sc) = grpc_as(
+        ch.clone(),
+        a,
+        DB,
+        "keys",
+        "scan",
+        &json!({"prefix": "kvr_bob"}),
+    )
+    .await;
+    assert_eq!(
+        sc["entries"].as_array().map_or(9, Vec::len),
+        0,
+        "gRPC Scan: {sc}"
+    );
+    let (st, v) = grpc_as(
+        ch.clone(),
+        a,
+        DB,
+        "keys",
+        "put",
+        &json!({"key": "kvr_bob:g", "text": "x"}),
+    )
+    .await;
+    assert!(
+        st != 200 && (v.to_string().contains("39363") || v.to_string().contains("row-level")),
+        "gRPC Put: {st} {v}"
+    );
+    let (st, hidden) = grpc_as(
+        ch.clone(),
+        a,
+        DB,
+        "keys",
+        "exec",
+        &json!({"command": ["GET", "kvr_bob:s1"]}),
+    )
+    .await;
+    assert_eq!(st, 200, "{hidden}");
+    let (_, none) = grpc_as(
+        ch.clone(),
+        a,
+        DB,
+        "keys",
+        "exec",
+        &json!({"command": ["GET", "kvr_none:x"]}),
+    )
+    .await;
+    let (_, mine) = grpc_as(
+        ch.clone(),
+        a,
+        DB,
+        "keys",
+        "exec",
+        &json!({"command": ["GET", "kvr_alice:s1"]}),
+    )
+    .await;
+    assert_eq!(hidden, none, "gRPC Exec GET hidden");
+    assert_ne!(mine, none, "gRPC Exec GET own");
+    // SQL as alice, both ports: the key relation and the element
+    // relations through the key policy.
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        let mut s = sql_conn_as(&var(port), &alice, PW).await;
+        let keys: Vec<Vec<u8>> = s
+            .query(format!("SELECT k FROM {DB}.keys ORDER BY k"))
+            .await
+            .unwrap();
+        let keys: std::collections::BTreeSet<String> = keys
+            .iter()
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        assert_eq!(keys, own, "{port}: keys");
+        let hk: Vec<Vec<u8>> = s
+            .query(format!("SELECT DISTINCT k FROM {DB}.keys__hash"))
+            .await
+            .unwrap();
+        assert_eq!(hk, vec![b"kvr_alice:h".to_vec()], "{port}: hash");
+        let sk: Vec<Vec<u8>> = s
+            .query(format!("SELECT k FROM {DB}.keys__set"))
+            .await
+            .unwrap();
+        assert!(sk.is_empty(), "{port}: set {sk:?}");
+        let zk: Vec<Vec<u8>> = s
+            .query(format!("SELECT k FROM {DB}.keys__zset"))
+            .await
+            .unwrap();
+        assert_eq!(zk, vec![b"kvr_alice:z".to_vec()], "{port}: zset");
+        let n: Option<i64> = s
+            .query_first(format!(
+                "SELECT COUNT(*) FROM {DB}.keys__hash AS e JOIN {DB}.keys AS k ON k.k = e.k"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(n, Some(2), "{port}: join");
+    }
+    // The owner (it manages the table) still sees every key.
+    let (_, g) = kv(&h, 1, DB, "keys", "get", &json!({"key": "kvr_bob:s1"})).await;
+    assert_eq!(g["found"], json!(true), "owner: {g}");
+    assert_eq!(
+        exec(&h, DB, "keys", &["HGETALL", "kvr_bob:h"])
+            .await
+            .as_object()
+            .map_or(4, serde_json::Map::len),
+        2
+    );
+    // A value policy (sets for everyone to read) reaches the element
+    // relations through the key row; writing them still needs kvr_own.
+    c.query_drop(format!(
+        "CREATE POLICY kvr_sets ON {DB}.keys FOR SELECT USING (type = 'set')"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        reply_keys(&r(ax(&["SMEMBERS", "kvr_bob:set"]).await)),
+        set_of(&["m1", "m2"]),
+        "SMEMBERS through the value policy"
+    );
+    let (st, v) = ax(&["SADD", "kvr_bob:set", "m3"]).await;
+    assert!(
+        st >= 400 && v.to_string().contains("39363"),
+        "SADD: {st} {v}"
+    );
+    let mut s = sql_conn_as(&var("SPRIG_LIVE_GW1_MYSQL"), &alice, PW).await;
+    let sm: Vec<Vec<u8>> = s
+        .query(format!("SELECT member FROM {DB}.keys__set ORDER BY member"))
+        .await
+        .unwrap();
+    assert_eq!(sm, vec![b"m1".to_vec(), b"m2".to_vec()], "set elements");
+    drop(s);
+    // The guarded keys are untouched.
+    assert_eq!(
+        exec(&h, DB, "keys", &["GET", "kvr_bob:s1"]).await,
+        json!("v")
+    );
+    assert_eq!(
+        exec(&h, DB, "keys", &["SMEMBERS", "kvr_bob:set"])
+            .await
+            .as_array()
+            .map_or(0, Vec::len),
+        2
+    );
+    assert_eq!(
+        exec(
+            &h,
+            DB,
+            "keys",
+            &["EXISTS", "kvr_bob:new", "kvr_bob:m", "kvr_alice:stolen"]
+        )
+        .await,
+        json!(0)
+    );
+    for u in ["kvr_alice", "kvr_bob"] {
+        let _ = c.query_drop(format!("DROP USER IF EXISTS '{u}'@'%'")).await;
+    }
+    let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
 }

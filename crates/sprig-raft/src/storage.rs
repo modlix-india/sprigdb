@@ -21,7 +21,7 @@ use raft::prelude::{ConfState, Entry, HardState, Snapshot, SnapshotMetadata};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 
 use crate::GroupId;
-use crate::logstore::LogStore;
+use crate::logstore::{LogStore, Skipped};
 
 /// Entries read back from the log store, and their bytes, in this process.
 static READ_BACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -34,6 +34,10 @@ pub(crate) fn read_backs() -> (u64, u64) {
         READ_BACK[1].load(Ordering::Relaxed),
     )
 }
+
+/// The most bytes of entries one read back from the log store asks for
+/// (SE1114). A ready of committed entries (at most 64 MiB) is one call.
+const READ_CALL_BYTES: u64 = 64 << 20;
 
 /// Where a group's written entries are read back from.
 #[derive(Clone)]
@@ -83,6 +87,20 @@ fn size_of(e: &Entry) -> u32 {
 impl GroupStorage {
     /// A log rebuilt from what the log store recovered.
     pub(crate) fn recovered(hs: HardState, snap: &Snapshot, entries: Vec<Entry>) -> Self {
+        Self::recovered_from(hs, snap, &Skipped::default(), entries)
+    }
+
+    /// A log rebuilt from what the log store recovered, with entries it left
+    /// on disk (`skipped`, just before `entries`): their terms and sizes are
+    /// kept, and they are read back from the log store on demand, as
+    /// written entries past the tail are ([`GroupStorage::read_from`] must
+    /// be called before anything reads them) (SE1113).
+    pub(crate) fn recovered_from(
+        hs: HardState,
+        snap: &Snapshot,
+        skipped: &Skipped,
+        entries: Vec<Entry>,
+    ) -> Self {
         let meta = snap.get_metadata().clone();
         let mut s = Self {
             hs,
@@ -91,6 +109,21 @@ impl GroupStorage {
             ..Self::default()
         };
         let index = s.snap.index;
+        if !skipped.sizes.is_empty() && skipped.first == index + 1 {
+            s.sizes.extend(skipped.sizes.iter().copied());
+            s.terms.extend(skipped.terms.iter().copied());
+            // Nothing held yet: `held_from()` is past the skipped entries.
+        } else if !skipped.sizes.is_empty() {
+            // Not where the log starts: never so from the log store; keep
+            // the log as raft-rs can use it (only what follows the snapshot
+            // point).
+            tracing::warn!(
+                first = skipped.first,
+                snapshot = index,
+                "raft: recovered entries left on disk don't follow the snapshot point; ignored"
+            );
+            return s;
+        }
         let kept: Vec<Entry> = entries.into_iter().filter(|e| e.index > index).collect();
         s.append(&kept);
         s
@@ -369,13 +402,17 @@ impl GroupStorage {
                 return Err(store_err(StorageError::Unavailable));
             };
             let to = high.min(held_from);
-            // Read no more than the size limit needs, at most 4 MiB a call.
+            // Read no more than the size limit needs, at most READ_CALL_BYTES
+            // a call: each call reads on a thread of its own, and raft-engine
+            // decompresses every block it touches again in each call, so
+            // small calls over large blocks multiplied what a replay
+            // allocated at a node's start (SE1114).
             let mut from = low;
             let mut budget = max_size.unwrap_or(u64::MAX);
             while from < to {
                 let mut end = from;
                 let mut bytes = 0u64;
-                while end < to && (end == from || (bytes < budget && bytes < 4 << 20)) {
+                while end < to && (end == from || (bytes < budget && bytes < READ_CALL_BYTES)) {
                     bytes += self.bytes_between(end - 1, end) + 64;
                     end += 1;
                 }

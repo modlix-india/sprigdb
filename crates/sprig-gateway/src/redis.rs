@@ -887,6 +887,23 @@ impl SqlSession {
         self.exec.holds_privilege_on(action, db, Some(name)) == Some(true)
     }
 
+    /// The session's row-level security predicate on relation `db`.`name`
+    /// (`SessionExec::row_policy_predicate`): the `KeyValue` API's guard on
+    /// a namespace stored on the engine (`http::kv::guard`).
+    pub(crate) async fn row_policy_predicate(
+        &mut self,
+        db: &str,
+        name: &str,
+        qual: &str,
+        using: &[sprig_sql::rls::Cmd],
+        check: Option<u8>,
+    ) -> Option<Result<Option<String>>> {
+        let id = self.session.id;
+        self.exec
+            .row_policy_predicate(id, db, name, qual, using, check)
+            .await
+    }
+
     /// Opens the principal's own executor session.
     pub(crate) fn open(
         sessions: &Arc<SessionTable>,
