@@ -311,6 +311,12 @@ impl MongoTextScore {
         one(&mut self.fold, &stemmed)
     }
 
+    /// The term of `w` as MongoDB's `$text` indexes it (lowercased,
+    /// stemmed, diacritics folded); `None` for a stop word.
+    pub fn word_term(&mut self, w: &str) -> Option<String> {
+        self.term(w)
+    }
+
     /// Adds the term scores of one string of a field weighted `weight`.
     pub fn add(&mut self, raw: &str, weight: f64, acc: &mut HashMap<String, f64>) {
         let mut seen: HashMap<String, (u32, f64)> = HashMap::new();

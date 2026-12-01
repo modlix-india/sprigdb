@@ -21,7 +21,7 @@ Errors with MySQL's or MariaDB's own numbers (for example 1062, duplicate key, o
 
 ### 2. Process logs
 
-Every `sprigdb` role (gateway, controller, worker, agent, operator) writes its log to standard output. Two keys in the `[telemetry]` section of `sprigdb.toml` control it:
+Every `sprigdb` role (gateway, controller, worker) writes its log to standard output. Two keys in the `[telemetry]` section of `sprigdb.toml` control it:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

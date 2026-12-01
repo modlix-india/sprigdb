@@ -34,7 +34,36 @@ SELECT id FROM articles WHERE MATCH(title, body) AGAINST ('+trail -road "grippy 
 - **Freshness.** `MATCH` sees every commit up to the statement's start, never the statement's own uncommitted changes, as InnoDB.
 - **Privileges and row-level security** apply as to any read of the table.
 
-Not on the storage engine yet: search indexes (`CREATE SEARCH INDEX`), `sprig_search()`, custom analyzers, facets and highlights, MongoDB's `$text`, `$search` and `$searchMeta` (39662 on an engine collection), Redis `FT.*` full-text queries (vector `KNN` search works: see [Query from Redis](#query-from-redis)), and the search API over REST and gRPC. The rest of this page describes those as they work for SprigDB's earlier MariaDB-based layout.
+### Search indexes on the storage engine
+
+`CREATE SEARCH INDEX` on an engine table makes one more index of the same kind as a `FULLTEXT` key, from the index's `TEXT` fields that are columns. It answers `MATCH ... AGAINST` over exactly those columns, `sprig_search()` and the search API over REST and gRPC (`Search.Query`). No separate copy is built: `search.copies`, search workers and `SPRIG_SEARCH_DIR` don't apply to engine tables.
+
+What differs from the rest of this page, which describes the earlier MariaDB-based layout:
+
+- **Words are InnoDB's:** runs of letters, digits and `_`, 3 to 84 characters, InnoDB's stop words, folded by the first column's collation, no stemming. Fields' `analyzer` and `query_analyzer`, custom analyzers and synonyms aren't applied.
+- **Scores are InnoDB's relevance** of the query's positive words over the index's columns: what `MATCH (cols) AGAINST ('words')` gives the row, not BM25. Boosts and `search.scoring` change nothing, filter clauses don't score, and a query with no words scores 1. A user bound by a row policy gets scores computed from the rows the user may see.
+- **Query strings** work in full: words, `"phrases"` (with `~n` word moves), `+` and `-`, `field:word`, fuzzy `word~1` and `word~2` (on the lowercased words of a field's text), `run*`, `^boost` (accepted, no effect on the score), groups and `AND`, `OR`, `NOT`. The `$search` operators work as below; `regex` fails with 39823. Filters and facets on `KEYWORD`, `NUMBER`, `DATE` and `BOOLEAN` fields read the rows.
+- **Freshness:** every search sees every commit up to its start, whatever `consistency` it asks for.
+- `SHOW SEARCH INDEXES` reports the `State` as `ready on this node`, `building on this node` or `failed on this node: ...`.
+- A search index with a `TEXT` field on a column that isn't a character column, or with columns of two character sets, is created, but its searches fail with 39821. `CREATE SEARCH INDEX` on a collection or a key-value namespace of an engine tenant is accepted, but its searches fail with 39823.
+- `search.like_acceleration` (`LIKE` narrowed by `SUBSTRING` fields) doesn't apply to engine tables.
+- `EXPLAIN` of `sprig_search()` shows the `SEARCH` row as before.
+
+MongoDB's `text` indexes and `$text`, Atlas-style search indexes with `$search` and `$searchMeta`, and Redis `FT.SEARCH` text queries also work on the storage engine: see [Query from MongoDB](#query-from-mongodb) and [Query from Redis](#query-from-redis).
+
+### How results are scored
+
+Each protocol scores the way the product it imitates does, so an application gets the answers and order it gets from that product:
+
+| Where | Score |
+|---|---|
+| SQL `MATCH ... AGAINST`, `sprig_search()`, the search API, MongoDB `$search` | InnoDB's relevance, as MySQL and MariaDB give it |
+| MongoDB `$text` (`{ $meta: "textScore" }`) | MongoDB's `textScore`, with MongoDB's word rules |
+| Redis `FT.SEARCH` text queries (`WITHSCORES`) | BM25 over the hashes the search reads |
+
+Drop-in answers matter more than one scoring model across every protocol, so SprigDB keeps one index kind per surface and doesn't add a second, BM25-scored index beside it.
+
+The rest of this page, from here to [Scoring](#scoring), describes search indexes as they work in SprigDB's earlier MariaDB-based layout. Where it says something different from the two sections above, the sections above apply on the storage engine.
 
 ## How search indexes are stored (MariaDB layout)
 
@@ -305,7 +334,7 @@ SELECT id FROM articles WHERE MATCH (title, body) AGAINST ('tutorial' WITH QUERY
 - A table with search indexes, none of which covers the `MATCH` columns, fails with 39821.
 - `MATCH ... AGAINST (?)` works in statements your driver prepares, and in statements prepared in SQL (`PREPARE ... FROM`, then `EXECUTE ... USING`) or run with `EXECUTE IMMEDIATE ... USING`. In a plain text statement, `AGAINST` needs a string literal (39823 otherwise).
 - As a condition, `MATCH` needs every match, up to `search.max_window` (10,000); more fails with 39827. Statements that ask only for the best rows are the exception; see [Top results](#top-results).
-- Scores are BM25 scores, so their values differ from MariaDB's relevance values. The order is usually similar.
+- In the MariaDB layout, scores are BM25 scores, so their values differ from MariaDB's relevance values. On the storage engine they are InnoDB's relevance values (see [How results are scored](#how-results-are-scored)).
 
 ### Top results
 
@@ -415,7 +444,9 @@ Fuzzy and prefix terms expand to at most `search.max_expansions` (50) of the mos
 
 ### Text indexes and `$text`
 
-A MongoDB `text` index is a search index of flavor `mongo_text`. One is allowed per collection, as in MongoDB:
+**On the storage engine:** `createIndexes` with `"text"` keys keeps the index with the collection (one per collection: its fields, `weights`, `$**`, `default_language`, `language_override`), `listIndexes` shows it as MongoDB does, and `dropIndexes` by name, key or `*` drops it. Each node keeps a full-text index of it that follows every write. Words are MongoDB's: lowercased, the language's stop words left out (MongoDB's own 174 for English), stemmed, diacritics folded, any length, so `run` finds `running` and two-letter words can be searched. `$text` works in `find`, `count` and an aggregation's first `$match`, alone or in a top-level `$and`, and waits until the index holds every committed write. `{ $meta: "textScore" }` is MongoDB's own score, computed from each document as described below; on a test corpus the documents and scores of 18 searches were equal to MongoDB 7.0's. Not on the storage engine yet: `$caseSensitive: true` and `$diacriticSensitive: true`, text keys compound with other keys, and a text index created inside a transaction (all 39662).
+
+In the earlier MariaDB layout, a MongoDB `text` index is a search index of flavor `mongo_text`. One is allowed per collection, as in MongoDB:
 
 ```js
 db.events.createIndex(
@@ -441,7 +472,9 @@ db.events.find(
 
 ### Search indexes, `$search` and `$searchMeta`
 
-Atlas-style search indexes use `createSearchIndexes` with `type: "search"` (the default):
+**On the storage engine:** `createSearchIndexes` with `type: "search"` keeps the definition with the collection; `$listSearchIndexes` shows it `READY`, `updateSearchIndex` and `dropSearchIndex` work. Its index takes the definition's string fields (every string with `mappings.dynamic: true`), with words lowercased and accents folded, and no stemming or stop words; a field's `analyzer` isn't applied. A first-stage `$search` takes the operators below; `searchScore` is InnoDB's relevance of the operator's words (see [How results are scored](#how-results-are-scored)), and documents come back best first. `$searchMeta` gives an exact `count.lowerBound` and `stringFacet` and `numberFacet` buckets over every match. Not on the storage engine yet: highlights, `searchAfter` and `searchBefore`, `sort`, `scoreDetails` and `returnStoredSource`.
+
+In the earlier MariaDB layout, Atlas-style search indexes use `createSearchIndexes` with `type: "search"` (the default):
 
 ```js
 db.runCommand({
@@ -541,7 +574,13 @@ For hybrid ranking with vector search, use `$rankFusion` or `$scoreFusion`; see 
 
 ## Query from Redis
 
-On the storage engine, Redis clients can do vector search over hashes: `FT.CREATE` with `VECTOR`, `TAG` and `NUMERIC` fields, and `FT.SEARCH` with `KNN` queries filtered by tags and numbers. Full-text terms and `FT.AGGREGATE` aren't available there yet. Searches are exact today, so their cost grows with the number of hashes in the index (about a third of a second for 5,000 vectors of 128 values on a test build); a query text may be at most 64 KiB, with at most 64 nested levels of parentheses and `-`. See [Search (`FT.*`)](../connect/redis.md#search-ft).
+On the storage engine, Redis clients can search hashes: `FT.CREATE` with `TEXT`, `VECTOR`, `TAG` and `NUMERIC` fields, and `FT.SEARCH` with full-text terms and `KNN` queries filtered by tags and numbers.
+
+- **Full-text terms:** words, `|`, `-`, `~`, `"phrases"` (matched word for word), `prefix*`, `%fuzzy%` and `@field:` scopes, beside `TAG` and `NUMERIC` filters. Words are lowercased, Redis's default English stop words are left out, and English words are stemmed. Every `TEXT` field is English with weight 1.
+- **Scores** are BM25 over the documents the search read (`WITHSCORES` prints them; see [How results are scored](#how-results-are-scored)). They are close to Redis's `BM25STD` but not equal to the last digit. Hits come best first, or in `SORTBY` order. On a test corpus the keys and totals of 17 queries were equal to Redis 8's.
+- **Not on the storage engine yet:** `NOSTEM`, `LANGUAGE` and `WEIGHT`, text terms together with `KNN`, and `FT.AGGREGATE`.
+
+Searches read every hash under the index's prefixes at one moment, so their cost grows with the number of hashes in the index (about a third of a second for 5,000 vectors of 128 values on a test build); so their cost grows with the number of hashes in the index (about a third of a second for 5,000 vectors of 128 values on a test build); a query text may be at most 64 KiB, with at most 64 nested levels of parentheses and `-`. See [Search (`FT.*`)](../connect/redis.md#search-ft).
 
 ## Query over REST and gRPC
 
@@ -576,7 +615,7 @@ gRPC clients call `sprig.v1.Search/Query` on the same port with the same fields.
 
 ## Scoring
 
-Scores are BM25 (k1 = 1.2, b = 0.75), multiplied by field and query boosts. Each copy holds all of an index's partitions, so by default (`search.scoring = global`) term statistics are summed over every partition and a document scores as it would in one unsharded index. `search.scoring = local` scores each partition with its own statistics, which is cheaper but lets the same document score differently in different partitions.
+On the storage engine, see [How results are scored](#how-results-are-scored). In the earlier MariaDB layout, scores are BM25 (k1 = 1.2, b = 0.75), multiplied by field and query boosts. Each copy holds all of an index's partitions, so by default (`search.scoring = global`) term statistics are summed over every partition and a document scores as it would in one unsharded index. `search.scoring = local` scores each partition with its own statistics, which is cheaper but lets the same document score differently in different partitions.
 
 MongoDB's `$text` is the exception: its `textScore` uses MongoDB's own formula, from each document alone (see [Text indexes and `$text`](#text-indexes-and-text)).
 
@@ -668,9 +707,9 @@ See [Metrics](../reference/metrics.md).
 | Code | Name | When |
 |---|---|---|
 | 39820 | `ER_SPRIG_SEARCH_INDEX_NOT_FOUND` | No such index |
-| 39821 | `ER_SPRIG_SEARCH_NO_INDEX_FOR_MATCH` | No search index on the table covers the `MATCH` columns |
+| 39821 | `ER_SPRIG_SEARCH_NO_INDEX_FOR_MATCH` | No search index on the table covers the `MATCH` columns; on the storage engine also a search on an index the engine can't follow (a `TEXT` field on a column that isn't a character column, or columns of two character sets) |
 | 39822 | `ER_SPRIG_SEARCH_QUERY_SYNTAX` | A malformed query, operator, definition or statement |
-| 39823 | `ER_SPRIG_SEARCH_UNSUPPORTED` | A feature that isn't offered (see below) |
+| 39823 | `ER_SPRIG_SEARCH_UNSUPPORTED` | A feature that isn't offered (see below); on the storage engine also `regex`, and searches on search indexes of engine collections and key-value namespaces |
 | 39824 | `ER_SPRIG_SEARCH_INDEX_NOT_READY` | The copy is still being built (retryable) |
 | 39825 | `ER_SPRIG_SEARCH_UNAVAILABLE` | No copy can answer (retryable) |
 | 39826 | `ER_SPRIG_SEARCH_WAIT_TIMEOUT` | The consistency wait timed out (retryable) |

@@ -69,6 +69,9 @@ pub(crate) struct GroupStorage {
     /// The newest snapshot of the state machine, for followers that need
     /// one.
     cached: Option<Snapshot>,
+    /// The last membership change applied here: no snapshot below it is
+    /// offered (SE1103).
+    conf_floor: u64,
     /// raft-rs asked for a snapshot that isn't there yet.
     wanted: Cell<bool>,
 }
@@ -174,12 +177,17 @@ impl GroupStorage {
             return;
         };
         let first = first.max(self.snap.index + 1);
+        // Where memory's entries start, taken before anything is dropped:
+        // `held_from` counts back from `last()`, which the truncation of
+        // `sizes` below moves. Taken after it, a replaced tail held in
+        // memory stayed there, and every older index read the entry after
+        // its own (SE1100).
+        let held_from = self.held_from();
         // Drop what the new entries replace.
         let keep = usize::try_from(first - self.snap.index - 1).unwrap_or(usize::MAX);
         self.sizes.truncate(keep.min(self.sizes.len()));
         let run = self.terms.partition_point(|(f, _)| *f < first);
         self.terms.truncate(run);
-        let held_from = self.held_from();
         if first >= held_from {
             let k = usize::try_from(first - held_from).unwrap_or(usize::MAX);
             for e in self.entries.drain(k.min(self.entries.len())..) {
@@ -200,6 +208,13 @@ impl GroupStorage {
             self.held_bytes += e.data.len();
             self.entries.push_back(e.clone());
         }
+        debug_assert!(
+            self.entries
+                .front()
+                .is_none_or(|e| e.index == self.held_from())
+                && self.entries.back().is_none_or(|e| e.index == self.last()),
+            "the entries held in memory are out of step with the log's indexes"
+        );
     }
 
     /// Drops every entry at or below `index` (the new snapshot point).
@@ -300,6 +315,12 @@ impl GroupStorage {
     /// Forgets the snapshot held to send (its file goes).
     pub(crate) fn clear_cached(&mut self) {
         self.cached = None;
+    }
+
+    /// A membership change at `index` was applied: snapshots below it are
+    /// no longer offered.
+    pub(crate) fn set_conf_floor(&mut self, index: u64) {
+        self.conf_floor = self.conf_floor.max(index);
     }
 
     /// Asks again for a snapshot (one couldn't be started now).
@@ -457,7 +478,15 @@ impl Storage for GroupStorage {
                 .chain(&cs.voters_outgoing)
                 .chain(&cs.learners_next)
                 .any(|v| *v == to);
-            if m.index >= request_index && m.index >= self.snap.index && has_to {
+            // Nor one taken before the membership the leader applies now:
+            // its configuration is an older one, and a replica removed and
+            // added back since would take it for its own (a learner then
+            // believing it votes) (SE1103).
+            if m.index >= request_index
+                && m.index >= self.snap.index
+                && m.index >= self.conf_floor
+                && has_to
+            {
                 return Ok(s.clone());
             }
         }

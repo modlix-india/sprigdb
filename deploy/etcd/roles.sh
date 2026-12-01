@@ -54,14 +54,9 @@ dc)
     grant sprig-worker read "$p"
     grant sprig-worker readwrite "${p}jobs/"
     grant sprig-worker readwrite "${p}workers/"
-    role sprig-agent
-    grant sprig-agent read "${p}clusters/"
-    grant sprig-agent read "${p}controllers/"
-    grant sprig-agent readwrite "${p}leases/writer/"
-    grant sprig-agent readwrite "${p}agents/"
     role sprig-controller
     grant sprig-controller readwrite "$p"
-    for u in sprig-gateway sprig-worker sprig-agent sprig-controller; do
+    for u in sprig-gateway sprig-worker sprig-controller; do
         user "$u"
         bind "$u" "$u"
     done

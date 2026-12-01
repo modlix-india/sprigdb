@@ -7,7 +7,7 @@ sidebar:
 
 # Monitoring
 
-Every SprigDB process (gateway, controller, worker, agent and operator) serves health checks and Prometheus metrics on its telemetry port, logs JSON lines to standard output, and can export traces over OTLP. SprigDB ships alert rules and Grafana dashboards built on those metrics. This page covers what to scrape, what to alert on and where to look when something is wrong.
+Every SprigDB process (gateway, controller and worker) serves health checks and Prometheus metrics on its telemetry port, logs JSON lines to standard output, and can export traces over OTLP. SprigDB ships alert rules and Grafana dashboards built on those metrics. This page covers what to scrape, what to alert on and where to look when something is wrong.
 
 ## The telemetry port
 
@@ -83,7 +83,7 @@ To keep the number of series bounded, a tenant gets its own `tenant` label value
 | Backend pools (MariaDB layout) | `sprig_backend_pool_connections`, `sprig_backend_pool_wait_seconds`, `sprig_backend_failures_total` | Pools exhausted, rising failures by `kind` |
 | Replication (MariaDB layout) | `sprig_backend_replica_lag_seconds`, `sprig_backend_node_up`, `sprig_backend_writer_changes_total` | Lag above 30 s, nodes down, unexpected writer changes |
 | Clusters (MariaDB layout) | `sprig_cluster_health_state`, `sprig_cluster_probe_failures_total`, `sprig_cluster_semi_sync_status` | A cluster with no writer (state 2), failing probes, semi-sync off |
-| Fencing | `sprig_gateway_fenced`, `sprig_gateway_fenced_writes_total`, `sprig_gateway_permit_remaining_seconds`, `sprig_agent_fenced` | A gateway or MariaDB node fenced outside a failover |
+| Fencing | `sprig_gateway_fenced`, `sprig_gateway_fenced_writes_total`, `sprig_gateway_permit_remaining_seconds` | A gateway fenced outside a failover |
 | Failover (MariaDB layout) | `sprig_controller_cluster_failovers_total`, `sprig_controller_failover_duration_seconds`, `sprig_controller_failover_loss_seconds` | Failovers, how long they took, the loss estimate |
 | Control plane | `sprig_controller_leader_changes_total`, `sprig_controller_loop_blocked`, `sprig_controller_jobs`, `sprig_meta_cache_staleness_seconds` | Leader churn, blocked loops, stuck jobs, metadata caches more than 2 s stale |
 | Data movement (MariaDB layout) | `sprig_mover_catchup_lag_seconds`, `sprig_mover_copy_rows_total`, `sprig_mover_apply_rows_total` | Moves that stop making progress |
@@ -106,7 +106,7 @@ scrape_configs:
         labels: {dc: fra1, role: controller}
 ```
 
-On Kubernetes, set `monitoring.serviceMonitor: true` in the Helm chart: its ServiceMonitor scrapes the gateways, controllers, workers and operators (not etcd); see [Deploy on Kubernetes](deploy-kubernetes.md#monitoring). In the Compose VM bundle, `docker compose --profile monitoring up -d prometheus` starts Prometheus on 127.0.0.1:9090 with the rules loaded; with three VMs, set `SPRIG_PROMETHEUS_CONFIG=prometheus.ha.yml` and `SPRIG_VM_HOSTS`, and run `./sprig-vm.sh monitoring-config` to write targets for every VM's gateway, controller, worker and agent. MariaDB itself has no exporter in the bundle; add `prom/mysqld-exporter` if you want server internals.
+On Kubernetes, set `monitoring.serviceMonitor: true` in the Helm chart: its ServiceMonitor scrapes the gateways, controllers and workers (not etcd); see [Deploy on Kubernetes](deploy-kubernetes.md#monitoring). In the Compose VM bundle, `docker compose --profile monitoring up -d prometheus` starts Prometheus on 127.0.0.1:9090 with the rules loaded; with three VMs, set `SPRIG_PROMETHEUS_CONFIG=prometheus.ha.yml` and `SPRIG_VM_HOSTS`, and run `./sprig-vm.sh monitoring-config` to write targets for every VM's gateway, controller, worker and agent. MariaDB itself has no exporter in the bundle; add `prom/mysqld-exporter` if you want server internals.
 
 Scrape etcd's own `/metrics` too: two of the alert rules read etcd's metrics.
 
@@ -165,10 +165,7 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | `SprigClockOffsetHigh` | ticket | A node's clock is more than half the allowed offset from the others' for 2 minutes |
 | `SprigNodeDeclaredDead` | ticket | An engine node was declared dead; its units are being copied to other nodes |
 
-`BackupMissed` reads `sprig_backup_last_success_timestamp_seconds{cluster, kind}`, the time of each cluster's newest successful backup. SprigDB exports it in two places:
-
-- **Compose VM bundle.** `sprig-vm.sh backup` records each completed backup in etcd, and every controller reads the records once a minute and exports the metric.
-- **Kubernetes.** The leading SprigDB operator reads mariadb-operator's backup Jobs once a minute and exports it, with `kind="full"`, for each SprigCluster with `spec.backup`.
+`BackupMissed` reads `sprig_backup_last_success_timestamp_seconds{cluster, kind}`, the time of each cluster's newest successful backup. In the Compose VM bundle, `sprig-vm.sh backup` records each completed backup in etcd, and every controller reads the records once a minute and exports the metric.
 
 With other backup tooling, export the metric yourself with a `cluster` label, or the alert stays silent. The storage engine's own tenant backups (`sprigctl tenant backup`) don't export this metric yet, so `BackupMissed` doesn't watch them.
 

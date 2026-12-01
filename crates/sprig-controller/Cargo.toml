@@ -72,16 +72,13 @@ sprig-txn.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-# The internal CA's certificates (also tests/live_node_rebuild.rs's test PKI).
+# The internal CA's certificates.
 rcgen.workspace = true
 
 [dev-dependencies]
 # The approval webhook tests: an HTTPS receiver in process.
 rustls.workspace = true
 tokio-rustls.workspace = true
-# The approvals multi-DC test calls the gateways' gRPC Recommendations.
-sprig-api.workspace = true
-tonic = { workspace = true, features = ["channel"] }
 # tests/live_split.rs builds a cluster access by hand.
 sprig-binlog.workspace = true
 tracing-subscriber.workspace = true

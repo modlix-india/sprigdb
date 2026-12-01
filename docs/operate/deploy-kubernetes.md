@@ -9,7 +9,7 @@ sidebar:
 
 The Helm chart in `charts/sprigdb/` installs one SprigDB data centre into one Kubernetes cluster. Install it once per data centre, each in its own Kubernetes cluster.
 
-The chart's default install is SprigDB's earlier MariaDB-based layout: etcd, the controllers, a gateway Deployment, workers, and the SprigDB operator, which creates MariaDB clusters through [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator). Storage-engine nodes are a separate part of the chart, off by default: see [Storage-engine nodes](#storage-engine-nodes). The rest of this page, from [Before you install](#before-you-install) on, describes the default install.
+Every install has etcd, the controllers, a gateway Deployment and workers. Tenants' data lives on the storage-engine nodes, a part of the chart that is off by default: turn it on with `node.enabled: true` (see [Storage-engine nodes](#storage-engine-nodes)). The chart no longer has a Kubernetes operator or MariaDB cluster pools. The rest of this page, from [Before you install](#before-you-install) on, describes the parts every install has.
 
 ## Storage-engine nodes
 
@@ -40,14 +40,13 @@ You need:
 |---|---|
 | Kubernetes 1.27 or later | the chart's `kubeVersion` |
 | Helm 3 | |
-| mariadb-operator (`k8s.mariadb.com/v1alpha1`) | runs the MariaDB servers the SprigDB operator asks for |
 | cert-manager | issues every role's certificate (with `tls.enabled`, the default) |
 | trust-manager | publishes the CA bundle every pod trusts, as a ConfigMap (with `tls.enabled`) |
 | A cert-manager `ClusterIssuer` for this DC | named in `tls.issuerRef` |
 | A `sprigdb` image in a registry the cluster can pull from | named in `image.repository` and `image.tag` |
-| A storage class for etcd and MariaDB volumes | |
+| A storage class for etcd's and the engine nodes' volumes | |
 
-The chart installs none of the operators above. Build the image with `deploy/compose-vm/build-image.sh <tag>` or `docker build -f deploy/compose-vm/Dockerfile`, push it, and set `image.repository` and `image.tag` to it.
+The chart installs neither cert-manager nor trust-manager. Build the image with `deploy/compose-vm/build-image.sh <tag>` or `docker build -f deploy/compose-vm/Dockerfile`, push it, and set `image.repository` and `image.tag` to it.
 
 ## What the chart installs
 
@@ -63,20 +62,16 @@ The chart installs none of the operators above. Build the image with `deploy/com
 | Service | `sprigdb-gateway-health` | The gateways' telemetry port, 9180 |
 | Deployment | `sprigdb-worker` | Background jobs |
 | Headless Service | `sprigdb-worker-telemetry` | The workers' telemetry port, 9180 |
-| Deployment, ServiceAccount, Role and RoleBinding | `sprigdb-operator` | The only role with Kubernetes permissions, limited to the release's namespace; replicas elect a leader through a `Lease`. It may list `batch` Jobs, to read mariadb-operator's backup Jobs |
-| Headless Service | `sprigdb-operator-telemetry` | The operators' telemetry port, 9180 |
-| ConfigMaps | `sprigdb-controller`, `-gateway`, `-worker`, `-agent` | Each role's `sprigdb.toml` |
+| ConfigMaps | `sprigdb-controller`, `-gateway`, `-worker` | Each role's `sprigdb.toml` |
 | Secret | `sprigdb-admin-token` | The Admin API's bearer token, generated once and kept across upgrades and uninstalls |
 | Secret | `sprigdb-gateway-backends` | The secret every gateway derives tenant users' MariaDB passwords from; generated once and kept |
 | cert-manager Certificates | `sprigdb-<role>-tls` | One per role (below) |
 | Job | `sprigdb-settings-<revision>` | After every install and upgrade: registers the DC with its tags and applies `settings` |
-| CustomResourceDefinitions | `sprigclusters.sprigdb.io`, `sprigclusterpools.sprigdb.io` | In `crds/` |
-| SprigClusterPool | one per entry in `pools` | |
-| PodDisruptionBudgets | etcd, controller, gateway, operator | `maxUnavailable: 1` each |
+| PodDisruptionBudgets | etcd, controller, gateway | `maxUnavailable: 1` each |
 | NetworkPolicies | `sprigdb-etcd-dc`, `sprigdb-controller` | With `networkPolicy.enabled`. With `monitoring.serviceMonitor` too, the controllers' port 9180 is open to any source, so Prometheus can scrape it wherever it runs |
 | ServiceMonitor | `sprigdb` | With `monitoring.serviceMonitor` |
 
-Every SprigDB pod runs as a non-root user (65532) with a read-only root file system, no privilege escalation, all capabilities dropped and the `RuntimeDefault` seccomp profile. Only the operator mounts a service-account token. Readiness probes use `/readyz` and liveness probes `/healthz` on port 9180.
+Every SprigDB pod runs as a non-root user (65532) with a read-only root file system, no privilege escalation, all capabilities dropped and the `RuntimeDefault` seccomp profile. No pod mounts a service-account token. Readiness probes use `/readyz` and liveness probes `/healthz` on port 9180.
 
 ## Values
 
@@ -114,23 +109,16 @@ Every SprigDB pod runs as a non-root user (65532) with a read-only root file sys
 | `gateway.clientTls.clientCa.key` | string | `ca.crt` | The file in that Secret or ConfigMap |
 | `gateway.clientTls.clientCa.mountPath` | string | `/etc/sprigdb/client-ca` | Where it is mounted in the gateways |
 | `worker.replicas` | int | `2` | |
-| `operator.replicas` | int | `2` | |
-| `operator.agentSidecar` | bool | `true` | Adds a fence-only SprigDB agent to every MariaDB pod |
-| `operator.readyTimeoutSeconds` | int | `1800` | How long a new MariaDB cluster may take to become Ready before its `SprigCluster` is `Failed` (at least 60) |
-| `operator.controllerAdmin` | string | `""` | The controller's Admin API; empty means `https://sprigdb-controller.<namespace>.svc:7480` (`http://` with `controller.adminApi.allowPlain`) |
-| `nodeServices.type` | string | `LoadBalancer` | One Service per MariaDB pod, so other DCs can reach every node |
-| `nodeServices.nodePortHost` | string | `""` | With `NodePort`: the host every node port is reached at, for single-host clusters such as kind |
 | `tls.enabled` | bool | `true` | `false` is for development only: no Certificates, etcd and the roles without TLS. It also needs `controller.adminApi.allowPlain: true` |
 | `tls.issuerRef` | object | `{kind: ClusterIssuer, name: sprig-fra1-ca}` | The issuer of every certificate |
 | `tls.bundleConfigMap` | string | `sprigdb-ca-bundle` | The trust-manager bundle with every DC's CA, mounted as `ca.crt` |
 | `image.repository`, `image.tag` | string | placeholders | Your `sprigdb` image |
 | `image.pullPolicy` | string | `IfNotPresent` | |
 | `settings.global`, `settings.dc` | map | `{}` | Settings the Job sets at global scope and at this DC's scope, as `key: value` |
-| `pools` | list | one pool, `default` | MariaDB cluster pools (below) |
 | `monitoring.serviceMonitor` | bool | `false` | Create a Prometheus Operator `ServiceMonitor` |
 | `networkPolicy.enabled` | bool | `true` | Only SprigDB pods may reach etcd, and the controller's Admin and telemetry ports |
 
-`values.schema.json` checks the values on install: a wrong type, an etcd size other than 1, 3 or 5, or a pool without its required fields is refused before anything is created.
+`values.schema.json` checks the values on install: a wrong type or an etcd size other than 1, 3 or 5 is refused before anything is created.
 
 ## What has been tested on a cluster
 
@@ -142,12 +130,12 @@ The chart's smoke test, `deploy/kind/smoke.sh`, installs it on a local kind clus
 - the gateway Service publishing all ten listener ports, with Bolt, Kafka and AMQP clients connecting;
 - required client certificates: a valid certificate is accepted, a missing or foreign one refused;
 - a hand-set `listener.<name>.client_cert` value surviving `helm upgrade`;
-- `/metrics` on all four telemetry Services;
+- `/metrics` on the controllers', gateways' and workers' telemetry Services;
 - an upgrade from the earlier chart, whose controllers were a Deployment, with the data kept.
 
-Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `mtls`, `metrics`, `backup`, `upgrade`), and `SMOKE_KEEP=1` keeps the cluster afterwards.
+Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `mtls`, `metrics`, `upgrade`), and `SMOKE_KEEP=1` keeps the cluster afterwards.
 
-Not covered by that test: cert-manager and mariadb-operator themselves (the test uses stand-ins, so no real backup runs), and MongoDB clients.
+Not covered by that test: cert-manager itself (the test uses stand-ins), the storage-engine nodes, and MongoDB clients.
 
 ## Install
 
@@ -170,8 +158,8 @@ image:
 tls:
   issuerRef: {kind: ClusterIssuer, name: sprig-fra1-ca}
   bundleConfigMap: sprigdb-ca-bundle
-pools:
-  - {name: default, topology: replication, nodes: 3, storage: 500Gi, minClusters: 2, maxClusters: 20}
+node:
+  enabled: true
 settings:
   dc:
     listener.mongo.enabled: true
@@ -180,15 +168,13 @@ settings:
 ```sh
 helm install sprigdb charts/sprigdb -n sprigdb --create-namespace -f values-fra1.yaml
 kubectl -n sprigdb get pods
-kubectl -n sprigdb get sprigclusterpools,sprigclusters
 ```
 
 What happens next:
 
 1. etcd starts; the controllers connect, the first DC's controllers bootstrap the deployment, and one controller becomes the DC leader.
 2. The settings Job waits for the controller, registers the DC with `dc.tags`, and applies `settings.global`, the optional listeners, the client certificate, the client-certificate modes and CA (only when `gateway.clientTls.clientCa` is set), and then `settings.dc` (all recorded with reason `helm`). It runs again after every upgrade.
-3. The operator creates `minClusters` SprigClusters in each pool and turns each into a mariadb-operator `MariaDB`.
-4. When a MariaDB is Ready, the operator creates the system accounts `sprig_ctl` and `sprig_repl` over TLS, stores their passwords in the Secret `sprigdb-cluster-credentials` (mounted on controllers, workers and gateways at `/etc/sprigdb/creds`), and registers the cluster with the controller. The controller's probes start, and the SprigCluster becomes `Active`.
+3. The engine nodes start, find each other through `sprigdb-node-pods`, and register with the controller.
 
 Then reach the Admin API with `sprigctl`:
 
@@ -196,7 +182,7 @@ Then reach the Admin API with `sprigctl`:
 kubectl -n sprigdb port-forward svc/sprigdb-controller 7480:7480 &
 kubectl -n sprigdb get secret sprigdb-admin-token -o jsonpath='{.data.token}' | base64 -d > admin.token
 kubectl -n sprigdb get configmap sprigdb-ca-bundle -o jsonpath='{.data.ca\.crt}' > ca.crt
-sprigctl --endpoint https://sprigdb-controller.sprigdb.svc:7480 --ca-file ca.crt --token-file admin.token cluster list
+sprigctl --endpoint https://sprigdb-controller.sprigdb.svc:7480 --ca-file ca.crt --token-file admin.token node list
 ```
 
 With `tls.enabled` (the default), the Admin API is HTTPS, and every client in the chart checks it against the CA bundle. Its certificate names the in-cluster Service, so map `sprigdb-controller.sprigdb.svc` to `127.0.0.1` in `/etc/hosts` while you use the port forward, or set `controller.adminApi.tlsSecret` to a certificate that also names `localhost`. The API is protected by the bearer token and the network policy; reach it only through a port forward. Create named operators next, as in [Deploy with Docker Compose](deploy-compose.md#first-operator-and-tenants): the bootstrap token stops working once the first operator logs in.
@@ -212,10 +198,10 @@ Each role gets a certificate from `tls.issuerRef`, with DNS names `sprigdb-<role
 | Certificate | Lifetime |
 |---|---|
 | `sprigdb-gateway-tls` | 24 hours, renewed 8 hours before expiry |
-| `sprigdb-controller-tls`, `-worker-tls`, `-operator-tls` | 720 hours |
+| `sprigdb-controller-tls`, `-worker-tls` | 720 hours |
 | `sprigdb-etcd-dc-tls`, `sprigdb-etcd-global-tls` | 2160 hours |
 
-Gateways re-read their certificate files when cert-manager renews them, with no restart. MariaDB servers get server and client certificates from the same issuer through mariadb-operator, and require TLS.
+Gateways re-read their certificate files when cert-manager renews them, with no restart.
 
 The client listeners take their certificate from the `tls.bundles.default.*` settings. To serve clients a certificate for your public name, put it in a `kubernetes.io/tls` Secret (the chain with the leaf first in `tls.crt`, and `tls.key`) and name it in `gateway.clientTls.secretName`. The chart mounts it in every gateway, and the settings Job points `tls.bundles.default.cert_path` and `key_path` at it. Gateways re-read it when it changes, with no restart.
 
@@ -264,84 +250,10 @@ gateway:
 
 Kafka clients also connect to each gateway directly, at the address Kafka's metadata gives them: each gateway's registered address, unless `[gateway] kafka_advertise_host` is set. Clients outside the Kubernetes cluster need those addresses to be routable.
 
-## MariaDB clusters: SprigCluster and SprigClusterPool
-
-The operator watches two custom resources in `sprigdb.io/v1alpha1`, polling every 5 seconds.
-
-A **SprigCluster** (short name `sc`) is one MariaDB cluster:
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `spec.topology` | `galera`, `replication` or `single` | required | `replication` is a primary with replicas, semi-synchronous `AFTER_SYNC`, GTID strict mode and `sync_binlog = 1` |
-| `spec.nodes` | int, 1 to 9 | `1` | MariaDB pods |
-| `spec.mariadb.image` | string | required | Pools default to `mariadb:12.3` |
-| `spec.storage.size` | quantity | required | Volume per node |
-| `spec.storage.storageClassName` | string | | |
-| `spec.resources` | object | | Kubernetes resource requests and limits for the MariaDB container |
-| `spec.zones` | list | | Zones to spread the nodes across |
-| `spec.failoverDriver` | `sprig` or `operator` | `sprig` | Who chooses the replica to promote (below) |
-| `spec.backup.schedule` | string | | With `backup`: a mariadb-operator `PhysicalBackup` on this schedule |
-| `spec.backup.target` | `s3://...` | | Where backups go |
-| `spec.backup.endpoint`, `credentialsSecret`, `maxRetention` | string | | The object store's endpoint, its credentials Secret, and how long backups are kept |
-
-Its status shows `phase`, `clusterId` (the SprigDB cluster id, such as `fra1-c3`), the nodes and their advertised addresses, the last failover, and nodes waiting for a rebuild:
-
-| Phase | Meaning |
-|---|---|
-| `Pending` | Accepted, nothing created yet |
-| `Provisioning` | The MariaDB isn't Ready, or a node Service has no address yet |
-| `Bootstrapping` | Creating the system accounts |
-| `Probing` | Registered; the controller is probing it |
-| `Active` | In service |
-| `Failed` | Not Ready within `operator.readyTimeoutSeconds`; a change to the spec starts a new attempt |
-
-Every phase change is a Kubernetes Event on the SprigCluster, and a refused request (for example mariadb-operator's webhook rejecting the MariaDB) leaves its reason in `status.message` with a `ReconcileError` Event:
-
-```sh
-kubectl -n sprigdb get sc
-kubectl -n sprigdb describe sc default-1
-```
-
-A **SprigClusterPool** (short name `scp`) holds a template and the bounds `minClusters` and `maxClusters`. The operator keeps at least `minClusters` SprigClusters in each pool, named after the pool, and never more than `maxClusters`. The chart makes one pool per entry in `pools`:
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `name` | string | required | Pool name |
-| `topology` | `galera`, `replication` or `single` | required | |
-| `nodes` | int, 1 to 9 | required | Nodes per cluster |
-| `storage` | quantity | required | Volume per node |
-| `storageClassName` | string | | |
-| `minClusters` | int | `0` | Clusters created at install |
-| `maxClusters` | int | required | Upper bound |
-| `image` | string | `mariadb:12.3` | MariaDB image |
-| `failoverDriver` | `sprig` or `operator` | `operator` | |
-
-Each MariaDB starts with SprigDB's baseline server settings: a row-based binlog with full images and metadata kept for seven days, `sync_binlog = 1`, `innodb_flush_log_at_trx_commit = 1`, GTID strict mode, a buffer pool of 60% of the memory in `spec.resources`, a redo log of a quarter of the buffer pool (at least 1 GB), and `max_allowed_packet` 1 MB above the gateway's limit. These are set at creation only; later changes go through `SET GLOBAL`, so editing them never rolls the pods.
-
-## Failover on Kubernetes
-
-With `failoverDriver: sprig` (the default for a SprigCluster) mariadb-operator's automatic failover is off, and the SprigDB operator decides. Every second it checks each registered primary-with-replicas cluster. When the primary doesn't answer and its pod isn't Ready for `failover.cluster_detect_seconds` (5 seconds), it lets every replica apply what it has received, picks the replica whose received position contains every other's (so it holds every acknowledged commit), and asks mariadb-operator to switch over to it. If no replica qualifies, it stops and reports instead of losing data. It also repairs replicas a failover left stopped with GTID errors, or marks them for rebuild (`status.rebuild` and a `NodeNeedsRebuild` Event).
-
-With `failoverDriver: operator`, mariadb-operator's own failover promotes a replica. That promotion doesn't guarantee zero loss under semi-synchronous replication, so use it only where you accept that.
-
-With `operator.agentSidecar` on, each MariaDB pod runs a fence-only SprigDB agent that keeps a node `read_only` unless it holds the cluster's writer lease and its DC permit is valid. See [Failover](failover.md).
-
 ## Scaling
 
 - **Gateways** scale with the HorizontalPodAutoscaler between `minReplicas` and `maxReplicas` on CPU. Gateways are stateless; any number can run.
-- **Controllers, workers and the operator**: change `controller.replicas`, `worker.replicas` or `operator.replicas` and run `helm upgrade`. Only one controller leads the DC; more replicas make takeover faster, not work faster.
-- **Nodes in a cluster**: change `spec.nodes` on the SprigCluster. The operator patches the MariaDB, adds or removes the per-pod Services, and updates the cluster record so the gateways follow.
-- **More clusters**: raise a pool's `minClusters`, or create a SprigCluster yourself. Placement starts using a cluster once it is `Active`.
-- **Fewer clusters**: drain the cluster so its tenants move off, retire its record, then delete the SprigCluster:
-
-```sh
-sprigctl cluster drain fra1-c3 --yes
-sprigctl cluster show fra1-c3          # wait until no shards are left
-sprigctl cluster retire fra1-c3 --yes
-kubectl -n sprigdb delete sc default-2
-```
-
-Owner references delete the MariaDB, its backups and its Services. The volume claims and mariadb-operator's generated password Secrets stay; delete them when you no longer need the data. See [Clusters](clusters.md).
+- **Controllers and workers**: change `controller.replicas` or `worker.replicas` and run `helm upgrade`. Only one controller leads the DC; more replicas make takeover faster, not work faster.
 
 ## Upgrades
 
@@ -352,7 +264,6 @@ helm upgrade sprigdb charts/sprigdb -n sprigdb -f values-fra1.yaml --set image.t
 - Deployments and StatefulSets roll one pod at a time within the PodDisruptionBudgets. A gateway being replaced turns `/readyz` off, keeps serving for `gateway.drain_lb_delay_seconds` (10 seconds) so the Service stops sending it connections, closes its listeners, and gives open sessions up to `gateway.drain_timeout_seconds` (30 seconds); its pod's grace period is 90 seconds.
 - The settings Job runs again after each upgrade and re-applies `settings`.
 - The admin token and the gateways' backend secret are kept (`helm.sh/resource-policy: keep`), so upgrades and reinstalls don't change them.
-- Helm doesn't update CRDs in `crds/` on upgrade. When a release changes them, apply them first: `kubectl apply -f charts/sprigdb/crds/`.
 - From a chart version whose controllers were a Deployment, `helm upgrade` replaces the `sprigdb-controller` Deployment with a StatefulSet of the same name; see [Upgrades](upgrades.md#kubernetes).
 
 See [Upgrades](upgrades.md) for the order of roles and catalog migrations.
@@ -366,17 +277,10 @@ Every pod serves `/metrics` on 9180. With `monitoring.serviceMonitor: true` the 
 | Gateways | `sprigdb-gateway-health` |
 | Controllers | `sprigdb-controller-pods` |
 | Workers | `sprigdb-worker-telemetry` |
-| Operators | `sprigdb-operator-telemetry` |
 
 etcd isn't among them; scrape its metrics separately, since two alert rules read them.
 
-The leading operator lists mariadb-operator's backup Jobs every minute and exports `sprig_backup_last_success_timestamp_seconds{cluster, kind="full"}`: the completion time of each cluster's newest successful backup, under its SprigDB cluster id. The `BackupMissed` alert reads it, so it fires for a SprigCluster with `spec.backup` whose backups stop. The value never moves back, and after an operator restart it starts from the Jobs still listed. A cluster without `spec.backup` has no series.
-
 Load the alert rules in `deploy/alerts/` and the dashboards in `deploy/dashboards/`; see [Monitoring](monitoring.md).
-
-## Not supported yet
-
-- Growing a pool past `minClusters` on its own: raise `minClusters`, or create a SprigCluster.
 
 ## Related
 

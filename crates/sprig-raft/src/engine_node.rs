@@ -267,6 +267,8 @@ impl EngineNode {
         // driver there.
         config.snapshot_off_driver &= !inline;
         config.restore_off_driver &= !inline;
+        // The simulator applies on its driver, deterministically (SE1090).
+        config.apply_off_driver &= !inline;
         // A unit's log is trimmed at open to what the store holds, never
         // past an observer's floor (the change log, the archive).
         if config.recovery_cap.is_none() {

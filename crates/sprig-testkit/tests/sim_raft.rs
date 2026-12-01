@@ -23,6 +23,7 @@ fn add(t: &mut RunStats, s: &RunStats) {
     t.lease_reads += s.lease_reads;
     t.leaders += s.leaders;
     t.membership_changes += s.membership_changes;
+    t.stale_snapshots_refused += s.stale_snapshots_refused;
 }
 
 fn suite(name: &str, cfg: RaftSimConfig) {
@@ -106,4 +107,56 @@ fn raft_gates_catch_an_unsafe_lease() {
     }
     eprintln!("unsafe lease: {} failing seed(s): {failed:?}", failed.len());
     assert!(!failed.is_empty(), "no seed caught an unsafe lease");
+}
+
+/// Snapshots from before a replica's removal reach it after it was added
+/// back (SE1104): every message is delivered a second time 8 s after it
+/// was sent (an echo), so old snapshots arrive at replicas created again
+/// since. These seeds' plans (each seed's own plus the echo) each delivered
+/// at least one: the replicas refuse them, and the gates hold. The same
+/// fault, on seed 61, is a stored `raft_gates` regression case.
+#[test]
+fn raft_gates_refuse_snapshots_from_before_a_removal() {
+    use sprig_testkit::faults::Node;
+    use sprig_testkit::sim::{FaultKind, PlannedFault, SimRng};
+    let cfg = RaftSimConfig::default();
+    let nodes: Vec<Node> = (1..=cfg.nodes)
+        .map(|i| Node::from(format!("n{i}").as_str()))
+        .collect();
+    let sim = Sim::new("raft_stale_snapshots").check_determinism(false);
+    let mut refused = Vec::new();
+    for seed in [9u64, 61, 64, 70, 142, 179, 182] {
+        let mut plan = RaftCluster::plan(&SimRng::new(seed), &cfg);
+        plan.faults.push(PlannedFault {
+            at_ms: 500,
+            fault: FaultKind::Echo {
+                from: nodes.clone(),
+                to: nodes.clone(),
+                delay_ms: 8000,
+                min_bytes: 0,
+                for_ms: 28_000,
+            },
+        });
+        plan.faults.sort_by_key(|f| f.at_ms);
+        let stats = Arc::new(Mutex::new(RunStats::default()));
+        let (c2, s2) = (cfg.clone(), Arc::clone(&stats));
+        let out = sim.run_once(seed, &plan, &move |world, plan| {
+            let cfg = c2.clone();
+            let s2 = Arc::clone(&s2);
+            async move {
+                let c = RaftCluster::start(&world, cfg);
+                let w = Arc::clone(&c);
+                tokio::join!(world.run_plan(&plan), w.run_workload());
+                *s2.lock().unwrap() = c.check().await?;
+                Ok(())
+            }
+        });
+        assert!(out.result.is_ok(), "seed {seed}: {:?}", out.result);
+        refused.push((seed, stats.lock().unwrap().stale_snapshots_refused));
+    }
+    eprintln!("stale snapshots refused per seed: {refused:?}");
+    assert!(
+        refused.iter().any(|(_, n)| *n > 0),
+        "no snapshot from before a removal reached a replica added back: {refused:?}"
+    );
 }

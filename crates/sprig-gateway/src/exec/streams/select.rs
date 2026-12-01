@@ -780,6 +780,88 @@ pub(crate) fn run(
     plan_and_run(&catalog, storage, &stmt, persona, charset).map(Some)
 }
 
+/// Runs `sql` when it is a query whose every table is an inherited stream
+/// the tenant has no instance of yet (`uncreated(db, name)`): each reads
+/// as an empty stream, and no instance is made (SE1029). `Ok(None)` for any
+/// other statement. `current`: the session's database.
+///
+/// # Errors
+/// The statement's (as the planner and the expression engine raise them).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_uncreated(
+    eng: &Arc<EngineStreams>,
+    tenant: u64,
+    current: Option<String>,
+    sql: &str,
+    lex: LexOptions,
+    persona: Persona,
+    charset: u16,
+    uncreated: &dyn Fn(&str, &str) -> bool,
+) -> Result<Option<Answer>> {
+    if !looks_like_query(sql) {
+        return Ok(None);
+    }
+    let quoted = sprig_streams::read::quote_columns(sql, &lex);
+    let Ok(mut parsed) = Parser::parse_sql(&MySqlDialect {}, &quoted) else {
+        return Ok(None);
+    };
+    if parsed.len() != 1 || !matches!(parsed[0], Statement::Query(_)) {
+        return Ok(None);
+    }
+    let stmt = parsed.remove(0);
+    let mut ctes = Ctes::default();
+    let _ = stmt.visit(&mut ctes);
+    let mut tables = HashMap::new();
+    let mut other = false;
+    let _ = sqlparser::ast::visit_relations(&stmt, |name: &ObjectName| {
+        let parts = ident_parts(name).unwrap_or_default();
+        let (db, s) = match parts.as_slice() {
+            [s] if ctes.0.contains(&s.to_ascii_lowercase()) => {
+                return ControlFlow::Continue(());
+            }
+            [s] => {
+                let Some(d) = &current else {
+                    other = true;
+                    return ControlFlow::Break(());
+                };
+                (d.clone(), s.clone())
+            }
+            [d, s] => (d.clone(), s.clone()),
+            _ => {
+                other = true;
+                return ControlFlow::Break(());
+            }
+        };
+        if !uncreated(&db, &s) {
+            other = true;
+            return ControlFlow::Break(());
+        }
+        tables.insert(
+            lower(&db, &s),
+            StreamTable {
+                def: Arc::new(stream_def(&db, &s)),
+                // No stream, no partition: nothing to read.
+                stream_id: 0,
+                partitions: 0,
+            },
+        );
+        ControlFlow::Continue(())
+    });
+    if other || tables.is_empty() {
+        return Ok(None);
+    }
+    let catalog = StreamCatalog {
+        current,
+        tables: tables.clone(),
+    };
+    let storage: Arc<dyn Storage> = Arc::new(StreamStorage {
+        eng: Arc::clone(eng),
+        tenant,
+        tables,
+    });
+    plan_and_run(&catalog, storage, &stmt, persona, charset).map(Some)
+}
+
 /// Plans and runs a parsed query over `catalog` and `storage`, as the
 /// stream reads do: text results with the planner's column definitions.
 ///

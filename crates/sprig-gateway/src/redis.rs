@@ -14,6 +14,7 @@
 //!   reserved-name check.
 
 pub mod engine;
+mod ftext;
 pub mod hub;
 mod keyspace_engine;
 mod keyspace_feed;

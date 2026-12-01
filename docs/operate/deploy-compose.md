@@ -17,7 +17,7 @@ The two Compose setups in the repository deploy SprigDB's earlier MariaDB-based 
 | | Engine-only stack | MariaDB development stack | VM bundle |
 |---|---|---|---|
 | Directory | `tools/live/` | `deploy/compose/` | `deploy/compose-vm/` |
-| Runs in containers | etcd | etcd, MariaDB (one topology per profile) | etcd, MariaDB, controller, worker, gateway, agent, Prometheus, Envoy |
+| Runs in containers | etcd | etcd, MariaDB (one topology per profile) | etcd, MariaDB, controller, worker, gateway, Prometheus, Envoy |
 | SprigDB processes | on the host, started by `stack.sh` | on the host, started by `gateway-dev.sh` | in the `sprigdb` image |
 | Where data lives | each gateway's engine directory | MariaDB and the gateway's engine | MariaDB |
 | Ports | loopback only, 45xxx | loopback only, 13xxx | the product defaults (3306, 3307, 8443, ...) |
@@ -238,7 +238,6 @@ Extra Compose files add the other layouts:
 |---|---|
 | `compose.ha.yaml` | The first of three VMs: publishes etcd, MariaDB, the controller's internal port and the gateway's peer port on the private network |
 | `compose.gateway-vm.yaml` | The second and third VMs: an etcd member, a controller and a gateway (a worker under the profile `worker`), no MariaDB |
-| `compose.db-ha.yaml` | MariaDB high availability: one node and one agent per VM, a primary and two semi-sync replicas as one cluster |
 | `compose.mariadb-2.example.yaml` | A second MariaDB container on the same VM, as its own cluster |
 | `compose.lb.yaml` | Envoy as a TCP load balancer in front of the gateways |
 
@@ -298,15 +297,14 @@ Every port number is a variable in `.env`. The gateway listens inside its contai
 | 2379, 2380 | etcd client and peer | mutual TLS | inside the Compose network; with three VMs, the private address |
 | 7481 | controller internal port (permits, peer pings) | with three VMs, mutual TLS | inside the network; with three VMs, the private address |
 | 7403 | gateway peer service (`KILL`, drains) | mutual TLS | inside the network; with three VMs, the private address |
-| 9180–9183 | telemetry of the gateway, controller, worker and agent | no | inside the network; with three VMs, the private address |
+| 9180–9182 | telemetry of the gateway, controller and worker | no | inside the network; with three VMs, the private address |
 
 ### Three VMs
 
-One VM is a single point of failure, and restarting its controller fences writes for a few seconds (39501), because only that controller renews the DC lease. Three VMs on one private network remove both. Two layouts are supported:
+One VM is a single point of failure, and restarting its controller fences writes for a few seconds (39501), because only that controller renews the DC lease. Three VMs on one private network remove both:
 
 | Layout | Compose files on each VM | Runs |
 |---|---|---|
-| MariaDB high availability (recommended) | `compose.yaml:compose.ha.yaml:compose.db-ha.yaml` on all three | On every VM: an etcd member, a MariaDB node and its agent, a controller, a worker and a gateway |
 | MariaDB on VM 1 only | VM 1: `compose.yaml:compose.ha.yaml`; VMs 2 and 3: `compose.gateway-vm.yaml` | etcd members and controllers on all three; MariaDB and the worker on VM 1 |
 
 What changes with three VMs:
@@ -324,12 +322,11 @@ Install:
 2. Copy `secrets/` to VM 2 and VM 3 without the two offline keys: `rsync -a --exclude ca/ --exclude backup/backup-key.pem secrets/ vm2:/opt/sprigdb/secrets/`, then `chmod 700 secrets` there.
 3. On every VM, within a few minutes of each other: `./sprig-vm.sh up-etcd`.
 4. `./sprig-vm.sh up` on VM 1, then VM 2, then VM 3.
-5. With MariaDB high availability: `./sprig-vm.sh configure` on VM 1 once both replicas replicate; it registers the cluster with the writer first. Then `configure` on VM 2 and VM 3, which records the cluster id.
-6. The load balancer (below), then `./sprig-vm.sh ctl dc show <dc>` to see the DC leader.
+5. The load balancer (below), then `./sprig-vm.sh ctl dc show <dc>` to see the DC leader.
 
-Open between the VMs only: etcd 2379 and 2380, MariaDB 3306, the controller's 7480 and 7481, the gateway's 7403 and telemetry 9180–9183. If etcd refuses its peers with `does not match any of DNSNames`, a member connects from an address its certificate doesn't name (NAT); add that address to `SPRIG_INTERNAL_SANS` and re-issue the certificates, or set `SPRIG_ETCD_PEER_SKIP_SAN=true`.
+Open between the VMs only: etcd 2379 and 2380, MariaDB 3306, the controller's 7480 and 7481, the gateway's 7403 and telemetry 9180–9182. If etcd refuses its peers with `does not match any of DNSNames`, a member connects from an address its certificate doesn't name (NAT); add that address to `SPRIG_INTERNAL_SANS` and re-issue the certificates, or set `SPRIG_ETCD_PEER_SKIP_SAN=true`.
 
-How the agents fence MariaDB nodes and how failover works in this layout is in [Deploy on VMs](deploy-vms.md) and [Failover](failover.md).
+How failover works in this layout is in [Failover](failover.md). The MariaDB high-availability layout (`compose.db-ha.yaml`, a node agent beside each MariaDB node) was removed with the agent role.
 
 ### Load balancer
 
@@ -349,15 +346,13 @@ Kafka clients use the balancer only for their first connection. Kafka's metadata
 
 | Command | What it does |
 |---|---|
-| `status`, `db-status` | Containers, etcd members, MariaDB replication state |
+| `status` | Containers, etcd members, clusters |
 | `ctl <args>` | Runs `sprigctl` against the local controller, forwarding leader-only calls |
 | `tenant <tenant> <user>` | Creates a tenant and its first user |
 | `backup`, `verify-backup <ts> [dir]`, `restore <ts> [dir]` | Encrypted backups of every MariaDB container and etcd; see [Backups and moves](backups-and-moves.md) |
-| `upgrade <image>`, `rollback` | Takes a backup, then replaces the controller, worker, agent and gateway in turn; see [Upgrades](upgrades.md) |
+| `upgrade <image>`, `rollback` | Takes a backup, then replaces the controller, worker and gateway in turn; see [Upgrades](upgrades.md) |
 | `rotate-certs`, `reload-certs` | New certificates from the same CA, with no restart |
 | `etcd-rejoin` | Re-adds a member that lost its data |
-| `db-stream`, `db-seed [node]` | With `compose.db-ha.yaml`: streams a copy of this VM's MariaDB node, and replaces another VM's node with it, for example `ssh vm1 'cd /opt/sprigdb && ./sprig-vm.sh db-stream' \| ./sprig-vm.sh db-seed`. The seeded node then replicates from the writer |
-| `restart-agent` | Restarts the node agent. Writes on the writer's node go on while it restarts |
 | `etcd-defrag` | Defragments etcd; run it daily from cron or a systemd timer |
 | `monitoring-config` | Writes Prometheus targets for every VM; see [Monitoring](monitoring.md) |
 | `lb-config`, `lb-up` | Writes the Envoy configuration and starts the balancer |
@@ -365,7 +360,7 @@ Kafka clients use the balancer only for their first connection. Kafka's metadata
 
 ### Sizing the bundle
 
-The memory limits in `.env` default to a small VM. For three VMs of 4 vCPU and 16 GB each, set MariaDB to 8 GB with a 5 GB buffer pool, the gateway to 3 GB, the controller and worker to 1 GB each, etcd to 512 MB and the agent to 256 MB.
+The memory limits in `.env` default to a small VM. For three VMs of 4 vCPU and 16 GB each, set MariaDB to 8 GB with a 5 GB buffer pool, the gateway to 3 GB, the controller and worker to 1 GB each, and etcd to 512 MB.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -376,7 +371,6 @@ The memory limits in `.env` default to a small VM. For three VMs of 4 vCPU and 1
 | `GATEWAY_MEM_LIMIT` | `2g` | Gateway container limit |
 | `CONTROLLER_MEM_LIMIT`, `WORKER_MEM_LIMIT` | `1g` | |
 | `ETCD_MEM_LIMIT` | `512m` | |
-| `AGENT_MEM_LIMIT` | `256m` | With `compose.db-ha.yaml` |
 | `SPRIG_CLUSTER_MEMORY_GB`, `SPRIG_CLUSTER_STORAGE_GB` | `4`, `100` | The capacity the cluster is registered with, which placement uses |
 
 A MariaDB container that restarts with exit code 137 ran out of memory: raise `MARIADB_MEM_LIMIT`, or lower `MARIADB_BUFFER_POOL` and `MARIADB_MAX_CONNECTIONS`. See [Sizing](sizing.md).

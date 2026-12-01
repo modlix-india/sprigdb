@@ -42,8 +42,7 @@ Within each data centre, one process at a time, each only after the previous one
 
 1. **Controllers**, followers first and the DC leader last, so leadership moves once.
 2. **Workers**.
-3. **Node agents**, on VMs where SprigDB fences MariaDB.
-4. **Gateways**, each drained first.
+3. **Gateways**, each drained first.
 
 Then the next data centre. The Ansible role (`deploy/ansible`) upgrades one host at a time and restarts its roles one by one, but it was written for the earlier MariaDB layout and sets no engine variable, so it doesn't deploy storage-engine nodes yet; the Helm chart's pod disruption budgets allow one pod of each component down at a time. See [Deploying on VMs](deploy-vms.md) and [Deploying on Kubernetes](deploy-kubernetes.md).
 
@@ -76,7 +75,6 @@ Give the process manager more time than the drain needs: drain delay plus drain 
 | Gateway | Drains (above) | Registers, reads settings, opens listeners, then turns ready | None with a load balancer and another gateway |
 | Controller | A DC leader gives up leadership; another controller takes over | Answers permit requests only after it has read the DC lease, so it can't fence anyone while it starts | None while another controller of the DC renews permits |
 | Worker | Stops claiming jobs; its jobs' leases lapse | Claims runnable jobs | A running move pauses for up to `mover.job_lease_seconds` (10) and resumes on another worker from its recorded state |
-| Agent | — | Keeps its node `read_only` until it holds a DC permit and the writer lease again | On the writer, about half a second of writes refused with MariaDB error 1290 |
 
 **One controller.** Gateways may write only while a DC permit is valid, and only controllers renew permits. With a single controller, its restart fences writes for a few seconds: clients get 39501 `ER_SPRIG_DC_FENCED`, which is retryable. Clients that retry ride through it; two controllers avoid it.
 
@@ -157,7 +155,7 @@ Earlier versions of the chart ran the controllers as a Deployment. The current c
 - The new pods are `sprigdb-controller-0`, `-1`, and so on. They start in parallel and register `<pod>.sprigdb-controller-pods.<namespace>.svc:7480` as their Admin address, where gateways forward Admin calls to the leader.
 - The DC's leader moves to one of the new pods once the old ones are gone. Admin calls (`sprigctl`, Studio's operator pages) made while it moves may need a retry.
 - If you set `controller.adminApi.tlsSecret`, its certificate must also name `*.sprigdb-controller-pods.<namespace>.svc` before you upgrade. The chart's own controller certificate already covers it.
-- The upgrade also adds telemetry Services for workers and operators, and lets the operator list `batch` Jobs to export backup times; see [Monitoring](deploy-kubernetes.md#monitoring).
+- The upgrade also adds a telemetry Service for workers; see [Monitoring](deploy-kubernetes.md#monitoring). An upgrade to a chart without the Kubernetes operator removes its Deployment, Services and RBAC objects; the `sprigclusters` and `sprigclusterpools` CRDs stay (Helm never deletes CRDs) until you delete them.
 - The controllers elect a leader through etcd, so replacing them needs nothing from you. The old pods remove their own records as they shut down.
 - The Admin API is HTTPS when `tls.enabled` is on, and refuses plain HTTP unless `controller.adminApi.allowPlain` is set. Point anything outside the cluster that called `http://…:7480` at `https://` with the CA bundle (`--ca-file`).
 - cert-manager reissues `sprigdb-controller-tls` and `sprigdb-gateway-tls` with the new names on its own, because the upgrade changes their `Certificate`s.

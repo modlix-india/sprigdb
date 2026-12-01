@@ -239,6 +239,25 @@ async fn make_instance(
             },
         )
         .await?;
+        // The member's instance row, as queues and triggers have one:
+        // `SHOW INHERITED INSTANCES` reads it (it showed `none`, SE1028).
+        let claimed = sprig_inherit::msg::MsgStore::new(Arc::clone(&svc.writers), member)
+            .claim(&sprig_inherit::msg::Instance {
+                def: def.key(),
+                instance_id: rec.stream_id,
+                kind: DefKind::Stream,
+                def_version: def.def_version,
+                definition: def.definition.clone(),
+                state: sprig_inherit::msg::InstanceState::Active,
+                cause: sprig_inherit::msg::Cause::Publish,
+                physical: Some(json!({"db": def.db_name, "name": def.name})),
+                created_at_ms: 0,
+            })
+            .await?;
+        if claimed {
+            metrics::counter!("sprig_inherit_instance_creations_total", "kind" => "stream", "cause" => "publish")
+                .increment(1);
+        }
     }
     tracing::info!(tenant = %member, def = %def.key(), stream = %full, "inherited stream instance made");
     Ok(true)
@@ -352,6 +371,7 @@ impl PassSession {
         svc: &Arc<TenantServices>,
         cat: &TenantCatalog,
         chain: &Chain,
+        own: &MsgState,
         sql: &str,
         lex: &LexOptions,
     ) -> Result<()> {
@@ -364,6 +384,21 @@ impl PassSession {
             return Ok(());
         };
         let Some(def) = chain.resolve(&db, DefKind::Stream, &i.target.name) else {
+            // The declarer's own definition whose scope leaves it out: it
+            // has no instance to publish into; the publish names its
+            // members (SE1029).
+            if let Some(d) = own.def(&db, DefKind::Stream, &i.target.name)
+                && !d.scope.including_self
+                && crate::kafka::engine::streams().is_some_and(|eng| {
+                    eng.topic(cat.tenant.0, &format!("{}.{}", d.db_name, d.name))
+                        .is_ok_and(|t| t.is_none())
+                })
+            {
+                return Err(inherited::target_err(format!(
+                    "stream {}.{} is this tenant's FOR EACH TENANT definition and its scope                      leaves this tenant out: publish FOR TENANT <member> or FOR ALL TENANTS",
+                    d.db_name, d.name
+                )));
+            }
             return Ok(());
         };
         if def.state != DefState::Active {

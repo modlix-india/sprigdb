@@ -78,11 +78,13 @@ pub fn init(svc: &Arc<TenantServices>) {
 
 /// Runs a planned statement of `tenant`'s stream for a session of tenant
 /// `origin` (`tenant` for its own streams): a publish goes to its groups'
-/// leaders ([`append_routed`]); anything else runs as
-/// [`ssql::run`] runs it.
+/// leaders ([`append_routed`]), after the origin's outbox rows of the same
+/// partitions ([`crate::stream_outbox::drain_before`]); anything else runs
+/// as [`ssql::run`] runs it.
 ///
 /// # Errors
-/// [`append_routed`]'s, or [`ssql::run`]'s.
+/// [`append_routed`]'s, [`crate::stream_outbox::drain_before`]'s, or
+/// [`ssql::run`]'s.
 pub async fn run(eng: &EngineStreams, tenant: u64, origin: u64, plan: Plan) -> Result<Answer> {
     let Plan::Publish { stream_id, batches } = plan else {
         return ssql::run(eng, tenant, plan).await;
@@ -98,6 +100,10 @@ pub async fn run(eng: &EngineStreams, tenant: u64, origin: u64, plan: Plan) -> R
         };
         encoded.push((key, encode_records(recs, None)?));
     }
+    // The origin's transactional publishes into these partitions that are
+    // still in its outbox land first (SE1026).
+    let keys: Vec<Key> = encoded.iter().map(|(k, _)| *k).collect();
+    crate::stream_outbox::drain_before(eng, origin, &keys).await?;
     append_routed(eng, origin, encoded).await?;
     Ok(Answer::Ok(n))
 }

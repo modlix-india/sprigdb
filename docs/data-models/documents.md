@@ -290,8 +290,9 @@ Each index is a set of engine entries kept in the same transaction as each write
 | `1`, `-1`, compound | An index over the fields, in key order and direction |
 | `"hashed"` | An index of a field's hash; at most one hashed field per index |
 | Wildcard (`"$**"` or `"path.$**"`) | An index of every field below the path; a compound wildcard index fails with 39662 |
-| `"text"`, `"2dsphere"`, `"2d"`, `"geoHaystack"` | Not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
-| `createSearchIndexes` | `vectorSearch` indexes: see [Vectors](vectors.md#on-the-storage-engine). Full-text `search` indexes aren't on the storage engine yet (39662) |
+| `"text"` | One per collection, kept current with every write; `$text` uses MongoDB's words and `textScore`. See [Search](search.md#text-indexes-and-text) |
+| `"2dsphere"`, `"2d"`, `"geoHaystack"` | Not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
+| `createSearchIndexes` | `vectorSearch` indexes: see [Vectors](vectors.md#on-the-storage-engine). Full-text `search` indexes for `$search` and `$searchMeta`: see [Search](search.md#search-indexes-search-and-searchmeta) |
 
 Rules and limits:
 

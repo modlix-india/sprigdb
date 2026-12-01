@@ -3507,3 +3507,113 @@ async fn user_routines_never_run_in_internal_mode() {
         failures.join("\n")
     );
 }
+
+/// A prepared (binary-protocol) `INSERT INTO <stream>` on an engine
+/// database publishes, on both ports (SE1027; it answered 39960): bound
+/// keys and values, values the engine evaluates (SE1024: `JSON_OBJECT`,
+/// `CONCAT`, a user variable) around bound values, a bound `NULL`, and a
+/// publish inside a transaction. Every record is read back once, with the
+/// value the text form would have published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs tools/live/stack.sh; tools/live/README.md"]
+async fn prepared_stream_publishes_on_both_ports() {
+    const DB: &str = "nonly_pst";
+    let mut admin = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let _ = admin
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE"))
+        .await;
+    let _ = admin
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut admin, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut admin, &format!("CREATE STREAM {DB}.ev PARTITIONS 2")).await;
+    let mut want: Vec<(String, Option<String>)> = Vec::new();
+    for (port, tag) in [
+        ("SPRIG_LIVE_GW1_MYSQL", "my"),
+        ("SPRIG_LIVE_GW1_MARIADB", "ma"),
+    ] {
+        let mut c = connect(port).await;
+        must(&mut c, &format!("USE {DB}")).await;
+        // Bound key and value.
+        let plain = c
+            .prep(format!("INSERT INTO {DB}.ev (key, value) VALUES (?, ?)"))
+            .await
+            .unwrap_or_else(|e| panic!("{tag}: prepare a plain publish: {e}"));
+        for i in 0..3 {
+            c.exec_drop(&plain, (format!("{tag}-k{i}"), format!("{tag}-v{i}")))
+                .await
+                .unwrap_or_else(|e| panic!("{tag}: execute a plain publish: {e}"));
+            assert_eq!(c.affected_rows(), 1, "{tag}: one record published");
+            want.push((format!("{tag}-k{i}"), Some(format!("{tag}-v{i}"))));
+        }
+        // A bound integer key, a bound NULL value.
+        c.exec_drop(&plain, (7_i64, None::<String>))
+            .await
+            .unwrap_or_else(|e| panic!("{tag}: execute a NULL publish: {e}"));
+        want.push(("7".to_owned(), None));
+        // Values evaluated around bound values, with a user variable.
+        must(&mut c, &format!("SET @who = '{tag}-var'")).await;
+        let expr = c
+            .prep(
+                "INSERT INTO ev (key, value) VALUES (CONCAT(?, '-e'), \
+                 JSON_OBJECT('n', ? + 1, 's', CONCAT(@who, ':', ?)))",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{tag}: prepare a publish with expressions: {e}"));
+        c.exec_drop(&expr, (tag, 41_i64, "x"))
+            .await
+            .unwrap_or_else(|e| panic!("{tag}: execute a publish with expressions: {e}"));
+        let shown: Option<String> = c
+            .query_first(format!(
+                "SELECT CAST(JSON_OBJECT('n', 41 + 1, 's', CONCAT('{tag}-var', ':', 'x')) AS CHAR)"
+            ))
+            .await
+            .unwrap();
+        want.push((format!("{tag}-e"), shown));
+        // Inside a transaction, twice with one statement.
+        must(&mut c, "BEGIN").await;
+        for i in 0..2 {
+            c.exec_drop(&plain, (format!("{tag}-t{i}"), format!("{tag}-tv{i}")))
+                .await
+                .unwrap_or_else(|e| panic!("{tag}: execute a publish in a transaction: {e}"));
+            want.push((format!("{tag}-t{i}"), Some(format!("{tag}-tv{i}"))));
+        }
+        must(&mut c, "COMMIT").await;
+        // A rolled-back one never lands.
+        must(&mut c, "BEGIN").await;
+        c.exec_drop(&plain, (format!("{tag}-rb"), "gone"))
+            .await
+            .unwrap_or_else(|e| panic!("{tag}: execute a publish to roll back: {e}"));
+        must(&mut c, "ROLLBACK").await;
+        c.close(plain).await.unwrap();
+        c.close(expr).await.unwrap();
+        drop(c.disconnect().await);
+    }
+    // In-transaction publishes into groups led elsewhere land after the
+    // commit (the outbox), within seconds.
+    let t = std::time::Instant::now();
+    let mut rows: Vec<(String, Option<String>)> = Vec::new();
+    while t.elapsed() < std::time::Duration::from_secs(20) {
+        rows = admin
+            .query(format!(
+                "SELECT CAST(key AS CHAR), CAST(value AS CHAR) FROM {DB}.ev \
+                 ORDER BY partition_no, offset_no"
+            ))
+            .await
+            .unwrap();
+        if rows.len() >= want.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    println!("PST {} records read: {rows:?}", rows.len());
+    let mut got = rows.clone();
+    got.sort();
+    let mut expect = want.clone();
+    expect.sort();
+    let _ = admin
+        .query_drop(format!("DROP STREAM {DB}.ev IMMEDIATE"))
+        .await;
+    let _ = admin.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert_eq!(got, expect, "each prepared publish read back once");
+}

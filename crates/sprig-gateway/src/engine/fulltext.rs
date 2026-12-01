@@ -49,6 +49,9 @@ use super::row::{Datum, hidden_of};
 use super::store::Tx;
 use super::table::{FtKey, TableDef};
 
+pub(crate) mod api;
+pub(crate) mod docs;
+
 /// The rows of the first search whose words `WITH QUERY EXPANSION` adds (all
 /// of them on both servers; a bound for safety).
 const EXPANSION_ROWS: usize = 10_000;
@@ -131,6 +134,10 @@ pub(crate) struct FtDef {
     /// name never meet.
     #[serde(default)]
     pub search: bool,
+    /// A MongoDB collection's text or search index: the strings it reads
+    /// from each document, and its words' language (`None`: a table's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<docs::DocText>,
 }
 
 impl FtDef {
@@ -161,6 +168,9 @@ impl FtDef {
     }
 
     fn analyzer(&self) -> Result<Analyzer> {
+        if let Some(d) = &self.doc {
+            return d.analyzer();
+        }
         let coll = Collation::from_name(&self.collation).ok_or_else(|| {
             SprigError::internal(format!(
                 "full-text index: unknown collation {}",
@@ -177,9 +187,16 @@ impl FtDef {
         sprig_engine::Engine::unit_of_tenant(self.tenant)
     }
 
-    /// `k` for a `FULLTEXT` key, `s` for a search index.
+    /// `k` for a `FULLTEXT` key, `s` for a search index, `m` for a
+    /// collection's index.
     fn mark(&self) -> &'static str {
-        if self.search { "s" } else { "k" }
+        if self.doc.is_some() {
+            "m"
+        } else if self.search {
+            "s"
+        } else {
+            "k"
+        }
     }
 
     fn dir(&self, root: &Path) -> PathBuf {
@@ -195,7 +212,10 @@ impl FtDef {
 
     fn floor_name(&self) -> String {
         // A key's floor keeps the name it always had.
-        let mark = if self.search { "s" } else { "" };
+        let mark = match self.mark() {
+            "k" => "",
+            m => m,
+        };
         format!(
             "ai/ft/{}/{}/{mark}{}/{}",
             self.tenant,
@@ -263,6 +283,7 @@ fn wanted(
         generation: 0,
         first: hex_bytes(&LayoutRecord::first(def).encode()),
         search,
+        doc: None,
     })
 }
 
@@ -444,6 +465,11 @@ impl FtKind {
 
 impl IndexStore for FtKind {
     fn upsert(&self, key: &[u8], row: &Bytes, seq: u64) -> Result<()> {
+        if let Some(d) = &self.def.doc {
+            // A collection's document: its strings, no primary key values
+            // (the row key is the document's key).
+            return self.store.upsert(key, &[], seq, d.tokens(&self.an, row));
+        }
         let vals = self.decode(row).map_err(|e| {
             SprigError::internal(format!(
                 "{} (key {:02x?}, row {:02x?}, seq {seq})",
@@ -640,6 +666,8 @@ fn kind_of(
 ) -> Result<Arc<FtKind>> {
     let layout = match layout {
         Some(l) => l,
+        // A collection's documents have no column layout.
+        None if def.doc.is_some() => docs::empty_layout()?,
         // Reopened: the table's layout record, or the first layout of a
         // table that has none.
         None => match kind_layout(eng, def)? {
@@ -733,6 +761,12 @@ impl Manager {
         {
             let mut t = lock(&m.tables);
             for ix in opened {
+                // A collection's index follows its record, not the SQL
+                // catalog (`docs`).
+                if ix.def.doc.is_some() {
+                    docs::recovered(ix);
+                    continue;
+                }
                 t.entry((ix.def.tenant, ix.def.object))
                     .or_insert_with(|| TableIdx {
                         version: 0,
@@ -892,6 +926,7 @@ impl Manager {
     /// tenant was deleted and its unit left this node.
     pub(crate) fn forget_tenant(&self, tenant: u64) {
         self.retain_tables(tenant, &|_| false);
+        docs::forget_tenant(self, tenant);
         remove_dir(&self.root.join(format!("u{tenant}")));
     }
 

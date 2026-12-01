@@ -1168,6 +1168,9 @@ impl DocStore {
         args: &FindArgs,
         txn: Option<&mut DocTxn>,
     ) -> Result<StoreCursor, MongoError> {
+        if let Some((text, rest)) = crate::text::split_text(&args.filter)? {
+            return self.find_text(tenant, c, args, &text, &rest, txn).await;
+        }
         let pred = crate::filter::parse(&args.filter)?;
         crate::engine::models::check_near(&pred, false)?;
         let projection = args
@@ -1237,6 +1240,61 @@ impl DocStore {
                 .collect::<Result<_, _>>()?,
             None => docs,
         };
+        Ok(StoreCursor::buffer(tenant, Arc::clone(c), docs))
+    }
+
+    /// A find whose filter has `$text`: the documents from the
+    /// collection's text index (super::text), sorted (a `{$meta:
+    /// "textScore"}` key sorts by score), skipped, limited and projected
+    /// at once.
+    async fn find_text(
+        &self,
+        tenant: u64,
+        c: &Arc<Coll>,
+        args: &FindArgs,
+        text: &Document,
+        rest: &Document,
+        txn: Option<&mut DocTxn>,
+    ) -> Result<StoreCursor, MongoError> {
+        let projection = args
+            .projection
+            .as_ref()
+            .filter(|p| !p.is_empty())
+            .map(Projection::parse)
+            .transpose()?;
+        let sort = args
+            .sort
+            .as_ref()
+            .map(agg::parse_sort)
+            .transpose()?
+            .unwrap_or_default();
+        let mut docs = match txn {
+            Some(t) => self.text_docs(t, tenant, c, text, rest)?,
+            None => {
+                let mut t = self.begin(false);
+                let r = self.text_docs(&mut t, tenant, c, text, rest);
+                t.finish_read().await?;
+                r?
+            }
+        };
+        if !sort.is_empty() {
+            agg::sort_docs(&mut docs, &sort);
+        }
+        let skip = usize::try_from(args.skip).unwrap_or(usize::MAX);
+        let take = if args.limit > 0 {
+            usize::try_from(args.limit).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let now = self.now();
+        let mut docs: Vec<Document> = docs.into_iter().skip(skip).take(take).collect();
+        if let Some(p) = &projection {
+            docs = docs
+                .iter()
+                .map(|d| p.apply(d, now))
+                .collect::<Result<_, _>>()?;
+        }
+        crate::engine::models::strip_scores(&mut docs);
         Ok(StoreCursor::buffer(tenant, Arc::clone(c), docs))
     }
 

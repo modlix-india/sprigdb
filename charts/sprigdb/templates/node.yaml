@@ -3,7 +3,7 @@
      placed on three nodes in distinct zones (failure domain = the
      Kubernetes node's zone label, read at start). Pods are replaced one at
      a time by whoever drives an upgrade (updateStrategy OnDelete; `sprigctl
-     node rollout` or the operator), and a stopping pod first hands the
+     node rollout`), and a stopping pod first hands the
      units it leads to other voters (SIGTERM does that; the preStop hook
      only waits for it). A pod gone longer than
      replication.dead_node_minutes has its units re-replicated on the

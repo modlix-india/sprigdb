@@ -1,0 +1,33 @@
+suite = "repl_gates"
+seed = 893736347
+failure = "SE1095/SE1100: tenant 7001's replicas didn't converge (n1 applied a different transaction at the same index)"
+
+[[plan.faults]]
+at_ms = 10274
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 12469
+kind = "partition"
+a = ["n3"]
+b = ["n1", "n2"]
+for_ms = 2477
+
+[[plan.faults]]
+at_ms = 12495
+kind = "skew"
+node = "n1"
+offset_ms = 0
+rate_ppm = -15876
+for_ms = 1116
+
+[[plan.faults]]
+at_ms = 14164
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 16170
+kind = "kill"
+node = "n1"

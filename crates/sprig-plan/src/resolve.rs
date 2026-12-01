@@ -851,13 +851,23 @@ impl Cx<'_> {
             Value::Decimal(d) => ExprType::decimal(65, u32::from(d.scale()), false),
             _ => ExprType::datetime(6),
         };
+        // Bytes that aren't UTF-8 (a UTF-8 client's raw bytes): kept as
+        // they are, as MariaDB keeps them, not replaced (SE1022).
+        if let Value::Str(b) = v
+            && std::str::from_utf8(b).is_err()
+        {
+            return Ok(Expr::Typed(Box::new((v.clone(), ty))));
+        }
         Ok(literal(v, &ty))
     }
 
-    /// A string constant with a character set introducer (`_utf8mb4`,
-    /// `_utf8mb3`, `_utf8`, `_binary`); other character sets stay refused.
+    /// A string constant with a character set introducer: `_utf8mb4`,
+    /// `_utf8mb3`, `_utf8`, `_latin1`, `_ascii`, `_binary` (the character
+    /// sets the engine stores). Its bytes are the introducer's character
+    /// set's, as the servers take them: the statement's bytes for a
+    /// string (a `latin1` client's arrive as `_latin1 X'..'`, SE1012), the
+    /// digits' for `X'..'`. Other character sets are refused (1235).
     fn introduced(&self, cs: &str, value: &ast::Expr) -> Result<Expr> {
-        use sprig_engine::keys::collation::Collation as C;
         let refused = || unsupported(&format!("the introducer _{cs}"));
         let ast::Expr::Value(v) = value else {
             return Err(refused());
@@ -871,13 +881,33 @@ impl Cx<'_> {
             }
             _ => return Err(refused()),
         };
+        self.introduced_bytes(cs, bytes, false)
+    }
+
+    /// [`Self::introduced`] of the string's bytes. `national`: `N'..'`,
+    /// `utf8mb3` with `utf8mb3_general_ci` on both servers (the national
+    /// character set's own default).
+    fn introduced_bytes(&self, cs: &str, bytes: Vec<u8>, national: bool) -> Result<Expr> {
+        use sprig_engine::keys::collation::{Charset, Collation as C};
         let l = cs.to_ascii_lowercase();
         let coll = match (l.as_str(), self.maria()) {
+            _ if national => C::Utf8mb4GeneralCi,
             ("binary", _) => C::Binary,
             ("utf8mb4" | "utf8mb3" | "utf8", true) => C::Utf8mb4Uca1400AiCi,
             ("utf8mb4", false) => C::Utf8mb4Mysql0900AiCi,
             ("utf8mb3" | "utf8", false) => C::Utf8mb4GeneralCi,
-            _ => return Err(refused()),
+            ("latin1", _) => C::Latin1SwedishCi,
+            ("ascii", _) => C::AsciiGeneralCi,
+            _ => {
+                return Err(SqlError::new(
+                    1235,
+                    "42000",
+                    format!(
+                        "The character set introducer '_{cs}' isn't supported on the SprigDB engine, \
+                         which stores utf8mb4, utf8mb3, latin1, ascii and binary strings"
+                    ),
+                ));
+            }
         };
         let mb3 = matches!(l.as_str(), "utf8mb3" | "utf8");
         let coercible = sprig_exec::types::Derivation::Coercible;
@@ -888,7 +918,39 @@ impl Cx<'_> {
                 &ExprType::string(n, C::Binary, coercible),
             ));
         }
-        let text = String::from_utf8(bytes).map_err(|_| refused())?;
+        // A single-byte set: the bytes are its characters, kept as they
+        // are (a value's bytes are its collation's character set's).
+        if matches!(coll.charset(), Charset::Latin1 | Charset::Ascii) {
+            let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let ascii = bytes.is_ascii();
+            let ty = ExprType {
+                ascii,
+                ..ExprType::string(n, coll, coercible)
+            };
+            return Ok(Expr::Typed(Box::new((
+                Value::Str(bytes::Bytes::from(bytes)),
+                ty,
+            ))));
+        }
+        // Bytes that aren't text of the set: refused (both servers warn
+        // 1300 and keep the bytes in a query, and refuse them in a write).
+        let text = String::from_utf8(bytes).map_err(|e| {
+            let at = e.utf8_error().valid_up_to();
+            let bad = e.as_bytes();
+            let hex = bad[at..bad.len().min(at + 3)]
+                .iter()
+                .fold(String::new(), |mut h, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(h, "{b:02X}");
+                    h
+                });
+            let name = if mb3 { "utf8mb3" } else { "utf8mb4" };
+            SqlError::new(
+                1300,
+                "HY000",
+                format!("Invalid {name} character string: '{hex}'"),
+            )
+        })?;
         let n = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
         let ascii = text.is_ascii();
         let v = Value::Str(bytes::Bytes::from(text.into_bytes()));
@@ -1133,6 +1195,10 @@ impl Cx<'_> {
                 SqlValue::Boolean(b) => Expr::Bool(*b),
                 SqlValue::Null => Expr::Null,
                 SqlValue::Placeholder(p) => self.param(p)?,
+                // `N'..'`: the national character set, utf8mb3 on both.
+                SqlValue::NationalStringLiteral(s) => {
+                    self.introduced_bytes("utf8mb3", s.clone().into_bytes(), true)?
+                }
                 other => return Err(unsupported(&format!("the literal {other}"))),
             },
             // `_cs 'text'`, `_cs X'..'`: a constant in that character set

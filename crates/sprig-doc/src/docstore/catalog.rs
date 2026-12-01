@@ -396,6 +396,12 @@ pub struct CollMeta {
     pub search_indexes: Vec<super::vector::SearchIndexMeta>,
     /// The next search index slot.
     pub next_search: u16,
+    /// The text index (one per collection).
+    pub text: Option<super::text::TextIndexMeta>,
+    /// The next text index slot (also Atlas search indexes').
+    pub next_text: u32,
+    /// Atlas search indexes (type `search`).
+    pub fts: Vec<super::text::FtsIndexMeta>,
 }
 
 impl CollMeta {
@@ -429,6 +435,9 @@ impl CollMeta {
             collation,
             search_indexes: Vec::new(),
             next_search: 1,
+            text: None,
+            next_text: 1,
+            fts: Vec::new(),
         }
     }
 
@@ -507,6 +516,21 @@ impl CollMeta {
             );
             r.insert("next_search", i32::from(self.next_search));
         }
+        if let Some(t) = &self.text {
+            r.insert("text", t.to_record());
+        }
+        if !self.fts.is_empty() {
+            r.insert(
+                "fts",
+                self.fts
+                    .iter()
+                    .map(|i| Bson::Document(i.to_record()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if self.next_text > 1 {
+            r.insert("next_text", i64::from(self.next_text));
+        }
         r
     }
 
@@ -552,6 +576,23 @@ impl CollMeta {
             Ok(n) => u16::try_from(n).map_err(|_| damaged())?,
             Err(_) => 1,
         };
+        let text = match r.get_document("text") {
+            Ok(t) => Some(super::text::TextIndexMeta::from_record(t)?),
+            Err(_) => None,
+        };
+        let mut fts = Vec::new();
+        if let Ok(a) = r.get_array("fts") {
+            for i in a {
+                fts.push(super::text::FtsIndexMeta::from_record(
+                    i.as_document().ok_or_else(damaged)?,
+                )?);
+            }
+        }
+        let next_text = r
+            .get_i64("next_text")
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1);
         Ok(Self {
             db: db.to_owned(),
             name: name.to_owned(),
@@ -564,6 +605,9 @@ impl CollMeta {
             collation,
             search_indexes,
             next_search,
+            text,
+            next_text,
+            fts,
         })
     }
 
@@ -642,6 +686,7 @@ impl CollMeta {
                 .filter(|i| !i.building)
                 .map(|i| i.spec.clone()),
         );
+        v.extend(self.text.iter().map(|t| t.spec.clone()));
         v
     }
 }

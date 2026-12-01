@@ -30,6 +30,8 @@
 
 mod query;
 
+pub use query::{TextField, TextFilter, TextHost, TextKind, set_text_host};
+
 use std::future::Future;
 use std::pin::Pin;
 
@@ -100,6 +102,8 @@ struct Hit {
     key: Bytes,
     /// The distance (KNN).
     score: Option<f64>,
+    /// The full-text score (a query with text terms).
+    text: Option<f64>,
     /// The `SORTBY` field's value.
     sort: Option<SortKey>,
     /// Its place in key order.
@@ -466,6 +470,20 @@ impl<U: Unit> EngineDb<U> {
         if let Some((Some(i), _)) = sort {
             read[i] = true;
         }
+        // Full-text terms read the TEXT fields too, and every match is held
+        // until the scan ends (scores need the whole index's statistics).
+        let text_q = match &q.filter {
+            query::Filter::Text(t) => {
+                for (i, f) in def.fields.iter().enumerate() {
+                    if matches!(f.kind, Kind::Text) {
+                        read[i] = true;
+                    }
+                }
+                Some(t.0.clone())
+            }
+            _ => None,
+        };
+        let mut text_hits: Vec<(Hit, Vec<u32>)> = Vec::new();
         let by_score =
             |x: &Hit, y: &Hit| cmp_score(x.score, y.score).then_with(|| x.key.cmp(&y.key));
         let directed = |x: &Hit, y: &Hit| {
@@ -491,6 +509,23 @@ impl<U: Unit> EngineDb<U> {
         let knn = q.knn.as_ref();
         self.for_each_doc(&mut b, &def, now, &read, &mut |key, doc| {
             seq += 1;
+            if let Some(t) = &text_q {
+                t.observe(&doc.raw);
+                if let Some(st) = t.matches(&doc.raw) {
+                    matched += 1;
+                    let h = Hit {
+                        key,
+                        score: None,
+                        text: None,
+                        sort: sort
+                            .and_then(|(f, _)| f)
+                            .map(|i| SortKey::of(&def, i, &doc)),
+                        seq,
+                    };
+                    text_hits.push((h, st));
+                }
+                return;
+            }
             if !doc.passes(&def, &q.filter) {
                 return;
             }
@@ -511,6 +546,7 @@ impl<U: Unit> EngineDb<U> {
             let h = Hit {
                 key,
                 score,
+                text: None,
                 sort: sort
                     .and_then(|(f, _)| f)
                     .map(|i| SortKey::of(&def, i, &doc)),
@@ -522,7 +558,30 @@ impl<U: Unit> EngineDb<U> {
                 keep.push(h, &in_order);
             }
         })?;
-        let (total, hits) = if knn.is_some() {
+        let (total, hits) = if let Some(t) = &text_q {
+            // Best score first (then key order), unless SORTBY says otherwise.
+            let stats: Vec<Vec<u32>> = text_hits.iter().map(|(_, s)| s.clone()).collect();
+            let scores = t.scores(&stats);
+            let mut hits: Vec<Hit> = text_hits
+                .into_iter()
+                .zip(scores)
+                .map(|((mut h, _), sc)| {
+                    h.text = Some(sc);
+                    h
+                })
+                .collect();
+            if sort.is_some() {
+                hits.sort_by(&in_order);
+            } else {
+                hits.sort_by(|x, y| {
+                    y.text
+                        .unwrap_or(0.0)
+                        .total_cmp(&x.text.unwrap_or(0.0))
+                        .then(x.seq.cmp(&y.seq))
+                });
+            }
+            (matched, hits)
+        } else if knn.is_some() {
             let mut hits = keep.finish(&by_score);
             if sort.is_some() {
                 hits.sort_by(&directed);
@@ -732,14 +791,20 @@ fn search_reply(
     knn: bool,
 ) -> Frame {
     // A KNN hit's document score is 0, as Redis gives it.
-    let doc_score = |_: &Hit| bulk(if knn { "0" } else { "1" });
+    let doc_score = |h: &Hit| match h.text {
+        Some(s) => bulk(&query::fmt_g12(s)),
+        None => bulk(if knn { "0" } else { "1" }),
+    };
     if resp3 {
         let results = rows
             .into_iter()
             .map(|(h, fields)| {
                 let mut m = vec![(bulk("id"), Frame::Bulk(h.key.clone()))];
                 if opts.withscores {
-                    m.push((bulk("score"), Frame::Double(if knn { 0.0 } else { 1.0 })));
+                    m.push((
+                        bulk("score"),
+                        Frame::Double(h.text.unwrap_or(if knn { 0.0 } else { 1.0 })),
+                    ));
                 }
                 if !opts.nocontent {
                     m.push((

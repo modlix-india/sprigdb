@@ -62,7 +62,9 @@ fn current(cat: &TenantCatalog, g: &General) -> bool {
     if !g.views.foreign.is_empty() {
         return false;
     }
-    if cat.version == g.catalog_version {
+    // A statement without a table or sequence (`SELECT HEX(?)`) reads
+    // nothing a catalog change moves.
+    if cat.version == g.catalog_version || (g.tables.is_empty() && g.sequences.is_empty()) {
         return true;
     }
     let Some(eng) = catalog::of(cat) else {
@@ -565,9 +567,8 @@ impl PassSession {
                 "Prepared statement contains too many placeholders",
             )
         })?;
-        let Some(plan) = g.placeholder() else {
-            return Err(SprigError::internal("engine: a statement without a table"));
-        };
+        // A statement without a table (`SELECT HEX(?)`) needs no stand-in.
+        let plan = g.placeholder().map(Arc::new);
         let persona = self.persona;
         // MySQL types each `?` from its context.
         let param_types = if persona == sprig_proto_mysql::Persona::MySql84 {
@@ -593,7 +594,7 @@ impl PassSession {
         st.recheck = recheck;
         st.client = Some(client.clone());
         st.engine = Some(Box::new(EnginePrepared {
-            plan: Arc::new(plan),
+            plan,
             columns: defs.clone().into(),
             results: sv.results,
             checked,
@@ -648,8 +649,15 @@ impl PassSession {
                 r => r?,
             }
         }
-        let Some(cat) = self.engine_cat() else {
-            return Err(not_on_engine("the database is no longer on the engine"));
+        // A statement without a table runs on a tenant without engine
+        // databases too (SE1021).
+        let cat = match self.engine_cat() {
+            Some(c) => c,
+            None if g.tables.is_empty() => match self.tenant.as_deref().and_then(|t| t.catalog()) {
+                Some(c) => self.eng.temps.overlay(c),
+                None => return Err(not_on_engine("the database is no longer on the engine")),
+            },
+            None => return Err(not_on_engine("the database is no longer on the engine")),
         };
         // A table changed, or the session's privileges did (and with them,
         // perhaps, the row-level security predicates in the text): the

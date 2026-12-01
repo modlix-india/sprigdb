@@ -136,16 +136,6 @@
       "required": ["enabled"]
     },
     "worker": {"type": "object", "properties": {"replicas": {"type": "integer", "minimum": 0}}},
-    "operator": {
-      "type": "object",
-      "properties": {
-        "replicas": {"type": "integer", "minimum": 1},
-        "agentSidecar": {"type": "boolean"},
-        "readyTimeoutSeconds": {"type": "integer", "minimum": 60},
-        "controllerAdmin": {"type": "string"}
-      }
-    },
-    "nodeServices": {"type": "object", "properties": {"type": {"enum": ["LoadBalancer", "ClusterIP", "NodePort"]}, "nodePortHost": {"type": "string"}}},
     "tls": {
       "type": "object",
       "required": ["issuerRef"],
@@ -161,22 +151,6 @@
       "properties": {"repository": {"type": "string"}, "tag": {"type": "string"}, "pullPolicy": {"type": "string"}}
     },
     "settings": {"type": "object"},
-    "pools": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["name", "topology", "nodes", "storage", "maxClusters"],
-        "properties": {
-          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,40}$"},
-          "topology": {"enum": ["galera", "replication", "single"]},
-          "nodes": {"type": "integer", "minimum": 1, "maximum": 9},
-          "storage": {"type": "string"},
-          "storageClassName": {"type": "string"},
-          "minClusters": {"type": "integer", "minimum": 0},
-          "maxClusters": {"type": "integer", "minimum": 1}
-        }
-      }
-    },
     "monitoring": {"type": "object"},
     "networkPolicy": {"type": "object"}
   }

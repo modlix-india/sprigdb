@@ -166,3 +166,94 @@ fn a_shorter_tail_drops_more() {
     s.set_tail_bytes(5 * 1024);
     assert_eq!(s.entries.len(), 5);
 }
+
+/// Every index in `[lo, hi)` reads back as the entry with that index and
+/// the term the log records for it.
+fn assert_in_step(s: &GroupStorage, lo: u64, hi: u64) {
+    let got = s
+        .entries(lo, hi, None, GetEntriesContext::empty(false))
+        .unwrap();
+    assert_eq!(got.len() as u64, hi - lo);
+    for (e, i) in got.iter().zip(lo..hi) {
+        assert_eq!(e.index, i, "index {i} read back as entry {}", e.index);
+        assert_eq!(Some(e.term), s.term_at(i), "index {i}'s term");
+    }
+}
+
+/// SE1100: a new leader replaces the tail of a follower's log that memory
+/// still holds (the simulator's log, or the newest entries under a tail):
+/// the replaced entries leave memory, and every older index still reads its
+/// own entry. Before, the replaced tail stayed in memory ahead of the new
+/// entries, and each older index read the entry after it: a follower applied
+/// an uncommitted entry of the old leader's in place of a committed one
+/// (seeds `raft_idle` 460480716, `raft_gates` 710768527, `repl_gates` 893736347,
+/// `shards` 237719439).
+#[test]
+fn an_append_that_replaces_held_entries_keeps_every_index_in_step() {
+    // Everything held (no log store).
+    let mut s = GroupStorage::default();
+    s.append(&(1..=15).map(|i| ent(i, 7, 17)).collect::<Vec<_>>());
+    s.append(&[ent(15, 8, 0)]);
+    assert_eq!(s.last(), 15);
+    assert_eq!(s.entries.len(), 15);
+    assert_eq!(s.term_at(14), Some(7));
+    assert_eq!(s.term_at(15), Some(8));
+    assert_in_step(&s, 1, 16);
+    // More entries after the replacement, and a replacement of several.
+    s.append(&(16..=20).map(|i| ent(i, 8, 17)).collect::<Vec<_>>());
+    s.append(&(12..=13).map(|i| ent(i, 9, 17)).collect::<Vec<_>>());
+    assert_eq!(s.last(), 13);
+    assert_eq!(s.entries.len(), 13);
+    assert_in_step(&s, 1, 14);
+    assert_eq!(s.term_at(11), Some(7));
+    assert_eq!(s.term_at(12), Some(9));
+
+    // With a log store: the tail holds part of what is replaced.
+    let (log, ents) = written(30);
+    let mut s = GroupStorage::default();
+    s.append(&ents);
+    s.read_from(log, 7, 10 * 1024);
+    assert_eq!(s.entries.len(), 10, "21..=30 held");
+    s.append(&(25..=26).map(|i| ent(i, 9, 100)).collect::<Vec<_>>());
+    assert_eq!(s.last(), 26);
+    assert_eq!(s.entries.len(), 6, "21..=24 kept, 25..=26 new");
+    assert_eq!(s.reader.as_ref().unwrap().written, 24);
+    assert_in_step(&s, 1, 27);
+    assert_eq!(
+        s.entries(19, 27, None, GetEntriesContext::empty(false))
+            .unwrap()
+            .iter()
+            .map(|e| e.term)
+            .collect::<Vec<_>>(),
+        vec![2, 3, 3, 3, 3, 3, 9, 9]
+    );
+}
+
+/// SE1103: a cached snapshot taken before the last membership change applied
+/// here is not offered (its configuration is an older one), and a new one is
+/// asked for.
+#[test]
+fn a_snapshot_older_than_the_applied_membership_is_not_offered() {
+    let mut s = GroupStorage::default();
+    s.append(&(1..=40).map(|i| ent(i, 2, 17)).collect::<Vec<_>>());
+    let mut snap = Snapshot::default();
+    snap.mut_metadata().index = 30;
+    snap.mut_metadata().term = 2;
+    snap.mut_metadata().mut_conf_state().voters = vec![1, 2, 3];
+    snap.mut_metadata().mut_conf_state().learners = vec![4];
+    s.checkpoint(snap);
+    assert_eq!(s.snapshot(0, 1).unwrap().get_metadata().index, 30);
+    assert!(!s.take_wanted());
+    // 1 was removed at 35 (and may be added back as a learner after it).
+    s.set_conf_floor(35);
+    assert!(s.snapshot(0, 1).is_err());
+    assert!(s.take_wanted(), "a new snapshot is asked for");
+    // One taken at or after the change is offered.
+    let mut newer = Snapshot::default();
+    newer.mut_metadata().index = 38;
+    newer.mut_metadata().term = 2;
+    newer.mut_metadata().mut_conf_state().voters = vec![2, 3, 4];
+    newer.mut_metadata().mut_conf_state().learners = vec![1];
+    s.set_cached(newer);
+    assert_eq!(s.snapshot(0, 1).unwrap().get_metadata().index, 38);
+}

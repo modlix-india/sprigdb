@@ -16,8 +16,8 @@ meaning = "The statement waited longer than `limits.queue_timeout_ms` for an adm
 what_to_do = "Retry with backoff. If it happens often, find the long-running statements that hold the slots (the workload views or Studio's sessions page) and speed them up, or raise the active-statement limits for the tenant or user."
 
 [ER_SPRIG_MEMORY_LIMIT]
-meaning = "A statement needed more gateway memory than was left in the gateway's budget (`gateway.memory_limit_mb`), the tenant's (`limits.tenant_memory_mb`) or the user's, usually for sorting, merging or buffering results across shards."
-what_to_do = "Retry later, or make the statement lighter: add a `LIMIT`, filter on the distribution key so it runs on one shard, or stream results instead of buffering them. If the budget is too small for normal load, raise `limits.tenant_memory_mb` or `gateway.memory_limit_mb`."
+meaning = "A statement needed more gateway memory than was left in the gateway's budget (`gateway.memory_limit_mb`), the tenant's (`limits.tenant_memory_mb`) or the user's, usually for sorting, merging or buffering results across shards. On the storage engine it also comes from a write: the node was short of memory and the statement's first write waited `memory.write_wait_ms` (30 s) for room, or its transaction's changes needed more memory than the node could free after shrinking its caches. The statement was rolled back; the transaction is still open."
+what_to_do = "Retry later, or make the statement lighter: add a `LIMIT`, filter on the distribution key so it runs on one shard, or stream results instead of buffering them. For a write, retry it (the error is retryable), or split a very large write into smaller transactions; `sprig_memory_writes_refused_total` counts these refusals. If the budget is too small for normal load, raise `limits.tenant_memory_mb` or `gateway.memory_limit_mb`, or give the node more memory."
 
 [ER_SPRIG_LISTENER_RETIRED]
 meaning = "The listener the session connected to was moved to another address, disabled or had its TLS tightened, so the gateway closed the session at a safe point between statements."
@@ -1072,16 +1072,16 @@ meaning = "No search index with that name exists, or the table or collection it 
 what_to_do = "Check the index name with `sprigctl search list`, or create the index on the object."
 
 [ER_SPRIG_SEARCH_NO_INDEX_FOR_MATCH]
-meaning = "A `MATCH ... AGAINST` names columns that no search index covers."
-what_to_do = "Create a search index over those columns with `CREATE SEARCH INDEX`, or match on the columns an existing index covers."
+meaning = "A `MATCH ... AGAINST` names columns that no search index covers. On the storage engine: the table has search indexes, but no `FULLTEXT` key or search index covers exactly the `MATCH` columns; or a search uses a search index the storage engine can't follow (a `TEXT` field on a column that isn't a character column, or columns of two character sets)."
+what_to_do = "Create a search index or `FULLTEXT` key over exactly those columns, or match on the columns an existing index covers. For an index the engine can't follow, drop it and create one whose `TEXT` fields are character columns of one character set."
 
 [ER_SPRIG_SEARCH_QUERY_SYNTAX]
 meaning = "The search query string or an operator in it is malformed, or a request option such as the consistency level is unknown."
 what_to_do = "Correct the query at the point the message names."
 
 [ER_SPRIG_SEARCH_UNSUPPORTED]
-meaning = "The search asks for a feature SprigDB doesn't offer, such as sorting by anything but score in `Search.Query`, `WITH QUERY EXPANSION`, a MariaDB `FULLTEXT` index while `search.fulltext_ddl` is `reject`, or, over Redis, an `FT.*` option SprigDB doesn't offer: `ON JSON`, `GEO`, `VECTOR` or `GEOSHAPE` fields, `PHONETIC`, custom `STOPWORDS`, an unknown `LANGUAGE`, `FILTER` or `TEMPORARY` in `FT.CREATE`, or `GEOFILTER` in `FT.SEARCH`. Redis clients get an error starting `SPRIG SEARCH_UNSUPPORTED 39823`."
-what_to_do = "Use a supported form: `CREATE SEARCH INDEX` instead of `FULLTEXT`, and sort results in the application if needed. With `FT.*`, drop the option the message names: index hashes with `ON HASH` and `TEXT`, `TAG` or `NUMERIC` fields. A retry won't help."
+meaning = "The search asks for a feature SprigDB doesn't offer, such as sorting by anything but score in `Search.Query`, `WITH QUERY EXPANSION`, a MariaDB `FULLTEXT` index while `search.fulltext_ddl` is `reject`, or, over Redis, an `FT.*` option SprigDB doesn't offer: `ON JSON`, `GEO`, `VECTOR` or `GEOSHAPE` fields, `PHONETIC`, custom `STOPWORDS`, an unknown `LANGUAGE`, `FILTER` or `TEMPORARY` in `FT.CREATE`, or `GEOFILTER` in `FT.SEARCH`. On the storage engine also a `regex` operator in a search, and a search on a search index made with `CREATE SEARCH INDEX` on a collection or a key-value namespace. Redis clients get an error starting `SPRIG SEARCH_UNSUPPORTED 39823`."
+what_to_do = "Use a supported form: `CREATE SEARCH INDEX` instead of `FULLTEXT`, and sort results in the application if needed. With `FT.*`, drop the option the message names: index hashes with `ON HASH` and `TEXT`, `TAG` or `NUMERIC` fields. On the storage engine, search a collection with MongoDB's `text` index and `$text`, or a `type: \"search\"` index and `$search`. A retry won't help."
 
 [ER_SPRIG_SEARCH_INDEX_NOT_READY]
 meaning = "The search index is still being built, so it can't answer yet."

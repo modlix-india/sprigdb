@@ -10,6 +10,12 @@
 //! under `SPRIG_SEARCH_DIR` (default `<temp>/sprig-search/<gateway id>`).
 //! Both run the same copy runtime (`sprig_search::copy`).
 //!
+//! **Engine tables** have no copies: a search index on a table of the
+//! storage engine is the table's apply-time full-text index (SE1011), and
+//! [`SearchService::query`], `prepare` and `state` answer from it
+//! (`crate::engine::fulltext::api`, SE1060, SE1061). Indexes on the
+//! engine's collections and namespaces are refused there (39823).
+//!
 //! ```text
 //! query(index, ops, consistency):
 //!   latest / own_writes: targets := every DC cluster's @@gtid_binlog_pos now
@@ -57,6 +63,8 @@ use crate::session::SessionTable;
 use crate::tenant::TenantServices;
 
 pub use runtime::Runtime;
+
+use crate::engine::fulltext::api::Route as EngineRoute;
 
 pub use sprig_search::settings::*;
 
@@ -366,6 +374,18 @@ impl SearchService {
         customs: &[CustomAnalyzer],
         wait: Duration,
     ) -> Result<()> {
+        // A search index on an engine table is its apply-time full-text
+        // index: no copy, no seed (SE1061).
+        match self.engine_route(tenant, def).await? {
+            EngineRoute::Table(t) => {
+                return crate::engine::fulltext::api::prepare(tenant.0, &t, def, wait).await;
+            }
+            EngineRoute::Refused(m) => {
+                tracing::info!(index = def.name, reason = m, "search index not served");
+                return Ok(());
+            }
+            EngineRoute::Copies => {}
+        }
         let r = if self.on_workers().await {
             let k = self.knobs();
             self.remote.ensure(tenant, def, customs, k.copies).await?;
@@ -392,6 +412,16 @@ impl SearchService {
             tracing::info!(index = def.name, error = %e, "search index still building");
         }
         Ok(())
+    }
+
+    /// Where `def` is served: on an engine table, refused on the engine,
+    /// or by copies (a tenant without engine databases).
+    ///
+    /// # Errors
+    /// The catalog's.
+    async fn engine_route(&self, tenant: TenantId, def: &IndexDef) -> Result<EngineRoute> {
+        let cat = self.catalog.snapshot(tenant, 0).await?;
+        Ok(crate::engine::fulltext::api::route(&cat, def))
     }
 
     /// Each DC cluster's position now (`latest` and `own_writes`).
@@ -421,6 +451,22 @@ impl SearchService {
         ops: Vec<Op>,
         consistency: Consistency,
     ) -> Result<(Vec<Answer>, String)> {
+        // Engine tables: the apply-time full-text index, which every
+        // search reads after the unit's commits up to its start (SE1060).
+        match self.engine_route(tenant, def).await? {
+            EngineRoute::Table(t) => {
+                return crate::engine::fulltext::api::query(
+                    tenant.0,
+                    t,
+                    Arc::clone(def),
+                    query,
+                    ops,
+                )
+                .await;
+            }
+            EngineRoute::Refused(m) => return Err(crate::engine::fulltext::api::refused(m)),
+            EngineRoute::Copies => {}
+        }
         let k = self.knobs();
         let targets = match consistency {
             Consistency::StaleOk => Vec::new(),
@@ -467,6 +513,14 @@ impl SearchService {
     /// Whether a copy of `def` is ready, and where (`SHOW SEARCH
     /// INDEXES`, `$listSearchIndexes`).
     pub async fn state(&self, tenant: TenantId, def: &IndexDef) -> (bool, String) {
+        match self.engine_route(tenant, def).await {
+            Ok(EngineRoute::Table(t)) => {
+                return crate::engine::fulltext::api::state(tenant.0, &t, def).await;
+            }
+            Ok(EngineRoute::Refused(m)) => return (false, m),
+            Ok(EngineRoute::Copies) => {}
+            Err(e) => return (false, e.message),
+        }
         if let Some(rt) = lock(&self.runtimes)
             .get(&(tenant.0, def.index_id))
             .filter(|r| r.def.generation == def.generation)

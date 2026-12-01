@@ -120,6 +120,21 @@ pub trait Faults: Send + Sync {
     }
     /// Degrades the link between `a` and `b`, both ways.
     async fn link(&self, a: &Node, b: &Node, fault: LinkFault) -> Result<FaultId>;
+    /// Delivers a copy of every message of at least `min_bytes` from a node
+    /// of `from` to a node of `to` again, `delay` after it was sent (a late
+    /// duplicate), until healed. Injectors that can't do it refuse.
+    async fn echo(
+        &self,
+        from: &[Node],
+        to: &[Node],
+        delay: Duration,
+        min_bytes: usize,
+    ) -> Result<FaultId> {
+        let _ = (from, to, delay, min_bytes);
+        Err(SprigError::internal(
+            "late duplicates are not supported by this fault injector",
+        ))
+    }
     /// `SIGKILL`, then a restart.
     async fn kill(&self, n: &Node) -> Result<()>;
     /// Freezes the node (`SIGSTOP`, `docker pause`) until healed.

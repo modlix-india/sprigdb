@@ -4,8 +4,8 @@
 //! Under systemd, `NOTIFY_SOCKET` names a datagram socket. The process
 //! sends `READY=1` once the role reports ready, and `WATCHDOG=1` every half
 //! `WATCHDOG_USEC` while the process watchdog ticks: a stalled runtime
-//! stops the pings and systemd restarts the unit (for the agent, after its
-//! own watchdog has fenced the node). Outside systemd nothing is sent.
+//! stops the pings and systemd restarts the unit. Outside systemd nothing
+//! is sent.
 
 use std::time::Duration;
 

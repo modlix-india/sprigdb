@@ -45,8 +45,8 @@ Each protocol has its own listener. MySQL (3306), MariaDB (3307) and HTTP (8080,
 | Tables | Read and write | No | No | Through a mapped graph | Change topics | Change exchanges | `sql:execute`, `sql:query` |
 | Documents | Read (JSON functions) | Read and write | No | No | No | No | MongoDB commands with `"language": "mongo"` |
 | Key-value | Read (the Redis databases' read-only tables) | No | Read and write (Redis databases) | No | No | No | `KeyValue` API (namespaces) |
-| Vectors | `VEC_DISTANCE_*` over binary strings, embedded columns | No (`$vectorSearch` not on the engine yet) | No | No | No | No | No |
-| Full-text search | `MATCH ... AGAINST` | No (not on the engine yet) | No (not on the engine yet) | No | No | No | No |
+| Vectors | `VECTOR(n)` columns, `VECTOR INDEX`, `VEC_DISTANCE_*`, embedded columns | `$vectorSearch` | `FT.SEARCH` with `KNN` | Vector indexes | No | No | `Vectors` API |
+| Full-text search | `MATCH ... AGAINST`, `sprig_search()` | `$text`, `$search`, `$searchMeta` | `FT.SEARCH` text queries | No | No | No | `Search.Query` |
 | Graphs | `CREATE GRAPH`, `GRAPH_TABLE` | No | No | Cypher | No | No | `"language": "cypher"` or `"gql"` |
 | Geospatial | Geometry columns (no spatial functions yet) | No (`2dsphere` not on the engine yet) | `GEO*` commands | No | No | No | No |
 | Analytics | Analytic queries over your tables | No | No | No | No | No | `Analytics` API |

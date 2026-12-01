@@ -27,9 +27,6 @@ gateway:
     amqp: {enabled: true, port: 5672}
     amqps: {enabled: true, port: 5671}
 worker: {replicas: 1}
-operator: {replicas: 1, agentSidecar: false}
-nodeServices: {type: ClusterIP}
-pools: []
 tls:
   enabled: true
   issuerRef: {kind: ClusterIssuer, name: smoke-ca}

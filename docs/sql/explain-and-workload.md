@@ -45,7 +45,7 @@ EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE total > 20;
 
 ### EXPLAIN of full-text searches
 
-`EXPLAIN` of a statement with `MATCH … AGAINST` on a table's `FULLTEXT` key shows its plan. `sprig_search()` isn't on the storage engine yet.
+`EXPLAIN` of a statement with `MATCH … AGAINST` on a table's `FULLTEXT` key or search index shows its plan, with access type `fulltext` and the key's name. `EXPLAIN` of `sprig_search()` adds its `SEARCH` row.
 
 ## EXPLAIN FORMAT=SPRIG (MariaDB layout)
 

@@ -87,6 +87,9 @@ pub struct RecoveredGroup {
     /// Entries after the snapshot.
     pub entries: Vec<Entry>,
     /// Set when the group was removed from this node: the removal's index.
+    /// Kept until a snapshot is installed, also when a replica created
+    /// again wrote its hard state meanwhile (the group then recovers as
+    /// removed, and a leader creates the replica again).
     pub tombstone: Option<u64>,
 }
 
@@ -100,7 +103,13 @@ impl RecoveredGroup {
             };
             return;
         }
-        self.tombstone = None;
+        // As on raft-engine (EngineLogStore), the tombstone goes only with
+        // an installed snapshot (the log's clean start): a replica created
+        // again writes its term and vote before it gets one, and a restart
+        // meanwhile must still find the removal (SE1104).
+        if matches!(w.snapshot, Some(SnapshotWrite::Install(_))) {
+            self.tombstone = None;
+        }
         match &w.snapshot {
             Some(SnapshotWrite::Install(s)) => {
                 self.entries.clear();

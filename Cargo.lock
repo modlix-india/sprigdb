@@ -5519,30 +5519,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sprig-agent"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "axum",
- "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
- "metrics",
- "mysql_async",
- "serde",
- "serde_json",
- "sprig-cluster",
- "sprig-common",
- "sprig-meta",
- "sprig-provision",
- "sprig-txn",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
 name = "sprig-ai"
 version = "0.0.1"
 dependencies = [
@@ -5806,7 +5782,6 @@ dependencies = [
  "serde_json",
  "sprig-advisor",
  "sprig-ai",
- "sprig-api",
  "sprig-approvals",
  "sprig-auth",
  "sprig-balancer",
@@ -5835,7 +5810,6 @@ dependencies = [
  "sprig-workload",
  "tokio",
  "tokio-rustls",
- "tonic",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -6258,34 +6232,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twox-hash",
- "uuid",
-]
-
-[[package]]
-name = "sprig-operator"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "getrandom 0.3.4",
- "http-body-util",
- "hyper",
- "hyper-util",
- "metrics",
- "mysql_async",
- "rustls",
- "serde",
- "serde_json",
- "sprig-binlog",
- "sprig-cluster",
- "sprig-common",
- "sprig-provision",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
  "uuid",
 ]
 
@@ -6925,12 +6871,10 @@ dependencies = [
  "clap",
  "mimalloc",
  "serde_json",
- "sprig-agent",
  "sprig-common",
  "sprig-controller",
  "sprig-docs",
  "sprig-gateway",
- "sprig-operator",
  "sprig-settings",
  "sprig-worker",
  "tokio",

@@ -1,7 +1,6 @@
 ---
 # Install the package, etcd where needed, certificates and the small
-# sprigdb.toml; start the agent on database hosts so they join the free
-# pool.
+# sprigdb.toml, then start this host's units.
 - name: Install the sprigdb package (deb)
   ansible.builtin.apt:
     deb: "{{ sprigdb_package_dir }}/sprigdb_{{ sprigdb_version }}_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}.deb"
@@ -117,4 +116,4 @@
     enabled: true
     state: started
     daemon_reload: true
-  loop: "{{ sprigdb_roles | map('replace', 'db', 'agent') | map('replace', 'etcd', 'etcd-dc') | list }}"
+  loop: "{{ sprigdb_roles | map('replace', 'etcd', 'etcd-dc') | list }}"

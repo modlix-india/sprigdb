@@ -4,9 +4,6 @@ It needs cert-manager and trust-manager in this cluster.
 {{- else }}
 TLS is off (tls.enabled=false): development only.
 {{- end }}
-{{- if .Values.pools }}
-MariaDB pools are configured (values.pools), so it also needs mariadb-operator.
-{{- end }}
 Admin API: {{ include "sprigdb.adminEndpoint" . }}
 Client listeners: mysql 3306, mariadb 3307, http 8080, https 8443
 {{- range $name := splitList "," (include "sprigdb.optionalListeners" .) }}
@@ -22,5 +19,3 @@ Client certificates asked for:
 {{- if ne $m "off" }} {{ $name }}={{ $m }}{{ end }}
 {{- end }}
 {{- if not (include "sprigdb.anyClientCert" .) }} none (gateway.clientTls.clientCert){{ end }}
-Pools: {{ range .Values.pools }}{{ .name }} ({{ .topology }}, {{ .minClusters | default 0 }}-{{ .maxClusters }}) {{ end }}
-  kubectl -n {{ .Release.Namespace }} get sprigclusters

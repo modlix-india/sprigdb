@@ -8,6 +8,7 @@
 //! ([`select`]).
 
 pub(crate) mod select;
+pub(crate) mod values;
 
 use std::sync::Arc;
 
@@ -24,6 +25,10 @@ use sprig_proto_mysql::{ColumnDef, StatusFlags};
 use super::PassSession;
 use super::tenant::Step;
 use crate::pipeline::{ExecCtx, ResultSink, RowFormat};
+
+/// The header naming the tenant that published a record: the server
+/// writes it (`exec::inherit_msg`'s own constant).
+const ORIGIN_HEADER: &str = "x-sprig-origin-tenant";
 
 impl PassSession {
     fn streams_status(&self, more: bool) -> StatusFlags {
@@ -51,15 +56,90 @@ impl PassSession {
         self.engine_streams(cx, text, more, format, cat, out).await
     }
 
-    /// `COM_STMT_PREPARE` of a publish into a stream: none (see
-    /// [`Self::stream_publish`]).
-    #[allow(clippy::unused_self)]
+    /// `COM_STMT_PREPARE` of a publish into a stream of an engine database
+    /// (`INSERT INTO <stream> ...`, or `... FOR TENANT | FOR ALL TENANTS |
+    /// IN TENANT`): kept as the client's text, run at each execute as the
+    /// text form runs it, with the bound values written in as literals
+    /// (SE1027). Its values that aren't literals are evaluated then, as for
+    /// the text form (SE1024). `None` for any other statement.
     pub(super) fn streams_prepare(
         &mut self,
-        _sql: &Bytes,
-        _charset: u16,
+        sql: &Bytes,
+        charset: u16,
     ) -> Option<crate::pipeline::ExecSummary> {
-        None
+        if !self.prepared_publish(sql) {
+            return None;
+        }
+        let (lex, _) = self.lex_opts();
+        let n = sprig_sql::lex::lex(sql, &lex)
+            .map(|t| {
+                t.iter()
+                    .filter(|t| t.kind == sprig_sql::lex::TokenKind::Param)
+                    .count()
+            })
+            .unwrap_or(0);
+        // More than a prepared statement can carry: left to the paths
+        // after this one, which answer 1390.
+        let n = u16::try_from(n).ok()?;
+        let mut st = super::stmt::Stmt::deferred(sql.clone(), Vec::new());
+        st.params = n;
+        st.deferred_params = true;
+        st.client = Some(sql.clone());
+        let stmt = self.stmts.insert(st);
+        metrics::gauge!("sprig_mysql_prepared_statements", "persona" => self.persona.as_str())
+            .increment(1.0);
+        Some(crate::pipeline::ExecSummary {
+            status: None,
+            prepared: Some(crate::pipeline::PreparedMeta {
+                stmt,
+                params: (0..n)
+                    .map(|_| crate::pipeline::text_column("?", charset))
+                    .collect(),
+                columns: Vec::new(),
+                warnings: 0,
+            }),
+            db: None,
+        })
+    }
+
+    /// Whether `sql` is a publish into a stream of an engine database: an
+    /// `INSERT` into one of the tenant's streams, or one with a `FOR
+    /// TENANT`, `FOR ALL TENANTS` or `IN TENANT` clause (which only
+    /// publishes take).
+    fn prepared_publish(&self, sql: &[u8]) -> bool {
+        let Some(ts) = self.tenant.as_deref() else {
+            return false;
+        };
+        if ts.types.internal || ts.principal.must_change_password {
+            return false;
+        }
+        let Some(eng) = crate::kafka::engine::streams() else {
+            return false;
+        };
+        let (lex, _) = self.lex_opts();
+        let Ok(sprig_streams::grammar::Stmt::Insert(ins)) =
+            sprig_streams::grammar::classify(sql, &lex)
+        else {
+            return false;
+        };
+        if let Ok(text) = std::str::from_utf8(sql)
+            && let Ok(Some(_)) = sprig_inherit::msg::grammar::insert_target(text, &lex)
+        {
+            return true;
+        }
+        let Some(db) = ins.target.db.clone().or_else(|| self.current_logical()) else {
+            return false;
+        };
+        // Streams are stored only on the engine's stream log.
+        let tenant = ts.tenant.0;
+        let full = format!("{db}.{}", ins.target.name);
+        match eng.topic(tenant, &full) {
+            Ok(Some(_)) => true,
+            Ok(None) => eng
+                .topics(tenant)
+                .is_ok_and(|all| all.iter().any(|t| t.name.eq_ignore_ascii_case(&full))),
+            Err(_) => false,
+        }
     }
 
     /// After a successful `ALTER TABLE t SPRIG SET | RESET (...)`: nothing.
@@ -185,6 +265,24 @@ impl PassSession {
             return Ok(None);
         };
         let (lex, _) = self.lex_opts();
+        // Values that aren't literals, evaluated and written in (SE1024);
+        // their error is the statement's only when it is a publish.
+        let mut values_failed = None;
+        let written = if values::has_expressions(sql, lex) {
+            let read = self.engine_with_var_reads(cx, sql);
+            let session = self.engine_expr_session(cx);
+            match values::literalize(read.as_deref().unwrap_or(sql), lex, &session) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => read,
+                Err(e) => {
+                    values_failed = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let sql = written.as_deref().unwrap_or(sql);
         let mut selected: Option<select::Answer> = None;
         let planned = {
             let host = EngineStreamHost {
@@ -254,8 +352,35 @@ impl PassSession {
         let (eng, plan) = match planned {
             Ok(None) => return Ok(None),
             Ok(Some(x)) => x,
-            Err(e) => return Ok(Some(self.fail(out, &e).await?)),
+            // A publish whose values failed to evaluate: that error.
+            Err(e) => {
+                let e = values_failed.unwrap_or(e);
+                return Ok(Some(self.fail(out, &e).await?));
+            }
         };
+        let mut plan = plan;
+        // The server's own headers can't be forged: a client's
+        // `x-sprig-origin-tenant` is this tenant's name (SE1029).
+        if let sprig_streams::seg::sql::Plan::Publish { batches, .. } = &mut plan {
+            let me = self
+                .tenant
+                .as_deref()
+                .and_then(|t| t.principal.tenant_name.clone())
+                .unwrap_or_default();
+            for r in batches.iter_mut().flat_map(|(_, b)| b.iter_mut()) {
+                if r.headers
+                    .iter()
+                    .any(|h| h.key.eq_ignore_ascii_case(ORIGIN_HEADER))
+                {
+                    r.headers
+                        .retain(|h| !h.key.eq_ignore_ascii_case(ORIGIN_HEADER));
+                    r.headers.push(sprig_proto_kafka::records::Header {
+                        key: ORIGIN_HEADER.to_owned(),
+                        value: Some(me.as_bytes().to_vec()),
+                    });
+                }
+            }
+        }
         let status = self.streams_status(more);
         let step = Step {
             errored: false,

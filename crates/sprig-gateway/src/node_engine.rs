@@ -132,6 +132,9 @@ pub const RAFT_JOIN_VAR: &str = "SPRIGDB_ENGINE_RAFT_JOIN";
 pub const STREAM_GROUPS_VAR: &str = "SPRIGDB_ENGINE_STREAM_GROUPS";
 /// The variable that turns the Raft log writer thread off (`false`).
 pub const RAFT_LOG_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_LOG_THREAD";
+/// The variable that turns the Raft apply threads off (`false`): the
+/// driver applies committed entries itself, as before SE1090.
+pub const RAFT_APPLY_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_APPLY_THREAD";
 /// The variable that turns writing stream appends once off (`false`).
 pub const STREAM_WRITE_ONCE_VAR: &str = "SPRIGDB_ENGINE_STREAM_WRITE_ONCE";
 /// The variable that turns LZ4 on uncompressed stream batches off
@@ -1219,6 +1222,9 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
                 },
                 log_writer_thread: !std::env::var(RAFT_LOG_THREAD_VAR)
                     .is_ok_and(|v| v.trim().eq_ignore_ascii_case("false")),
+                // Committed entries applied on threads of their own (SE1090).
+                apply_off_driver: !std::env::var(RAFT_APPLY_THREAD_VAR)
+                    .is_ok_and(|v| v.trim().eq_ignore_ascii_case("false")),
                 // Unit snapshots built, sent and received as files beside
                 // the Raft log; paced by `replication.snapshot_mb_per_second`
                 // (its default until the ops loop reads the setting).
@@ -1545,6 +1551,9 @@ pub fn units_report() -> serde_json::Value {
             "heartbeats_coalesced": st.heartbeats_coalesced,
             "appends_deduplicated": st.appends_deduplicated,
             "applies_deferred": st.applies_deferred,
+            "persist_holds": st.persist_holds,
+            "apply_barrier_waits": st.apply_barrier_waits,
+            "stale_snapshots_refused": st.stale_snapshots_refused,
         },
     })
 }

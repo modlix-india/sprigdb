@@ -31,8 +31,10 @@ use crate::store::{Batch, StoreError, Ticket, Unit};
 mod kv;
 mod script;
 mod search;
+
 pub use kv::{KvEntry, KvPre, check_key, fresh_version, store_error, version_of};
 pub use script::ScriptTxn;
+pub use search::{TextField, TextFilter, TextHost, TextKind, set_text_host};
 
 /// A batch's replies and the ticket they wait for.
 type Outcome<T> = Result<(Vec<Frame>, T), StoreError>;

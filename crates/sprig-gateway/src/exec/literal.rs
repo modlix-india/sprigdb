@@ -157,16 +157,21 @@ const INTRODUCERS: &[&str] = &[
 /// character both servers read it as. A string with a character set
 /// introducer is not text of the client's character set (the servers take
 /// its bytes as the introducer's), so it is written as `_cs X'..'` with
-/// its bytes, escapes undone: `_binary'\xFC'` stays the byte 0xFC and
-/// `_utf8mb4'\xC3\xBC'` stays `ü`. `_latin1'..'` is the client's own
-/// character set: converted like the rest.
+/// its bytes, escapes undone: `_binary'\xFC'` stays the byte 0xFC,
+/// `_utf8mb4'\xC3\xBC'` stays `ü` and `_latin1'\xFC'` stays the `latin1`
+/// byte 0xFC (lead-small, SE1023).
 ///
 /// A `binary` client (`SET NAMES binary`) sends bytes: each string that
 /// holds a byte past ASCII is written as `_binary X'..'` (its bytes, as
 /// the servers keep them), and nothing else changes.
 ///
-/// `None` when nothing changes: a UTF-8 or `ascii` client, or text that
-/// is all ASCII.
+/// A UTF-8 client's text that isn't UTF-8 (`_binary'<bytes>'` or
+/// `_latin1'\xFC'` written with raw bytes, as drivers send byte values):
+/// each introduced string is written as `_cs X'..'`, and nothing else
+/// changes (SE1023).
+///
+/// `None` when nothing changes: a UTF-8 or `ascii` client's UTF-8 text,
+/// or text that is all ASCII.
 #[must_use]
 pub(crate) fn client_text(
     sql: &[u8],
@@ -174,16 +179,19 @@ pub(crate) fn client_text(
     lex: sprig_sql::lex::LexOptions,
 ) -> Option<Vec<u8>> {
     use sprig_sql::lex::{TokenKind, lex as lex_tokens, string_value};
-    let binary = match client {
-        Client::Latin1 => false,
-        Client::Binary => true,
+    // `utf8`: a UTF-8 client's text that isn't UTF-8 (introduced strings
+    // only).
+    let (binary, utf8) = match client {
+        Client::Latin1 => (false, false),
+        Client::Binary => (true, false),
+        Client::Utf8 if std::str::from_utf8(sql).is_err() => (false, true),
         _ => return None,
     };
     if sql.is_ascii() {
         return None;
     }
     let latin1 = |out: &mut Vec<u8>, b: &[u8]| {
-        if binary {
+        if binary || utf8 {
             out.extend_from_slice(b);
             return;
         }
@@ -216,7 +224,6 @@ pub(crate) fn client_text(
             let w = p.bytes(sql);
             let cs = w.strip_prefix(b"_")?;
             if p.kind != TokenKind::Word
-                || (cs.eq_ignore_ascii_case(b"latin1") && !binary)
                 || !INTRODUCERS
                     .iter()
                     .any(|n| n.as_bytes().eq_ignore_ascii_case(cs))
@@ -249,6 +256,19 @@ pub(crate) fn client_text(
             }
             string_value(b, lex.no_backslash_escapes)
         };
+        // `N'..'`: the servers take its bytes as utf8mb3, as an
+        // introducer's (SE1023).
+        let national = || {
+            if t.kind != TokenKind::NationalString || b.is_ascii() {
+                return None;
+            }
+            string_value(b.get(1..)?, lex.no_backslash_escapes)
+        };
+        if let Some(v) = national() {
+            out.extend_from_slice(hex("_utf8mb3 ", &v).as_bytes());
+            prev = Some(i);
+            continue;
+        }
         match introduced() {
             // ` X'..'`: `_utf8mb4'x'` has no space to keep the two apart.
             Some(v) => out.extend_from_slice(hex(" ", &v).as_bytes()),
@@ -469,15 +489,31 @@ mod tests {
             t(b"SELECT _binary'\xfc\\'', _utf8mb4 '\xc3\xbc', HEX('\xfc')").as_deref(),
             Some("SELECT _binary X'FC27', _utf8mb4  X'C3BC', HEX('ü')")
         );
-        // `_latin1` is the client's own set; a word that names no
+        // `_latin1` keeps its bytes too (SE1023); a word that names no
         // character set is no introducer; two parts stay text.
         assert_eq!(
             t(b"SELECT _latin1'\xfc', _id '\xfc', _binary'\xfc' 'x'").as_deref(),
-            Some("SELECT _latin1'ü', _id 'ü', _binary'ü' 'x'")
+            Some("SELECT _latin1 X'FC', _id 'ü', _binary'ü' 'x'")
         );
         // Nothing to convert.
         assert_eq!(t(b"SELECT 'abc'"), None);
         assert_eq!(client_text(b"SELECT '\xc3\xbc'", &Client::Utf8, lex), None);
+        // A UTF-8 client's raw bytes in introduced strings: their bytes;
+        // the rest as written (SE1023).
+        assert_eq!(
+            client_text(
+                b"SELECT _binary'\xff\x00', _latin1'\xfc', '\xc3\xbc'",
+                &Client::Utf8,
+                lex
+            )
+            .as_deref(),
+            Some(&b"SELECT _binary X'FF00', _latin1 X'FC', '\xc3\xbc'"[..])
+        );
+        // `N'..'` keeps its bytes as utf8mb3 (SE1023).
+        assert_eq!(
+            t(b"SELECT N'\xfc', N'abc'").as_deref(),
+            Some("SELECT _utf8mb3 X'FC', N'abc'")
+        );
         // A binary client: strings past ASCII as their bytes; ASCII ones,
         // aliases and the rest as written.
         assert_eq!(

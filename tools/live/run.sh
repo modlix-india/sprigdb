@@ -17,6 +17,11 @@
 #   mongo         the gateway's MongoDB listener against a reference MongoDB 8.0.34
 #                 (sprig-proto-mongo: driver_live, expr_live, stage_diff_live).
 #                 Needs Docker and the stack's binaries.
+#   elle          Elle list-append on engine databases (sprig-testkit: elle_engine) on a
+#                 three-gateway stack with placement on: gateway 1's MariaDB port at
+#                 SERIALIZABLE and REPEATABLE READ (snapshot isolation), then its MySQL
+#                 port at SERIALIZABLE. Needs Docker (builds sprigdb-elle:dev if missing)
+#                 and the stack's binaries (a release build in SPRIG_LIVE_BIN is faster).
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release), and
@@ -69,6 +74,10 @@ ref_mongo() { # a reference MongoDB on 127.0.0.1:$REF+1
     done
     die "the reference MongoDB didn't start"
 }
+elle_image() { # elle-cli's image, built once
+    docker image inspect sprigdb-elle:dev >/dev/null 2>&1 ||
+        docker build -q -t sprigdb-elle:dev "$ROOT/deploy/compose/elle" >/dev/null
+}
 stack_up() { # the stack with one gateway and tenant "live"
     "$STACK" up 1
     "$STACK" tenant live sprig-live-app
@@ -115,6 +124,21 @@ suite() {
         p=$("$STACK" port 1 mongo)
         export SPRIG_TEST_MONGO_URI="mongodb://live.app:sprig-live-app@127.0.0.1:$p/?authSource=admin&directConnection=true"
         tests sprig-proto-mongo driver_live expr_live stage_diff_live
+        ;;
+    elle)
+        elle_image
+        STACK_STARTED=1
+        SPRIG_LIVE_PLACEMENT=on "$STACK" up 3
+        "$STACK" tenant elle elle-pw-1
+        export SPRIG_TEST_ELLE=1
+        local port
+        for port in mariadb mysql; do
+            say "elle on gateway 1's $port port"
+            # MySQL's REPEATABLE READ is not snapshot isolation: checked on MariaDB's port only.
+            SPRIG_TEST_ELLE_RR_SI=$([[ $port == mariadb ]] && echo 1 || echo 0) \
+                SPRIG_TEST_ELLE_URL="mysql://elle.app:elle-pw-1@127.0.0.1:$("$STACK" port 1 "$port")" \
+                tests sprig-testkit elle_engine -- --nocapture
+        done
         ;;
     *) die "unknown suite $1 (run.sh list)" ;;
     esac

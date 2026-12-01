@@ -47,9 +47,8 @@ It does jobs that otherwise need a DBA and an operations team:
 | `sprigdb gateway` | Every node; one per machine | The SprigDB node: every client listener, logins, planning and execution, the logic layer, and the storage engine with its data on the machine's disk |
 | `sprigdb controller` | Every data centre; one leader per data centre | Creating tenants and placing their data on nodes, node health and removal, settings, automatic indexing decisions, scheduling jobs |
 | `sprigdb worker` | Every data centre, as many as you need | Work that leaves the data: sinks to outside systems, and scheduled jobs that only call out |
-| `sprigdb operator` | One per Kubernetes cluster | Runs SprigDB on Kubernetes |
 
-The binary still has an `agent` role, which installs and watches MariaDB on VMs for the earlier MariaDB-based design. Nodes on the storage engine don't use it.
+On Kubernetes the [Helm chart](../operate/deploy-kubernetes.md) runs these roles; there is no separate Kubernetes operator.
 
 `sprigctl` is the operator's command-line tool, and `sprig` is the shell for everyone. [Studio](../tools/studio.md) is the browser workspace, served by every gateway.
 

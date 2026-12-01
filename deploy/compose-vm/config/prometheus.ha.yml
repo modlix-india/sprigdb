@@ -1,6 +1,6 @@
 # Prometheus for a data center on several VMs (RUNBOOK.md, "Monitoring"):
-# every VM's gateway, controller, worker and agent, at the telemetry ports
-# compose.ha.yaml and compose.db-ha.yaml publish on the private addresses.
+# every VM's gateway, controller and worker, at the telemetry ports
+# compose.ha.yaml publishes on the private addresses.
 # The targets file comes from `sprig-vm.sh monitoring-config`
 # (SPRIG_VM_HOSTS) and is re-read when it changes.
 global:

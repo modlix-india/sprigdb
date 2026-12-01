@@ -83,6 +83,17 @@ fn scenario(s: &dyn LogStore) -> Vec<RecoveredGroup> {
         true,
     )
     .unwrap();
+    // A replica of group 2 created again writes its term before any
+    // snapshot: the removal still holds after a restart (SE1104).
+    s.write(
+        &batch(vec![GroupWrite {
+            group: 2,
+            hard_state: Some(hs(9, 0)),
+            ..GroupWrite::default()
+        }]),
+        true,
+    )
+    .unwrap();
     s.recover().unwrap()
 }
 
@@ -116,6 +127,19 @@ fn the_simulated_disk_folds_batches_like_a_log() {
     let r = s.recover().unwrap();
     assert!(r[0].entries.is_empty());
     assert_eq!(r[0].snapshot.get_metadata().index, 20);
+    // Group 2's new replica installs a snapshot: the removal is over.
+    s.write(
+        &batch(vec![GroupWrite {
+            group: 2,
+            snapshot: Some(SnapshotWrite::Install(snap(12, 9, b"at12"))),
+            ..GroupWrite::default()
+        }]),
+        true,
+    )
+    .unwrap();
+    let r = s.recover().unwrap();
+    assert_eq!(r[1].tombstone, None);
+    assert_eq!(r[1].snapshot.get_metadata().index, 12);
 }
 
 #[test]
@@ -184,6 +208,21 @@ fn raft_engine_holds_the_same_log() {
     let r = s.recover().unwrap();
     assert!(r[0].entries.is_empty(), "{:?}", r[0].entries);
     assert_eq!(r[0].snapshot.get_metadata().index, 9);
+    // Group 2's new replica installs a snapshot: the removal is over.
+    s.write(
+        &batch(vec![GroupWrite {
+            group: 2,
+            snapshot: Some(SnapshotWrite::Install(snap(12, 9, b"at12"))),
+            ..GroupWrite::default()
+        }]),
+        true,
+    )
+    .unwrap();
+    drop(s);
+    let s = EngineLogStore::open(&dir, SyncMode::Full, None).unwrap();
+    let r = s.recover().unwrap();
+    assert_eq!(r[1].tombstone, None);
+    assert_eq!(r[1].snapshot.get_metadata().index, 12);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }

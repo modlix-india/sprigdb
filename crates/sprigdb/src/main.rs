@@ -1,5 +1,5 @@
 //! `sprigdb`: the one server binary. The role is a subcommand:
-//! `sprigdb gateway`, `controller`, `worker`, `agent` or `operator`.
+//! `sprigdb gateway`, `controller` or `worker`.
 //!
 //! Layer 4 (binaries).
 //!
@@ -55,10 +55,6 @@ enum RoleCommand {
     Controller,
     /// Background jobs: data moves, sinks, triggers, search and recovery.
     Worker,
-    /// The node agent that manages MariaDB on a VM.
-    Agent,
-    /// The Kubernetes operator.
-    Operator,
     /// Prints every setting this binary knows as JSON, for the generated
     /// settings reference (`docs/reference/settings.md`); not a role.
     #[command(hide = true)]
@@ -72,8 +68,6 @@ impl RoleCommand {
             RoleCommand::Gateway => Some(Role::Gateway),
             RoleCommand::Controller => Some(Role::Controller),
             RoleCommand::Worker => Some(Role::Worker),
-            RoleCommand::Agent => Some(Role::Agent),
-            RoleCommand::Operator => Some(Role::Operator),
             RoleCommand::DocsSettings => None,
         }
     }
@@ -322,8 +316,6 @@ async fn run(role: Role, config: ProcessConfig, source: Option<(PathBuf, String)
         Role::Gateway => Box::pin(sprig_gateway::run(ctx)).await,
         Role::Controller => Box::pin(sprig_controller::run(ctx)).await,
         Role::Worker => Box::pin(sprig_worker::run(ctx)).await,
-        Role::Agent => Box::pin(sprig_agent::run(ctx)).await,
-        Role::Operator => sprig_operator::run(ctx).await,
     };
 
     // The audit pipeline flushes and ships once more before the process

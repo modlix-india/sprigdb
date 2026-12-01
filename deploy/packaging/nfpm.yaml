@@ -8,7 +8,7 @@ version: ${VERSION}
 section: database
 priority: optional
 maintainer: SprigDB <dev@sprigdb.invalid>
-description: SprigDB, a gateway layer over MariaDB (gateway, controller, worker, agent).
+description: SprigDB, a distributed database with its own storage engine (gateway, controller, worker).
 license: Apache-2.0
 homepage: https://github.com/modlix-india/sprigdb
 contents:
@@ -24,14 +24,10 @@ contents:
     dst: /usr/lib/systemd/system/sprigdb-controller.service
   - src: deploy/vm/systemd/sprigdb-worker.service
     dst: /usr/lib/systemd/system/sprigdb-worker.service
-  - src: deploy/vm/systemd/sprigdb-agent.service
-    dst: /usr/lib/systemd/system/sprigdb-agent.service
   - src: deploy/vm/systemd/sprigdb-etcd-dc.service
     dst: /usr/lib/systemd/system/sprigdb-etcd-dc.service
   - src: deploy/vm/systemd/sprigdb-etcd-global.service
     dst: /usr/lib/systemd/system/sprigdb-etcd-global.service
-  - src: deploy/vm/systemd/mariadb.service.d/10-sprigdb-limits.conf
-    dst: /usr/lib/systemd/system/mariadb.service.d/10-sprigdb-limits.conf
   - src: deploy/packaging/sprigdb.example.toml
     dst: /etc/sprigdb/sprigdb.toml
     type: config|noreplace

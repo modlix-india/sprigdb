@@ -35,7 +35,7 @@ use crate::error::RaftError;
 use crate::lease::Lease;
 use crate::logstore::{GroupWrite, LogStore, RecoveredGroup, SnapshotWrite, WriteBatch};
 use crate::slot::Slot;
-use crate::sm::{StateMachine, StateMachineFactory};
+use crate::sm::{SnapshotExporter, SnapshotImporter, StateMachine, StateMachineFactory};
 use crate::storage::GroupStorage;
 use crate::transport::Transport;
 use crate::turnwatch::Step;
@@ -61,6 +61,12 @@ pub trait Observer: Send + Sync {
     /// An entry was applied.
     fn on_apply(&self, group: GroupId, index: u64, term: u64) {
         let _ = (group, index, term);
+    }
+    /// The replica, created again after its removal at `removed_at`,
+    /// refused a snapshot at `index` (at or below it: from before the
+    /// removal) (SE1104).
+    fn on_stale_snapshot_refused(&self, group: GroupId, index: u64, removed_at: u64) {
+        let _ = (group, index, removed_at);
     }
 }
 
@@ -196,6 +202,16 @@ pub struct NodeStats {
     /// Turns that left committed entries for the next turn to apply (their
     /// apply budget ran out).
     pub applies_deferred: u64,
+    /// Times a group held back its persisted mark because its apply thread
+    /// had more than [`RaftConfig::apply_queue_bytes`] to apply (SE1092).
+    pub persist_holds: u64,
+    /// Membership changes, snapshot installs and snapshot builds that waited
+    /// for a group's apply thread to finish what it had (SE1091).
+    pub apply_barrier_waits: u64,
+    /// Snapshots refused by a replica created again after its removal,
+    /// because they were taken at or below the removal: their membership
+    /// predates it (SE1104). The leader sends a newer one.
+    pub stale_snapshots_refused: u64,
 }
 
 #[derive(Default)]
@@ -224,6 +240,9 @@ struct Counters {
     heartbeats_coalesced: AtomicU64,
     appends_deduplicated: AtomicU64,
     applies_deferred: AtomicU64,
+    persist_holds: AtomicU64,
+    apply_barrier_waits: AtomicU64,
+    stale_snapshots_refused: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -309,15 +328,35 @@ struct ReadReq {
     query: Vec<u8>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent flags of one group's state
 struct Group {
     id: GroupId,
     raw: RawNode<GroupStorage>,
-    sm: Box<dyn StateMachine>,
-    /// Durable state machines: entries up to here were applied before the
-    /// restart.
-    skip_until: u64,
+    /// The state machine is durable ([`StateMachine::durable`]), and how it
+    /// writes and restores snapshots off the driver: asked once, when the
+    /// group starts, so the driver never waits for the machine's lock to
+    /// learn them.
+    durable: bool,
+    exporter: Option<Arc<dyn SnapshotExporter>>,
+    importer: Option<Arc<dyn SnapshotImporter>>,
+    /// The last entry applied, as published to the group's readers,
+    /// proposers and raft-rs: the machine may already hold more
+    /// ([`Machine::applied`]) while its apply thread publishes.
     applied: u64,
     applied_term: u64,
+    /// The last entry handed to the apply thread (SE1090); at least
+    /// `applied`.
+    queued_to: u64,
+    /// [`Group::deferred`] starts with a membership change (or the group
+    /// waits for a snapshot install) that waits for the apply thread to
+    /// finish what it was handed: its last batch marks the group dirty.
+    barrier_wait: bool,
+    /// A ready persisted whose number raft-rs isn't told yet: the apply
+    /// thread has more than [`RaftConfig::apply_queue_bytes`] to apply, and
+    /// raft-rs hands out no newer committed entries until it is (SE1092).
+    held_persist: Option<u64>,
+    /// The replica was removed here: a read that waits on it gets no answer.
+    gone: bool,
     applied_conf: ConfState,
     /// The index `applied_conf` holds from: the last membership change
     /// applied, or the snapshot point. The log may be trimmed at any
@@ -353,6 +392,12 @@ struct Group {
     /// A planned transfer waits for the writes already proposed: new
     /// proposals are refused meanwhile ([`Node::transfer_leader_drained`]).
     draining: bool,
+    /// This replica was created again after this node had removed it at
+    /// this index (its tombstone; 0: it wasn't). A snapshot at or below
+    /// it was taken before the removal: its membership is one this node
+    /// has left, and installing it would bring back a replica that
+    /// forgot what it acknowledged, perhaps as a voter. Refused (SE1104).
+    removed_at: u64,
 }
 
 /// The most time one driver turn spends applying committed entries: past
@@ -380,8 +425,53 @@ impl Group {
     }
 }
 
+/// A group's state machine behind a lock of its own (SE1090). The group's
+/// lock comes first: whoever holds both took [`Cell::g`] before
+/// [`Cell::m`]. An apply thread takes only this one while it applies, so
+/// the driver, proposals and reads go on meanwhile.
+struct Machine {
+    sm: Box<dyn StateMachine>,
+    /// The last entry applied to `sm`.
+    applied: u64,
+    applied_term: u64,
+    /// Durable state machines: entries up to here were applied before the
+    /// restart.
+    skip_until: u64,
+    /// The replica left and its state was dropped: nothing is applied any
+    /// more.
+    gone: bool,
+}
+
+/// Committed entries handed to a group's apply thread, not yet published
+/// as applied (SE1090). A leaf lock: nothing else is taken under it.
+#[derive(Default)]
+struct ApplyQueue {
+    entries: VecDeque<Entry>,
+    /// Payload bytes queued or being applied.
+    bytes: u64,
+    /// The apply thread is applying a batch it took (up to `running_to`).
+    running: bool,
+    running_to: u64,
+    /// The cell is in its apply thread's channel, or being worked on.
+    scheduled: bool,
+    /// Callers that need the machine for a moment (a snapshot build fixing
+    /// its point): the apply thread starts no batch meanwhile.
+    hold: u32,
+    /// The replica is gone: nothing more is applied.
+    closed: bool,
+}
+
+impl ApplyQueue {
+    fn idle(&self) -> bool {
+        self.entries.is_empty() && !self.running
+    }
+}
+
 struct Cell {
+    id: GroupId,
     g: Mutex<Group>,
+    m: Mutex<Machine>,
+    aq: Mutex<ApplyQueue>,
     progress: Arc<Progress>,
     /// Until when this replica may answer reads as the group's leader
     /// without asking anyone ([`Node::leader_barrier`]), as nanoseconds on
@@ -552,6 +642,20 @@ struct Inner {
     watch: crate::turnwatch::TurnWatch,
     /// Until when the running turn may apply entries ([`APPLY_BUDGET`]).
     apply_deadline: Mutex<Instant>,
+    /// Apply threads are running ([`RaftConfig::apply_off_driver`], started
+    /// by [`Node::spawn`]): committed entries go to them.
+    apply_off: AtomicBool,
+    /// Each apply thread's channel (emptied when the node closes).
+    appliers: Mutex<Vec<std::sync::mpsc::Sender<Arc<Cell>>>>,
+    applier_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// An apply thread's state machine failed: the driver stops the node.
+    apply_failed: Mutex<Option<RaftError>>,
+    /// Payload bytes handed to the apply threads and not yet applied, over
+    /// every group ([`RaftConfig::apply_queue_bytes`] bounds it).
+    queued: AtomicU64,
+    /// Groups holding back their persisted mark until `queued` is back
+    /// under the bound (SE1092).
+    held: Mutex<BTreeSet<GroupId>>,
 }
 
 /// A node hosting Raft groups. Clones share the node.
@@ -734,6 +838,12 @@ impl Node {
             apply_deadline: Mutex::new(now),
             tail_budget: AtomicU64::new(u64::MAX),
             tail_member: Mutex::new(None),
+            apply_off: AtomicBool::new(false),
+            appliers: Mutex::new(Vec::new()),
+            applier_threads: Mutex::new(Vec::new()),
+            apply_failed: Mutex::new(None),
+            queued: AtomicU64::new(0),
+            held: Mutex::new(BTreeSet::new()),
         });
         let node = Node { inner };
         node.join_governor();
@@ -1033,15 +1143,30 @@ impl Node {
         let role = (raw.raft.term, raw.raft.state);
         self.note_peers(&applied_conf);
         let lease_until = Arc::new(AtomicU64::new(0));
+        let (durable, exporter, importer) = (sm.durable(), sm.exporter(), sm.importer());
         let cell = Arc::new(Cell {
+            id,
             lease_until: Arc::clone(&lease_until),
+            m: Mutex::new(Machine {
+                sm,
+                applied,
+                applied_term,
+                skip_until,
+                gone: false,
+            }),
+            aq: Mutex::new(ApplyQueue::default()),
             g: Mutex::new(Group {
                 id,
                 raw,
-                sm,
-                skip_until,
+                durable,
+                exporter,
+                importer,
                 applied,
                 applied_term,
+                queued_to: applied,
+                barrier_wait: false,
+                held_persist: None,
+                gone: false,
                 applied_conf,
                 conf_index: applied,
                 pending: VecDeque::new(),
@@ -1058,6 +1183,7 @@ impl Node {
                 building_at: None,
                 deferred: Vec::new(),
                 draining: false,
+                removed_at: 0,
             }),
             progress: Arc::new(Progress::default()),
             restore_gate: Mutex::new(()),
@@ -1314,7 +1440,11 @@ impl Node {
                 query,
             };
             if g.applied >= index {
-                req.slot.set(Ok(g.sm.query(&req.query)));
+                // The machine holds at least `index`: asked without the
+                // group's lock, or, while an apply thread holds the
+                // machine, answered by it once its batch is in (SE1090).
+                drop(g);
+                self.answer_now(group, &cell, index, req);
             } else {
                 g.waiting.push((index, req));
             }
@@ -1334,6 +1464,27 @@ impl Node {
         drop(g);
         self.mark_dirty(group);
         Ok(slot)
+    }
+
+    /// Answers a read whose index the group published as applied: from the
+    /// machine if its lock is free; otherwise the read waits in
+    /// [`Group::waiting`] for whoever holds it (an apply thread answers it
+    /// after its batch; the driver answers it once the machine is idle).
+    fn answer_now(&self, group: GroupId, cell: &Arc<Cell>, index: u64, req: ReadReq) {
+        match cell.m.try_lock() {
+            Ok(m) => answer(&m, &req, group),
+            Err(std::sync::TryLockError::Poisoned(p)) => answer(&p.into_inner(), &req, group),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let mut g = lock(&cell.g);
+                if g.gone {
+                    req.slot.set(Err(RaftError::NoGroup(group)));
+                    return;
+                }
+                g.waiting.push((index, req));
+                drop(g);
+                self.mark_dirty(group);
+            }
+        }
     }
 
     /// The leader's lease at `now`, if it holds: when it started and when
@@ -1487,8 +1638,8 @@ impl Node {
     #[must_use]
     pub fn query_local(&self, group: GroupId, query: &[u8]) -> Option<(u64, Vec<u8>)> {
         let cell = self.cell(group)?;
-        let g = lock(&cell.g);
-        Some((g.applied, g.sm.query(query)))
+        let m = lock(&cell.m);
+        Some((m.applied, m.sm.query(query)))
     }
 
     /// Proposes a membership change (adding or removing voters and
@@ -1785,7 +1936,7 @@ impl Node {
             }
             up_to = self.snapshot_pin(&mut g, up_to);
         }
-        if !g.sm.durable()
+        if !g.durable
             || up_to > g.applied
             || up_to < g.conf_index
             || up_to <= g.raw.store().snapshot_index()
@@ -1876,8 +2027,19 @@ impl Node {
         let Some(cell) = self.cell(group) else {
             return Ok(false);
         };
+        // Nothing more is applied; a batch being applied ends first, so the
+        // state is dropped after it (SE1090).
+        {
+            let mut q = lock(&cell.aq);
+            q.closed = true;
+            let gone: u64 = q.entries.drain(..).map(|e| e.data.len() as u64).sum();
+            q.bytes = q.bytes.saturating_sub(gone);
+            self.unqueue(gone);
+        }
+        let machine_at = lock(&cell.m).applied;
         let mut g = lock(&cell.g);
-        let at = g.applied;
+        let at = g.applied.max(machine_at);
+        g.gone = true;
         let (term, role) = g.role;
         self.inner.snaps.forget(group);
         fail_pending(&mut g, 0, &RaftError::NoGroup(group));
@@ -1935,6 +2097,9 @@ impl Node {
             heartbeats_coalesced: ld(&c.heartbeats_coalesced),
             appends_deduplicated: ld(&c.appends_deduplicated),
             applies_deferred: ld(&c.applies_deferred),
+            persist_holds: ld(&c.persist_holds),
+            apply_barrier_waits: ld(&c.apply_barrier_waits),
+            stale_snapshots_refused: ld(&c.stale_snapshots_refused),
         }
     }
 
@@ -1981,17 +2146,19 @@ impl Node {
             .sum()
     }
 
-    /// Committed entries waiting for a later turn's apply budget, and their
-    /// bytes, over every group ([`Group::deferred`]).
+    /// Committed entries waiting for a later turn's apply budget or a
+    /// barrier ([`Group::deferred`]) or for an apply thread, and their bytes,
+    /// over every group.
     #[must_use]
     pub fn apply_backlog(&self) -> (usize, u64) {
         let cells: Vec<Arc<Cell>> = self.read_groups().values().cloned().collect();
         cells.iter().fold((0, 0), |(n, b), c| {
-            let g = lock(&c.g);
-            (
-                n + g.deferred.len(),
-                b + g.deferred.iter().map(|e| e.data.len() as u64).sum::<u64>(),
-            )
+            let (dn, db) = {
+                let g = lock(&c.g);
+                (g.deferred.len(), payload_bytes(&g.deferred))
+            };
+            let q = lock(&c.aq);
+            (n + dn + q.entries.len(), b + db + q.bytes)
         })
     }
 
@@ -2035,6 +2202,8 @@ impl Node {
             s.set(Err(RaftError::Closed));
         }
         drop(ib);
+        // The apply threads finish the batch they hold and exit.
+        lock(&self.inner.appliers).clear();
         // The snapshot sender stops at its next chunk.
         self.inner.snaps.cv.notify_all();
         if self.inner.cfg.snapshot_dir.is_none() && self.inner.cfg.snapshot_off_driver {
@@ -2060,6 +2229,9 @@ impl Node {
             self.start_writer()?;
         }
         *lock(&self.inner.host) = tokio::runtime::Handle::try_current().ok();
+        if self.inner.cfg.apply_off_driver {
+            self.start_appliers()?;
+        }
         let node = self.clone();
         std::thread::Builder::new()
             .name(format!("sprig-raft-{}", self.inner.id))
@@ -2084,7 +2256,339 @@ impl Node {
                 if let Some(t) = maint {
                     let _ = t.join();
                 }
+                let appliers = std::mem::take(&mut *lock(&node.inner.applier_threads));
+                for t in appliers {
+                    let _ = t.join();
+                }
             })
+    }
+
+    /// Starts the apply threads ([`RaftConfig::apply_off_driver`]).
+    fn start_appliers(&self) -> std::io::Result<()> {
+        let n = self.inner.cfg.apply_threads.max(1);
+        let mut txs = Vec::with_capacity(n);
+        let mut threads = Vec::with_capacity(n);
+        for i in 0..n {
+            let (tx, rx) = std::sync::mpsc::channel::<Arc<Cell>>();
+            let node = self.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("sprig-raft-apply-{}-{i}", self.inner.id))
+                    .spawn(move || node.apply_loop(&rx))?,
+            );
+            txs.push(tx);
+        }
+        *lock(&self.inner.appliers) = txs;
+        *lock(&self.inner.applier_threads) = threads;
+        self.inner.apply_off.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether committed entries go to apply threads.
+    fn apply_off(&self) -> bool {
+        self.inner.apply_off.load(Ordering::Acquire)
+    }
+
+    /// An apply thread: applies the batches of the groups handed to it, one
+    /// batch at a time, each group's in order. Runs with the host runtime
+    /// entered, as the driver's turns do (a task a state machine or an
+    /// observer spawns goes there).
+    fn apply_loop(&self, rx: &std::sync::mpsc::Receiver<Arc<Cell>>) {
+        let host = lock(&self.inner.host).clone();
+        let _entered = host.as_ref().map(tokio::runtime::Handle::enter);
+        while let Ok(cell) = rx.recv() {
+            self.apply_batch(&cell);
+        }
+    }
+
+    /// Hands `cell` to its apply thread.
+    fn schedule(&self, cell: &Arc<Cell>) {
+        let a = lock(&self.inner.appliers);
+        if a.is_empty() {
+            return;
+        }
+        let i = usize::try_from(splitmix(cell.id) % a.len() as u64).unwrap_or(0);
+        let _ = a[i].send(Arc::clone(cell));
+    }
+
+    /// Hands `batch` (committed entries in order, after everything handed
+    /// before) to the group's apply thread.
+    fn enqueue(&self, cell: &Arc<Cell>, g: &mut Group, batch: &mut Vec<Entry>) {
+        let Some(last) = batch.last().map(|e| e.index) else {
+            return;
+        };
+        let bytes = payload_bytes(batch);
+        let send = {
+            let mut q = lock(&cell.aq);
+            if q.closed {
+                batch.clear();
+                return;
+            }
+            q.entries.extend(batch.drain(..));
+            q.bytes += bytes;
+            self.inner.queued.fetch_add(bytes, Ordering::AcqRel);
+            let send = !q.scheduled && q.hold == 0;
+            if send {
+                q.scheduled = true;
+            }
+            send
+        };
+        g.queued_to = g.queued_to.max(last);
+        if send {
+            self.schedule(cell);
+        }
+    }
+
+    /// Whether the group's apply thread has nothing queued or running.
+    fn queue_idle(cell: &Cell) -> bool {
+        lock(&cell.aq).idle()
+    }
+
+    /// `bytes` handed to an apply thread were applied or dropped.
+    fn unqueue(&self, bytes: u64) {
+        let _ = self
+            .inner
+            .queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |q| {
+                Some(q.saturating_sub(bytes))
+            });
+    }
+
+    /// Whether `cell`'s group holds back its persisted mark: the node's apply
+    /// threads have more than [`RaftConfig::apply_queue_bytes`] to apply
+    /// and this group has some of it (SE1092).
+    fn behind(&self, cell: &Cell) -> bool {
+        self.apply_off()
+            && self.inner.queued.load(Ordering::Acquire) > self.inner.cfg.apply_queue_bytes
+            && lock(&cell.aq).bytes > 0
+    }
+
+    /// One batch of `cell`'s queue on its apply thread: applied under the
+    /// machine's lock only, then published under the group's (applied
+    /// index, proposals, waiting reads, raft-rs, progress). The cell goes
+    /// back to its thread's channel if more is queued, behind the other
+    /// groups waiting there.
+    #[allow(clippy::too_many_lines)] // take, apply, publish, go on: in order
+    fn apply_batch(&self, cell: &Arc<Cell>) {
+        let mut batch: Vec<Entry> = {
+            let mut q = lock(&cell.aq);
+            if q.closed || q.hold > 0 || q.entries.is_empty() || self.is_closed() {
+                q.scheduled = false;
+                return;
+            }
+            let mut out = Vec::new();
+            let mut bytes = 0usize;
+            while let Some(e) = q.entries.front() {
+                if !out.is_empty() && bytes + e.data.len() > APPLY_CHUNK {
+                    break;
+                }
+                bytes += e.data.len();
+                if let Some(e) = q.entries.pop_front() {
+                    out.push(e);
+                }
+            }
+            q.running = true;
+            q.running_to = out.last().map_or(0, |e| e.index);
+            out
+        };
+        let bytes = payload_bytes(&batch);
+        let ids: Vec<(u64, u64)> = batch.iter().map(|e| (e.index, e.term)).collect();
+        let applied = {
+            let mut m = lock(&cell.m);
+            if m.gone || lock(&cell.aq).closed {
+                Ok(false)
+            } else {
+                let skip = m.skip_until.max(m.applied);
+                batch.retain(|e| !e.data.is_empty() && e.index > skip);
+                let r = if batch.is_empty() {
+                    Ok(())
+                } else {
+                    m.sm.apply(&batch)
+                };
+                if r.is_ok()
+                    && let Some(&(i, t)) = ids.last()
+                    && i > m.applied
+                {
+                    m.applied = i;
+                    m.applied_term = t;
+                }
+                r.map(|()| true)
+            }
+        };
+        drop(batch);
+        let applied = match applied {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!(group = cell.id, error = %e, "raft: a state machine failed to apply; the node stops");
+                *lock(&self.inner.apply_failed) = Some(e);
+                let mut q = lock(&cell.aq);
+                q.running = false;
+                q.closed = true;
+                q.scheduled = false;
+                drop(q);
+                self.inner.wake.notify_one();
+                return;
+            }
+        };
+        let mut dirty = false;
+        let mut writes = Vec::new();
+        {
+            let mut g = lock(&cell.g);
+            if applied && !g.gone {
+                for &(i, t) in &ids {
+                    if i > g.applied {
+                        g.applied = i;
+                        g.applied_term = t;
+                        self.inner.observer.on_apply(cell.id, i, t);
+                    }
+                }
+                resolve_run(&mut g, &ids);
+            }
+            let idle = {
+                let mut q = lock(&cell.aq);
+                q.running = false;
+                q.bytes = q.bytes.saturating_sub(bytes);
+                q.entries.is_empty()
+            };
+            self.unqueue(bytes);
+            let below = !self.behind(cell);
+            if !g.gone {
+                if let Err(e) = self.settle(cell, &mut g, true, &mut writes) {
+                    tracing::error!(group = cell.id, error = %e, "raft: a snapshot after an apply failed; the node stops");
+                    *lock(&self.inner.apply_failed) = Some(e);
+                    self.inner.wake.notify_one();
+                }
+                if g.barrier_wait && idle {
+                    g.barrier_wait = false;
+                    dirty = true;
+                }
+                dirty |= (g.held_persist.is_some() && below) || g.raw.has_ready();
+            }
+        }
+        if !writes.is_empty() {
+            lock(&self.inner.inbox).writes.extend(writes);
+            dirty = true;
+        }
+        if dirty {
+            self.mark_dirty(cell.id);
+        }
+        // Groups that held back their persisted mark go on once the node's
+        // apply threads are back under the bound.
+        if self.inner.queued.load(Ordering::Acquire) <= self.inner.cfg.apply_queue_bytes {
+            let held = std::mem::take(&mut *lock(&self.inner.held));
+            if !held.is_empty() {
+                lock(&self.inner.inbox).dirty.extend(held);
+                self.inner.wake.notify_one();
+            }
+        }
+        let again = {
+            let mut q = lock(&cell.aq);
+            let again = !q.entries.is_empty() && !q.closed && q.hold == 0 && !self.is_closed();
+            if !again {
+                q.scheduled = false;
+            }
+            again
+        };
+        if again {
+            self.schedule(cell);
+        }
+    }
+
+    /// After entries were applied up to `g.applied`: raft-rs learns it, reads
+    /// waiting on it are answered, progress is published, and a volatile
+    /// machine's snapshot or one raft-rs asked for is taken. `machine_idle`:
+    /// nothing is being applied to the machine (its lock is free but for
+    /// moments); otherwise the apply thread does these after its batch.
+    fn settle(
+        &self,
+        cell: &Arc<Cell>,
+        g: &mut Group,
+        machine_idle: bool,
+        writes: &mut Vec<GroupWrite>,
+    ) -> Result<(), RaftError> {
+        let applied = g.applied;
+        if g.raw.raft.raft_log.applied < applied {
+            g.raw.advance_apply_to(applied);
+        }
+        cell.progress.set(g.raw.raft.raft_log.committed, applied);
+        if !machine_idle {
+            return Ok(());
+        }
+        let reads = g.waiting.iter().any(|(i, _)| *i <= applied);
+        let volatile =
+            !g.durable && applied >= g.raw.store().snapshot_index() + self.inner.cfg.compact_after;
+        let wanted = g.raw.store().take_wanted();
+        if !reads && !volatile && !wanted {
+            return Ok(());
+        }
+        if reads {
+            answer_waiting(cell, g);
+        }
+        if !volatile && !wanted {
+            return Ok(());
+        }
+        let m = lock(&cell.m);
+        // Volatile state machines: keep a snapshot in the log and trim it.
+        if volatile {
+            let snap = make_snapshot(g, &m)?;
+            g.raw.mut_store().checkpoint(snap.clone());
+            writes.push(GroupWrite {
+                group: g.id,
+                snapshot: Some(SnapshotWrite::Checkpoint(snap)),
+                ..GroupWrite::default()
+            });
+        }
+        if wanted {
+            if let Some(ex) = g
+                .exporter
+                .clone()
+                .filter(|_| self.inner.cfg.snapshot_off_driver)
+            {
+                drop(m);
+                self.start_build(g.id, g, cell, ex);
+            } else {
+                let snap = make_snapshot(g, &m)?;
+                g.raw.mut_store().set_cached(snap);
+            }
+        }
+        Ok(())
+    }
+
+    /// The group's and the machine's locks together, for a caller that
+    /// fixes a point of the state (a snapshot build): if an apply thread
+    /// holds the machine, no new batch starts and the caller waits for the
+    /// running one without holding the group's lock (SE1091).
+    fn lock_both<'a>(
+        &self,
+        cell: &'a Arc<Cell>,
+    ) -> (MutexGuard<'a, Group>, MutexGuard<'a, Machine>) {
+        let g = lock(&cell.g);
+        match cell.m.try_lock() {
+            Ok(m) => return (g, m),
+            Err(std::sync::TryLockError::Poisoned(p)) => return (g, p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        bump(&self.inner.counters.apply_barrier_waits, 1);
+        lock(&cell.aq).hold += 1;
+        drop(g);
+        while lock(&cell.aq).running {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let g = lock(&cell.g);
+        let m = lock(&cell.m);
+        let resume = {
+            let mut q = lock(&cell.aq);
+            q.hold -= 1;
+            let r = q.hold == 0 && !q.entries.is_empty() && !q.scheduled && !q.closed;
+            if r {
+                q.scheduled = true;
+            }
+            r
+        };
+        if resume {
+            self.schedule(cell);
+        }
+        (g, m)
     }
 
     /// The log store's housekeeping ([`LogStore::maintain`]: files the log
@@ -2456,7 +2960,7 @@ impl Node {
                 .max_turn_micros
                 .fetch_max(micros(began), Ordering::Relaxed);
             if let Err(e) = turned {
-                tracing::error!(node = self.inner.id, error = %e, "raft driver stopped: log store failed");
+                tracing::error!(node = self.inner.id, error = %e, "raft driver stopped: the log store or a state machine failed");
                 self.close();
                 return;
             }
@@ -2473,6 +2977,9 @@ impl Node {
     #[allow(clippy::too_many_lines)]
     async fn turn(&self, now: Instant, ticks: u32, live: bool) -> Result<(), RaftError> {
         bump(&self.inner.counters.turns, 1);
+        if let Some(e) = lock(&self.inner.apply_failed).clone() {
+            return Err(e);
+        }
         // Tasks spawned from the turn's callbacks (state machines,
         // observers) go to the runtime the node was started from, never to
         // the driver's own: there they ran on this thread after the turn.
@@ -2788,6 +3295,9 @@ impl Node {
                     if g.restoring.is_some() {
                         continue;
                     }
+                    if t == MessageType::MsgSnapshot && self.refuses_stale_snapshot(&g, &m) {
+                        continue;
+                    }
                     if t == MessageType::MsgSnapshot && self.start_restore(&cell, &mut g, &m) {
                         continue;
                     }
@@ -2955,7 +3465,9 @@ impl Node {
                 return None;
             }
         }
-        lock(&self.inner.tombstones).remove(&gid);
+        // The tombstone (kept on disk until a snapshot is installed) stays
+        // with the new replica as the point below which no snapshot fits.
+        let removed_at = lock(&self.inner.tombstones).remove(&gid).unwrap_or(0);
         let sm = self.inner.machines.create(gid);
         match self.insert_group(
             gid,
@@ -2966,7 +3478,10 @@ impl Node {
             0,
             ConfState::default(),
         ) {
-            Ok(c) => Some(c),
+            Ok(c) => {
+                lock(&c.g).removed_at = removed_at;
+                Some(c)
+            }
             Err(e) => {
                 tracing::warn!(group = gid, error = %e, "raft: could not create a replica");
                 None
@@ -3260,8 +3775,46 @@ impl Node {
     ) -> Option<Collected> {
         let mut g = lock(&cell.g);
         let gid = g.id;
+        let off = self.apply_off();
+        // The apply thread caught up: raft-rs learns of the writes persisted
+        // meanwhile and hands out committed entries again (SE1092).
+        if let Some(n) = g.held_persist
+            && !self.behind(&cell)
+        {
+            g.held_persist = None;
+            lock(&self.inner.held).remove(&gid);
+            g.raw.on_persist_ready(n);
+        }
+        if off && g.raw.snap().is_some_and(|s| !s.is_empty()) {
+            // A snapshot replaces the machine's state: nothing may be queued
+            // for it or being applied (SE1091). What is queued is below the
+            // snapshot (raft-rs takes one only above its commit index); a
+            // running batch finishes first, and its end marks the group
+            // dirty.
+            let mut q = lock(&cell.aq);
+            let dropped = std::mem::take(&mut q.entries);
+            let gone: u64 = dropped.iter().map(|e| e.data.len() as u64).sum();
+            q.bytes = q.bytes.saturating_sub(gone);
+            self.unqueue(gone);
+            let (running, to) = (q.running, q.running_to);
+            drop(q);
+            g.queued_to = if running {
+                to.max(g.applied)
+            } else {
+                g.applied
+            };
+            if running {
+                bump(&self.inner.counters.apply_barrier_waits, 1);
+                g.barrier_wait = true;
+                return None;
+            }
+        }
         if !g.raw.has_ready() {
-            let deferred = !g.deferred.is_empty();
+            let deferred = !g.deferred.is_empty() && !g.barrier_wait;
+            if off && !g.waiting.is_empty() && Self::queue_idle(&cell) {
+                // A read that found the machine busy (SE1090).
+                answer_waiting(&cell, &mut g);
+            }
             drop(g);
             if !deferred {
                 // Reads may be waiting on an index applied meanwhile.
@@ -3287,9 +3840,9 @@ impl Node {
                 Some((id, _)) if g.prerestored == Some((id, meta.index)) => Ok(()),
                 Some((id, len)) => {
                     self.inner.watch.mark(Step::RestoreFile, gid);
-                    self.restore_file(&mut g, meta.index, id, len)
+                    self.restore_file(&cell, gid, meta.index, id, len)
                 }
-                None => g.sm.restore(meta.index, &snap.data),
+                None => lock(&cell.m).sm.restore(meta.index, &snap.data),
             };
             g.prerestored = None;
             if let Err(e) = restored {
@@ -3307,11 +3860,18 @@ impl Node {
             g.raw.mut_store().install(&snap);
             // Entries deferred from an earlier turn are below the snapshot.
             g.deferred.clear();
+            g.barrier_wait = false;
             g.applied = meta.index;
             g.applied_term = meta.term;
             g.applied_conf = meta.get_conf_state().clone();
             g.conf_index = meta.index;
-            g.skip_until = 0;
+            g.queued_to = meta.index;
+            {
+                let mut m = lock(&cell.m);
+                m.applied = meta.index;
+                m.applied_term = meta.term;
+                m.skip_until = 0;
+            }
             self.note_peers(&g.applied_conf);
             // The log was replaced: whatever this replica proposed may or
             // may not survive in the leader's log.
@@ -3412,6 +3972,11 @@ impl Node {
                 return;
             }
         }
+        // The new Raft state hands out again what this replica committed and
+        // didn't apply; whatever an apply thread had of it was dropped with
+        // the snapshot's ready (SE1091).
+        g.held_persist = None;
+        g.queued_to = g.applied;
         fail_pending(g, 0, &RaftError::Unknown);
         fail_reads(
             g,
@@ -3462,7 +4027,11 @@ impl Node {
                     // finishes first: its import would otherwise write the
                     // unit back after the state went.
                     let gate = lock(&cell.restore_gate);
-                    lock(&cell.g).sm.removed();
+                    {
+                        let mut m = lock(&cell.m);
+                        m.gone = true;
+                        m.sm.removed();
+                    }
                     drop(gate);
                     lock(&node.inner.dropping).remove(&gid);
                 }
@@ -3508,6 +4077,47 @@ impl Node {
     /// this replica committed, not already in its log, with this replica in
     /// the snapshot's membership. Also: nothing committed here waits to be
     /// applied (the restore replaces the state those entries would change).
+    /// Whether snapshot message `m` is refused because it predates this
+    /// replica's removal from the group (SE1104). A replica created again
+    /// after this node removed it at index `t` (its tombstone) takes no
+    /// snapshot at or below `t`: one from before the removal carries a
+    /// membership this node has since left (perhaps as a voter), and its
+    /// state is older than what the earlier replica acknowledged. One
+    /// between the removal and the re-add doesn't list this node, and
+    /// raft-rs refuses it itself. The leader sends such snapshots no more
+    /// (SE1103); this catches ones already on their way (a slow link,
+    /// a deposed leader's) and ones from nodes that run an older build.
+    ///
+    /// The message is dropped, as a lost one would be (or one whose file
+    /// didn't arrive): the leader goes on probing this replica, or sends
+    /// its snapshot again after its retry window, and the snapshots it
+    /// offers are at or above its last membership change, so past `t`.
+    /// The file of the refused one, if any, goes now.
+    fn refuses_stale_snapshot(&self, g: &Group, m: &Message) -> bool {
+        let index = m.get_snapshot().get_metadata().index;
+        if g.removed_at == 0 || index > g.removed_at {
+            return false;
+        }
+        bump(&self.inner.counters.stale_snapshots_refused, 1);
+        tracing::warn!(
+            group = g.id,
+            from = m.from,
+            term = m.term,
+            index,
+            removed_at = g.removed_at,
+            "raft: a snapshot from before this replica's removal was refused; its leader sends a newer one"
+        );
+        self.inner
+            .observer
+            .on_stale_snapshot_refused(g.id, index, g.removed_at);
+        if let Some((id, len)) = crate::snapfile::parse_token(&m.get_snapshot().data)
+            && let Some(file) = self.inner.snaps.take(g.id, id, len)
+        {
+            crate::snapfile::retire(vec![file]);
+        }
+        true
+    }
+
     fn would_install(&self, g: &Group, m: &Message) -> bool {
         let r = &g.raw.raft;
         let meta = m.get_snapshot().get_metadata();
@@ -3543,7 +4153,7 @@ impl Node {
         if !self.would_install(g, m) {
             return false;
         }
-        let Some(imp) = g.sm.importer() else {
+        let Some(imp) = g.importer.clone() else {
             return false;
         };
         let Some(mut inc) = self.inner.snaps.take(g.id, id, len) else {
@@ -3664,8 +4274,15 @@ impl Node {
 
     /// Restores `g` from the complete snapshot file `id` (`len` bytes); the
     /// file goes afterwards, whatever the outcome.
-    fn restore_file(&self, g: &mut Group, index: u64, id: u64, len: u64) -> Result<(), RaftError> {
-        let Some(inc) = self.inner.snaps.take(g.id, id, len) else {
+    fn restore_file(
+        &self,
+        cell: &Cell,
+        gid: GroupId,
+        index: u64,
+        id: u64,
+        len: u64,
+    ) -> Result<(), RaftError> {
+        let Some(inc) = self.inner.snaps.take(gid, id, len) else {
             return Err(RaftError::Storage(
                 "the snapshot's file is not here (any more)".into(),
             ));
@@ -3675,9 +4292,9 @@ impl Node {
         let mut r = std::io::BufReader::with_capacity(crate::snapfile::CHUNK, f);
         let started = Instant::now();
         self.restore_delay();
-        let out = g.sm.restore_from(index, &mut r);
+        let out = lock(&cell.m).sm.restore_from(index, &mut r);
         tracing::info!(
-            group = g.id,
+            group = gid,
             index,
             bytes = len,
             ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -3731,7 +4348,7 @@ impl Node {
     ) {
         let started = Instant::now();
         let path = self.inner.snaps.out_path(gid, id);
-        let built = write_snapshot_file(cell, ex, &path);
+        let built = self.write_snapshot_file(cell, ex, &path);
         lock(&self.inner.snaps.building).remove(&gid);
         let (meta, len) = match built {
             Ok(x) => x,
@@ -3790,6 +4407,48 @@ impl Node {
         self.wake_group(&mut g);
         drop(g);
         self.mark_dirty(gid);
+    }
+
+    /// Writes `cell`'s state to `path` through `ex`, from a point fixed under
+    /// the group's and the machine's locks (no batch is being applied, and
+    /// none starts until the point is fixed, SE1091): the snapshot's
+    /// metadata (the machine's applied index and term, the membership) and
+    /// the file's length.
+    fn write_snapshot_file(
+        &self,
+        cell: &Arc<Cell>,
+        ex: &dyn crate::sm::SnapshotExporter,
+        path: &std::path::Path,
+    ) -> Result<(SnapshotMetadata, u64), RaftError> {
+        let io = |e: std::io::Error| RaftError::Storage(format!("a snapshot file: {e}"));
+        let f = std::fs::File::create(path).map_err(io)?;
+        let mut w = std::io::BufWriter::with_capacity(
+            crate::snapfile::CHUNK,
+            crate::snapfile::SyncedFile::new(f),
+        );
+        let mut guard = Some(self.lock_both(cell));
+        let mut meta = None;
+        let r = ex.export(
+            &mut || {
+                if let Some((mut g, m)) = guard.take() {
+                    let mut md = SnapshotMetadata::default();
+                    md.index = m.applied;
+                    md.term = m.applied_term;
+                    md.set_conf_state(g.applied_conf.clone());
+                    // Trims keep the log above this point from now on.
+                    g.building_at = Some(m.applied);
+                    meta = Some(md);
+                }
+            },
+            &mut w,
+        );
+        drop(guard);
+        r?;
+        std::io::Write::flush(&mut w).map_err(io)?;
+        let len = w.get_ref().get_ref().metadata().map_err(io)?.len();
+        let meta =
+            meta.ok_or_else(|| RaftError::Storage("the export never fixed its point".into()))?;
+        Ok((meta, len))
     }
 
     /// Queues the file of snapshot message `m` (a token) for the sender
@@ -4039,6 +4698,7 @@ impl Node {
         if c.snapshot_index.is_some() {
             {
                 let mut g = lock(&c.cell.g);
+                g.held_persist = None;
                 g.raw.on_persist_ready(c.number);
                 if let Some(i) = c.snapshot_index
                     && g.raw.raft.raft_log.applied < i
@@ -4048,7 +4708,23 @@ impl Node {
             }
             self.apply_committed(&mut c, writes)?;
         } else if !c.removed && !c.deferred_only {
-            lock(&c.cell.g).raw.on_persist_ready(c.number);
+            let mut g = lock(&c.cell.g);
+            let behind = self.behind(&c.cell);
+            let n = g.held_persist.map_or(c.number, |h| h.max(c.number));
+            if behind {
+                // The apply thread is far behind: raft-rs hands out no newer
+                // committed entries until it catches up, so the entries
+                // waiting in memory stay bounded (SE1092). Messages and ticks
+                // go on.
+                if g.held_persist.is_none() {
+                    bump(&self.inner.counters.persist_holds, 1);
+                }
+                g.held_persist = Some(n);
+                lock(&self.inner.held).insert(g.id);
+            } else {
+                g.held_persist = None;
+                g.raw.on_persist_ready(n);
+            }
         }
         if !c.removed {
             // Written entries past the tail leave memory (SE890).
@@ -4063,36 +4739,56 @@ impl Node {
             return Ok(());
         }
         let g = lock(&c.cell.g);
-        if g.raw.has_ready() || !g.deferred.is_empty() {
+        if g.raw.has_ready() || (!g.deferred.is_empty() && !g.barrier_wait) {
             dirty.insert(g.id);
         }
         Ok(())
     }
 
     /// Applies a ready's committed entries (they are durable here), answers
-    /// reads waiting on them and handles this replica's removal.
+    /// reads waiting on them and handles this replica's removal. With apply
+    /// threads (SE1090) the entries are handed to the group's thread
+    /// instead; a membership change is a barrier: it applies here once the
+    /// thread has applied everything before it (until then it and what
+    /// follows wait in [`Group::deferred`]).
     #[allow(clippy::too_many_lines)] // the entries in order, kind by kind
     fn apply_committed(
         &self,
         c: &mut Collected,
         writes: &mut Vec<GroupWrite>,
     ) -> Result<(), RaftError> {
-        let mut g = lock(&c.cell.g);
+        let off = self.apply_off();
+        let cell = Arc::clone(&c.cell);
+        let mut g = lock(&cell.g);
         let gid = g.id;
         self.inner.watch.mark(Step::Apply, gid);
         let mut run: Vec<Entry> = Vec::new();
         let mut run_bytes = 0usize;
+        let mut handoff: Vec<Entry> = Vec::new();
         let mut removed = None;
         let mut entries = std::mem::take(&mut g.deferred);
         entries.append(&mut c.committed);
+        g.barrier_wait = false;
         let deadline = *lock(&self.inner.apply_deadline);
         let mut left = entries.into_iter();
         while let Some(e) = left.next() {
-            if e.index <= g.applied {
+            if e.index <= g.applied.max(g.queued_to) {
                 continue;
             }
             if is_conf(&e) {
-                self.apply_run(&mut g, &mut run)?;
+                self.apply_run(&cell, &mut g, &mut run)?;
+                if off {
+                    self.enqueue(&cell, &mut g, &mut handoff);
+                    if !Self::queue_idle(&cell) {
+                        // raft-rs's `apply_conf_change` must see every entry
+                        // before the change applied: it waits for the apply
+                        // thread, whose last batch marks the group dirty.
+                        bump(&self.inner.counters.apply_barrier_waits, 1);
+                        g.deferred = std::iter::once(e).chain(left).collect();
+                        g.barrier_wait = true;
+                        break;
+                    }
+                }
                 let cs = if e.get_entry_type() == EntryType::EntryConfChange {
                     ConfChange::parse_from_bytes(&e.data)
                         .map_err(|x| RaftError::Raft(x.to_string()))
@@ -4111,6 +4807,7 @@ impl Node {
                             .then_some(e.index);
                         g.applied_conf = cs;
                         g.conf_index = e.index;
+                        g.raw.mut_store().set_conf_floor(e.index);
                         // The next lease is judged on the new members.
                         g.unpublish_lease();
                     }
@@ -4118,18 +4815,30 @@ impl Node {
                         tracing::warn!(group = gid, error = %x, "raft: membership change not applied");
                     }
                 }
+                {
+                    let mut m = lock(&cell.m);
+                    if e.index > m.applied {
+                        m.applied = e.index;
+                        m.applied_term = e.term;
+                    }
+                }
                 g.applied = e.index;
                 g.applied_term = e.term;
+                g.queued_to = g.queued_to.max(e.index);
                 self.inner.observer.on_apply(gid, e.index, e.term);
                 resolve(&mut g, e.index, e.term, true);
+            } else if off && removed.is_none() {
+                handoff.push(e);
             } else {
+                // On the driver (no apply threads, or after this replica's
+                // removal, whose batch applies whole here as before).
                 run_bytes += e.data.len();
                 run.push(e);
                 if run_bytes >= APPLY_CHUNK {
-                    self.apply_run(&mut g, &mut run)?;
+                    self.apply_run(&cell, &mut g, &mut run)?;
                     run_bytes = 0;
                     // Out of time: the rest waits for the next turn.
-                    if removed.is_none() && self.inner.clock.now() >= deadline {
+                    if !off && removed.is_none() && self.inner.clock.now() >= deadline {
                         g.deferred = left.collect();
                         if !g.deferred.is_empty() {
                             bump(&self.inner.counters.applies_deferred, 1);
@@ -4139,23 +4848,18 @@ impl Node {
                 }
             }
         }
-        self.apply_run(&mut g, &mut run)?;
-        let applied = g.applied;
-        if g.raw.raft.raft_log.applied < applied {
-            g.raw.advance_apply_to(applied);
-        }
-        let mut i = 0;
-        while i < g.waiting.len() {
-            if g.waiting[i].0 <= applied {
-                let (_, r) = g.waiting.swap_remove(i);
-                r.slot.set(Ok(g.sm.query(&r.query)));
-            } else {
-                i += 1;
-            }
-        }
-        c.cell.progress.set(g.raw.raft.raft_log.committed, applied);
+        self.apply_run(&cell, &mut g, &mut run)?;
+        self.enqueue(&cell, &mut g, &mut handoff);
         if let Some(at) = removed {
-            self.drop_state_when_durable(gid, Arc::clone(&c.cell));
+            let applied = g.applied;
+            if g.raw.raft.raft_log.applied < applied {
+                g.raw.advance_apply_to(applied);
+            }
+            answer_waiting(&cell, &mut g);
+            cell.progress.set(g.raw.raft.raft_log.committed, applied);
+            lock(&cell.aq).closed = true;
+            g.gone = true;
+            self.drop_state_when_durable(gid, Arc::clone(&cell));
             self.inner.snaps.forget(gid);
             fail_pending(&mut g, 0, &RaftError::Unknown);
             fail_reads(&mut g, &RaftError::NoGroup(gid));
@@ -4171,54 +4875,46 @@ impl Node {
                 remove: Some(at),
                 ..GroupWrite::default()
             });
-            c.cell.progress.close();
+            cell.progress.close();
             c.removed = true;
             return Ok(());
         }
-        // Volatile state machines: keep a snapshot in the log and trim it.
-        if !g.sm.durable()
-            && g.applied >= g.raw.store().snapshot_index() + self.inner.cfg.compact_after
-        {
-            let snap = make_snapshot(&g)?;
-            g.raw.mut_store().checkpoint(snap.clone());
-            writes.push(GroupWrite {
-                group: gid,
-                snapshot: Some(SnapshotWrite::Checkpoint(snap)),
-                ..GroupWrite::default()
-            });
-        }
-        if g.raw.store().take_wanted() {
-            if let Some(ex) =
-                g.sm.exporter()
-                    .filter(|_| self.inner.cfg.snapshot_off_driver)
-            {
-                self.start_build(gid, &g, &c.cell, ex);
-            } else {
-                let snap = make_snapshot(&g)?;
-                g.raw.mut_store().set_cached(snap);
-            }
-        }
-        Ok(())
+        // With apply threads busy, what follows an apply (reads, snapshots)
+        // is the thread's to do after its batch.
+        let free = !off || Self::queue_idle(&cell);
+        self.settle(&cell, &mut g, free, writes)
     }
 
-    fn apply_run(&self, g: &mut Group, run: &mut Vec<Entry>) -> Result<(), RaftError> {
+    /// Applies `run` (committed entries in order) to the machine on the
+    /// caller's thread and publishes them.
+    fn apply_run(&self, cell: &Cell, g: &mut Group, run: &mut Vec<Entry>) -> Result<(), RaftError> {
         if run.is_empty() {
             return Ok(());
         }
-        let skip = g.skip_until;
-        let data: Vec<Entry> = run
-            .iter()
-            .filter(|e| !e.data.is_empty() && e.index > skip)
-            .cloned()
-            .collect();
-        if !data.is_empty() {
-            self.inner.watch.applied(data.len(), payload_bytes(&data));
-            g.sm.apply(&data)?;
+        {
+            let mut m = lock(&cell.m);
+            let skip = m.skip_until.max(m.applied);
+            let data: Vec<Entry> = run
+                .iter()
+                .filter(|e| !e.data.is_empty() && e.index > skip)
+                .cloned()
+                .collect();
+            if !data.is_empty() {
+                self.inner.watch.applied(data.len(), payload_bytes(&data));
+                m.sm.apply(&data)?;
+            }
+            if let Some(e) = run.last()
+                && e.index > m.applied
+            {
+                m.applied = e.index;
+                m.applied_term = e.term;
+            }
         }
         let mut applied = Vec::with_capacity(run.len());
         for e in run.drain(..) {
             g.applied = e.index;
             g.applied_term = e.term;
+            g.queued_to = g.queued_to.max(e.index);
             self.inner.observer.on_apply(g.id, e.index, e.term);
             applied.push((e.index, e.term));
         }
@@ -4364,44 +5060,6 @@ fn split_items(items: Vec<Item>, cap: usize) -> Vec<Vec<Item>> {
     out
 }
 
-/// Writes `cell`'s state to `path` through `ex`, from a point fixed under
-/// the group's lock: the snapshot's metadata (applied index, term,
-/// membership) and the file's length.
-fn write_snapshot_file(
-    cell: &Arc<Cell>,
-    ex: &dyn crate::sm::SnapshotExporter,
-    path: &std::path::Path,
-) -> Result<(SnapshotMetadata, u64), RaftError> {
-    let io = |e: std::io::Error| RaftError::Storage(format!("a snapshot file: {e}"));
-    let f = std::fs::File::create(path).map_err(io)?;
-    let mut w = std::io::BufWriter::with_capacity(
-        crate::snapfile::CHUNK,
-        crate::snapfile::SyncedFile::new(f),
-    );
-    let mut guard = Some(lock(&cell.g));
-    let mut meta = None;
-    let r = ex.export(
-        &mut || {
-            if let Some(mut g) = guard.take() {
-                let mut m = SnapshotMetadata::default();
-                m.index = g.applied;
-                m.term = g.applied_term;
-                m.set_conf_state(g.applied_conf.clone());
-                // Trims keep the log above this point from now on.
-                g.building_at = Some(g.applied);
-                meta = Some(m);
-            }
-        },
-        &mut w,
-    );
-    drop(guard);
-    r?;
-    std::io::Write::flush(&mut w).map_err(io)?;
-    let len = w.get_ref().get_ref().metadata().map_err(io)?.len();
-    let meta = meta.ok_or_else(|| RaftError::Storage("the export never fixed its point".into()))?;
-    Ok((meta, len))
-}
-
 /// Heartbeats (and their responses) that a later one of the same pass
 /// supersedes: same sender, group, kind and term. A replica whose driver
 /// was held up finds one per heartbeat interval waiting (a 65 s snapshot
@@ -4478,15 +5136,45 @@ fn drop_repeated_appends(items: Vec<Item>) -> (Vec<Item>, usize) {
     (keep, dropped)
 }
 
-fn make_snapshot(g: &Group) -> Result<Snapshot, RaftError> {
+/// The machine's state as a snapshot at the entry it last applied (the
+/// caller holds the group's lock, so the membership is the one there).
+fn make_snapshot(g: &Group, m: &Machine) -> Result<Snapshot, RaftError> {
     let mut snap = Snapshot::default();
-    snap.data = g.sm.snapshot()?.into();
+    snap.data = m.sm.snapshot()?.into();
     let mut meta = SnapshotMetadata::default();
-    meta.index = g.applied;
-    meta.term = g.applied_term;
+    meta.index = m.applied;
+    meta.term = m.applied_term;
     meta.set_conf_state(g.applied_conf.clone());
     snap.set_metadata(meta);
     Ok(snap)
+}
+
+/// Answers `req` from the machine.
+fn answer(m: &Machine, req: &ReadReq, group: GroupId) {
+    if m.gone {
+        req.slot.set(Err(RaftError::NoGroup(group)));
+    } else {
+        req.slot.set(Ok(m.sm.query(&req.query)));
+    }
+}
+
+/// Answers the reads waiting on an index the group has applied (the
+/// caller knows no apply thread holds the machine).
+fn answer_waiting(cell: &Cell, g: &mut Group) {
+    let applied = g.applied;
+    if !g.waiting.iter().any(|(i, _)| *i <= applied) {
+        return;
+    }
+    let m = lock(&cell.m);
+    let mut i = 0;
+    while i < g.waiting.len() {
+        if g.waiting[i].0 <= applied {
+            let (_, r) = g.waiting.swap_remove(i);
+            answer(&m, &r, g.id);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Resolves the proposals at or below `index` once the entry there (with

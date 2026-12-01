@@ -448,6 +448,122 @@ fn a_lagging_follower_catches_up_from_a_snapshot() {
 }
 
 #[test]
+fn a_replica_added_back_refuses_a_snapshot_from_before_its_removal() {
+    stale_snapshot_after_a_re_add(false);
+}
+
+#[test]
+fn a_replica_added_back_refuses_a_stale_snapshot_after_a_restart() {
+    stale_snapshot_after_a_re_add(true);
+}
+
+/// SE1104. Node 1 leaves group 7 (its tombstone marks the removal) and is
+/// added back as a learner. A snapshot taken while it was a voter and
+/// still on its way (a slow link, a deposed leader's) reaches the new
+/// replica. Installed, it would make node 1 a voter of the old membership
+/// with an old state: refused. The leader's own snapshot then brings it up
+/// as a learner. With `restart`, node 1 restarts after the new replica
+/// wrote its term and before the old snapshot: the removal still holds.
+fn stale_snapshot_after_a_re_add(restart: bool) {
+    let mut c = Cluster::new(&[1, 2, 3], fast());
+    c.create(7, &[1, 2, 3]);
+    for i in 0..10 {
+        c.put(7, i, i);
+    }
+    let change = |changes: &[(ConfChangeType, NodeId)]| {
+        until("a membership change", || {
+            let l = c.leader(7);
+            let mut cc = ConfChangeV2::default();
+            for (t, id) in changes {
+                let mut s = ConfChangeSingle::default();
+                s.set_change_type(*t);
+                s.node_id = *id;
+                cc.mut_changes().push(s);
+            }
+            let slot = c.node(l).change_membership(7, cc).ok()?;
+            slot.wait_timeout(WAIT).and_then(Result::ok)
+        })
+    };
+    // The old snapshot: node 2's state while node 1 still votes.
+    c.converged(7);
+    let (old_index, old_state) = c.node(2).query_local(7, &toy::dump()).expect("state");
+    let old_term = c.node(2).status(7).expect("status").term;
+
+    change(&[(ConfChangeType::RemoveNode, 1)]);
+    until("node 1 to drop the group", || {
+        c.node(1).status(7).is_none().then_some(())
+    });
+    c.net.isolate(1, true);
+    change(&[(ConfChangeType::AddLearnerNode, 1)]);
+    let leader = c.leader(7);
+    let st = c.node(leader).status(7).expect("status");
+    assert!(st.learners.contains(&1));
+
+    // The leader's heartbeat creates the new replica; the old snapshot
+    // follows, in the leader's term.
+    let send = |c: &Cluster, seq: u64, msg: Message| {
+        let frame = Frame {
+            from: leader,
+            to: 1,
+            seq,
+            items: vec![Item::Raft(7, st.applied, msg)],
+            ..Frame::default()
+        };
+        c.node(1).deliver(frame.encode());
+    };
+    send(
+        &c,
+        1,
+        raft_msg(MessageType::MsgHeartbeat, leader, 1, st.term),
+    );
+    until("the new replica", || c.node(1).status(7));
+    if restart {
+        c.crash_restart(1, 5);
+        c.net.isolate(1, true);
+        assert!(c.node(1).status(7).is_none());
+        send(
+            &c,
+            1,
+            raft_msg(MessageType::MsgHeartbeat, leader, 1, st.term),
+        );
+        until("the new replica again", || c.node(1).status(7));
+    }
+    let mut cs = ConfState::default();
+    cs.voters = vec![1, 2, 3];
+    let mut meta = SnapshotMetadata::default();
+    meta.index = old_index;
+    meta.term = old_term;
+    meta.set_conf_state(cs);
+    let mut snap = Snapshot::default();
+    snap.set_metadata(meta);
+    snap.data = old_state.into();
+    let mut old = raft_msg(MessageType::MsgSnapshot, leader, 1, st.term);
+    old.set_snapshot(snap);
+    send(&c, 2, old);
+    until("the old snapshot to be handled", || {
+        let now = c.node(1).status(7)?;
+        (c.node(1).stats().stale_snapshots_refused > 0 || now.applied >= old_index).then_some(())
+    });
+    let now = c.node(1).status(7).expect("replica");
+    assert!(
+        !now.voters.contains(&1) && now.applied < old_index,
+        "node 1 installed a snapshot from before its removal: {now:?}"
+    );
+    assert_eq!(c.node(1).stats().stale_snapshots_refused, 1);
+
+    // Back in touch: the leader's snapshot, newer than the re-add.
+    c.net.isolate(1, false);
+    c.put(7, 100, 100);
+    until("node 1 to catch up as a learner", || {
+        let now = c.node(1).status(7)?;
+        let (_, values) = c.node(1).query_local(7, &toy::history(100))?;
+        (now.learners == vec![1] && !now.voters.contains(&1) && toy::values(&values) == vec![100])
+            .then_some(())
+    });
+    assert_eq!(c.node(1).stats().stale_snapshots_refused, 1);
+}
+
+#[test]
 fn idle_groups_quiesce_wake_and_fail_over() {
     let mut c = Cluster::new(&[1, 2, 3], fast());
     for g in 1..=20 {
@@ -1320,8 +1436,12 @@ impl StateMachine for SlowApply {
 fn a_slow_apply_is_spread_over_turns() {
     let mut c = Cluster {
         net: MemNetwork::new(),
-        // Elections and heartbeats at production speed.
-        cfg: RaftConfig::default(),
+        // Elections and heartbeats at production speed; the driver applies
+        // (SE1090's apply threads off).
+        cfg: RaftConfig {
+            apply_off_driver: false,
+            ..RaftConfig::default()
+        },
         members: BTreeMap::new(),
         machines: Arc::new(|_| {
             Box::new(SlowApply {
@@ -1352,4 +1472,192 @@ fn a_slow_apply_is_spread_over_turns() {
         .sum();
     assert!(deferred > 0, "some turn ran out of apply time");
     assert_eq!(c.leader(4), l, "leadership stayed put");
+}
+
+/// A machine that stalls for 3 s on an entry starting with [`STALL`] (one
+/// store write held up by the disk), and is the toy machine otherwise.
+struct Stalls {
+    inner: KvMachine,
+    slow: Duration,
+}
+
+const STALL: u8 = 0xEE;
+
+impl StateMachine for Stalls {
+    fn apply(&mut self, entries: &[Entry]) -> Result<(), RaftError> {
+        if entries.iter().any(|e| e.data.first() == Some(&STALL)) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        if !self.slow.is_zero() {
+            std::thread::sleep(self.slow);
+        }
+        self.inner.apply(entries)
+    }
+    fn query(&self, q: &[u8]) -> Vec<u8> {
+        self.inner.query(q)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, RaftError> {
+        self.inner.snapshot()
+    }
+    fn restore(&mut self, index: u64, data: &[u8]) -> Result<(), RaftError> {
+        self.inner.restore(index, data)
+    }
+}
+
+fn stalling(cfg: RaftConfig, ids: &[NodeId], slow: Duration) -> Cluster {
+    let mut c = Cluster {
+        net: MemNetwork::new(),
+        cfg,
+        members: BTreeMap::new(),
+        machines: Arc::new(move |_| {
+            Box::new(Stalls {
+                inner: KvMachine::new(),
+                slow,
+            }) as Box<dyn StateMachine>
+        }),
+    };
+    for id in ids {
+        c.start(*id, MemLogStore::new());
+    }
+    c
+}
+
+/// SE1090: one apply that takes 3 s (longer than an election timeout) runs
+/// on the group's apply thread. The driver's turns stay short, the leader
+/// keeps its group, another group's writes go on, and a proposal to the
+/// stalled group is taken at once (answered once the stall is applied).
+/// Before, the driver applied it: every group of the node waited 3 s and
+/// the leadership was lost.
+#[test]
+fn a_slow_apply_holds_up_neither_the_driver_nor_proposals() {
+    let c = stalling(RaftConfig::default(), &[1, 2, 3], Duration::ZERO);
+    // A group on another apply thread (a group's thread is fixed by its id:
+    // groups that share one wait for each other's applies).
+    let threads = RaftConfig::default().apply_threads as u64;
+    let other = (5u64..1000)
+        .find(|g| splitmix(*g) % threads != splitmix(4) % threads)
+        .unwrap();
+    c.create(4, &[1, 2, 3]);
+    c.create(other, &[1, 2, 3]);
+    c.put(4, 1, 1);
+    c.put(other, 1, 1);
+    let l4 = c.leader(4);
+    let l5 = c.leader(other);
+    let n = c.node(l4).clone();
+    let roles: u64 = [1, 2, 3]
+        .iter()
+        .map(|id| c.node(*id).stats().role_changes)
+        .sum();
+    let stall = n.propose(4, vec![STALL], Durability::Strict).unwrap();
+    // The stall is being applied on every replica now.
+    std::thread::sleep(Duration::from_millis(300));
+    let began = Instant::now();
+    let after = n.propose(4, toy::put(2, 2), Durability::Strict).unwrap();
+    assert!(
+        began.elapsed() < Duration::from_millis(200),
+        "a proposal waited {:?} for the group",
+        began.elapsed()
+    );
+    // The other group's writes go on meanwhile.
+    let began = Instant::now();
+    for i in 0..10 {
+        let s = c
+            .node(l5)
+            .propose(other, toy::put(i, i), Durability::Strict)
+            .unwrap();
+        assert!(matches!(s.wait_timeout(WAIT), Some(Ok(_))));
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the other group's writes took {:?}",
+        began.elapsed()
+    );
+    assert!(matches!(stall.wait_timeout(WAIT), Some(Ok(_))));
+    assert!(matches!(after.wait_timeout(WAIT), Some(Ok(_))));
+    assert_eq!(c.leader(4), l4, "the stalled group's leader stayed");
+    let roles_after: u64 = [1, 2, 3]
+        .iter()
+        .map(|id| c.node(*id).stats().role_changes)
+        .sum();
+    assert_eq!(roles, roles_after, "no replica changed its role");
+    for id in [1, 2, 3] {
+        let turn = c.node(id).stats().max_turn_micros;
+        assert!(turn < 1_000_000, "node {id}: a driver turn took {turn} us");
+    }
+    assert_eq!(c.get(4, 2), Some(2));
+    c.converged(4);
+}
+
+/// SE1092: an apply thread far behind (more than `apply_queue_bytes` handed
+/// to it) holds back its group's persisted mark: raft-rs hands out no newer
+/// committed entries until it catches up, and every write still commits and
+/// applies, with the leadership where it was.
+#[test]
+fn a_far_behind_apply_thread_holds_back_new_commits() {
+    let cfg = RaftConfig {
+        apply_queue_bytes: 2 << 20,
+        ..RaftConfig::default()
+    };
+    let c = stalling(cfg, &[1, 2, 3], Duration::from_millis(40));
+    c.create(4, &[1, 2, 3]);
+    let l = c.leader(4);
+    let n = c.node(l).clone();
+    let slots: Vec<_> = (0..30u8)
+        .map(|i| n.propose(4, vec![i; 1 << 20], Durability::Strict).unwrap())
+        .collect();
+    for s in slots {
+        assert!(matches!(
+            s.wait_timeout(Duration::from_secs(30)),
+            Some(Ok(_))
+        ));
+    }
+    let holds: u64 = [1, 2, 3]
+        .iter()
+        .map(|id| c.node(*id).stats().persist_holds)
+        .sum();
+    assert!(holds > 0, "some replica held back its persisted mark");
+    assert_eq!(c.leader(4), l, "leadership stayed put");
+    c.put(4, 7, 7);
+    assert_eq!(c.get(4, 7), Some(7));
+    c.converged(4);
+}
+
+/// SE1091: a membership change committed while the apply threads are behind
+/// applies only after every entry before it (raft-rs's `apply_conf_change`
+/// sees the group applied up to it); the learner it adds catches up, and
+/// every replica ends with the same state.
+#[test]
+fn a_membership_change_waits_for_the_apply_thread() {
+    let c = stalling(fast(), &[1, 2, 3, 4], Duration::from_millis(100));
+    c.create(7, &[1, 2, 3]);
+    c.put(7, 0, 0);
+    let l = c.leader(7);
+    let n = c.node(l).clone();
+    let slots: Vec<_> = (1..=20u64)
+        .map(|i| n.propose(7, toy::put(i, i), Durability::Strict).unwrap())
+        .collect();
+    let mut cc = ConfChangeV2::default();
+    let mut s = ConfChangeSingle::default();
+    s.set_change_type(ConfChangeType::AddLearnerNode);
+    s.node_id = 4;
+    cc.mut_changes().push(s);
+    let change = until("a membership change accepted", || {
+        n.change_membership(7, cc.clone()).ok()
+    });
+    assert!(matches!(change.wait_timeout(WAIT), Some(Ok(_))));
+    for s in slots {
+        assert!(matches!(s.wait_timeout(WAIT), Some(Ok(_))));
+    }
+    let waits: u64 = [1, 2, 3]
+        .iter()
+        .map(|id| c.node(*id).stats().apply_barrier_waits)
+        .sum();
+    assert!(waits > 0, "the change waited for an apply thread");
+    until("the learner to catch up", || {
+        c.node(4)
+            .query_local(7, &toy::history(20))
+            .filter(|(_, v)| toy::values(v) == vec![20])
+    });
+    c.put(7, 100, 100);
+    c.converged(7);
 }

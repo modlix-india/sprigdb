@@ -44,12 +44,6 @@ pub struct ProcessConfig {
     /// Worker runtime sizing.
     #[serde(default)]
     pub worker: RuntimeConfig,
-    /// Node agent runtime sizing and the node it fences.
-    #[serde(default)]
-    pub agent: AgentConfig,
-    /// Kubernetes operator runtime sizing.
-    #[serde(default)]
-    pub operator: RuntimeConfig,
     /// Telemetry until settings arrive from the control plane.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
@@ -300,8 +294,8 @@ pub struct ControllerConfig {
     /// Where the controller serves the internal services (`Permits.Renew`,
     /// `Peer.Ping`, `Observer.ObserveDc`, and the relay reads) as JSON over
     /// HTTP until the mTLS gRPC port 7400 exists. Published in the
-    /// controller's registration, so gateways,
-    /// agents and other DCs' observers find it. Port 0 picks a free port.
+    /// controller's registration, so gateways
+    /// and other DCs' observers find it. Port 0 picks a free port.
     #[serde(default = "default_internal_addr")]
     pub internal_addr: SocketAddr,
     /// The address other processes reach `internal_addr` at, when it
@@ -366,7 +360,7 @@ pub struct ControllerConfig {
     /// over mutual TLS with this process's `[tls]` identity: the
     /// certificate `[tls] cert` and `key`, and every client must present a
     /// certificate `[tls] ca` signed. Published in the registration, so
-    /// gateways, workers, agents and other controllers call it with
+    /// gateways, workers and other controllers call it with
     /// `https://` and their own `[tls]` identity. Needs `[tls]`. Unset:
     /// plain HTTP, as before.
     #[serde(default)]
@@ -406,133 +400,6 @@ impl Default for ControllerConfig {
 /// The internal services' default address: loopback, any free port.
 fn default_internal_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
-}
-
-/// `[agent]`: runtime sizing and the MariaDB node the agent fences
-/// (the agent's plan engine comes later).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentConfig {
-    /// Tokio worker threads; 0 means one per CPU.
-    #[serde(default)]
-    pub worker_threads: usize,
-    /// The cluster the node belongs to, such as `fra1-c1`. Unset: the
-    /// agent fences nothing.
-    #[serde(default)]
-    pub cluster: Option<String>,
-    /// The node's id in the cluster record. Unset: the cluster's node
-    /// whose address is [`AgentConfig::mysql_addr`].
-    #[serde(default)]
-    pub node: Option<String>,
-    /// `host:port` of the local MariaDB. Unset: the node's address in the
-    /// cluster record.
-    #[serde(default)]
-    pub mysql_addr: Option<String>,
-    /// The secret reference of the account the agent fences with (needs
-    /// `READ_ONLY ADMIN` and `CONNECTION ADMIN`), `file:<path>#<table>`.
-    /// Unset: the cluster's `sprig_ctl` reference.
-    #[serde(default)]
-    pub credentials: Option<String>,
-    /// Where the agent's internal service listens (`node_rebuild`: the
-    /// backup stream and rebuild calls). Unset: no
-    /// service, and the node can be neither rebuilt nor a rebuild's source.
-    #[serde(default)]
-    pub internal_addr: Option<SocketAddr>,
-    /// The URL other agents and workers reach the service at
-    /// (`http://host:port`). Unset: `http://` and the bound address.
-    #[serde(default)]
-    pub internal_advertise: Option<String>,
-    /// `[agent.rebuild]`: how the agent stops, starts and restores its
-    /// node.
-    #[serde(default)]
-    pub rebuild: AgentRebuildConfig,
-    /// Where Sprig 2PC's relay listens, on a Galera node (7404 by
-    /// convention). Needs `internal_addr` too: gateways make the holder
-    /// calls there. Unset: no relay; the agent then leaves a Galera node
-    /// alone.
-    #[serde(default)]
-    pub relay_addr: Option<SocketAddr>,
-    /// The `host:port` gateways connect to the relay at. Unset: the bound
-    /// address.
-    #[serde(default)]
-    pub relay_advertise: Option<String>,
-}
-
-/// `[agent.rebuild]`: the commands and paths `node_rebuild` uses on the
-/// node's host. Every command runs after `exec_prefix`, so a node in a
-/// container is reached with
-/// `exec_prefix = ["docker", "exec", "-i", "<container>"]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentRebuildConfig {
-    /// Put before every command (empty: run on the agent's host).
-    #[serde(default)]
-    pub exec_prefix: Vec<String>,
-    /// Stops mysqld and returns once it has stopped.
-    #[serde(default = "default_stop_command")]
-    pub stop_command: Vec<String>,
-    /// Starts mysqld (it boots `read_only`).
-    #[serde(default = "default_start_command")]
-    pub start_command: Vec<String>,
-    /// MariaDB's data directory.
-    #[serde(default = "default_datadir")]
-    pub datadir: String,
-    /// Where backups are received and prepared, and a source's temporary
-    /// files go; needs room for one copy of the data.
-    #[serde(default = "default_staging_dir")]
-    pub staging_dir: String,
-    /// `user:group` that owns the restored files.
-    #[serde(default = "default_datadir_owner")]
-    pub owner: String,
-    /// The `mariadb-backup` binary.
-    #[serde(default = "default_backup_bin")]
-    pub backup_bin: String,
-    /// The `mbstream` binary.
-    #[serde(default = "default_mbstream_bin")]
-    pub mbstream_bin: String,
-}
-
-impl Default for AgentRebuildConfig {
-    fn default() -> Self {
-        Self {
-            exec_prefix: Vec::new(),
-            stop_command: default_stop_command(),
-            start_command: default_start_command(),
-            datadir: default_datadir(),
-            staging_dir: default_staging_dir(),
-            owner: default_datadir_owner(),
-            backup_bin: default_backup_bin(),
-            mbstream_bin: default_mbstream_bin(),
-        }
-    }
-}
-
-fn default_stop_command() -> Vec<String> {
-    vec!["systemctl".into(), "stop".into(), "mariadb".into()]
-}
-
-fn default_start_command() -> Vec<String> {
-    vec!["systemctl".into(), "start".into(), "mariadb".into()]
-}
-
-fn default_datadir() -> String {
-    "/var/lib/mysql".into()
-}
-
-fn default_staging_dir() -> String {
-    "/var/lib/sprigdb/rebuild".into()
-}
-
-fn default_datadir_owner() -> String {
-    "mysql:mysql".into()
-}
-
-fn default_backup_bin() -> String {
-    "mariadb-backup".into()
-}
-
-fn default_mbstream_bin() -> String {
-    "mbstream".into()
 }
 
 /// The Admin API's default address on a controller: loopback, port 7480.
@@ -594,8 +461,6 @@ const SECTIONS: &[&str] = &[
     "gateway",
     "controller",
     "worker",
-    "agent",
-    "operator",
     "telemetry",
     "audit",
 ];
@@ -667,10 +532,6 @@ impl ProcessConfig {
                 worker_threads: self.controller.worker_threads,
             },
             crate::Role::Worker => self.worker.clone(),
-            crate::Role::Agent => RuntimeConfig {
-                worker_threads: self.agent.worker_threads,
-            },
-            crate::Role::Operator => self.operator.clone(),
         }
     }
 }

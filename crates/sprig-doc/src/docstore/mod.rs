@@ -32,6 +32,7 @@ pub mod layout;
 pub mod pipeline;
 pub mod read;
 pub mod stats;
+pub mod text;
 pub mod ttl;
 pub mod vector;
 pub mod write;
@@ -508,6 +509,8 @@ pub struct DocStore {
     generations: Mutex<HashMap<u64, u64>>,
     /// The node's vector graphs over collections ([`vector::VectorHost`]).
     vectors: std::sync::OnceLock<Arc<dyn vector::VectorHost>>,
+    /// The node's full-text indexes of collections (`$text`).
+    texts: std::sync::OnceLock<Arc<dyn text::TextHost>>,
 }
 
 impl std::fmt::Debug for DocStore {
@@ -538,6 +541,7 @@ impl DocStore {
             builds: build::Builds::default(),
             generations: Mutex::new(HashMap::new()),
             vectors: std::sync::OnceLock::new(),
+            texts: std::sync::OnceLock::new(),
         }
     }
 
@@ -935,6 +939,9 @@ impl DocStore {
         if !c.meta.search_indexes.is_empty() {
             self.vector_graphs_changed(tenant, c.space.object, None);
         }
+        if c.meta.text.is_some() {
+            self.text_index_changed(tenant, c.space.object, None);
+        }
         let all = c.space.all();
         self.delete_range(&all, &layout::after_prefix(&all)).await?;
         Ok(true)
@@ -1151,10 +1158,24 @@ impl DocStore {
                 format!("ns not found {name}"),
             ));
         };
-        let before = c.meta.indexes.len() + 1;
+        let before = c.meta.indexes.len() + 1 + usize::from(c.meta.text.is_some());
         let mut meta = c.meta.clone();
         let mut gone = Vec::new();
+        let mut text_gone = false;
         for w in which {
+            // The text index: by name, by a key with "text" values, or "*".
+            let names_text = meta.text.as_ref().is_some_and(|t| match w {
+                bson::Bson::String(s) => *s == t.name || s == "*",
+                bson::Bson::Document(k) => k.values().any(|v| v.as_str() == Some("text")),
+                _ => false,
+            });
+            if names_text {
+                meta.text = None;
+                text_gone = true;
+                if !matches!(w, bson::Bson::String(s) if s == "*") {
+                    continue;
+                }
+            }
             match w {
                 bson::Bson::String(s) if s == "*" => {
                     gone.extend(meta.indexes.drain(..).map(|i| (i.id, i.unique)));
@@ -1219,10 +1240,13 @@ impl DocStore {
                 }
             }
         }
-        if gone.is_empty() {
+        if gone.is_empty() && !text_gone {
             return Ok(before);
         }
-        self.replace_meta(tenant, meta).await?;
+        let now = self.replace_meta(tenant, meta).await?;
+        if text_gone {
+            self.text_index_changed(tenant, now.space.object, Some(&now.meta));
+        }
         for (id, unique) in gone {
             let p = c.space.index(id, unique);
             self.delete_range(&p, &layout::after_prefix(&p)).await?;

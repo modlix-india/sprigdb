@@ -567,6 +567,63 @@ impl FtSnapshot {
         out
     }
 
+    /// The hit of each of `docs` (score 0), in the same order; `None` for
+    /// a document that isn't a row (a tombstone, or gone).
+    #[must_use]
+    pub fn hits_of(&self, docs: &[DocId]) -> Vec<Option<Hit>> {
+        let segs = self.searcher.segment_readers();
+        let cols: Vec<_> = segs
+            .iter()
+            .map(|r| {
+                let ff = r.fast_fields();
+                match (ff.bytes("_key"), ff.bytes("_pk"), ff.u64("_seq")) {
+                    (Ok(Some(k)), Ok(Some(p)), Ok(q)) => Some((k, p, q)),
+                    _ => None,
+                }
+            })
+            .collect();
+        docs.iter()
+            .map(|&d| {
+                let (seg, doc) = split(d);
+                let (key, pk, seq) = cols.get(seg)?.as_ref()?;
+                let mut k = Vec::new();
+                let o = key.term_ords(doc).next()?;
+                key.ord_to_bytes(o, &mut k).ok()?;
+                if k.is_empty() {
+                    return None;
+                }
+                let mut p = Vec::new();
+                if let Some(o) = pk.term_ords(doc).next() {
+                    let _ = pk.ord_to_bytes(o, &mut p);
+                }
+                Some(Hit {
+                    key: k,
+                    pk: p,
+                    score: 0.0,
+                    seq: seq.first(doc).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// Every live row's document, ascending (tombstones left out).
+    #[must_use]
+    pub fn live_docs(&self) -> Vec<DocId> {
+        let mut out = Vec::new();
+        for (si, r) in self.searcher.segment_readers().iter().enumerate() {
+            let Ok(Some(key)) = r.fast_fields().bytes("_key") else {
+                continue;
+            };
+            for doc in 0..r.max_doc() {
+                if r.is_deleted(doc) || key.term_ords(doc).next().is_none() {
+                    continue;
+                }
+                out.push(join(si, doc));
+            }
+        }
+        out
+    }
+
     /// Every live row's key, in no order (tests and checks).
     #[must_use]
     pub fn keys(&self) -> Vec<Vec<u8>> {

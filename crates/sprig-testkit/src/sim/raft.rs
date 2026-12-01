@@ -162,6 +162,9 @@ struct Records {
     /// (group, term) -> when its leader stopped using the lease (true time).
     lease_ends: BTreeMap<(GroupId, u64), Duration>,
     unmapped_leases: u64,
+    /// Snapshots refused by replicas created again after their removal
+    /// (SE1104).
+    stale_snapshots_refused: u64,
 }
 
 struct Checker {
@@ -196,6 +199,26 @@ impl Observer for NodeObserver {
                 self.id
             ));
         }
+    }
+
+    fn on_apply(&self, group: GroupId, index: u64, term: u64) {
+        if std::env::var_os("SPRIG_SIM_APPLY_TRACE").is_some() {
+            self.checker
+                .world
+                .record(format!("raft g{group} n{} apply {index} t{term}", self.id));
+        }
+    }
+
+    fn on_stale_snapshot_refused(&self, group: GroupId, index: u64, removed_at: u64) {
+        self.checker.world.record(format!(
+            "raft g{group} n{} refused a snapshot at {index} (removed at {removed_at})",
+            self.id
+        ));
+        self.checker
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stale_snapshots_refused += 1;
     }
 
     fn on_lease_end(&self, group: GroupId, term: u64, at: Instant) {
@@ -291,6 +314,9 @@ pub struct RunStats {
     pub leaders: u64,
     /// Membership changes applied.
     pub membership_changes: u64,
+    /// Snapshots refused because they predate the receiving replica's
+    /// removal (SE1104).
+    pub stale_snapshots_refused: u64,
 }
 
 /// A simulated cluster.
@@ -823,6 +849,7 @@ impl RaftCluster {
             lease_reads: r.leases.values().map(|v| v.len() as u64).sum(),
             leaders: r.leaders.len() as u64,
             membership_changes: *lock(&self.changes),
+            stale_snapshots_refused: r.stale_snapshots_refused,
         })
     }
 
@@ -887,7 +914,148 @@ impl RaftCluster {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Err(format!("group {g}'s replicas did not converge: {last}").into())
+        let detail = self.divergence(g);
+        self.world.record(format!("raft g{g} divergence: {detail}"));
+        Err(format!("group {g}'s replicas did not converge: {last}; {detail}").into())
+    }
+
+    /// For a failed [`RaftCluster::converge`]: each node's registers that
+    /// differ from the leader's, and where each differing value sits in
+    /// that node's log (index, term), when the log still holds it.
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // a report, part by part
+    fn divergence(&self, g: GroupId) -> String {
+        use std::fmt::Write as _;
+        let Some((lid, leader)) = self.leader_of(g) else {
+            return "no leader".into();
+        };
+        let state = |n: &RaftNode| {
+            n.query_local(g, &toy::dump())
+                .and_then(|(a, d)| KvMachine::decode(&d).map(|m| (a, m.data().clone())))
+        };
+        let where_in = |n: &RaftNode, v: u64| -> String {
+            let first = n.log_first_index(g).unwrap_or(0);
+            let last = n.status(g).map_or(0, |s| s.last_index);
+            let es = n.log_entries(g, first.max(1), last + 1).unwrap_or_default();
+            es.iter()
+                .filter(|e| {
+                    e.data.len() == 17 && e.data[0] == b'P' && e.data[9..17] == v.to_le_bytes()
+                })
+                .map(|e| format!("{}@t{}", e.index, e.term))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let Some((la, ld)) = state(&leader) else {
+            return format!("leader n{lid} has no state");
+        };
+        let mut out = format!("leader n{lid} applied {la}");
+        for id in 1..=self.cfg.nodes {
+            let Some(n) = self.node(id) else { continue };
+            let st = n.status(g);
+            let Some((a, d)) = state(&n) else { continue };
+            let _ = write!(
+                out,
+                " | n{id} applied {a} first {:?} status {:?}",
+                n.log_first_index(g),
+                st.map(|s| (
+                    s.term,
+                    s.committed,
+                    s.applied,
+                    s.last_index,
+                    s.voters,
+                    s.learners
+                ))
+            );
+            if d == ld {
+                continue;
+            }
+            let keys: BTreeSet<&u64> = d.keys().chain(ld.keys()).collect();
+            for k in keys {
+                let mine = d.get(k).cloned().unwrap_or_default();
+                let theirs = ld.get(k).cloned().unwrap_or_default();
+                if mine == theirs {
+                    continue;
+                }
+                let only_mine: Vec<u64> = mine
+                    .iter()
+                    .filter(|v| !theirs.contains(v))
+                    .copied()
+                    .collect();
+                let only_leader: Vec<u64> = theirs
+                    .iter()
+                    .filter(|v| !mine.contains(v))
+                    .copied()
+                    .collect();
+                let _ = write!(
+                    out,
+                    " key {k}: len {} vs leader {}; only here {:?} (here {}, leader {}); only on leader {:?} (here {}, leader {})",
+                    mine.len(),
+                    theirs.len(),
+                    only_mine,
+                    only_mine
+                        .iter()
+                        .map(|v| where_in(&n, *v))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                    only_mine
+                        .iter()
+                        .map(|v| where_in(&leader, *v))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                    only_leader,
+                    only_leader
+                        .iter()
+                        .map(|v| where_in(&n, *v))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                    only_leader
+                        .iter()
+                        .map(|v| where_in(&leader, *v))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                );
+                if only_mine.is_empty() && only_leader.is_empty() {
+                    let _ = write!(out, " (order differs: here {mine:?}, leader {theirs:?})");
+                }
+                if std::env::var_os("SPRIG_SIM_APPLY_TRACE").is_some() {
+                    let short = |v: &u64| format!("c{}:{}", v >> 40, v & ((1 << 40) - 1));
+                    let log_of = |n: &RaftNode| -> String {
+                        let first = n.log_first_index(g).unwrap_or(0);
+                        let last = n.status(g).map_or(0, |s| s.last_index);
+                        n.log_entries(g, first.max(1), last + 1)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|e| {
+                                let v = (e.data.len() == 17 && e.data[0] == b'P').then(|| {
+                                    let key = u64::from_le_bytes(
+                                        e.data[1..9].try_into().unwrap_or([0; 8]),
+                                    );
+                                    let val = u64::from_le_bytes(
+                                        e.data[9..17].try_into().unwrap_or([0; 8]),
+                                    );
+                                    format!("k{key}={}", short(&val))
+                                });
+                                format!(
+                                    "{}@t{}:{}",
+                                    e.index,
+                                    e.term,
+                                    v.unwrap_or_else(|| "-".into())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    let _ = write!(
+                        out,
+                        "\n   here history {:?}\n   leader history {:?}\n   here log {}\n   leader log {}",
+                        mine.iter().map(short).collect::<Vec<_>>(),
+                        theirs.iter().map(short).collect::<Vec<_>>(),
+                        log_of(&n),
+                        log_of(&leader)
+                    );
+                }
+            }
+        }
+        out
     }
 
     fn final_state(&self, g: GroupId) -> Option<KvMachine> {

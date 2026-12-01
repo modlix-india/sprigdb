@@ -34,7 +34,7 @@ Write authority comes from leases in etcd. A process that can't renew its lease 
 
 Permits end `failover.fence_lead_ms` (3000) **before** etcd could expire the DC lease, measured on the holder's own clock read before it asked, so delays only end a permit earlier. A watchdog thread in every holder fences directly when the process stalls for `failover.watchdog_ms` (1000), and aborts the process if it is still stuck after twice that. A process that was paused (by a debugger, a VM freeze) fences when it resumes.
 
-**Self-fencing on VMs.** The node agent (`sprigdb agent` with `[agent] cluster` set) checks every 200 ms that it holds a valid DC permit and the writer lease and that its node doesn't replicate. Only then is `read_only = OFF`. MariaDB boots with `read_only = ON`, so a node is writable only while its agent says so. See [Deploying on VMs](deploy-vms.md).
+**MariaDB nodes.** The node agent (`sprigdb agent`) that held a MariaDB cluster's writer lease and fenced its node, and the Kubernetes operator, were removed with the MariaDB backend, so a MariaDB node is no longer fenced by SprigDB. The MariaDB-layout parts of this page describe that earlier layout.
 
 `failover.self_fence = false` turns self-fencing off for a DC, and with it automatic DC failover, because the global leader can no longer prove the lost DC stopped writing.
 
@@ -89,7 +89,7 @@ sprigctl cluster rebuild fra1-c1 n1 [--from n3]
 
 - `extract` reads the node's binlog for the diverged GTIDs and writes, per tenant, the schema, table, kind, before and after images and equivalent SQL of every row change. Each tenant's file is sealed (AES-256-GCM) under a key derived for that tenant from the workers' `[recovery] extract_key_file`, and stored under `[recovery] extract_dir`. Extracts aren't deleted automatically; remove them from that directory when you no longer need them.
 - `extract-open` decrypts one file with the key file and prints it.
-- `rebuild` streams a `mariadb-backup` of a healthy replica (never the writer; the healthiest by default, or `--from`) to the node's agent, restores it, and attaches the node to the writer as a replica. The rate is capped by `recovery.rebuild_max_mb_per_second` (200), one rebuild per cluster at a time (`recovery.max_rebuilds_per_cluster`). Both agents need `[agent] internal_addr`. A diverged node is rebuilt only after a verified extract; `--no-extract` rebuilds anyway and keeps its old data directory.
+- `rebuild` streams a `mariadb-backup` of a healthy replica (never the writer; the healthiest by default, or `--from`) to the node's agent, restores it, and attaches the node to the writer as a replica. The rate is capped by `recovery.rebuild_max_mb_per_second` (200), one rebuild per cluster at a time (`recovery.max_rebuilds_per_cluster`). A diverged node is rebuilt only after a verified extract; `--no-extract` rebuilds anyway and keeps its old data directory.
 
 `sprigctl tenant failover <tenant> --errant` shows the diverged-transaction reports of a tenant's DC failovers.
 
@@ -204,7 +204,6 @@ Tenants don't move back on their own because their old home returned. Automatic 
 | The leader stopped during `COMMIT` | 39441 `ER_SPRIG_COMMIT_OUTCOME_UNKNOWN` | no | Check whether the transaction applied, then repeat what is missing |
 | A MariaDB cluster has no writer, during failover | 39100 `ER_SPRIG_CLUSTER_UNAVAILABLE` | yes | Retry with backoff |
 | The home DC lost its lease | 39501 `ER_SPRIG_DC_FENCED` | yes | Reads continue. Writes resume when the DC renews its lease, or after promotion elsewhere |
-| A node fenced by its agent | MariaDB 1290 (read-only) | yes | Retry; the agent clears it once it holds its permit and the writer lease |
 | A write reached a fenced copy after recovery | 39530 `ER_SPRIG_RECOVERY_FENCED` | yes | Retry; the gateway re-routes |
 | A returning DC admits connections in steps | 39531 `ER_SPRIG_ADMISSION_BACKOFF` | yes | Retry after the delay in the message |
 

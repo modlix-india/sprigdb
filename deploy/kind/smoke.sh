@@ -21,16 +21,14 @@
 #             MySQL port: with a client certificate a login works, without
 #             one it is refused; a hand-set client_cert survives an upgrade
 #             without clientCa.
-#   metrics   the controller, gateway, operator and worker telemetry
-#             Services and each pod's /metrics.
-#   backup    sprig_backup_last_success_timestamp_seconds from the operator,
-#             after a stand-in backup Job (mariadb-operator isn't installed).
+#   metrics   the controller, gateway and worker telemetry Services and
+#             each pod's /metrics.
 #   upgrade   a fresh install of the previous chart layout (controllers as a
 #             Deployment, plain-HTTP Admin API), then helm upgrade to this
 #             chart: the StatefulSet replaces the Deployment, the data stays.
 #
-# cert-manager, trust-manager, mariadb-operator and Prometheus Operator are
-# not installed: stub CRDs (stub-crds.yaml) take their objects, and the
+# cert-manager, trust-manager and Prometheus Operator are not installed:
+# stub CRDs (stub-crds.yaml) take their objects, and the
 # script makes the Secrets each Certificate names with openssl, from the
 # chart's own rendered Certificates (names, subject, DNS names).
 #
@@ -64,7 +62,7 @@ cluster=${SMOKE_CLUSTER:-sprigdb-smoke}
 image=${SMOKE_IMAGE:-sprigdb:kind-smoke}
 node_image=${SMOKE_NODE_IMAGE:-kindest/node:v1.36.4}
 old_ref=${SMOKE_OLD_REF:-38e7122}
-phases=${SMOKE_PHASES:-lint install admin clients mtls metrics backup upgrade}
+phases=${SMOKE_PHASES:-lint install admin clients mtls metrics upgrade}
 work=${SMOKE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sprig-kind-smoke.XXXXXX")}
 mkdir -p "$work"
 ns=sprigdb
@@ -361,7 +359,7 @@ EOF
     ctlpw=$(k get secret smoke-mariadb-pw -o jsonpath='{.data.ctl}' | base64 -d)
     replpw=$(k get secret smoke-mariadb-pw -o jsonpath='{.data.repl}' | base64 -d)
     # The controllers, workers and gateways mount this Secret at
-    # /etc/sprigdb/creds (the operator writes it for clusters it makes).
+    # /etc/sprigdb/creds.
     printf '[sprig_ctl]\nuser = "sprig_ctl"\npassword = "%s"\ntls = "verify"\nca_file = "/etc/sprigdb/ca/ca.crt"\n[sprig_repl]\npassword = "%s"\ntls = "verify"\nca_file = "/etc/sprigdb/ca/ca.crt"\n' \
         "$ctlpw" "$replpw" >"$work/smoke1.toml"
     k create secret generic sprigdb-cluster-credentials --from-file=smoke1.toml="$work/smoke1.toml" \
@@ -566,14 +564,12 @@ metric_get() { # <ip> -> "HTTP <status>" and the /metrics body (from the labelle
 phase_metrics() {
     say "telemetry Services and /metrics"
     local svc ips ip body n
-    for svc in sprigdb-controller-pods sprigdb-gateway-health sprigdb-operator-telemetry sprigdb-worker-telemetry; do
+    for svc in sprigdb-controller-pods sprigdb-gateway-health sprigdb-worker-telemetry; do
         if ! k get svc "$svc" >/dev/null 2>&1; then bad "Service $svc" "missing"; continue; fi
         ips=$(k get endpointslices -l "kubernetes.io/service-name=$svc" -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} {end}')
         n=0
         for ip in $ips; do
             body=$(metric_get "$ip" 2>&1)
-            # An operator with no SprigCluster yet has recorded nothing:
-            # an empty 200 is still an answer.
             if [[ $(head -1 <<<"$body") == "HTTP 200" ]]; then n=$((n + 1)); else bad "$svc $ip /metrics" "${body:0:200}"; fi
         done
         [[ $n -gt 0 ]] && pass "$svc /metrics" "$n pod(s) answer 200, $(grep -c '^# TYPE sprig_' <<<"$body") sprig_ families on the last" || bad "$svc /metrics" "no endpoint answered"
@@ -584,64 +580,6 @@ phase_metrics() {
     if in_sql timeout 5 bash -c "</dev/tcp/$ip/9180" 2>/dev/null; then
         bad "controller 9180 closed to other pods (no ServiceMonitor)" "connected"
     else pass "controller 9180 closed to other pods (no ServiceMonitor)"; fi
-}
-
-# --- backup -----------------------------------------------------------------------
-
-phase_backup() {
-    say "backup metric (stand-in backup Job)"
-    local cid uid out i
-    cid=$(sprigctl -o json cluster list 2>/dev/null | jq -r '.clusters[]? | select(.name == "smoke1") | .cluster_id')
-    [[ -n $cid ]] || { bad "backup metric" "no cluster smoke1"; return 1; }
-    # A SprigCluster for the registered cluster, and the PhysicalBackup
-    # (stub CRD) that owns its backup Jobs, as mariadb-operator names it.
-    k apply -f - >/dev/null <<EOF
-apiVersion: sprigdb.io/v1alpha1
-kind: SprigCluster
-metadata: {name: smoke-bk}
-spec: {topology: single, nodes: 1, mariadb: {image: "mariadb:11.8"}, storage: {size: 1Gi}}
----
-apiVersion: k8s.mariadb.com/v1alpha1
-kind: PhysicalBackup
-metadata: {name: smoke-bk-backup}
-spec: {}
-EOF
-    k patch sprigcluster smoke-bk --subresource=status --type=merge -p "{\"status\":{\"clusterId\":\"$cid\"}}" >/dev/null ||
-        { bad "backup metric" "can't set the SprigCluster's status"; return 1; }
-    uid=$(k get physicalbackup smoke-bk-backup -o jsonpath='{.metadata.uid}')
-    k delete job smoke-bk-backup-1 --ignore-not-found >/dev/null
-    k apply -f - >/dev/null <<EOF
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: smoke-bk-backup-1
-  ownerReferences:
-    - {apiVersion: k8s.mariadb.com/v1alpha1, kind: PhysicalBackup, name: smoke-bk-backup, uid: $uid, controller: true}
-spec:
-  template:
-    spec:
-      restartPolicy: Never
-      containers: [{name: backup, image: node:22-bookworm-slim, imagePullPolicy: Never, command: ["true"]}]
-EOF
-    k wait --for=condition=Complete job/smoke-bk-backup-1 --timeout=120s >/dev/null || { bad "backup Job" "didn't complete"; return 1; }
-    local done_at want
-    done_at=$(k get job smoke-bk-backup-1 -o jsonpath='{.status.completionTime}')
-    want=$(date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$done_at" +%s 2>/dev/null || date -u -d "$done_at" +%s)
-    # The leading operator reads the Jobs once a minute.
-    for i in $(seq 1 30); do
-        for ip in $(k get pods -l app.kubernetes.io/component=operator -o jsonpath='{.items[*].status.podIP}'); do
-            out=$(metric_get "$ip" 2>/dev/null | grep "^sprig_backup_last_success_timestamp_seconds{" | grep "cluster=\"$cid\"")
-            [[ -n $out ]] && break 2
-        done
-        sleep 5
-    done
-    if [[ -n $out ]] && awk -v w="$want" '{exit !($NF+0 == w+0)}' <<<"$out"; then
-        pass "sprig_backup_last_success_timestamp_seconds" "$out"
-    else bad "sprig_backup_last_success_timestamp_seconds" "want $want for $cid, got '${out:-nothing}'"; fi
-    k delete job smoke-bk-backup-1 --ignore-not-found >/dev/null
-    k delete physicalbackup smoke-bk-backup --ignore-not-found >/dev/null
-    k delete sprigcluster smoke-bk --ignore-not-found --wait=false >/dev/null
-    k patch sprigcluster smoke-bk --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
 }
 
 # --- upgrade ----------------------------------------------------------------------
@@ -669,7 +607,10 @@ phase_upgrade() {
     # lack the labels the controller NetworkPolicy admits, and its calls
     # aren't sent on to the leader); this chart's Job runs at the upgrade.
     local t0=$SECONDS
-    if h install sprigdb "$old" -f "$values" "${image_values[@]}" --no-hooks --wait --timeout 10m >"$work/old-install.log" 2>&1; then
+    # The previous layout still had the Kubernetes operator and MariaDB
+    # pools: neither is wanted here.
+    if h install sprigdb "$old" -f "$values" "${image_values[@]}" --set-json 'pools=[]' \
+        --set operator.replicas=1 --set operator.agentSidecar=false --no-hooks --wait --timeout 10m >"$work/old-install.log" 2>&1; then
         pass "helm install $old_ref" "$((SECONDS - t0)) s"
     else bad "helm install $old_ref" "$(tail -5 "$work/old-install.log")"; return 1; fi
     test_pods
@@ -735,7 +676,7 @@ image_values=(--set "image.repository=${image%:*}" --set "image.tag=${image##*:}
 if [[ " $phases " != *" install "* ]] && [[ $phases != lint ]]; then
     "$KIND" get kubeconfig --name "$cluster" >"$kcfg" 2>/dev/null || die "no kind cluster $cluster (run the install phase)"
 fi
-for p in lint install admin clients mtls metrics backup upgrade; do
+for p in lint install admin clients mtls metrics upgrade; do
     want "$p" || continue
     "phase_$p" || fail=1
 done

@@ -512,8 +512,9 @@ impl ReplCluster {
                     break;
                 }
                 if tokio::time::Instant::now() > deadline {
+                    let detail = self.divergence(unit);
                     return Err(format!(
-                        "repl: tenant {tenant}'s replicas didn't converge: {sums:?}"
+                        "repl: tenant {tenant}'s replicas didn't converge: {sums:?}{detail}"
                     )
                     .into());
                 }
@@ -550,6 +551,84 @@ impl ReplCluster {
             return Err(f.clone().into());
         }
         Ok(*lock(&self.stats))
+    }
+}
+
+impl ReplCluster {
+    /// For a failed convergence: the stored data entries (key, value) of
+    /// `unit` that differ between each node and node 1 (first few), with
+    /// each node's applied index.
+    fn divergence(&self, unit: UnitId) -> String {
+        use sprig_engine::store::{Cf, IterOpts};
+        use std::fmt::Write as _;
+        let entries = |e: &Engine| -> BTreeMap<Vec<u8>, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            if let Ok((rs, _)) = e.unit_ranges(unit) {
+                for r in rs {
+                    let mut it = e.store().iter(Cf::Data, IterOpts::range(&r));
+                    it.seek(&r.start);
+                    while it.valid() {
+                        out.insert(it.key().to_vec(), it.value().to_vec());
+                        it.next();
+                    }
+                }
+            }
+            out
+        };
+        let hex = |k: &[u8]| -> String {
+            k.iter().fold(String::new(), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            })
+        };
+        let mut out = String::new();
+        let Some(base) = self.engine(1) else {
+            return " (n1 down)".into();
+        };
+        let a = entries(&base);
+        let _ = write!(
+            out,
+            "\n n1 applied {}",
+            base.consensus().applied_index(unit)
+        );
+        for id in 2..=self.cfg.nodes {
+            let Some(e) = self.engine(id) else { continue };
+            let b = entries(&e);
+            let _ = write!(
+                out,
+                "\n n{id} applied {}",
+                e.consensus().applied_index(unit)
+            );
+            let mut shown = 0;
+            for (k, va) in &a {
+                if shown >= 8 {
+                    break;
+                }
+                match b.get(k) {
+                    Some(vb) if vb == va => {}
+                    other => {
+                        shown += 1;
+                        let _ = write!(
+                            out,
+                            "\n  key {}: n1 {} n{id} {}",
+                            hex(k),
+                            hex(va),
+                            other.map_or("-".into(), |v| hex(v))
+                        );
+                    }
+                }
+            }
+            for (k, vb) in &b {
+                if shown >= 8 {
+                    break;
+                }
+                if !a.contains_key(k) {
+                    shown += 1;
+                    let _ = write!(out, "\n  key {}: n1 - n{id} {}", hex(k), hex(vb));
+                }
+            }
+        }
+        out
     }
 }
 

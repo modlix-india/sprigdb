@@ -7,6 +7,8 @@
 //! doesn't offer yet (full-text terms, geo, JSON documents) is
 //! `SEARCH_UNSUPPORTED`.
 
+use std::sync::{Arc, OnceLock};
+
 use bytes::Bytes;
 use sprig_proto_redis::Frame;
 use sprig_proto_redis::num::{parse_f64, parse_i64};
@@ -490,6 +492,107 @@ pub(crate) enum Filter {
     Tag(usize, Vec<Vec<u8>>),
     /// Field index, `lo`, `lo` exclusive, `hi`, `hi` exclusive.
     Num(usize, f64, bool, f64, bool),
+    /// A query with full-text terms, evaluated by the host ([`TextHost`]).
+    Text(TextQ),
+}
+
+// ------------------------------------------------------ full-text terms
+
+/// A schema field as the host sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextField {
+    /// The name queries use.
+    pub name: String,
+    /// What it is.
+    pub kind: TextKind,
+}
+
+/// A field's kind for the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextKind {
+    /// `TEXT`.
+    Text,
+    /// `TAG`.
+    Tag {
+        /// The separator.
+        sep: u8,
+        /// `CASESENSITIVE`.
+        case_sensitive: bool,
+    },
+    /// `NUMERIC`.
+    Numeric,
+    /// Anything else (vectors, geo): not searchable as text.
+    Other,
+}
+
+/// The node's full-text evaluation (the gateway's search library): this
+/// crate keeps no word rules of its own.
+pub trait TextHost: Send + Sync {
+    /// Compiles a query text with full-text terms against `fields`.
+    ///
+    /// # Errors
+    /// Redis Search's error text (`SEARCH_SYNTAX ...`).
+    fn compile(
+        &self,
+        query: &str,
+        fields: &[TextField],
+        params: &[(String, String)],
+        dialect: u32,
+    ) -> Result<Arc<dyn TextFilter>, String>;
+}
+
+/// One compiled full-text query.
+pub trait TextFilter: Send + Sync {
+    /// Counts one document of the index (term statistics for scores).
+    fn observe(&self, raw: &[Option<Bytes>]);
+    /// The document's statistics for its score when it matches.
+    fn matches(&self, raw: &[Option<Bytes>]) -> Option<Vec<u32>>;
+    /// The scores of the matched documents, from their statistics.
+    fn scores(&self, stats: &[Vec<u32>]) -> Vec<f64>;
+}
+
+/// A compiled full-text query in a [`Filter`].
+#[derive(Clone)]
+pub(crate) struct TextQ(pub Arc<dyn TextFilter>);
+
+impl std::fmt::Debug for TextQ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextQ")
+    }
+}
+
+impl PartialEq for TextQ {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+static TEXT_HOST: OnceLock<Arc<dyn TextHost>> = OnceLock::new();
+
+/// Installs the node's full-text evaluation (once).
+pub fn set_text_host(h: Arc<dyn TextHost>) {
+    let _ = TEXT_HOST.set(h);
+}
+
+fn text_fields(def: &Def) -> Vec<TextField> {
+    def.fields
+        .iter()
+        .map(|f| TextField {
+            name: String::from_utf8_lossy(&f.attribute).into_owned(),
+            kind: match &f.kind {
+                Kind::Text => TextKind::Text,
+                Kind::Tag {
+                    sep,
+                    case_sensitive,
+                } => TextKind::Tag {
+                    sep: *sep,
+                    case_sensitive: *case_sensitive,
+                },
+                Kind::Numeric => TextKind::Numeric,
+                _ => TextKind::Other,
+            },
+        })
+        .collect()
 }
 
 /// `=>[KNN k @field $vec ...]`.
@@ -567,11 +670,42 @@ pub(crate) fn parse_query(q: &[u8], cx: &Ctx<'_>) -> Refused<Query> {
         cx,
         depth: 0,
     };
-    let filter = p.union()?;
-    p.ws();
-    if p.at < p.s.len() {
-        return Err(syntax_at(p.at, &near(&s, p.at)));
-    }
+    let native = p.union().and_then(|f| {
+        p.ws();
+        if p.at < p.s.len() {
+            Err(syntax_at(p.at, &near(&s, p.at)))
+        } else {
+            Ok(f)
+        }
+    });
+    let filter = match native {
+        Ok(f) => f,
+        // Full-text terms: the host's query language and word rules.
+        Err(e) => match TEXT_HOST.get() {
+            Some(h) if knn_text.is_none() => {
+                let params: Vec<(String, String)> = cx
+                    .params
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            String::from_utf8_lossy(k).into_owned(),
+                            String::from_utf8_lossy(v).into_owned(),
+                        )
+                    })
+                    .collect();
+                match h.compile(filter_text, &text_fields(cx.def), &params, cx.dialect) {
+                    Ok(t) => Filter::Text(TextQ(t)),
+                    // The native parser's error, unless it only refused the
+                    // full-text terms.
+                    Err(m) if format!("{e:?}").contains("full-text search terms") => {
+                        return Err(fail(m));
+                    }
+                    Err(_) => return Err(e),
+                }
+            }
+            _ => return Err(e),
+        },
+    };
     let knn = match knn_text {
         Some(t) => Some(parse_knn(t, knn_at + 2, cx)?),
         None => None,
@@ -1070,6 +1204,7 @@ impl Doc {
                 let have = tags_of(v, &def.fields[*i].kind);
                 want.iter().any(|w| have.contains(w))
             }),
+            Filter::Text(t) => t.0.matches(&self.raw).is_some(),
             Filter::Num(i, lo, lx, hi, hx) => {
                 self.nums.get(*i).copied().flatten().is_some_and(|x| {
                     (if *lx { x > *lo } else { x >= *lo }) && (if *hx { x < *hi } else { x <= *hi })

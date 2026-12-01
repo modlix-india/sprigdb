@@ -1,6 +1,6 @@
 {{- /* cert-manager Certificates from the DC's intermediate CA. */}}
 {{- if .Values.tls.enabled }}
-{{- $roles := dict "controller" "720h" "worker" "720h" "operator" "720h" "etcd-dc" "2160h" "etcd-global" "2160h" "gateway" "24h" }}
+{{- $roles := dict "controller" "720h" "worker" "720h" "etcd-dc" "2160h" "etcd-global" "2160h" "gateway" "24h" }}
 {{- range $role, $life := $roles }}
 ---
 apiVersion: cert-manager.io/v1

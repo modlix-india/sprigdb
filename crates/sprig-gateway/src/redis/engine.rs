@@ -112,6 +112,8 @@ impl NodeEngine {
 
     /// Takes the node's engine and starts the sweeper.
     fn start(&self) -> Option<Arc<Backend<EngineUnit>>> {
+        // FT.SEARCH's full-text terms: words, query language, scores.
+        sprig_redis_engine::db::set_text_host(Arc::new(super::ftext::RedisText));
         match crate::node_engine::engine() {
             Ok(engine) => {
                 // On a replicated node, a batch refused after the unit's

@@ -14,6 +14,7 @@
 //! | `sprig_node_snapshots_built_total` | unit snapshots this node built off its Raft driver thread |
 //! | `sprig_node_snapshot_restore_failures_total` | snapshots this node received and could not restore (each refused and asked for again) |
 //! | `sprig_node_leadership_requests_declined_total` | requests for a unit's leadership this node, leading it, declined because the asking replica lagged or needed a snapshot (SE826) |
+//! | `sprig_node_stale_snapshots_refused_total` | unit snapshots this node refused because they were taken before its replica's removal from the unit (a replica added back; SE1104) |
 //!
 //! The same loop applies `replication.snapshot_mb_per_second` to the node's
 //! Raft driver.
@@ -90,6 +91,8 @@ fn snapshots() {
         .absolute(s.snapshot_restore_failures);
     metrics::counter!("sprig_node_leadership_requests_declined_total")
         .absolute(s.leadership_requests_declined);
+    metrics::counter!("sprig_node_stale_snapshots_refused_total")
+        .absolute(s.stale_snapshots_refused);
 }
 
 /// The nodes a leader here sends snapshots whole, inside their message:

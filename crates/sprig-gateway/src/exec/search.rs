@@ -946,8 +946,12 @@ impl PassSession {
         let Some(svc) = crate::search::service() else {
             return Ok(None);
         };
+        // Engine tenants: `MATCH` is the engine's, and no `LIKE` is narrowed
+        // (their search indexes have no SUBSTRING copies); only
+        // `sprig_search()` is rewritten here (SE1062).
+        let engine_ft = self.engine_fulltext();
         // An infix LIKE narrowed by a SUBSTRING field (`search.like_acceleration`).
-        let like = sqlscan::mentions_like(text) && svc.like_acceleration();
+        let like = !engine_ft && sqlscan::mentions_like(text) && svc.like_acceleration();
         if !sqlscan::mentions(text) && !like {
             return Ok(None);
         }
@@ -959,7 +963,6 @@ impl PassSession {
         } else {
             Vec::new()
         };
-        let engine_ft = self.engine_fulltext();
         let scan = match sqlscan::scan(sql) {
             Ok(s)
                 if (s.matches.is_empty() || engine_ft)
@@ -1121,7 +1124,14 @@ impl PassSession {
             sqlscan::top_k(tk_sql, tk_scan)
         };
         let mut paged: Option<Vec<Hit>> = None;
-        for m in &scan.matches {
+        // On an engine tenant `MATCH` stays in the statement: the engine
+        // answers it from the table's own index.
+        let matches: &[sqlscan::MatchCall] = if self.engine_fulltext() {
+            &[]
+        } else {
+            &scan.matches
+        };
+        for m in matches {
             // Candidate tables: by qualifier, else every table named.
             let qual = m.columns.iter().find_map(|(q, _)| q.clone());
             let cands: Vec<&sqlscan::TableRef> = scan

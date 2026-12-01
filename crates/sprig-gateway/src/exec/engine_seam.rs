@@ -275,8 +275,9 @@ enum Bound {
 /// A prepared statement on an engine table.
 #[derive(Debug)]
 pub(crate) struct EnginePrepared {
-    /// The plan.
-    pub plan: Arc<Plan>,
+    /// The plan; `None` only for a general `SELECT` without a table
+    /// (`SELECT HEX(?)`), which needs none.
+    pub plan: Option<Arc<Plan>>,
     /// The result's column definitions, for the results character set
     /// in `results` (shared, so an execute copies no definition).
     pub columns: Arc<[ColumnDef]>,
@@ -824,6 +825,29 @@ impl PassSession {
             }));
         }
         v
+    }
+
+    /// What the expression engine reads of the session for a statement
+    /// starting now, outside a general `SELECT`: the values of `INSERT
+    /// INTO <stream>` that aren't literals (SE1024).
+    pub(super) fn engine_expr_session(&mut self, cx: &ExecCtx<'_>) -> sprig_exec::Session {
+        let mut s = self.engine_vars(cx).general.session;
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        s.now_seconds = i64::try_from(t.as_secs()).unwrap_or(i64::MAX);
+        s.now_micros = t.subsec_micros();
+        s
+    }
+
+    /// `sql` with its variable reads (`@v`, `@@x`) written in as literals,
+    /// as the engine's text path reads them: the values of `INSERT INTO
+    /// <stream>` (SE1024). `None` when it reads none, or one the gateway
+    /// can't answer.
+    pub(super) fn engine_with_var_reads(&mut self, cx: &ExecCtx<'_>, sql: &str) -> Option<String> {
+        let cat = Arc::clone(self.tenant.as_deref()?.catalog()?);
+        let text = self.engine_var_reads(cx, &cat, sql.as_bytes())?;
+        String::from_utf8(text.to_vec()).ok()
     }
 
     fn engine_vars_read(&mut self, cx: &ExecCtx<'_>) -> SessVars {
@@ -3039,7 +3063,7 @@ impl PassSession {
         st.recheck = recheck;
         st.client = Some(client.clone());
         st.engine = Some(Box::new(EnginePrepared {
-            plan: Arc::new(plan),
+            plan: Some(Arc::new(plan)),
             columns: columns.clone().into(),
             results,
             checked,
@@ -3132,7 +3156,12 @@ impl PassSession {
                 )
                 .await;
             }
-            (Arc::clone(&e.plan), s.recheck.clone(), s.logical.clone())
+            let Some(plan) = e.plan.clone() else {
+                return Err(SprigError::internal(
+                    "engine: a prepared statement without a plan",
+                ));
+            };
+            (plan, s.recheck.clone(), s.logical.clone())
         };
         // A table with SQL triggers or validations: its changes run row by
         // row, from text only (`routine::trigger`).
@@ -3209,8 +3238,8 @@ impl PassSession {
                 ));
             }
             let s = self.stmts.get_mut(stmt)?;
-            match s.engine.as_ref() {
-                Some(e) => Arc::clone(&e.plan),
+            match s.engine.as_ref().and_then(|e| e.plan.clone()) {
+                Some(plan) => plan,
                 None => return Ok(None),
             }
         };

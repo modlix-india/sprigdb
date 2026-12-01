@@ -7,7 +7,7 @@
 #   ./sprig-vm.sh up-etcd               start only this VM's etcd member (several VMs: on each, first)
 #   ./sprig-vm.sh up                    start everything, then configure (idempotent)
 #   ./sprig-vm.sh configure             register the cluster, write listener and TLS settings
-#   ./sprig-vm.sh status                containers, etcd members, clusters (and replication, with compose.db-ha.yaml)
+#   ./sprig-vm.sh status                containers, etcd members, clusters
 #   ./sprig-vm.sh ctl <args>            sprigctl inside the controller (HTTPS, admin or ops token);
 #                                       a call only the DC leader serves goes to the leader's controller
 #   ./sprig-vm.sh tenant <name> <user>  create a tenant and a user (password on stdin)
@@ -17,14 +17,10 @@
 #   ./sprig-vm.sh restore <ts> [dir]    stop, put a backup back (from backups/ or dir/<ts>), start
 #   ./sprig-vm.sh etcd-rejoin           replace this VM's etcd member (lost disk, or after a restore)
 #   ./sprig-vm.sh etcd-defrag           defragment every etcd member, one at a time (daily from cron)
-#   ./sprig-vm.sh upgrade <image>       backup, then roll this VM's controller, worker, agent, gateway to <image>
+#   ./sprig-vm.sh upgrade <image>       backup, then roll this VM's controller, worker, gateway to <image>
 #   ./sprig-vm.sh rollback              roll back to the image before the last upgrade
 #   ./sprig-vm.sh rotate-certs          new server and process certificates from the same CA, live
 #   ./sprig-vm.sh reload-certs          after copying a rotated secrets/tls to another VM: MariaDB re-reads it
-#   ./sprig-vm.sh db-status             this VM's MariaDB node: role, replication, semi-sync (compose.db-ha.yaml)
-#   ./sprig-vm.sh db-stream             a copy of this VM's MariaDB node to stdout (mariadb-backup, zstd), for db-seed
-#   ./sprig-vm.sh db-seed [node]        replace this VM's node with the copy on stdin; it replicates the writer
-#   ./sprig-vm.sh restart-agent         restart the node agent; a writer's node stays writable (no fence)
 #   ./sprig-vm.sh lb-config             write lb/envoy.yaml (the load balancer) from SPRIG_LB_GATEWAYS
 #   ./sprig-vm.sh lb-up                 lb-config, then start the load balancer (compose.lb.yaml)
 #   ./sprig-vm.sh monitoring-config     write config/prometheus-targets.json (every VM) from SPRIG_VM_HOSTS
@@ -369,26 +365,19 @@ set_env() {
 }
 
 configure() {
-    if db_ha; then
-        db_follow
-        db_register
-        db_agent_sync
-    fi
     first_vm || { say "not the first VM: the DC's settings are the first VM's"; return 0; }
     has_service mariadb-1 || { say "no MariaDB on this VM: the first VM configures the DC"; return 0; }
-    if ! db_ha; then
-        local list node=mariadb-1:3306
-        # Several VMs: the other VMs' gateways reach the backend at this VM's
-        # private address.
-        [[ -n ${SPRIG_PRIVATE_HOST:-} ]] && node="$SPRIG_PRIVATE_HOST:${SPRIG_BACKEND_PORT:-3306}"
-        list=$(ctl -o json cluster list)
-        if ! jq -e --arg n "$cluster_name" '.clusters[]? | select(.name == $n)' <<<"$list" >/dev/null; then
-            say "registering $cluster_name (single, $node)"
-            ctl -o json cluster register "$cluster_name" --dc "$dc" --topology single --node "$node" \
-                --credentials file:/run/sprig/sprig/cluster-credentials.toml \
-                --memory-gb "${SPRIG_CLUSTER_MEMORY_GB:-4}" --storage-gb "${SPRIG_CLUSTER_STORAGE_GB:-100}" --yes |
-                jq -c '{cluster: .cluster.cluster_id, state: .cluster.admin_state}'
-        fi
+    local list node=mariadb-1:3306
+    # Several VMs: the other VMs' gateways reach the backend at this VM's
+    # private address.
+    [[ -n ${SPRIG_PRIVATE_HOST:-} ]] && node="$SPRIG_PRIVATE_HOST:${SPRIG_BACKEND_PORT:-3306}"
+    list=$(ctl -o json cluster list)
+    if ! jq -e --arg n "$cluster_name" '.clusters[]? | select(.name == $n)' <<<"$list" >/dev/null; then
+        say "registering $cluster_name (single, $node)"
+        ctl -o json cluster register "$cluster_name" --dc "$dc" --topology single --node "$node" \
+            --credentials file:/run/sprig/sprig/cluster-credentials.toml \
+            --memory-gb "${SPRIG_CLUSTER_MEMORY_GB:-4}" --storage-gb "${SPRIG_CLUSTER_STORAGE_GB:-100}" --yes |
+            jq -c '{cluster: .cluster.cluster_id, state: .cluster.admin_state}'
     fi
     say "listener and TLS settings (dc $dc)"
     set_dc tls.bundles.default.cert_path /run/sprig/tls/gateway.pem
@@ -415,159 +404,6 @@ configure() {
         set_dc kafka.advertised_host "$public_host"
     fi
     say "configured; listeners come up within a few seconds"
-}
-
-# --- MariaDB high availability (compose.db-ha.yaml) ------------------------------------
-
-# SPRIG_DB_NODES (db1=host:port,db2=host:port,db3=host:port) turns it on.
-db_ha() { [[ -n ${SPRIG_DB_NODES:-} ]] && has_service agent; }
-my_db_node() { echo "db${SPRIG_VM_ID:-1}"; }
-db_nodes() { tr ',' '\n' <<<"${SPRIG_DB_NODES:-}" | sed '/^$/d'; }
-db_addr() { db_nodes | awk -F= -v n="$1" '$1 == n {print $2; f=1} END {exit !f}'; }
-
-# SQL on this VM's MariaDB node as root (the statement on stdin, so no
-# password or statement shows in a process list).
-dbq() {
-    printf '%s\n' "$1" | dc_compose exec -T mariadb-1 bash -c \
-        'MYSQL_PWD=$(cat /run/sprig/mariadb/root-password) exec mariadb -uroot -h127.0.0.1 -P3306 --ssl-ca=/run/sprig/tls/ca.pem ${1:--N} -B' _ "${2:-}"
-}
-db_status_field() { dbq "SHOW SLAVE STATUS\G" -E | awk -F': ' -v k="$1" '$1 ~ "^ *"k"$" {print $2}'; }
-attached_replicas() { dbq "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%'"; }
-
-# A replica's first start: replicate the first primary (SPRIG_DB_PRIMARY)
-# over verified TLS, from its first GTID. Only a node with no data of its
-# own; a node that already replicates is left alone.
-db_follow() {
-    local primary=${SPRIG_DB_PRIMARY:-db1} me addr host port n i
-    me=$(my_db_node)
-    [[ $me == "$primary" ]] && return 0
-    if [[ -n $(dbq "SHOW SLAVE STATUS") ]]; then return 0; fi
-    # After a failover (or a restore on its VM) this node may be the writer.
-    [[ -n ${SPRIG_DB_CLUSTER_ID:-} && $(db_writer) == "$me" ]] && return 0
-    addr=$(db_addr "$primary") || die "SPRIG_DB_NODES has no $primary"
-    host=${addr%:*} port=${addr##*:}
-    n=$(dbq "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys')")
-    [[ $n == 0 ]] || die "this VM's MariaDB has data but doesn't replicate: seed it from the primary first (RUNBOOK.md, \"MariaDB high availability\")"
-    say "MariaDB $me: replicating $primary ($addr) over TLS, semi-sync"
-    db_replicate "$primary" "$host" "$port" ''
-}
-
-# Makes this VM's node replicate <node> at <host>:<port> over verified TLS,
-# from GTID position <gtid> ('' = from the primary's first GTID), and waits
-# until it does.
-db_replicate() {
-    local node=$1 host=$2 port=$3 gtid=$4 i
-    dbq "STOP SLAVE; RESET SLAVE ALL; RESET MASTER; SET GLOBAL gtid_slave_pos = '$gtid';
-CHANGE MASTER TO MASTER_HOST = '$host', MASTER_PORT = $port, MASTER_USER = 'sprig_repl',
-  MASTER_PASSWORD = '$(cat secrets/mariadb/sprig_repl-password)', MASTER_SSL = 1,
-  MASTER_SSL_CA = '/run/sprig/tls/ca.pem', MASTER_SSL_VERIFY_SERVER_CERT = 1, MASTER_USE_GTID = slave_pos;
-START SLAVE;" >/dev/null
-    for i in $(seq 1 60); do
-        [[ $(db_status_field Slave_IO_Running) == Yes && $(db_status_field Slave_SQL_Running) == Yes ]] && { say "MariaDB $(my_db_node): replicating $node"; return 0; }
-        sleep 2
-    done
-    die "MariaDB $(my_db_node) doesn't replicate $node: $(db_status_field Last_IO_Error) $(db_status_field Last_SQL_Error)"
-}
-
-# The node that holds the cluster's writer lease now (after failovers, not
-# necessarily SPRIG_DB_PRIMARY).
-db_writer() {
-    local id=${SPRIG_DB_CLUSTER_ID:-} w=
-    [[ -n $id ]] && w=$(etcdctl_retry get "/sprig/dc/$dc/leases/writer/$id" --print-value-only 2>/dev/null | jq -r '.node_id // empty' 2>/dev/null)
-    echo "${w:-${SPRIG_DB_PRIMARY:-db1}}"
-}
-
-# A copy of this VM's MariaDB node on stdout: a mariadb-backup stream,
-# compressed (for db-seed on another VM; send it over SSH, which encrypts
-# it in transit).
-db_stream() {
-    dc_compose exec -T mariadb-1 bash -c 'set -euo pipefail
-        p=$(cat /run/sprig/mariadb/root-password)
-        mariadb-backup --backup --stream=xbstream --user=root --password="$p" --target-dir=/tmp 2>/tmp/sprig-db-stream.log | zstd -q -T2
-        grep -q "completed OK" /tmp/sprig-db-stream.log || { tail -5 /tmp/sprig-db-stream.log >&2; exit 1; }'
-}
-
-# Seeds this VM's node from a copy of the writer (db-stream on its VM, on
-# stdin): for a replica rebuilt from nothing, one whose data is lost, one
-# the writer's binlogs no longer cover (they expire after 7 days), and the
-# replicas after a restore. The node's data is replaced; it then
-# replicates <node> (default: the writer now) from the copy's GTID position.
-#   ssh vm1 'cd /opt/sprigdb && ./sprig-vm.sh db-stream' | ./sprig-vm.sh db-seed
-db_seed() {
-    db_ha || die "db-seed is for compose.db-ha.yaml's nodes (SPRIG_DB_NODES)"
-    [[ ! -t 0 ]] || die "db-seed reads the copy on stdin: ssh <writer's VM> './sprig-vm.sh db-stream' | ./sprig-vm.sh db-seed"
-    local node=${1:-} me addr gtid
-    me=$(my_db_node)
-    [[ -n $node ]] || node=$(db_writer)
-    [[ $node != "$me" ]] || die "$me is the writer: seed the other nodes from it"
-    addr=$(db_addr "$node") || die "SPRIG_DB_NODES has no $node"
-    say "MariaDB $me: replacing its data with the copy on stdin (the agent and the node stop meanwhile)"
-    dc_compose stop agent mariadb-1 >/dev/null 2>&1
-    gtid=$(dc_compose run --rm --no-deps -T -u root --entrypoint bash mariadb-1 -c 'set -euo pipefail
-        find /var/lib/mysql -mindepth 1 -delete
-        zstd -dq | mbstream -x -C /var/lib/mysql
-        mariadb-backup --prepare --target-dir=/var/lib/mysql >/tmp/sprig-seed.log 2>&1 || { tail -5 /tmp/sprig-seed.log >&2; exit 1; }
-        chown -R mysql:mysql /var/lib/mysql
-        f=/var/lib/mysql/mariadb_backup_binlog_info; [ -f "$f" ] || f=/var/lib/mysql/xtrabackup_binlog_info
-        awk "{print \$3}" "$f"') || die "the copy couldn't be unpacked into $me's datadir"
-    say "MariaDB $me: the copy is at GTID ${gtid:-(none)}; starting it"
-    dc_compose up -d --no-deps --wait --wait-timeout "${SPRIG_UP_TIMEOUT:-300}" mariadb-1
-    db_replicate "$node" "${addr%:*}" "${addr##*:}" "$gtid"
-    dc_compose up -d --no-deps agent >/dev/null
-    say "MariaDB $me: seeded and replicating $node; its agent keeps it read-only"
-}
-
-
-# On the first primary's VM, once every replica is attached: open the
-# primary for its agent (registration wants one writable node), turn on
-# semi-sync's primary side, and register the three nodes as one cluster
-# (topology primary_replica; the writer first). Then the agents take over.
-db_register() {
-    local primary=${SPRIG_DB_PRIMARY:-db1} list want have n args=()
-    [[ $(my_db_node) == "$primary" ]] || return 0
-    list=$(ctl -o json cluster list)
-    jq -e --arg n "$cluster_name" '.clusters[]? | select(.name == $n)' <<<"$list" >/dev/null && return 0
-    want=$(($(db_nodes | wc -l) - 1))
-    have=$(attached_replicas)
-    if ((have < want)); then
-        say "MariaDB: $have of $want replicas attached; run ./sprig-vm.sh up on the other VMs, then ./sprig-vm.sh configure here again to register $cluster_name"
-        return 0
-    fi
-    dbq "SET GLOBAL rpl_semi_sync_master_enabled = ON; SET GLOBAL read_only = OFF;" >/dev/null
-    args=(--node "$primary=$(db_addr "$primary")")
-    while IFS= read -r n; do
-        [[ ${n%%=*} == "$primary" ]] || args+=(--node "$n")
-    done < <(db_nodes)
-    say "registering $cluster_name (primary_replica: ${SPRIG_DB_NODES})"
-    ctl -o json cluster register "$cluster_name" --dc "$dc" --topology primary_replica "${args[@]}" \
-        --credentials file:/run/sprig/sprig/cluster-credentials.toml \
-        --memory-gb "${SPRIG_CLUSTER_MEMORY_GB:-4}" --storage-gb "${SPRIG_CLUSTER_STORAGE_GB:-100}" --yes |
-        jq -c '{cluster: .cluster.cluster_id, state: .cluster.admin_state}'
-}
-
-# Every VM: the agent fences its node in the registered cluster; its id
-# goes into .env (SPRIG_DB_CLUSTER_ID) and the agent is recreated if it
-# changed.
-db_agent_sync() {
-    local id
-    id=$(ctl -o json cluster list | jq -r --arg n "$cluster_name" '.clusters[]? | select(.name == $n) | .cluster_id' | head -1)
-    [[ -n $id ]] || return 0
-    if [[ ${SPRIG_DB_CLUSTER_ID:-} != "$id" ]]; then
-        set_env SPRIG_DB_CLUSTER_ID "$id"
-        dc_compose up -d --no-deps agent >/dev/null
-    fi
-    say "MariaDB node $(my_db_node) of cluster $id: its agent fences it unless it holds the writer lease"
-}
-
-db_status() {
-    local ro sm cl
-    ro=$(dbq "SELECT @@read_only") sm=$(dbq "SELECT @@rpl_semi_sync_master_enabled")
-    cl=$(dbq "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'Rpl_semi_sync_master_clients'")
-    echo "MariaDB node $(my_db_node): read_only=$ro semi-sync primary side=$sm (replicas acknowledging: $cl), replicas attached: $(attached_replicas)"
-    if [[ -n $(dbq "SHOW SLAVE STATUS") ]]; then
-        echo "  replicates $(db_status_field Master_Host):$(db_status_field Master_Port): IO $(db_status_field Slave_IO_Running), SQL $(db_status_field Slave_SQL_Running), $(db_status_field Seconds_Behind_Master) s behind, TLS $(db_status_field Master_SSL_Allowed), received $(db_status_field Gtid_IO_Pos)"
-    fi
-    echo "  gtid_binlog_pos $(dbq "SELECT @@gtid_binlog_pos")"
 }
 
 wait_healthy() {
@@ -617,7 +453,6 @@ status() {
     dc_compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}'
     etcdctl_all endpoint status -w table 2>/dev/null || true
     ctl cluster list || true
-    if db_ha; then db_status || true; fi
 }
 
 tenant() {
@@ -821,9 +656,7 @@ restore() {
     read -r -a dbs <<<"$(mariadb_services | tr '\n' ' ')"
     for s in "${dbs[@]}"; do [[ -f $d/$s.xbstream.zst.enc ]] || die "$d has no copy of $s"; inbak+=("$s"); done
     say "stopping SprigDB, MariaDB and etcd on this VM (stop the other VMs' SprigDB first: RUNBOOK.md, \"Restore\")"
-    local agent=()
-    has_service agent && agent=(agent)
-    dc_compose stop gateway worker "${agent[@]}" controller "${dbs[@]}" etcd 2>/dev/null || dc_compose stop
+    dc_compose stop gateway worker controller "${dbs[@]}" etcd 2>/dev/null || dc_compose stop
     local gtids=()
     for s in "${inbak[@]}"; do
         say "MariaDB $s: decrypting, unpacking and preparing $d/$s.xbstream.zst.enc"
@@ -883,35 +716,15 @@ set_image() {
 }
 
 # Controller first (it migrates the deployment's records), then the worker,
-# then the node agent (compose.db-ha.yaml; its node may refuse writes for a
-# second while it takes the writer lease back), then the gateway (it drains
-# its sessions for gateway.drain_timeout_seconds). Only the roles this VM runs.
+# then the gateway (it drains its sessions for gateway.drain_timeout_seconds).
+# Only the roles this VM runs.
 roll() {
     local s
-    for s in controller worker agent gateway; do
+    for s in controller worker gateway; do
         has_service "$s" || continue
         say "$s -> $SPRIGDB_IMAGE"
-        [[ $s == agent ]] && announce_agent_restart
         dc_compose up -d --no-deps --wait --wait-timeout "${SPRIG_UP_TIMEOUT:-300}" "$s"
     done
-}
-
-# Tells the node agent a restart is coming (SIGUSR1): if its node is the
-# writer, it stops without fencing it and leaves its writer lease to its
-# successor, so writes go on through the restart (an agent older than
-# this script restarts once more on the signal, then fences as before).
-announce_agent_restart() {
-    [[ -n $(dc_compose ps -q --status running agent 2>/dev/null) ]] || return 0
-    dc_compose kill -s SIGUSR1 agent >/dev/null 2>&1 || true
-    sleep 1
-}
-
-restart_agent() {
-    has_service agent || die "no node agent on this VM (compose.db-ha.yaml)"
-    announce_agent_restart
-    dc_compose restart agent
-    wait_healthy agent 60 || die "the agent didn't become healthy (docker compose logs agent)"
-    say "agent restarted"
 }
 
 upgrade() {
@@ -1067,7 +880,7 @@ monitoring_config() {
             host=${v%%+*} shift=0
             [[ $v == *+* ]] && shift=${v##*+}
             for role in gateway:${SPRIG_TELEMETRY_PORT_GATEWAY:-9180} controller:${SPRIG_TELEMETRY_PORT_CONTROLLER:-9181} \
-                worker:${SPRIG_TELEMETRY_PORT_WORKER:-9182} agent:${SPRIG_TELEMETRY_PORT_AGENT:-9183}; do
+                worker:${SPRIG_TELEMETRY_PORT_WORKER:-9182}; do
                 port=$((${role#*:} + shift))
                 ((first)) || echo ","
                 first=0
@@ -1078,7 +891,7 @@ monitoring_config() {
         echo "]"
     } >config/prometheus-targets.json.new
     mv config/prometheus-targets.json.new config/prometheus-targets.json
-    say "config/prometheus-targets.json: every VM's gateway, controller, worker and agent"
+    say "config/prometheus-targets.json: every VM's gateway, controller and worker"
 }
 
 # Auto-compaction (compose.yaml) frees etcd's old revisions;
@@ -1108,10 +921,6 @@ upgrade) upgrade "$@" ;;
 rollback) rollback ;;
 rotate-certs) rotate_certs ;;
 reload-certs) reload_certs ;;
-db-status) db_status ;;
-db-stream) db_stream ;;
-db-seed) db_seed "$@" ;;
-restart-agent) restart_agent ;;
 lb-config) lb_config ;;
 lb-up) lb_up ;;
 monitoring-config) monitoring_config ;;

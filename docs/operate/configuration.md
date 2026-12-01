@@ -52,7 +52,7 @@ bootstrap_addr = "0.0.0.0:9180"
 
 ## Environment overrides
 
-Any field of these sections can be overridden by an environment variable named `SPRIGDB_<SECTION>_<FIELD>`, in upper case: `node`, `meta`, `tls`, `gateway`, `controller`, `worker`, `agent`, `operator`, `telemetry` and `audit`.
+Any field of these sections can be overridden by an environment variable named `SPRIGDB_<SECTION>_<FIELD>`, in upper case: `node`, `meta`, `tls`, `gateway`, `controller`, `worker`, `telemetry` and `audit`.
 
 ```sh
 SPRIGDB_NODE_DC=fra1
@@ -68,7 +68,7 @@ Rules:
 - The variable wins over the file.
 - The value is read as a TOML value when it parses as one (`0`, `true`, `["a", "b"]`, `{ k = "v" }`), and as a string otherwise. So a list or a table must be written in TOML syntax.
 - The section is everything up to the first underscore after `SPRIGDB_`; the rest is the field. `SPRIGDB_CONTROLLER_ADMIN_TOKEN_FILE` sets `[controller] admin_token_file`.
-- A nested table such as `[agent.rebuild]` is replaced whole by `SPRIGDB_AGENT_REBUILD='{ datadir = "/data/mysql" }'`; fields you leave out take their defaults.
+- A field whose value is a table, such as `[gateway] listen_override`, is replaced whole by its variable: entries the variable leaves out are not kept from the file.
 - `[recovery]` has no environment override. Set it in the file.
 - Variables for any other section are ignored.
 
@@ -147,7 +147,7 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 | `gateway_token_file` | path | none | `SPRIGDB_CONTROLLER_GATEWAY_TOKEN_FILE` | The credential gateways present for their own calls. Accepted only on the tenant routes Studio reads and acts through (indexes, recommendations, explanations, decisions, workload). It is the service identity named `gateway`. |
 | `service_token_files` | table | `{}` | `SPRIGDB_CONTROLLER_SERVICE_TOKEN_FILES` | Named service identities, each a file holding the secret one gateway presents: `{ gw-fra1 = "/etc/sprigdb/gw-fra1.token" }`. The name is recorded in the audit. |
 | `dc_operator_token_file` | path | none | `SPRIGDB_CONTROLLER_DC_OPERATOR_TOKEN_FILE` | The token of this data centre's operators, for approvals at the `dc` level. |
-| `internal_addr` | socket address | `127.0.0.1:0` | `SPRIGDB_CONTROLLER_INTERNAL_ADDR` | Where the controller serves its internal services to gateways, agents, workers and other data centres' controllers: permits, peer pings, failover observations and promotion calls. Port `0` picks a free port. In a real deployment, bind a reachable address. |
+| `internal_addr` | socket address | `127.0.0.1:0` | `SPRIGDB_CONTROLLER_INTERNAL_ADDR` | Where the controller serves its internal services to gateways, workers and other data centres' controllers: permits, peer pings, failover observations and promotion calls. Port `0` picks a free port. In a real deployment, bind a reachable address. |
 | `internal_advertise` | text | the bound address | `SPRIGDB_CONTROLLER_INTERNAL_ADVERTISE` | The address others reach `internal_addr` at, when it differs (a published port, a proxy). |
 | `internal_tls` | bool | `false` | `SPRIGDB_CONTROLLER_INTERNAL_TLS` | Serve the internal services over mutual TLS with `[tls]`; every client must present a certificate `[tls] ca` signed. Needs `[tls]`. |
 | `workload_key_file` | path | none | `SPRIGDB_CONTROLLER_WORKLOAD_KEY_FILE` | The same master-secret file as the gateways'. Automatic-index validation opens the parameter samples it replays with it; without it validation falls back to estimates and a canary. |
@@ -158,42 +158,11 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 | `smtp_client_key_file` | path | none | `SPRIGDB_CONTROLLER_SMTP_CLIENT_KEY_FILE` | Its private key (PEM). |
 | `approvals_webhook_secret_file` | path | none | `SPRIGDB_CONTROLLER_APPROVALS_WEBHOOK_SECRET_FILE` | The secret that signs events sent to `approvals.webhook_url`. |
 
-### `[worker]` and `[operator]`
+### `[worker]`
 
 | Field | Type | Default | Environment | Meaning |
 |---|---|---|---|---|
-| `worker_threads` | integer | `0` | `SPRIGDB_WORKER_WORKER_THREADS`, `SPRIGDB_OPERATOR_WORKER_THREADS` | Runtime threads; `0` means one per CPU. |
-
-### `[agent]`
-
-The node agent runs beside a MariaDB node that SprigDB manages on a VM, in SprigDB's earlier MariaDB-based layout. Nodes on the storage engine don't use it.
-
-| Field | Type | Default | Environment | Meaning |
-|---|---|---|---|---|
-| `worker_threads` | integer | `0` | `SPRIGDB_AGENT_WORKER_THREADS` | Runtime threads; `0` means one per CPU. |
-| `cluster` | text | none | `SPRIGDB_AGENT_CLUSTER` | The cluster the node belongs to, such as `fra1-c1`. Unset: the agent fences nothing. |
-| `node` | text | the node whose address is `mysql_addr` | `SPRIGDB_AGENT_NODE` | The node's id in the cluster record. |
-| `mysql_addr` | text | the node's address in the cluster record | `SPRIGDB_AGENT_MYSQL_ADDR` | `host:port` of the local MariaDB. |
-| `credentials` | text | the cluster's `sprig_ctl` reference | `SPRIGDB_AGENT_CREDENTIALS` | Secret reference of the account the agent fences with, `file:<path>#<table>`. It needs `READ_ONLY ADMIN` and `CONNECTION ADMIN`. |
-| `internal_addr` | socket address | none | `SPRIGDB_AGENT_INTERNAL_ADDR` | Where the agent's internal service listens: the backup stream and rebuild calls. Unset: the node can neither be rebuilt nor be a rebuild's source. |
-| `internal_advertise` | text | `http://` and the bound address | `SPRIGDB_AGENT_INTERNAL_ADVERTISE` | The URL other agents and workers reach the service at. |
-| `relay_addr` | socket address | none | `SPRIGDB_AGENT_RELAY_ADDR` | On a Galera node, where the relay for distributed transactions listens (port 7404 by convention). Needs `internal_addr` too. Unset: no relay on this node. |
-| `relay_advertise` | text | the bound address | `SPRIGDB_AGENT_RELAY_ADVERTISE` | The `host:port` gateways reach the relay at. |
-
-### `[agent.rebuild]`
-
-How the agent stops, starts and restores its node during `sprigctl cluster rebuild`. Every command runs after `exec_prefix`, so a node in a container is reached with `exec_prefix = ["docker", "exec", "-i", "<container>"]`.
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `exec_prefix` | list of text | `[]` | Put before every command. Empty: run on the agent's host. |
-| `stop_command` | list of text | `["systemctl", "stop", "mariadb"]` | Stops mysqld and returns once it has stopped. |
-| `start_command` | list of text | `["systemctl", "start", "mariadb"]` | Starts mysqld (it boots `read_only`). |
-| `datadir` | text | `/var/lib/mysql` | MariaDB's data directory. |
-| `staging_dir` | text | `/var/lib/sprigdb/rebuild` | Where backups are received and prepared. Needs room for one copy of the data. |
-| `owner` | text | `mysql:mysql` | `user:group` that owns the restored files. |
-| `backup_bin` | text | `mariadb-backup` | The `mariadb-backup` binary. |
-| `mbstream_bin` | text | `mbstream` | The `mbstream` binary. |
+| `worker_threads` | integer | `0` | `SPRIGDB_WORKER_WORKER_THREADS` | Runtime threads; `0` means one per CPU. |
 
 ### `[telemetry]`
 

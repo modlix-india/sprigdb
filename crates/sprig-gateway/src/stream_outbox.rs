@@ -27,6 +27,27 @@
 //!   a row that fails waits, and the later rows of its partition behind it
 //! ```
 //!
+//! **Order with later publishes (SE1026).** A row is acknowledged at its
+//! transaction's commit but lands when it is forwarded, which waits out a
+//! leader's election. A later publish of the same tenant into the same
+//! partition must not land before it (the client's acknowledged records
+//! keep their order):
+//!
+//! ```text
+//! a publish outside a transaction (stream_peer::run): first
+//!   drain_before: the origin's rows for its partitions forwarded now, in
+//!   row order; still there after ROUTE_WAIT -> 39110 (retryable), nothing
+//!   appended
+//! a publish inside a transaction into a group led here: a row too (not a
+//!   note) when the origin's outbox, as the transaction reads it (its own
+//!   rows included), has a row for that partition
+//! ```
+//!
+//! Forwarding is one task at a time per origin on a node (the sweeper and
+//! the drains share a lock), and a row's sequence is given from the row as
+//! it is now (another pass may have given it one meanwhile), so a row is
+//! never appended under two sequences.
+//!
 //! A row exists only if T committed. Its sequence is fixed before its first
 //! append, so a row forwarded again after a crash (appended, not yet
 //! deleted) is a duplicate the log answers without appending: once, and in
@@ -34,9 +55,9 @@
 //! one session's transactions are forwarded in commit order; concurrent
 //! transactions' rows in the order they published.
 
-use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use sprig_common::{Result, SprigCode, SprigError};
@@ -58,6 +79,38 @@ const SEQS: u16 = 2;
 
 /// Rows one pass reads per tenant.
 const PASS_ROWS: usize = 256;
+
+/// How long a publish waits for the origin's earlier rows of its
+/// partitions to land (an election's time, with margin; as
+/// `stream_peer`'s route wait).
+const DRAIN_WAIT: Duration = Duration::from_secs(5);
+
+/// The pause between two drain passes whose rows didn't all land.
+const DRAIN_PAUSE: Duration = Duration::from_millis(100);
+
+/// A partition as the outbox keys it: tenant, stream, partition.
+type Part = (u64, u64, u32);
+
+fn part_of(k: Key) -> Part {
+    (k.tenant, k.stream, k.partition)
+}
+
+/// Whether this node is one replica of several (rows are only ever
+/// written then).
+fn replicated() -> bool {
+    static R: OnceLock<bool> = OnceLock::new();
+    *R.get_or_init(node_engine::replicated_from_env)
+}
+
+/// The lock one origin's forwarding holds on this node.
+fn forward_lock(origin: u64) -> Arc<tokio::sync::Mutex<()>> {
+    static L: OnceLock<Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut m = L
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(m.entry(origin).or_default())
+}
 
 /// Producer ids of outbox forwards: bits 62 and 61 set (broadcast
 /// deliveries have 62 only), then the publishing tenant.
@@ -194,6 +247,9 @@ pub async fn publish_in(
     };
     let mut n = 0u64;
     let mut outboxed = false;
+    // The origin's partitions with a row waiting (read once, when a batch
+    // would otherwise be a note): a note lands at the commit, before them.
+    let mut waiting: Option<BTreeSet<Part>> = None;
     for (p, recs) in &batches {
         n += recs.len() as u64;
         let key = Key {
@@ -206,8 +262,17 @@ pub async fn publish_in(
             node_engine::unit_leader(eng.log().unit_of_part(key)),
             UnitLeader::Here | UnitLeader::Any
         ) {
-            eng.log().append_in(txn, key, &batch)?;
-            continue;
+            if waiting.is_none() {
+                waiting = Some(if replicated() {
+                    waiting_parts(txn, origin)?
+                } else {
+                    BTreeSet::new()
+                });
+            }
+            if !waiting.as_ref().is_some_and(|w| w.contains(&part_of(key))) {
+                eng.log().append_in(txn, key, &batch)?;
+                continue;
+            }
         }
         let row = Row {
             key,
@@ -246,12 +311,64 @@ pub fn start() {
                 continue;
             };
             for t in tenants {
-                if let Err(e) = Box::pin(forward_tenant(&eng, t)).await {
+                let mut last = None;
+                if let Err(e) = Box::pin(forward_tenant(&eng, t, None, &mut last)).await {
                     tracing::debug!(tenant = t, error = %e.message, "stream outbox forward");
                 }
             }
         }
     });
+}
+
+/// The partitions of `origin`'s rows `txn` reads (its own included).
+fn waiting_parts(txn: &mut Txn, origin: u64) -> Result<BTreeSet<Part>> {
+    let rows = txn.scan(
+        &KeyRange {
+            start: prefix(origin, ROWS),
+            end: Some(prefix(origin, ROWS + 1)),
+        },
+        Dir::Forward,
+        PASS_ROWS,
+        ReadMode::Snapshot,
+    )?;
+    Ok(rows
+        .iter()
+        .filter_map(|(_, v)| Row::decode(v))
+        .map(|r| part_of(r.key))
+        .collect())
+}
+
+/// Before a publish of `origin` outside a transaction into `keys`: the
+/// origin's rows of those partitions forwarded first, in row order, so the
+/// publish lands after them (see the module docs).
+///
+/// # Errors
+/// 39110 (retryable) when some are still there after [`DRAIN_WAIT`]:
+/// nothing of the publish was appended.
+pub async fn drain_before(eng: &EngineStreams, origin: u64, keys: &[Key]) -> Result<()> {
+    if !replicated() || keys.is_empty() {
+        return Ok(());
+    }
+    let only: BTreeSet<Part> = keys.iter().map(|k| part_of(*k)).collect();
+    let deadline = tokio::time::Instant::now() + DRAIN_WAIT;
+    let mut last: Option<SprigError> = None;
+    loop {
+        let left = Box::pin(forward_tenant(eng, origin, Some(&only), &mut last)).await?;
+        if left == 0 {
+            return Ok(());
+        }
+        metrics::counter!("sprig_stream_outbox_publish_waits_total").increment(1);
+        if tokio::time::Instant::now() + DRAIN_PAUSE > deadline {
+            let why = last.map_or_else(String::new, |e| format!(" ({})", e.message));
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                format!(
+                    "ER_SPRIG_SHARD_MOVED: {left} earlier publish(es) of this tenant into the same                      partition, committed in transactions, haven't reached the partition's leader                      yet{why}; nothing was appended; retry"
+                ),
+            ));
+        }
+        tokio::time::sleep(DRAIN_PAUSE).await;
+    }
 }
 
 fn begin(eng: &EngineStreams) -> Result<Txn> {
@@ -266,8 +383,17 @@ async fn commit(t: Txn) -> Result<()> {
     gate.wait_async().await
 }
 
-/// Forwards tenant `origin`'s rows (see the module docs).
-async fn forward_tenant(eng: &EngineStreams, origin: u64) -> Result<()> {
+/// Forwards tenant `origin`'s rows (see the module docs), only those of
+/// partitions `only` when given; how many of those it read are still
+/// there (a row's error in `last`).
+async fn forward_tenant(
+    eng: &EngineStreams,
+    origin: u64,
+    only: Option<&BTreeSet<Part>>,
+    last: &mut Option<SprigError>,
+) -> Result<usize> {
+    let lock = forward_lock(origin);
+    let _held = lock.lock().await;
     let rows = {
         let mut t = begin(eng)?;
         let rows = t.scan(
@@ -282,7 +408,8 @@ async fn forward_tenant(eng: &EngineStreams, origin: u64) -> Result<()> {
         t.rollback();
         rows
     };
-    let mut held: BTreeSet<(u64, u64, u32)> = BTreeSet::new();
+    let mut held: BTreeSet<Part> = BTreeSet::new();
+    let mut left = 0usize;
     for (k, v) in rows {
         let Some(row) = Row::decode(&v) else {
             tracing::warn!(tenant = origin, "stream outbox row unreadable; removed");
@@ -291,17 +418,23 @@ async fn forward_tenant(eng: &EngineStreams, origin: u64) -> Result<()> {
             commit(t).await?;
             continue;
         };
-        let part = (row.key.tenant, row.key.stream, row.key.partition);
+        let part = part_of(row.key);
+        if only.is_some_and(|o| !o.contains(&part)) {
+            continue;
+        }
         if held.contains(&part) {
+            left += 1;
             continue;
         }
         if let Err(e) = forward_row(eng, origin, &k, row).await {
             tracing::debug!(tenant = origin, stream = part.1, partition = part.2, error = %e.message, "stream outbox row waits");
             metrics::counter!("sprig_stream_outbox_retries_total").increment(1);
             held.insert(part);
+            left += 1;
+            *last = Some(e);
         }
     }
-    Ok(())
+    Ok(left)
 }
 
 /// The outbox producer's `(epoch, next sequence)` on `key`'s partition.
@@ -334,12 +467,29 @@ async fn forward_row(eng: &EngineStreams, origin: u64, k: &[u8], mut row: Row) -
     // after a refusal) is given one again.
     if row.seq.is_none_or(|(e, _)| e != epoch) {
         let mut t = begin(eng)?;
-        row.seq = Some((epoch, next));
-        let after = i64::from(next) + i64::from(row.count);
-        let after = i32::try_from(after % (i64::from(i32::MAX) + 1)).unwrap_or(0);
-        t.put(seq_key(origin, row.key), seq_bytes(epoch, after))?;
-        t.put(k.to_vec(), row.encode())?;
-        commit(t).await?;
+        // The row and the producer as they are now: another pass (on a node
+        // that led the unit before) may have given the row a sequence, or
+        // forwarded it, meanwhile.
+        let now = t.read_current(k)?.as_deref().and_then(Row::decode);
+        let (epoch, next) = read_seq(&mut t, origin, row.key)?;
+        match now {
+            None => {
+                t.rollback();
+                return Ok(());
+            }
+            Some(now) if now.seq.is_some_and(|(e, _)| e == epoch) => {
+                t.rollback();
+                row = now;
+            }
+            Some(_) => {
+                row.seq = Some((epoch, next));
+                let after = i64::from(next) + i64::from(row.count);
+                let after = i32::try_from(after % (i64::from(i32::MAX) + 1)).unwrap_or(0);
+                t.put(seq_key(origin, row.key), seq_bytes(epoch, after))?;
+                t.put(k.to_vec(), row.encode())?;
+                commit(t).await?;
+            }
+        }
     }
     let (e, base) = row.seq.unwrap_or((epoch, next));
     let bytes = with_producer(&row.batch, producer_id(origin), e, base)?;

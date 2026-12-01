@@ -9,7 +9,7 @@ sidebar:
 
 This page is the SQL reference for full-text search and vectors; for the models, see [Search](../data-models/search.md) and [Vectors](../data-models/vectors.md).
 
-**On SprigDB's storage engine today:** full-text search is a table's `FULLTEXT` key with `MATCH … AGAINST`, answered as InnoDB answers it (see [Full-text search on the storage engine](../data-models/search.md#full-text-search-on-the-storage-engine)); vectors are binary strings of 32-bit floats compared with `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`, read and written with `VEC_FromText` and `VEC_ToText`, in exact scans, plus [embedded columns](#embedded-columns). Search indexes (`CREATE SEARCH INDEX`, `sprig_search()`), the `VECTOR(n)` type and `VECTOR INDEX` aren't on the engine yet. The sections on them below describe SprigDB's earlier MariaDB-based layout.
+**On SprigDB's storage engine today:** full-text search is a table's `FULLTEXT` key with `MATCH … AGAINST`, answered as InnoDB answers it (see [Full-text search on the storage engine](../data-models/search.md#full-text-search-on-the-storage-engine)). A search index (`CREATE SEARCH INDEX`) is an index of the same kind: it answers `MATCH` over exactly its `TEXT` columns, `sprig_search()` and the search API, with InnoDB's words and relevance, not BM25, and no field analyzers (see [Search indexes on the storage engine](../data-models/search.md#search-indexes-on-the-storage-engine)). Vectors: `VECTOR(n)` columns, `VECTOR INDEX` and the `VEC_*` functions work as in MariaDB 11.8 (see [Vectors](../data-models/vectors.md#sql-tables)), plus [embedded columns](#embedded-columns). The sections below that describe search-index copies, analyzers and BM25 describe SprigDB's earlier MariaDB-based layout.
 
 ## Search indexes
 
@@ -35,7 +35,7 @@ kind:
 
 | Kind | Indexes | Use for |
 |---|---|---|
-| `TEXT` (`STRING`) | Analysed text with positions, scored with BM25 | Words and phrases |
+| `TEXT` (`STRING`) | Analysed text with positions; on the storage engine InnoDB's words and relevance, in the MariaDB layout BM25 | Words and phrases |
 | `KEYWORD` (`TOKEN`) | The exact value | Filters, sorts, facets on codes and tags |
 | `NUMBER` (`NUMERIC`) | A number | Ranges, sorts |
 | `DATE` | A date | Ranges, sorts |
@@ -227,7 +227,7 @@ The statement then runs as usual. A table without any search index keeps MariaDB
 
 | Mode | Query text |
 |---|---|
-| Natural language (default) | Words, any of which may match, ranked by BM25 |
+| Natural language (default) | Words, any of which may match, ranked by relevance (InnoDB's on the storage engine, BM25 in the MariaDB layout) |
 | Boolean | MySQL's operators: `+word` (required), `-word` (excluded), `"phrase"`, `word*` (prefix), `( )`, and `>word`, `<word`, `~word`, which become boosts of 1.5, 0.67 and 0.5 |
 
 `WITH QUERY EXPANSION` fails with 39823. A placeholder (`?`) in `AGAINST` works in a statement your driver prepares, and in one prepared in SQL with `PREPARE ... FROM` or run with `EXECUTE IMMEDIATE ... USING`. A table with search indexes none of which covers the columns fails with 39821 `ER_SPRIG_SEARCH_NO_INDEX_FOR_MATCH`.
@@ -243,7 +243,7 @@ WHERE MATCH (name, description) AGAINST ('+shoe -trail' IN BOOLEAN MODE)
   AND price < 100;
 ```
 
-The scores are BM25 scores, not InnoDB's or MariaDB's relevance values, so compare them only with each other.
+On the storage engine the scores are InnoDB's relevance values, whichever index serves `MATCH`, and `WITH QUERY EXPANSION` works as on the servers. In the earlier MariaDB layout they are BM25 scores, so compare them only with each other there.
 
 As a condition, `MATCH` reads every hit, up to `search.max_window` (default 10,000); more fails with 39827 `ER_SPRIG_SEARCH_WINDOW_EXCEEDED`. A `SELECT` on one table that asks for the best rows of one search (`ORDER BY` the `MATCH` or its alias `DESC`, with a literal `LIMIT`) reads the search a page at a time instead: it is faster on common words and doesn't fail because a word matches too many rows. See [Top results](../data-models/search.md#top-results) for the exact rules.
 
@@ -262,7 +262,7 @@ A table function: use it in `FROM` with an alias. It returns one row per hit:
 | Column | Meaning |
 |---|---|
 | The object's key columns | Such as `id`; `_id` for a collection, `k` for a namespace |
-| `score` | The hit's score |
+| `score` | The hit's score: on the storage engine InnoDB's relevance of the query's words, what `MATCH` gives the row |
 | `highlights` | Highlighted fragments of the requested fields, or `NULL` |
 | `_shard` | Always `0` |
 
@@ -276,8 +276,10 @@ The query string syntax:
 | `field:word` | In one field |
 | `word~1` | Fuzzy, within edit distance 1 |
 | `pre*` | Prefix |
-| `word^2` | Boost |
+| `word^2` | Boost (no effect on the score on the storage engine) |
 | `AND`, `OR`, `NOT`, `( )` | Boolean structure |
+
+On the storage engine every search sees every commit up to its start, whatever `consistency` it asks for, and a query with no words (filters only) scores 1.
 
 `options_json` is a JSON object, usually built with `JSON_OBJECT`:
 

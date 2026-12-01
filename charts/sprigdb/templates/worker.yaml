@@ -37,8 +37,8 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts:
             {{- include "sprigdb.tlsMounts" . | nindent 12 }}
-            # Every cluster's system-account credentials, written by the
-            # operator; updated in place, re-read at each connection.
+            # Every MariaDB cluster's system-account credentials (a Secret
+            # made by hand); updated in place, re-read at each connection.
             - {name: creds, mountPath: /etc/sprigdb/creds, readOnly: true}
       volumes:
         {{- include "sprigdb.tlsVolumes" (dict "root" . "role" "worker" "secret" "sprigdb-worker-tls") | nindent 8 }}

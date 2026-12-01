@@ -1,5 +1,4 @@
-//! The standby loop's records. The loop itself runs live in
-//! `tests/live_standby_bins.rs` (two DCs, real binaries).
+//! The standby loop's records.
 
 #![allow(clippy::unwrap_used)]
 

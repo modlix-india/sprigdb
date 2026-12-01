@@ -359,10 +359,24 @@ struct GwClient {
     log: RunLog,
     /// When "no gateway answers" was last logged.
     unreachable_noted: Mutex<Option<Instant>>,
+    /// When "runs fail transiently" was last logged.
+    transient_noted: Mutex<Option<Instant>>,
 }
 
 /// How often a trigger whose runs reach no gateway says so.
 const UNREACHABLE_NOTE_EVERY: Duration = Duration::from_secs(30);
+
+/// How often a trigger whose runs keep failing transiently says so.
+const TRANSIENT_NOTE_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether a reply is a transient failure to log and count: one the
+/// gateway retries without end. An inherited trigger waiting for a grant
+/// (39242) says so in its instance's state instead.
+fn transient_to_note(reply: &RunReply) -> bool {
+    reply.outcome == messages::RunOutcome::Failed
+        && reply.transient
+        && reply.code != u32::from(SprigCode::InheritRunAsPrivilege.number())
+}
 
 /// Whether a note last made at `last` is due again at `now`; records `now`
 /// when it is.
@@ -430,6 +444,34 @@ impl Gateway for GwClient {
                     &format!("runs wait: no gateway answered ({})", e.message),
                 )
                 .await;
+        }
+        // A transient failure is retried without end and never becomes a
+        // dead letter: counted, and said in the worker's log and the
+        // trigger's run log at most every 30 s, so a run that can't succeed
+        // where it runs is never silent (SE1025).
+        if let Ok(reply) = &r
+            && transient_to_note(reply)
+        {
+            metrics::counter!("sprig_logic_trigger_transient_failures_total").increment(1);
+            if note_due(
+                &mut self
+                    .transient_noted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                Instant::now(),
+                TRANSIENT_NOTE_EVERY,
+            ) {
+                tracing::warn!(binding = self.seed, code = reply.code, error = %reply.message, "trigger runs fail transiently; retrying");
+                self.log
+                    .write(
+                        "warn",
+                        &format!(
+                            "runs fail and are retried: {} {}",
+                            reply.code, reply.message
+                        ),
+                    )
+                    .await;
+            }
         }
         r
     }
@@ -893,6 +935,7 @@ async fn run_job(env: &MsgEnv, cx: &JobCtx, changes: bool) -> std::result::Resul
         seed: binding,
         log,
         unreachable_noted: Mutex::new(None),
+        transient_noted: Mutex::new(None),
     });
     let stats = Arc::new(MsgStats::default());
     let stop = cx.cancel.child_token();
@@ -951,6 +994,29 @@ mod tests {
         let r = Record::<GwRecord>::decode(raw).unwrap();
         assert_eq!(r.body.listeners.get("peer"), Some(&7403));
         assert_eq!(r.body.state, "ready");
+    }
+
+    #[test]
+    fn transient_failures_are_noted_but_not_a_blocked_instance() {
+        let e = SprigError::new(
+            SprigCode::ShardMoved,
+            "this node doesn't lead the data's unit",
+        );
+        let mut r = RunReply::failed(&e);
+        r.transient = true;
+        assert!(transient_to_note(&r));
+        r.code = u32::from(SprigCode::InheritRunAsPrivilege.number());
+        assert!(
+            !transient_to_note(&r),
+            "a blocked inherited trigger has its own state"
+        );
+        let mut hard = RunReply::failed(&SprigError::internal("boom"));
+        hard.transient = false;
+        assert!(
+            !transient_to_note(&hard),
+            "attempts and dead letters say the rest"
+        );
+        assert!(!transient_to_note(&RunReply::of(messages::RunOutcome::Ok)));
     }
 
     #[test]

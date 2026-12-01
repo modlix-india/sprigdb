@@ -1603,14 +1603,35 @@ impl DocStore {
                         "Must specify at least one index to create",
                     ));
                 }
+                // Text indexes go to the collection's record and the node's
+                // full-text index (super::text); the others are built here.
+                let (texts, specs): (Vec<Document>, Vec<Document>) = specs
+                    .into_iter()
+                    .partition(super::text::TextIndexMeta::is_text);
+                if !texts.is_empty() && txn.is_some() {
+                    return Err(MongoError::new(
+                        code::SPRIG_DOC_FEATURE_UNSUPPORTED,
+                        "text indexes can't be created inside a transaction on collections stored on the SprigDB engine",
+                    ));
+                }
                 // Built online (no DDL lock held while documents are read);
                 // inside a transaction, only on a new or empty collection.
-                let (before, after, created) = if txn.is_some() {
+                let (mut before, mut after, mut created) = if specs.is_empty() {
+                    (usize::MAX, 0, false)
+                } else if txn.is_some() {
                     Box::pin(self.create_indexes_in_txn(tenant, &Name::new(db, &cname), &specs))
                         .await?
                 } else {
                     Box::pin(self.create_indexes(tenant, &Name::new(db, &cname), &specs)).await?
                 };
+                for t in &texts {
+                    let (b, a, c) = self
+                        .create_text_index(tenant, &Name::new(db, &cname), t)
+                        .await?;
+                    before = before.min(b);
+                    after = a;
+                    created |= c;
+                }
                 let mut d = doc! {
                     "numIndexesBefore": i32::try_from(before).unwrap_or(0),
                     "numIndexesAfter": i32::try_from(after).unwrap_or(0),

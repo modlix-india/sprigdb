@@ -1,0 +1,36 @@
+suite = "raft_gates"
+seed = 4100006141
+failure = "SE1103: acknowledged write 2199023255868 to group 1 key 0 was lost (n1, removed and added back as a learner, installed a snapshot from before its removal and won term 11 in the old configuration)"
+
+[[plan.faults]]
+at_ms = 6797
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 8120
+kind = "kill"
+node = "n5"
+
+[[plan.faults]]
+at_ms = 9178
+kind = "kill"
+node = "n4"
+
+[[plan.faults]]
+at_ms = 15428
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 16991
+kind = "pause"
+node = "n3"
+for_ms = 3612
+
+[[plan.faults]]
+at_ms = 19439
+kind = "partition"
+a = ["n3", "n5"]
+b = ["n4", "n2", "n1"]
+for_ms = 3675

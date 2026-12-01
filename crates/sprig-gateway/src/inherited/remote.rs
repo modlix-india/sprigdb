@@ -544,6 +544,32 @@ pub async fn apply_override_here(
             }
         }
     }
+    // A trigger on a stream: each hit member's instance of the stream
+    // deploys, stops (DISABLE) or resumes (ENABLE) it now (SE1029; it
+    // waited for a new body before).
+    if def.kind == DefKind::Trigger {
+        let spec: TriggerSpec = serde_json::from_value(def.definition.clone()).unwrap_or_default();
+        if spec.source_kind != "queue"
+            && let Some(sd) = chain.resolve(&spec.source_db, DefKind::Stream, &spec.source_name)
+        {
+            for e in super::instances_of(svc, sd.key()).await? {
+                if !hits(e.tenant).await? {
+                    continue;
+                }
+                let tcat = super::catalog(svc, e.tenant).await?;
+                let tchain = super::chain(svc, &tcat).await?;
+                let Some(td) = tchain.resolve(&spec.source_db, DefKind::Stream, &spec.source_name)
+                else {
+                    continue;
+                };
+                Box::pin(super::triggers::ensure_for_stream_instance(
+                    svc, &tchain, &td,
+                ))
+                .await?;
+                reached += 1;
+            }
+        }
+    }
     Ok(reached)
 }
 

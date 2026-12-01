@@ -26,7 +26,7 @@ controller:
   # the tenant id counter once (guarded; safe on every replica). Without it
   # the controllers wait for another DC to bootstrap.
   bootstrap: false
-  # The Admin API on 7480 (sprigctl, the operator, the settings job).
+  # The Admin API on 7480 (sprigctl and the settings job).
   # With tls.enabled it is HTTPS: the controller's own certificate, or the
   # kubernetes.io/tls secret tlsSecret names (its names must include
   # sprigdb-controller.<namespace>.svc, and
@@ -93,7 +93,7 @@ gateway:
 # Storage engine nodes (templates/node.yaml): a StatefulSet on local
 # volumes, one Raft node per pod (id = ordinal + 1), units placed on three
 # nodes in distinct failure domains. Off until the engine nodes replace the
-# gateway Deployment and MariaDB pools in this chart.
+# gateway Deployment in this chart.
 node:
   enabled: false
   replicas: 5
@@ -113,24 +113,10 @@ node:
   raftTlsSecret: sprigdb-node-raft-tls
 worker:
   replicas: 2
-operator:
-  replicas: 2
-  # The agent sidecar in every MariaDB pod: it fences its node when the
-  # node loses its writer lease.
-  agentSidecar: true
-  readyTimeoutSeconds: 1800
-  # The DC controller's Admin API; empty: the controller Service in this
-  # namespace (https://sprigdb-controller.<namespace>.svc:7480, or http://
-  # with controller.adminApi.allowPlain).
-  controllerAdmin: ""
-# One Service per MariaDB pod, so other DCs reach every node.
-# nodePortHost: with type NodePort, the host every node port is reached at
-# (a single-host cluster such as kind); nodes are advertised as host:nodePort.
-nodeServices: {type: LoadBalancer, nodePortHost: ""}
 tls:
   # false: development only (kind): no cert-manager Certificates, etcd and
-  # the roles without TLS, mariadb-operator's own CA. The Admin API then
-  # needs controller.adminApi.allowPlain: true.
+  # the roles without TLS. The Admin API then needs
+  # controller.adminApi.allowPlain: true.
   enabled: true
   issuerRef: {kind: ClusterIssuer, name: sprig-fra1-ca}
   # trust-manager Bundle with every DC's CA, mounted as ca.crt.
@@ -143,9 +129,6 @@ image:
 settings:
   dc: {}
   global: {}
-pools:
-  - {name: default, topology: replication, nodes: 3, storage: 500Gi,
-     minClusters: 2, maxClusters: 20}
 monitoring:
   serviceMonitor: false
 networkPolicy:

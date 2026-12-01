@@ -43,6 +43,10 @@ async fn remove_one(svc: &Arc<TenantServices>, t: TenantId, def: &Definition) ->
                 eng.drop_stream(t.0, &format!("{}.{}", def.db_name, def.name))
                     .await?;
             }
+            // Its row (SE1028).
+            MsgStore::new(Arc::clone(&svc.writers), t)
+                .delete_instance(def.key())
+                .await?;
             super::delete_index(svc, t, def.key()).await
         }
         _ => Ok(()),

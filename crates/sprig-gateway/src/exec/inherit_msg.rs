@@ -184,9 +184,34 @@ impl PassSession {
             return Ok(None);
         }
         let charset = cx.proto.collation;
+        // A publish's values that aren't literals, evaluated and written
+        // in (SE1024); their error is the statement's only when it fails
+        // here.
+        let mut values_failed = None;
+        let written = if head == "insert" && super::streams::values::has_expressions(sql, lex_opts)
+        {
+            let read = self.engine_with_var_reads(cx, sql);
+            let session = self.engine_expr_session(cx);
+            match super::streams::values::literalize(
+                read.as_deref().unwrap_or(sql),
+                lex_opts,
+                &session,
+            ) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => read,
+                Err(e) => {
+                    values_failed = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let sql = written.as_deref().unwrap_or(sql);
         let r =
             Box::pin(self.inherit_msg(sql, &head, &lex_opts, &svc, &cat, &chain, &own, charset))
-                .await;
+                .await
+                .map_err(|e| values_failed.unwrap_or(e));
         let mut status = self.status();
         if more {
             status |= StatusFlags::MORE_RESULTS_EXISTS;
@@ -314,7 +339,9 @@ impl PassSession {
                         .fan_in_select(svc, cat, f, charset)
                         .await
                         .map(|a| Some(Reply::Query(a))),
-                    None => Ok(None),
+                    // A member reading an inherited stream before its
+                    // first record: empty, and no instance made (SE1029).
+                    None => self.read_uncreated(cat, chain, sql, *lex_opts, current, charset),
                 }
             }
             "insert" => {
@@ -328,7 +355,8 @@ impl PassSession {
                 }
                 // A member's first publish into an inherited stream makes
                 // its instance.
-                self.member_instance(svc, cat, chain, sql, lex_opts).await?;
+                self.member_instance(svc, cat, chain, own, sql, lex_opts)
+                    .await?;
                 Ok(None)
             }
             _ => Ok(None),
@@ -337,6 +365,40 @@ impl PassSession {
 }
 
 impl PassSession {
+    /// A query reading only inherited streams this tenant has no instance
+    /// of yet: each reads as an empty stream ([`select::run_uncreated`]).
+    fn read_uncreated(
+        &self,
+        cat: &TenantCatalog,
+        chain: &Chain,
+        sql: &str,
+        lex: LexOptions,
+        current: Option<String>,
+        charset: u16,
+    ) -> Result<Option<Reply>> {
+        let Some(eng) = crate::kafka::engine::streams() else {
+            return Ok(None);
+        };
+        let me = cat.tenant;
+        let uncreated = |db: &str, name: &str| {
+            chain
+                .resolve(db, DefKind::Stream, name)
+                .is_some_and(|d| d.declarer != me && d.state == DefState::Active)
+                && eng
+                    .topic(me.0, &format!("{db}.{name}"))
+                    .is_ok_and(|t| t.is_none())
+        };
+        let persona = if self.persona == sprig_proto_mysql::Persona::MySql84 {
+            sprig_exec::Persona::MySql
+        } else {
+            sprig_exec::Persona::MariaDb
+        };
+        super::streams::select::run_uncreated(
+            &eng, me.0, current, sql, lex, persona, charset, &uncreated,
+        )
+        .map(|a| a.map(Reply::Query))
+    }
+
     /// `CREATE TABLE | STREAM | TRIGGER name` in a member whose chain has a
     /// definition of the name (39897); else nothing.
     fn inherit_shadow_check(

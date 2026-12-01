@@ -1770,18 +1770,19 @@ impl PassSession {
     }
 
     /// Whether the client's statement text is read as the engine needs it
-    /// first (SE1012): a `latin1` client's converted, or a `binary`
-    /// client's strings (`SET NAMES binary`) written as their bytes.
+    /// first (SE1012): a `latin1` client's converted, a `binary` client's
+    /// strings (`SET NAMES binary`) written as their bytes, or a UTF-8
+    /// client's introduced strings of bytes that aren't UTF-8 (SE1023).
     fn rewrites_client_text(&self) -> bool {
         self.engine_only()
             && match self.client_charset() {
-                literal::Client::Latin1 => true,
+                literal::Client::Latin1 | literal::Client::Utf8 => true,
                 literal::Client::Binary => self
                     .bs
                     .as_ref()
                     .and_then(|b| b.vars().vars.get("character_set_connection"))
                     .is_some_and(|c| c.eq_ignore_ascii_case("binary")),
-                _ => false,
+                literal::Client::Other(_) => false,
             }
     }
 

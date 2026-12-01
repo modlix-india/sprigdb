@@ -14,10 +14,21 @@
 //!
 //! A definer that no longer exists, or a tenant renamed or gone, fails the
 //! run with 39860 (not transient: it counts as an attempt).
+//!
+//! **On the unit's leader (SE1025).** A worker sends a binding's runs to one
+//! gateway of its DC, picked by the binding, not by where the tenant's unit
+//! is led. A run writes into that unit (the code's statements, a stream
+//! trigger's position, a queue delivery), which only the node leading it
+//! may do, and a stream trigger reads its records there. So a gateway that
+//! doesn't lead the run's tenant's unit hands the run to the gateway that
+//! does, over the same peer service (`RunTrigger`, marked as handed on so
+//! it goes no further), and answers with that gateway's reply. A hand-off
+//! that fails is a transient failure (the worker tries again).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use sprig_api::proto::logic_peer::logic_peer_client::LogicPeerClient;
 use sprig_api::proto::logic_peer::logic_peer_server::{LogicPeer, LogicPeerServer};
 use sprig_api::proto::logic_peer::{
     RunTriggerReply, RunTriggerRequest, SinkSqlReply, SinkSqlRequest,
@@ -32,6 +43,13 @@ use crate::http::sql::{Caller, SqlCall, SqlEngine, collect};
 
 /// Replies above this are refused (a reply is one small JSON row).
 const MAX_REPLY: usize = 4 << 20;
+
+/// The metadata key of a run another gateway handed on: it runs where it
+/// arrives.
+const HANDED_ON: &str = "x-sprig-trigger-handed-on";
+
+/// How long a handed-on run may take (the worker's own call allows 120 s).
+const HAND_ON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(110);
 
 struct Inner {
     login: Arc<sprig_auth::LoginService>,
@@ -191,15 +209,90 @@ impl LogicPeerService {
     }
 }
 
+/// A failed hand-off's reply: transient (the worker tries again), counted
+/// and logged by the caller.
+fn hand_on_failed(node: u64, e: &SprigError) -> RunReply {
+    let mut e = SprigError::new(
+        SprigCode::ForwardFailed,
+        format!(
+            "a trigger run couldn't be handed to node {node}, which leads the tenant's unit: {}",
+            e.message
+        ),
+    );
+    e.retryable = true;
+    let mut r = RunReply::failed(&e);
+    r.transient = true;
+    r
+}
+
+/// Hands run `body` (of `req`) to the gateway on the node leading
+/// `req`'s tenant's unit: `None` when that is this node (or the engine
+/// doesn't replicate), else that gateway's reply (see the module docs).
+async fn on_leader(req: &RunRequest, body: &str) -> Option<RunReply> {
+    if !crate::forward::enabled() {
+        return None;
+    }
+    let node = match crate::forward::route(req.tenant, crate::frontend::Protocol::Http).await {
+        crate::forward::Route::Here => return None,
+        crate::forward::Route::Node(n) => n,
+    };
+    let host = crate::forward::host()?;
+    let sent = async {
+        let addr = crate::forward::peer_addr(host, node).await?;
+        let ch = crate::forward::channel(host, &addr)?;
+        let mut rq = tonic::Request::new(RunTriggerRequest {
+            request_json: body.to_owned(),
+        });
+        rq.metadata_mut()
+            .insert(HANDED_ON, tonic::metadata::MetadataValue::from_static("1"));
+        rq.set_timeout(HAND_ON_TIMEOUT);
+        let r = LogicPeerClient::new(ch)
+            .run_trigger(rq)
+            .await
+            .map_err(|s| {
+                crate::forward::forget_channel(&addr);
+                SprigError::new(SprigCode::ForwardFailed, s.message().to_owned())
+            })?;
+        serde_json::from_str::<RunReply>(&r.get_ref().reply_json)
+            .map_err(|e| SprigError::internal(format!("a handed-on trigger run's reply: {e}")))
+    }
+    .await;
+    let reply = match sent {
+        Ok(r) => {
+            metrics::counter!("sprig_logic_trigger_runs_handed_on_total", "result" => "ok")
+                .increment(1);
+            r
+        }
+        Err(e) => {
+            metrics::counter!("sprig_logic_trigger_runs_handed_on_total", "result" => "failed")
+                .increment(1);
+            tracing::warn!(tenant = req.tenant, binding = req.source.binding_id, node, error = %e.message, "trigger run not handed to the unit's leader; the worker retries");
+            hand_on_failed(node, &e)
+        }
+    };
+    Some(reply)
+}
+
 #[tonic::async_trait]
 impl LogicPeer for LogicPeerService {
     async fn run_trigger(
         &self,
         request: tonic::Request<RunTriggerRequest>,
     ) -> std::result::Result<tonic::Response<RunTriggerReply>, tonic::Status> {
+        let handed_on = request.metadata().contains_key(HANDED_ON);
         let req: RunRequest = serde_json::from_str(&request.get_ref().request_json)
             .map_err(|e| tonic::Status::invalid_argument(format!("request_json: {e}")))?;
-        let reply = self.run(&req).await;
+        // On the gateway leading the tenant's unit (SE1025); a run handed
+        // on here runs here, whatever this node knows now.
+        let handed = if handed_on {
+            None
+        } else {
+            on_leader(&req, &request.get_ref().request_json).await
+        };
+        let reply = match handed {
+            Some(r) => r,
+            None => self.run(&req).await,
+        };
         Ok(tonic::Response::new(RunTriggerReply {
             reply_json: serde_json::to_string(&reply).unwrap_or_default(),
         }))

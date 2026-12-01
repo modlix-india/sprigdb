@@ -16,8 +16,8 @@ Because every model in SprigDB is stored in one storage engine, in the tenant's 
 | [Tables](../sql/overview.md) | Itself | `orders` |
 | [Documents](documents.md) | A table with `_id`, `doc` (JSON) and an invisible `_types`; read fields with `JSON_VALUE` | `JSON_VALUE(e.doc, '$.type')` |
 | [Key-value](key-value.md) | Read-only tables per Redis database: `db<n>`, and `db<n>__hash`, `__list`, `__set`, `__zset` | `redis.db0`, `redis.db0__hash` |
-| [Vectors](vectors.md) | `VEC_DISTANCE_*` functions over binary strings of floats (no `VECTOR(n)` type on the engine yet) | `ORDER BY VEC_DISTANCE_COSINE(embedding, ...)` |
-| [Full-text search](search.md) | `MATCH ... AGAINST` on a table's `FULLTEXT` key | `WHERE MATCH(body) AGAINST ('running shoe')` |
+| [Vectors](vectors.md) | `VECTOR(n)` columns, `VECTOR INDEX` and the `VEC_DISTANCE_*` functions | `ORDER BY VEC_DISTANCE_COSINE(embedding, ...)` |
+| [Full-text search](search.md) | `MATCH ... AGAINST` on a table's `FULLTEXT` key or search index; `sprig_search()` | `WHERE MATCH(body) AGAINST ('running shoe')` |
 | [Graphs](graphs.md) | `GRAPH_TABLE (...)`, a derived table of a graph pattern's rows | `FROM GRAPH_TABLE (shop_graph MATCH ... COLUMNS (...)) AS g` |
 | [Geospatial](geospatial.md) | Geometry columns; spatial functions aren't on the engine yet | |
 | [Event streams](streams.md) | A stream reads like a table with `partition_no`, `offset_no`, `ts`, `key`, `value` and `headers` | `FROM order_events` |
@@ -138,7 +138,7 @@ From MongoDB, `$vectorSearch` searches a collection's vectors and returns docume
 
 ## Tables with search results
 
-On the storage engine, `MATCH ... AGAINST` on a table's `FULLTEXT` key filters and ranks its rows inside any statement, so its rows join with anything. The table function `sprig_search()`, and search over collections and Redis databases, aren't on the engine yet. See [Search](search.md).
+On the storage engine, `MATCH ... AGAINST` on a table's `FULLTEXT` key or search index filters and ranks its rows inside any statement, so its rows join with anything. The table function `sprig_search()` gives a search index's hits, scores and highlights as rows to join; its words and scores are InnoDB's, as `MATCH` gives them, not BM25, and every search sees every commit up to its start. Collections are searched with MongoDB's `$text` and `$search`, and Redis databases with `FT.SEARCH`, from their own protocols. See [Search](search.md).
 
 ## Tables with graphs
 

@@ -469,7 +469,7 @@ impl Compiler<'_> {
             Expr::Nested(x) => self.compile(x)?,
             // A character set introducer on a literal (`_utf8mb4 X'61'`,
             // as engine-tier code binds its strings): UTF-8 text, or
-            // bytes for `_binary`.
+            // bytes for `_binary`; `_latin1` and `_ascii` (SE1022).
             Expr::Prefixed { prefix, value } => {
                 let lit = match &**value {
                     Expr::Value(v) if !matches!(v.value, SqlValue::Placeholder(_)) => {
@@ -486,7 +486,32 @@ impl Compiler<'_> {
                     {
                         CExpr::Lit(Datum::Str(b))
                     }
-                    _ => return Err(not_on_engine("a character set introducer")),
+                    // A `latin1` string's bytes are its characters, as
+                    // statement text (UTF-8) here: this compiler stores,
+                    // compares and returns literals (the planner evaluates
+                    // functions of them with their own bytes). An `ascii`
+                    // one past ASCII: the expression engine's.
+                    ("_latin1", Datum::Str(b) | Datum::Bytes(b)) => {
+                        let t: String = b.iter().map(|x| assign::latin1_char(*x)).collect();
+                        CExpr::Lit(Datum::Str(Bytes::from(t.into_bytes())))
+                    }
+                    ("_ascii", Datum::Str(b) | Datum::Bytes(b)) if b.is_ascii() => {
+                        CExpr::Lit(Datum::Str(b))
+                    }
+                    ("_utf8mb4" | "_utf8" | "_utf8mb3" | "_binary" | "_latin1" | "_ascii", _) => {
+                        return Err(not_on_engine("a character set introducer"));
+                    }
+                    (cs, _) => {
+                        return Err(SprigError::standard(
+                            1235,
+                            *b"42000",
+                            format!(
+                                "The character set introducer '{cs}' isn't supported on the \
+                                 SprigDB engine, which stores utf8mb4, utf8mb3, latin1, ascii and \
+                                 binary strings"
+                            ),
+                        ));
+                    }
                 }
             }
             Expr::Value(v) => match &v.value {
@@ -887,6 +912,16 @@ fn literal(v: &SqlValue, backslash: bool) -> Result<Datum> {
                 // The parser unescapes; under NO_BACKSLASH_ESCAPES that
                 // would change the value.
                 return Err(not_on_engine("a backslash under NO_BACKSLASH_ESCAPES"));
+            }
+            Datum::Str(Bytes::copy_from_slice(s.as_bytes()))
+        }
+        // `N'..'`: utf8mb3 text (no character past the basic plane).
+        SqlValue::NationalStringLiteral(s) => {
+            if !backslash && s.contains('\\') {
+                return Err(not_on_engine("a backslash under NO_BACKSLASH_ESCAPES"));
+            }
+            if s.chars().any(|c| u32::from(c) > 0xFFFF) {
+                return Err(not_on_engine("a character past utf8mb3 in N'..'"));
             }
             Datum::Str(Bytes::copy_from_slice(s.as_bytes()))
         }
@@ -1568,6 +1603,68 @@ pub(crate) fn qualify_function(mut e: SprigError, db: &[u8]) -> SprigError {
 }
 
 /// The value of `e` for `row`.
+/// The expression engine's value of `c` (a [`CExpr::Exec`]) over `row`.
+fn exec_eval(
+    session: &sprig_exec::Session,
+    c: &sprig_exec::Compiled,
+    session_clock: bool,
+    row: &[Datum],
+    a: &Args<'_>,
+) -> Result<Datum> {
+    Ok(if session_clock {
+        let mut s = session.clone();
+        let (secs, micros) = *a.now.get_or_init(temporal::now);
+        s.now_seconds = secs;
+        s.now_micros = micros;
+        s.time_zone_offset = assign::zone(a.env)?;
+        s.info.last_insert_id = a.env.last_insert_id;
+        s.info.connection_id = a.env.conn;
+        s.info.sequences = super::sequence::current();
+        let strict = sprig_exec::SqlMode::STRICT;
+        s.sql_mode = sprig_exec::SqlMode(if a.env.strict {
+            s.sql_mode.0 | strict
+        } else {
+            s.sql_mode.0 & !strict
+        });
+        let mut ctx = sprig_exec::Ctx::new(&s);
+        let v = c.eval(&mut ctx, row).map_err(super::general::sql_error)?;
+        // The expression's conditions are the statement's: errors in
+        // strict mode, as the servers raise them while storing.
+        let raised = ctx.take_warnings();
+        if a.env.strict
+            && let Some(w) = raised.iter().find(|w| w.level != sprig_exec::Level::Note)
+        {
+            let state = match w.code {
+                1292 => *b"22007",
+                1441 => *b"22008",
+                1365 => *b"22012",
+                1690 | 1264 => *b"22003",
+                _ => *b"HY000",
+            };
+            return Err(SprigError::standard(w.code, state, w.message.clone()));
+        }
+        if !raised.is_empty()
+            && let Ok(mut r) = a.conds.lock()
+        {
+            for w in raised {
+                r.conds.push(assign::Condition {
+                    level: if w.level == sprig_exec::Level::Note {
+                        assign::Level::Note
+                    } else {
+                        assign::Level::Warning
+                    },
+                    code: w.code,
+                    message: w.message,
+                });
+            }
+        }
+        v
+    } else {
+        let mut ctx = sprig_exec::Ctx::new(session);
+        c.eval(&mut ctx, row).map_err(super::general::sql_error)?
+    })
+}
+
 #[allow(clippy::too_many_lines)] // one arm per expression kind
 pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
     Ok(match e {
@@ -1584,57 +1681,24 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
                 return Err(super::general::sql_error(err.clone()));
             }
             let (session, c) = if a.env.mysql { &x.mysql } else { &x.maria };
-            if x.session_clock {
-                let mut s = session.clone();
-                let (secs, micros) = *a.now.get_or_init(temporal::now);
-                s.now_seconds = secs;
-                s.now_micros = micros;
-                s.time_zone_offset = assign::zone(a.env)?;
-                s.info.last_insert_id = a.env.last_insert_id;
-                s.info.connection_id = a.env.conn;
-                s.info.sequences = super::sequence::current();
-                let strict = sprig_exec::SqlMode::STRICT;
-                s.sql_mode = sprig_exec::SqlMode(if a.env.strict {
-                    s.sql_mode.0 | strict
-                } else {
-                    s.sql_mode.0 & !strict
-                });
-                let mut ctx = sprig_exec::Ctx::new(&s);
-                let v = c.eval(&mut ctx, row).map_err(super::general::sql_error)?;
-                // The expression's conditions are the statement's: errors in
-                // strict mode, as the servers raise them while storing.
-                let raised = ctx.take_warnings();
-                if a.env.strict
-                    && let Some(w) = raised.iter().find(|w| w.level != sprig_exec::Level::Note)
+            let v = exec_eval(session, c, x.session_clock, row, a)?;
+            // Computed text is UTF-8 here: a `latin1` or `ascii` value
+            // (`_latin1 X'FC'`, SE1022) as its characters.
+            match v {
+                Datum::Str(b)
+                    if !b.is_ascii()
+                        && matches!(c.ty().coll.charset(), Charset::Latin1 | Charset::Ascii) =>
                 {
-                    let state = match w.code {
-                        1292 => *b"22007",
-                        1441 => *b"22008",
-                        1365 => *b"22012",
-                        1690 | 1264 => *b"22003",
-                        _ => *b"HY000",
+                    let t: String = if c.ty().coll.charset() == Charset::Latin1 {
+                        b.iter().map(|x| assign::latin1_char(*x)).collect()
+                    } else {
+                        b.iter()
+                            .map(|x| if x.is_ascii() { char::from(*x) } else { '?' })
+                            .collect()
                     };
-                    return Err(SprigError::standard(w.code, state, w.message.clone()));
+                    Datum::Str(Bytes::from(t.into_bytes()))
                 }
-                if !raised.is_empty()
-                    && let Ok(mut r) = a.conds.lock()
-                {
-                    for w in raised {
-                        r.conds.push(assign::Condition {
-                            level: if w.level == sprig_exec::Level::Note {
-                                assign::Level::Note
-                            } else {
-                                assign::Level::Warning
-                            },
-                            code: w.code,
-                            message: w.message,
-                        });
-                    }
-                }
-                v
-            } else {
-                let mut ctx = sprig_exec::Ctx::new(session);
-                c.eval(&mut ctx, row).map_err(super::general::sql_error)?
+                v => v,
             }
         }
         CExpr::Param(i) => a.params.get(*i).cloned().unwrap_or(Datum::Null),

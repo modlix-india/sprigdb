@@ -1,0 +1,37 @@
+suite = "shards"
+seed = 237719439
+failure = "SE1095/SE1100: shards: replicas didn't converge (unit 0x238c differs on one replica at applied 334)"
+
+[[plan.faults]]
+at_ms = 7749
+kind = "partition"
+a = ["n2"]
+b = ["n1", "n3"]
+for_ms = 4944
+
+[[plan.faults]]
+at_ms = 8303
+kind = "link"
+a = "n3"
+b = "n1"
+latency_ms = 280
+jitter_ms = 97
+loss = 0.0
+for_ms = 2932
+
+[[plan.faults]]
+at_ms = 26235
+kind = "partition"
+a = ["n3", "n2"]
+b = ["n1"]
+for_ms = 1858
+
+[[plan.faults]]
+at_ms = 26644
+kind = "link"
+a = "n3"
+b = "n2"
+latency_ms = 56
+jitter_ms = 69
+loss = 0.3
+for_ms = 5986

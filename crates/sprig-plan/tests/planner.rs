@@ -704,3 +704,30 @@ fn conditions_reach_with_bodies_union_parts_and_overlays() {
     );
     assert_eq!(rows.len(), 2);
 }
+
+/// SE1022: introducers of the character sets the engine stores keep
+/// their bytes in their set; `N'..'` is utf8mb3 with its own default
+/// collation; another set is refused with a message naming it.
+#[test]
+fn introducers_of_the_engines_sets() {
+    let (rows, _, _) = run(
+        "SELECT HEX(_latin1 X'FC'), CHARSET(_latin1'abc'), HEX(_latin1'\u{fc}'), \
+         LENGTH(_latin1'\u{fc}'), HEX(N'abc'), COLLATION(N'abc'), CHARSET(_ascii'ab'), \
+         HEX(CONVERT(_latin1 X'FC' USING utf8mb4))",
+    );
+    assert_eq!(
+        rows,
+        ["FC|latin1|C3BC|2|616263|utf8mb3_general_ci|ascii|C3BC"]
+    );
+    let out = run_ours(
+        &db(),
+        &session(Persona::MariaDb),
+        "SELECT _latin2'abc'",
+        None,
+    );
+    assert!(
+        matches!(&out.outcome, Outcome::Error(1235, m) if m.contains("'_latin2'")),
+        "{:?}",
+        out.outcome
+    );
+}

@@ -47,21 +47,11 @@ pub enum Role {
     Controller,
     /// `sprigdb worker`: the job runtime.
     Worker,
-    /// `sprigdb agent`: the node agent for VMs.
-    Agent,
-    /// `sprigdb operator`: the Kubernetes operator.
-    Operator,
 }
 
 impl Role {
     /// Every role.
-    pub const ALL: [Role; 5] = [
-        Role::Gateway,
-        Role::Controller,
-        Role::Worker,
-        Role::Agent,
-        Role::Operator,
-    ];
+    pub const ALL: [Role; 3] = [Role::Gateway, Role::Controller, Role::Worker];
 
     /// The subcommand and log name.
     #[must_use]
@@ -70,8 +60,6 @@ impl Role {
             Role::Gateway => "gateway",
             Role::Controller => "controller",
             Role::Worker => "worker",
-            Role::Agent => "agent",
-            Role::Operator => "operator",
         }
     }
 }

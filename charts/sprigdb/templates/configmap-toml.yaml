@@ -1,6 +1,6 @@
 {{- /* sprigdb.toml per role: the small process file; everything else is
      live settings. */ -}}
-{{- range $role := list "controller" "gateway" "worker" "agent" }}
+{{- range $role := list "controller" "gateway" "worker" }}
 ---
 apiVersion: v1
 kind: ConfigMap

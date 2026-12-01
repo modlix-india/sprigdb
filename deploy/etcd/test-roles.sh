@@ -21,15 +21,12 @@ no sprig-gateway /sprig/dc/fra1/clusters/fra1-c1
 no sprig-gateway /sprig/g/tenants/42
 ok sprig-worker /sprig/dc/fra1/jobs/j1
 no sprig-worker /sprig/dc/fra1/shardmaps/42/0
-ok sprig-agent /sprig/dc/fra1/leases/writer/fra1-c1
-no sprig-agent /sprig/dc/fra1/clusters/fra1-c1
 ok sprig-controller /sprig/dc/fra1/clusters/fra1-c1
 ok sprig-dc-fra1 /sprig/g/dc-leases/fra1
 ok sprig-dc-fra1 /sprig/g/latency/fra1/ams1
 no sprig-dc-fra1 /sprig/g/dc-leases/ams1
 no sprig-dc-fra1 /sprig/g/tenants/42
 ok sprig-controller /sprig/g/tenants/42
-docker exec "$name" etcdctl --user sprig-agent:pw get /sprig/dc/fra1/clusters/fra1-c1 >/dev/null || { echo "FAIL: agent can't read clusters/"; fail=1; }
 # Endpoint discovery needs MemberList.
 docker exec "$name" etcdctl --user sprig-gateway:pw member list >/dev/null || { echo "FAIL: a prefix-limited user can't list members"; fail=1; }
 [ $fail -eq 0 ] && echo "etcd roles: every check passed"

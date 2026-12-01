@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-544 metrics in 61 groups.
+539 metrics in 59 groups.
 
 ## `sprig_advisor_*`
 
@@ -19,15 +19,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_advisor_autoindex_candidates_total` | counter | - | sprig-gateway | Index candidates the automatic-indexing evaluation recorded; `status` is the candidate's status, `skipped` when no candidate could be designed. Unit: count. |
 | `sprig_advisor_autoindex_drops_total` | counter | `reason` | sprig-gateway | Automatic indexes dropped; `reason` is why, such as unused, regressed or `failed_rollout`. Unit: count. |
 | `sprig_advisor_autoindex_runs_total` | counter | - | sprig-gateway | Automatic-indexing evaluation runs, one per tenant evaluation. Unit: count. |
-
-## `sprig_agent_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_agent_fenced` | gauge | `cluster` | sprig-agent | Whether the node agent has fenced its MariaDB node (`read_only` on, sessions killed) because it lost its writer lease or permit; `cluster` is the node's cluster. Unit: 0 or 1. |
-| `sprig_agent_relay_takeovers_total` | counter | `cluster` | sprig-agent | Times this node agent took its Galera cluster's Sprig 2PC relay lease and, after recovering every held branch on its node, became the relay writer; `cluster` is the node's cluster. Unit: count. |
-| `sprig_agent_relay_writer` | gauge | `cluster` | sprig-agent | Whether this node agent is its Galera cluster's ready Sprig 2PC relay writer (it holds the relay lease and has recovered the node's held branches); `cluster` is the node's cluster. Unit: 0 or 1. |
-| `sprig_agent_writer_lease_remaining_seconds` | gauge | `cluster` | sprig-agent | Time left on the writer lease the node agent holds for its MariaDB node; `cluster` is the node's cluster. Unit: seconds. |
 
 ## `sprig_ai_*`
 
@@ -165,7 +156,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway, sprig-operator | When the newest successful backup of each cluster finished, as the backup tool or the Kubernetes operator recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
+| `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway | When the newest successful backup of each cluster finished, as the backup tool recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
 
 ## `sprig_balancer_*`
 
@@ -467,6 +458,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_logic_schedule_runs_total` | counter | `outcome` | sprig-gateway | Runs of logic schedules of engine databases started by the gateway on the tenant's leader, and fires passed over; `outcome` is `ok`, `error`, `budget`, `skipped` or `misfired`. Unit: count. |
+| `sprig_logic_trigger_runs_handed_on_total` | counter | `result` | sprig-gateway | Trigger runs a gateway that doesn't lead the trigger's tenant's unit handed to the gateway that does (a worker picks the gateway by the binding); `result` is `ok`, or `failed` (the run is retried). Unit: count. |
+| `sprig_logic_trigger_transient_failures_total` | counter | - | sprig-worker | Trigger runs on streams, queues and engine tables that failed transiently and are retried without counting as an attempt (a moved leader, a lock wait, an unreachable gateway); the worker also logs them, at most every 30 s per trigger. Unit: count. |
 
 ## `sprig_lookup_*`
 
@@ -575,20 +568,11 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_snapshot_restore_failures_total` | counter | - | sprig-gateway | Unit snapshots this node received but could not restore: each was refused (the copy keeps its log and its leader sends the snapshot again). Unit: count. |
 | `sprig_node_snapshots_built_total` | counter | - | sprig-gateway | Unit snapshots this node built into files off its Raft driver thread, for copies that needed one. Unit: count. |
 | `sprig_node_stale_replicas_dropped_total` | counter | - | sprig-gateway | Copies this node dropped because their unit's descriptor no longer lists it (its units were re-replicated while it was dead or removed). Unit: count. |
+| `sprig_node_stale_snapshots_refused_total` | counter | - | sprig-gateway | Unit snapshots this node refused because they were taken before its copy was removed from the unit: a copy added back (a move back, a re-replication) refuses one still on its way from before, whose membership is one it has left, and its leader sends a newer one (SE1104). Rare; each is logged. Unit: count. |
 | `sprig_node_state` | gauge | `state` | sprig-gateway | 1 for this node's registry state (`state`: active, draining, dead, removed). Unit: none. |
 | `sprig_node_units` | gauge | - | sprig-gateway | Engine units this node holds a copy of. Unit: units. |
 | `sprig_node_units_leaderless` | gauge | - | sprig-gateway | Units this node holds a copy of with no leader known. Unit: units. |
 | `sprig_node_units_under_replicated` | gauge | - | sprig-gateway | Units this node leads that are short of copies: a voter on a dead or removed node, or fewer than three voters. Unit: units. |
-
-## `sprig_operator_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_operator_failovers_total` | counter | `result` | sprig-operator | Writer failovers by the Kubernetes operator; `result` is `promoted` or `blocked`. Unit: count. |
-| `sprig_operator_objects_total` | counter | `kind`, `op` | sprig-operator | Kubernetes objects the operator created or patched; `kind` is the object kind, `op` is `create` or `patch`. Unit: count. |
-| `sprig_operator_phase_changes_total` | counter | `phase` | sprig-operator | Phase changes of clusters managed by the Kubernetes operator; `phase` is the new phase. Unit: count. |
-| `sprig_operator_reconcile_total` | counter | `kind`, `result` | sprig-operator | Reconcile passes of the Kubernetes operator; `kind` is `SprigCluster` or `SprigClusterPool`, `result` `ok` or `error`. Unit: count. |
-| `sprig_operator_replica_repairs_total` | counter | `result` | sprig-operator | Replica repairs by the Kubernetes operator; `result` is `repaired` or `rebuild` (the pod needs a rebuild). Unit: count. |
 
 ## `sprig_pool_*`
 
@@ -755,6 +739,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_stream_appends_rerouted_total` | counter | - | sprig-gateway | Times a SQL stream publish looked its partition groups' leaders up again, after a 39110 or while no leader was known. Unit: count. |
 | `sprig_stream_outbox_forwarded_total` | counter | - | sprig-gateway | Rows of the in-transaction stream outbox appended to their partitions (or found already appended) and removed. Unit: rows. |
 | `sprig_stream_outbox_producer_epochs_total` | counter | - | sprig-gateway | Times the stream outbox's producer on a partition started a new epoch because the partition kept no state of the old one. Unit: count. |
+| `sprig_stream_outbox_publish_waits_total` | counter | - | sprig-gateway | Passes in which a SQL publish outside a transaction waited for its tenant's earlier in-transaction publishes into the same partition to leave the stream outbox first, so it lands after them. Unit: count. |
 | `sprig_stream_outbox_retries_total` | counter | - | sprig-gateway | Stream outbox rows whose forward failed and wait for the next pass, with the later rows of their partition behind them. Unit: count. |
 | `sprig_stream_outbox_rows_total` | counter | - | sprig-gateway | Transactions that put stream batches in the outbox because another node leads their partition's group. Unit: count. |
 

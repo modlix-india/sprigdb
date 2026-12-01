@@ -198,7 +198,7 @@ db.getSiblingDB("admin").createUser({
 | Transactions | `commitTransaction`, `abortTransaction`, with recovery tokens | yes |
 | Collections and databases | `create`, `drop`, `dropDatabase`, `listDatabases`, `listCollections`, `renameCollection`, `collMod`, `convertToCapped`, `cloneCollectionAsCapped`, `dbStats`, `collStats` | yes; `renameCollection` within one database only |
 | Indexes | `createIndexes`, `listIndexes`, `dropIndexes` | partly; see [Indexes](#indexes). `collMod` changes a TTL index's `expireAfterSeconds` |
-| Search and vector indexes | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` | `vectorSearch` indexes yes, see [Vectors](../data-models/vectors.md#on-the-storage-engine); full-text `search` indexes not on the storage engine yet (39662) |
+| Search and vector indexes | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` | yes: `vectorSearch` indexes, see [Vectors](../data-models/vectors.md#on-the-storage-engine); full-text `search` indexes, see [Search](../data-models/search.md#search-indexes-search-and-searchmeta) |
 | `explain` | for `find`, `aggregate`, `count`, `distinct`, `update`, `delete`, `findAndModify` | yes; other commands answer 39662 |
 | Users and roles | see [above](#users-and-roles) | partly |
 | Query settings | `setQuerySettings`, `removeQuerySettings`, `$querySettings`, `$queryStats` | yes |
@@ -218,8 +218,9 @@ MongoDB 8.0's query operators, update operators and aggregation expressions work
 | `$out`, `$merge` | yes; `$merge` matches on `_id` only, without a `whenMatched` pipeline |
 | `$changeStream` | yes |
 | `$currentOp`, `$listSessions`, `$listLocalSessions` | yes |
-| `$vectorSearch`, `$listSearchIndexes` | yes, for `vectorSearch` indexes; see [Vectors](../data-models/vectors.md#on-the-storage-engine) |
-| `$geoNear`, `$search`, `$searchMeta`, `$collStats`, `$indexStats`, `$planCacheStats` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
+| `$vectorSearch`, `$listSearchIndexes` | yes; see [Vectors](../data-models/vectors.md#on-the-storage-engine) and [Search](../data-models/search.md#search-indexes-search-and-searchmeta) |
+| `$search`, `$searchMeta` | yes, as the first stage, on `type: "search"` indexes; `searchScore` is InnoDB's relevance, and highlights, `searchAfter`/`searchBefore`, `sort` and `scoreDetails` aren't served. See [Search](../data-models/search.md#search-indexes-search-and-searchmeta) |
+| `$geoNear`, `$collStats`, `$indexStats`, `$planCacheStats` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
 
 Blocking stages and sorts may use `doc.agg_stage_memory_bytes` and `doc.max_sort_bytes` (100 MiB each). Past that they spill to local disk when `allowDiskUse` is true, the default; with it false, the command fails with 292 `QueryExceededMemoryLimitNoDiskUseAllowed`.
 
@@ -236,7 +237,8 @@ SprigDB's own AI operators, `$aiEmbed`, `$aiClassify`, `$aiExtract`, `$aiSummari
 | `hashed` | yes, on one field |
 | Multikey (indexing array elements) | yes: an array is indexed one entry per element |
 | Wildcard (`$**`) | yes, on one field; a compound wildcard index fails with 39662 |
-| `text`, `2dsphere`, `2d`, `geoHaystack` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
+| `text` | yes, one per collection, with MongoDB's words and `textScore`; `$text` works in `find`, `count` and an aggregation's first `$match`. `$caseSensitive`/`$diacriticSensitive: true` and text keys compound with other keys answer 39662. See [Search](../data-models/search.md#text-indexes-and-text) |
+| `2dsphere`, `2d`, `geoHaystack` | not on the storage engine yet: 39662 `SprigDocFeatureUnsupported` |
 | `sparse`, `partialFilterExpression` | yes: the index holds only the documents they include |
 | `hidden` | yes through `collMod`; kept and listed from `createIndexes` |
 | `collation` | yes; an index without one takes the collection's default |

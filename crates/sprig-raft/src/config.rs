@@ -146,6 +146,23 @@ pub struct RaftConfig {
     /// log store when needed (SE890). The node's memory governor may lower
     /// it (`raft_tail`). Zero keeps every entry in memory, as before.
     pub memory_tail_bytes: u64,
+    /// Committed entries are applied to the state machines on threads of
+    /// their own ([`RaftConfig::apply_threads`], started by
+    /// [`crate::Node::spawn`]), so a slow apply (a store write held up by
+    /// the disk) doesn't hold up the driver's heartbeats, votes and replies
+    /// nor the group's proposals and reads (SE1090). Off: the driver
+    /// applies, within its per-turn budget (a driver run with
+    /// [`crate::Node::run`] always does: the simulator).
+    pub apply_off_driver: bool,
+    /// Apply threads per node; a group's entries always go to the same one,
+    /// in order.
+    pub apply_threads: usize,
+    /// The most bytes of committed entries the node's groups together may
+    /// have handed to the apply threads and not yet applied: past it, each
+    /// group with some of them stops taking new committed entries from its
+    /// log (its own writes count as persisted only later) until the apply
+    /// threads are back under it (SE1092).
+    pub apply_queue_bytes: u64,
 }
 
 /// [`RaftConfig::recovery_cap`]: `None` for a group means no cap.
@@ -201,6 +218,9 @@ impl Default for RaftConfig {
             retain_log_bytes: 64 << 20,
             snapshot_pin_bytes: 256 << 20,
             memory_tail_bytes: 4 << 20,
+            apply_off_driver: true,
+            apply_threads: 4,
+            apply_queue_bytes: 128 << 20,
         }
     }
 }

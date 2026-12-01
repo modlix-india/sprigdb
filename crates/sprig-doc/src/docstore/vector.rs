@@ -1441,7 +1441,7 @@ impl DocStore {
         let Some(c) = c else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
+        let mut out = Self::list_fts(c, by_name, by_id);
         for ix in &c.meta.search_indexes {
             if by_name.is_some_and(|n| n != ix.name) || by_id.is_some_and(|i| i != ix.id) {
                 continue;
@@ -1489,12 +1489,22 @@ impl DocStore {
         specs: &[Document],
     ) -> Result<Vec<Document>, MongoError> {
         let mut wanted: Vec<(String, Document)> = Vec::new();
+        let mut fts: Vec<(String, Document)> = Vec::new();
         for s in specs {
             let t = s.get_str("type").unwrap_or("search");
             if t == "search" {
-                return Err(unsupported(
-                    "search (full-text) indexes aren't supported on collections stored on the SprigDB engine yet; vectorSearch indexes are",
-                ));
+                // Full-text: the node's apply-time full-text index
+                // (super::text).
+                let def = s
+                    .get_document("definition")
+                    .map_err(|_| bad("a search index needs a 'definition'"))?;
+                let n = match s.get("name") {
+                    None => "default".to_owned(),
+                    Some(Bson::String(n)) if !n.is_empty() => n.clone(),
+                    Some(_) => return Err(bad("a search index name must be a nonempty string")),
+                };
+                fts.push((n, def.clone()));
+                continue;
             }
             if t != "vectorSearch" {
                 return Err(bad(format!("unknown search index type '{t}'")));
@@ -1509,6 +1519,26 @@ impl DocStore {
                 Some(_) => return Err(bad("a search index name must be a nonempty string")),
             };
             wanted.push((n, def.clone()));
+        }
+        if !fts.is_empty() {
+            let mut out = self.create_fts_indexes(tenant, name, fts).await?;
+            if !wanted.is_empty() {
+                out.extend(
+                    Box::pin(
+                        self.create_search_indexes(
+                            tenant,
+                            name,
+                            &specs
+                                .iter()
+                                .filter(|s| s.get_str("type").unwrap_or("search") != "search")
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        ),
+                    )
+                    .await?,
+                );
+            }
+            return Ok(out);
         }
         let _g = self.ddl_guard(tenant).await;
         let Some(c) = self.coll(tenant, name)? else {
@@ -1577,6 +1607,12 @@ impl DocStore {
         which: (Option<&str>, Option<&str>),
         def: &Document,
     ) -> Result<(), MongoError> {
+        if self
+            .change_fts_index(tenant, name, which, Some(def))
+            .await?
+        {
+            return Ok(());
+        }
         let parsed = SearchDef::parse(def)?;
         let _g = self.ddl_guard(tenant).await;
         let Some(c) = self.coll(tenant, name)? else {
@@ -1621,6 +1657,9 @@ impl DocStore {
         name: &Name,
         which: (Option<&str>, Option<&str>),
     ) -> Result<(), MongoError> {
+        if self.change_fts_index(tenant, name, which, None).await? {
+            return Ok(());
+        }
         let _g = self.ddl_guard(tenant).await;
         let Some(c) = self.coll(tenant, name)? else {
             return Ok(());

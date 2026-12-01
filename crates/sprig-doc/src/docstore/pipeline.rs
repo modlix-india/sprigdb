@@ -240,14 +240,22 @@ impl DocStore {
             // documents.
             docs = d;
             stages = &stages[1..];
-        } else if let Some((name, arg)) = stages
-            .first()
-            .and_then(|s0| s0.iter().next())
-            .filter(|(k, _)| matches!(k.as_str(), "$vectorSearch" | "$listSearchIndexes"))
+        } else if let Some((name, arg)) =
+            stages
+                .first()
+                .and_then(|s0| s0.iter().next())
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "$vectorSearch" | "$listSearchIndexes" | "$search" | "$searchMeta"
+                    )
+                })
         {
             // Atlas's search stages over the store's own collections.
             let c = self.coll(tenant, &Name::new(db, coll))?;
-            docs = if name == "$vectorSearch" {
+            docs = if name == "$search" || name == "$searchMeta" {
+                self.fts_stage(r.txn(), tenant, c.as_deref(), arg, name == "$searchMeta")?
+            } else if name == "$vectorSearch" {
                 let in_txn = matches!(r, Reader::Txn(_));
                 self.vector_search(r.txn(), tenant, c.as_deref(), arg, in_txn)?
             } else {
@@ -273,61 +281,82 @@ impl DocStore {
                     return Err(unsupported(name));
                 }
             }
-            // Leading `$match`es, then a `$sort` and a `$limit`.
-            let mut conds = Vec::new();
-            while let Some(m) = stages
+            // A first `$match` with `$text`: its documents from the
+            // collection's text index, each with its `textScore`.
+            let first_text = stages
                 .first()
                 .filter(|s| s.len() == 1)
                 .and_then(|s| s.get_document("$match").ok())
-            {
-                if crate::text::split_text(m)?.is_some() {
-                    return Err(unsupported("$text"));
-                }
-                if !m.is_empty() {
-                    conds.push(Bson::Document(m.clone()));
-                }
+                .map(crate::text::split_text)
+                .transpose()?
+                .flatten();
+            if let Some((text, rest)) = first_text {
+                let c = self.coll(tenant, &Name::new(db, coll))?;
+                docs = match c {
+                    None => Vec::new(),
+                    Some(c) => self.text_docs(r.txn(), tenant, &c, &text, &rest)?,
+                };
                 stages = &stages[1..];
-            }
-            let f = if conds.is_empty() {
-                Document::new()
             } else {
-                doc! {"$and": conds}
-            };
-            let pred = filter::parse(&f)?;
-            let c = self.coll(tenant, &Name::new(db, coll))?;
-            let sort = stages
-                .first()
-                .and_then(|s| s.get_document("$sort").ok())
-                .map(agg::parse_sort)
-                .transpose()?;
-            docs = match c {
-                None => Vec::new(),
-                Some(c) => {
-                    // The command's `hint`, for its own collection's read
-                    // only (taken once).
-                    let hint = HINT.try_with(|h| h.borrow_mut().take()).ok().flatten();
-                    let want = Want {
-                        sort: sort.clone().unwrap_or_default(),
-                        hint: hint.as_ref(),
-                        ..Want::default()
-                    };
-                    let plan = read::plan(&c, &pred, &want)?;
-                    read::note_use(&c, &plan);
-                    let mut limit = 0usize;
-                    if sort.is_some() && plan.sorted {
-                        stages = &stages[1..];
-                        if let Some(n) = stages
-                            .first()
-                            .and_then(|s| s.get("$limit"))
-                            .and_then(filter::as_i64)
-                            .filter(|n| *n > 0)
-                        {
-                            limit = usize::try_from(n).unwrap_or(usize::MAX);
-                        }
+                // Leading `$match`es, then a `$sort` and a `$limit`.
+                let mut conds = Vec::new();
+                while let Some(m) = stages
+                    .first()
+                    .filter(|s| s.len() == 1)
+                    .and_then(|s| s.get_document("$match").ok())
+                {
+                    if crate::text::split_text(m)?.is_some() {
+                        return Err(MongoError::new(
+                            code::BAD_VALUE,
+                            "$match with $text is only allowed as the first pipeline stage",
+                        ));
                     }
-                    self.read_with(r.txn(), &c, &pred, &plan, limit, self.stage_bytes)?
+                    if !m.is_empty() {
+                        conds.push(Bson::Document(m.clone()));
+                    }
+                    stages = &stages[1..];
                 }
-            };
+                let f = if conds.is_empty() {
+                    Document::new()
+                } else {
+                    doc! {"$and": conds}
+                };
+                let pred = filter::parse(&f)?;
+                let c = self.coll(tenant, &Name::new(db, coll))?;
+                let sort = stages
+                    .first()
+                    .and_then(|s| s.get_document("$sort").ok())
+                    .map(agg::parse_sort)
+                    .transpose()?;
+                docs = match c {
+                    None => Vec::new(),
+                    Some(c) => {
+                        // The command's `hint`, for its own collection's read
+                        // only (taken once).
+                        let hint = HINT.try_with(|h| h.borrow_mut().take()).ok().flatten();
+                        let want = Want {
+                            sort: sort.clone().unwrap_or_default(),
+                            hint: hint.as_ref(),
+                            ..Want::default()
+                        };
+                        let plan = read::plan(&c, &pred, &want)?;
+                        read::note_use(&c, &plan);
+                        let mut limit = 0usize;
+                        if sort.is_some() && plan.sorted {
+                            stages = &stages[1..];
+                            if let Some(n) = stages
+                                .first()
+                                .and_then(|s| s.get("$limit"))
+                                .and_then(filter::as_i64)
+                                .filter(|n| *n > 0)
+                            {
+                                limit = usize::try_from(n).unwrap_or(usize::MAX);
+                            }
+                        }
+                        self.read_with(r.txn(), &c, &pred, &plan, limit, self.stage_bytes)?
+                    }
+                };
+            }
         }
         let mut tail = None;
         for s in stages {
@@ -733,6 +762,21 @@ impl DocStore {
         hint: Option<&Bson>,
         txn: Option<&mut DocTxn>,
     ) -> Result<u64, MongoError> {
+        if let Some((text, rest)) = crate::text::split_text(f)? {
+            let found = match txn {
+                Some(t) => self.text_docs(t, c.space.tenant, c, &text, &rest)?,
+                None => {
+                    let mut t = self.begin(false);
+                    let r = self.text_docs(&mut t, c.space.tenant, c, &text, &rest);
+                    t.finish_read().await?;
+                    r?
+                }
+            };
+            let n = u64::try_from(found.len()).unwrap_or(u64::MAX);
+            return Ok(n
+                .saturating_sub(skip)
+                .min(if limit == 0 { u64::MAX } else { limit }));
+        }
         let pred = filter::parse(f)?;
         let want = Want {
             hint,

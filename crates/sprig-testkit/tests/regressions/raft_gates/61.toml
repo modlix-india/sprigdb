@@ -1,0 +1,80 @@
+suite = "raft_gates"
+seed = 61
+failure = "SE1104 (crafted, not a failure): the seed's plan plus an echo of every message 8 s late; snapshots from before a removal reach n1 of g2 after it was added back (removed at 194) and are refused"
+
+[[plan.faults]]
+at_ms = 500
+kind = "echo"
+from = ["n1", "n2", "n3", "n4", "n5"]
+to = ["n1", "n2", "n3", "n4", "n5"]
+delay_ms = 8000
+min_bytes = 0
+for_ms = 28000
+
+[[plan.faults]]
+at_ms = 1361
+kind = "kill"
+node = "n3"
+
+[[plan.faults]]
+at_ms = 6500
+kind = "link"
+a = "n1"
+b = "n2"
+latency_ms = 162
+jitter_ms = 87
+loss = 0.0
+for_ms = 5623
+
+[[plan.faults]]
+at_ms = 11061
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 12771
+kind = "one_way"
+from = ["n2"]
+to = ["n1", "n3", "n4", "n5"]
+for_ms = 2742
+
+[[plan.faults]]
+at_ms = 16369
+kind = "partition"
+a = ["n5"]
+b = ["n1", "n2", "n3", "n4"]
+for_ms = 3720
+
+[[plan.faults]]
+at_ms = 19951
+kind = "skew"
+node = "n2"
+offset_ms = 0
+rate_ppm = -3865
+for_ms = 4858
+
+[[plan.faults]]
+at_ms = 24469
+kind = "kill"
+node = "n5"
+
+[[plan.faults]]
+at_ms = 25759
+kind = "partition"
+a = ["n4"]
+b = ["n1", "n2", "n3", "n5"]
+for_ms = 1925
+
+[[plan.faults]]
+at_ms = 28479
+kind = "partition"
+a = ["n4", "n3", "n1"]
+b = ["n2", "n5"]
+for_ms = 5660
+
+[[plan.faults]]
+at_ms = 28532
+kind = "one_way"
+from = ["n4"]
+to = ["n1", "n2", "n3", "n5"]
+for_ms = 3209

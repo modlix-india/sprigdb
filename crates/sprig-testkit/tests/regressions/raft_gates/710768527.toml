@@ -1,0 +1,16 @@
+suite = "raft_gates"
+seed = 710768527
+failure = "SE1095/SE1100: group 3's replicas did not converge: n5 at Some(288), leader n3 at Some(288) (a follower's in-memory log kept a replaced tail)"
+
+[[plan.faults]]
+at_ms = 670
+kind = "pause"
+node = "n3"
+for_ms = 957
+
+[[plan.faults]]
+at_ms = 3035
+kind = "one_way"
+from = ["n1", "n2", "n4", "n5"]
+to = ["n3"]
+for_ms = 5164

@@ -5,8 +5,8 @@ sprigdb_version: "0.0.1"
 # Where the packages come from: a local file pushed to the host, or a
 # repository the host already has.
 sprigdb_package_dir: "{{ playbook_dir }}/../../target/packages"
-sprigdb_dc: "{{ group_names | select('match', '^[a-z][a-z0-9-]*_(gateway|controller|worker|db|etcd)$') | map('regex_replace', '_(gateway|controller|worker|db|etcd)$', '') | first }}"
-# Roles this host runs, from its inventory groups (fra1_gateway, fra1_db, ...).
+sprigdb_dc: "{{ group_names | select('match', '^[a-z][a-z0-9-]*_(gateway|controller|worker|etcd)$') | map('regex_replace', '_(gateway|controller|worker|etcd)$', '') | first }}"
+# Roles this host runs, from its inventory groups (fra1_gateway, fra1_etcd, ...).
 sprigdb_roles: "{{ group_names | map('regex_replace', '^.*_', '') | list }}"
 sprigdb_deployment_id: ""
 sprigdb_dc_seeds: []

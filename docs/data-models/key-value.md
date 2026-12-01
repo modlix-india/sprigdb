@@ -19,9 +19,22 @@ On SprigDB's storage engine, each Redis database (`SELECT n`) is stored by the e
 - **Expiry** is lazy, as in Redis: a key whose time has passed reads as absent at once, and the next write of it removes it. A sweeper deletes the keys nobody touches, to give their space back.
 - **Transactions and scripts.** `MULTI`/`EXEC` and Lua scripts commit once, whatever keys they touch: a tenant's Redis databases are all in its own unit.
 - **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. A write to one fails with 39729. They need `SELECT` on the table's name or on the database.
-- **Not on the storage engine yet:** search indexes on Redis databases (`FT.*`), and sharding.
+- **Search** (`FT.CREATE`, `FT.SEARCH` with full-text terms, `KNN`, tags and numbers) works on database 0; see [Search](search.md#query-from-redis). `FT.AGGREGATE` isn't on the storage engine yet.
+- **Not on the storage engine yet:** sharding.
 
-The rest of this page describes namespaces as MariaDB tables, the layout of SprigDB's earlier MariaDB-based design, and the REST and gRPC key-value API, which hasn't been verified on the storage engine yet. Where a section says MariaDB, it applies to that layout.
+## API namespaces on the storage engine
+
+On a database stored on the engine, each namespace you use through the REST and gRPC key-value API is an engine object of its own, with the same layout as a Redis database.
+
+- **One transaction per call.** `Get`, `Put`, `Delete`, `Scan` and `Exec` each run as one engine transaction on the namespace.
+- **Versions** (`version`, `if_version`, and `Delete`'s `if_version`) are opaque 63-bit numbers. Every write renews a key's version, a Redis command through `Exec` that changes the key included.
+- **Moving in.** A namespace made by the API before this change is copied in the first time a gateway uses it: every live key, element, expiry and version is kept, and then its old tables are dropped. While a large namespace is being copied, other calls get 39131, which is safe to retry.
+- **`Exec`** runs on database 0 of the namespace only (`SELECT` of another database is out of range) and `FT.*` commands are refused.
+- **Rights:** `Get` and `Scan` need `SELECT`, `Put` needs `INSERT` and `Delete` needs `DELETE`, on the namespace's name or its database (1142 otherwise); the first write, which makes the namespace, needs `CREATE`. `Exec` checks each command as port 6379 does. gRPC calls are sent to the node that leads the tenant's data, as REST calls are.
+- **From SQL**, a namespace reads as five read-only tables under its own name, in the namespace's database: `carts` (`k`, `type`, `v`, `expires_at`) and `carts__hash`, `carts__list`, `carts__set` and `carts__zset`, at the statement's snapshot. A write to one fails with 39729. A table, view, collection or stream of the same name comes first, so a later `CREATE TABLE carts` hides the namespace from SQL.
+- **Not on the storage engine yet:** key locations and `GeoSearch` (39960), and row-level security per key.
+
+The rest of this page describes namespaces as MariaDB tables, the layout of SprigDB's earlier MariaDB-based design. Where a section says MariaDB, it applies to that layout.
 
 ## Namespaces and Redis databases
 

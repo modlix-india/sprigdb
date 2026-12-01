@@ -113,6 +113,18 @@ impl Faults for SimFaults {
         Ok(id)
     }
 
+    async fn echo(
+        &self,
+        from: &[Node],
+        to: &[Node],
+        delay: Duration,
+        min_bytes: usize,
+    ) -> Result<FaultId> {
+        let id = self.net.echo(from, to, delay, min_bytes);
+        self.hold(id, Held::Net);
+        Ok(id)
+    }
+
     async fn kill(&self, n: &Node) -> Result<()> {
         self.net.crash(n);
         let delay = self
@@ -216,6 +228,23 @@ pub enum FaultKind {
         jitter_ms: u64,
         /// Loss probability.
         loss: f64,
+        /// How long.
+        for_ms: u64,
+    },
+    /// Deliver every message of at least `min_bytes` from `from` to `to`
+    /// sent during `for_ms` a second time, `delay_ms` after it was sent: a
+    /// late duplicate, such as an old snapshot arriving after newer
+    /// messages. Not drawn by random plans; crafted ones use it.
+    Echo {
+        /// The senders.
+        from: Vec<Node>,
+        /// The receivers.
+        to: Vec<Node>,
+        /// How much later the copy arrives.
+        delay_ms: u64,
+        /// The smallest message copied, in bytes.
+        #[serde(default)]
+        min_bytes: usize,
         /// How long.
         for_ms: u64,
     },
@@ -362,6 +391,16 @@ impl FaultPlan {
                             loss: *loss,
                         },
                     )
+                    .await
+                    .map(|id| Some((id, *for_ms))),
+                FaultKind::Echo {
+                    from,
+                    to,
+                    delay_ms,
+                    min_bytes,
+                    for_ms,
+                } => faults
+                    .echo(from, to, Duration::from_millis(*delay_ms), *min_bytes)
                     .await
                     .map(|id| Some((id, *for_ms))),
                 FaultKind::Kill { node } => faults.kill(node).await.map(|()| None),

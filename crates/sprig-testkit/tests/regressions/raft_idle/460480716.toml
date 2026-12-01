@@ -1,0 +1,31 @@
+suite = "raft_idle"
+seed = 460480716
+failure = "SE1095/SE1100: group 6's replicas did not converge: n2 at Some(31), leader n3 at Some(31) (n2 applied its old 15@t7 in place of 14@t7)"
+
+[[plan.faults]]
+at_ms = 2336
+kind = "partition"
+a = ["n2"]
+b = ["n1", "n3", "n4", "n5"]
+for_ms = 3556
+
+[[plan.faults]]
+at_ms = 7983
+kind = "partition"
+a = ["n3"]
+b = ["n1", "n2", "n4", "n5"]
+for_ms = 406
+
+[[plan.faults]]
+at_ms = 15659
+kind = "one_way"
+from = ["n1", "n3", "n4", "n5"]
+to = ["n2"]
+for_ms = 1832
+
+[[plan.faults]]
+at_ms = 16414
+kind = "one_way"
+from = ["n2"]
+to = ["n1", "n3", "n4", "n5"]
+for_ms = 2984

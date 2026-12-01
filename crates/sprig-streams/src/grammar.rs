@@ -374,6 +374,76 @@ pub fn insert_values(sql: &[u8], lex_opts: &LexOptions) -> Option<Vec<Vec<Option
     }
 }
 
+/// The values of `INSERT ... VALUES (...), ...` by row: each one's byte
+/// range in `sql` and whether it is a literal ([`insert_values`] reads
+/// those). The host evaluates the others and writes them in as literals
+/// before planning the publish (LLD 45 step 6, SE1024). `None` when the
+/// statement has no plain `VALUES` rows.
+#[must_use]
+pub fn insert_value_spans(
+    sql: &[u8],
+    lex_opts: &LexOptions,
+) -> Option<Vec<Vec<(std::ops::Range<usize>, bool)>>> {
+    let c = Cur::new(sql, *lex_opts)?;
+    let mut depth = 0usize;
+    let mut at = None;
+    for (i, t) in c.toks.iter().enumerate() {
+        if t.kind == TokenKind::Punct {
+            match c.text(t) {
+                b"(" => depth += 1,
+                b")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        } else if depth == 0 && (c.is_word(Some(t), "VALUES") || c.is_word(Some(t), "VALUE")) {
+            at = Some(i + 1);
+            break;
+        }
+    }
+    let toks = &c.toks[at?..];
+    let mut rows = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let open = toks.get(i)?;
+        if open.kind != TokenKind::Punct || c.text(open) != b"(" {
+            return None;
+        }
+        let start = i + 1;
+        let mut depth = 1usize;
+        i += 1;
+        while depth > 0 {
+            let t = toks.get(i)?;
+            if t.kind == TokenKind::Punct {
+                match c.text(t) {
+                    b"(" => depth += 1,
+                    b")" => depth -= 1,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        let inner = &toks[start..i - 1];
+        let mut row = Vec::new();
+        if !inner.is_empty() {
+            for v in measure::split_commas(c.src, inner) {
+                let (Some(first), Some(last)) = (v.first(), v.last()) else {
+                    return None;
+                };
+                let literal = measure::literal_value(c.src, v, c.nbe).is_some();
+                row.push((first.range().start..last.range().end, literal));
+            }
+        }
+        rows.push(row);
+        match toks.get(i) {
+            None => return Some(rows),
+            Some(t) if t.kind == TokenKind::Punct && c.text(t) == b"," => i += 1,
+            Some(t) if t.kind == TokenKind::Punct && c.text(t) == b";" && i + 1 == toks.len() => {
+                return Some(rows);
+            }
+            Some(_) => return None,
+        }
+    }
+}
+
 /// Classifies one statement.
 ///
 /// # Errors
@@ -985,5 +1055,29 @@ mod tests {
         assert!(maybe_stream(b"CREATE STREAM x", false));
         assert!(!maybe_stream(b"SELECT 1", false));
         assert!(maybe_stream(b"SELECT 1", true));
+    }
+
+    #[test]
+    fn value_spans_mark_the_values_that_arent_literals() {
+        let sql = "INSERT INTO s.e FOR TENANT t1 (key, value) VALUES \
+                   (1, JSON_OBJECT('a', 1, 'b', CONCAT('x', 'y'))), ('k', 'v'), (NULL, NOW())";
+        let spans = insert_value_spans(sql.as_bytes(), &LexOptions::mariadb()).unwrap();
+        let got: Vec<Vec<(&str, bool)>> = spans
+            .iter()
+            .map(|r| r.iter().map(|(x, l)| (&sql[x.clone()], *l)).collect())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                vec![
+                    ("1", true),
+                    ("JSON_OBJECT('a', 1, 'b', CONCAT('x', 'y'))", false)
+                ],
+                vec![("'k'", true), ("'v'", true)],
+                vec![("NULL", true), ("NOW()", false)],
+            ]
+        );
+        assert!(insert_values(sql.as_bytes(), &LexOptions::mariadb()).is_none());
+        assert!(insert_value_spans(b"INSERT INTO s SELECT 1", &LexOptions::mariadb()).is_none());
     }
 }

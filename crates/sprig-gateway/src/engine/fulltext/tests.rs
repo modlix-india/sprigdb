@@ -21,11 +21,6 @@ use crate::engine::table;
 
 const TENANT: u64 = 61_306_000_777;
 
-/// Taken by the tests that build indexes while others search: run beside
-/// each other, `builds_follows_and_recovers` fails now and then (a race of
-/// its own, seen before SE1020's test existed, 1 run in 6 on the build VM).
-static BUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -264,7 +259,6 @@ async fn a_page_of_the_best_rows_is_the_start_of_the_whole_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)] // one scenario: build, follow, restart, drop
 async fn builds_follows_and_recovers() {
-    let _one = BUILDS.lock().await;
     let dir = TempDir::new();
     let def = def();
     assert_eq!(def.fulltext.len(), 1);
@@ -301,6 +295,15 @@ async fn builds_follows_and_recovers() {
             .sync_table(TENANT, &def, &sp)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(ixs.len(), 1);
+        // The build done first, as a FULLTEXT key's DDL waits for it
+        // (`after_ddl`): a build reads the rows as it finds them, so one
+        // that read them after the writes below held their last versions
+        // only, without the tombstones of the old ones that the history
+        // has (lead-small, SE1019: 1 run in 6 alone, 4 to 7 in 10 beside
+        // another build).
+        let h = Arc::clone(&ixs[0].handle);
+        tokio::task::block_in_place(|| h.wait_built(Duration::from_secs(60)))
+            .unwrap_or_else(|e| panic!("{e}"));
         // Rows after: the log brings them.
         let more = [
             (4, "1001 MySQL Tricks", "1. Never run mysqld as root"),
@@ -545,7 +548,6 @@ async fn a_new_row_generation_moves_the_index() {
     // A tenant of its own: the other tests in this module run at the same
     // time on `TENANT`'s indexes.
     const T9: u64 = 61_306_000_790;
-    let _one = BUILDS.lock().await;
     let dir = TempDir::new();
     let def = def();
     let eng = open(&dir.0);

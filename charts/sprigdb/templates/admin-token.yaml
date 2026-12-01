@@ -1,6 +1,6 @@
 {{- /* The Admin API's bearer token. The controller listens on 0.0.0.0:7480,
      and refuses a non-loopback admin_addr without admin_token_file (found
-     on kind); the operator and the settings Job present it. Generated once,
+     on kind); the settings Job and sprigctl present it. Generated once,
      kept across upgrades. */}}
 {{- $old := lookup "v1" "Secret" .Release.Namespace "sprigdb-admin-token" }}
 apiVersion: v1

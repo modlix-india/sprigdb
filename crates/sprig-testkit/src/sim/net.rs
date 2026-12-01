@@ -75,6 +75,9 @@ struct NetState {
     partitions: BTreeMap<FaultId, (BTreeSet<Node>, BTreeSet<Node>)>,
     /// One-way cuts: messages from the first set to the second are lost.
     oneway: BTreeMap<FaultId, (BTreeSet<Node>, BTreeSet<Node>)>,
+    /// Late copies: a message of at least `.3` bytes from the first set to
+    /// the second is delivered again `.2` after it was sent.
+    echoes: BTreeMap<FaultId, (BTreeSet<Node>, BTreeSet<Node>, Duration, usize)>,
     states: BTreeMap<Node, NodeState>,
     incarnations: BTreeMap<Node, u64>,
     mailboxes: BTreeMap<Node, mpsc::Sender<Envelope>>,
@@ -244,13 +247,39 @@ impl SimNet {
         id
     }
 
-    /// Removes a partition or degradation; `false` if there was none.
+    /// Delivers every message of at least `min_bytes` from `from` to `to`
+    /// a second time, `delay` after it was sent (a late duplicate: a copy
+    /// still on its way after newer messages, such as an old snapshot).
+    /// Copies of messages sent before the heal still arrive.
+    #[allow(clippy::must_use_candidate)] // a permanent fault needs no id
+    pub fn echo(&self, from: &[Node], to: &[Node], delay: Duration, min_bytes: usize) -> FaultId {
+        let mut s = self.lock();
+        let id = s.fault_id();
+        s.echoes.insert(
+            id,
+            (
+                from.iter().cloned().collect(),
+                to.iter().cloned().collect(),
+                delay,
+                min_bytes,
+            ),
+        );
+        drop(s);
+        self.trace.record(format!(
+            "net {id} echo {from:?} -> {to:?} after {delay:?} (>= {min_bytes} bytes)"
+        ));
+        self.bump();
+        id
+    }
+
+    /// Removes a partition, degradation or echo; `false` if there was none.
     #[allow(clippy::must_use_candidate)] // healing twice is fine to ignore
     pub fn heal(&self, id: FaultId) -> bool {
         let mut s = self.lock();
         let found = s.partitions.remove(&id).is_some()
             || s.degraded.remove(&id).is_some()
-            || s.oneway.remove(&id).is_some();
+            || s.oneway.remove(&id).is_some()
+            || s.echoes.remove(&id).is_some();
         drop(s);
         if found {
             self.trace.record(format!("net {id} healed"));
@@ -265,6 +294,7 @@ impl SimNet {
         s.partitions.clear();
         s.degraded.clear();
         s.oneway.clear();
+        s.echoes.clear();
         for st in s.states.values_mut() {
             if *st == NodeState::Paused {
                 *st = NodeState::Running;
@@ -397,27 +427,44 @@ impl SimNet {
     /// Sends `payload` from `from` to `to`'s mailbox in the background; a
     /// lost message vanishes silently, as on a real network.
     pub fn send(&self, from: &Node, to: &Node, payload: Vec<u8>) {
+        let echo = self
+            .lock()
+            .echoes
+            .values()
+            .filter(|(f, t, _, min)| f.contains(from) && t.contains(to) && payload.len() >= *min)
+            .map(|(_, _, delay, _)| *delay)
+            .max();
+        if let Some(delay) = echo {
+            let net = self.clone();
+            let (from, to, payload) = (from.clone(), to.clone(), payload.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                net.carry(from, to, payload, "echo ").await;
+            });
+        }
         let net = self.clone();
         let (from, to) = (from.clone(), to.clone());
-        tokio::spawn(async move {
-            match net.transit(&from, &to).await {
-                Ok(()) => {
-                    let tx = net.lock().mailboxes.get(&to).cloned();
-                    let delivered = tx.is_some_and(|tx| {
-                        tx.try_send(Envelope {
-                            from: from.clone(),
-                            payload,
-                        })
-                        .is_ok()
-                    });
-                    net.trace.record(format!(
-                        "msg {from}->{to} {}",
-                        if delivered { "delivered" } else { "no mailbox" }
-                    ));
-                }
-                Err(e) => net.trace.record(format!("msg {from}->{to} {e}")),
+        tokio::spawn(async move { net.carry(from, to, payload, "").await });
+    }
+
+    async fn carry(&self, from: Node, to: Node, payload: Vec<u8>, what: &str) {
+        match self.transit(&from, &to).await {
+            Ok(()) => {
+                let tx = self.lock().mailboxes.get(&to).cloned();
+                let delivered = tx.is_some_and(|tx| {
+                    tx.try_send(Envelope {
+                        from: from.clone(),
+                        payload,
+                    })
+                    .is_ok()
+                });
+                self.trace.record(format!(
+                    "msg {from}->{to} {what}{}",
+                    if delivered { "delivered" } else { "no mailbox" }
+                ));
             }
-        });
+            Err(e) => self.trace.record(format!("msg {from}->{to} {what}{e}")),
+        }
     }
 }
 
@@ -510,6 +557,35 @@ mod tests {
         assert_eq!(n.transit(&a, &b).await, Err(NetError::Unreachable));
         n.restart(&b);
         assert_eq!(n.incarnation(&b), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn echoes_deliver_large_messages_again_later() {
+        let n = net();
+        let (a, b) = (Node::from("a"), Node::from("b"));
+        let mut eb = n.endpoint(&b);
+        let ea = n.endpoint(&a);
+        let id = n.echo(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&b),
+            Duration::from_secs(5),
+            4,
+        );
+        let t0 = tokio::time::Instant::now();
+        ea.send(&b, b"old snapshot".to_vec());
+        ea.send(&b, b"hb".to_vec());
+        assert_eq!(eb.recv().await.unwrap().payload, b"old snapshot".to_vec());
+        assert_eq!(eb.recv().await.unwrap().payload, b"hb".to_vec());
+        assert!(n.heal(id));
+        ea.send(&b, b"new snapshot".to_vec());
+        assert_eq!(eb.recv().await.unwrap().payload, b"new snapshot".to_vec());
+        // The copy sent before the heal still comes, late; the small one
+        // and the one after the heal don't.
+        let late = eb.recv().await.unwrap();
+        assert_eq!(late.payload, b"old snapshot".to_vec());
+        assert!(t0.elapsed() >= Duration::from_secs(5));
+        let more = tokio::time::timeout(Duration::from_secs(10), eb.recv()).await;
+        assert!(more.is_err(), "{more:?}");
     }
 
     #[tokio::test(start_paused = true)]

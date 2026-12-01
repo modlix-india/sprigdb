@@ -126,7 +126,6 @@ The command fails with `ER_SPRIG_FAILOVER_REFUSED` (39505) when the old home sti
 | Cause | Evidence | Fix |
 |---|---|---|
 | A network partition between the controller and the writer's node | Probe failures from the controller only; the node's own MariaDB log shows nothing | Fix the network path. Raise `failover.cluster_detect_seconds` if short blips are normal there |
-| The writer node fenced itself | `sprig_agent_fenced` was 1 for the cluster; `sprig_agent_writer_lease_remaining_seconds` reached 0 | The agent couldn't renew its lease: check the agent's connectivity to the controllers and etcd, and whether the host was paused |
 | A long pause of the host | A VM freeze or a stopped process outlived the lease | Find the cause of the pause; leases can't outlast it safely |
 | A gateway's runtime stalled | `sprig_gateway_runtime_stalls_total` rose; the gateway fenced itself after `failover.watchdog_ms` (1,000 ms) | Check the gateway's CPU and memory; this fences one gateway, not the tenant |
 | Someone promoted a replica outside SprigDB | `sprig_controller_observed_writer_changes_total` rose | SprigDB followed the change after `failover.observe_settle_ms`. Make changes through SprigDB |
@@ -217,8 +216,6 @@ A node is never rebuilt just because it is far behind; one with nothing diverged
    `--no-extract` rebuilds without a verified extract; the node's old data directory is kept.
 
 Rebuilds stream at up to `recovery.rebuild_max_mb_per_second` (200), with at most `recovery.max_rebuilds_per_cluster` (1) at a time. A recovered cluster receives shards from the balancer again only after it has been healthy for `recovery.stability_minutes` (60).
-
-On Kubernetes, the operator repairs replicas itself; `sprig_operator_replica_repairs_total` by `result` shows repairs and rebuilds.
 
 ## Related
 

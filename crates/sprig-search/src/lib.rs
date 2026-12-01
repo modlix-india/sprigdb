@@ -12,6 +12,8 @@
 //! - [`build`], Tantivy queries from the AST;
 //! - [`search`], an index's partitions, global BM25, merges and facets;
 //! - [`highlight`], highlights from fetched text;
+//! - [`eval`], a search query over an index of `InnoDB`'s kind (the
+//!   storage engine's apply-time full-text indexes): candidates, checks;
 //! - [`ftindex`], the files of one apply-time full-text index (a `FULLTEXT`
 //!   key of an engine table on one unit);
 //! - [`innodb`], SQL `MATCH ... AGAINST` as `InnoDB` serves it (word rules,
@@ -39,6 +41,7 @@ pub mod build;
 pub mod copy;
 pub mod ddl;
 pub mod def;
+pub mod eval;
 pub mod ft;
 pub mod ft_agg;
 pub mod ft_query;

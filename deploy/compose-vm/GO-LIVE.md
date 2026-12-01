@@ -5,7 +5,7 @@ What to have ready before the first install on real VMs, in the order you need i
 ## 1. VMs
 
 - [ ] **Three VMs** for the data center (one is enough to try it, with no high availability): Ubuntu 24.04 or Debian 12, Docker Engine 27+ with the compose plugin, `openssl`, `jq`, `rsync`.
-- [ ] **Size** (each of the three): 4 vCPU, 16 GB, for MariaDB 8 GB (5 GB buffer pool), gateway 3 GB, controller 1 GB, worker 1 GB, etcd 512 MB, agent 256 MB. Set the limits in `.env`.
+- [ ] **Size** (each of the three): 4 vCPU, 16 GB, for MariaDB 8 GB (5 GB buffer pool), gateway 3 GB, controller 1 GB, worker 1 GB, etcd 512 MB. Set the limits in `.env`.
 - [ ] **Disks:** a data disk for Docker's volumes (MariaDB's datadir and binlogs: 7 days of binlog at your write rate, plus a full copy for a replica rebuild), and room in `backups/` for `SPRIG_BACKUP_KEEP` encrypted backups.
 - [ ] **Clocks:** NTP (chrony or systemd-timesyncd) on every VM. Leases tolerate drift up to `failover.clock_drift_margin_ms`, not minutes.
 - [ ] **A load balancer:** the cloud's TCP load balancer, or a fourth small VM (1 vCPU, 1 GB) for `compose.lb.yaml` (Envoy). Two of those behind a floating address (keepalived) if the balancer must not be a single point of failure.
@@ -13,7 +13,7 @@ What to have ready before the first install on real VMs, in the order you need i
 ## 2. Network
 
 - [ ] **One private network** for the three VMs, with fixed private addresses (for example 10.0.0.11 to .13).
-- [ ] **Open between the VMs only:** etcd 2379 and 2380, MariaDB 3306 (the backend), the controller's 7480 (Admin) and 7481 (internal), the gateway's peer port 7403, telemetry 9180 to 9183 (for the balancer's health checks and Prometheus).
+- [ ] **Open between the VMs only:** etcd 2379 and 2380, MariaDB 3306 (the backend), the controller's 7480 (Admin) and 7481 (internal), the gateway's peer port 7403, telemetry 9180 to 9182 (for the balancer's health checks and Prometheus).
 - [ ] **Open to clients** (through the load balancer): the client ports you use from 3306, 3307, 8443, 27017, 6379, 7687, 9092 and 5671. Kafka clients also need each VM's Kafka port directly (Kafka connects to every broker it is told about).
 - [ ] **Not open anywhere:** Prometheus 9090 and Envoy's admin 9901 (loopback; reach them over SSH).
 - [ ] **Firewall rule test:** from a machine outside the private network, the internal ports must not answer.
@@ -47,7 +47,7 @@ What to have ready before the first install on real VMs, in the order you need i
 
 ## 7. Monitoring
 
-- [ ] **Prometheus:** the bundle's (`docker compose --profile monitoring up -d prometheus` on one VM, `SPRIG_PROMETHEUS_CONFIG=prometheus.ha.yml`, `./sprig-vm.sh monitoring-config`), or yours scraping every VM's telemetry ports 9180 to 9183.
+- [ ] **Prometheus:** the bundle's (`docker compose --profile monitoring up -d prometheus` on one VM, `SPRIG_PROMETHEUS_CONFIG=prometheus.ha.yml`, `./sprig-vm.sh monitoring-config`), or yours scraping every VM's telemetry ports 9180 to 9182.
 - [ ] **Alertmanager** and where alerts go (email, Slack, a pager): the bundle loads the rules but sends nothing.
 - [ ] **Grafana** with `deploy/dashboards/*.json`.
 - [ ] **Logs:** keep Docker's rotated container logs, or ship them (journald, Loki, a SIEM). Audit lines carry `"audit":true`.
