@@ -1,8 +1,12 @@
 //! The catalog reconciler.
 //!
 //! Every `catalog.reconcile_interval_seconds` the home DC leader compares
-//! each tenant's catalog with `information_schema` on its cluster and
-//! repairs what diverged, recording each action as a decision:
+//! each tenant's catalog with its physical side and repairs what diverged,
+//! recording each action as a decision. Every tenant is the engine's
+//! ([`EngineOnlyExecutor`]: no MariaDB schema or object exists, so the
+//! schema and object findings find nothing); the executors over a
+//! tenant's MariaDB cluster and the table-group members read from a
+//! MariaDB catalog went in P3 slice 6:
 //!
 //! | Finding (`finding` label) | Action |
 //! |---|---|
@@ -52,18 +56,16 @@ use std::time::{Duration, SystemTime};
 use sprig_catalog::cache::{Loaded, TenantCatalog};
 use sprig_catalog::ddl::{
     DdlBackend, DdlEngine, DdlExecutor, DdlIntent, DdlTx, IntentOp, LOWER_CASE_TABLE_NAMES,
-    MariaExecutor, ORPHAN_RETENTION_DAYS, OwnerCheck, RECONCILE_INTERVAL_SECONDS, Resolution,
-    RoutedExecutor, STUCK_STATE_MINUTES, TOMBSTONE_RETENTION_HOURS, drop_schema, is_gateway_owner,
-    object_key, shard_schemas,
+    ORPHAN_RETENTION_DAYS, OwnerCheck, RECONCILE_INTERVAL_SECONDS, Resolution, STUCK_STATE_MINUTES,
+    TOMBSTONE_RETENTION_HOURS, drop_schema, is_gateway_owner, object_key, shard_schemas,
 };
 use sprig_catalog::store::{DbState, ObjectKind, ObjectState, PurgeReport, Snapshot};
+use sprig_common::Result;
 use sprig_common::ids::{ClusterId, DbId, DcId, GroupId, ObjectId, TenantId};
 use sprig_common::names::{SchemaName, is_internal_object};
 use sprig_common::time::Clock;
-use sprig_common::{Result, SprigError};
 use sprig_settings::{LiveSettings, MemSettings, Registry, SettingCtx, TenantScope, Value};
 
-use crate::catalogs::ShardMapLocator;
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler};
 use crate::tree::{Directory, StoredEntry, TenantState};
 
@@ -92,62 +94,6 @@ pub trait ExecutorSource: Send + Sync + 'static {
         _shards: &[(SchemaName, Option<ClusterId>)],
     ) -> Result<Arc<dyn DdlExecutor>> {
         self.executor(tenant).await
-    }
-}
-
-/// [`ExecutorSource`] through the catalog's shard map and the cluster
-/// pools (`sprig_ctl`).
-#[derive(Debug, Clone)]
-pub struct PoolExecutors {
-    locator: ShardMapLocator,
-}
-
-impl PoolExecutors {
-    /// Executors on the clusters `locator` finds.
-    #[must_use]
-    pub fn new(locator: ShardMapLocator) -> Self {
-        Self { locator }
-    }
-}
-
-#[async_trait::async_trait]
-impl ExecutorSource for PoolExecutors {
-    async fn executor(&self, tenant: TenantId) -> Result<Arc<dyn DdlExecutor>> {
-        let cluster = self.locator.cluster_of(tenant).await?.ok_or_else(|| {
-            SprigError::new(
-                sprig_common::SprigCode::TenantNotReady,
-                format!("tenant {tenant} has no catalog in this data center"),
-            )
-        })?;
-        if cluster.as_str() == crate::tenants::ENGINE_ONLY_CLUSTER {
-            return Ok(Arc::new(EngineOnlyExecutor));
-        }
-        let pool = self.locator.pools().writer(&cluster).await?;
-        Ok(Arc::new(MariaExecutor::new(pool)))
-    }
-
-    async fn shard_executor(
-        &self,
-        tenant: TenantId,
-        shards: &[(SchemaName, Option<ClusterId>)],
-    ) -> Result<Arc<dyn DdlExecutor>> {
-        let cluster = self.locator.cluster_of(tenant).await?.ok_or_else(|| {
-            SprigError::new(
-                sprig_common::SprigCode::TenantNotReady,
-                format!("tenant {tenant} has no catalog in this data center"),
-            )
-        })?;
-        if cluster.as_str() == crate::tenants::ENGINE_ONLY_CLUSTER {
-            return Ok(Arc::new(EngineOnlyExecutor));
-        }
-        let pools = self.locator.pools();
-        let mut routed = RoutedExecutor::new(MariaExecutor::new(pools.writer(&cluster).await?));
-        for (schema, c) in shards {
-            let c = c.clone().unwrap_or_else(|| cluster.clone());
-            let pool = pools.writer(&c).await?;
-            routed = routed.route(*schema, c, MariaExecutor::new(pool));
-        }
-        Ok(Arc::new(routed))
     }
 }
 
@@ -431,71 +377,6 @@ pub trait GroupMaps: Send + Sync {
     async fn grouped(&self, tenant: TenantId) -> Result<Option<BTreeSet<ObjectId>>> {
         let _ = tenant;
         Ok(None)
-    }
-}
-
-/// [`GroupMaps`] from the DC tier's shard maps, and the members from the
-/// tenant's catalog (`group_members` of groups that aren't a database's
-/// default group and aren't retired).
-pub struct CatalogGroupMaps {
-    maps: sprig_shard::ShardMapStore,
-    locator: Arc<dyn sprig_catalog::CatalogLocator>,
-}
-
-impl CatalogGroupMaps {
-    /// Maps in `maps`, catalogs through `locator`.
-    #[must_use]
-    pub fn new(
-        maps: sprig_shard::ShardMapStore,
-        locator: Arc<dyn sprig_catalog::CatalogLocator>,
-    ) -> Self {
-        Self { maps, locator }
-    }
-}
-
-#[async_trait::async_trait]
-impl GroupMaps for CatalogGroupMaps {
-    async fn groups(&self, tenant: TenantId) -> Result<BTreeSet<GroupId>> {
-        self.maps.groups(tenant).await
-    }
-
-    async fn grouped(&self, tenant: TenantId) -> Result<Option<BTreeSet<ObjectId>>> {
-        use mysql_async::prelude::Queryable;
-        use sprig_catalog::pool_wait::Bounded as _;
-        let ep = self.locator.writer(tenant).await?;
-        // A catalog of engine records only has no table groups (they were
-        // MariaDB shard schemas).
-        if sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-            return Ok(Some(BTreeSet::new()));
-        }
-        let cat = sprig_common::names::quote(ep.store.schema());
-        let mut c = ep.pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(
-                sprig_common::SprigCode::CatalogUnavailable,
-                "catalog unreachable",
-            )
-            .with_source(e)
-        })?;
-        let ids: Vec<u64> = match c
-            .query(format!(
-                "SELECT m.object_id FROM {cat}.group_members m \
-                 JOIN {cat}.table_groups g ON g.group_id = m.group_id \
-                 WHERE g.kind <> 'default' AND g.state <> 'retired'"
-            ))
-            .await
-        {
-            Ok(v) => v,
-            // A tenant that never had a table group.
-            Err(mysql_async::Error::Server(e)) if e.code == 1146 => Vec::new(),
-            Err(e) => {
-                return Err(SprigError::new(
-                    sprig_common::SprigCode::CatalogUnavailable,
-                    "catalog unreachable",
-                )
-                .with_source(e));
-            }
-        };
-        Ok(Some(ids.into_iter().map(ObjectId).collect()))
     }
 }
 
@@ -1405,7 +1286,5 @@ where
     }
 }
 
-#[cfg(test)]
-mod live_tests;
 #[cfg(test)]
 mod tests;

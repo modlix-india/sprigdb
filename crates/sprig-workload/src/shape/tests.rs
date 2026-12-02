@@ -154,3 +154,33 @@ fn json_paths_keep_their_function_and_condition() {
         }
     );
 }
+
+/// A statement naming one table thousands of times gets its shape in about
+/// linear time, with the same aliases (`orders`, `orders#2`, ...): the
+/// alias search was cubic (SE1205).
+#[test]
+fn many_references_to_one_table_are_linear() {
+    let lex = LexOptions::mysql84();
+    let ctx = ExtractCtx {
+        lex,
+        current_db: Some("shop"),
+        lower_case_table_names: false,
+    };
+    let sql = format!(
+        "SELECT id FROM orders{}",
+        " UNION SELECT id FROM orders o".repeat(1980)
+    );
+    let norm = normalize(sql.as_bytes(), &lex, Some("shop"), false);
+    let t = std::time::Instant::now();
+    let s = extract(sql.as_bytes(), &norm, &ctx, &TestResolver);
+    assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+    assert_eq!(s.tables.len(), 1981);
+    assert_eq!(s.tables[0].alias, "orders");
+    assert_eq!(s.tables[1].alias, "o");
+    assert_eq!(s.tables[2].alias, "o#2");
+    assert_eq!(s.tables[1980].alias, "o#1980");
+    // Short statements keep their names whichever path made them.
+    let s = shape_of("SELECT 1 FROM orders o JOIN orders o2 ON o.id = o2.id JOIN orders ON 1");
+    let names: Vec<&str> = s.tables.iter().map(|t| t.alias.as_str()).collect();
+    assert_eq!(names, ["o", "o2", "orders"]);
+}

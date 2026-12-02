@@ -22,7 +22,6 @@ pub mod sinks;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::time::SystemClock;
 use sprig_common::{Result, Role, RoleContext, SprigError};
 use sprig_meta::MetaStore;
@@ -57,7 +56,6 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
             .global
             .ok_or_else(|| SprigError::internal("workers connect the global tier"))?,
     );
-    let registry = ClusterRegistry::new(Arc::clone(&global), dc.clone())?;
     // Live settings: the mirrors of the global, dc and
     // cluster scopes, read by every job when it uses a key.
     let Some(live) = settings::WorkerSettings::start(
@@ -90,13 +88,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         )
     };
     // Jobs' settings from their tenant's own catalog rows too.
-    let tenant_scopes = sprig_controller::tenant_scopes::TenantScopes::new(
-        Arc::clone(&global),
-        dc.clone(),
-        Arc::new(
-            sprig_controller::catalogs::RegistryPools::new(registry).budget("tenant_settings", 2),
-        ),
-    )?;
+    let tenant_scopes =
+        sprig_controller::tenant_scopes::TenantScopes::new(Arc::clone(&global), dc.clone())?;
     let live = live.with_tenant_scopes(Arc::clone(&tenant_scopes));
     let worker = cfg
         .node

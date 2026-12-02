@@ -16,6 +16,7 @@ use sprig_catalog::ddl::{
 };
 use sprig_catalog::store::{SettingRow, SettingScope};
 use sprig_catalog::{VersionKind, Versioner};
+use sprig_common::SprigError;
 use sprig_common::ids::{GroupId, ShardId};
 use sprig_common::time::SystemClock;
 use sprig_meta::{MemStore, MetaStore, Tier};

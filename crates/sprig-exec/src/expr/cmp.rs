@@ -905,6 +905,11 @@ pub(crate) fn compare(op: BinOp, a: Node, b: Node, env: Env<'_>) -> Result<Node>
 /// pair with the left side chooses; string pairs share one collation
 /// merged over all string operands. `rounds` and `bits` are the
 /// comparators' flags (see [`Comparator`]).
+///
+/// A hex literal is a string in a pair whose other side is a string,
+/// whatever the other items are: both servers answer `k IN (X'31', 7)`
+/// and `k IN (X'31', NULL)` on a `VARBINARY` `k` with the row whose key
+/// is `'1'`, and `CASE k WHEN X'31' ...` the same way (SE1208).
 pub(crate) fn pairwise(
     a: &Node,
     items: &[&Node],
@@ -913,7 +918,7 @@ pub(crate) fn pairwise(
     bits: bool,
     env: Env<'_>,
 ) -> Result<Vec<Comparator>> {
-    let all_str = a.ty.kind == Kind::Str && items.iter().all(|n| n.ty.kind == Kind::Str);
+    let pair_str = |n: &Node| a.ty.kind == Kind::Str && n.ty.kind == Kind::Str;
     // (A NULL left side takes part as a string.)
     let coll = if matches!(a.ty.kind, Kind::Str | Kind::Null)
         && items.iter().any(|n| n.ty.kind == Kind::Str)
@@ -936,8 +941,8 @@ pub(crate) fn pairwise(
                 };
             }
             let s = pair(
-                effective_side(&a.ty, all_str),
-                effective_side(&n.ty, all_str),
+                effective_side(&a.ty, pair_str(n)),
+                effective_side(&n.ty, pair_str(n)),
                 env.maria(),
             );
             Comparator {

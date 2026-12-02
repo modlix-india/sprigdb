@@ -1,0 +1,505 @@
+# == SE1208: a list (IN, a simple CASE) compares item by item: a hex literal beside a string is a string in its own pair, whatever the other items are
+Q (`bn` IN (0x31, 7))
+M V 0	0	0	0	0	1	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	1	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 0	0	0	0	0	1	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	1	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` IN (0x31, NULL))
+M V NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL
+M T LONG 1 0 - 63
+Y V NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL
+Y T LONGLONG 1 0 - 63
+Q (`bn` IN (0x0001, 12))
+M V 0	0	0	0	0	0	1	0	1	0	0	0	NULL	0	0	0	0	1	0	1	0	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 0	0	0	0	0	0	1	0	1	0	0	0	NULL	0	0	0	0	1	0	1	0	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` IN (0x31, 0x0001, 12.0))
+M V 0	0	0	0	0	1	1	0	1	0	0	0	NULL	0	0	0	0	1	0	1	1	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DOUBLE value: ''
+M W W 1292 Truncated incorrect DOUBLE value: 'a'
+M W W 1292 Truncated incorrect DOUBLE value: 'A'
+M W W 1292 Truncated incorrect DOUBLE value: 'abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+M W W 1292 Truncated incorrect DOUBLE value: '12abc'
+M W W 1292 Truncated incorrect DOUBLE value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+M W W 1292 Truncated incorrect DOUBLE value: '~'
+M W W 1292 Truncated incorrect DOUBLE value: 'z'
+M W W 1292 Truncated incorrect DOUBLE value: ''
+M W W 1292 Truncated incorrect DOUBLE value: 'z'
+M W W 1292 Truncated incorrect DOUBLE value: '~'
+M W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+M W W 1292 Truncated incorrect DOUBLE value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DOUBLE value: '12abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+M W W 1292 Truncated incorrect DOUBLE value: 'abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y V 0	0	0	0	0	1	1	0	1	0	0	0	NULL	0	0	0	0	1	0	1	1	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` NOT IN (0x31, 7))
+M V 1	1	1	1	1	0	1	1	1	1	1	1	NULL	1	1	1	1	1	1	1	0	1	1	1
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 1	1	1	1	1	0	1	1	1	1	1	1	NULL	1	1	1	1	1	1	1	0	1	1	1
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (0x31 IN ('1', 7))
+M V 1
+M T LONG 1 0 N 63
+Y V 1
+Y T LONGLONG 1 0 N 63
+Q (0x31 IN ('x', 49))
+M V 1
+M T LONG 1 0 N 63
+Y V 1
+Y T LONGLONG 1 0 N 63
+Q (0x31 IN (49, NULL))
+M V 1
+M T LONG 1 0 - 63
+Y V 1
+Y T LONGLONG 1 0 - 63
+Q (0x31 IN (1, NULL))
+M V NULL
+M T LONG 1 0 - 63
+Y V NULL
+Y T LONGLONG 1 0 - 63
+Q (CASE `bn` WHEN 0x31 THEN 'a' WHEN 12 THEN 'b' ELSE 'c' END)
+M V c	c	c	c	c	a	b	c	c	c	c	c	c	c	c	c	c	c	c	b	a	c	c	c
+M T VAR_STRING 4 39 - 224
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V c	c	c	c	c	a	b	c	c	c	c	c	c	c	c	c	c	c	c	b	a	c	c	c
+Y T VAR_STRING 4 31 N 255
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (CASE 0x31 WHEN '1' THEN 'a' WHEN 7 THEN 'b' ELSE 'c' END)
+M V a
+M T VAR_STRING 4 39 N 224
+Y V a
+Y T VAR_STRING 4 31 N 255
+Q (CASE 0x31 WHEN 'x' THEN 'a' WHEN 49 THEN 'b' ELSE 'c' END)
+M V b
+M T VAR_STRING 4 39 N 224
+Y V b
+Y T VAR_STRING 4 31 N 255
+# == SE1208: a byte string column beside a number is its text's number; BETWEEN takes one type for all three
+Q (`bn` = (0x31 + 0))
+M V 0	0	0	0	0	0	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	0	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 0	0	0	0	0	0	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	0	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` = 12)
+M V 0	0	0	0	0	0	1	0	0	0	0	0	NULL	0	0	0	0	0	0	1	0	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 0	0	0	0	0	0	1	0	0	0	0	0	NULL	0	0	0	0	0	0	1	0	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` IN (12, NULL))
+M V NULL	NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL	NULL
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V NULL	NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	1	NULL	NULL	NULL	NULL
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` BETWEEN 0x31 AND 7)
+M V 0	0	0	0	0	0	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	0	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 0	0	0	0	0	0	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	0	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` BETWEEN 1 AND 12)
+M V 0	0	0	0	0	1	1	0	0	0	0	0	NULL	0	0	0	0	0	0	1	1	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'a'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: ''
+M W W 1292 Truncated incorrect DECIMAL value: 'z'
+M W W 1292 Truncated incorrect DECIMAL value: '~'
+M W W 1292 Truncated incorrect DECIMAL value: 'ab%'
+M W W 1292 Truncated incorrect DECIMAL value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DECIMAL value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DECIMAL value: '12abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'ABC '
+M W W 1292 Truncated incorrect DECIMAL value: 'abc'
+M W W 1292 Truncated incorrect DECIMAL value: 'A'
+Y V 0	0	0	0	0	1	1	0	0	0	0	0	NULL	0	0	0	0	0	0	1	1	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`bn` = (_binary'1' + 0))
+M V 0	0	0	0	0	1	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	1	0	0	0
+M T LONG 1 0 - 63
+M W W 1292 Truncated incorrect DOUBLE value: ''
+M W W 1292 Truncated incorrect DOUBLE value: 'a'
+M W W 1292 Truncated incorrect DOUBLE value: 'A'
+M W W 1292 Truncated incorrect DOUBLE value: 'abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+M W W 1292 Truncated incorrect DOUBLE value: '12abc'
+M W W 1292 Truncated incorrect DOUBLE value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DOUBLE value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+M W W 1292 Truncated incorrect DOUBLE value: '~'
+M W W 1292 Truncated incorrect DOUBLE value: 'z'
+M W W 1292 Truncated incorrect DOUBLE value: ''
+M W W 1292 Truncated incorrect DOUBLE value: 'z'
+M W W 1292 Truncated incorrect DOUBLE value: '~'
+M W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+M W W 1292 Truncated incorrect DOUBLE value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DOUBLE value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DOUBLE value: '12abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+M W W 1292 Truncated incorrect DOUBLE value: 'abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y V 0	0	0	0	0	1	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	1	0	0	0
+Y T LONGLONG 1 0 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (`i4` = 0x31)
+M V 0	0	0	0	0	0	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	0	0	0	0
+M T LONG 1 0 - 63
+Y V 0	0	0	0	0	0	0	0	0	0	0	0	NULL	0	0	0	0	0	0	0	0	0	0	0
+Y T LONGLONG 1 0 - 63
+Q (`i4` IN (0x01, NULL))
+M V NULL	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+M T LONG 1 0 - 63
+Y V NULL	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+Y T LONGLONG 1 0 - 63

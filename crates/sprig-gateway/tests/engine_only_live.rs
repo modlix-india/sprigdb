@@ -4052,23 +4052,250 @@ async fn hex_literals_are_points_on_binary_keys() {
             assert!(rows <= 10, "{port}: {q}: {rows} rows");
         }
         // A number context (a list with a NULL or a number, arithmetic, a
-        // number column): the planner makes no key range of it, as before.
-        // The rows are printed, not asserted: here the gateway's own short
-        // path (engine/plan.rs) and sprig-exec answer differently, a
-        // difference older than SE1206 and reported with it.
-        for q in [
-            "SELECT n FROM t WHERE k IN (X'31', NULL)",
-            "SELECT n FROM t WHERE k IN (X'31', 7)",
-            "SELECT n FROM t WHERE k = X'31' + 0",
-            "SELECT n FROM t WHERE n = X'31'",
+        // number column): the rows each server gives (SE1208, which also
+        // has the reasons; `hex_and_byte_strings_beside_numbers` has more).
+        let my = port == "SPRIG_LIVE_GW1_MYSQL";
+        for (q, want) in [
+            ("SELECT n FROM t WHERE k IN (X'31', NULL)", vec!["49"]),
+            ("SELECT n FROM t WHERE k IN (X'31', 7)", vec!["49"]),
+            (
+                "SELECT n FROM t WHERE k = X'31' + 0",
+                vec![if my { "50" } else { "49" }],
+            ),
+            (
+                "SELECT n FROM t WHERE n = X'31'",
+                if my { vec!["49"] } else { vec![] },
+            ),
         ] {
-            let (ty, key, _) = access_of(&mut c, q).await;
-            println!("{port}: {q}: {:?} via {ty} {key}", column0(&mut c, q).await);
-            assert!(
-                key != "PRIMARY" || ty == "index" || ty == "ALL",
-                "{port}: {q}: {ty} {key}"
-            );
+            assert_eq!(column0(&mut c, q).await, want, "{port}: {q}");
+            let q = format!("{q} ORDER BY n");
+            assert_eq!(column0(&mut c, &q).await, want, "{port}: {q}");
         }
+        drop(c.disconnect().await);
+    }
+    let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
+}
+
+/// SE1208 (p1-hexnum): a hex literal or a byte string column beside a
+/// number gives the rows each server gives (mysql:8.4.11 on the MySQL
+/// port, mariadb:11.8.9 on the MariaDB port, asked with the same table).
+/// A list compares item by item; a `VARBINARY`, `BINARY` or `BLOB`
+/// column's number is its text's ('49' is 49, 0x0031 is 0); MariaDB reads
+/// `X'..'` as text ('1' is 1) where MySQL, and both for `0x..`, read the
+/// bytes (0x31 is 49). The gateway's own short path used to read the
+/// column's bytes as a number too, and sprig-exec made a list with a
+/// `NULL` or a number item a number comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn hex_and_byte_strings_beside_numbers() {
+    const DB: &str = "nonly_hexnum";
+    let mut setup = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = setup
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut setup, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut setup,
+        &format!(
+            "CREATE TABLE {DB}.t (k VARBINARY(16) PRIMARY KEY, b BINARY(2), n INT, \
+             UNIQUE KEY uq_b (b), KEY k_n (n))"
+        ),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("CREATE TABLE {DB}.tb (k BINARY(2) PRIMARY KEY, n INT)"),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("CREATE TABLE {DB}.tl (id INT PRIMARY KEY AUTO_INCREMENT, k BLOB, n INT)"),
+    )
+    .await;
+    // Keys 0x0001 to 0x00C8 (n 1001 to 1200), '1' (n 49) and '49' (n 50).
+    let mut rows: Vec<(String, String)> = (1..=200u32)
+        .map(|i| (format!("X'{i:04X}'"), (1000 + i).to_string()))
+        .collect();
+    rows.push(("'1'".into(), "49".into()));
+    rows.push(("'49'".into(), "50".into()));
+    let t: Vec<String> = rows
+        .iter()
+        .map(|(k, n)| {
+            let b = match n.as_str() {
+                "49" => "'1x'".to_owned(),
+                "50" => "NULL".to_owned(),
+                _ => k.clone(),
+            };
+            format!("({k}, {b}, {n})")
+        })
+        .collect();
+    must(
+        &mut setup,
+        &format!("INSERT INTO {DB}.t VALUES {}", t.join(", ")),
+    )
+    .await;
+    let tb: Vec<String> = rows.iter().map(|(k, n)| format!("({k}, {n})")).collect();
+    must(
+        &mut setup,
+        &format!("INSERT INTO {DB}.tb VALUES {}", tb.join(", ")),
+    )
+    .await;
+    let tl: Vec<String> = rows.iter().map(|(k, n)| format!("({k}, {n})")).collect();
+    must(
+        &mut setup,
+        &format!("INSERT INTO {DB}.tl (k, n) VALUES {}", tl.join(", ")),
+    )
+    .await;
+    let below_1010: Vec<String> = std::iter::once("50".to_owned())
+        .chain((1001..=1009).map(|n: u32| n.to_string()))
+        .collect();
+    let below_1010: Vec<&str> = below_1010.iter().map(String::as_str).collect();
+    for port in BOTH_PORTS {
+        let my = port == "SPRIG_LIVE_GW1_MYSQL";
+        // (statement, MySQL's rows, MariaDB's rows)
+        let cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+            (
+                "SELECT n FROM t WHERE k IN (X'31', NULL)",
+                vec!["49"],
+                vec!["49"],
+            ),
+            (
+                "SELECT n FROM t WHERE k IN (X'31', 7)",
+                vec!["49"],
+                vec!["49"],
+            ),
+            (
+                "SELECT n FROM t WHERE k = X'31' + 0",
+                vec!["50"],
+                vec!["49"],
+            ),
+            ("SELECT n FROM t WHERE k = X'31'", vec!["49"], vec!["49"]),
+            ("SELECT n FROM t WHERE k IN (X'31')", vec!["49"], vec!["49"]),
+            (
+                "SELECT n FROM t WHERE k IN (X'31', X'32')",
+                vec!["49"],
+                vec!["49"],
+            ),
+            ("SELECT n FROM t WHERE k > X'31'", vec!["50"], vec!["50"]),
+            ("SELECT n FROM t WHERE k = 0x31", vec!["49"], vec!["49"]),
+            (
+                "SELECT n FROM tb WHERE k = X'31' + 0",
+                vec!["50"],
+                vec!["49"],
+            ),
+            (
+                "SELECT n FROM tl WHERE k = X'31' + 0",
+                vec!["50"],
+                vec!["49"],
+            ),
+            (
+                "SELECT n FROM t WHERE k BETWEEN X'31' AND 7",
+                vec![],
+                vec!["49"],
+            ),
+            ("SELECT n FROM t WHERE n = X'31'", vec!["49"], vec![]),
+            ("SELECT n FROM t WHERE n = 0x31", vec!["49"], vec!["49"]),
+            ("SELECT n FROM t WHERE k = 49", vec!["50"], vec!["50"]),
+            (
+                "SELECT n FROM t WHERE k IN (49, NULL)",
+                vec!["50"],
+                vec!["50"],
+            ),
+            ("SELECT n FROM t WHERE k = 49e0", vec!["50"], vec!["50"]),
+            ("SELECT n FROM t WHERE k = 1.0", vec!["49"], vec!["49"]),
+            (
+                "SELECT n FROM t WHERE k IN (X'0007', 49)",
+                vec!["50", "1007"],
+                vec!["50", "1007"],
+            ),
+            ("SELECT n FROM t WHERE k BETWEEN 0x31 AND 7", vec![], vec![]),
+            ("SELECT n FROM t WHERE k = 0x31 + 0", vec!["50"], vec!["50"]),
+            (
+                "SELECT n FROM t WHERE k = b'110001' + 0",
+                vec!["50"],
+                vec!["50"],
+            ),
+            (
+                "SELECT n FROM t WHERE k = _binary '1' + 0",
+                vec!["49"],
+                vec!["49"],
+            ),
+            (
+                "SELECT n FROM t WHERE k <=> X'31' + 0",
+                vec!["50"],
+                vec!["49"],
+            ),
+            ("SELECT n FROM t WHERE k = X'3439' + 0", vec![], vec!["50"]),
+            (
+                "SELECT n FROM t WHERE n IN (X'31', NULL)",
+                vec!["49"],
+                vec![],
+            ),
+            ("SELECT n FROM t WHERE n IN (X'31', 7)", vec!["49"], vec![]),
+            ("SELECT n FROM t WHERE n = X'31' + 0", vec!["49"], vec![]),
+            (
+                "SELECT n FROM t WHERE n BETWEEN X'31' AND X'32'",
+                vec!["49", "50"],
+                vec![],
+            ),
+            (
+                "SELECT n FROM t WHERE n BETWEEN X'31' AND 0x32",
+                vec!["49", "50"],
+                vec!["49", "50"],
+            ),
+            (
+                "SELECT n FROM t WHERE k NOT IN (X'31', 7) AND n < 1010",
+                below_1010.clone(),
+                below_1010.clone(),
+            ),
+            (
+                "SELECT n FROM t WHERE b IN (X'3178', 7)",
+                vec!["49"],
+                vec!["49"],
+            ),
+            ("SELECT n FROM t WHERE b = X'31' + 0", vec![], vec!["49"]),
+            (
+                "SELECT n FROM t WHERE (CASE k WHEN X'31' THEN 1 WHEN 7 THEN 2 END) IS NOT NULL",
+                vec!["49"],
+                vec!["49"],
+            ),
+        ];
+        let mut c = connect(port).await;
+        must(&mut c, &format!("USE {DB}")).await;
+        for (q, mysql, maria) in cases {
+            let want = if my { mysql } else { maria };
+            // As written (the gateway's own one-table path where it takes
+            // the shape), and with an ORDER BY that only the planner runs.
+            let mut got = column0(&mut c, q).await;
+            got.sort_by_key(|n| n.parse::<i64>().unwrap_or(i64::MAX));
+            assert_eq!(got, want, "{port}: {q}");
+            let q = format!("{q} ORDER BY n");
+            assert_eq!(column0(&mut c, &q).await, want, "{port}: {q}");
+        }
+        for (q, mysql, maria) in [
+            ("SELECT X'31' + 0", "49", "1"),
+            ("SELECT 0x31 + 0", "49", "49"),
+            ("SELECT X'0007' + 0", "7", "0"),
+        ] {
+            let want = if my { mysql } else { maria };
+            assert_eq!(one(&mut c, q).await, want, "{port}: {q}");
+        }
+        // A `?` bound to a number: the key as its text's number.
+        let got: Vec<i64> = c
+            .exec("SELECT n FROM t WHERE k = ?", (49i64,))
+            .await
+            .unwrap_or_else(|e| panic!("{port}: k = ?: {e}"));
+        assert_eq!(got, [50], "{port}: k = ? (49)");
+        let got: Vec<i64> = c
+            .exec("SELECT n FROM t WHERE k IN (X'31', ?)", (7i64,))
+            .await
+            .unwrap_or_else(|e| panic!("{port}: k IN (X'31', ?): {e}"));
+        assert_eq!(got, [49], "{port}: k IN (X'31', ?) (7)");
+        let got: Vec<i64> = c
+            .exec("SELECT n FROM t WHERE k = ?", ("49",))
+            .await
+            .unwrap_or_else(|e| panic!("{port}: k = ?: {e}"));
+        assert_eq!(got, [50], "{port}: k = ? ('49')");
         drop(c.disconnect().await);
     }
     let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;

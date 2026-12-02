@@ -6771,7 +6771,6 @@ dependencies = [
  "sprig-api",
  "sprig-auth",
  "sprig-catalog",
- "sprig-cluster",
  "sprig-common",
  "sprig-controller",
  "sprig-doc",

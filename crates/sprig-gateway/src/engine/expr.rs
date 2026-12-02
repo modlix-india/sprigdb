@@ -18,6 +18,8 @@
 //! |---|---|
 //! | two character strings | the column's collation (bytes without one) |
 //! | a byte string with any string | bytes |
+//! | a hexadecimal or bit literal with a number | numbers: the bytes' big-endian value |
+//! | a byte string column or `_binary` literal with a `?` bound to a number | doubles: the text's number, as for a `VARCHAR` |
 //! | two integers | integers, signed and unsigned together |
 //! | integers and decimals | exact decimals |
 //! | a floating-point number or a string with a number | doubles |
@@ -26,6 +28,11 @@
 //! | a `DATE`, `DATETIME` or `TIMESTAMP` with anything | dates and times: the other side read as one (a `TIMESTAMP` in the session's zone) |
 //! | a `TIME` with anything | times |
 //! | a `YEAR` with a number or a string | years, after the two-digit rule (`24` is 2024) |
+//!
+//! A byte string column, a `_binary` literal or an `X'..'` literal
+//! (MariaDB reads it as text, MySQL as `0x..`) compared with a constant
+//! number, or in arithmetic, and any byte string in a `BETWEEN` with a
+//! number, are the planner's (SE1208).
 //!
 //! A statement's text is UTF-8. Compared with a `latin1`, `ascii` or
 //! `utf8mb3` column it is first put into the column's character set; a
@@ -87,6 +94,58 @@ pub(crate) struct CmpCx {
     pub text_right: bool,
     /// The decimals of a `FLOAT(M,D)` column.
     pub float_decimals: Option<u8>,
+    /// How the left side's byte string reads beside a number.
+    pub bytes_left: BytesAs,
+    /// How the right side's (or each list item's) byte string reads
+    /// beside a number.
+    pub bytes_right: BytesAs,
+}
+
+/// How an operand whose value is a byte string reads beside a number
+/// (SE1208). A hexadecimal or bit literal's bytes are a big-endian number
+/// there; a byte string column's value, or a `_binary` literal, is text
+/// whose number is the text's (`'49'` is 49, as for a `VARCHAR`). The
+/// compiler sends the shapes where this matters for a constant to the
+/// planner; what is left is a column or literal against a `?` bound to a
+/// number, settled per execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BytesAs {
+    /// A hexadecimal (`0x..`) or bit literal: the bytes' number.
+    #[default]
+    Number,
+    /// A byte string column, or `_binary '..'`: the text's number.
+    Text,
+    /// `X'..'`: text on MariaDB, the bytes' number on MySQL.
+    QuotedHex,
+}
+
+impl BytesAs {
+    /// Whether the side reads as text under `env`'s persona.
+    fn text(self, env: &Env) -> bool {
+        match self {
+            Self::Number => false,
+            Self::Text => true,
+            Self::QuotedHex => !env.mysql,
+        }
+    }
+}
+
+/// `d` as a comparison reads it beside `other`: a byte string that `how`
+/// says is text, beside a number, compares as a string does (its text's
+/// number), not by its bytes' value.
+fn bytes_side<'d>(d: &'d Datum, how: BytesAs, other: &Datum, env: &Env) -> Cow<'d, Datum> {
+    let number = || {
+        matches!(
+            other,
+            Datum::Int(_) | Datum::UInt(_) | Datum::Decimal(_) | Datum::Double(_) | Datum::Float(_)
+        )
+    };
+    match d {
+        Datum::Bytes(b) if how != BytesAs::Number && number() && how.text(env) => {
+            Cow::Owned(Datum::Str(b.clone()))
+        }
+        d => Cow::Borrowed(d),
+    }
 }
 
 /// What a statement's expressions are evaluated with.
@@ -438,6 +497,8 @@ impl Compiler<'_> {
                         mb3: c.mb3,
                         text_left: !is_col(left),
                         text_right: list || right.iter().any(|x| !is_col(x)),
+                        bytes_left: BytesAs::Number,
+                        bytes_right: BytesAs::Number,
                     });
                 }
             }
@@ -455,6 +516,118 @@ impl Compiler<'_> {
             }
         }
         Ok(CmpCx::default())
+    }
+
+    /// How `c`, compiled from `e`, reads beside a number when its value is
+    /// a byte string; `None` when it is no byte string.
+    fn bytes_as(&self, e: &Expr, c: &CExpr) -> Option<BytesAs> {
+        let mut e = e;
+        while let Expr::Nested(x)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: x,
+        } = e
+        {
+            e = x;
+        }
+        match (e, c) {
+            (Expr::Value(v), CExpr::Lit(Datum::Bytes(_))) => {
+                Some(if sprig_plan::dialect::hex_quoted(v) {
+                    BytesAs::QuotedHex
+                } else {
+                    BytesAs::Number
+                })
+            }
+            // `_binary '..'`, `_binary X'..'`.
+            (_, CExpr::Lit(Datum::Bytes(_))) => Some(BytesAs::Text),
+            (_, CExpr::Col(i)) => matches!(
+                self.def.columns[*i].ty,
+                ColType::Binary { .. } | ColType::VarBinary { .. } | ColType::Blob { .. }
+            )
+            .then_some(BytesAs::Text),
+            _ => None,
+        }
+    }
+
+    /// Whether `c` is never a string: a number or another non-string
+    /// constant or column, or what an operator computes. A `?` may be
+    /// either until it is bound.
+    fn never_string(&self, c: &CExpr) -> bool {
+        match c {
+            CExpr::Lit(d) => !matches!(d, Datum::Str(_) | Datum::Bytes(_) | Datum::Null),
+            CExpr::Col(i) => !matches!(
+                self.def.columns[*i].ty,
+                ColType::Char { .. }
+                    | ColType::VarChar { .. }
+                    | ColType::Text { .. }
+                    | ColType::Binary { .. }
+                    | ColType::VarBinary { .. }
+                    | ColType::Blob { .. }
+            ),
+            CExpr::Param(_) | CExpr::Exec(_) => false,
+            _ => true,
+        }
+    }
+
+    /// How a comparison's sides read their byte strings beside a number
+    /// (SE1208), for [`CmpCx::bytes_left`] and [`CmpCx::bytes_right`]:
+    /// `left` against each of `right` (a list's items, pair by pair, as
+    /// both servers compare them), or against all of them together when
+    /// `together` (`BETWEEN`, whose three operands share one type).
+    ///
+    /// # Errors
+    /// `ER_SPRIG_NOT_ON_ENGINE` where a byte string meets a value that is
+    /// never a string and the answer is not the bytes' number on both
+    /// servers: a column's or a `_binary` literal's text, MariaDB's
+    /// `X'..'`; under `BETWEEN` any byte string beside such a value; and a
+    /// list whose items read their byte strings in different ways. The
+    /// planner has those.
+    fn bytes_cx(
+        &self,
+        left: (&Expr, &CExpr),
+        right: &[(&Expr, &CExpr)],
+        together: bool,
+    ) -> Result<(BytesAs, BytesAs)> {
+        let refuse = || not_on_engine("a byte string compared with a number");
+        let kl = self.bytes_as(left.0, left.1);
+        let kinds: Vec<Option<BytesAs>> = right.iter().map(|(e, c)| self.bytes_as(e, c)).collect();
+        let text = |k: Option<BytesAs>| matches!(k, Some(BytesAs::Text | BytesAs::QuotedHex));
+        if together {
+            let any_bytes = kl.is_some() || kinds.iter().any(Option::is_some);
+            let any_number =
+                self.never_string(left.1) || right.iter().any(|(_, c)| self.never_string(c));
+            if any_bytes && any_number {
+                return Err(refuse());
+            }
+        } else {
+            for ((_, c), k) in right.iter().zip(&kinds) {
+                if (text(kl) && self.never_string(c)) || (text(*k) && self.never_string(left.1)) {
+                    return Err(refuse());
+                }
+            }
+        }
+        let mut kr: Option<BytesAs> = None;
+        for k in kinds.into_iter().flatten() {
+            match kr {
+                // Items that differ matter only beside a left side that
+                // may be a number.
+                Some(x) if x != k && kl.is_none() => return Err(refuse()),
+                Some(_) => {}
+                None => kr = Some(k),
+            }
+        }
+        Ok((kl.unwrap_or_default(), kr.unwrap_or_default()))
+    }
+
+    /// Refuses arithmetic on a byte string whose number isn't its bytes'
+    /// on both servers (a column, `_binary '..'`, `X'..'`): the planner's.
+    fn bytes_arith(&self, e: &Expr, c: &CExpr) -> Result<()> {
+        match self.bytes_as(e, c) {
+            Some(BytesAs::Text | BytesAs::QuotedHex) => Err(not_on_engine(
+                "arithmetic on a byte string column or X'..' literal",
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Compiles `e`.
@@ -534,7 +707,10 @@ impl Compiler<'_> {
                     }
                     CExpr::Lit(Datum::Decimal(d)) => CExpr::Lit(Datum::Decimal(decimal_neg(&d))),
                     CExpr::Lit(Datum::Double(d)) => CExpr::Lit(Datum::Double(-d)),
-                    x => CExpr::Neg(Box::new(no_now(x)?)),
+                    x => {
+                        self.bytes_arith(expr, &x)?;
+                        CExpr::Neg(Box::new(no_now(x)?))
+                    }
                 },
                 UnaryOperator::Plus => self.compile(expr)?,
                 _ => return Err(not_on_engine("an operator")),
@@ -573,6 +749,7 @@ impl Compiler<'_> {
                 } else {
                     (no_now(a)?, no_now(b)?)
                 };
+                let fbt = self.fbt_of(&a).is_some() || self.fbt_of(&b).is_some();
                 // A UUID or address column compares in its own order: a
                 // constant is taken as the type's stored bytes.
                 let (a, b) = match (self.fbt_of(&a), self.fbt_of(&b)) {
@@ -598,9 +775,20 @@ impl Compiler<'_> {
                     }
                 };
                 let cmp = |c: Cmp, s: &Self| -> Result<CExpr> {
-                    let cx = s.cmp_cx(&a, &[&b], false)?;
+                    let mut cx = s.cmp_cx(&a, &[&b], false)?;
+                    if !fbt {
+                        (cx.bytes_left, cx.bytes_right) =
+                            s.bytes_cx((&**left, &a), &[(&**right, &b)], false)?;
+                    }
                     Ok(CExpr::Cmp(c, Box::new(a.clone()), Box::new(b.clone()), cx))
                 };
+                if matches!(
+                    op,
+                    BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply
+                ) {
+                    self.bytes_arith(left, &a)?;
+                    self.bytes_arith(right, &b)?;
+                }
                 match op {
                     BinaryOperator::Eq => cmp(Cmp::Eq, self)?,
                     BinaryOperator::Spaceship => cmp(Cmp::NullSafeEq, self)?,
@@ -633,7 +821,9 @@ impl Compiler<'_> {
                 if self.fbt_of(&a).is_some() || l.iter().any(|x| self.fbt_of(x).is_some()) {
                     return Err(not_on_engine("a UUID, INET4 or INET6 column in IN"));
                 }
-                let cx = self.cmp_cx(&a, &l.iter().collect::<Vec<_>>(), true)?;
+                let mut cx = self.cmp_cx(&a, &l.iter().collect::<Vec<_>>(), true)?;
+                let items: Vec<(&Expr, &CExpr)> = list.iter().zip(&l).collect();
+                (cx.bytes_left, cx.bytes_right) = self.bytes_cx((&**expr, &a), &items, false)?;
                 if let Some(t) = self.col_type(&a) {
                     for x in &l {
                         self.hint(x, t);
@@ -653,7 +843,9 @@ impl Compiler<'_> {
                 if [&a, &lo, &hi].iter().any(|x| self.fbt_of(x).is_some()) {
                     return Err(not_on_engine("a UUID, INET4 or INET6 column in BETWEEN"));
                 }
-                let cx = self.cmp_cx(&a, &[&lo, &hi], true)?;
+                let mut cx = self.cmp_cx(&a, &[&lo, &hi], true)?;
+                (cx.bytes_left, cx.bytes_right) =
+                    self.bytes_cx((&**expr, &a), &[(&**low, &lo), (&**high, &hi)], true)?;
                 if let Some(t) = self.col_type(&a) {
                     self.hint(&lo, t);
                     self.hint(&hi, t);
@@ -1706,10 +1898,15 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
         CExpr::Cmp(op, l, r, cx) => {
             let x = eval(l, row, a)?;
             let y = eval(r, row, a)?;
+            let (x, y) = (
+                bytes_side(&x, cx.bytes_left, &y, &a.env),
+                bytes_side(&y, cx.bytes_right, &x, &a.env),
+            );
+            let (x, y) = (&*x, &*y);
             if *op == Cmp::NullSafeEq {
                 return Ok(Datum::Int(i64::from(match (x.is_null(), y.is_null()) {
                     (true, true) => true,
-                    (false, false) => compare(&x, &y, cx, &a.env, "<=>")? == Some(Ordering::Equal),
+                    (false, false) => compare(x, y, cx, &a.env, "<=>")? == Some(Ordering::Equal),
                     _ => false,
                 })));
             }
@@ -1725,8 +1922,8 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
                 Cmp::Gt => ">",
                 Cmp::Ge => ">=",
             };
-            text_number_warning(&x, &y, side_of(l), side_of(r), cx, a);
-            let Some(o) = compare(&x, &y, cx, &a.env, sym)? else {
+            text_number_warning(x, y, side_of(l), side_of(r), cx, a);
+            let Some(o) = compare(x, y, cx, &a.env, sym)? else {
                 return Ok(Datum::Null);
             };
             let r = match op {
@@ -1785,10 +1982,15 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
                     saw_null = true;
                     continue;
                 }
+                let (x, y) = (
+                    bytes_side(&x, cx.bytes_left, &y, &a.env),
+                    bytes_side(&y, cx.bytes_right, &x, &a.env),
+                );
+                let (x, y) = (&*x, &*y);
                 if std::mem::take(&mut first) {
-                    text_number_warning(&x, &y, side_of(l), side_of(ye), cx, a);
+                    text_number_warning(x, y, side_of(l), side_of(ye), cx, a);
                 }
-                match compare(&x, &y, cx, &a.env, " IN ")? {
+                match compare(x, y, cx, &a.env, " IN ")? {
                     Some(Ordering::Equal) => {
                         found = true;
                         break;
@@ -1818,12 +2020,16 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
             let ge = if l.is_null() {
                 None
             } else {
-                compare(&x, &l, cx, &a.env, "between")?.map(|o| o != Ordering::Less)
+                let xl = bytes_side(&x, cx.bytes_left, &l, &a.env);
+                let l = bytes_side(&l, cx.bytes_right, &x, &a.env);
+                compare(&xl, &l, cx, &a.env, "between")?.map(|o| o != Ordering::Less)
             };
             let le = if h.is_null() {
                 None
             } else {
-                compare(&x, &h, cx, &a.env, "between")?.map(|o| o != Ordering::Greater)
+                let xh = bytes_side(&x, cx.bytes_left, &h, &a.env);
+                let h = bytes_side(&h, cx.bytes_right, &x, &a.env);
+                compare(&xh, &h, cx, &a.env, "between")?.map(|o| o != Ordering::Greater)
             };
             let inside = match (ge, le) {
                 (Some(false), _) | (_, Some(false)) => false,
@@ -2024,6 +2230,106 @@ mod tests {
             CmpCx::default(),
         );
         assert_eq!(eval(&inl, &[], &a).unwrap(), Datum::Null);
+    }
+
+    /// SE1208: a byte string beside a number. What both servers read
+    /// otherwise than the bytes' number is the planner's; a `?` bound to a
+    /// number reads a byte string column as text.
+    #[test]
+    fn byte_strings_beside_numbers() {
+        use sqlparser::parser::Parser;
+        let def = super::super::table::parse(
+            sprig_common::ids::ObjectId(1),
+            1,
+            sprig_common::ids::DbId(1),
+            "CREATE TABLE `t` (\n  `k` varbinary(16) NOT NULL,\n  `n` int(11) DEFAULT NULL,\n  \
+             `v` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`k`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 \
+             COLLATE=utf8mb4_uca1400_ai_ci",
+        )
+        .unwrap();
+        let compile = |sql: &str| {
+            let e = Parser::new(&sprig_plan::dialect::SprigMySql)
+                .try_with_sql(sql)
+                .unwrap()
+                .parse_expr()
+                .unwrap();
+            let mut c = Compiler {
+                def: &def,
+                quals: Vec::new(),
+                params: 0,
+                read: vec![false; def.columns.len()],
+                backslash: true,
+                hints: Vec::new(),
+            };
+            c.compile(&e)
+        };
+        for sql in [
+            "k = 49",
+            "49 = k",
+            "k = X'31' + 0",
+            "k = 0x31 + 0",
+            "k IN (X'31', 7)",
+            "k IN (0x31, 49.0)",
+            "k BETWEEN X'31' AND 7",
+            "k = n",
+            "n = X'31'",
+            "n IN (X'31', NULL)",
+            "n = _binary '1'",
+            "n BETWEEN 0x31 AND 0x32",
+            "k + 0 = 49",
+            "n = -X'31'",
+            "n = X'31' * 1",
+        ] {
+            let err = compile(sql).expect_err(sql);
+            assert_eq!(
+                err.code(),
+                Some(sprig_common::SprigCode::NotOnEngine),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "k = X'31'",
+            "k = 0x31",
+            "X'31' = k",
+            "k IN (X'31')",
+            "k IN (X'31', NULL)",
+            "k IN (X'31', X'32', 0x33)",
+            "k > X'31'",
+            "k BETWEEN X'31' AND X'3439'",
+            "k = 'x'",
+            "k = v",
+            "n = 0x31",
+            "n IN (0x31, 7)",
+            "n = 0x31 + 0",
+            "k = ?",
+            "k IN (?, X'31')",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+        // `k = ?` bound to 49: the key '49' is 49, the key 0x0031 is 0.
+        let e = compile("k = ?").unwrap();
+        let params = [Datum::Int(49)];
+        let a = Args::of(&params);
+        let key = |b: &'static [u8]| {
+            [
+                Datum::Bytes(Bytes::from_static(b)),
+                Datum::Null,
+                Datum::Null,
+            ]
+        };
+        assert_eq!(eval(&e, &key(b"49"), &a).unwrap(), Datum::Int(1));
+        assert_eq!(eval(&e, &key(b"\x00\x31"), &a).unwrap(), Datum::Int(0));
+        assert_eq!(eval(&e, &key(b"1"), &a).unwrap(), Datum::Int(0));
+        // A list item bound to 7 against the key 0x0007: 0, not 7.
+        let e = compile("k IN (X'31', ?)").unwrap();
+        let params = [Datum::Int(7)];
+        let a = Args::of(&params);
+        assert_eq!(eval(&e, &key(b"\x00\x07"), &a).unwrap(), Datum::Int(0));
+        assert_eq!(eval(&e, &key(b"1"), &a).unwrap(), Datum::Int(1));
+        // A hex literal beside a number is still the bytes' number.
+        let e = compile("n = 0x31").unwrap();
+        let row = [Datum::Bytes(Bytes::new()), Datum::Int(49), Datum::Null];
+        assert_eq!(eval(&e, &row, &Args::of(&[])).unwrap(), Datum::Int(1));
     }
 
     #[test]

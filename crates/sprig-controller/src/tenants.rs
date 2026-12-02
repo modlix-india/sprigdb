@@ -4,11 +4,10 @@
 //! sprigctl tenant create acme --dc mum1 [--under platform] [--residency ...] [--admin admin]
 //! global controller: validate name, parent and residency; allocate the id; create
 //!   tenant-names/acme and tenants/<id> (state creating, versions 0) in one txn
-//! home DC controller, job tenant_bootstrap (idempotent, progress in sprig.bootstrap):
-//!   pick a cluster (least busy without a hint); create shardmaps/<id>/0;
-//!   CREATE DATABASE t<id>_sprig; run all migrations; insert internal keys;
-//!   copy the ancestry and ancestors' settings (tree_settings reconcile);
-//!   create the admin user with backend grants; state creating → active
+//! home DC controller, job tenant_bootstrap (idempotent, progress in the catalog records):
+//!   create shardmaps/<id>/0 (engine-only); place the engine unit; write the
+//!   catalog records; copy the ancestry and ancestors' settings
+//!   (tree_settings reconcile); state creating → active
 //! ```
 //!
 //! [`TenantService`] serves the Admin API's tenant calls and runs the
@@ -18,28 +17,20 @@
 //! `catalog.bootstrap_timeout_minutes` becomes `failed` with an alert; a
 //! tenant `deleting` is cleaned up. Every step is idempotent:
 //!
-//! 1. **Placement.** The shard map `shardmaps/<id>/0` records the choice,
-//!    written once with a `Missing` guard and the DC leader's token, so two
-//!    runs agree. Placement: the `--cluster` asked for, else the active cluster of the DC holding the
-//!    fewest catalogs, ties to the lower cluster number. The choice, its
-//!    reason and the counts considered are logged as a `tenant.place`
-//!    decision and kept in `sprig.bootstrap`.
-//! 2. **Catalog.** Bootstrap creates `t<id>_sprig` with the tenant's
-//!    owner mark as the schema's comment (`sprig tenant <id> <incarnation>`,
-//!    in the same statement), then the migrator runs every module's
-//!    migrations (`CREATE ... IF NOT EXISTS`, serialized by `GET_LOCK`). A
-//!    schema that already exists is adopted only if it carries this
-//!    tenant's mark (a re-run); any other is an earlier tenant's, and
-//!    bootstrap refuses it: the catalog shard map is removed (so deleting
-//!    the tenant never touches that schema) and the tenant becomes
-//!    `failed` with an alert.
+//! 1. **Placement.** The shard map `shardmaps/<id>/0` records
+//!    [`ENGINE_ONLY_CLUSTER`] (the marker every tenant's catalog map
+//!    carries since the DC has no MariaDB cluster), written once with a
+//!    `Missing` guard and the DC leader's token, so two runs agree; the
+//!    tenant's engine unit is placed on the DC's nodes. A `--cluster`
+//!    hint names no cluster any more and is refused (39120).
+//! 2. **Catalog.** The core modules' rows are engine catalog records
+//!    (`Migrator::bootstrap_records`), marked with the tenant's owner mark
+//!    (`sprig tenant <id> <incarnation>`); progress is kept in the records.
 //! 3. **Ancestry.** The `tree_settings` reconcile (`TreeSync`) writes
 //!    `sprig.ancestry`, `sprig.ancestor_versions` and the ancestors' rows,
 //!    in one versioned change (`change()` doesn't check the tenant's state,
 //!    so it works while `creating`).
-//! 4. **Hooks** ([`BootstrapHooks`]): the admin user, the verifier tables,
-//!    and the backend accounts and grants belong to other modules; they
-//!    plug in here.
+//! 4. **Hooks** ([`BootstrapHooks`]): other modules plug in here.
 //! 5. **Active.** The entry goes `creating` → `active` in a transaction
 //!    guarded by its mod revision.
 //!
@@ -49,23 +40,17 @@
 //! **Deletion** (`delete_tenant`): only a leaf that is
 //! `active` or `failed`; the entry becomes `deleting` and the parent's
 //! child count drops in one transaction. Cleanup ([`cleanup`]'s steps)
-//! then ends the tenant's mover jobs, runs the hooks' `dropping`, waits
-//! while the catalog lists live databases, removes the tenant's schemas,
-//! accounts and name rows on every cluster of the DC by exact names
-//! (`sprig_cluster::purge`), drops the catalog schema (left alone if it
-//! carries another tenant's mark), deletes its finished job records and
-//! its keys in the DC tier, and finally the entry and its name.
+//! then ends the tenant's mover jobs, runs the hooks' `dropping`, drops
+//! the databases the catalog still lists through the DDL path, deletes
+//! the catalog records, its finished job records and its keys in the DC
+//! tier, and finally the entry and its name.
 //!
-//! **Ids are never reused.** Besides the directory's counter,
-//! a new tenant's id is raised past every schema shaped like a tenant's
-//! (`t<id>_sprig`, `t<id>_d...`) already on the DC's active clusters, so a
-//! counter that was lost (a deployment rebuilt over clusters that kept an
-//! earlier tenant's schemas) can't hand out an id whose schemas exist. The
-//! owner mark is the backstop for a cluster that couldn't be read then.
-//! Ids come from `tenant.id_min..=tenant.id_max` (global keys; by default
-//! every id): the counter starts at the range's lowest id, only schemas
-//! inside the range raise it, and a used-up range fails creation with
-//! 39080. Deployments sharing MariaDB servers take separate ranges.
+//! Ids are never reused: they come from the directory's counter, in
+//! `tenant.id_min..=tenant.id_max` (global keys; by default every id); a
+//! used-up range fails creation with 39080. (The MariaDB catalog schema
+//! `t<id>_sprig`, its owner-mark checks, the id reservation past schemas
+//! found on MariaDB clusters and the per-cluster cleanup by exact names
+//! went in P3 slice 6.)
 //!
 //! Bootstrap doesn't go through the scheduler as a job: the Admin API call
 //! runs it inline and the `tenant_bootstrap` loop is the crash backstop, so
@@ -78,25 +63,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sprig_catalog::bootstrap::{
-    BootstrapProgress, BootstrapStep, CatalogClaim, catalog_owner, claim_catalog, create_catalog,
-    drop_catalog, read_progress, read_progress_records, tenant_schema_ids, write_progress,
-    write_progress_records,
+    BootstrapProgress, BootstrapStep, read_progress_records, write_progress_records,
 };
-use sprig_catalog::migrate::MigrateOpts;
 use sprig_catalog::placement::ShardMap;
 use sprig_catalog::settings::BOOTSTRAP_TIMEOUT_MINUTES;
-use sprig_catalog::{CatalogEndpoint, Migrator, Module, SettingsBackend, SettingsTx, Store};
-use sprig_common::ids::{ClusterId, DcId, JobId, TenantId};
-use sprig_common::names::SchemaName;
+use sprig_catalog::{Migrator, Module, SettingsBackend, SettingsTx};
+use sprig_common::ids::{ClusterId, DcId, TenantId};
 use sprig_common::time::Clock;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_meta::{Cmp, Consistency, ListOpts, MetaStore, Op, Record, Txn};
+use sprig_meta::{Cmp, ListOpts, MetaStore, Op, Record, Txn};
 use sprig_settings::{LiveSettings, SettingCtx};
 
 use crate::admin::types::{
     CreateTenantRequest, CreateTenantResponse, ListTenantsResponse, TenantView,
 };
-use crate::catalogs::ShardMapLocator;
+use crate::catalogs::catalog_cluster;
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler, WatchSpec};
 use crate::settings::{TENANT_ID_MAX, TENANT_ID_MIN, TENANT_MAX_DEPTH};
 use crate::tree::{Directory, DirectoryEntry, IdRange, NewTenant, StoredEntry, TenantState};
@@ -111,29 +92,20 @@ pub trait BootstrapHooks: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// After the catalog and the ancestry: the admin user, the backend
-    /// accounts and grants. Must be idempotent.
+    /// After the catalog and the ancestry. Must be idempotent.
     ///
     /// # Errors
     /// The hook's error; bootstrap retries.
-    async fn catalog_ready(
-        &self,
-        _tenant: &DirectoryEntry,
-        _catalog: &CatalogEndpoint,
-    ) -> Result<()> {
+    async fn catalog_ready(&self, _tenant: &DirectoryEntry) -> Result<()> {
         Ok(())
     }
 
-    /// Before a deleted tenant's catalog is dropped (`None` if it never
-    /// got one): backend accounts are removed here. Must be idempotent.
+    /// Before a deleted tenant's catalog records are deleted. Must be
+    /// idempotent.
     ///
     /// # Errors
     /// The hook's error; cleanup retries.
-    async fn dropping(
-        &self,
-        _tenant: &DirectoryEntry,
-        _catalog: Option<&CatalogEndpoint>,
-    ) -> Result<()> {
+    async fn dropping(&self, _tenant: &DirectoryEntry) -> Result<()> {
         Ok(())
     }
 }
@@ -193,7 +165,6 @@ where
     directory: Directory,
     dc_store: Arc<dyn MetaStore>,
     dc: DcId,
-    locator: ShardMapLocator,
     tree: Arc<TreeSync<B>>,
     hooks: Arc<dyn BootstrapHooks>,
     migrator: Migrator,
@@ -299,8 +270,8 @@ impl<B: SettingsBackend> TenantService<B>
 where
     B::Tx: SettingsTx,
 {
-    /// The service of DC `dc_store`'s tier: catalogs found with `locator`,
-    /// ancestry copied by `tree` (whose directory is used), `hooks` for
+    /// The service of DC `dc_store`'s tier: ancestry copied by `tree`
+    /// (whose directory is used), `hooks` for
     /// other modules, `live` for `tenant.max_depth` and the bootstrap
     /// deadline (defaults without it).
     ///
@@ -309,7 +280,6 @@ where
     /// invalid.
     pub fn new(
         dc_store: Arc<dyn MetaStore>,
-        locator: ShardMapLocator,
         tree: Arc<TreeSync<B>>,
         hooks: Arc<dyn BootstrapHooks>,
         clock: Arc<dyn Clock>,
@@ -325,7 +295,6 @@ where
             directory: tree.directory().clone(),
             dc_store,
             dc,
-            locator,
             tree,
             hooks,
             migrator,
@@ -348,9 +317,7 @@ where
     async fn drop_databases(&self, id: TenantId) -> Result<u64> {
         // A tenant placed with no MariaDB cluster has nothing there, even
         // if an older build noted otherwise: its drops ask MariaDB nothing.
-        if self
-            .locator
-            .cluster_of(id)
+        if catalog_cluster(&*self.dc_store, id)
             .await?
             .is_some_and(|c| c.as_str() == ENGINE_ONLY_CLUSTER)
         {
@@ -480,9 +447,8 @@ where
             }
             (e, false)
         } else {
-            if let Some(c) = &req.cluster
-                && !self.locator.pools().placeable().await?.contains(c)
-            {
+            // No DC has a MariaDB cluster to place a catalog on.
+            if let Some(c) = &req.cluster {
                 return Err(placement_unavailable(format!(
                     "cluster {c} is not an active cluster of dc {}",
                     self.dc
@@ -516,7 +482,6 @@ where
                 _ => None,
             };
             let ids = self.id_range();
-            self.reserve_ids_past_tenant_schemas(ids).await?;
             let new = NewTenant {
                 name: req.name.clone(),
                 parent: parent_id,
@@ -726,51 +691,25 @@ where
                 placement,
             });
         }
-        let pool = self.locator.pools().writer(&cluster).await?;
-        let store = Store::new(self.locator.schema(id));
         let mark = owner_mark(&b);
-        // Under the real naming the catalog is engine records only: no
-        // `t<id>_sprig` until a module beyond the core one first needs it.
-        // A test's naming keeps the schema made here.
-        let records_only = store.schema() == SchemaName::catalog(id).to_string();
-        if records_only {
-            self.migrator
-                .bootstrap_records(&*crate::catalog_records(), id, &mark)
-                .await?;
-        } else {
-            match claim_catalog(&pool, store.schema(), &mark).await? {
-                CatalogClaim::Created | CatalogClaim::Ours => {}
-                CatalogClaim::Foreign(found) => {
-                    return Err(self
-                        .refuse_foreign_catalog(&b, &cluster, store.schema(), &found, guard)
-                        .await);
-                }
-            }
-            let opts = MigrateOpts {
-                applied_by: format!("controller:{}", self.dc),
-                ..MigrateOpts::default()
-            };
-            create_catalog(&pool, store.schema(), &self.migrator, &opts).await?;
-        }
+        // The catalog is engine records only (SE911).
+        self.migrator
+            .bootstrap_records(&*crate::catalog_records(), id, &mark)
+            .await?;
         let progress = |step| {
-            let (pool, store, cluster, placement, considered) =
-                (&pool, &store, &cluster, &placement, &considered);
+            let (cluster, placement, considered) = (&cluster, &placement, &considered);
             let at = self.clock.wall();
             async move {
-                if records_only {
-                    write_progress_records(
-                        &*crate::catalog_records(),
-                        id,
-                        step,
-                        cluster,
-                        placement,
-                        considered,
-                        at,
-                    )
-                    .await
-                } else {
-                    write_progress(pool, store, step, cluster, placement, considered, at).await
-                }
+                write_progress_records(
+                    &*crate::catalog_records(),
+                    id,
+                    step,
+                    cluster,
+                    placement,
+                    considered,
+                    at,
+                )
+                .await
             }
         };
         progress(BootstrapStep::Migrated).await?;
@@ -787,11 +726,7 @@ where
             }
         }
         progress(BootstrapStep::Ancestry).await?;
-        let ep = CatalogEndpoint {
-            pool: pool.clone(),
-            store: store.clone(),
-        };
-        self.hooks.catalog_ready(&b, &ep).await?;
+        self.hooks.catalog_ready(&b).await?;
         progress(BootstrapStep::Hooks).await?;
         let after = self
             .directory
@@ -813,109 +748,16 @@ where
         })
     }
 
-    /// Raises the directory's id counter past every schema shaped like a
-    /// tenant's on the DC's active clusters (module docs) whose id is in
-    /// `ids` (`tenant.id_min..=tenant.id_max`): another deployment's
-    /// schemas on shared servers, outside the range, don't move it. A
-    /// cluster that can't be read in 5 s is skipped with a warning: the
-    /// owner mark still keeps its schemas from being adopted.
-    ///
-    /// # Errors
-    /// The directory's errors.
-    async fn reserve_ids_past_tenant_schemas(&self, ids: IdRange) -> Result<()> {
-        // The naming around the id: `t` and `_sprig` in production.
-        let probe = TenantId(u64::MAX);
-        let name = self.locator.schema(probe);
-        let Some((prefix, suffix)) = name.split_once(&probe.0.to_string()) else {
-            return Ok(());
-        };
-        let mut highest = 0;
-        for c in self.locator.pools().placeable().await? {
-            let found = tokio::time::timeout(Duration::from_secs(5), async {
-                let pool = self.locator.pools().writer(&c).await?;
-                tenant_schema_ids(&pool, prefix, suffix).await
-            })
-            .await;
-            match found {
-                Ok(Ok(found)) => {
-                    highest = found
-                        .into_iter()
-                        .filter(|i| ids.contains(*i))
-                        .fold(highest, u64::max);
-                }
-                Ok(Err(e)) => tracing::warn!(cluster = %c, error = %e,
-                    "couldn't list tenant schemas before allocating a tenant id"),
-                Err(_) => tracing::warn!(cluster = %c,
-                    "listing tenant schemas before allocating a tenant id timed out"),
-            }
-        }
-        if highest > 0 {
-            self.directory.reserve_ids_above(highest).await?;
-        }
-        Ok(())
-    }
-
-    /// Bootstrap met an earlier tenant's catalog schema under this
-    /// tenant's id: removes the catalog shard map (so cleanup never drops
-    /// that schema), marks the tenant `failed` with an alert, and returns
-    /// the error for the caller. The map goes first: a crash in between
-    /// leaves a `creating` tenant, whose next run refuses again.
-    async fn refuse_foreign_catalog(
-        &self,
-        b: &DirectoryEntry,
-        cluster: &ClusterId,
-        schema: &str,
-        found: &str,
-        guard: &[Cmp],
-    ) -> SprigError {
-        let why = format!(
-            "the catalog schema {schema} of tenant {} already exists on cluster {cluster} and \
-             isn't this tenant's (its mark is {found:?}): an earlier tenant with id {} left it. \
-             Check and drop it, then delete this tenant and create it again (it gets a new id)",
-            b.name, b.tenant_id
-        );
-        let unmap = async {
-            let key = ShardMap::catalog_key(self.dc_store.tier(), b.tenant_id)?;
-            if let Some(kv) = self.dc_store.get(&key, Consistency::Linearizable).await? {
-                let mut when = vec![Cmp::ModRev(key.clone(), kv.mod_revision)];
-                when.extend_from_slice(guard);
-                let r = self
-                    .dc_store
-                    .txn(Txn {
-                        when,
-                        then: vec![Op::Delete(key)],
-                        otherwise: Vec::new(),
-                    })
-                    .await?;
-                if !r.succeeded {
-                    return Err(SprigError::new(
-                        SprigCode::NotLeader,
-                        "this controller no longer leads the DC",
-                    ));
-                }
-            }
-            self.fail(b.tenant_id, &why).await
-        };
-        if let Err(e) = unmap.await {
-            tracing::warn!(tenant = %b.tenant_id, error = %e,
-                "couldn't mark a tenant failed after refusing a foreign catalog; the loop will retry");
-        }
-        tracing::error!(alert = "TenantCatalogNotOwned", tenant = %b.tenant_id, name = %b.name,
-            %cluster, schema, mark = found, "tenant bootstrap refused an existing catalog schema");
-        SprigError::new(SprigCode::TenantNotReady, why)
-    }
-
-    /// Step 1: the recorded placement, or a new one written once. With no
-    /// MariaDB cluster in the DC the placement is
-    /// [`ENGINE_ONLY_CLUSTER`].
+    /// Step 1: the recorded placement, or a new one written once: always
+    /// [`ENGINE_ONLY_CLUSTER`] (no DC has a MariaDB cluster).
     async fn place(
         &self,
         b: &DirectoryEntry,
         guard: &[Cmp],
     ) -> Result<(ClusterId, String, Vec<(ClusterId, u64)>)> {
         let key = ShardMap::catalog_key(self.dc_store.tier(), b.tenant_id)?;
-        if let Some(c) = self.locator.cluster_of(b.tenant_id).await? {
-            let p = self.recorded_placement(b.tenant_id, &c).await;
+        if let Some(c) = catalog_cluster(&*self.dc_store, b.tenant_id).await? {
+            let p = self.recorded_placement(b.tenant_id).await;
             return Ok((
                 c,
                 p.as_ref()
@@ -929,38 +771,17 @@ where
                 b.name, self.dc
             )));
         }
-        let placeable = self.locator.pools().placeable().await?;
-        // Counting every tenant's catalog map is a listing of all of them:
-        // only worth it when there is a cluster to choose among (an
-        // engine-only DC has none).
-        let counts = if placeable.is_empty() {
-            HashMap::new()
-        } else {
-            self.catalogs_per_cluster().await?
-        };
-        let considered: Vec<(ClusterId, u64)> = placeable
-            .iter()
-            .map(|c| (c.clone(), counts.get(c).copied().unwrap_or(0)))
-            .collect();
+        let considered: Vec<(ClusterId, u64)> = Vec::new();
         let (cluster, reason) = match &b.placement_hint {
-            Some(h) if placeable.contains(h) => (h.clone(), "requested"),
             Some(h) => {
                 return Err(placement_unavailable(format!(
                     "cluster {h} is not an active cluster of dc {}",
                     self.dc
                 )));
             }
-            None => match considered
-                .iter()
-                .enumerate()
-                .min_by_key(|(i, (_, n))| (*n, *i))
-                .map(|(_, (c, _))| c.clone())
-            {
-                Some(best) => (best, "fewest_tenants"),
-                // No MariaDB cluster in the DC: the tenant lives on the
-                // engine only; its shard map names no real cluster.
-                None => (engine_only_cluster()?, "engine_only"),
-            },
+            // The tenant lives on the engine only; its shard map names no
+            // real cluster.
+            None => (engine_only_cluster()?, "engine_only"),
         };
         let map = ShardMap::catalog(b.tenant_id, cluster.clone(), b.epoch);
         let mut when = vec![Cmp::Missing(key.clone())];
@@ -979,7 +800,7 @@ where
             .await?;
         if !r.succeeded {
             // Another run placed it first, or this controller lost the lead.
-            return match self.locator.cluster_of(b.tenant_id).await? {
+            return match catalog_cluster(&*self.dc_store, b.tenant_id).await? {
                 Some(c) => Ok((c, "recorded".to_owned(), Vec::new())),
                 None => Err(SprigError::new(
                     SprigCode::NotLeader,
@@ -1139,43 +960,11 @@ where
             .collect())
     }
 
-    async fn recorded_placement(&self, id: TenantId, c: &ClusterId) -> Option<BootstrapProgress> {
-        if let Ok(Some(p)) = read_progress_records(&*crate::catalog_records(), id).await {
-            return Some(p);
-        }
-        if let Ok(Some(_)) = sprig_catalog::migrate::lazy_schema(id).await {
-            return None;
-        }
-        let pool = self.locator.pools().writer(c).await.ok()?;
-        read_progress(&pool, &Store::new(self.locator.schema(id)))
+    async fn recorded_placement(&self, id: TenantId) -> Option<BootstrapProgress> {
+        read_progress_records(&*crate::catalog_records(), id)
             .await
             .ok()
             .flatten()
-    }
-
-    /// Catalog shard maps per cluster in this DC.
-    async fn catalogs_per_cluster(&self) -> Result<HashMap<ClusterId, u64>> {
-        let prefix = self.dc_store.tier().key("shardmaps/")?;
-        let mut out: HashMap<ClusterId, u64> = HashMap::new();
-        let mut opts = ListOpts::default();
-        loop {
-            let page = self.dc_store.list(&prefix, opts.clone()).await?;
-            for kv in &page.kvs {
-                if !kv.key.as_str().ends_with("/0") {
-                    continue;
-                }
-                if let Ok(m) = Record::<ShardMap>::decode(&kv.value)
-                    && let Some(c) = m.body.catalog_cluster()
-                {
-                    *out.entry(c.clone()).or_default() += 1;
-                }
-            }
-            if !page.more {
-                return Ok(out);
-            }
-            opts.at = Some(page.revision);
-            opts.after = page.kvs.last().map(|kv| kv.key.clone());
-        }
     }
 
     /// Marks a bootstrap that ran past its deadline `failed`.
@@ -1260,102 +1049,20 @@ where
         if !settled.open.is_empty() {
             return Ok(Cleanup::WaitingForJobs(settled.open.len()));
         }
-        let mark = owner_mark(e.body());
-        let mut on_mariadb = false;
-        // Steps 2 to 4 ran already when the unit is gone (a pass that got
-        // past step 5 and then failed at step 6).
+        // Steps 2 and 3 ran already when the unit is gone (a pass that got
+        // past step 4 and then failed at step 5).
         if !self.unit_gone(id).await {
-            // 2. The catalog: hooks, the live-database guard, its database ids.
-            let catalog_cluster = self.locator.cluster_of(id).await?;
-            // A tenant bootstrapped without its catalog schema that never made
-            // it, nor backend accounts, has nothing on MariaDB.
-            // Nor does one placed with no MariaDB cluster.
-            let engine_only = catalog_cluster
-                .as_ref()
-                .is_some_and(|c| c.as_str() == ENGINE_ONLY_CLUSTER);
-            on_mariadb = !engine_only
-                && sprig_catalog::migrate::lazy_schema(id)
-                    .await?
-                    .is_none_or(|l| l.mariadb);
-            let mut catalog: Option<CatalogEndpoint> = None;
-            let mut db_ids = std::collections::BTreeSet::new();
-            if let Some(c) = catalog_cluster.as_ref().filter(|_| on_mariadb) {
-                let ep = CatalogEndpoint {
-                    pool: self.locator.pools().writer(c).await?,
-                    store: Store::new(self.locator.schema(id)),
-                };
-                self.hooks.dropping(e.body(), Some(&ep)).await?;
-                match catalog_owner(&ep.pool, ep.store.schema()).await? {
-                    // Another tenant's mark: never this tenant's to drop.
-                    Some(found) if !found.is_empty() && found != mark => {
-                        tracing::warn!(tenant = %id, schema = ep.store.schema(), mark = found,
-                            "the catalog schema carries another tenant's mark; left in place");
-                    }
-                    // Ours, unmarked (made before marks existed), or gone.
-                    _ => {
-                        let live = self.drop_databases(id).await?;
-                        if live > 0 {
-                            return Ok(Cleanup::WaitingForDatabases(live));
-                        }
-                        db_ids = cleanup::catalog_db_ids(id, &ep.pool, ep.store.schema()).await?;
-                        catalog = Some(ep);
-                    }
-                }
-            } else {
-                self.hooks.dropping(e.body(), None).await?;
-                // The databases are engine records: they go through the DDL
-                // path here too, before step 4 deletes the records.
-                let live = self.drop_databases(id).await?;
-                if live > 0 {
-                    return Ok(Cleanup::WaitingForDatabases(live));
-                }
+            // 2. The hooks, then the databases (engine records) through the
+            //    DDL path, before step 3 deletes the records.
+            self.hooks.dropping(e.body()).await?;
+            let live = self.drop_databases(id).await?;
+            if live > 0 {
+                return Ok(Cleanup::WaitingForDatabases(live));
             }
-            // 3. Every cluster of the DC, by exact names. Only under the real
-            //    naming: a test's catalog naming says nothing about who owns
-            //    `t<id>_` names on a shared server.
-            if on_mariadb && self.locator.schema(id) == SchemaName::catalog(id).to_string() {
-                let finished: Vec<JobId> = settled.finished.iter().map(|(r, _)| r.job_id).collect();
-                for c in self.locator.pools().sweepable().await? {
-                    let pool = self.locator.pools().writer(&c).await?;
-                    let mut conn = crate::catalogs::acquire(&pool, "tenant cleanup").await?;
-                    let known = sprig_cluster::purge::Known {
-                        owner_mark: Some(mark.clone()),
-                        drop_schemas: true,
-                        db_ids: db_ids.clone(),
-                        keep_catalog: catalog_cluster.as_ref() == Some(&c),
-                        jobs: finished.clone(),
-                    };
-                    let p = sprig_cluster::purge::purge(&mut conn, id, &known).await?;
-                    drop(conn);
-                    if let Some(found) = &p.foreign {
-                        tracing::warn!(alert = "TenantCleanupForeignCatalog", tenant = %id, cluster = %c, mark = found,
-                            "another tenant with this id has a catalog here; its names were left alone");
-                        continue;
-                    }
-                    for (schema, why) in &p.left {
-                        tracing::warn!(tenant = %id, cluster = %c, schema, why, "a schema of the deleted tenant was left in place");
-                    }
-                    if !p.is_empty() {
-                        tracing::info!(event = "tenant.cleanup", tenant = %id, cluster = %c,
-                            schemas = ?p.drop_schemas,
-                            accounts = ?p.drop_accounts.iter().map(|a| a.user.as_str()).collect::<Vec<_>>(),
-                            names = p.delete_names.len(), jobs = p.jobs.len(),
-                            "deleted tenant's objects removed");
-                    }
-                }
-            }
-            // 4. The catalog itself.
-            //    Its engine records go too, also when the tenant never had a
-            //    catalog cluster; only a catalog schema carrying another
-            //    tenant's mark (left in place above) keeps them.
-            if let Some(ep) = &catalog {
-                drop_catalog(&ep.pool, &ep.store).await?;
-            }
-            if catalog.is_some() || catalog_cluster.is_none() || !on_mariadb {
-                cleanup::delete_catalog_records(id).await?;
-            }
+            // 3. The catalog records.
+            cleanup::delete_catalog_records(id).await?;
         }
-        // 5. Finished job records, then the tenant's keys in the DC tier
+        // 4. Finished job records, then the tenant's keys in the DC tier
         //    (the catalog's shard map among them).
         for (rec, rev) in &settled.finished {
             if !jobs.remove_finished(rec, *rev, guard).await? {
@@ -1368,7 +1075,7 @@ where
         let n = cleanup::purge_meta(&*self.dc_store, id, guard).await?;
         tracing::info!(event = "tenant.cleanup", tenant = %id, keys = n,
             jobs = settled.finished.len(), "deleted tenant's records removed");
-        // 6. The entry and its name.
+        // 5. The entry and its name.
         //    Read again: dropping the databases above allocated catalog
         //    versions in this very entry, so `e` is stale by now (removing
         //    it failed with 39071, and the next pass found the unit gone).
@@ -1377,19 +1084,6 @@ where
                 self.directory.remove(&cur).await?;
             }
             _ => return Ok(Cleanup::Done),
-        }
-        // 7. A gateway that hadn't seen the deletion
-        //    yet may have made one of the tenant's backend accounts again
-        //    after step 3 (a session's statement, a new login). Look again
-        //    a little later, by exact names, accounts only.
-        if on_mariadb && self.locator.schema(id) == SchemaName::catalog(id).to_string() {
-            let pools = Arc::clone(self.locator.pools());
-            tokio::spawn(async move {
-                for wait in LATE_ACCOUNT_SWEEPS {
-                    tokio::time::sleep(wait).await;
-                    late_account_sweep(&*pools, id, &mark).await;
-                }
-            });
         }
         Ok(Cleanup::Done)
     }
@@ -1451,7 +1145,7 @@ where
             .map(|(r, _)| r.name)
             .collect();
         let cluster = if e.body().home_dc == self.dc {
-            self.locator.cluster_of(id).await?
+            catalog_cluster(&*self.dc_store, id).await?
         } else {
             None
         };
@@ -1496,47 +1190,6 @@ where
 
     async fn delete(&self, name: &str, guard: Vec<Cmp>) -> Result<TenantView> {
         TenantService::delete(self, name, &guard).await
-    }
-}
-
-/// When a deleted tenant's backend accounts are looked for again after
-/// its cleanup.
-const LATE_ACCOUNT_SWEEPS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
-
-/// Drops deleted tenant `id`'s backend accounts and name rows that a
-/// gateway made again after its cleanup, on every cluster of the DC, by
-/// exact names (`sprig_cluster::purge`; no schema is touched). A cluster
-/// whose `t<id>_sprig` carries another tenant's mark is left alone.
-async fn late_account_sweep(pools: &dyn crate::catalogs::ClusterPools, id: TenantId, mark: &str) {
-    let clusters = match pools.sweepable().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(tenant = %id, error = %e, "late account sweep: clusters not listed");
-            return;
-        }
-    };
-    for c in clusters {
-        let r = async {
-            let pool = pools.writer(&c).await?;
-            let mut conn = crate::catalogs::acquire(&pool, "late account sweep").await?;
-            let known = sprig_cluster::purge::Known {
-                owner_mark: Some(mark.to_owned()),
-                ..sprig_cluster::purge::Known::default()
-            };
-            sprig_cluster::purge::purge(&mut conn, id, &known).await
-        }
-        .await;
-        match r {
-            Ok(p) if !p.drop_accounts.is_empty() => {
-                tracing::warn!(alert = "TenantAccountMadeAgain", tenant = %id, cluster = %c,
-                    accounts = ?p.drop_accounts.iter().map(|a| a.user.as_str()).collect::<Vec<_>>(),
-                    "a deleted tenant's backend account was made again after its cleanup; dropped");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(tenant = %id, cluster = %c, error = %e, "late account sweep failed");
-            }
-        }
     }
 }
 

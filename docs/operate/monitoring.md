@@ -82,7 +82,7 @@ To keep the number of series bounded, a tenant gets its own `tenant` label value
 | Leadership and copies | `sprig_node_sessions_moved_total`, `sprig_node_leader_transfers_total`, `sprig_node_rereplications_total`, `sprig_unit_follower_reads_total` | Sessions moved by leader changes, copies replaced after a dead node, reads served on copies |
 | Backend pools (MariaDB layout) | `sprig_backend_pool_connections`, `sprig_backend_pool_wait_seconds`, `sprig_backend_failures_total` | Pools exhausted, rising failures by `kind` |
 | Replication (MariaDB layout) | `sprig_backend_replica_lag_seconds`, `sprig_backend_node_up`, `sprig_backend_writer_changes_total` | Lag above 30 s, nodes down, unexpected writer changes |
-| Clusters (MariaDB layout) | `sprig_cluster_health_state`, `sprig_cluster_probe_failures_total`, `sprig_cluster_semi_sync_status` | A cluster with no writer (state 2), failing probes, semi-sync off |
+| Clusters (MariaDB layout) | `sprig_cluster_probe_failures_total` | Failing probes |
 | Fencing | `sprig_gateway_fenced`, `sprig_gateway_fenced_writes_total`, `sprig_gateway_permit_remaining_seconds` | A gateway fenced outside a failover |
 | Failover (MariaDB layout) | `sprig_controller_cluster_failovers_total`, `sprig_controller_failover_duration_seconds`, `sprig_controller_failover_loss_seconds` | Failovers, how long they took, the loss estimate |
 | Control plane | `sprig_controller_leader_changes_total`, `sprig_controller_loop_blocked`, `sprig_controller_jobs`, `sprig_meta_cache_staleness_seconds` | Leader churn, blocked loops, stuck jobs, metadata caches more than 2 s stale |

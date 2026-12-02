@@ -900,21 +900,43 @@ fn hex_literals_are_points_on_binary_keys() {
             (rows, sig.as_str(), examined),
             (vec!["49".into()], "bk:range:PRIMARY", 1)
         );
-        // A number context: compared as numbers, row by row ('49' = 49).
-        for sql in [
-            "SELECT n FROM bk WHERE k IN (X'31', NULL)",
-            "SELECT n FROM bk WHERE k = X'31' + 0",
-            "SELECT n FROM bk WHERE k IN (X'31', 7)",
+        // A number context (SE1208, the answers of mysql:8.4 and
+        // mariadb:11.8). A list compares item by item, so `X'31'` beside
+        // the string key is a string whatever else the list holds; where
+        // it meets a number MySQL reads its bytes (49) and MariaDB its
+        // text ('1' is 1), while `0x31` is 49 on both. The key as a number
+        // is its text's: '49' is 49, 0x0102 is 0.
+        let maria = persona == Persona::MariaDb;
+        let none: &[&str] = &[];
+        for (sql, want) in [
+            ("SELECT n FROM bk WHERE k IN (X'31', NULL)", &["49"][..]),
+            ("SELECT n FROM bk WHERE k IN (X'31', 7)", &["49"]),
+            ("SELECT n FROM bk WHERE k IN (0x31, 7)", &["49"]),
+            ("SELECT n FROM bk WHERE k IN (X'0102', 49)", &["1", "50"]),
+            (
+                "SELECT n FROM bk WHERE k = X'31' + 0",
+                if maria { &["49"] } else { &["50"] },
+            ),
+            ("SELECT n FROM bk WHERE k = 0x31 + 0", &["50"]),
+            ("SELECT n FROM bk WHERE k = 49", &["50"]),
+            (
+                "SELECT n FROM bk WHERE k BETWEEN X'31' AND 7",
+                if maria { &["49"] } else { none },
+            ),
+            ("SELECT n FROM bk WHERE k BETWEEN 0x31 AND 7", none),
+            (
+                "SELECT n FROM bk WHERE n = X'31'",
+                if maria { &["1"] } else { &["49"] },
+            ),
+            (
+                "SELECT n FROM bk WHERE n IN (X'31', 7)",
+                if maria { &["1"] } else { &["49"] },
+            ),
+            ("SELECT n FROM bk WHERE n = 0x31", &["49"]),
         ] {
-            let (rows, sig, _) = run(sql);
-            assert_eq!(rows, ["50"], "{sql}");
-            assert!(
-                !sig.contains(":const:") && !sig.contains(":range:"),
-                "{sql}: {sig}"
-            );
+            let (mut rows, _, _) = run(sql);
+            rows.sort_by_key(|r| r.parse::<i64>().unwrap_or(i64::MAX));
+            assert_eq!(rows, want, "{persona:?}: {sql}");
         }
-        // Never a string against a number column.
-        let (rows, _, _) = run("SELECT n FROM bk WHERE n = X'31'");
-        assert_eq!(rows, ["49"]);
     }
 }

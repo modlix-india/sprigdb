@@ -400,19 +400,11 @@ impl<H: crate::tenants::BootstrapHooks> crate::tenants::BootstrapHooks for WithD
         m
     }
 
-    async fn catalog_ready(
-        &self,
-        tenant: &crate::tree::DirectoryEntry,
-        catalog: &sprig_catalog::CatalogEndpoint,
-    ) -> Result<()> {
-        self.0.catalog_ready(tenant, catalog).await
+    async fn catalog_ready(&self, tenant: &crate::tree::DirectoryEntry) -> Result<()> {
+        self.0.catalog_ready(tenant).await
     }
 
-    async fn dropping(
-        &self,
-        tenant: &crate::tree::DirectoryEntry,
-        catalog: Option<&sprig_catalog::CatalogEndpoint>,
-    ) -> Result<()> {
-        self.0.dropping(tenant, catalog).await
+    async fn dropping(&self, tenant: &crate::tree::DirectoryEntry) -> Result<()> {
+        self.0.dropping(tenant).await
     }
 }

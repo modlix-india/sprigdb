@@ -58,6 +58,25 @@ const COMPOUND: &[&str] = &[
     "YEAR_MONTH",
 ];
 
+/// Whether a hexadecimal literal was written `X'..'` (or `x'..'`), not
+/// `0x..`: both parse to the same value, and only its span tells them
+/// apart (`X'31'` is three characters longer than its digits, `0x31`
+/// two). MariaDB reads `X'..'` as a plain binary string and `0x..` as a
+/// number beside numbers; MySQL reads both as `0x..` (SE1208). A value
+/// without a span (one built, not parsed) counts as `0x..`, as every hex
+/// literal did before.
+#[must_use]
+pub fn hex_quoted(v: &ast::ValueWithSpan) -> bool {
+    let ast::Value::HexStringLiteral(digits) = &v.value else {
+        return false;
+    };
+    let (start, end) = (v.span.start, v.span.end);
+    let chars = u64::try_from(digits.chars().count()).unwrap_or(u64::MAX);
+    start.line != 0
+        && start.line == end.line
+        && end.column.checked_sub(start.column) == chars.checked_add(3)
+}
+
 /// Whether `w` is one of the compound units.
 #[must_use]
 pub fn compound_unit(w: &str) -> bool {
@@ -385,6 +404,34 @@ mod tests {
             .pop()
             .map(|s| s.to_string())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn hex_literals_know_how_they_were_written() {
+        let sql = "SELECT X'31', 0x31, x'0007', 0x7, (X'3439'), 1";
+        let mut s = Parser::parse_sql(&SprigMySql, sql).unwrap();
+        let ast::Statement::Query(q) = s.pop().unwrap() else {
+            panic!("{sql}")
+        };
+        let ast::SetExpr::Select(sel) = *q.body else {
+            panic!("{sql}")
+        };
+        let quoted: Vec<bool> = sel
+            .projection
+            .iter()
+            .map(|item| match item {
+                ast::SelectItem::UnnamedExpr(Expr::Value(v)) => hex_quoted(v),
+                ast::SelectItem::UnnamedExpr(Expr::Nested(e)) => match &**e {
+                    Expr::Value(v) => hex_quoted(v),
+                    _ => false,
+                },
+                _ => false,
+            })
+            .collect();
+        assert_eq!(quoted, [true, false, true, false, true, false]);
+        // A literal built without a span counts as `0x..`.
+        let built = ast::Value::HexStringLiteral("31".into()).with_empty_span();
+        assert!(!hex_quoted(&built));
     }
 
     #[test]

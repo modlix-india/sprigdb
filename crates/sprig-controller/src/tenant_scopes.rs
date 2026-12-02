@@ -41,7 +41,6 @@ use sprig_settings::{
     MemSettings, Registry, Setting, SettingCtx, SettingValue, TenantScope, TenantSettings,
 };
 
-use crate::catalogs::ClusterPools;
 use crate::tree::Directory;
 
 /// How long a cached copy is used before the directory is asked again.
@@ -62,11 +61,10 @@ struct Cached {
 /// docs).
 pub struct TenantScopes {
     directory: Directory,
-    /// The one etcd's DC tier and the catalog clusters' pools: no longer
-    /// read (a tenant's settings rows are catalog records, read through
-    /// the engine node), kept for the constructor's callers.
+    /// The one etcd's DC tier: no longer read (a tenant's settings rows
+    /// are catalog records, read through the engine node), kept for the
+    /// constructor's callers.
     _store: Arc<dyn MetaStore>,
-    _pools: Arc<dyn ClusterPools>,
     registry: &'static Registry,
     cache: Mutex<HashMap<TenantId, Cached>>,
     loading: Mutex<HashSet<TenantId>>,
@@ -146,20 +144,14 @@ pub fn get<T: SettingValue>(
 
 impl TenantScopes {
     /// The cache of a process: `global` holds the directory, `store` is
-    /// the one etcd's DC tier (other DCs' tiers are views of it), `pools`
-    /// reach catalog clusters in any DC.
+    /// the one etcd's DC tier (other DCs' tiers are views of it).
     ///
     /// # Errors
     /// Internal if the registry is invalid (a bug).
-    pub fn new(
-        global: Arc<dyn MetaStore>,
-        store: Arc<dyn MetaStore>,
-        pools: Arc<dyn ClusterPools>,
-    ) -> Result<Arc<Self>> {
+    pub fn new(global: Arc<dyn MetaStore>, store: Arc<dyn MetaStore>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             directory: Directory::new(global),
             _store: store,
-            _pools: pools,
             registry: Registry::global()?,
             cache: Mutex::new(HashMap::new()),
             loading: Mutex::new(HashSet::new()),

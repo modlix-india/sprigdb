@@ -28,7 +28,6 @@
 //! | `POST /admin/v1/ai/writeups/{id}:draft` | Drafts (again) the write-up of an event id or incident fingerprint |
 //! | `POST /admin/v1/ai:upgradeCheck` | `{to, catalog?, explain?}`: the upgrade readiness report |
 
-use sprig_catalog::pool_wait::Bounded as _;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -39,7 +38,6 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
-use mysql_async::prelude::Queryable as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sprig_ai::admin::history::{DAY_MS, HOUR_MS, SAMPLE_INTERVAL, time_text};
@@ -58,8 +56,6 @@ use sprig_ai::{MemoryAudit, Role};
 use sprig_approvals::Kind;
 use sprig_approvals::gate::Approvals;
 use sprig_approvals::model::{RecId, State as RecState};
-use sprig_catalog::CatalogLocator;
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{ListOpts, MetaStore};
@@ -68,7 +64,6 @@ use sprig_settings::{LiveSettings, ScopeKind, SettingCtx};
 use crate::admin::http::respond;
 use crate::admin::invalid;
 use crate::ai_incidents::{Advisory, IncidentEnv, Knobs, MAX_ADVICE, raise_advisory};
-use crate::catalogs::{ClusterPools, RegistryPools};
 use crate::operators::http::principal;
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler, WatchSpec};
 use crate::tree::{Directory, TenantState};
@@ -285,10 +280,8 @@ pub struct ControllerHealth {
     dc: DcId,
     dc_store: Arc<dyn MetaStore>,
     global: Arc<dyn MetaStore>,
-    registry: ClusterRegistry,
     sizes: ShardSizes,
     live: Option<(LiveSettings, DcId)>,
-    pools: RegistryPools,
     clock: Arc<dyn sprig_common::time::Clock>,
 }
 
@@ -308,17 +301,10 @@ pub struct HealthSources {
     pub dc_store: Arc<dyn MetaStore>,
     /// The global tier.
     pub global: Arc<dyn MetaStore>,
-    /// Its clusters.
-    pub registry: ClusterRegistry,
     /// Shard sizes from the sharding loop.
     pub sizes: ShardSizes,
     /// The live settings.
     pub live: Option<(LiveSettings, DcId)>,
-    /// Tenant catalogs (unused since the workload store moved to catalog
-    /// records; kept so callers build the sources as before).
-    pub locator: Arc<dyn CatalogLocator>,
-    /// Cluster connections (the docs index on the system cluster).
-    pub pools: RegistryPools,
     /// The clock.
     pub clock: Arc<dyn sprig_common::time::Clock>,
 }
@@ -331,10 +317,8 @@ impl ControllerHealth {
             dc: s.dc,
             dc_store: s.dc_store,
             global: s.global,
-            registry: s.registry,
             sizes: s.sizes,
             live: s.live,
-            pools: s.pools,
             clock: s.clock,
         }
     }
@@ -654,33 +638,9 @@ impl HealthEnv for ControllerHealth {
         )? {
             return Ok(Some(c));
         }
-        // The pack loaded into the system cluster's docs index.
-        let Some(cluster) = self.registry.system_cluster().await? else {
-            return refused_or_none(&refused);
-        };
-        let pool = self.pools.writer(&cluster).await?;
-        let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(
-                SprigCode::CatalogUnavailable,
-                "the system cluster is unreachable",
-            )
-            .with_source(e)
-        })?;
-        let texts: Vec<String> = conn
-            .exec(
-                format!(
-                    "SELECT text FROM {} WHERE version = ? AND page IN (?, ?)",
-                    sprig_docs::table::qualified(sprig_docs::table::CHUNKS)
-                ),
-                (version, upgrade::SETTINGS_PAGE, upgrade::ERRORS_PAGE),
-            )
-            .await
-            .unwrap_or_default();
-        if texts.is_empty() {
-            return refused_or_none(&refused);
-        }
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        Ok(Some(Catalog::from_reference(version, &refs)))
+        // (The docs index on the system cluster, filled by the MariaDB
+        // docs loader, went with it: P3 slices 4 and 6.)
+        refused_or_none(&refused)
     }
 }
 

@@ -115,12 +115,7 @@ async fn tenant_rows_win_for_that_tenants_jobs() {
     let global: Arc<dyn MetaStore> = Arc::new(mem.with_tier(Tier::Global));
     let dc_store: Arc<dyn MetaStore> = Arc::new(mem);
     let stop = CancellationToken::new();
-    let scopes = TenantScopes::new(
-        Arc::clone(&global),
-        Arc::clone(&dc_store),
-        Arc::new(sprig_controller::catalogs::StaticPools::new()),
-    )
-    .unwrap();
+    let scopes = TenantScopes::new(Arc::clone(&global), Arc::clone(&dc_store)).unwrap();
     let s = WorkerSettings::start(
         Arc::clone(&global),
         Arc::clone(&dc_store),
@@ -177,12 +172,7 @@ async fn seeded(
     let global: Arc<dyn MetaStore> = Arc::new(mem.with_tier(Tier::Global));
     let dc_store: Arc<dyn MetaStore> = Arc::new(mem);
     let stop = CancellationToken::new();
-    let scopes = TenantScopes::new(
-        Arc::clone(&global),
-        Arc::clone(&dc_store),
-        Arc::new(sprig_controller::catalogs::StaticPools::new()),
-    )
-    .unwrap();
+    let scopes = TenantScopes::new(Arc::clone(&global), Arc::clone(&dc_store)).unwrap();
     let s = WorkerSettings::start(global, dc_store, dc, &stop)
         .await
         .unwrap()

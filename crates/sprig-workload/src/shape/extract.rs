@@ -8,7 +8,7 @@
 //! of long `IN` lists and `VALUES` row lists blanked too, so a bulk insert
 //! parses as one row.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sprig_sql::lex::{self, LexOptions, TokenKind};
@@ -83,13 +83,14 @@ fn fallback(
 ) -> Shape {
     let mut shape = Shape::empty(norm.stmt_type);
     shape.partial = partial;
+    let mut aliases = Aliases::default();
     for t in &norm.tables {
         let found = if t.cte {
             None
         } else {
             resolver.resolve(t.db.as_deref(), &t.name)
         };
-        let alias = unique_alias(&shape, t.alias.as_deref().unwrap_or(&t.name));
+        let alias = aliases.unique(t.alias.as_deref().unwrap_or(&t.name));
         shape.tables.push(TableRef {
             alias,
             object_id: found.as_ref().map(|r| r.object_id),
@@ -103,14 +104,33 @@ fn fallback(
     shape
 }
 
-fn unique_alias(shape: &Shape, alias: &str) -> String {
-    if shape.table(alias).is_none() {
-        return alias.to_owned();
+/// The aliases a shape's tables got so far: a table's alias is the one it
+/// was written with, or for the n-th repeat `alias#n`, the smallest `n`
+/// (from 2) not taken yet. Looking each candidate up in a set, and starting
+/// each name's count where it stopped, keeps a statement naming one table
+/// thousands of times linear (SE1205); a scan of the tables per candidate
+/// made it cubic: 4.1 s for 1,980 references.
+#[derive(Default)]
+struct Aliases {
+    used: HashSet<String>,
+    /// Per written alias, the first `n` that may still be free.
+    next: HashMap<String, u32>,
+}
+
+impl Aliases {
+    fn unique(&mut self, alias: &str) -> String {
+        if self.used.insert(alias.to_owned()) {
+            return alias.to_owned();
+        }
+        let n = self.next.entry(alias.to_owned()).or_insert(2);
+        loop {
+            let a = format!("{alias}#{n}");
+            *n += 1;
+            if self.used.insert(a.clone()) {
+                return a;
+            }
+        }
     }
-    (2u32..=u32::MAX)
-        .map(|n| format!("{alias}#{n}"))
-        .find(|a| shape.table(a).is_none())
-        .unwrap_or_default()
 }
 
 /// The parse view and its position map.
@@ -297,6 +317,7 @@ fn from_ast(
         resolved: Vec::new(),
         scopes: Vec::new(),
         ctes: Vec::new(),
+        aliases: Aliases::default(),
     };
     match &stmt {
         Statement::Query(q) => {
@@ -334,6 +355,8 @@ struct Ex<'a> {
     scopes: Vec<Scope>,
     /// CTE names in scope (lower case).
     ctes: Vec<String>,
+    /// The aliases given so far.
+    aliases: Aliases,
 }
 
 /// A resolved column: table index (if known) and lower-case name.
@@ -535,7 +558,7 @@ impl Ex<'_> {
             self.resolver.resolve(db.as_deref(), &table)
         };
         let written = alias.map_or_else(|| table.clone(), |a| self.lower(&a.value));
-        let alias = unique_alias(&self.shape, &written);
+        let alias = self.aliases.unique(&written);
         self.shape.tables.push(TableRef {
             alias,
             object_id: resolved.as_ref().map(|r| r.object_id),
@@ -553,7 +576,7 @@ impl Ex<'_> {
 
     fn add_derived(&mut self, alias: Option<&Ident>) {
         let written = alias.map_or_else(|| "derived".to_owned(), |a| self.lower(&a.value));
-        let alias = unique_alias(&self.shape, &written);
+        let alias = self.aliases.unique(&written);
         self.shape.tables.push(TableRef {
             alias,
             object_id: None,

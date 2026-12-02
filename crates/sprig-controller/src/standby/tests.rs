@@ -49,12 +49,7 @@ async fn tenant_failover_settings_are_copied_to_the_directory() {
     )
     .unwrap();
     live.ready().await;
-    let scopes = TenantScopes::new(
-        Arc::clone(&global),
-        Arc::clone(&store),
-        Arc::new(crate::catalogs::StaticPools::new()),
-    )
-    .unwrap();
+    let scopes = TenantScopes::new(Arc::clone(&global), Arc::clone(&store)).unwrap();
     let t = TenantId(41);
     let entry = json!({"v": 1, "home_dc": "fra1", "epoch": 1, "state": "active",
         "catalog_version": 2, "failover": {"failover_id": "fo-1"}});

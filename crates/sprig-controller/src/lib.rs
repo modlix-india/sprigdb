@@ -80,7 +80,6 @@ pub mod dc_migrate;
 pub mod decisions;
 pub mod dispatch;
 pub mod failover;
-pub mod inherit_loop;
 // The internal CA: node certificates for the links between nodes.
 pub mod internal_ca;
 pub mod latency;
@@ -122,7 +121,6 @@ pub mod ai_system;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::ids::DcId;
 use sprig_common::time::{Clock, SystemClock};
 use sprig_common::{CancellationToken, Result, Role, RoleContext, SprigCode, SprigError};
@@ -135,8 +133,10 @@ use sprig_catalog::ddl::DdlEngine;
 use sprig_catalog::{DirectoryAllocator, MariaBackend, Versioner};
 
 use crate::admin::{AdminService, http};
-use crate::catalog_reconciler::{CatalogReconciler, LogDecisions, PoolExecutors};
-use crate::catalogs::{ClusterPools, RegistryPools, ShardMapLocator, default_naming};
+use crate::catalog_reconciler::{
+    CatalogReconciler, EngineOnlyExecutor, FixedExecutor, LogDecisions,
+};
+use crate::catalogs::EngineCatalogs;
 use crate::runtime::{Loop, Runtime, Stores};
 use crate::settings::ControlSettings;
 use crate::settings_admin::SettingsService;
@@ -224,12 +224,11 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         dc: Some(dc.to_string()),
         build: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    let registry_for_scopes =
-        ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?;
-    // Tenant catalogs: found through their shard maps, changed with
-    // versions allocated in the directory. An ancestor homed in another
-    // DC is followed to its home's map and cluster: through the one etcd,
-    // or in two tiers through that DC's controllers (the relay).
+    // Tenant catalogs are engine records only (SE911): no tenant has a
+    // MariaDB catalog to find (P3 slice 6).
+    let locator = EngineCatalogs;
+    // Another DC's tier, for the contract pass's readers below: through the
+    // one etcd, or in two tiers through that DC's controllers (the relay).
     let homes: Arc<dyn MetaStore> = if two_tier(&cfg.meta) {
         Arc::new(sprig_meta::relay::RoutedStore::new(
             Arc::clone(&stores.dc),
@@ -238,10 +237,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     } else {
         Arc::clone(&stores.dc)
     };
-    let catalog_registry = ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&homes))?;
-    let pools: Arc<dyn ClusterPools> = Arc::new(RegistryPools::new(catalog_registry.clone()));
-    let locator = ShardMapLocator::new(Arc::clone(&homes), pools, default_naming())
-        .with_directory(Arc::clone(&stores.global));
     // Users, privileges, the other auth rows and modules' rows on the
     // catalog version are catalog records on the engine node, reached
     // through its peer service.
@@ -268,18 +263,12 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         CatalogReconciler::new(
             DdlEngine::new(versioner.clone(), Arc::clone(&clock)),
             Directory::new(Arc::clone(&stores.global)),
-            Arc::new(PoolExecutors::new(locator.clone())),
+            Arc::new(FixedExecutor(Arc::new(EngineOnlyExecutor))),
             Arc::new(LogDecisions),
             dc.clone(),
             Some(settings.live.clone()),
             Arc::clone(&clock),
         )
-        // Shard maps, and the tables of table groups, which the default
-        // shard doesn't hold.
-        .with_group_maps(Arc::new(catalog_reconciler::CatalogGroupMaps::new(
-            sprig_shard::ShardMapStore::new(Arc::clone(&stores.dc)),
-            Arc::new(locator.clone()),
-        )))
         // A crashed gateway's DDL job goes within about a minute.
         .with_owners(Arc::new(sprig_catalog::ddl::ProcessOwners::new(
             Arc::clone(&stores.dc),
@@ -323,11 +312,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     );
     // Tenant, database and object scopes from the tenants' catalogs, for
     // the loops below that decide per tenant.
-    let tenant_scopes = tenant_scopes::TenantScopes::new(
-        Arc::clone(&stores.global),
-        Arc::clone(&stores.dc),
-        Arc::new(RegistryPools::new(registry_for_scopes).budget("tenant_settings", 4)),
-    )?;
+    let tenant_scopes =
+        tenant_scopes::TenantScopes::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?;
     // The tenants' decision logs (the MariaDB cluster balancer that kept
     // them went in P3 slice 5b).
     let decisions = Arc::new(
@@ -370,7 +356,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     // key file, as in sink workers).
     notifier.set_webhooks(Arc::new(
         approvals::webhook::Webhooks::new(
-            Arc::new(locator.clone()),
+            Arc::new(locator),
             Arc::clone(&stores.dc),
             Arc::clone(&stores.global),
             cfg.controller.workload_key_file.as_deref(),
@@ -404,7 +390,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
                 Some(settings.live.clone()),
             )
             .with_tenant_scopes(Arc::clone(&tenant_scopes))
-            .with_locator(Arc::new(locator.clone()))
+            .with_locator(Arc::new(locator))
             .with_records(Arc::clone(&auth_records)),
         );
         a.register(
@@ -433,16 +419,10 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     notifier.bind(Arc::clone(&approvals));
     let tenants = Arc::new(TenantService::new(
         Arc::clone(&stores.dc),
-        locator.clone(),
         Arc::clone(&tree),
         // The verifier tables and the automatic-indexing tables with the
         // core catalog, and the decision log too.
-        // A member below FOR EACH TENANT messaging
-        // definitions gets their catalog modules at creation.
-        Arc::new(inherit_loop::WithMessagingModules::new(
-            decisions::WithDecisions(users::AuthHooks),
-            Arc::clone(&auth_records),
-        )),
+        Arc::new(decisions::WithDecisions(users::AuthHooks)),
         Arc::clone(&clock),
         Some(settings.live.clone()),
     )?);
@@ -497,15 +477,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             dc: dc.clone(),
             dc_store: Arc::clone(&stores.dc),
             global: Arc::clone(&stores.global),
-            registry: ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
             sizes: ai_health::ShardSizes::default(),
             live: Some((settings.live.clone(), dc.clone())),
-            locator: Arc::new(locator.clone()),
-            pools: RegistryPools::new(ClusterRegistry::new(
-                Arc::clone(&stores.global),
-                Arc::clone(&stores.dc),
-            )?)
-            .budget("ai_health", 1),
             clock: Arc::clone(&clock),
         })),
     ));
@@ -514,7 +487,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     // Other DCs' readers are read through `homes` (the relay in two tiers).
     let contracts = Arc::new(contracts::ContractPass::new(
         Directory::new(Arc::clone(&stores.global)),
-        Arc::new(locator.clone()),
+        Arc::new(locator),
         Arc::clone(&stores.global),
         Arc::clone(&homes),
         dc.clone(),

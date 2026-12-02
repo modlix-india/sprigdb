@@ -32,7 +32,8 @@ same_name	TABLE_NAME
 | `SCHEMATA` | The persona's system schemas and your databases |
 | `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`, `VIEWS`, `ROUTINES`, `PARAMETERS`, `TRIGGERS`, `EVENTS` and the other per-schema tables | Your objects, with logical names; internal objects hidden |
 | `PROCESSLIST` | Your tenant's sessions on the gateways, from SprigDB's session table: all of them with `PROCESS`, otherwise your own |
-| Server-wide tables (`INNODB_*`, `GLOBAL_STATUS`, and the like) | Refused with 1142 |
+| `GLOBAL_STATUS` | The same rows as `SESSION_STATUS`: your session's counters and your tenant's own figures on this gateway (in the earlier MariaDB layout, refused with 1142) |
+| Server-wide tables (`INNODB_*` and the like) | Refused with 1142 |
 | Tables without schema names (`CHARACTER_SETS`, `COLLATIONS`, `ENGINES`, …) | Passed through |
 
 On the MySQL persona (3306), the tables have MySQL 8.4's shape: `SELECT *` returns MySQL's columns; `COLUMNS` reports `json` for JSON columns and no integer display widths, and shows defaults unquoted with `DEFAULT_GENERATED`; collations use MySQL's names; `STATISTICS` has `IS_VISIBLE` and `EXPRESSION`; `TABLE_CONSTRAINTS` has `ENFORCED`; a foreign key's default rule reads `NO ACTION`; MariaDB's JSON checks don't appear as constraints. 3306 also answers `KEYWORDS` (MySQL 8.4's words), `COLLATIONS` and `CHARACTER_SETS` with MySQL's names, and an empty `COLUMN_STATISTICS`. The MariaDB persona (3307) shows MariaDB's tables.
@@ -173,7 +174,7 @@ MySQL tools read `performance_schema` and `sys`. On the MySQL persona, SprigDB a
 
 A name MySQL 8.4 doesn't have fails with 1146. `USE performance_schema` and `USE sys` work on 3306. The functions `FORMAT_BYTES()`, `FORMAT_PICO_TIME()`, `PS_CURRENT_THREAD_ID()`, `PS_THREAD_ID()`, and `sys.format_bytes()`, `sys.format_time()`, `sys.format_statement()`, `sys.quote_identifier()`, `sys.version_major()`, `sys.version_minor()`, `sys.version_patch()`, `sys.ps_thread_id()` and `sys.sys_get_config()` work as in MySQL.
 
-On the MariaDB persona (3307), a tenant has no access to MariaDB's own `performance_schema` and `sys`.
+On the MariaDB persona (3307), `performance_schema` answers as MariaDB does with `performance_schema = OFF`: every table is there and empty, with its columns, and a name it doesn't have fails with 1146. The list of tables is MySQL 8.4's, so a table only MySQL has, such as `global_variables`, reads as empty where MariaDB says 1146. `sys` isn't answered on 3307.
 
 ## System variables
 

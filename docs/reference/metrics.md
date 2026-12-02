@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-519 metrics in 58 groups.
+518 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -212,7 +212,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_controller_catalog_acquire_timeouts_total` | counter | - | sprig-controller | Times a controller waited too long for a connection to a tenant catalog and gave up with `ER_SPRIG_CATALOG_UNAVAILABLE`. Unit: count. |
-| `sprig_controller_catalog_pool_connections` | gauge | `cluster`, `pool`, `state` | sprig-controller | Controller connections to tenant catalogs; `cluster` is the cluster, `pool` the budget they belong to, `state` `leased`, `idle` or `waiting`. Unit: count. |
 | `sprig_controller_dc_failovers_total` | counter | `result` | sprig-controller | Data-centre failovers run by the global leader; `result` is `started` or `done`. Unit: count. |
 | `sprig_controller_dc_lease_remaining_seconds` | gauge | - | sprig-controller | Time left on this data centre's lease in the global tier; 0 means the lease is lost and the data centre fences itself. Unit: seconds. |
 | `sprig_controller_dc_rtt_seconds` | gauge | `to_dc` | sprig-controller | Measured round-trip time from this data centre to another; `to_dc` is the other data centre. Unit: seconds. |

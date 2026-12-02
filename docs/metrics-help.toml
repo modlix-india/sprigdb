@@ -123,7 +123,6 @@ sprig_catalog_version_lag_seconds = "How long the most-behind cached tenant cata
 sprig_cluster_probe_duration_seconds = "Duration of cluster probes; `probe` is the probe (`binlog_dump` for the binlog check), others are labelled by `dc` and `cluster`. Unit: seconds."
 sprig_cluster_probe_failures_total = "Failed cluster probes; `dc`, `cluster` and `node` identify the node, `probe` the check that failed. Unit: count."
 sprig_controller_catalog_acquire_timeouts_total = "Times a controller waited too long for a connection to a tenant catalog and gave up with `ER_SPRIG_CATALOG_UNAVAILABLE`. Unit: count."
-sprig_controller_catalog_pool_connections = "Controller connections to tenant catalogs; `cluster` is the cluster, `pool` the budget they belong to, `state` `leased`, `idle` or `waiting`. Unit: count."
 sprig_controller_dc_failovers_total = "Data-centre failovers run by the global leader; `result` is `started` or `done`. Unit: count."
 sprig_controller_dc_lease_remaining_seconds = "Time left on this data centre's lease in the global tier; 0 means the lease is lost and the data centre fences itself. Unit: seconds."
 sprig_controller_dc_rtt_seconds = "Measured round-trip time from this data centre to another; `to_dc` is the other data centre. Unit: seconds."

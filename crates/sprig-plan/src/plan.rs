@@ -1118,15 +1118,21 @@ impl<'a> Cx<'a> {
         kind: Option<SetKind>,
     ) -> Result<Planned> {
         let (source, est_rows): (Box<dyn RowSource>, f64) = match kind {
-            None => (
-                Box::new(Union::new(
-                    vec![l.source, r.source],
-                    all,
-                    &self.session,
-                    self.memory.clone(),
-                )?),
-                l.est_rows + r.est_rows,
-            ),
+            None => {
+                // A chain is one list of branches where that gives the same
+                // rows (SE1204): each row would pass every union above it.
+                let mut left = l.source;
+                let source = match left.union_with(r.source, all, &self.session)? {
+                    Ok(()) => left,
+                    Err(right) => Box::new(Union::new(
+                        vec![left, right],
+                        all,
+                        &self.session,
+                        self.memory.clone(),
+                    )?),
+                };
+                (source, l.est_rows + r.est_rows)
+            }
             Some(k) => {
                 let est = match k {
                     SetKind::Intersect => l.est_rows.min(r.est_rows),

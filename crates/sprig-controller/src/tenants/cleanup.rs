@@ -5,30 +5,23 @@
 //! 1. mover jobs of T in this DC: cancel those before their cutover; end the
 //!    retention of retaining ones now, flagged purge_tenant; wait (the loop
 //!    looks again every 2 s) until every one is done or rolled_back
-//! 2. hooks.dropping; refuse (39072) while the catalog lists live databases;
-//!    read the catalog's database ids
-//! 3. on every cluster of the DC but rejected and retired ones (default
-//!    naming only): drop T's schemas whose database the catalog listed,
-//!    T's accounts and roles, T's __sprig_names rows and the rows of T's
-//!    finished jobs, all by exact names (sprig_cluster::purge); a cluster
-//!    whose t<T>_sprig carries another tenant's mark is left alone
-//! 4. drop the catalog (unless another tenant's mark is on it)
-//! 5. delete T's finished job records, then T's keys in the DC tier:
+//! 2. hooks.dropping; drop the databases the catalog still lists through
+//!    the DDL path (waiting while they resist)
+//! 3. delete the catalog records
+//! 4. delete T's finished job records, then T's keys in the DC tier:
 //!    shardmaps/T/, pins/T, promotions/T, feed/{ownership,subs,checkpoints}/T/,
 //!    logic/schedules/T/, mover/shard-locks/T/, inherit-instances/T/,
 //!    inherit-xo/T/, doc-acks/T/  (each prefix ends in "/"), doc-publish/T,
 //!    and last units/T/ (the unit descriptor: nodes then drop their copies)
-//! 6. delete the directory entry and its name
+//! 5. delete the directory entry and its name
 //! ```
+//!
+//! (The per-cluster sweep of T's MariaDB schemas, accounts and name rows,
+//! and the drop of its MariaDB catalog schema, went in P3 slice 6.)
 
-use std::collections::BTreeSet;
-
-use mysql_async::Pool;
-use mysql_async::prelude::Queryable;
 use sprig_catalog::store::DbState;
 use sprig_catalog::store::rec::{CoreReader, CoreRecords};
-use sprig_common::ids::{DbId, JobId, TenantId};
-use sprig_common::names::quote;
+use sprig_common::ids::{JobId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Cmp, Key, ListOpts, MetaStore, Op, Revision, Txn};
 use sprig_mover::{JobRecord, JobState, JobStore, MetaMover, Mover};
@@ -188,43 +181,6 @@ pub(crate) async fn live_databases(tenant: TenantId) -> Result<u64> {
     CoreReader::new(crate::catalog_records(), tenant)
         .live_databases()
         .await
-}
-
-/// Every database id the tenant's catalog lists, in any state: its
-/// catalog records, and the MariaDB catalog schema `schema` (from before
-/// the catalog moved onto records; none if the table or the schema is
-/// gone).
-///
-/// # Errors
-/// A backend error.
-pub(crate) async fn catalog_db_ids(
-    tenant: TenantId,
-    pool: &Pool,
-    schema: &str,
-) -> Result<BTreeSet<DbId>> {
-    let mut out: BTreeSet<DbId> = CoreReader::new(crate::catalog_records(), tenant)
-        .databases()
-        .await?
-        .into_iter()
-        .map(|d| d.db_id)
-        .collect();
-    out.extend(sql_db_ids(pool, schema).await?);
-    Ok(out)
-}
-
-async fn sql_db_ids(pool: &Pool, schema: &str) -> Result<BTreeSet<DbId>> {
-    let mut conn = crate::catalogs::acquire(pool, "tenant cleanup").await?;
-    let r: std::result::Result<Vec<u32>, _> = conn
-        .query(format!("SELECT db_id FROM {}.`databases`", quote(schema)))
-        .await;
-    match r {
-        Ok(ids) => Ok(ids.into_iter().map(DbId).collect()),
-        Err(mysql_async::Error::Server(e)) if matches!(e.code, 1049 | 1146) => Ok(BTreeSet::new()),
-        Err(e) => Err(SprigError::new(
-            SprigCode::ClusterUnavailable,
-            format!("tenant cleanup: read {schema}.databases: {e}"),
-        )),
-    }
 }
 
 /// Marks every database of the tenant's catalog dropped (the last resort

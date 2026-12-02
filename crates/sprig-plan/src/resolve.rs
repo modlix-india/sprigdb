@@ -685,6 +685,23 @@ fn number(text: &str) -> Expr {
     }
 }
 
+/// A bit literal's (`b'101'`) bytes: its bits, big-endian, in as many
+/// bytes as they need (at least one).
+fn bit_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    let mut out = vec![0u8; s.len().div_ceil(8).max(1)];
+    let n = out.len() * 8;
+    for (i, b) in s.bytes().rev().enumerate() {
+        if b == b'1' {
+            let bit = n - 1 - i;
+            out[bit / 8] |= 1 << (7 - bit % 8);
+        }
+    }
+    Some(out)
+}
+
 fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     let s = if s.len() % 2 == 1 {
         format!("0{s}")
@@ -1190,8 +1207,23 @@ impl Cx<'_> {
                     Expr::Str(s.clone())
                 }
                 SqlValue::HexStringLiteral(h) => {
-                    Expr::Hex(hex_bytes(h).ok_or_else(|| unsupported("a malformed hex literal"))?)
+                    let b = hex_bytes(h).ok_or_else(|| unsupported("a malformed hex literal"))?;
+                    // MariaDB reads `X'..'` as a binary string, as
+                    // `_binary X'..'`: beside a number it is its text's
+                    // number (`X'31' + 0` is 1). `0x..` and MySQL's
+                    // `X'..'` are the bytes' number there (SE1208).
+                    if self.maria() && crate::dialect::hex_quoted(v) {
+                        self.introduced_bytes("binary", b, false)?
+                    } else {
+                        Expr::Hex(b)
+                    }
                 }
+                // `b'101'`: on both servers a number beside numbers and a
+                // binary string beside strings, as `0x..` is.
+                SqlValue::SingleQuotedByteStringLiteral(bits)
+                | SqlValue::DoubleQuotedByteStringLiteral(bits) => Expr::Hex(
+                    bit_bytes(bits).ok_or_else(|| unsupported("a malformed bit literal"))?,
+                ),
                 SqlValue::Boolean(b) => Expr::Bool(*b),
                 SqlValue::Null => Expr::Null,
                 SqlValue::Placeholder(p) => self.param(p)?,

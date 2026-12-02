@@ -22,7 +22,6 @@ sprig-api.workspace = true
 # Sink owners' row-level security, checked by the worker.
 sprig-auth.workspace = true
 sprig-catalog.workspace = true
-sprig-cluster.workspace = true
 sprig-common.workspace = true
 # Row security policies written as MongoDB filters, compiled to SQL.
 sprig-doc = { path = "../sprig-doc" }

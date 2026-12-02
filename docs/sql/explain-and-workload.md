@@ -26,6 +26,7 @@ The plans are SprigDB's own planner's. SprigDB shapes them like the persona's se
 | `EXPLAIN FORMAT=JSON` | The plan as MySQL's JSON document | The plan as MariaDB's JSON document |
 | `EXPLAIN ANALYZE` | Runs the statement and shows the plan with what it measured | Use `ANALYZE` |
 | `EXPLAIN FORMAT=TREE` | Not on the storage engine yet: 39960 `ER_SPRIG_NOT_ON_ENGINE` | Not available, as in MariaDB |
+| `EXPLAIN UPDATE`, `DELETE`, `INSERT`, `REPLACE` of one table | The plan of what the statement reads, its row labelled as MySQL labels it (`UPDATE`, `DELETE`) | The same plan, labelled as MariaDB labels it (`SIMPLE`) |
 
 ```sql test
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR(100), country CHAR(2));
@@ -41,7 +42,7 @@ EXPLAIN FORMAT=JSON SELECT * FROM orders WHERE customer_id = 1;
 EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE total > 20;
 ```
 
-`EXPLAIN ANALYZE` and `ANALYZE` run the statement, so they read and write as the statement would.
+`EXPLAIN ANALYZE` and `ANALYZE` run the statement, so they read and write as the statement would. `EXPLAIN` of a multi-table `UPDATE` or `DELETE`, and `FORMAT=JSON`, `EXPLAIN ANALYZE` or `ANALYZE` of any write, fail with 39960 `ER_SPRIG_NOT_ON_ENGINE`.
 
 ### EXPLAIN of full-text searches
 

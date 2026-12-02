@@ -778,3 +778,134 @@ fn json_pretty_and_json_search_per_server() {
         "ERROR 3154",
     );
 }
+
+/// A chain of unions read as one list of branches gives the rows and types
+/// of the nested unions, for random mixes of `UNION` and `UNION ALL` and of
+/// column types (SE1204).
+#[test]
+fn a_chain_of_unions_is_the_same_flat_or_nested() {
+    let mut seed = 20_261_202_u64;
+    let mut rnd = |n: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from((seed >> 33) % n as u64).unwrap()
+    };
+    let kinds = |k: usize| match k {
+        0 => i(1),
+        1 => i(2),
+        2 => i(-70_000),
+        3 => dec("1.50"),
+        4 => dec("1.0"),
+        5 => dbl("1.5"),
+        6 => s("a"),
+        7 => s("A"),
+        8 => s("1"),
+        9 => Expr::Null,
+        _ => bin(BinOp::Add, i(1), dec("0.50")),
+    };
+    let (mut flat_seen, mut nested_seen) = (0, 0);
+    for round in 0..4_000 {
+        let session = Session::new(if round % 2 == 0 {
+            Persona::MariaDb
+        } else {
+            Persona::MySql
+        });
+        let cols = 1 + rnd(2);
+        let homogeneous = rnd(3) == 0;
+        let first: Vec<usize> = (0..cols).map(|_| rnd(11)).collect();
+        // (branch expressions per column, rows, `ALL` before this branch)
+        let chain: Vec<(Vec<usize>, usize, bool)> = (0..2 + rnd(9))
+            .map(|_| {
+                let e = if homogeneous {
+                    first.clone()
+                } else {
+                    (0..cols).map(|_| rnd(11)).collect()
+                };
+                (e, rnd(3), rnd(2) == 0)
+            })
+            .collect();
+        let branch = |b: &(Vec<usize>, usize, bool)| -> Box<dyn RowSource> {
+            let rows = vec![vec![Value::Int(0)]; b.1];
+            Box::new(Project::new(
+                Box::new(VecSource::new(
+                    rows,
+                    vec![ExprType::of_column(&ColumnType::int(false), false)],
+                )),
+                b.0.iter()
+                    .map(|k| compile(&kinds(*k), &session).unwrap())
+                    .collect(),
+            ))
+        };
+        let nested = chain.iter().skip(1).try_fold(branch(&chain[0]), |l, b| {
+            Union::new(vec![l, branch(b)], b.2, &session, Memory::unlimited())
+                .map(|u| Box::new(u) as Box<dyn RowSource>)
+        });
+        let mut took = 0;
+        let flat = chain
+            .iter()
+            .skip(1)
+            .try_fold(branch(&chain[0]), |mut l, b| {
+                match l.union_with(branch(b), b.2, &session)? {
+                    Ok(()) => {
+                        took += 1;
+                        Ok(l)
+                    }
+                    Err(r) => Union::new(vec![l, r], b.2, &session, Memory::unlimited())
+                        .map(|u| Box::new(u) as Box<dyn RowSource>),
+                }
+            });
+        match (nested, flat) {
+            (Ok(mut n), Ok(mut f)) => {
+                assert_eq!(n.types(), f.types(), "round {round} {chain:?}");
+                assert_eq!(
+                    texts(&mut *n, &session),
+                    texts(&mut *f, &session),
+                    "round {round} {chain:?}"
+                );
+                if took > 0 {
+                    flat_seen += 1;
+                } else {
+                    nested_seen += 1;
+                }
+            }
+            (Err(a), Err(b)) => assert_eq!(a.code, b.code, "round {round}"),
+            (a, b) => panic!("round {round}: {:?} / {:?}", a.err(), b.err()),
+        }
+    }
+    assert!(
+        flat_seen > 500 && nested_seen > 500,
+        "{flat_seen} {nested_seen}"
+    );
+}
+
+/// A long `UNION` chain reads each row once, not once per union above it.
+#[test]
+fn a_long_union_chain_is_linear() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let session = Session::new(Persona::MariaDb);
+            let one = |v: i64| -> Box<dyn RowSource> {
+                Box::new(VecSource::new(
+                    vec![vec![Value::Int(v)]; 3],
+                    vec![ExprType::of_column(&ColumnType::int(false), false)],
+                ))
+            };
+            let mut u: Box<dyn RowSource> = Box::new(
+                Union::new(vec![one(0), one(1)], false, &session, Memory::unlimited()).unwrap(),
+            );
+            for v in 2..20_000 {
+                assert!(
+                    u.union_with(one(v), false, &session).unwrap().is_ok(),
+                    "{v}"
+                );
+            }
+            let t = std::time::Instant::now();
+            assert_eq!(texts(&mut *u, &session).len(), 20_000);
+            assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

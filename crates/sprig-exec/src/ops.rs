@@ -34,6 +34,22 @@ pub trait RowSource {
 
     /// The static type of each column.
     fn types(&self) -> Vec<ExprType>;
+
+    /// Adds `other` as one more branch of this source when that is the same
+    /// as a `UNION [ALL]` of this source and `other` (`all` is whether it is
+    /// `UNION ALL`). Only an unread [`Union`] takes branches; gives `other`
+    /// back when it can't.
+    ///
+    /// # Errors
+    /// Those of merging the branches' types (1271).
+    fn union_with(
+        &mut self,
+        other: Box<dyn RowSource>,
+        _all: bool,
+        _session: &Session,
+    ) -> Result<std::result::Result<(), Box<dyn RowSource>>> {
+        Ok(Err(other))
+    }
 }
 
 /// The inner side of a nested-loop join: opened once per outer row, so an
@@ -1636,6 +1652,28 @@ impl Union {
             counts: None,
         };
         let branch_types: Vec<Vec<ExprType>> = inputs.iter().map(|i| i.types()).collect();
+        let types = Self::merged(&branch_types, env)?;
+        let coerce = branch_types
+            .iter()
+            .map(|bt| {
+                bt.iter()
+                    .zip(&types)
+                    .map(|(from, to)| coerce_fn(from, to, env))
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            inputs,
+            coerce,
+            types,
+            at: 0,
+            seen: (!all).then(HashSet::new),
+            memory,
+        })
+    }
+
+    /// The types of a union of branches with these column types.
+    fn merged(branch_types: &[Vec<ExprType>], env: Env<'_>) -> Result<Vec<ExprType>> {
         let width = branch_types.first().map_or(0, Vec::len);
         if branch_types.iter().any(|t| t.len() != width) {
             return Err(SqlError::new(
@@ -1660,23 +1698,7 @@ impl Union {
             ty.column = false;
             types.push(ty);
         }
-        let coerce = branch_types
-            .iter()
-            .map(|bt| {
-                bt.iter()
-                    .zip(&types)
-                    .map(|(from, to)| coerce_fn(from, to, env))
-                    .collect()
-            })
-            .collect();
-        Ok(Self {
-            inputs,
-            coerce,
-            types,
-            at: 0,
-            seen: (!all).then(HashSet::new),
-            memory,
-        })
+        Ok(types)
     }
 }
 
@@ -1706,6 +1728,47 @@ impl RowSource for Union {
 
     fn types(&self) -> Vec<ExprType> {
         self.types.clone()
+    }
+
+    fn union_with(
+        &mut self,
+        other: Box<dyn RowSource>,
+        all: bool,
+        session: &Session,
+    ) -> Result<std::result::Result<(), Box<dyn RowSource>>> {
+        // `x UNION y UNION ALL z` keeps `z`'s duplicates: the rows before
+        // are one set and those after are not. Anything else, before the
+        // first row is read, is one list of branches: `x UNION ALL y UNION z`
+        // dedupes all three, which is what the outer union would do.
+        let distinct = self.seen.is_some();
+        if (distinct && all) || self.at > 0 || self.seen.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Ok(Err(other));
+        }
+        let env = Env {
+            s: session,
+            prep: None,
+            counts: None,
+        };
+        let from = other.types();
+        if from.len() != self.types.len() {
+            return Ok(Err(other));
+        }
+        // Only when this union's types stay as they are: then the rows of
+        // the branches so far are the ones the union above would see.
+        if Self::merged(&[self.types.clone(), from.clone()], env)? != self.types {
+            return Ok(Err(other));
+        }
+        self.coerce.push(
+            from.iter()
+                .zip(&self.types)
+                .map(|(f, t)| coerce_fn(f, t, env))
+                .collect(),
+        );
+        self.inputs.push(other);
+        if !all && !distinct {
+            self.seen = Some(HashSet::new());
+        }
+        Ok(Ok(()))
     }
 }
 
