@@ -99,8 +99,6 @@ pub mod node_certs;
 pub mod observe;
 pub mod offload;
 pub mod ops;
-// The feed-driven outbox forwarder's gateway side.
-pub mod outbox_feed;
 pub mod peer;
 pub mod pipeline;
 // Reader sessions: reads served on copies of a tenant's data.
@@ -1003,13 +1001,6 @@ impl peer::PeerHost for PeerHost {
             )
         })?;
         inherited::remote::serve(&svc, &req).await
-    }
-
-    async fn tail_feed(
-        &self,
-        req: sprig_api::proto::internal::TailFeedRequest,
-    ) -> tokio::sync::mpsc::Receiver<sprig_api::proto::internal::TailFeedMessage> {
-        mongo::feed_relay::serve(self.core.engine.tenants.clone(), req)
     }
 }
 

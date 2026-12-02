@@ -14,7 +14,7 @@
 //!
 //! - [`catalog`]: collections in the tenant catalog;
 //! - [`publish`]: the publication wait for new array paths;
-//! - [`changes`]: change streams over the change feed;
+//! - [`changes`]: change streams' options and cursors;
 //! - [`users`]: user and role commands over the tenant's accounts.
 //! - [`logic`]: `sprigCall`, logic-layer functions.
 //! - [`snapshot`]: snapshot reads outside transactions.
@@ -35,7 +35,6 @@ pub mod engine;
 pub mod engine_changes;
 pub mod explain;
 pub mod failpoint;
-pub mod feed_relay;
 pub(crate) mod follow;
 pub(crate) mod handoff;
 pub mod logic;
@@ -276,7 +275,6 @@ pub struct Shared {
     pub(crate) snapshots: snapshot::Snapshots,
     pub(crate) records: retry::Records,
     pub(crate) failpoints: failpoint::FailPoints,
-    pub(crate) feed: Option<changes::ChangeFeed>,
     pub(crate) docs: Option<Arc<catalog::CatalogDocs>>,
     pub(crate) engine: sprig_doc::engine::Engine,
     pub(crate) decoy_secret: [u8; 32],
@@ -409,19 +407,6 @@ impl MongoFrontend {
                 None => c,
             })
         });
-        let feed = match (&d.tenants, &d.dc_store) {
-            (Some(t), Some(dc)) => {
-                let locator: Arc<dyn sprig_catalog::CatalogLocator> = t.locator.clone();
-                match changes::ChangeFeed::new(Arc::clone(&t.global), Arc::clone(dc), locator) {
-                    Ok(f) => Some(f.with_relay(Arc::clone(t))),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "change streams unavailable");
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
         // This gateway's spill directory; stale ones are removed.
         spill::start(d.live.as_ref(), &d.gateway_id);
         let mut decoy_secret = [0u8; 32];
@@ -443,7 +428,6 @@ impl MongoFrontend {
                 .with_vector_sides(Arc::new(vectors::GatewaySides)),
                 None => sprig_doc::engine::Engine::default(),
             },
-            feed,
             docs,
             decoy_secret,
             process_id: bson::oid::ObjectId::new(),

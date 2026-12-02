@@ -10,12 +10,8 @@
 //! - **MongoDB:** a database-wide change stream polled with a 5 ms
 //!   `maxAwaitTimeMS` and batches of 1, while documents go into many new
 //!   collections. Every insert must arrive, once.
-//! - **Redis keyspace notifications from the feed:** SQL writes to keys
-//!   (not Redis commands, so the notifications come from the feed),
-//!   spread over 12 s so the feed loop's 5 s subscriber checks fire
-//!   between them. Every key's notification must arrive, once.
 //!
-//! Needs a gateway with MySQL, HTTP, MongoDB and Redis listeners, and a
+//! Needs a gateway with MySQL, HTTP and MongoDB listeners, and a
 //! tenant user who may create databases:
 //!
 //! ```sh
@@ -23,14 +19,12 @@
 //! export SPRIG_TEST_FC_HTTP=127.0.0.1:34080
 //! export SPRIG_TEST_FC_LOGIN=acme.app:sprig-dev-app
 //! export SPRIG_TEST_FC_MONGO='mongodb://acme.app:sprig-dev-app@127.0.0.1:34717/?authSource=admin&directConnection=true'
-//! export SPRIG_TEST_FC_REDIS=127.0.0.1:34638
 //! export SPRIG_TEST_FC_TABLES=200   # new tables per run (default 200)
 //! cargo test -p sprig-gateway --test feed_cancel_live -- --nocapture --test-threads 1
 //! ```
 //!
-//! Works in the databases `fc_http` and `fc_mongo` and the Redis keys
-//! `fc:*` of the tenant's `redis` database, dropped afterwards. Each test is
-//! skipped without its variables.
+//! Works in the databases `fc_http` and `fc_mongo`, dropped afterwards.
+//! Each test is skipped without its variables.
 
 #![allow(
     clippy::unwrap_used,
@@ -265,112 +259,6 @@ async fn mongo_stream_keeps_every_new_collections_first_document() {
         twice.len()
     );
     let _ = db.drop().await;
-    assert!(missing.is_empty(), "missing: {missing:?}");
-    assert!(twice.is_empty(), "twice: {twice:?}");
-}
-
-/// The keys of the `pmessage` frames in `text` (each frame has the
-/// pattern line, then the channel line, then the event).
-fn channels(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| l.strip_prefix("__keyspace@0__:"))
-        .filter(|k| k.starts_with("fc:") && *k != "fc:*")
-        .map(str::to_owned)
-        .collect()
-}
-
-fn resp(args: &[&str]) -> Vec<u8> {
-    let mut v = format!("*{}\r\n", args.len()).into_bytes();
-    for a in args {
-        v.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
-    }
-    v
-}
-
-#[ignore = "live: needs SPRIG_TEST_FC_SQL, SPRIG_TEST_FC_REDIS, SPRIG_TEST_FC_LOGIN; tools/live/README.md"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn redis_keyspace_notifications_from_the_feed_keep_every_change() {
-    let (Some(sql_url), Some(redis), Some(login)) = (
-        var("SPRIG_TEST_FC_SQL"),
-        var("SPRIG_TEST_FC_REDIS"),
-        var("SPRIG_TEST_FC_LOGIN"),
-    ) else {
-        eprintln!("skipped: set SPRIG_TEST_FC_SQL, SPRIG_TEST_FC_REDIS and SPRIG_TEST_FC_LOGIN");
-        panic!("live test run without its environment: see tools/live/README.md");
-    };
-    let (user, pw) = login.split_once(':').unwrap();
-    let keys = 60;
-    let mut c = sql(&sql_url).await;
-    // Notifications on, and a subscriber.
-    let mut admin = tokio::net::TcpStream::connect(&redis).await.unwrap();
-    let mut sink = vec![0u8; 4096];
-    for cmd in [
-        resp(&["AUTH", user, pw]),
-        resp(&["CONFIG", "SET", "notify-keyspace-events", "KEA"]),
-        // The tenant's Redis database exists after its first write.
-        resp(&["SET", "fcinit", "x"]),
-    ] {
-        admin.write_all(&cmd).await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), admin.read(&mut sink)).await;
-    }
-    let _ = c
-        .query_drop("DELETE FROM redis.db0 WHERE k LIKE 'fc:%'")
-        .await;
-    let mut sub = tokio::net::TcpStream::connect(&redis).await.unwrap();
-    sub.write_all(&resp(&["AUTH", user, pw])).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(2), sub.read(&mut sink)).await;
-    sub.write_all(&resp(&["PSUBSCRIBE", "__keyspace@0__:fc:*"]))
-        .await
-        .unwrap();
-    let reader = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut chunk = vec![0u8; 65536];
-        let mut end = tokio::time::Instant::now() + Duration::from_secs(40);
-        let mut all = false;
-        while let Ok(Ok(k)) = tokio::time::timeout_at(end, sub.read(&mut chunk)).await {
-            if k == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..k]);
-            if !all && channels(&String::from_utf8_lossy(&buf)).len() >= keys {
-                // A little longer, for duplicates.
-                all = true;
-                end = tokio::time::Instant::now() + Duration::from_secs(3);
-            }
-        }
-        buf
-    });
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    // SQL writes, so the notifications come from the feed: one every
-    // 200 ms, across two of the loop's 5 s subscriber checks.
-    for i in 0..keys {
-        must(
-            &mut c,
-            &format!(
-                "INSERT INTO redis.db0 (k, type, v, g, _v) VALUES ('fc:{i}', 'string', 'x', 1, 1)"
-            ),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let buf = reader.await.unwrap();
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let got = channels(&text);
-    let want: Vec<String> = (0..keys).map(|i| format!("fc:{i}")).collect();
-    let (missing, twice) = tally(&got, &want);
-    eprintln!(
-        "redis: {} of {keys} notifications, {} missing, {} twice",
-        got.len(),
-        missing.len(),
-        twice.len()
-    );
-    let _ = c
-        .query_drop("DELETE FROM redis.db0 WHERE k LIKE 'fc:%' OR k = 'fcinit'")
-        .await;
-    admin
-        .write_all(&resp(&["CONFIG", "SET", "notify-keyspace-events", ""]))
-        .await
-        .unwrap();
     assert!(missing.is_empty(), "missing: {missing:?}");
     assert!(twice.is_empty(), "twice: {twice:?}");
 }

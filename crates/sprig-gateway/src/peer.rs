@@ -24,9 +24,10 @@
 //!   members this DC indexes ([`crate::inherited::remote`]).
 //! - `CatalogPeer`: tenants' catalog records in this node's engine, for
 //!   the controller and workers ([`crate::tenant::catalog_records`]).
-//! - `TailFeed`: the change feed of a tenant homed in this DC, for a
-//!   MongoDB change stream opened at a gateway of another DC
-//!   ([`crate::mongo::feed_relay`]).
+//! - `TailFeed`: refused ("serves no change feeds"). It relayed a MariaDB
+//!   tenant's binlog feed to a gateway of another DC; MongoDB change
+//!   streams read the engine's change log now. The method stays in the
+//!   protocol until the API is regenerated.
 //! - `StreamPeer`: a SQL stream append into a partition group this node
 //!   leads, from the node that ran the statement ([`crate::stream_peer`],
 //!   SE981).
@@ -235,9 +236,7 @@ pub trait PeerHost: Send + Sync + 'static {
             "this gateway serves no tenant catalogs",
         ))
     }
-    /// Serves a tenant's feed tail to a gateway of another DC: the first
-    /// message says whether it opened. Hosts without tenant catalogs
-    /// refuse it.
+    /// `TailFeed`: refused; no gateway serves a binlog feed tail any more.
     async fn tail_feed(
         &self,
         req: TailFeedRequest,
@@ -880,22 +879,6 @@ impl Peers {
         Ok(c.watch_changes(req)
             .await
             .map_err(|e| unavailable("change stream relay", e))?
-            .into_inner())
-    }
-
-    /// `TailFeed` on gateway `rec`: the stream of its messages.
-    ///
-    /// # Errors
-    /// 39788 when it can't be reached.
-    pub async fn tail_feed(
-        &self,
-        rec: &GatewayRecord,
-        req: TailFeedRequest,
-    ) -> Result<tonic::Streaming<TailFeedMessage>> {
-        let mut c = self.client(rec)?;
-        Ok(c.tail_feed(req)
-            .await
-            .map_err(|e| unavailable("feed relay", e))?
             .into_inner())
     }
 

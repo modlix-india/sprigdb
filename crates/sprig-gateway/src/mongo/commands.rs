@@ -1269,7 +1269,6 @@ async fn open_engine_change_stream(
         tenant: sprig_common::ids::TenantId(who.tenant),
         db: (db != "admin").then(|| db.to_owned()),
         coll: (!coll.is_empty()).then(|| (coll.to_owned(), coll.to_owned())),
-        tables: None,
         full,
         before,
         pipeline: rest.to_vec(),
@@ -1319,7 +1318,7 @@ async fn open_change_stream(
     rest: &[Document],
     lsid: Option<&[u8]>,
 ) -> Result<Document, MongoError> {
-    use super::changes::{StreamSpec, check_pipeline, parse_stage, token_doc};
+    use super::changes::{check_pipeline, parse_stage};
     let (full, before, resume, all) = parse_stage(stage)?;
     check_pipeline(rest)?;
     // Engine collections: the database is the engine's, or (a deployment
@@ -1344,130 +1343,12 @@ async fn open_change_stream(
         )
         .await;
     }
-    let Some(feed) = c.shared.feed.as_ref() else {
-        return Err(MongoError::new(
-            code::COMMAND_NOT_SUPPORTED,
-            "change streams need the tenant catalog (catalog logins)",
-        ));
-    };
-    let who = owner(c);
-    if db == "admin" && (!all || !coll.is_empty()) {
-        return Err(MongoError::new(
-            code::INVALID_OPTIONS,
-            "$changeStream on admin must be {aggregate: 1} with allChangesForCluster: true",
-        ));
-    }
-    if db != "admin" && all {
-        return Err(MongoError::new(
-            code::INVALID_OPTIONS,
-            "allChangesForCluster is only for the admin database",
-        ));
-    }
-    // Privileges: reading the collection, or the database, as SQL would.
-    let engine = c.shared.engine.clone();
-    let coll_spec = if coll.is_empty() {
-        None
-    } else {
-        let ns = Ns {
-            db: db.to_owned(),
-            coll: coll.to_owned(),
-        };
-        let table = engine
-            .meta(sql, &ns)
-            .await?
-            .map_or_else(|| sprig_doc::meta::table_name(coll), |m| m.table);
-        Some((coll.to_owned(), table))
-    };
-    if db != "admin" {
-        let probe = match &coll_spec {
-            Some((_, t)) => format!(
-                "SELECT 1 FROM {}.{} LIMIT 0",
-                sprig_doc::sql::ident(db),
-                sprig_doc::sql::ident(t)
-            ),
-            None => format!("SHOW TABLES FROM {}", sprig_doc::sql::ident(db)),
-        };
-        if let Err(e) = sql.query(&probe).await
-            && !matches!(e.errno, Some(1146 | 1049))
-        {
-            return Err(sprig_doc::engine::mongo_error(&e));
-        }
-    }
-    let visibility = sql.row_policy_docs();
-    // A stream needs WATCH (MongoDB's `changeStream`) on what it watches,
-    // besides `find`; a database or deployment stream leaves out the
-    // collections without it (their events are hidden).
-    if let (Some(v), Some((_, t))) = (&visibility, &coll_spec)
-        && v.unwatched.contains(&(db.to_lowercase(), t.to_lowercase()))
-    {
-        return Err(MongoError::new(
-            code::UNAUTHORIZED,
-            format!(
-                "not authorized on {db} to execute command {{ aggregate: \"{coll}\", pipeline: [ {{ $changeStream: {{}} }} ] }}: \
-                 WATCH (changeStream) is required"
-            ),
-        ));
-    }
-    // A collection whose binding policies have no MongoDB form (written in
-    // SQL) can't be evaluated per event.
-    if let (Some(v), Some((_, t))) = (&visibility, &coll_spec)
-        && matches!(
-            v.tables.get(&(db.to_lowercase(), t.to_lowercase())),
-            Some(crate::tenant::rls::DocPolicies::Hidden)
-        )
-    {
-        return Err(MongoError::new(
-            39366,
-            "ER_SPRIG_RLS_UNSUPPORTED: a change stream over a collection whose row-level security \
-             policies have no MongoDB form (create them with sprigCreatePolicy) isn't supported",
-        ));
-    }
-    let spec = StreamSpec {
-        tenant: sprig_common::ids::TenantId(who.tenant),
-        db: (db != "admin").then(|| db.to_owned()),
-        coll: coll_spec,
-        tables: c
-            .shared
-            .docs
-            .as_ref()
-            .map(|d| Arc::clone(d) as Arc<dyn super::changes::TableNames>),
-        full,
-        before,
-        pipeline: rest.to_vec(),
-        expanded: super::changes::expanded_of(stage),
-        visibility,
-    };
-    let stream = feed
-        .open(spec, resume.as_ref())
-        .await
-        .inspect_err(|e| super::status::stream_error(owner(c).tenant, e))?;
-    let token = stream.token.clone();
-    let ns = if coll.is_empty() {
-        format!("{db}.$cmd.aggregate")
-    } else {
-        format!("{db}.{coll}")
-    };
-    let bs = body
-        .get_document("cursor")
-        .ok()
-        .and_then(|cd| cd.get("batchSize").and_then(as_i64))
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| *n > 0);
-    let id = c.shared.cursors.open_stream(
-        stream,
-        ns.clone(),
-        who,
-        lsid.map(<[u8]>::to_vec),
-        bs,
-        c.shared.settings().max_cursors,
-    )?;
-    // MongoDB 9.0's option counters; the (empty) first batch.
-    let tenant = owner(c).tenant;
-    super::status::stream_options(tenant, stage, body);
-    super::status::stream_returned(tenant, &[]);
-    Ok(
-        doc! {"cursor": {"firstBatch": [], "postBatchResumeToken": token_doc(&token), "id": id, "ns": ns}, "ok": 1.0},
-    )
+    // Non-tenant logins and the `local` and `config` databases have no
+    // change log.
+    Err(MongoError::new(
+        code::COMMAND_NOT_SUPPORTED,
+        "change streams need the tenant catalog (catalog logins)",
+    ))
 }
 
 fn first_batch(body: &Document, default: usize) -> usize {

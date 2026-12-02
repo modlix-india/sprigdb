@@ -17,7 +17,6 @@ pub mod engine;
 mod ftext;
 pub mod hub;
 mod keyspace_engine;
-mod keyspace_feed;
 pub mod logic;
 mod rls;
 pub mod search;
@@ -295,13 +294,11 @@ pub struct RedisDeps {
 }
 
 impl RedisFrontend {
-    /// Starts keyspace notifications for the tenants of `svc`: from the
-    /// change log for databases on the engine, else from the change feed.
+    /// Starts keyspace notifications for the tenants of `svc`, from the
+    /// change log.
     #[must_use]
     pub fn with_feed(self, svc: Arc<crate::tenant::TenantServices>) -> Self {
-        // Databases on the engine: from the change log.
-        self.node.install_keyspace(&self.env, Arc::clone(&svc));
-        keyspace_feed::FeedNotifier::install(&self.env, svc);
+        self.node.install_keyspace(&self.env, svc);
         self
     }
 }
@@ -915,8 +912,6 @@ pub(crate) struct SqlSession {
     session: Session,
     exec: Box<dyn SessionExec>,
     proto: ProtoState,
-    /// Writes carry `/*sprig ... o=k*/` (`SqlRunner::notified`).
-    notified: bool,
     /// Statements prepared in this session, by text, in order of
     /// preparing.
     prepared: Vec<(String, crate::pipeline::StmtRef)>,
@@ -984,7 +979,6 @@ impl SqlSession {
             session,
             exec,
             proto,
-            notified: false,
             prepared: Vec::new(),
         })
     }
@@ -1108,15 +1102,6 @@ impl SqlSession {
         sql: &str,
         internal: bool,
     ) -> std::result::Result<Collect, SqlError> {
-        // A Redis command's write is marked in the binlog, so the
-        // keyspace notifications from the feed pass over it.
-        let marked;
-        let sql = if self.notified && is_write(sql) {
-            marked = mark(sql);
-            marked.as_str()
-        } else {
-            sql
-        };
         let mut sink = Collect::default();
         // The processlist's text: the first 1,024 characters.
         let end = sql.char_indices().nth(1024).map_or(sql.len(), |(i, _)| i);
@@ -1161,10 +1146,6 @@ impl SqlRunner for SqlSession {
 
     async fn exec(&mut self, sql: &str) -> std::result::Result<u64, SqlError> {
         Ok(self.run(sql).await?.affected)
-    }
-
-    fn notified(&mut self, on: bool) {
-        self.notified = on;
     }
 
     fn client_dc(&mut self, raw: Option<&str>) {
@@ -1235,68 +1216,5 @@ impl SqlRunner for SqlSession {
             columns,
             rows: c.rows,
         })
-    }
-}
-
-/// `sql` with the comment `o=k` where the change feed reads it: before a
-/// plain write; after the verb of each write inside a
-/// guarded batch, whose inner statements MariaDB annotates one by one
-/// without the comments before them.
-fn mark(sql: &str) -> String {
-    let c = sprig_binlog::annotate::notified_comment();
-    let t = sql.trim_start();
-    if !t
-        .get(..16)
-        .is_some_and(|h| h.eq_ignore_ascii_case("BEGIN NOT ATOMIC"))
-    {
-        return format!("{c} {sql}");
-    }
-    let mut out = sql.to_owned();
-    for (from, to) in [
-        ("INSERT INTO ", format!("INSERT {c} INTO ")),
-        ("REPLACE INTO ", format!("REPLACE {c} INTO ")),
-        ("DELETE FROM ", format!("DELETE {c} FROM ")),
-        ("; UPDATE ", format!("; UPDATE {c} ")),
-        ("THEN UPDATE ", format!("THEN UPDATE {c} ")),
-        ("ELSE UPDATE ", format!("ELSE UPDATE {c} ")),
-    ] {
-        out = out.replace(from, &to);
-    }
-    out
-}
-
-/// Whether `sql` is a row write (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`,
-/// or a guarded batch `BEGIN NOT ATOMIC ...`, whose rows MariaDB annotates
-/// with the whole block's text).
-fn is_write(sql: &str) -> bool {
-    let head: String = sql
-        .trim_start()
-        .chars()
-        .take(16)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    ["INSERT", "UPDATE", "DELETE", "REPLACE", "BEGIN NOT ATOMIC"]
-        .iter()
-        .any(|w| head.starts_with(w))
-}
-
-#[cfg(test)]
-mod mark_tests {
-    use super::*;
-
-    #[test]
-    fn marks_writes_where_the_feed_reads_them() {
-        let m = mark("UPDATE `d`.`db0` SET v = 1");
-        assert!(m.starts_with("/*sprig h=") && m.ends_with("*/ UPDATE `d`.`db0` SET v = 1"));
-        let b = mark(
-            "BEGIN NOT ATOMIC SET @a = 1; INSERT INTO x VALUES (1) ON DUPLICATE KEY UPDATE v = 1; IF @a THEN UPDATE y SET v = 2; END IF; DELETE FROM z; END",
-        );
-        // Three writes: the INSERT (its ON DUPLICATE KEY UPDATE is part of
-        // it, not a statement), the UPDATE after THEN, the DELETE.
-        assert_eq!(b.matches("o=k*/").count(), 3, "{b}");
-        assert!(b.contains("ON DUPLICATE KEY UPDATE v = 1"), "{b}");
-        assert!(b.contains("INSERT /*sprig h=") && b.contains("THEN UPDATE /*sprig h="));
-        assert!(is_write(" insert into t values (1)") && is_write("BEGIN NOT ATOMIC END"));
-        assert!(!is_write("SELECT 1") && !is_write("BEGIN"));
     }
 }

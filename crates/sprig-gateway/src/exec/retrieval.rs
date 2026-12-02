@@ -8,9 +8,7 @@
 //!   (a provider's: 39997, not built yet); the columns read through the
 //!   session's information_schema: the text and title are strings, the
 //!   filters plain values, the table has a primary key
-//!   then an ai_retrieval_indexes row (building) and a feed subscription
-//!   rx:i<id> at the feed's position now; the worker's ai_retrieval job
-//!   makes the chunk tables and fills them
+//!   then an ai_retrieval_indexes row (building)
 //! DROP RETRIEVAL INDEX [IF EXISTS] [db.]kb: INDEX on the table; the row
 //!   goes, so searches stop at once; the job drops the chunk tables and
 //!   the subscription when it next reads the row
@@ -87,8 +85,6 @@ use sprig_catalog::store::{Namespace, ObjectKind, ObjectState};
 use sprig_common::ids::{DbId, GroupId, ObjectId, TenantId};
 use sprig_common::names::{SchemaName, quote};
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_feed::subs::{Subscription, Subscriptions};
-use sprig_feed::{ResumeToken, StartAt, TailOptions, TenantTail};
 use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::packets::OkPacket;
 use sprig_proto_mysql::{ColumnDef, StatusFlags};
@@ -846,10 +842,6 @@ impl PassSession {
                 ),
             ));
         };
-        if let Err(e) = register(&svc, tenant, id, &db, &c.table, object).await {
-            let _ = store.delete(&mut conn, id).await;
-            return Err(e);
-        }
         tracing::info!(%tenant, %db, table = %c.table, index = id, name = %c.name, "retrieval index created");
         Ok(())
     }
@@ -1574,68 +1566,6 @@ impl PassSession {
         }
         Ok(visible)
     }
-}
-
-/// Registers index `id`'s feed subscription at the feed's position now:
-/// the worker's job misses no change committed after the index was
-/// created, and its fill covers the rows before.
-async fn register(
-    svc: &Arc<TenantServices>,
-    tenant: TenantId,
-    id: u64,
-    db: &str,
-    table: &str,
-    object: u64,
-) -> Result<()> {
-    let subs = Subscriptions::new(svc.locator.dc_store());
-    let (clusters, placement, names) = crate::http::changes::feed(svc)?;
-    let tail = TenantTail::start(
-        tenant,
-        StartAt::Now,
-        clusters,
-        Arc::clone(&placement),
-        names,
-        TailOptions {
-            progress_every: std::time::Duration::from_millis(500),
-            ..TailOptions::default()
-        },
-    )
-    .await?;
-    let segment = placement
-        .history(tenant)
-        .await?
-        .last()
-        .map_or(0, |h| h.map_version);
-    let token = ResumeToken {
-        tenant,
-        clamp: 0,
-        cluster: tail.cluster().clone(),
-        segment,
-        pos: tail.position().clone(),
-        until: None,
-        progress: true,
-    };
-    drop(tail);
-    let now_ms = u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis()),
-    )
-    .unwrap_or(0);
-    let sub = Subscription {
-        tenant,
-        name: rx::sub_name(id),
-        kind: rx::KIND.to_owned(),
-        ordering: "merged".to_owned(),
-        owner_ref: Some(
-            json!({"retrieval": id, "db": db, "table": table, "object": object}).to_string(),
-        ),
-        state: "active".to_owned(),
-        created_at_ms: now_ms,
-    };
-    subs.register_at(&sub, &token, now_ms)
-        .await
-        .map_err(|e| SprigError::internal(format!("the retrieval index's subscription: {e}")))
 }
 
 #[cfg(test)]

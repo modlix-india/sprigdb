@@ -70,8 +70,6 @@ pub struct GatewayMq {
     /// When each tenant's catalog was last refreshed for routing.
     refreshed: Mutex<HashMap<u64, std::time::Instant>>,
     grants: Mutex<HashMap<GrantKey, Arc<dyn SessionGrants>>>,
-    /// Each cluster's feed-forwarder beat as last read.
-    beats: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     /// Each vhost's `queue.*` settings as last read from its tenant's
     /// catalog (at its open, refresh and store opening): the synchronous
     /// [`MqCatalog::settings`] answers from it while the cache doesn't hold
@@ -193,7 +191,6 @@ impl GatewayMq {
             maria: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
-            beats: Mutex::new(HashMap::new()),
             qsettings: Mutex::new(HashMap::new()),
         }
     }
@@ -569,10 +566,7 @@ impl MqCatalog for GatewayMq {
                 .with_route(route),
         );
         s.set_confirm_replica(self.settings(v).confirm_replica);
-        // The tenant's feed-driven outbox forwarder, registered while the
-        // tables are made; both before the store is used.
-        let (made, ()) = tokio::join!(s.ensure(), crate::outbox_feed::subscribe(&self.svc, tenant));
-        made.map_err(unavailable)?;
+        s.ensure().await.map_err(unavailable)?;
         lock(&self.maria).insert((v.tenant, v.db_id), Arc::clone(&s));
         let s: Arc<dyn MsgStore> = s;
         stores.insert((v.tenant, v.db_id), Arc::clone(&s));
@@ -629,46 +623,6 @@ impl MqCatalog for GatewayMq {
     async fn closed(&self, v: &VhostRef) {
         self.stores.lock().await.remove(&(v.tenant, v.db_id));
         lock(&self.maria).remove(&(v.tenant, v.db_id));
-    }
-
-    /// The tenant's cluster's `queue-forwarder-beats/` beat, in its home DC's
-    /// tier, read at most once a second per cluster. Never for a vhost on
-    /// the engine (no feed forwards its outbox).
-    async fn feed_forwarder_runs(&self, v: &VhostRef) -> bool {
-        const REREAD: Duration = Duration::from_secs(1);
-        if self.on_engine(v).await {
-            return false;
-        }
-
-        let tenant = TenantId(v.tenant);
-        let Ok(cluster) = self.svc.locator.cluster(tenant).await else {
-            return false;
-        };
-        let name = cluster.to_string();
-        if let Some((at, runs)) = lock(&self.beats).get(&name)
-            && at.elapsed() < REREAD
-        {
-            return *runs;
-        }
-        let home = self.svc.locator.home_of(tenant);
-        let dc = self.svc.locator.dc_store();
-        let store = if home == self.svc.dc {
-            dc
-        } else {
-            sprig_meta::TierView::over(&dc, sprig_meta::Tier::Dc(home))
-        };
-        let now = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis()),
-        )
-        .unwrap_or(0);
-        let runs = matches!(
-            sprig_feed::beat::read(&store, &cluster).await,
-            Ok(Some(b)) if b.fresh(now)
-        );
-        lock(&self.beats).insert(name, (std::time::Instant::now(), runs));
-        runs
     }
 }
 

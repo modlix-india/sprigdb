@@ -197,12 +197,56 @@ Policies are table policies, so they apply wherever the table's rows go:
 | MySQL and MariaDB listeners, REST `sql:query` and `sql:execute`, Studio | The gateway's rewrite, then the engine's write checks |
 | MongoDB drivers | Collections are tables: reads and writes go through the same rewrite and checks. MongoDB commands create policies in filter form (below) |
 | Change streams, Kafka change topics, stream triggers, sinks | Each change record is filtered by the reader's `SELECT` policies, over its before and after images: an update whose row becomes visible arrives as an insert, one that becomes hidden as a delete |
+| Redis commands on the storage engine | Policies go on `redis.db<n>`, the key table of Redis database `n`; each command of a user they bind is checked per key. See [Redis databases](#redis-databases) below |
 | Redis keyspace notifications | Filtered the same way, per key |
 | Redis hashes, sets, lists and sorted sets | Their elements follow the policies of the key-value table, so a user sees only the elements of keys they may read |
 | Key-value API namespaces on the storage engine (REST and gRPC `Get`, `Put`, `Delete`, `Scan`, `Exec`) | Policies go on the namespace's key table `db.<ns>`; each call asks the caller's SQL session about its keys, so hidden keys read as absent and writes outside the policies answer 39363; scripts and commands whose keys can't be told answer 39366; the element relations (`<ns>__hash` and the rest) follow the key table, and a policy on one answers 39364. See [Key-value](../data-models/key-value.md#api-namespaces-on-the-storage-engine) |
 | `LOAD DATA` into a protected table | The engine's write checks |
 
 Change records carry some columns in another form than the table, and the filter reads them back as the table types them: binary strings (such as a key-value table's key) as their bytes, `TIMESTAMP` values in the reader's time zone, and `ENUM` and `SET` values as their members' text when the policy compares them with string literals. A policy that uses an `ENUM` or `SET` column any other way, or reads a bit, spatial or vector column, hides every change record of the table from the users it binds; the table itself is filtered as usual.
+
+### Redis databases
+
+On the storage engine, Redis database `n` takes policies as the table `redis.db<n>`: its rows are the keys (`k`, `type`, `v`, `expires_at`), in the SQL database named by `redis.logical_database` (`redis`). That database must exist (`CREATE DATABASE redis`), as for reading Redis keys from SQL.
+
+```sql
+CREATE POLICY own_keys ON redis.db0 FOR ALL TO PUBLIC
+  USING (k LIKE CONCAT('user:', SPRIG_USER_ID(), ':%'))
+  WITH CHECK (k LIKE CONCAT('user:', SPRIG_USER_ID(), ':%'));
+ALTER TABLE redis.db0 ENABLE ROW LEVEL SECURITY;
+```
+
+- **The first statement makes the table.** The first `GRANT` or policy statement that names `redis.db<n>` (`CREATE`, `ALTER`, `DROP` or `SHOW POLICY`, `ALTER TABLE ... ROW LEVEL SECURITY`) gives it catalog objects: `db<n>` and its element tables `db<n>__hash`, `__list`, `__set` and `__zset`. From then on, `CREATE TABLE` of one of these names answers 1050, and `DROP TABLE`, other `ALTER TABLE` changes or `TRUNCATE` of one answer 1347. Your Redis keys need no upgrade step.
+- **One set of policies.** The policies on `db<n>` bind the user's Redis commands on database `n`, the SQL tables and keyspace notifications. The element tables follow `db<n>`'s policies; a policy on one of them answers 39364.
+- **Who is exempt.** As for tables, the owner (a user with `ALTER` on `db<n>`) and `BYPASS RLS` users are exempt unless the security is `FORCE`d. A user no policy binds, and every tenant without such policies, runs Redis commands exactly as before.
+- **`DROP DATABASE redis`** drops the objects and their policies, but keeps the Redis keys. The next statement that names `redis.db<n>` makes it again, with no policy.
+
+For a user the policies bind, each command on database `n` is checked per key:
+
+| Command | Under a binding policy |
+|---|---|
+| Reads (`GET`, `EXISTS`, `HGETALL`, `SMEMBERS`, `ZRANGE`, `LRANGE`, `MGET`, `TYPE`, `TTL`, ...) | A hidden key reads as absent: nil, empty, 0, or `none` for `TYPE` |
+| `KEYS`, `SCAN` | Hidden keys are left out |
+| `DBSIZE` | Counts only the keys the user can see |
+| Writes (`SET`, `HSET`, `APPEND`, `EXPIRE`, `RENAME`, `MSET`, `LPUSH`, `ZADD`, `INCR`, ...) | Every key the command names, its sources included, must be one the user may write; otherwise the command answers `SPRIG RLS_CHECK_FAILED 39363` and changes nothing |
+| `DEL`, `UNLINK`, `GETDEL` | A hidden key reads as absent (0 or nil) and stays |
+| A pipeline | Its commands run one at a time, each as if sent alone; each sees the one before |
+| `MULTI`/`EXEC` | Each command is checked before the transaction, in the database it runs in (a `SELECT` inside moves the rest). A refused command's error takes its place in `EXEC`'s reply and the others run, as Redis treats a command that fails at run time. A key an earlier command of the transaction wrote counts as the user's own |
+| `WATCH` | A hidden key is watched as a key that never changes, so another user's change to it never aborts the transaction (or reveals itself) |
+| Keyspace notifications, `PUBSUB CHANNELS` | A key's name reaches the user only when the row `(k, NULL, NULL, NULL)` passes their `SELECT` policies, or the key is visible to them |
+
+These commands answer `SPRIG RLS_UNSUPPORTED 39366`:
+
+- `SORT` with `BY` or `GET`, `RANDOMKEY` and `FLUSHDB`, on a database whose policies bind the user;
+- any command whose keys can't be told from its arguments, `FT.*` among them, on such a database;
+- scripts (`EVAL`, `EVALSHA`, `FCALL`, and an `EXEC` that holds one) while any Redis database of the tenant has policies that bind the user, since a script may `SELECT` any database;
+- `FLUSHALL`, `SWAPDB`, `MOVE` and `COPY ... DB` when a database they reach has policies that bind the user, even when they are sent from a database without policies.
+
+Run these as a user the policies don't bind.
+
+**What it costs.** Without a policy that binds the user, there is no measurable cost: in our tests `SET` ran at about 16,000-18,000 and `GET` at about 62,000-66,000 operations a second on one gateway, the same as before, with policies on other databases or with a policy that doesn't bind the user. A user a policy binds pays one (`GET`) to three (`SET`) SQL statements per command, and a pipeline loses its one-commit batch: in the same test, about 500-1,700 `SET` and 500-2,100 `GET` a second.
+
+**Limits.** As for key-value API namespaces, the check and the command are separate steps: a change to a key between them, by a session the policies let write it, isn't checked again. A policy that reads SQL session variables sees the check's own session, not one a client set through `SPRIG.QUERY`.
 
 ### Policies from MongoDB drivers
 
@@ -272,7 +316,6 @@ The rules:
 
 ## Not supported yet
 
-- **Redis databases on the storage engine.** A Redis database (`redis.db<n>`) on the engine has no catalog object, so it takes no policy yet; per-key policies work on key-value API namespaces.
 - **Claims without a token.** Password logins (HTTP Basic with a password among them) and API keys carry no token, so `SPRIG_CLAIM` returns `NULL` there; put per-user values in account attributes and read them with `SPRIG_USER_ATTR`.
 
 ## Related

@@ -302,16 +302,6 @@ The message is stored and routed when it is due, so bindings added in the meanti
 - **Owner failover.** When a queue's owner gateway stops, deliveries pause until another gateway takes the queue over: up to the 10-second lease, plus `queue.takeover_grace_ms` (2,000 ms) during which consumers that re-attach keep the deliveries they hold. Publishes waiting on an unreachable owner fail with `ER_SPRIG_MQ_OWNER_MOVED` (39260, retryable); republish them.
 - **Leader changes.** Queues follow the tenant's data: when another node becomes its leader, AMQP connections end with their queue owners, and clients reconnect.
 
-## Changes of a table to an exchange
-
-To publish every committed change of a table to an exchange, set `queue.change_exchange` on the table:
-
-```sql
-ALTER TABLE orders SPRIG SET (queue.change_exchange = 'orders.changes');
-```
-
-Each change is published to that exchange, in the table's database, with routing key `<db>.<table>.<op>` (for example `shop.orders.u`) and the [change topic](streams.md) envelope as a JSON body. Changes are published as the user who ran the `ALTER TABLE`, so that user's privileges and row-level security decide what is sent: an update that hides or reveals a row goes out as a delete or an insert. Each change goes into each queue exactly once, in commit order: it has a fixed message id, and a queue takes an id only once, even when the change is published again after a crash (within a day). Reset the setting to stop. Consumers that need replay should read a change topic instead. See [Change feed](../concepts/change-feed.md).
-
 ## Queues for every tenant
 
 A tenant can declare exchanges, queues and bindings that every member tenant gets its own instance of, in its own database and storage:
@@ -385,7 +375,6 @@ A virtual host's queues live in the tenant's placement unit, and each queue is s
 | `queue.delivery_limit_default` | 20 | object, database, tenant, global | Quorum queues' delivery limit |
 | `queue.confirm_mode` | `commit` | object, database, tenant, global | Confirm after the commit, or after a replica applied it (`replica`) |
 | `queue.delay_max_ms` | 4294967295 | tenant, global | Longest `x-delay` |
-| `queue.change_exchange` | empty | object | Publish the table's changes to this exchange |
 | `queue.forwarder` | `feed` | object, database, tenant, global | Forward transactional publishes from the change feed in commit order (`feed`), or by polling in insert order (`poll`) |
 | `queue.forward_fallback_ms` | 2000 | object, database, tenant, global | Age after which a polling fallback forwards a transactional publish |
 | `queue.owner_cache_mb` | 64 | object, database, tenant, cluster, dc, global | Ready messages a queue owner keeps in memory |

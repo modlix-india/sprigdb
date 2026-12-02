@@ -52,13 +52,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::Result;
-use sprig_common::ids::{ObjectId, TenantId};
-use sprig_feed::{
-    ChangeEvent, Clusters, FeedItem, Op, PlacementView, StartAt, TailOptions, TenantTail,
-};
+use sprig_common::ids::ObjectId;
+use sprig_feed::{ChangeEvent, Op};
 use sprig_inherit::handover::{self, Gtid, Handover, Verdict};
 use sprig_inherit::{InheritState, SpaceId};
 use tokio::sync::mpsc;
@@ -348,75 +345,11 @@ impl Mapper {
     }
 
     /// The copies' handovers on the tenant edges into the line's tenants
-    /// for `db`.`table`, by place in the line: `None` for an edge
-    /// without a materialized copy, or whose copy has no state yet (a seed
-    /// that hasn't begun reads later than any change the stream has).
-    /// Read now, after the batch's changes arrived.
-    pub(super) async fn handovers(
-        &self,
-        svc: &crate::tenant::TenantServices,
-        db: &str,
-        table: &str,
-    ) -> Vec<Option<Handover>> {
-        let mut out = vec![None; self.line.len()];
-        for (k, pair) in self.line.windows(2).enumerate() {
-            let k = k + 1;
-            let (parent, child) = (&pair[0], &pair[1]);
-            let materialized = matches!(
-                sprig_inherit::plan::tenant_edge(parent, child, db, table, false),
-                Ok(Some(up)) if up.share.mode == sprig_inherit::model::MergeMode::Materialized
-            );
-            if !materialized {
-                continue;
-            }
-            let Some(st) = child.ext.get::<InheritState>(sprig_inherit::MODULE) else {
-                continue;
-            };
-            let Some(o) = child
-                .database(&sprig_catalog::ddl::database_key(db, false))
-                .and_then(|d| st.object_named_ci(d.db_id, table))
-            else {
-                continue;
-            };
-            let Ok(schema) = sprig_inherit::plan::physical_schema(child, db, false) else {
-                continue;
-            };
-            let read = async {
-                let cluster = svc.locator.cluster(child.tenant).await?;
-                let pool = svc.locator.ctl_pool(&cluster).await?;
-                let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-                    sprig_common::SprigError::new(
-                        sprig_common::SprigCode::BackendUnavailable,
-                        e.to_string(),
-                    )
-                })?;
-                sprig_inherit::copy::load_states(&mut conn, child.tenant, &schema).await
-            };
-            match read.await {
-                Ok(rows) => {
-                    out[k] = rows
-                        .into_iter()
-                        .find(|(key, _)| {
-                            key.object == o.object_id && key.share == sprig_inherit::copy::UPSTREAM
-                        })
-                        .map(|(_, info)| info.handover);
-                }
-                Err(e) => {
-                    // Unknown: the line's verdicts fall back to what the
-                    // view reads now.
-                    tracing::warn!(tenant = %child.tenant, error = %e, "a copy's handover wasn't read for a change stream");
-                    out[k] = Some(Handover::At {
-                        source: String::new(),
-                        child: String::new(),
-                    });
-                }
-            }
-        }
-        out
-    }
-
-    /// [`Self::handovers`] for copies on engine databases: their state rows
-    /// in the child tenants' catalog records (`m/inherit/copies/`), whose
+    /// for `db`.`table`, by place in the line: `None` for an edge without
+    /// a materialized copy, or whose copy has no state yet (a seed that
+    /// hasn't begun reads later than any change the stream has). Read now,
+    /// after the batch's changes arrived, from the copies' state rows in
+    /// the child tenants' catalog records (`m/inherit/copies/`), whose
     /// handover is a pair of engine commit timestamps in the form the
     /// handover rules compare engine changes in (`0-0-<cts>`: one clock for
     /// every unit of the node).
@@ -469,7 +402,7 @@ impl Mapper {
         out
     }
 
-    /// Whether `m`'s change counts, given [`Self::handovers`] of its table;
+    /// Whether `m`'s change counts, given [`Self::engine_handovers`] of its table;
     /// `None` for a change inside the tenant (what the view reads now
     /// decides).
     pub(super) fn verdict(&self, m: &Mapped, edges: &[Option<Handover>]) -> Option<Verdict> {
@@ -902,122 +835,11 @@ pub(super) async fn probe(
     Ok(crate::exec::inherit_probe::answer(req, &rows))
 }
 
-/// Tails the feeds of `tenant`'s ancestors that its inheritable objects
-/// read through (nearest first, while an edge continues), from now; their
-/// items in one channel. `None` when there is none.
-pub(super) async fn ancestor_tails(
-    svc: &crate::tenant::TenantServices,
-    tenant: TenantId,
-    clusters: &Arc<dyn Clusters>,
-    placement: &Arc<dyn PlacementView>,
-    names: &Arc<dyn sprig_feed::names::Resolver>,
-) -> Option<mpsc::Receiver<Result<FeedItem>>> {
-    let cat = svc
-        .cache
-        .get(tenant, Freshness::Cached { min_version: 0 })
-        .await
-        .ok()?;
-    let st = cat.ext.get::<InheritState>(sprig_inherit::MODULE)?;
-    if st.objects().next().is_none() || cat.ancestry.is_empty() {
-        return None;
-    }
-    let mut line: Vec<Arc<TenantCatalog>> = Vec::new();
-    for a in cat.ancestry.iter() {
-        line.push(
-            svc.cache
-                .get(a.id, Freshness::Cached { min_version: 0 })
-                .await
-                .ok()?,
-        );
-    }
-    line.push(Arc::clone(&cat));
-    let mut tenants = Vec::new();
-    let mut j = line.len() - 1;
-    while j >= 1 {
-        let (parent, child) = (&line[j - 1], &line[j]);
-        let Some(cs) = child.ext.get::<InheritState>(sprig_inherit::MODULE) else {
-            break;
-        };
-        let edge = cs.objects().any(|o| {
-            child.databases.get(o.db).is_some_and(|d| {
-                matches!(
-                    sprig_inherit::plan::tenant_edge(parent, child, &d.name, &o.table, false),
-                    Ok(Some(_))
-                )
-            })
-        });
-        if !edge {
-            break;
-        }
-        tenants.push(parent.tenant);
-        j -= 1;
-    }
-    if tenants.is_empty() {
-        return None;
-    }
-    let (tx, rx) = mpsc::channel(256);
-    for t in tenants {
-        let tail = TenantTail::start(
-            t,
-            StartAt::Now,
-            Arc::clone(clusters),
-            Arc::clone(placement),
-            Arc::clone(names),
-            TailOptions {
-                progress_every: std::time::Duration::from_millis(500),
-                // The parents' copies of their own tenant edges.
-                keep_internal: vec!["__sprig_ih_".to_owned()],
-                ..TailOptions::default()
-            },
-        )
-        .await;
-        let mut tail = match tail {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::warn!(tenant = %t, error = %e, "a parent tenant's feed can't be tailed for a change stream");
-                continue;
-            }
-        };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            loop {
-                match tail.next().await {
-                    Ok(i) => {
-                        if tx.send(Ok(i)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(tenant = %t, error = %e, "a parent tenant's feed stopped for a change stream");
-                        return;
-                    }
-                }
-            }
-        });
-    }
-    Some(rx)
-}
-
-/// The next item of the stream's own feed or of a parent tenant's
-/// (`true`: its own).
-pub(super) async fn next(
-    tail: &mut super::OwnFeed,
-    above: &mut Option<mpsc::Receiver<Result<FeedItem>>>,
-) -> (bool, Result<FeedItem>) {
-    match above {
-        None => (true, tail.next().await),
-        Some(rx) => tokio::select! {
-            i = tail.next() => (true, i),
-            Some(i) = rx.recv() => (false, i),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use sprig_common::ids::{ClusterId, DbId, GroupId, ShardId};
+    use sprig_common::ids::{ClusterId, DbId, GroupId, ShardId, TenantId};
     use sprig_settings::Registry;
 
     /// A child tenant `child` whose subscriber reads its root space.

@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-710 settings in 62 groups.
+709 settings in 62 groups.
 
 ## `advisor`
 
@@ -724,7 +724,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `queue.change_exchange` | text | `` | object | - | live | Publish the object's changes to this exchange |
 | `queue.confirm_mode` | text | `commit` | object, database, tenant, global | commit, replica | live | Publisher confirms after commit or after a replica applied it |
 | `queue.default_type` | text | `classic` | object, database, tenant, global | classic, quorum | live | Queue type when none is declared |
 | `queue.delay_max_ms` | int | `4294967295` | tenant, global | 0 to 4294967295 | live | Longest x-delay of a delayed message |

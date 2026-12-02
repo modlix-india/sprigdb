@@ -253,9 +253,8 @@ pub(super) async fn open(
 }
 
 /// The parent tenants of `tenant` whose records its inheritable tables of
-/// `database` read through, nearest first, while an edge continues (as the
-/// MariaDB feed's `inherit::ancestor_tails` picks them). Empty when the
-/// tenant inherits nothing there.
+/// `database` read through, nearest first, while an edge continues. Empty
+/// when the tenant inherits nothing there.
 async fn parent_line(
     svc: &crate::tenant::TenantServices,
     tenant: TenantId,

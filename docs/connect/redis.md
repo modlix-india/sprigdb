@@ -187,6 +187,12 @@ See also [Search](../data-models/search.md#query-from-redis).
 - **A tenant's keys live together.** Every Redis database of a tenant is in the tenant's own placement unit, so a `MULTI` or a script commits at once, whatever keys it touches. Hash tags are accepted and change nothing.
 - **Your grants apply.** A user who isn't a tenant administrator needs SQL grants on the Redis logical database (`redis` by default) to read or write its keys. A refused command answers `NOPERM this user has no permissions to run this command on this data: ...`.
 - **Commands on one key are linearizable.** Writes of a key run one after another; reads see the latest committed version.
+- **Row-level security applies per key.** Policies on `redis.db<n>` (see [Row-level security](../security/row-level-security.md#redis-databases)) limit a user they bind to the keys the policies allow: hidden keys read as absent, `KEYS`, `SCAN` and `DBSIZE` leave them out, and a write to a key outside the policies answers 39363. For such a user these answer `SPRIG RLS_UNSUPPORTED 39366`:
+  - `SORT` with `BY` or `GET`, `RANDOMKEY`, `FLUSHDB`, and any command whose keys can't be told from its arguments (`FT.*` among them), on a database whose policies bind the user;
+  - scripts (`EVAL`, `EVALSHA`, `FCALL`, and an `EXEC` that holds one) while any Redis database of the tenant has policies that bind the user;
+  - `FLUSHALL`, `SWAPDB`, `MOVE` and `COPY ... DB` when a database they reach has policies that bind the user.
+
+  A bound user's pipeline runs one command at a time, and each command costs one to three SQL statements, so in our test that user ran about 500 to 2,000 `SET` or `GET` a second on one gateway, against 16,000 to 66,000 for users no policy binds. Those users, and tenants without such policies, pay nothing.
 
 ### Settings
 
@@ -276,6 +282,8 @@ SPRIG REDIS_UNSUPPORTED 39840 XADD is ...
 | `SPRIG REDIS_PUBSUB_UNAVAILABLE 39848` | No pub/sub hub reachable | Retry |
 | `SPRIG REDIS_LUA_BUDGET_EXCEEDED 39850` | A script ran over its time or memory budget; its writes are rolled back | Shorten the script or raise the limit |
 | `SPRIG REDIS_LUA_UNDECLARED_KEY 39851` | A script used a key not in `KEYS` | Pass every key in `KEYS` |
+| `SPRIG RLS_CHECK_FAILED 39363` | A write to a key that row-level security doesn't let you write | Write only keys your policies allow |
+| `SPRIG RLS_UNSUPPORTED 39366` | A command row-level security can't check for you (the list is under [How it differs from a Redis server](#how-it-differs-from-a-redis-server)) | Run it as a user the policies don't bind |
 | `SPRIG KV_INVALID_KEY 39723` | A key over 1,024 bytes | |
 | `SPRIG KV_VALUE_INVALID 39724` | A value over 16 MiB | |
 | `SPRIG KV_ELEMENT_TOO_LONG 39731` | A hash field or member over 2,024 bytes | |

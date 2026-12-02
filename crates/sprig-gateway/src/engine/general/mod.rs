@@ -32,7 +32,10 @@
 //!   `await`: it is planned, run to its last row and dropped between two
 //!   awaits, with the rows collected. A statement that reads many rows
 //!   moves off the runtime's worker (`block_in_place`) after its first
-//!   stretch.
+//!   stretch. A write's `SELECT` whose answer its writes can't change
+//!   hands its rows to the write a batch at a time instead ([`RowStream`],
+//!   SE1230): the plan stays where it is between batches, and each batch
+//!   is written with the transaction the plan's storage lends back.
 //! - **Reads are consistent reads** at the transaction's read view. A
 //!   locking clause, and any `SELECT` inside a SERIALIZABLE transaction,
 //!   read the rows as they are now and lock what they read, as the
@@ -576,6 +579,24 @@ impl Seed {
     }
 }
 
+/// Where a write's `SELECT` hands its rows as it finds them, instead of
+/// collecting them all first (`multiwrite`, SE1230).
+pub(crate) trait RowStream {
+    /// Once planned: whether the rows go to [`RowStream::take`] a batch at
+    /// a time (`false`: they are collected, as for any `SELECT`).
+    fn streams(&mut self, explain: &[sprig_plan::ExplainRow]) -> bool;
+    /// One batch of rows, written in `tx` (the statement's transaction,
+    /// lent back by the plan's storage) before the next row is read.
+    ///
+    /// # Errors
+    /// The write's: the statement stops there.
+    fn take(&mut self, tx: &mut Tx, rows: &[Vec<Datum>]) -> Result<()>;
+}
+
+/// Rows a streamed write's `SELECT` hands over at a time (SE1230): one
+/// store batch.
+const STREAM_BATCH: usize = 256;
+
 /// What a general `SELECT` gave.
 #[derive(Debug)]
 #[allow(clippy::struct_field_names)] // `rows.rows`: the rows of the answer
@@ -742,6 +763,7 @@ impl Engine {
         tx: Option<Tx>,
         a: &RunArgs<'_>,
         lock: Option<Lock>,
+        mut stream: Option<&mut dyn RowStream>,
     ) -> (Option<Tx>, Result<Rows>) {
         // Without a transaction storage holds no rows: the plan is only
         // described.
@@ -874,6 +896,38 @@ impl Engine {
             }
             let mut rows = Vec::new();
             let mut done = dry;
+            // A write's rows, a batch at a time (SE1230): only off the
+            // runtime's worker (each batch's writes are awaited on this
+            // thread), and only when the plan lets the write stream.
+            if let Some(s) = stream.as_mut()
+                && off_worker
+                && !g.explain
+                && g.analyze.is_none()
+                && s.streams(&plan.explain)
+            {
+                done = true;
+                let mut batch = Vec::with_capacity(STREAM_BATCH);
+                loop {
+                    let next = plan.source.next(&mut ctx)?;
+                    let end = next.is_none();
+                    batch.extend(next);
+                    if !batch.is_empty() && (end || batch.len() >= STREAM_BATCH) {
+                        let wrote = storage.with_tx(|tx| s.take(tx, &batch)).unwrap_or_else(|| {
+                            Err(SprigError::internal(
+                                "engine: a write's rows without a transaction",
+                            ))
+                        });
+                        batch.clear();
+                        if let Err(e) = wrote {
+                            refused = Some(e);
+                            break;
+                        }
+                    }
+                    if end {
+                        break;
+                    }
+                }
+            }
             // The first stretch runs where it is; a statement that is
             // still reading after it leaves the runtime's worker to the
             // other sessions.
@@ -1000,7 +1054,7 @@ impl Engine {
         // An autocommit statement's reads lock only for its locking clause
         // (a SERIALIZABLE autocommit read is a consistent read).
         let lock = g.lock.map(|l| lock_of(l, false));
-        let (tx, r) = Self::general_exec(g, spaces, Some(tx), a, lock);
+        let (tx, r) = Self::general_exec(g, spaces, Some(tx), a, lock, None);
         let Some(tx) = tx else {
             return Err(SprigError::internal(
                 "engine: a statement lost its transaction",
@@ -1031,6 +1085,35 @@ impl Engine {
         a: &RunArgs<'_>,
         txn: &mut SessionTxn,
     ) -> Result<Rows> {
+        self.general_run_in_with(g, a, txn, None).await
+    }
+
+    /// [`Engine::general_run_in`] for a write's `SELECT` (`multiwrite`):
+    /// when `stream` takes them ([`RowStream::streams`]), the rows go to
+    /// it a batch at a time as they are found, written before the next are
+    /// read, and the answer comes back without rows; otherwise they are
+    /// collected as for any `SELECT` (SE1230). An error of a write undoes
+    /// the whole statement, as one of the `SELECT` does.
+    ///
+    /// # Errors
+    /// As for [`Engine::general_run_in`], and the writes'.
+    pub(crate) async fn general_stream_in(
+        &self,
+        g: &General,
+        a: &RunArgs<'_>,
+        txn: &mut SessionTxn,
+        stream: &mut (dyn RowStream + Send),
+    ) -> Result<Rows> {
+        self.general_run_in_with(g, a, txn, Some(stream)).await
+    }
+
+    async fn general_run_in_with(
+        &self,
+        g: &General,
+        a: &RunArgs<'_>,
+        txn: &mut SessionTxn,
+        stream: Option<&mut (dyn RowStream + Send)>,
+    ) -> Result<Rows> {
         let Some(tx) = txn.statement() else {
             return Err(SprigError::internal("engine: no open transaction"));
         };
@@ -1057,7 +1140,8 @@ impl Engine {
         let Some(owned) = txn.lend() else {
             return Err(SprigError::internal("engine: no open transaction"));
         };
-        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock);
+        let stream = stream.map(|s| s as &mut dyn RowStream);
+        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, stream);
         let Some(owned) = owned else {
             return Err(SprigError::internal(
                 "engine: a statement lost its transaction",
@@ -1105,7 +1189,7 @@ impl Engine {
         let Some(owned) = txn.lend() else {
             return Err(SprigError::internal("engine: no open transaction"));
         };
-        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock);
+        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, None);
         let Some(owned) = owned else {
             return Err(SprigError::internal(
                 "engine: a statement lost its transaction",
@@ -1203,7 +1287,7 @@ impl Engine {
         // The locking clause too: a statement refused under it (hybrid
         // search) is refused at PREPARE, not only at each EXECUTE.
         let lock = g.lock.map(|l| lock_of(l, false));
-        Self::general_exec(g, spaces, None, &a, lock)
+        Self::general_exec(g, spaces, None, &a, lock, None)
             .1
             .map(|ran| ran.columns)
     }

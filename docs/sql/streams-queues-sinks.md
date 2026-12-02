@@ -196,14 +196,6 @@ CALL sprig.mq_publish('orders', 'order.paid.eu',
 CALL sprig.mq_info('billing');
 ```
 
-### Publishing a table's changes to an exchange
-
-```sql
-ALTER TABLE table_name SPRIG SET (queue.change_exchange = 'exchange_name')
-```
-
-Every committed row change of the table is published to the exchange; an empty value stops it.
-
 ## Connections
 
 A connection holds where a sink delivers and the credentials it uses. Credentials are sealed with the tenant's sink key and never shown or logged: `SHOW CREATE CONNECTION` and the logs replace them.

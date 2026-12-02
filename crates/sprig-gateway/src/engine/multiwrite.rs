@@ -23,6 +23,21 @@
 //! assignments run left to right on the row as the single-table path
 //! does, and only one holding a subquery is worked out beforehand.
 //!
+//! Rows a batch at a time (SE1230): when nothing the statement writes can
+//! change what its `SELECT` still has to find, the `SELECT` hands its rows
+//! to the writes 256 at a time, each batch written before the next row is
+//! read, instead of collecting every row first ([`StreamRule`]). That
+//! holds for one target table read once: no other table is written, no
+//! subquery, derived table, view or second reference reads it, no column
+//! the `UPDATE` can change is in its primary key or in the index the plan
+//! reads it through, no foreign key can cascade from it, and the plan
+//! reads it first (after tables of one row), so each of its rows is read
+//! before it is written and never again. The rows, values, locks, `LIMIT`,
+//! counts and warnings are then the ones collecting gives. Otherwise
+//! (several targets, a join that reads the target again per row, a
+//! self-join, a key or index column changed) every row is collected
+//! first, its memory charged to the governor (SE1111).
+//!
 //! Rules that differ between the ports: MySQL 8.4 refuses `ORDER BY` and
 //! `LIMIT` on a multi-table `UPDATE` (1221) and `DELETE` (1064), and a
 //! target table read again in a subquery (1093); MariaDB 11.8 takes all
@@ -39,7 +54,7 @@ use sqlparser::ast::{SetExpr, Statement, TableFactor};
 use sqlparser::parser::Parser;
 
 use super::exec::Outcome;
-use super::general::{General, RunArgs};
+use super::general::{General, RowStream, RunArgs};
 use super::plan::{self, BindCtx, Plan};
 use super::row::Datum;
 use super::session::SessionTxn;
@@ -55,6 +70,74 @@ pub(crate) struct MultiWrite {
     pub targets: Vec<Target>,
     /// An `UPDATE` (else a `DELETE`).
     pub update: bool,
+    /// When the rows may be written a batch at a time as the `SELECT`
+    /// finds them (SE1230); `None`: they are collected first.
+    pub stream: Option<StreamRule>,
+}
+
+/// What lets a [`MultiWrite`] write its rows as its `SELECT` finds them
+/// (SE1230), as far as binding can tell: one target table, read by one
+/// reference only, no foreign key that cascades from it, no primary-key
+/// column the `UPDATE` can change. The plan then decides
+/// ([`StreamRule::allows`]).
+#[derive(Debug)]
+pub(crate) struct StreamRule {
+    /// The name the target is read under (its alias, else its name).
+    pub alias: String,
+    /// The target's indexes (lower case) holding a column the `UPDATE`
+    /// can change: a plan reading the target through one could meet a
+    /// written row again.
+    pub touched: Vec<String>,
+    /// The `FROM` is the target alone: no row of it comes twice, so the
+    /// rows written need no remembering.
+    pub alone: bool,
+}
+
+impl StreamRule {
+    /// Whether the plan `explain` describes reads every row of the target
+    /// once, before any of it is written: the target is the first table of
+    /// the outermost query block, after only tables of at most one row
+    /// (`const`), and is not read through an index the `UPDATE` changes.
+    pub(crate) fn allows(&self, explain: &[sprig_plan::ExplainRow]) -> bool {
+        let Some(top) = explain.first().map(|r| r.id) else {
+            return false;
+        };
+        let rows = explain
+            .iter()
+            .filter(|r| r.id == top)
+            .filter_map(|r| r.table.as_deref().map(|t| (t, r)));
+        // The target's name names one table of the block only.
+        let named = explain
+            .iter()
+            .filter(|r| {
+                r.table
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&self.alias))
+            })
+            .count();
+        if named != 1 {
+            return false;
+        }
+        for (t, r) in rows {
+            if t.eq_ignore_ascii_case(&self.alias) {
+                let access = r.access.as_deref().unwrap_or("");
+                if access == "fulltext" || access.starts_with("index_merge") {
+                    return false;
+                }
+                return !r.key.as_deref().is_some_and(|k| {
+                    k.split(',').any(|k| {
+                        self.touched
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(k.trim()))
+                    })
+                });
+            }
+            if r.access.as_deref() != Some("const") {
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// One target table.
@@ -890,11 +973,98 @@ fn plans(
             .map(|t| objects.contains(&t.def.object))
             .collect(),
     );
+    let stream = stream_rule(cx, &p, &fs, &chosen, &sets, &targets, &g, opts);
     Ok(Some(MultiWrite {
         select: g,
         targets,
         update: p.update,
+        stream,
     }))
+}
+
+/// [`StreamRule`] for a bound write, `None` when its rows must be
+/// collected first whatever the plan (SE1230).
+#[allow(clippy::too_many_arguments)]
+fn stream_rule(
+    cx: &BindCtx<'_>,
+    p: &Parts<'_>,
+    fs: &[Factor],
+    chosen: &[usize],
+    sets: &[(usize, usize, &str)],
+    targets: &[Target],
+    g: &General,
+    opts: LexOptions,
+) -> Option<StreamRule> {
+    // One target table: no write reaches a table the SELECT reads but it.
+    let ([fi], [t]) = (chosen, targets) else {
+        return None;
+    };
+    let f = &fs[*fi];
+    let (def, db) = f.def.as_ref()?;
+    // Read by one reference only: no self-join, no subquery or derived
+    // table naming it, no view (whose tables the text doesn't show).
+    if fs
+        .iter()
+        .filter(|x| x.def.as_ref().is_some_and(|(d, _)| d.object == def.object))
+        .count()
+        != 1
+        || !g.views.uses.is_empty()
+    {
+        return None;
+    }
+    let texts = std::iter::once(p.refs)
+        .chain(p.filter)
+        .chain(p.order)
+        .chain(sets.iter().map(|(_, _, v)| *v));
+    for text in texts {
+        if subquery_tables(text, opts)
+            .iter()
+            .any(|parts| names_target(cx, parts, def, *db))
+        {
+            return None;
+        }
+    }
+    // No cascade: nothing references the table (its own checks of its
+    // parents only read them).
+    if let Some(fk) = &t.plan.fks
+        && fk
+            .tables
+            .get(&def.object)
+            .is_none_or(|n| !n.children.is_empty())
+    {
+        return None;
+    }
+    // The columns an UPDATE can change: those it sets, generated ones and
+    // `ON UPDATE CURRENT_TIMESTAMP` ones.
+    let mut touched = Vec::new();
+    if p.update {
+        let changes: Vec<usize> = sets
+            .iter()
+            .map(|(_, c, _)| *c)
+            .chain(def.generated_cols.iter().copied())
+            .chain(
+                def.columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.on_update_now)
+                    .map(|(i, _)| i),
+            )
+            .collect();
+        if !def.hidden && def.pk.iter().any(|c| changes.contains(c)) {
+            return None;
+        }
+        touched = def
+            .indexes
+            .iter()
+            .filter(|x| x.cols.iter().any(|c| changes.contains(c)))
+            .map(|x| x.name.to_lowercase())
+            .collect();
+    }
+    Some(StreamRule {
+        alias: f.visible.clone(),
+        touched,
+        alone: fs.len() == 1,
+    })
 }
 
 /// A multi-table `UPDATE` or `DELETE` (or `DELETE t FROM ...`) run row
@@ -1073,10 +1243,114 @@ pub(crate) fn rows_select(
     }))
 }
 
+/// The writes of a [`MultiWrite`]: each target row once, with what its
+/// first match gave, counting and keeping the writes' warnings. It takes
+/// the rows collected, or a batch at a time from the `SELECT` (SE1230).
+struct Writer<'a> {
+    engine: &'a Engine,
+    w: &'a MultiWrite,
+    tenant: u64,
+    /// The target rows written so far, per target (unless the `FROM` is a
+    /// streamed target alone, whose rows come once each).
+    seen: Vec<HashSet<String>>,
+    /// What `seen` holds, charged to the governor while streaming.
+    seen_bytes: u64,
+    held: Option<super::memgov::Charge>,
+    matched: u64,
+    changed: u64,
+    conds: Vec<super::assign::Condition>,
+    params: Vec<Datum>,
+    /// The runtime the streamed batches' writes run on.
+    runtime: tokio::runtime::Handle,
+    /// The plan let the rows come a batch at a time ([`RowStream::streams`]).
+    streaming: bool,
+}
+
+/// The step in which a streamed write charges the keys it remembers.
+const SEEN_CHARGE_STEP: u64 = 4 << 20;
+
+impl Writer<'_> {
+    /// Writes the target rows of `rows` (the `SELECT`'s) in `tx`. An error
+    /// leaves the undoing to the caller.
+    async fn write(&mut self, tx: &mut super::store::Tx, rows: &[Vec<Datum>]) -> Result<()> {
+        let remember = !(self.streaming && self.w.stream.as_ref().is_some_and(|r| r.alone));
+        for row in rows {
+            for (n, t) in self.w.targets.iter().enumerate() {
+                let key = &row[t.keys.clone()];
+                // A row matched again (another row of a joined table) is
+                // written once, with what its first match gave.
+                if remember {
+                    let k = format!("{key:?}");
+                    let bytes = k.len() as u64 + 56;
+                    if !self.seen[n].insert(k) {
+                        continue;
+                    }
+                    if self.streaming {
+                        self.charge_seen(bytes)?;
+                    }
+                }
+                self.params.clear();
+                self.params.extend(t.values.iter().map(|&i| row[i].clone()));
+                self.params.extend(key.iter().cloned());
+                let o = self
+                    .engine
+                    .run_part(self.tenant, &t.plan, &self.params, false, tx)
+                    .await?;
+                self.matched += 1;
+                self.changed += o.affected;
+                self.conds.extend(o.conds);
+            }
+        }
+        Ok(())
+    }
+
+    /// Charges what the remembered keys hold, in steps; 39003 (retryable)
+    /// without room, as for collected rows (SE1111).
+    fn charge_seen(&mut self, bytes: u64) -> Result<()> {
+        self.seen_bytes += bytes;
+        let have = self.held.as_ref().map_or(0, super::memgov::Charge::bytes);
+        if self.seen_bytes < have + SEEN_CHARGE_STEP {
+            return Ok(());
+        }
+        let ok = match self.held.as_mut() {
+            Some(h) => h.grow(SEEN_CHARGE_STEP),
+            None => super::memgov::Charge::with_room(SEEN_CHARGE_STEP)
+                .map(|h| self.held = Some(h))
+                .is_some(),
+        };
+        if ok {
+            return Ok(());
+        }
+        let rows: usize = self.seen.iter().map(HashSet::len).sum();
+        Err(SprigError::new(
+            sprig_common::SprigCode::MemoryLimit,
+            format!(
+                "the node is short of memory for the {rows} rows this statement wrote so far; it was rolled back; retry it, or change fewer rows at a time"
+            ),
+        ))
+    }
+}
+
+impl RowStream for Writer<'_> {
+    fn streams(&mut self, explain: &[sprig_plan::ExplainRow]) -> bool {
+        self.streaming = self.w.stream.as_ref().is_some_and(|r| r.allows(explain));
+        self.streaming
+    }
+
+    fn take(&mut self, tx: &mut super::store::Tx, rows: &[Vec<Datum>]) -> Result<()> {
+        // Off the runtime's worker (the plan runs in `block_in_place`):
+        // the batch's writes are awaited on this thread.
+        let rt = self.runtime.clone();
+        rt.block_on(self.write(tx, rows))
+    }
+}
+
 impl Engine {
     /// Runs `w` as one statement of the session's transaction `txn`: the
-    /// `SELECT`, then each target row's write. On an error every write of
-    /// the statement is undone and the transaction stays open.
+    /// `SELECT`, then each target row's write; or, when its rule and plan
+    /// allow (SE1230), each batch of the `SELECT`'s rows written before
+    /// the next is read. On an error every write of the statement is
+    /// undone and the transaction stays open.
     ///
     /// # Errors
     /// The statement's, or the engine's.
@@ -1087,18 +1361,58 @@ impl Engine {
         txn: &mut SessionTxn,
         found_rows: bool,
     ) -> Result<Outcome> {
+        self.multi_write_run(w, a, txn, found_rows)
+            .await
+            .map(|(o, _)| o)
+    }
+
+    /// [`Engine::multi_write_in`], also saying whether the rows went a
+    /// batch at a time (SE1230).
+    async fn multi_write_run(
+        &self,
+        w: &MultiWrite,
+        a: &RunArgs<'_>,
+        txn: &mut SessionTxn,
+        found_rows: bool,
+    ) -> Result<(Outcome, bool)> {
         // The embedded-column runner's switch covers a one-table UPDATE
         // only (each row's write then checks its columns).
         if !(w.update && w.targets.len() == 1) {
             crate::exec::embed_ddl::write::refuse("a multiple-table write or a DELETE")?;
         }
-        let rows = self.general_run_in(&w.select, a, txn).await?;
+        let mut wr = Writer {
+            engine: self,
+            w,
+            tenant: a.tenant,
+            seen: vec![HashSet::new(); w.targets.len()],
+            seen_bytes: 0,
+            held: None,
+            matched: 0,
+            changed: 0,
+            conds: Vec::new(),
+            params: Vec::new(),
+            runtime: tokio::runtime::Handle::current(),
+            streaming: false,
+        };
+        let rows = if w.stream.is_some() {
+            self.general_stream_in(&w.select, a, txn, &mut wr).await?
+        } else {
+            self.general_run_in(&w.select, a, txn).await?
+        };
         let Some(tx) = txn.open_tx() else {
             return Err(SprigError::internal("engine: no open transaction"));
         };
-        let mut seen: Vec<HashSet<String>> = vec![HashSet::new(); w.targets.len()];
-        let mut matched = 0u64;
-        let mut changed = 0u64;
+        if !wr.streaming
+            && let Err(e) = wr.write(tx, &rows.rows).await
+        {
+            tx.rollback_statement();
+            return Err(e);
+        }
+        if let Err(e) = tx.gate().await {
+            tx.rollback_statement();
+            return Err(e);
+        }
+        // The SELECT's conditions first, then the writes'.
         let mut conds: Vec<super::assign::Condition> = rows
             .conds
             .iter()
@@ -1112,37 +1426,10 @@ impl Engine {
                 message: c.message.clone(),
             })
             .collect();
-        let mut params: Vec<Datum> = Vec::new();
-        for row in &rows.rows {
-            for (t, seen) in w.targets.iter().zip(seen.iter_mut()) {
-                let key = &row[t.keys.clone()];
-                // A row matched again (another row of a joined table) is
-                // written once, with what its first match gave.
-                if !seen.insert(format!("{key:?}")) {
-                    continue;
-                }
-                params.clear();
-                params.extend(t.values.iter().map(|&i| row[i].clone()));
-                params.extend(key.iter().cloned());
-                match self.run_part(a.tenant, &t.plan, &params, false, tx).await {
-                    Ok(o) => {
-                        matched += 1;
-                        changed += o.affected;
-                        conds.extend(o.conds);
-                    }
-                    Err(e) => {
-                        tx.rollback_statement();
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        if let Err(e) = tx.gate().await {
-            tx.rollback_statement();
-            return Err(e);
-        }
+        conds.append(&mut wr.conds);
+        let (matched, changed) = (wr.matched, wr.changed);
         let warnings = conds.len();
-        Ok(Outcome {
+        let o = Outcome {
             rows: Vec::new(),
             affected: if w.update && found_rows {
                 matched
@@ -1157,7 +1444,19 @@ impl Engine {
             no_index: rows.no_index || rows.full_scan,
             examined: rows.examined,
             conds,
-        })
+        };
+        Ok((o, wr.streaming))
+    }
+
+    /// [`Engine::multi_write_run`] for tests.
+    #[cfg(test)]
+    pub(crate) async fn multi_write_test(
+        &self,
+        w: &MultiWrite,
+        a: &RunArgs<'_>,
+        txn: &mut SessionTxn,
+    ) -> Result<(Outcome, bool)> {
+        self.multi_write_run(w, a, txn, false).await
     }
 }
 

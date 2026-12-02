@@ -7,11 +7,8 @@
 //! watch(caller, database, objects, start_after | Last-Event-ID | start_at_hlc | now):
 //!   every requested table: SELECT, then WATCH (the image check below, no
 //!     image), else 1142 naming the missing one
-//!   tail the tenant's feed (TenantTail) from the token, now, or for
-//!     start_at_hlc the feed time index's last position 30 s or more before
-//!     it (__sprig_sys.__sprig_feed_time on the tenant's cluster, a row per
-//!     10 s), leaving out the tenant's events stamped before start_at_hlc
-//!   per batch of feed events (up to 256, or what arrived within 20 ms):
+//!   read the tenant's change log ([`engine`]) from the token, the time or now
+//!   per batch of changes:
 //!     events of the database (of `objects` when given; internal tables never)
 //!     the images checked in one session of the caller (exec::rls_images):
 //!       SELECT and WATCH on the table, and its row-level security with the caller's
@@ -33,20 +30,14 @@
 //! open streams per tenant on a gateway (39780 past it); a client more than
 //! `api.stream.max_buffered_events` behind gets 39790 and the stream ends
 //! (it resumes from its last token); heartbeats every
-//! `api.stream.heartbeat_seconds`. `start_at_hlc` older than the time
-//! index (or than the tenant's move to its cluster) is 39800; a cluster
-//! without an index yet, 39802 (MariaDB keeps no index of binlog positions
-//! by time, so the controller writes one). On a Galera cluster the index
-//! keeps the cluster's shared GTID domain (`wsrep_gtid_mode`), and the
-//! node the feed reads adds its own local domains; a Galera cluster
-//! without `wsrep_gtid_mode` has no index (39802).
+//! `api.stream.heartbeat_seconds`.
 //!
 //! A `Sprig-Space` header (gRPC `sprig-space`) makes the subscriber's
 //! sessions act in that space, as `USE SPACE` does.
 //!
 //! A stream of a tenant homed in another data centre is opened on a
 //! gateway there and relayed ([`relay`]): the home DC's gateway decides
-//! the credentials, applies the limits and reads the feed.
+//! the credentials, applies the limits and reads the change log.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -56,10 +47,6 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_feed::{
-    Clusters, FeedItem, Op, PlacementView, ResumeToken, StartAt, TailOptions, TenantTail,
-};
-use sprig_inherit::handover::{Handover, Verdict};
 use tokio::sync::mpsc;
 
 use super::Core;
@@ -71,9 +58,6 @@ mod inherit;
 mod relay;
 
 pub use relay::serve as serve_relayed;
-
-/// Events read from the feed per batch at most.
-const DEPTH: usize = 256;
 
 /// Open streams per tenant on this gateway (`api.stream.max_per_tenant`).
 fn open_streams() -> &'static std::sync::Mutex<HashMap<TenantId, usize>> {
@@ -143,8 +127,7 @@ pub struct WatchSpec {
     pub objects: Vec<String>,
     /// A resume token, or empty for now.
     pub start_after: String,
-    /// Events stamped at or after it (0: unused); read from the feed's
-    /// time index.
+    /// Events stamped at or after it (0: unused).
     pub start_at_hlc: u64,
     /// Whole rows after updates.
     pub full_document: bool,
@@ -222,28 +205,6 @@ impl WatchEvent {
         }
         Value::Object(m)
     }
-}
-
-type FeedParts = (
-    Arc<dyn Clusters>,
-    Arc<dyn PlacementView>,
-    Arc<dyn sprig_feed::names::Resolver>,
-);
-
-/// The feed's parts, one set per process (also the Redis keyspace
-/// notifications').
-pub(crate) fn feed(svc: &crate::tenant::TenantServices) -> Result<FeedParts> {
-    static F: OnceLock<FeedParts> = OnceLock::new();
-    if let Some(f) = F.get() {
-        return Ok(f.clone());
-    }
-    let locator: Arc<dyn sprig_catalog::CatalogLocator> = svc.locator.clone();
-    let parts = crate::mongo::changes::feed_parts(
-        Arc::clone(&svc.global),
-        svc.locator.dc_store(),
-        locator,
-    )?;
-    Ok(F.get_or_init(|| parts).clone())
 }
 
 /// How long [`check`] goes on asking while a table's definition change is
@@ -433,84 +394,12 @@ async fn open_here(
     if engine::serves(&svc, &cat, tenant, &spec.database).await {
         return engine::open(core, caller, spec, limits, slot, tenant).await;
     }
-    let (clusters, placement, names) = feed(&svc)?;
-    let start = if spec.start_at_hlc != 0 {
-        start_at(&svc, &clusters, &placement, tenant, spec.start_at_hlc).await?
-    } else if spec.start_after.is_empty() {
-        StartAt::Now
-    } else {
-        let t = ResumeToken::from_hex(&spec.start_after)?;
-        if t.tenant != tenant {
-            return Err(SprigError::new(
-                SprigCode::FeedBadResumeToken,
-                "ER_SPRIG_FEED_BAD_RESUME_TOKEN: the resume token is another tenant's",
-            ));
-        }
-        StartAt::After(t)
-    };
-    let tail = TenantTail::start(
-        tenant,
-        start,
-        Arc::clone(&clusters),
-        Arc::clone(&placement),
-        Arc::clone(&names),
-        TailOptions {
-            progress_every: Duration::from_millis(500),
-            // Materialized copies of inherited tables (`__sprig_ih_<id>`):
-            // what a child reads through them changes there.
-            keep_internal: vec!["__sprig_ih_".to_owned()],
-            ..TailOptions::default()
-        },
-    )
-    .await?;
-    // Data inheritance: the parent tenants' changes reach this
-    // tenant's view through read-through edges, without an event in its
-    // own feed; their feeds are tailed from now.
-    let above = inherit::ancestor_tails(&svc, tenant, &clusters, &placement, &names).await;
-    let first = if spec.start_after.is_empty() {
-        // From now, or from the time index's position before
-        // `start_at_hlc`.
-        let segment = placement
-            .history(tenant)
-            .await?
-            .last()
-            .map_or(0, |h| h.map_version);
-        ResumeToken {
-            tenant,
-            clamp: 0,
-            cluster: tail.cluster().clone(),
-            segment,
-            pos: tail.position().clone(),
-            until: None,
-            progress: true,
-        }
-        .to_hex()
-    } else {
-        spec.start_after.clone()
-    };
-    // One slot more than the buffer: the slow-consumer error's.
-    let (tx, rx) = mpsc::channel(limits.buffer.max(16) + 1);
-    let core = Arc::clone(core);
-    let space = spec.space.clone();
-    tokio::spawn(super::sql::SPACE.scope(space, async move {
-        let _slot = slot;
-        metrics::gauge!("sprig_api_change_streams").increment(1.0);
-        let r = run(
-            &core,
-            &caller,
-            &spec,
-            (tail, above),
-            first,
-            limits.heartbeat,
-            &tx,
-        )
-        .await;
-        if let Err(e) = r {
-            let _ = tx.try_send(Err(e));
-        }
-        metrics::gauge!("sprig_api_change_streams").decrement(1.0);
-    }));
-    Ok(rx)
+    // Only engine tenants exist (the MariaDB binlog feed is gone): this is
+    // a tenant whose home the locator can't tell now.
+    Err(SprigError::new(
+        SprigCode::FeedSourceUnsupported,
+        "ER_SPRIG_FEED_SOURCE_UNSUPPORTED: the tenant's change log isn't on the engine",
+    ))
 }
 
 /// A stream's limits, read at the tenant's scope
@@ -520,286 +409,6 @@ struct Limits {
     streams: usize,
     heartbeat: Duration,
     buffer: usize,
-}
-
-/// Seconds before `start_at_hlc` the time index's position must lie:
-/// transactions before it committed by then, so none of them carries a
-/// commit stamp at or after the start (statement stamps come from the
-/// gateways' clocks, a little apart from the database's).
-const START_MARGIN_SECONDS: u64 = 30;
-
-/// Where a stream starting at `hlc` reads from: the tenant's cluster at
-/// the feed time index's last position at least
-/// [`START_MARGIN_SECONDS`] before it (`__sprig_sys.__sprig_feed_time`,
-/// written by the controller every 10 s); the stream then leaves out the
-/// tenant's events stamped before `hlc`. A Galera cluster's rows hold its
-/// shared GTID domain alone; the node the feed reads adds its own local
-/// domains as they are now (they never hold a tenant's writes).
-///
-/// # Errors
-/// 39800 when `hlc` is older than the index (or than the tenant's last
-/// move to its cluster); 39802 when the cluster has no index yet; the
-/// cluster's.
-pub(crate) async fn start_at(
-    svc: &crate::tenant::TenantServices,
-    clusters: &Arc<dyn Clusters>,
-    placement: &Arc<dyn PlacementView>,
-    tenant: TenantId,
-    hlc: u64,
-) -> Result<StartAt> {
-    use mysql_async::prelude::Queryable;
-    use sprig_catalog::pool_wait::Bounded as _;
-    let secs = sprig_feed::hlc::Hlc(hlc).secs();
-    let (cluster, _) = placement.current(tenant).await?;
-    // A start before the tenant's last move would need the old cluster's
-    // binlogs.
-    if let Some(h) = placement
-        .history(tenant)
-        .await?
-        .iter()
-        .rev()
-        .find(|h| h.to_cluster == cluster)
-        && h.hlc_floor > hlc
-    {
-        return Err(SprigError::new(
-            SprigCode::FeedHistoryLost,
-            "ER_SPRIG_FEED_HISTORY_LOST: start_at_hlc is before the tenant moved to its cluster; \
-             start later",
-        ));
-    }
-    let pool = svc.locator.ctl_pool(&cluster).await?;
-    let mut c = pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            format!("sprig_ctl on {cluster}: {e}"),
-        )
-    })?;
-    let t = sprig_cluster::sys::feed_time_table();
-    let rows: std::result::Result<Vec<(u64, String)>, _> = c
-        .exec(
-            format!(
-                "(SELECT bucket, pos FROM {t} WHERE bucket <= ? ORDER BY bucket DESC LIMIT 1) \
-                 UNION ALL (SELECT bucket, '' FROM {t} ORDER BY bucket LIMIT 1)"
-            ),
-            (secs.saturating_sub(START_MARGIN_SECONDS),),
-        )
-        .await;
-    drop(c);
-    let rows = match rows {
-        Ok(r) => r,
-        Err(mysql_async::Error::Server(e)) if e.code == 1146 => Vec::new(),
-        Err(e) => {
-            return Err(SprigError::new(
-                SprigCode::BackendUnavailable,
-                format!("the feed time index on {cluster}: {e}"),
-            ));
-        }
-    };
-    let found = rows.iter().find(|(_, p)| !p.is_empty());
-    match (found, rows.last()) {
-        (Some((_, pos)), _) => {
-            let mut pos: sprig_binlog::GtidPos = pos.parse()?;
-            if svc.locator.is_galera(&cluster).await? {
-                let now = clusters.position(&cluster).await?;
-                for g in now.iter() {
-                    if pos.get(g.domain).is_none() {
-                        pos.update(*g);
-                    }
-                }
-            }
-            Ok(StartAt::At { cluster, pos })
-        }
-        (None, Some((oldest, _))) => Err(SprigError::new(
-            SprigCode::FeedHistoryLost,
-            format!(
-                "ER_SPRIG_FEED_HISTORY_LOST: start_at_hlc is older than the feed's time index \
-                 (its oldest position is at unix second {oldest}, and a start needs one \
-                 {START_MARGIN_SECONDS} s before it)"
-            ),
-        )),
-        (None, None) => Err(SprigError::new(
-            SprigCode::FeedSourceUnsupported,
-            format!(
-                "ER_SPRIG_FEED_SOURCE_UNSUPPORTED: cluster {cluster} has no feed time index yet; \
-                 use start_after"
-            ),
-        )),
-    }
-}
-
-fn op_name(op: Op) -> &'static str {
-    match op {
-        Op::Insert => "insert",
-        Op::Update => "update",
-        Op::Delete => "delete",
-        Op::Ddl(_) => "ddl",
-        Op::Truncate => "truncate",
-    }
-}
-
-fn image(img: Option<&sprig_feed::Image>) -> Option<serde_json::Map<String, Value>> {
-    match img.map(sprig_streams::envelope::image_json) {
-        Some(Value::Object(m)) => Some(m),
-        _ => None,
-    }
-}
-
-/// Where an event's images are in the check.
-struct Pending {
-    event: Box<sprig_feed::ChangeEvent>,
-    table: usize,
-    before: Option<usize>,
-    after: Option<usize>,
-    /// DDL and truncate, and an inheritable object's events: the
-    /// privilege alone.
-    probe: Option<usize>,
-    /// An inheritable object's event, mapped to the subscriber's space.
-    mapped: Option<inherit::Mapped>,
-    /// Sent by its copy's handover, whatever the view reads now.
-    counted: bool,
-}
-
-/// Changes held while a copy's first seed runs, at most; past it the
-/// oldest are decided by what the view reads now.
-const HOLD_MAX: usize = 10_000;
-
-/// Puts event `e` (classified as `inherited`) into the batch's image
-/// check and pending list.
-fn add_pending(
-    req: &mut ImagesRequest,
-    tables: &mut HashMap<String, usize>,
-    pending: &mut Vec<Pending>,
-    e: Box<sprig_feed::ChangeEvent>,
-    inherited: Option<inherit::Mapped>,
-) {
-    let k = e.table.to_lowercase();
-    let t = *tables.entry(k).or_insert_with(|| {
-        req.tables.push(TableImages {
-            db: e.db_name.clone(),
-            table: e.table.clone(),
-            images: Vec::new(),
-        });
-        req.tables.len() - 1
-    });
-    let mut push = |img: Option<serde_json::Map<String, Value>>| {
-        let imgs = &mut req.tables[t].images;
-        imgs.push(img);
-        imgs.len() - 1
-    };
-    let (mut before, mut after, mut probe) = (None, None, None);
-    // An inheritable object's layer images aren't its records: they aren't
-    // checked.
-    match e.op {
-        _ if inherited.is_some() => {}
-        Op::Insert => after = image(e.after.as_ref()).map(|m| push(Some(m))),
-        Op::Delete => before = image(e.before.as_ref()).map(|m| push(Some(m))),
-        Op::Update => {
-            before = image(e.before.as_ref()).map(|m| push(Some(m)));
-            after = image(e.after.as_ref()).map(|m| push(Some(m)));
-        }
-        Op::Ddl(_) | Op::Truncate => probe = Some(push(None)),
-    }
-    if inherited.is_some() {
-        probe = Some(push(None));
-    }
-    pending.push(Pending {
-        event: e,
-        table: t,
-        before,
-        after,
-        probe,
-        mapped: inherited,
-        counted: false,
-    });
-}
-
-/// The event `p` becomes as the caller may see it (`None`: hidden).
-fn shown(p: &Pending, seen: &[Vec<bool>], full: bool) -> Option<WatchEvent> {
-    let v = |i: Option<usize>| i.is_some_and(|i| seen[p.table].get(i).copied().unwrap_or(false));
-    let e = &p.event;
-    let key = sprig_streams::envelope::image_json(&e.key).to_string();
-    let mut out = WatchEvent {
-        resume_token: e.token.to_hex(),
-        commit_hlc: e.hlc,
-        object: e.table.clone(),
-        key,
-        ..WatchEvent::default()
-    };
-    let after = || {
-        e.after
-            .as_ref()
-            .map(|a| sprig_streams::envelope::image_json(a).to_string())
-            .unwrap_or_default()
-    };
-    match &e.op {
-        Op::Insert => {
-            if !v(p.after) {
-                return None;
-            }
-            out.op = "insert".into();
-            out.after = after();
-        }
-        Op::Delete => {
-            if !v(p.before) {
-                return None;
-            }
-            out.op = "delete".into();
-        }
-        Op::Update => match (v(p.before), v(p.after)) {
-            (true, true) => {
-                out.op = "update".into();
-                let a = image(e.after.as_ref()).unwrap_or_default();
-                let changed: serde_json::Map<String, Value> = match &e.delta {
-                    Some(cols) => a
-                        .iter()
-                        .filter(|(k, _)| cols.contains(k))
-                        .map(|(k, x)| (k.clone(), x.clone()))
-                        .collect(),
-                    None => a.clone(),
-                };
-                out.update = Value::Object(changed).to_string();
-                if full {
-                    out.after = after();
-                }
-            }
-            (true, false) => out.op = "delete".into(),
-            (false, true) => {
-                out.op = "insert".into();
-                out.after = after();
-            }
-            (false, false) => return None,
-        },
-        op @ (Op::Ddl(_) | Op::Truncate) => {
-            if !v(p.probe) {
-                return None;
-            }
-            out.op = op_name(*op).into();
-            out.ddl = e.ddl.clone().unwrap_or_default();
-        }
-    }
-    Some(out)
-}
-
-/// An inheritable object's event `p` as the subscriber sees it
-/// ([`inherit::decide`]); `was_visible`: its record just before the change
-/// (`None`: unknown).
-fn mapped_event(
-    p: &Pending,
-    m: &inherit::Mapped,
-    mapper: &inherit::Mapper,
-    records: &HashMap<String, inherit::Record>,
-    full: bool,
-    was_visible: Option<bool>,
-) -> Option<WatchEvent> {
-    let e = &p.event;
-    let mut out = WatchEvent {
-        resume_token: e.token.to_hex(),
-        commit_hlc: e.hlc,
-        object: e.table.clone(),
-        ..WatchEvent::default()
-    };
-    let rec = records.get(&inherit::key_id(&e.table, &m.key));
-    inherit::decide(mapper, e, m, rec, was_visible, full, &mut out).then_some(out)
 }
 
 /// Whether the event is one the stream watches.
@@ -812,306 +421,6 @@ fn wanted(spec: &WatchSpec, e: &sprig_feed::ChangeEvent) -> bool {
                 .objects
                 .iter()
                 .any(|o| o.eq_ignore_ascii_case(&e.table)))
-}
-
-/// The stream's own feed as the loop reads it: in a task of its own.
-/// `TenantTail::next` isn't cancel-safe, and the batch window, the
-/// heartbeat and the parent tenants' feeds race it below.
-pub(super) type OwnFeed = sprig_feed::pump::Pump<FeedItem>;
-
-fn own_feed(tail: TenantTail) -> OwnFeed {
-    sprig_feed::pump::Pump::start(tail, OwnFeed::AHEAD, "change stream")
-}
-
-/// What the stream's loop does next.
-#[derive(Debug)]
-enum Batch {
-    /// The client is gone.
-    Closed,
-    /// Nothing until the heartbeat.
-    Heartbeat,
-    /// Items, `(own feed, item)`: a parent tenant's item doesn't move the
-    /// token.
-    Items(Vec<(bool, FeedItem)>),
-}
-
-/// A batch: the first item (or a heartbeat at `until`), then what follows
-/// within 20 ms, up to 256 items. The timers cancel only channel reads.
-async fn gather(
-    tail: &mut OwnFeed,
-    above: &mut Option<mpsc::Receiver<Result<FeedItem>>>,
-    until: tokio::time::Instant,
-    tx: &mpsc::Sender<Result<WatchEvent>>,
-) -> Result<Batch> {
-    let mut items: Vec<(bool, FeedItem)> = Vec::new();
-    tokio::select! {
-        () = tx.closed() => return Ok(Batch::Closed),
-        r = tokio::time::timeout_at(until, inherit::next(tail, above)) => match r {
-            Ok((own, i)) => items.push((own, i?)),
-            Err(_) => return Ok(Batch::Heartbeat),
-        },
-    }
-    let more_until = tokio::time::Instant::now() + Duration::from_millis(20);
-    while items.len() < DEPTH {
-        match tokio::time::timeout_at(more_until, inherit::next(tail, above)).await {
-            Ok((own, i)) => items.push((own, i?)),
-            Err(_) => break,
-        }
-    }
-    Ok(Batch::Items(items))
-}
-
-#[allow(clippy::too_many_lines)] // the loop of the module docs
-async fn run(
-    core: &Core,
-    caller: &Caller,
-    spec: &WatchSpec,
-    tails: (TenantTail, Option<mpsc::Receiver<Result<FeedItem>>>),
-    first: String,
-    heartbeat: Duration,
-    tx: &mpsc::Sender<Result<WatchEvent>>,
-) -> Result<()> {
-    let (tail, mut above) = tails;
-    let mut tail = own_feed(tail);
-    let mut last = first;
-    let mut quiet = tokio::time::Instant::now();
-    // What the stream last knew of inherited records' visibility.
-    let mut known = inherit::Seen::default();
-    // Changes waiting for a copy's first seed to end.
-    let mut held: Vec<(Box<sprig_feed::ChangeEvent>, inherit::Mapped)> = Vec::new();
-    loop {
-        let mut until = quiet + heartbeat;
-        if !held.is_empty() {
-            until = until.min(tokio::time::Instant::now() + Duration::from_millis(250));
-        }
-        let items = match gather(&mut tail, &mut above, until, tx).await? {
-            Batch::Closed => return Ok(()),
-            Batch::Heartbeat
-                if !held.is_empty() && tokio::time::Instant::now() < quiet + heartbeat =>
-            {
-                Vec::new()
-            }
-            Batch::Heartbeat => {
-                let hb = WatchEvent {
-                    resume_token: last.clone(),
-                    op: "heartbeat".into(),
-                    ..WatchEvent::default()
-                };
-                if !deliver(tx, hb) {
-                    return Ok(());
-                }
-                quiet = tokio::time::Instant::now();
-                continue;
-            }
-            Batch::Items(items) => items,
-        };
-        // Every event needs WATCH on its table too.
-        let mut req = ImagesRequest {
-            watch: true,
-            ..ImagesRequest::default()
-        };
-        let mut tables: HashMap<String, usize> = HashMap::new();
-        let mut pending: Vec<Pending> = Vec::new();
-        // Inheritable objects' events become the subscriber's space's.
-        let mapper =
-            if !held.is_empty() || items.iter().any(|(_, i)| matches!(i, FeedItem::Event(_))) {
-                inherit::Mapper::load(core, caller).await
-            } else {
-                None
-            };
-        // What was held first: it came before this batch.
-        let overflow = held.len().saturating_sub(HOLD_MAX);
-        if overflow > 0 {
-            tracing::warn!(
-                held = held.len(),
-                "a change stream held too many changes for a copy's first seed; the oldest are \
-                 decided by what the view reads now"
-            );
-        }
-        for (i, (e, mut m)) in std::mem::take(&mut held).into_iter().enumerate() {
-            if i < overflow {
-                m.origin = inherit::Origin::Unknown;
-            }
-            add_pending(&mut req, &mut tables, &mut pending, e, Some(m));
-        }
-        for (own, it) in items {
-            match it {
-                FeedItem::Event(mut e) => {
-                    if own {
-                        last = e.token.to_hex();
-                        // A stream that starts at a time reads from a
-                        // little before it.
-                        if e.hlc < spec.start_at_hlc {
-                            continue;
-                        }
-                    } else {
-                        // A parent tenant's change: resumable as this
-                        // tenant's position.
-                        if let Ok(t) = ResumeToken::from_hex(&last) {
-                            e.token = t;
-                        }
-                    }
-                    let mut inherited = None;
-                    if !own && mapper.is_none() {
-                        continue;
-                    }
-                    if let Some(m) = &mapper {
-                        match m.classify(&mut e, own) {
-                            inherit::Class::Plain => {}
-                            inherit::Class::Drop => continue,
-                            inherit::Class::Inherit(x) => inherited = Some(x),
-                        }
-                    }
-                    if !wanted(spec, &e) {
-                        continue;
-                    }
-                    add_pending(&mut req, &mut tables, &mut pending, e, inherited);
-                }
-                FeedItem::TxnEnd { token } | FeedItem::Progress { token } => {
-                    if own {
-                        last = token.to_hex();
-                    }
-                }
-            }
-        }
-        // Changes of a tenant edge's source or copy: the copies' handovers
-        // decide which side sends each, read now that the batch is here.
-        if let (Some(m), Some(svc)) = (&mapper, core.engine.tenants.as_ref()) {
-            let mut edges: HashMap<String, Vec<Option<Handover>>> = HashMap::new();
-            let mut keep = Vec::with_capacity(pending.len());
-            for mut p in std::mem::take(&mut pending) {
-                let Some(mp) = &p.mapped else {
-                    keep.push(p);
-                    continue;
-                };
-                if mp.origin == inherit::Origin::Inside {
-                    keep.push(p);
-                    continue;
-                }
-                let t = p.event.table.to_lowercase();
-                if !edges.contains_key(&t) {
-                    let h = m.handovers(svc, &spec.database, &p.event.table).await;
-                    edges.insert(t.clone(), h);
-                }
-                match m.verdict(mp, &edges[&t]) {
-                    Some(Verdict::Drop) => {}
-                    Some(Verdict::Hold) => {
-                        if let Some(mp) = p.mapped.take() {
-                            held.push((p.event, mp));
-                        }
-                    }
-                    Some(Verdict::Count) => {
-                        p.counted = true;
-                        keep.push(p);
-                    }
-                    Some(Verdict::Unknown) | None => keep.push(p),
-                }
-            }
-            pending = keep;
-        }
-        if pending.is_empty() {
-            continue;
-        }
-        let seen = check(core, caller, &req).await?;
-        // The merged records, read now in the subscriber's space.
-        let keys: Vec<(String, serde_json::Map<String, Value>)> = pending
-            .iter()
-            .filter(|p| {
-                p.mapped.is_some()
-                    && p.probe
-                        .is_some_and(|i| seen[p.table].get(i).copied().unwrap_or(false))
-            })
-            .filter_map(|p| Some((p.event.table.clone(), p.mapped.as_ref()?.key.clone())))
-            .collect();
-        let records = if keys.is_empty() {
-            HashMap::new()
-        } else {
-            inherit::read(core, caller, &spec.database, &keys).await?
-        };
-        // Records gone from the subscriber's view whose key the stream
-        // doesn't know: were they visible before the change? Every other
-        // event: does the subscriber's view read the changed row now? A
-        // probe per event (by its index in `pending`, and whether it asks
-        // only that).
-        let readable = |p: &Pending| {
-            p.probe
-                .is_some_and(|i| seen[p.table].get(i).copied().unwrap_or(false))
-        };
-        if let Some(m) = &mapper {
-            known.at(m.version());
-        }
-        let mut probes = crate::exec::inherit_probe::ProbeRequest {
-            db: spec.database.clone(),
-            probes: Vec::new(),
-        };
-        let mut probe_of: HashMap<usize, (usize, bool)> = HashMap::new();
-        // A key's later changes in this batch go by what its earlier one
-        // left in `known`: each probe puts back only its own change's row,
-        // so a second probe of the key would see the first change undone.
-        let mut batch_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (j, p) in pending.iter().enumerate() {
-            let Some(m) = &p.mapped else { continue };
-            if !readable(p) {
-                continue;
-            }
-            let id = inherit::key_id(&p.event.table, &m.key);
-            let again = !batch_keys.insert(id.clone());
-            let mut item = inherit::probe_item(&p.event, m);
-            item.reads_only = again || records.contains_key(&id) || known.get(&id).is_some();
-            item.counted = p.counted;
-            probe_of.insert(j, (probes.probes.len(), item.reads_only));
-            probes.probes.push(item);
-        }
-        let before = if probes.probes.is_empty() {
-            Vec::new()
-        } else {
-            match inherit::probe(core, caller, &probes).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(error = %e, "a change stream's visibility probes failed");
-                    vec![Some(false); probes.probes.len()]
-                }
-            }
-        };
-        let mut sent = 0u64;
-        for (j, p) in pending.iter().enumerate() {
-            let ev = match (&p.mapped, &mapper) {
-                (Some(m), Some(mapper)) if readable(p) => {
-                    let id = inherit::key_id(&p.event.table, &m.key);
-                    let now = records.contains_key(&id);
-                    // A change the subscriber's view doesn't read sends
-                    // nothing and leaves the key as it was (the change it
-                    // reads comes as its own event); else known, else
-                    // probed, else (present now) unknown.
-                    let asked = probe_of
-                        .get(&j)
-                        .map(|(i, only)| (before.get(*i).copied().unwrap_or(Some(false)), *only));
-                    let was = match asked {
-                        Some((None, _)) => None,
-                        Some((Some(v), false)) => Some(Some(v)),
-                        _ => Some(known.get(&id)),
-                    };
-                    match was {
-                        Some(was) => {
-                            known.set(id, now);
-                            mapped_event(p, m, mapper, &records, spec.full_document, was)
-                        }
-                        None => None,
-                    }
-                }
-                (Some(_), Some(_)) => None,
-                _ => shown(p, &seen, spec.full_document),
-            };
-            if let Some(ev) = ev {
-                if !deliver(tx, ev) {
-                    return Ok(());
-                }
-                sent += 1;
-                quiet = tokio::time::Instant::now();
-            }
-        }
-        metrics::counter!("sprig_api_change_events_sent_total").increment(sent);
-    }
 }
 
 /// The REST request's spec: path variable `database`, query `objects`
@@ -1430,59 +739,6 @@ fn ws_parse(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Regression: the 20 ms batch window, a short heartbeat and a
-    /// parent tenant's items all fire while the own tail waits on a new
-    /// table's catalog lookup (30 ms here). Every change of the own feed
-    /// must still come once, in order.
-    #[tokio::test(start_paused = true)]
-    async fn batch_windows_heartbeats_and_parent_items_never_drop_a_change() {
-        use sprig_feed::testing::{SlowFeed, keys_once};
-        let feed = SlowFeed::new(30, Duration::from_millis(30));
-        let mut tail = own_feed(feed.tail().await);
-        // A parent tenant's feed: an item every 7 ms.
-        let (ptx, prx) = mpsc::channel(4);
-        let tick = tokio::spawn(async move {
-            let token = sprig_feed::testing::token(0);
-            loop {
-                tokio::time::sleep(Duration::from_millis(7)).await;
-                if ptx
-                    .send(Ok(FeedItem::Progress {
-                        token: token.clone(),
-                    }))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
-        let mut above = Some(prx);
-        let (tx, _rx) = mpsc::channel(16);
-        let mut own = Vec::new();
-        let (mut heartbeats, mut parents) = (0, 0);
-        let end = tokio::time::Instant::now() + Duration::from_secs(30);
-        while tokio::time::Instant::now() < end && keys_once(&own).len() < 30 {
-            let until = tokio::time::Instant::now() + Duration::from_millis(25);
-            match gather(&mut tail, &mut above, until, &tx).await.unwrap() {
-                Batch::Closed => unreachable!(),
-                Batch::Heartbeat => heartbeats += 1,
-                Batch::Items(items) => {
-                    for (mine, i) in items {
-                        if mine {
-                            own.push(i);
-                        } else {
-                            parents += 1;
-                        }
-                    }
-                }
-            }
-        }
-        tick.abort();
-        assert!(parents > 0);
-        let _ = heartbeats;
-        assert_eq!(keys_once(&own), (1..=30).collect::<Vec<_>>());
-    }
 
     #[test]
     fn rest_specs() {

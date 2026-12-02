@@ -18,7 +18,7 @@ use std::ops::Bound;
 
 use sprig_engine::keys::collation::{Collation, Pad};
 use sprig_engine::row::{ColumnType, Value};
-use sprig_exec::{BinOp, Expr, ExprType};
+use sprig_exec::{BinOp, Expr, ExprType, Kind};
 
 use crate::access::KeyRange;
 use crate::catalog::{IndexPart, PathPart, TableDef};
@@ -221,6 +221,18 @@ impl KeyCtx<'_> {
         (self.eval)(konst).is_some_and(|(_, ty)| ty.kind.is_real())
     }
 
+    /// Whether every constant of `items` is a string (or, with
+    /// `null_too`, the `NULL` literal): what decides whether a hex literal
+    /// among them compares as a binary string or as a number (sprig-exec's
+    /// comparators; `NULL` counts for `=` and `BETWEEN`, not for an `IN`
+    /// list of two or more items).
+    fn all_strings(&self, items: &[&Expr], null_too: bool) -> bool {
+        items.iter().all(|e| {
+            (self.eval)(e)
+                .is_some_and(|(_, ty)| ty.kind == Kind::Str || (null_too && ty.kind == Kind::Null))
+        })
+    }
+
     /// The edge below every non-`NULL` value of a part.
     fn floor(&self, part: usize) -> Edge {
         if self.nullable(part) {
@@ -243,9 +255,31 @@ impl KeyCtx<'_> {
 
     /// The level for `column op constant`. `real` says the comparison is
     /// carried out in doubles because another operand of the same
-    /// predicate (a `BETWEEN` end, an `IN` item) is one.
-    fn compare(&self, part: usize, op: BinOp, konst: &Expr, real: bool) -> Option<PartTree> {
-        let (v, ty) = (self.eval)(konst)?;
+    /// predicate (a `BETWEEN` end, an `IN` item) is one. `strings` says
+    /// every operand of the predicate is a string, so a hex literal among
+    /// them is a binary string: both servers read `X'..'` and `0x..` as a
+    /// number only where something it meets is not a string. Against a
+    /// `BINARY`, `VARBINARY` or `BLOB` column (never a number one) such a
+    /// literal is then the column's own bytes, as `_binary X'..'` is.
+    fn compare(
+        &self,
+        part: usize,
+        op: BinOp,
+        konst: &Expr,
+        real: bool,
+        strings: bool,
+    ) -> Option<PartTree> {
+        let (v, mut ty) = (self.eval)(konst)?;
+        if ty.hex
+            && strings
+            && self.path(part).is_none()
+            && matches!(
+                self.ty(part),
+                ColumnType::Binary { .. } | ColumnType::VarBinary { .. } | ColumnType::Blob { .. }
+            )
+        {
+            ty.hex = false;
+        }
         if real || ty.kind.is_real() {
             let wide = match v {
                 Value::Int(i) => i.unsigned_abs() >= 1 << 53,
@@ -416,7 +450,7 @@ impl KeyCtx<'_> {
             ) => {
                 if let Some(part) = self.part_of(a) {
                     if crate::exprs::is_const(b) {
-                        return self.compare(part, *op, b, false);
+                        return self.compare(part, *op, b, false, true);
                     }
                 }
                 if let Some(part) = self.part_of(b) {
@@ -428,7 +462,7 @@ impl KeyCtx<'_> {
                             BinOp::Ge => BinOp::Le,
                             other => *other,
                         };
-                        return self.compare(part, flipped, a, false);
+                        return self.compare(part, flipped, a, false, true);
                     }
                 }
                 None
@@ -439,8 +473,9 @@ impl KeyCtx<'_> {
                     return None;
                 }
                 let real = self.is_real(lo) || self.is_real(hi);
-                let a = self.compare(part, BinOp::Ge, lo, real);
-                let b = self.compare(part, BinOp::Le, hi, real);
+                let strings = self.all_strings(&[lo, hi], true);
+                let a = self.compare(part, BinOp::Ge, lo, real, strings);
+                let b = self.compare(part, BinOp::Le, hi, real, strings);
                 // Both ends must be comparable in the column's type: the
                 // servers pick one comparison for the three operands.
                 match (a, b) {
@@ -455,8 +490,11 @@ impl KeyCtx<'_> {
                     return None;
                 }
                 let real = list.iter().any(|item| self.is_real(item));
+                // (One item compares as `=` does.)
+                let items: Vec<&Expr> = list.iter().collect();
+                let strings = self.all_strings(&items, items.len() == 1);
                 for item in list {
-                    let t = self.compare(part, BinOp::Eq, item, real)?;
+                    let t = self.compare(part, BinOp::Eq, item, real, strings)?;
                     acc = self.or(acc, t)?;
                 }
                 Some(acc)

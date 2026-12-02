@@ -217,8 +217,6 @@ pub async fn ensure_table(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key);
-    // The tenant's feed-driven forwarder reads this table.
-    crate::outbox_feed::subscribe(svc, tenant).await;
     Ok(())
 }
 
@@ -273,9 +271,8 @@ pub fn after_request(session: u64, in_txn: bool) {
     };
     for p in taken.into_iter().flatten() {
         let Some(svc) = p.svc.upgrade() else { continue };
-        // With `queue.forwarder = feed` the tenant's feed-driven forwarder
-        // takes the rows in commit order; forwarding them here could pass
-        // an earlier transaction's rows. The sweeper stays the fallback.
+        // With `queue.forwarder = feed` the rows are the sweeper's (the
+        // feed-driven forwarder that took them in commit order is gone).
         let db = p
             .schema
             .parse::<sprig_common::names::SchemaName>()
@@ -284,7 +281,7 @@ pub fn after_request(session: u64, in_txn: bool) {
                 sprig_common::names::SchemaName::Shard { db, .. } => Some(db),
                 _ => None,
             });
-        if crate::outbox_feed::feed_on(&svc, p.tenant, db) {
+        if feed_on(&svc, p.tenant, db) {
             continue;
         }
         tokio::spawn(async move {
@@ -323,28 +320,26 @@ pub async fn forward(
     .map(|(n, _)| n)
 }
 
-/// The feed-driven forwarder's step ([`crate::outbox_feed`]): forwards the
-/// rows of `ids` still there, each destination's in the order of `ids`
-/// (commit order). It waits for rows a commit hook or the sweeper holds
-/// (`FOR UPDATE`, not `SKIP LOCKED`), so a row is never passed over while
-/// an earlier one is in flight. Returns (forwarded, gone, left for later: a
-/// destination backing off or unreachable).
-///
-/// # Errors
-/// The clusters'.
-pub async fn forward_ordered(
-    svc: &Arc<TenantServices>,
-    tenant: TenantId,
-    schema: &str,
-    ids: &[[u8; 16]],
-) -> Result<(usize, usize, usize)> {
-    let (n, found) = Box::pin(forward_with(svc, tenant, schema, Some(ids), 0, false, true)).await?;
-    Ok((n, ids.len().saturating_sub(found), found.saturating_sub(n)))
+/// Whether the tenant's transactional publishes in database `db` are left
+/// to the sweeper (`queue.forwarder = feed`, the default).
+fn feed_on(svc: &TenantServices, tenant: TenantId, db: Option<sprig_common::ids::DbId>) -> bool {
+    let Some(cat) = svc.cache.cached(tenant) else {
+        return true;
+    };
+    let mut ctx = cat.setting_ctx(&svc.dc);
+    if let Some(d) = db {
+        ctx = ctx.with_db(d);
+    }
+    svc.settings.get(
+        &sprig_queues::settings::FORWARDER,
+        &ctx,
+        Some(&cat.settings),
+    ) == "feed"
 }
 
 /// [`forward`], also trying destinations that are backing off when
-/// `force` (a `DROP DATABASE` draining its outbox); `ordered`: the feed
-/// forwarder's mode ([`forward_ordered`]). Returns (forwarded, rows read).
+/// `force` (a `DROP DATABASE` draining its outbox); `ordered`: the removed
+/// feed forwarder's mode (never set now). Returns (forwarded, rows read).
 #[allow(clippy::too_many_lines)]
 async fn forward_with(
     svc: &Arc<TenantServices>,

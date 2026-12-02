@@ -782,3 +782,139 @@ fn long_chains_over_computed_columns_are_not_multiplied_out() {
         .join()
         .unwrap();
 }
+
+/// `bk(k VARBINARY(4) PRIMARY KEY, b BINARY(2) UNIQUE, n INT)`: five rows
+/// checked by eye, then 40 with keys `F000` to `F027`. Key `'49'` (bytes 34 39) is the number 49, as is the
+/// hex literal `X'31'`.
+fn bin_db() -> Arc<MemDb> {
+    let bk = Spec {
+        name: "bk",
+        cols: vec![
+            col_nn("k", "VARBINARY(4)", ColumnType::VarBinary { bytes: 4 }),
+            col("b", "BINARY(2)", ColumnType::Binary { bytes: 2 }),
+            col("n", "INT", ColumnType::int(false)),
+        ],
+        pk: vec![("k", None, false)],
+        keys: vec![("uq_b", true, vec![("b", None, false)])],
+        rows: vec![
+            vec![Value::bytes(&[1, 2]), Value::bytes(&[10, 11]), int(1)],
+            vec![Value::bytes(&[1, 3]), Value::bytes(&[10, 12]), int(2)],
+            vec![Value::bytes(&[2, 1]), Value::bytes(&[11, 11]), int(3)],
+            vec![Value::bytes(b"1"), Value::bytes(b"12"), int(49)],
+            vec![Value::bytes(b"49"), Value::Null, int(50)],
+        ],
+    };
+    // Enough other rows that reading a few keys beats reading them all.
+    let mut bk = bk;
+    for i in 0..40u8 {
+        bk.rows.push(vec![
+            Value::bytes(&[0xF0, i]),
+            Value::bytes(&[0xF0, i]),
+            int(100 + i64::from(i)),
+        ]);
+    }
+    load_mem("d", &[bk])
+}
+
+/// [`run`] on [`bin_db`], for one persona.
+fn run_bin(persona: Persona, sql: &str) -> (Vec<String>, String, u64) {
+    let out = run_ours(&bin_db(), &session(persona), sql, None);
+    let rows = match &out.outcome {
+        Outcome::Rows(rows) => rows
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).replace('\t', "|"))
+            .collect(),
+        Outcome::Error(code, msg) => panic!("{sql}: error {code}: {msg}"),
+    };
+    let sig = out
+        .explain
+        .iter()
+        .map(|r| {
+            format!(
+                "{}:{}:{}",
+                r.table.as_deref().unwrap_or("-"),
+                r.access.as_deref().unwrap_or("-"),
+                r.key.as_deref().unwrap_or("-")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (rows, sig, out.rows_examined)
+}
+
+/// A bare hex literal (`X'..'`, `0x..`) compared with a binary key is a
+/// binary string, so it is a point or a range of the key, as
+/// `_binary X'..'` is. Where something it meets is a number (or a `NULL`
+/// in a list) it stays a number, with the same rows as a scan finds.
+#[test]
+fn hex_literals_are_points_on_binary_keys() {
+    for persona in [Persona::MariaDb, Persona::MySql] {
+        let run = |sql: &str| run_bin(persona, sql);
+        for sql in [
+            "SELECT n FROM bk WHERE k = X'0102'",
+            "SELECT n FROM bk WHERE k = 0x0102",
+            "SELECT n FROM bk WHERE X'0102' = k",
+            "SELECT n FROM bk WHERE k = _binary X'0102'",
+            "SELECT n FROM bk WHERE k IN (X'0102')",
+        ] {
+            assert_eq!(
+                run(sql),
+                (vec!["1".to_owned()], "bk:const:PRIMARY".to_owned(), 1),
+                "{sql}"
+            );
+        }
+        let (rows, sig, examined) = run("SELECT n FROM bk WHERE b = X'0A0C'");
+        assert_eq!(
+            (rows, sig.as_str(), examined),
+            (vec!["2".to_owned()], "bk:const:uq_b", 1)
+        );
+        let (rows, _, examined) = run("SELECT n FROM bk WHERE k = X'0105'");
+        assert!(rows.is_empty());
+        assert_eq!(examined, 0);
+        // Lists and ranges.
+        let (rows, sig, examined) = run("SELECT n FROM bk WHERE k IN (X'0201', 0x0102, X'0103')");
+        assert_eq!(
+            (rows, sig.as_str(), examined),
+            (
+                vec!["1".into(), "2".into(), "3".into()],
+                "bk:range:PRIMARY",
+                3
+            )
+        );
+        let (rows, sig, examined) = run("SELECT n FROM bk WHERE k BETWEEN X'0102' AND X'0103'");
+        assert_eq!(
+            (rows, sig.as_str(), examined),
+            (vec!["1".into(), "2".into()], "bk:range:PRIMARY", 2)
+        );
+        let (rows, sig, examined) = run("SELECT n FROM bk WHERE k > X'0200' AND k < 0xF000");
+        assert_eq!(
+            (rows, sig.as_str(), examined),
+            (
+                vec!["3".into(), "49".into(), "50".into()],
+                "bk:range:PRIMARY",
+                3
+            )
+        );
+        let (rows, sig, examined) = run("SELECT n FROM bk WHERE k IN (X'31', 'x')");
+        assert_eq!(
+            (rows, sig.as_str(), examined),
+            (vec!["49".into()], "bk:range:PRIMARY", 1)
+        );
+        // A number context: compared as numbers, row by row ('49' = 49).
+        for sql in [
+            "SELECT n FROM bk WHERE k IN (X'31', NULL)",
+            "SELECT n FROM bk WHERE k = X'31' + 0",
+            "SELECT n FROM bk WHERE k IN (X'31', 7)",
+        ] {
+            let (rows, sig, _) = run(sql);
+            assert_eq!(rows, ["50"], "{sql}");
+            assert!(
+                !sig.contains(":const:") && !sig.contains(":range:"),
+                "{sql}: {sig}"
+            );
+        }
+        // Never a string against a number column.
+        let (rows, _, _) = run("SELECT n FROM bk WHERE n = X'31'");
+        assert_eq!(rows, ["49"]);
+    }
+}

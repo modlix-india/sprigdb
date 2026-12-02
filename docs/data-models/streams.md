@@ -365,7 +365,7 @@ Each record is one row change, in commit order. Its key is the JSON of the row's
 - Change topics are written only by SprigDB: publishing into one is 39941.
 - Reading a change topic needs `SELECT` on its table. A reader bound by the table's [row-level security](../security/row-level-security.md) policies sees only the changes those policies show it; an update that hides or reveals a row reaches that reader as a delete or an insert. Offsets aren't renumbered, so filtered records leave gaps.
 
-See [Change feed](../concepts/change-feed.md) for how changes are captured. To send a table's changes to an AMQP exchange instead, see `queue.change_exchange` in [Queues](queues.md).
+See [Change feed](../concepts/change-feed.md) for how changes are captured. To deliver a table's changes somewhere else, use a sink on `CHANGES OF` the table.
 
 ## Retention
 

@@ -1037,49 +1037,4 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         }
         Ok(())
     }
-
-    async fn subscribe(&mut self) -> Result<()> {
-        // Engine databases: the gateway hosting them keeps orphans across
-        // tenants from the node's change log (`inherit_orphans`), with no
-        // feed subscription or worker job.
-        if self.engine_shares() {
-            return Ok(());
-        }
-        let Some(ts) = self.gw.sess.tenant.as_deref() else {
-            return Err(SprigError::internal("no tenant"));
-        };
-        let svc = Arc::clone(ts.services());
-        let me = ts.tenant;
-        let cat = svc
-            .cache
-            .get(me, Freshness::Cached { min_version: 0 })
-            .await?;
-        let root = cat.ancestry.first().map_or(me, |a| a.id);
-        let mut tenants: Vec<TenantId> = cat.ancestry.iter().map(|a| a.id).collect();
-        tenants.push(me);
-        // A tree's tenants share the session's cluster.
-        let cluster = ts.principal.backend.cluster.clone();
-        let pool = svc.locator.ctl_pool(&cluster).await?;
-        let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(SprigCode::BackendUnavailable, "cluster unreachable").with_source(e)
-        })?;
-        let unreachable = |e| {
-            SprigError::new(SprigCode::BackendUnavailable, "cluster unreachable").with_source(e)
-        };
-        let pos: Option<String> = conn
-            .query_first("SELECT @@gtid_binlog_pos")
-            .await
-            .map_err(unreachable)?;
-        for t in tenants {
-            sprig_inherit::subs::register(
-                svc.locator.dc_store(),
-                t,
-                root,
-                cluster.clone(),
-                pos.as_deref().unwrap_or(""),
-            )
-            .await?;
-        }
-        Ok(())
-    }
 }

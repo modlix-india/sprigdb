@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-520 metrics in 58 groups.
+519 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -481,12 +481,11 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_mongo_auth_total` | counter | `mechanism`, `result` | sprig-gateway | MongoDB logins; `mechanism` is the SASL mechanism (`SCRAM-SHA-256`), `result` `ok` or `failed`. Unit: count. |
-| `sprig_mongo_change_streams_relayed_total` | counter | `outcome` | sprig-gateway | MongoDB change streams of tenants homed in another data centre whose change feed is relayed from a gateway there; `outcome` is `opened`, `refused` (the home gateway refused it, as under residency) or `unavailable` (no gateway there answered). Unit: count. |
 | `sprig_mongo_command_duration_seconds` | histogram | `command` | sprig-gateway | Duration of MongoDB commands; `command` is the command name. Unit: seconds. |
 | `sprig_mongo_commands_total` | counter | `command`, `result` | sprig-gateway | MongoDB commands; `command` is the command name, `result` `ok`, `error` or `interrupted`. Unit: count. |
 | `sprig_mongo_connections` | gauge | `dc` | sprig-gateway | MongoDB connections open on this gateway; `dc` is reserved for the data centre. Unit: count. |
 | `sprig_mongo_cursor_timeouts_total` | counter | `kind` | sprig-gateway | MongoDB cursors closed for being idle past `mongo.cursor_timeout_ms`; `kind` is `find`. Unit: count. |
-| `sprig_mongo_cursors_open` | gauge | `kind` | sprig-gateway | MongoDB cursors open on this gateway; `kind` is the cursor kind, such as `change_stream` (or `relayed_feed`: a tenant's feed this gateway relays to a change stream in another data centre). Unit: count. |
+| `sprig_mongo_cursors_open` | gauge | `kind` | sprig-gateway | MongoDB cursors open on this gateway; `kind` is the cursor kind, such as `change_stream`. Unit: count. |
 | `sprig_mongo_query_settings_rejected_total` | counter | - | sprig-gateway | MongoDB queries refused because their query settings say `reject`. Unit: count. |
 | `sprig_mongo_retryable_replays_total` | counter | `command` | sprig-gateway | MongoDB retryable writes answered from their recorded result instead of running again; `command` is the command. Unit: count. |
 | `sprig_mongo_retryable_unrecorded_total` | counter | `command` | sprig-gateway | MongoDB retryable writes refused because their retry record couldn't be stored; `command` is the command. Unit: count. |

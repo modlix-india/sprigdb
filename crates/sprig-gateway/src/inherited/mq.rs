@@ -601,8 +601,7 @@ async fn warm_store(
             .await
             .map_err(|e| super::unavailable(e.to_string()))
     };
-    let (r, ()) = tokio::join!(tables, crate::outbox_feed::subscribe(&svc, t));
-    if let Err(e) = r {
+    if let Err(e) = tables.await {
         tracing::debug!(tenant = %t, error = %e, "queue store tables not made ahead; the owner makes them");
     }
 }

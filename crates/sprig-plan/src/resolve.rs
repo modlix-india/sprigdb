@@ -1629,6 +1629,17 @@ impl Cx<'_> {
                 self.in_subquery(a, subquery, *negated, x)?
             }
             A::Exists { subquery, negated } => self.exists(subquery, *negated, x)?,
+            A::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } => self.quantified(left, compare_op, right, false, x)?,
+            A::AllOp {
+                left,
+                compare_op,
+                right,
+            } => self.quantified(left, compare_op, right, true, x)?,
             other => return Err(unsupported(&other.to_string())),
         })
     }
@@ -2283,6 +2294,21 @@ impl Cx<'_> {
                 self.type_of(&probe)?;
                 truth_type(maria, if maria { 21 } else { 1 }, true)
             }
+            DepKind::Quantified { op, .. } => {
+                let Some(l) = lhs else {
+                    return Err(unsupported("ANY or ALL without its left side"));
+                };
+                let lt = self.type_of(&l)?;
+                let probe = Expr::Binary(
+                    op,
+                    Box::new(Expr::Typed(Box::new((Value::Null, lt)))),
+                    Box::new(Expr::Typed(Box::new((Value::Null, inner_ty.unwrap_or(lt))))),
+                );
+                key_types.push(lt);
+                keys.push((l, Expr::Null));
+                self.type_of(&probe)?;
+                truth_type(maria, 1, true)
+            }
         };
         let spec = DepSpec {
             query: Rc::new(q.clone()),
@@ -2786,6 +2812,94 @@ impl Cx<'_> {
         }
         let list = rows.iter().map(|r| literal(&r[0], &types[0])).collect();
         Ok(Expr::In(a, list, negated))
+    }
+
+    /// `a op ANY (subquery)` (or `SOME`) and `a op ALL (subquery)`. `= ANY`
+    /// is `IN` and `<> ALL` is `NOT IN`; otherwise the subquery's values
+    /// `v1 .. vn` make `a op v1 OR .. OR a op vn` (`ANY`) or the same with
+    /// `AND` (`ALL`), whose three-valued logic is the quantifier's as both
+    /// servers answer it (no rows: `ANY` false and `ALL` true, whatever
+    /// `a`). A subquery that reads its outer query goes the dependent path.
+    fn quantified(
+        &mut self,
+        left: &ast::Expr,
+        op: &BinaryOperator,
+        right: &ast::Expr,
+        all: bool,
+        x: &mut ExprCx<'_, '_>,
+    ) -> Result<Expr> {
+        let ast::Expr::Subquery(q) = right else {
+            let word = if all { "ALL" } else { "ANY" };
+            return Err(unsupported(&format!(
+                "{word} of a value that isn't a subquery"
+            )));
+        };
+        let op = match op {
+            BinaryOperator::Eq => BinOp::Eq,
+            BinaryOperator::NotEq => BinOp::Ne,
+            BinaryOperator::Gt => BinOp::Gt,
+            BinaryOperator::Lt => BinOp::Lt,
+            BinaryOperator::GtEq => BinOp::Ge,
+            BinaryOperator::LtEq => BinOp::Le,
+            other => {
+                return Err(unsupported(&format!(
+                    "the operator {other} with ANY or ALL"
+                )));
+            }
+        };
+        let a = self.boxed(left, x)?;
+        if (op == BinOp::Eq && !all) || (op == BinOp::Ne && all) {
+            return self.in_subquery(a, q, all, x);
+        }
+        if q.limit_clause.is_some() || q.fetch.is_some() {
+            let server = if self.maria() { "MariaDB" } else { "MySQL" };
+            return Err(SqlError::new(
+                1235,
+                "42000",
+                format!(
+                    "This version of {server} doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'"
+                ),
+            ));
+        }
+        let refs = self.outer_refs;
+        let (rows, types) = match self.run_subquery(q, x, None) {
+            Ok(r) => r,
+            Err(e) if e.code == 1235 && x.applies.is_some() && !x.in_agg => {
+                self.outer_refs = refs;
+                return self.dependent(q, DepKind::Quantified { op, all }, Some(*a), x);
+            }
+            Err(e) => return Err(e),
+        };
+        if types.len() != 1 {
+            return Err(SqlError::new(
+                1241,
+                "21000",
+                "Operand should contain 1 column(s)",
+            ));
+        }
+        let each = rows
+            .iter()
+            .map(|r| Expr::Binary(op, a.clone(), Box::new(literal(&r[0], &types[0]))))
+            .collect();
+        Ok(quantifier_fold(each, all))
+    }
+}
+
+/// The comparisons of `a op ANY | ALL (subquery)` joined by `OR` (`ANY`) or
+/// `AND` (`ALL`) as a balanced tree (a long subquery stays shallow); no
+/// comparisons: `ANY` false, `ALL` true.
+pub(crate) fn quantifier_fold(mut each: Vec<Expr>, all: bool) -> Expr {
+    match each.len() {
+        0 => Expr::Bool(all),
+        1 => each.swap_remove(0),
+        n => {
+            let right = each.split_off(n / 2);
+            Expr::Binary(
+                if all { BinOp::And } else { BinOp::Or },
+                Box::new(quantifier_fold(each, all)),
+                Box::new(quantifier_fold(right, all)),
+            )
+        }
     }
 }
 

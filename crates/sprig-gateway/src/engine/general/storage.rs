@@ -458,6 +458,15 @@ impl TxStorage {
         })
     }
 
+    /// Runs `f` on the transaction between two reads of the plan (a
+    /// write's `SELECT` writing the rows it found so far, SE1230): the
+    /// plan's cursors hold no borrow of it then. `None` for storage that
+    /// holds no transaction.
+    pub(super) fn with_tx<R>(&self, f: impl FnOnce(&mut Tx) -> R) -> Option<R> {
+        let mut g = self.inner.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        g.as_mut().map(f)
+    }
+
     /// Takes the transaction back, with the first store error if any.
     pub(super) fn finish(self) -> (Option<Tx>, Option<SprigError>) {
         let tx = self

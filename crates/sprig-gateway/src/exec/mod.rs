@@ -105,8 +105,6 @@ mod stream_trigger;
 // privileges and row-level security (gRPC, SSE and WebSocket change
 // streams, Redis keyspace notifications).
 pub(crate) mod rls_images;
-// `queue.change_exchange`.
-pub(crate) mod change_exchange;
 // ONLY_FULL_GROUP_BY on 3306.
 mod groupby;
 // Nearest neighbours with a growing radius on 3306.

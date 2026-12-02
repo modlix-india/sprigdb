@@ -72,6 +72,8 @@ pub(crate) enum DepKind {
     Exists { negated: bool },
     /// `lhs [NOT] IN (subquery)`: the last key is `lhs`.
     In { negated: bool },
+    /// `lhs op ANY | ALL (subquery)` (`all`): the last key is `lhs`.
+    Quantified { op: sprig_exec::BinOp, all: bool },
 }
 
 /// Everything a dependent subquery needs to be planned again at run time.
@@ -165,6 +167,29 @@ impl DependentOp {
                     list,
                     negated,
                 );
+                let c = compile(&e, &spec.session)?;
+                c.eval(ctx, &[])
+            }
+            DepKind::Quantified { op, all } => {
+                let (lhs, lhs_ty) = match (keys.last(), spec.key_types.last()) {
+                    (Some(v), Some(t)) => (v.clone(), *t),
+                    _ => return Err(SqlError::unsupported("ANY or ALL without its left side")),
+                };
+                let inner_ty = spec.inner_ty.unwrap_or(lhs_ty);
+                let lhs = Expr::Typed(Box::new((lhs, lhs_ty)));
+                let mut each = Vec::new();
+                while let Some(row) = source.next(ctx)? {
+                    let v = row.into_iter().next().unwrap_or(Value::Null);
+                    each.push(Expr::Binary(
+                        op,
+                        Box::new(lhs.clone()),
+                        Box::new(Expr::Typed(Box::new((v, inner_ty)))),
+                    ));
+                }
+                if each.is_empty() {
+                    return Ok(Value::Int(i64::from(all)));
+                }
+                let e = crate::resolve::quantifier_fold(each, all);
                 let c = compile(&e, &spec.session)?;
                 c.eval(ctx, &[])
             }

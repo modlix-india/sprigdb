@@ -3944,3 +3944,132 @@ async fn set_lists_as_drivers_send_them() {
     }
     let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
 }
+
+/// `type`, `key` and `rows` of a one-table `EXPLAIN SELECT`, as text.
+async fn access_of(c: &mut Conn, q: &str) -> (String, String, String) {
+    let rows: Vec<mysql_async::Row> = c
+        .query(format!("EXPLAIN {q}"))
+        .await
+        .unwrap_or_else(|e| panic!("EXPLAIN {q}: {e}"));
+    assert_eq!(rows.len(), 1, "EXPLAIN {q}");
+    let text = |name: &str| {
+        rows[0]
+            .get_opt::<Option<String>, _>(name)
+            .and_then(Result::ok)
+            .flatten()
+            .unwrap_or_default()
+    };
+    (text("type"), text("key"), text("rows"))
+}
+
+/// The first column of every row of a query, as text.
+async fn column0(c: &mut Conn, q: &str) -> Vec<String> {
+    let rows: Vec<Option<String>> = c.query(q).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+    rows.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// SE1206 (p1-hexkey): a bare hex literal (`X'..'`, `0x..`) compared with a
+/// `VARBINARY` or `BINARY` key is a binary string, so `=` is a point of the
+/// key and `IN` and ranges are ranges of it, as `_binary X'..'` was (the
+/// key guards of SE1191 read every key per check before). Where it meets a
+/// number it stays a number: same rows, no key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn hex_literals_are_points_on_binary_keys() {
+    const DB: &str = "nonly_hexkey";
+    let mut setup = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = setup
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut setup, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut setup,
+        &format!(
+            "CREATE TABLE {DB}.t (k VARBINARY(16) PRIMARY KEY, b BINARY(2), n INT, \
+             UNIQUE KEY uq_b (b), KEY k_n (n))"
+        ),
+    )
+    .await;
+    // Keys 0x0001 to 0x00C8 (n = 1001 to 1200), then '1' (0x31, n 49) and
+    // '49' (0x3439, n 50): as numbers both '49' and X'31' are 49.
+    let mut vals: Vec<String> = (1..=200u32)
+        .map(|i| format!("(X'{i:04X}', X'{i:04X}', {})", 1000 + i))
+        .collect();
+    vals.push("('1', '1x', 49)".into());
+    vals.push("('49', NULL, 50)".into());
+    must(
+        &mut setup,
+        &format!("INSERT INTO {DB}.t VALUES {}", vals.join(", ")),
+    )
+    .await;
+    for port in BOTH_PORTS {
+        let mut c = connect(port).await;
+        must(&mut c, &format!("USE {DB}")).await;
+        for q in [
+            "SELECT n FROM t WHERE k = X'0007'",
+            "SELECT n FROM t WHERE k = 0x0007",
+            "SELECT n FROM t WHERE X'0007' = k",
+            "SELECT n FROM t WHERE k IN (X'0007')",
+            "SELECT n FROM t WHERE k = _binary X'0007'",
+        ] {
+            assert_eq!(column0(&mut c, q).await, ["1007"], "{port}: {q}");
+            let (ty, key, rows) = access_of(&mut c, q).await;
+            assert_eq!(
+                (ty.as_str(), key.as_str(), rows.as_str()),
+                ("const", "PRIMARY", "1"),
+                "{port}: {q}"
+            );
+        }
+        let q = "SELECT n FROM t WHERE b = X'000A'";
+        assert_eq!(column0(&mut c, q).await, ["1010"], "{port}: {q}");
+        let (ty, key, _) = access_of(&mut c, q).await;
+        assert_eq!(
+            (ty.as_str(), key.as_str()),
+            ("const", "uq_b"),
+            "{port}: {q}"
+        );
+        // A list and ranges of the key.
+        for (q, want) in [
+            (
+                "SELECT n FROM t WHERE k IN (X'0003', 0x0001, X'0002', X'0FFF')",
+                vec!["1001", "1002", "1003"],
+            ),
+            (
+                "SELECT n FROM t WHERE k BETWEEN X'00C6' AND 0x00C8",
+                vec!["1198", "1199", "1200"],
+            ),
+            ("SELECT n FROM t WHERE k > X'3000'", vec!["49", "50"]),
+            ("SELECT n FROM t WHERE k IN (X'31', 'zz')", vec!["49"]),
+        ] {
+            assert_eq!(column0(&mut c, q).await, want, "{port}: {q}");
+            let (ty, key, rows) = access_of(&mut c, q).await;
+            assert_eq!(
+                (ty.as_str(), key.as_str()),
+                ("range", "PRIMARY"),
+                "{port}: {q}"
+            );
+            let rows: u64 = rows.parse().unwrap_or(u64::MAX);
+            assert!(rows <= 10, "{port}: {q}: {rows} rows");
+        }
+        // A number context (a list with a NULL or a number, arithmetic, a
+        // number column): the planner makes no key range of it, as before.
+        // The rows are printed, not asserted: here the gateway's own short
+        // path (engine/plan.rs) and sprig-exec answer differently, a
+        // difference older than SE1206 and reported with it.
+        for q in [
+            "SELECT n FROM t WHERE k IN (X'31', NULL)",
+            "SELECT n FROM t WHERE k IN (X'31', 7)",
+            "SELECT n FROM t WHERE k = X'31' + 0",
+            "SELECT n FROM t WHERE n = X'31'",
+        ] {
+            let (ty, key, _) = access_of(&mut c, q).await;
+            println!("{port}: {q}: {:?} via {ty} {key}", column0(&mut c, q).await);
+            assert!(
+                key != "PRIMARY" || ty == "index" || ty == "ALL",
+                "{port}: {q}: {ty} {key}"
+            );
+        }
+        drop(c.disconnect().await);
+    }
+    let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
+}

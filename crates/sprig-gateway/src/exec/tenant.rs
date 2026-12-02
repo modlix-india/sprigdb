@@ -1122,16 +1122,10 @@ impl PassSession {
             let r = settings_sql::execute(ts, &cat, current.as_deref(), &stmt, charset).await;
             // `stream.change_topic` creates or drops the change topic.
             let r = match r {
-                Ok(SettingsAnswer::Ok { warnings }) => {
-                    match self.streams_after_settings(text).await {
-                        // `queue.change_exchange` starts or
-                        // stops the table's forwarder.
-                        Ok(()) => Box::pin(self.change_exchange_after_settings(text))
-                            .await
-                            .map(|()| SettingsAnswer::Ok { warnings }),
-                        Err(e) => Err(e),
-                    }
-                }
+                Ok(SettingsAnswer::Ok { warnings }) => self
+                    .streams_after_settings(text)
+                    .await
+                    .map(|()| SettingsAnswer::Ok { warnings }),
                 other => other,
             };
             let s = status(self.status());

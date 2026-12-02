@@ -2239,6 +2239,7 @@ mod ddl;
 mod embedwrite;
 mod fk;
 mod hidden;
+mod multiwrite;
 mod online;
 mod stats;
 mod tenant_wall;

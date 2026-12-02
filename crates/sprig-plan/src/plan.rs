@@ -2866,47 +2866,52 @@ impl<'a> Cx<'a> {
             // A column that is neither grouped nor aggregated shows one of
             // its group's values.
             let mut loose: Vec<Expr> = Vec::new();
-            // The loose columns `ONLY_FULL_GROUP_BY` checks: not those only
-            // read inside MySQL's `ANY_VALUE()` (SE1177).
-            let mut checked: Vec<Expr> = Vec::new();
+            // The loose columns `ONLY_FULL_GROUP_BY` checks, by where they
+            // are read (the select list and windows, `HAVING`, `ORDER BY`):
+            // not those only read inside MySQL's `ANY_VALUE()` (SE1177).
+            let mut checked: [Vec<Expr>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             let having = block.having.clone();
             {
-                let mut find = |e: &Expr| {
-                    fn walk(
-                        e: &Expr,
-                        groups: &[Expr],
-                        out: &mut Vec<Expr>,
-                        checked: &mut Vec<Expr>,
-                        exempt: bool,
-                    ) {
-                        if groups.iter().any(|g| g == e) {
-                            return;
-                        }
-                        if let Expr::Column(c) = e {
-                            if (WIN_BASE..SUBQ_BASE).contains(&c.slot) {
-                                return;
-                            }
-                            if c.slot < AGG_BASE && !out.iter().any(|o| o == e) {
-                                out.push(e.clone());
-                            }
-                            if c.slot < AGG_BASE && !exempt && !checked.iter().any(|o| o == e) {
-                                checked.push(e.clone());
-                            }
-                            return;
-                        }
-                        let exempt = exempt
-                            || matches!(e, Expr::Func(n, _) if n.eq_ignore_ascii_case("ANY_VALUE"));
-                        exprs::for_children(e, &mut |x| walk(x, groups, out, checked, exempt));
+                fn walk(
+                    e: &Expr,
+                    groups: &[Expr],
+                    out: &mut Vec<Expr>,
+                    checked: &mut Vec<Expr>,
+                    exempt: bool,
+                ) {
+                    if groups.iter().any(|g| g == e) {
+                        return;
                     }
-                    walk(e, &groups, &mut loose, &mut checked, false);
-                };
-                items.iter().for_each(&mut find);
-                wins.iter().flat_map(|w| w.exprs()).for_each(&mut find);
-                having.iter().for_each(&mut find);
-                order.iter().for_each(|(e, _)| find(e));
+                    if let Expr::Column(c) = e {
+                        if (WIN_BASE..SUBQ_BASE).contains(&c.slot) {
+                            return;
+                        }
+                        if c.slot < AGG_BASE && !out.iter().any(|o| o == e) {
+                            out.push(e.clone());
+                        }
+                        if c.slot < AGG_BASE && !exempt && !checked.iter().any(|o| o == e) {
+                            checked.push(e.clone());
+                        }
+                        return;
+                    }
+                    let exempt = exempt
+                        || matches!(e, Expr::Func(n, _) if n.eq_ignore_ascii_case("ANY_VALUE"));
+                    exprs::for_children(e, &mut |x| walk(x, groups, out, checked, exempt));
+                }
+                let [select, in_having, in_order] = &mut checked;
+                for e in items.iter().chain(wins.iter().flat_map(|w| w.exprs())) {
+                    walk(e, &groups, &mut loose, select, false);
+                }
+                if let Some(e) = &having {
+                    walk(e, &groups, &mut loose, in_having, false);
+                }
+                for (e, _) in &order {
+                    walk(e, &groups, &mut loose, in_order, false);
+                }
             }
-            if !checked.is_empty() && self.options.only_full_group_by {
-                self.check_dependent(rels, &groups, &checked, &items)?;
+            if checked.iter().any(|c| !c.is_empty()) && self.options.only_full_group_by {
+                let order_exprs: Vec<Expr> = order.iter().map(|(e, _)| e.clone()).collect();
+                self.check_dependent(rels, &groups, &checked, &items, &order_exprs)?;
             }
             let loose_base = aggs.len();
             for e in &loose {
@@ -3650,68 +3655,62 @@ impl<'a> Cx<'a> {
         }))
     }
 
-    /// `ONLY_FULL_GROUP_BY`: every loose column must belong to a table
-    /// whose primary key (or a unique key without `NULL`s) is grouped.
+    /// `ONLY_FULL_GROUP_BY`: every loose column (`loose`: those of the
+    /// select list and windows, of `HAVING`, of `ORDER BY`) must belong to
+    /// a table whose primary key (or a unique key without `NULL`s) is
+    /// grouped, as MySQL decides it. MariaDB knows no such dependence,
+    /// doesn't check `ORDER BY`, and words its errors its own way; a column
+    /// only `HAVING` reads is 1054 on both (it isn't a name `HAVING` may
+    /// read).
     fn check_dependent(
         &self,
         rels: &[Rel],
         groups: &[Expr],
-        loose: &[Expr],
+        loose: &[Vec<Expr>; 3],
         items: &[Expr],
+        order: &[Expr],
     ) -> Result<()> {
-        for l in loose {
-            let Expr::Column(c) = l else { continue };
-            let owner = rels
-                .iter()
-                .find(|r| c.slot >= r.base && c.slot < r.base + r.width);
-            let decided = owner.is_some_and(|rel| {
-                let RelKind::Table(table) = &rel.kind else {
-                    return false;
-                };
-                let grouped = |col: usize| {
-                    groups
-                        .iter()
-                        .any(|g| matches!(g, Expr::Column(gc) if gc.slot == rel.base + col))
-                };
-                table.keys().any(|(id, def)| {
-                    (id == KeyId::Primary || table.is_strict_unique(id))
-                        && def
-                            .parts
-                            .iter()
-                            .all(|p| p.prefix.is_none() && grouped(p.column))
-                })
-            });
-            if decided {
+        let maria = self.session.persona == Persona::MariaDb;
+        for (part, cols) in loose.iter().enumerate() {
+            if part == 2 && maria {
                 continue;
             }
-            let position = items
-                .iter()
-                .position(|i| exprs::slots(i).contains(&c.slot))
-                .map_or(1, |p| p + 1);
-            let name = owner.map_or_else(
-                || c.name.clone(),
-                |r| match &r.qualified {
-                    Some((s, _)) => format!("{s}.{}.{}", r.alias, c.name),
-                    None => format!("{}.{}", r.alias, c.name),
-                },
-            );
-            return Err(if groups.is_empty() {
-                SqlError::new(
-                    1140,
-                    "42000",
-                    format!(
-                        "In aggregated query without GROUP BY, expression #{position} of SELECT list contains nonaggregated column '{name}'; this is incompatible with sql_mode=only_full_group_by"
-                    ),
-                )
-            } else {
-                SqlError::new(
-                    1055,
-                    "42000",
-                    format!(
-                        "Expression #{position} of SELECT list is not in GROUP BY clause and contains nonaggregated column '{name}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
-                    ),
-                )
-            });
+            for l in cols {
+                let Expr::Column(c) = l else { continue };
+                let owner = rels
+                    .iter()
+                    .find(|r| c.slot >= r.base && c.slot < r.base + r.width);
+                let decided = !maria
+                    && owner.is_some_and(|rel| {
+                        let RelKind::Table(table) = &rel.kind else {
+                            return false;
+                        };
+                        let grouped = |col: usize| {
+                            groups
+                                .iter()
+                                .any(|g| matches!(g, Expr::Column(gc) if gc.slot == rel.base + col))
+                        };
+                        table.keys().any(|(id, def)| {
+                            (id == KeyId::Primary || table.is_strict_unique(id))
+                                && def
+                                    .parts
+                                    .iter()
+                                    .all(|p| p.prefix.is_none() && grouped(p.column))
+                        })
+                    });
+                if decided {
+                    continue;
+                }
+                return Err(only_full_group_by_error(
+                    maria,
+                    part,
+                    groups.is_empty(),
+                    c,
+                    owner,
+                    items,
+                    order,
+                ));
+            }
         }
         Ok(())
     }
@@ -4067,4 +4066,70 @@ fn side_effects(e: &Expr) -> bool {
     let mut any = false;
     exprs::for_children(e, &mut |x| any |= side_effects(x));
     any
+}
+
+/// The error `ONLY_FULL_GROUP_BY` gives for loose column `c` read in part
+/// `part` of the query (0 the select list, 1 `HAVING`, 2 `ORDER BY`), as
+/// each server words it.
+fn only_full_group_by_error(
+    maria: bool,
+    part: usize,
+    no_groups: bool,
+    c: &sprig_exec::ColumnRef,
+    owner: Option<&Rel>,
+    items: &[Expr],
+    order: &[Expr],
+) -> SqlError {
+    if part == 1 {
+        let clause = if maria { "HAVING" } else { "having clause" };
+        return SqlError::new(
+            1054,
+            "42S22",
+            format!("Unknown column '{}' in '{clause}'", c.name),
+        );
+    }
+    let name = owner.map_or_else(
+        || c.name.clone(),
+        |r| match &r.qualified {
+            Some((s, _)) => format!("{s}.{}.{}", r.alias, c.name),
+            None => format!("{}.{}", r.alias, c.name),
+        },
+    );
+    if maria {
+        return if no_groups {
+            SqlError::new(
+                1140,
+                "42000",
+                "Mixing of GROUP columns (MIN(),MAX(),COUNT(),...) with no GROUP columns is illegal if there is no GROUP BY clause",
+            )
+        } else {
+            SqlError::new(1055, "42000", format!("'{name}' isn't in GROUP BY"))
+        };
+    }
+    let (list, within) = if part == 2 {
+        (order, "ORDER BY clause")
+    } else {
+        (items, "SELECT list")
+    };
+    let position = list
+        .iter()
+        .position(|i| exprs::slots(i).contains(&c.slot))
+        .map_or(1, |p| p + 1);
+    if no_groups {
+        SqlError::new(
+            1140,
+            "42000",
+            format!(
+                "In aggregated query without GROUP BY, expression #{position} of {within} contains nonaggregated column '{name}'; this is incompatible with sql_mode=only_full_group_by"
+            ),
+        )
+    } else {
+        SqlError::new(
+            1055,
+            "42000",
+            format!(
+                "Expression #{position} of {within} is not in GROUP BY clause and contains nonaggregated column '{name}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+            ),
+        )
+    }
 }

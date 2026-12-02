@@ -20,7 +20,8 @@ On SprigDB's storage engine, each Redis database (`SELECT n`) is stored by the e
 - **Transactions and scripts.** `MULTI`/`EXEC` and Lua scripts commit once, whatever keys they touch: a tenant's Redis databases are all in its own unit.
 - **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. A write to one fails with 39729. They need `SELECT` on the table's name or on the database.
 - **Search** (`FT.CREATE`, `FT.SEARCH` with full-text terms, `KNN`, tags and numbers) works on database 0; see [Search](search.md#query-from-redis). `FT.AGGREGATE` isn't on the storage engine yet.
-- **Not on the storage engine yet:** sharding, and row-level security per key: a Redis database has no catalog object for a policy to attach to, so `CREATE POLICY ... ON redis.db0` finds no table. Use an API namespace (below) for keys that need per-user rules.
+- **Row-level security per key.** Policies on `redis.db<n>` bind the Redis commands on database `n` as they bind SQL reads of it: for a user they bind, hidden keys read as absent, writes outside the policies answer 39363, and scripts, `SORT` with `BY` or `GET`, `RANDOMKEY`, `FLUSHDB`, `FT.*` and commands that reach another database with policies answer 39366. The first `GRANT` or policy statement naming `redis.db<n>` makes its catalog objects. A bound user's commands cost one to three SQL statements each; others run as before. See [Row-level security](../security/row-level-security.md#redis-databases).
+- **Not on the storage engine yet:** sharding.
 
 ## API namespaces on the storage engine
 

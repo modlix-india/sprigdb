@@ -109,15 +109,6 @@ key!(
 );
 
 key!(
-    /// `queue.change_exchange`: publish the object's committed changes to
-    /// this exchange of the object's database (vhost), as the user who set
-    /// it, filtered per change by that user's privileges and row-level
-    /// security. Empty: none.
-    CHANGE_EXCHANGE: Text = "queue.change_exchange", Cow::Borrowed(""), Scopes(0b00_0001),
-    HardBounds::NONE, "Publish the object's changes to this exchange"
-);
-
-key!(
     /// `queue.vhost_idle_close_seconds`: a gateway closes a vhost (stops
     /// its queue owners and forwarder, gives back their leases, drops its
     /// store handle) after this long without connections, consumers or

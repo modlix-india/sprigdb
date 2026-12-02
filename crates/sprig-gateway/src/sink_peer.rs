@@ -73,17 +73,12 @@ async fn serve_inner(
     engine: &Arc<SqlEngine>,
     req: SqlRequest,
 ) -> Result<SqlReply> {
-    // The feed-driven outbox forwarder's step, internal (no
-    // session, no principal).
-    if let SqlOp::OutboxForward { schema, table, ids } = &req.op {
-        let svc = engine
-            .tenants
-            .clone()
-            .ok_or_else(|| SprigError::internal("this gateway serves no tenant catalogs"))?;
-        return Box::pin(crate::outbox_feed::serve(
-            &svc, req.tenant, schema, table, ids,
-        ))
-        .await;
+    // The feed-driven outbox forwarder's step: its worker job is gone.
+    if let SqlOp::OutboxForward { .. } = &req.op {
+        return Err(SprigError::new(
+            SprigCode::FeedSourceUnsupported,
+            "ER_SPRIG_FEED_SOURCE_UNSUPPORTED: the feed-driven outbox forwarder was removed",
+        ));
     }
     let principal =
         crate::triggers::principal_of(login, req.tenant, &req.tenant_name, req.user_id).await?;
