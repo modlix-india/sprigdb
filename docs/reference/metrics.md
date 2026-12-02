@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-530 metrics in 58 groups.
+524 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -216,17 +216,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_controller_catalog_acquire_timeouts_total` | counter | - | sprig-controller | Times a controller waited too long for a connection to a tenant catalog and gave up with `ER_SPRIG_CATALOG_UNAVAILABLE`. Unit: count. |
 | `sprig_controller_catalog_pool_connections` | gauge | `cluster`, `pool`, `state` | sprig-controller | Controller connections to tenant catalogs; `cluster` is the cluster, `pool` the budget they belong to, `state` `leased`, `idle` or `waiting`. Unit: count. |
-| `sprig_controller_cluster_failovers_total` | counter | `result`, `topology` | sprig-controller | Writer failovers inside a cluster; `topology` is the cluster's topology, `result` is `promoted` or `blocked` (an operator must decide). Unit: count. |
 | `sprig_controller_clusters_drained_total` | counter | - | sprig-controller | Clusters that finished draining: no shard map names them any more. Unit: count. |
 | `sprig_controller_dc_failovers_total` | counter | `result` | sprig-controller | Data-centre failovers run by the global leader; `result` is `started` or `done`. Unit: count. |
 | `sprig_controller_dc_lease_remaining_seconds` | gauge | - | sprig-controller | Time left on this data centre's lease in the global tier; 0 means the lease is lost and the data centre fences itself. Unit: seconds. |
 | `sprig_controller_dc_rtt_seconds` | gauge | `to_dc` | sprig-controller | Measured round-trip time from this data centre to another; `to_dc` is the other data centre. Unit: seconds. |
 | `sprig_controller_dc_spare_ratio` | gauge | `dc`, `resource` | sprig-controller | Spare capacity of a data centre for new tenants; `dc` is the data centre, `resource` is `storage`, `cpu` or `connections`. Unit: ratio. |
 | `sprig_controller_diverged_transactions_total` | counter | `level` | sprig-controller | Transactions found on a former writer that the new writer never received, reported after a failover; `level` is `cluster` or `dc`. Unit: count. |
-| `sprig_controller_diverged_writers_total` | counter | - | sprig-controller | Times two writable nodes were found in one cluster after a failover. Should stay at 0. Unit: count. |
-| `sprig_controller_failover_duration_seconds` | histogram | `level` | sprig-controller | Time from losing a writer to the new one taking writes (recovery time); `level` is `cluster` or `dc`. Unit: seconds. |
-| `sprig_controller_failover_loss_seconds` | histogram | `level` | sprig-controller | Estimated data loss of a failover, as the lag of the promoted copy; `level` is `cluster` or `dc`. Unit: seconds. |
-| `sprig_controller_failovers_suppressed_total` | counter | `level` | sprig-controller | Failovers the damper held back, such as within `failover.min_interval_minutes` of the last one; `level` is `cluster` or `dc`. Unit: count. |
 | `sprig_controller_jobs` | gauge | `kind`, `state` | sprig-controller | Background jobs known to the controller; `kind` is the job kind, `state` its state. Unit: count. |
 | `sprig_controller_leader_changes_total` | counter | `tier` | sprig-controller | Times this controller became leader; `tier` is the data-centre or global tier. Unit: count. |
 | `sprig_controller_least_busy_placements_total` | counter | `reason` | sprig-controller | New tenants placed in the least-busy data centre; `reason` is `new`, `tie` or `relief`. Unit: count. |
@@ -236,7 +231,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_controller_migration_write_pause_seconds` | histogram | - | sprig-controller | Write pause of each tenant move between data centres (target `migration.write_pause_target_ms`). Unit: seconds. |
 | `sprig_controller_migrations_total` | counter | `cause`, `result` | sprig-controller | Tenant moves between data centres started; `cause` is what triggered it (operator, traffic, residency), `result` is `started` or `auto_started`. Unit: count. |
 | `sprig_controller_nodes_declared_dead_total` | counter | - | sprig-controller | Engine nodes the controller declared dead: their gateway was not ready for replication.dead_node_minutes, so each unit with a copy there gets a new copy on another node. Unit: count. |
-| `sprig_controller_observed_writer_changes_total` | counter | - | sprig-controller | Writer changes made outside SprigDB that the controller observed and published after `failover.observe_settle_ms`. Unit: count. |
 | `sprig_controller_queue_depth` | gauge | `loop` | sprig-controller | Work items queued for a controller loop; `loop` names the loop. Unit: count. |
 | `sprig_controller_reconcile_duration_seconds` | histogram | `loop` | sprig-controller | Time of one reconcile step of a controller loop; `loop` names the loop. Unit: seconds. |
 | `sprig_controller_residency_changes_total` | counter | - | sprig-controller | Residency policies applied to tenants. Unit: count. |

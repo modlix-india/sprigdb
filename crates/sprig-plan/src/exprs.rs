@@ -12,6 +12,39 @@ use sprig_exec::{BinOp, ColumnRef, Expr, ExprType, Kind};
 /// one is never treated as a constant.
 const VOLATILE: &[&str] = &["RAND", "UUID", "UUID_SHORT", "SYSDATE", "RANDOM_BYTES"];
 
+/// Most expression nodes a derived table's computed columns may be copied
+/// into the query around it as: the columns named there times the largest
+/// column's size. A reference to a merged column, or to one a condition
+/// moves through, becomes a copy of its whole expression, so a long chain
+/// over a long chain (or a nest of `SELECT x + x`) would make a tree as
+/// large as their product (SE1201). Past the budget the derived table is
+/// read on its own and the conditions stay above it.
+pub(crate) const COPY_BUDGET: usize = 20_000;
+
+/// How many nodes `e` has, counted up to about `cap`.
+pub(crate) fn nodes(e: &Expr, cap: usize) -> usize {
+    let mut n = 1;
+    for_children(e, &mut |x| {
+        if n < cap {
+            n += nodes(x, cap - n);
+        }
+    });
+    n
+}
+
+/// Whether `refs` references to columns of at most `size` nodes copy too
+/// much. A plain column's copy is as small as the reference.
+pub(crate) fn copies_too_much(refs: usize, size: usize) -> bool {
+    size > 1 && refs.saturating_mul(size) > COPY_BUDGET
+}
+
+/// How many column slots `e` names, repeats included.
+pub(crate) fn column_refs(e: &Expr) -> usize {
+    let mut n = usize::from(matches!(e, Expr::Column(_)));
+    for_children(e, &mut |x| n += column_refs(x));
+    n
+}
+
 /// Calls `f` on the direct sub-expressions of `e`.
 pub(crate) fn for_children<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     match e {

@@ -8,6 +8,9 @@
 //! - `sql_deep_json_path_ddl_and_kirun_are_refused`: a JSON path of
 //!   100,000 legs, a `CHECK` nested 100,000 levels, a KIRun expression
 //!   nested 50,000 levels.
+//! - `sql_deepest_allowed_chains_run`: of each statement shape, the longest
+//!   chain the text check lets through runs and one link more is refused
+//!   (1436); a long chain over a long computed column answers in time.
 //! - `zz_sql_operator_chain_ladder`: left-deep operator chains (`1 + 1 +
 //!   ...`, an `OR` chain and a column sum on an engine table, as an ordinary
 //!   and as a restricted user) from 1,000 to 200,000 links: each is answered
@@ -143,7 +146,7 @@ async fn cypher_deep_input_is_refused() {
         assert_eq!(ok.records.len(), 1);
     }
     // GRAPH_TABLE parses its pattern with the same parser: 300 levels pass
-    // the SQL text's own check (1,000) and stop at Cypher's (256); 100,000
+    // the SQL text's own check (2,000) and stop at Cypher's (256); 100,000
     // stop at the SQL check.
     for (levels, want) in [(300, "nested too deeply"), (n, "Thread stack overrun")] {
         let q = format!(
@@ -401,4 +404,134 @@ async fn zz_sql_operator_chain_ladder() {
         s.query_drop("DROP DATABASE IF EXISTS deepin").await.ok();
         s.query_drop("DROP USER IF EXISTS deepin_ro").await.ok();
     }
+}
+
+#[tokio::test]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn sql_deepest_allowed_chains_run() {
+    type Shape = (&'static str, fn(usize) -> String);
+    let shapes: &[Shape] = &[
+        ("sum", |n| format!("SELECT 1{}", "+1".repeat(n))),
+        ("column sum", |n| {
+            format!("SELECT a{} FROM deepmax.t", "+a".repeat(n))
+        }),
+        ("and", |n| {
+            format!("SELECT a FROM deepmax.t WHERE a=1{}", " AND b=1".repeat(n))
+        }),
+        ("or", |n| {
+            format!("SELECT a FROM deepmax.t WHERE a=1{}", " OR a=2".repeat(n))
+        }),
+        ("like", |n| format!("SELECT 'a'{}", " LIKE 'a'".repeat(n))),
+        ("union", |n| {
+            format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(n))
+        }),
+        ("group", |n| {
+            format!(
+                "SELECT b{} x, COUNT(*) FROM deepmax.t GROUP BY x ORDER BY x",
+                "+1".repeat(n)
+            )
+        }),
+        ("having", |n| {
+            format!(
+                "SELECT b, COUNT(*) c FROM deepmax.t GROUP BY b HAVING c=1{}",
+                " OR c=2".repeat(n)
+            )
+        }),
+        ("join", |n| {
+            format!(
+                "SELECT x.a FROM deepmax.t x JOIN deepmax.t y ON x.a=y.a AND (x.b=1{})",
+                " OR y.b=2".repeat(n)
+            )
+        }),
+        ("window", |n| {
+            format!(
+                "SELECT SUM(b{}) OVER (ORDER BY a) FROM deepmax.t",
+                "+0".repeat(n)
+            )
+        }),
+        ("derived", |n| {
+            format!(
+                "SELECT x FROM (SELECT a{} x FROM deepmax.t) d WHERE x{}=1",
+                "+0".repeat(n / 2),
+                "+0".repeat(n / 2)
+            )
+        }),
+        ("update", |n| {
+            format!("UPDATE deepmax.t SET b=b WHERE a=1{}", " AND b=1".repeat(n))
+        }),
+        ("delete", |n| {
+            format!("DELETE FROM deepmax.t WHERE a=-1{}", " AND b=1".repeat(n))
+        }),
+        ("insert", |n| {
+            format!("REPLACE INTO deepmax.t VALUES (9{},1)", "+0".repeat(n))
+        }),
+        ("explain", |n| {
+            format!(
+                "EXPLAIN SELECT a FROM deepmax.t WHERE a=1{}",
+                " OR a=2".repeat(n)
+            )
+        }),
+        ("view", |n| {
+            format!(
+                "CREATE OR REPLACE VIEW deepmax.v AS SELECT a FROM deepmax.t WHERE a=1{}",
+                " OR a=2".repeat(n)
+            )
+        }),
+    ];
+    let mut s = sql().await;
+    for q in [
+        "DROP DATABASE IF EXISTS deepmax",
+        "CREATE DATABASE deepmax",
+        "CREATE TABLE deepmax.t (a INT PRIMARY KEY, b INT)",
+        "INSERT INTO deepmax.t VALUES (1,1),(2,2),(3,3)",
+    ] {
+        s.query_drop(q).await.unwrap();
+    }
+    for (name, f) in shapes {
+        // The longest the check lets through.
+        let (mut lo, mut hi) = (0usize, 2 * sprig_sql::depth::MAX_CHAIN + 10);
+        while lo + 1 < hi {
+            let mid = usize::midpoint(lo, hi);
+            if sprig_sql::depth::check(f(mid).as_bytes()).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert!(lo >= sprig_sql::depth::MAX_CHAIN / 2, "{name}: {lo}");
+        let t = std::time::Instant::now();
+        let r = s.query_drop(f(lo)).await;
+        println!("{name}: {lo} links {r:?} in {:?}", t.elapsed());
+        assert!(r.is_ok(), "{name} at {lo}: {r:?}");
+        let e = s.query_drop(f(hi)).await;
+        assert!(
+            e.as_ref().is_err_and(|e| e.to_string().contains("1436")),
+            "{name} at {hi}: {e:?}"
+        );
+    }
+    let half = sprig_sql::depth::MAX_CHAIN - 10;
+    for q in [
+        format!(
+            "WITH c AS (SELECT a{} x FROM deepmax.t) SELECT x FROM c WHERE x=1{}",
+            "+0".repeat(990),
+            " OR x=2".repeat(990)
+        ),
+        format!(
+            "SELECT x FROM (SELECT a{} x FROM deepmax.t) c WHERE x=1{}",
+            "+0".repeat(half / 2),
+            " OR x=2".repeat(half / 2)
+        ),
+    ] {
+        let t = std::time::Instant::now();
+        let mut rows: Vec<i64> = s.query(&q).await.unwrap();
+        rows.sort_unstable();
+        println!("chain over a computed column: {:?}", t.elapsed());
+        assert_eq!(rows, [1, 2]);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+    s.query_drop("DROP DATABASE deepmax").await.unwrap();
+    assert!(
+        alive().await,
+        "the gateway answers after the deepest chains"
+    );
 }

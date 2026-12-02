@@ -2,7 +2,7 @@
 //!
 //! - `SPRIG_TEST_MONGO_URI`: a SprigDB gateway's MongoDB listener, with a
 //!   tenant login, such as
-//!   `mongodb://acme.app:sprig-dev-app@127.0.0.1:23717/?authSource=admin&directConnection=true`.
+//!   `mongodb://live.app:sprig-live-app@127.0.0.1:23717/?authSource=admin&directConnection=true`.
 //! - `SPRIG_TEST_MONGO_REF_URI`: a reference MongoDB 8.0 for the
 //!   differential suite, such as `mongodb://127.0.0.1:37018/?directConnection=true`.
 //!
@@ -39,6 +39,27 @@ async fn client(u: &str, comp: Option<Compressor>) -> Client {
     }
     o.app_name = Some("r5mongo-live~dc-a".into());
     Client::with_options(o).unwrap()
+}
+
+/// `u` with the password between the user's `:` and the `@` replaced by
+/// `wrong`; `u` itself when it has none.
+fn wrong_password(u: &str) -> String {
+    let Some(scheme) = u.find("://") else {
+        return u.to_owned();
+    };
+    let rest = &u[scheme + 3..];
+    let Some(at) = rest.find('@') else {
+        return u.to_owned();
+    };
+    let Some(colon) = rest[..at].find(':') else {
+        return u.to_owned();
+    };
+    format!(
+        "{}{}:wrong{}",
+        &u[..scheme + 3],
+        &rest[..colon],
+        &rest[at..]
+    )
 }
 
 fn code_of(e: &mongodb::error::Error) -> i32 {
@@ -93,8 +114,10 @@ async fn gateway_live() {
     assert_eq!(hello.get_i32("maxWireVersion").unwrap(), 25);
     admin.run_command(doc! {"ping": 1}).await.unwrap();
 
-    // Wrong password: 18.
-    let bad = u.replacen(":sprig-dev-app@", ":wrong@", 1);
+    // Wrong password: 18. The URI's own password (whatever the stack's
+    // login is) replaced (SE1188).
+    let bad = wrong_password(&u);
+    assert_ne!(bad, u, "the URI has no password to replace: {u}");
     let e = client(&bad, None)
         .await
         .database("admin")
@@ -1313,7 +1336,20 @@ async fn differential_against_mongodb() {
         panic!("live test run without its environment: see tools/live/README.md");
     };
     let gdb = client(&g, None).await.database("r5mongo_diff");
-    let rdb = client(&r, None).await.database("r5mongo_diff");
+    let rclient = client(&r, None).await;
+    // The reference's major version: the gateway answers as MongoDB 8.0;
+    // a 7.0 reference (the build VMs', whose kernels 8.0.34 doesn't start
+    // on) has no `bulkWrite` command (115) and checks a collation's
+    // strength with another code (51024 where 8.0.34 answers 2). Those
+    // steps are compared with 8.0 only (both seen black-box, SE1188).
+    let major: u32 = rclient
+        .database("admin")
+        .run_command(doc! {"buildInfo": 1})
+        .await
+        .ok()
+        .and_then(|i| i.get_str("version").ok()?.split('.').next()?.parse().ok())
+        .unwrap_or(8);
+    let rdb = rclient.database("r5mongo_diff");
     let _ = gdb.drop().await;
     let _ = rdb.drop().await;
     let a = corpus(&gdb).await;
@@ -1321,7 +1357,16 @@ async fn differential_against_mongodb() {
     gdb.drop().await.unwrap();
     rdb.drop().await.unwrap();
     let mut fails = Vec::new();
+    let only_8 = |name: &str| {
+        name.starts_with("bulkWrite")
+            || name.starts_with("retry bulkWrite")
+            || name == "retry state"
+            || name == "collation invalid"
+    };
     for ((name, x), (_, y)) in a.iter().zip(b.iter()) {
+        if major < 8 && only_8(name) {
+            continue;
+        }
         if !same(x, y) {
             fails.push(format!("{name}\n  sprig: {x}\n  mongo: {y}"));
         }

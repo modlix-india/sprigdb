@@ -500,10 +500,11 @@ impl Seed {
                 SqlMode::NO_ZERO_IN_DATE,
             );
             set(has("ALLOW_INVALID_DATES"), SqlMode::ALLOW_INVALID_DATES);
-            // The MySQL port's backend mode carries TIME_ROUND_FRACTIONAL,
-            // which is MySQL's rule always.
+            // MySQL rounds unless the client asked for
+            // TIME_TRUNCATE_FRACTIONAL (SE1177); MariaDB with
+            // TIME_ROUND_FRACTIONAL.
             set(
-                has("TIME_ROUND_FRACTIONAL") || mysql,
+                has("TIME_ROUND_FRACTIONAL") || (mysql && !has("TIME_TRUNCATE_FRACTIONAL")),
                 SqlMode::TIME_ROUND_FRACTIONAL,
             );
             set(has("NO_BACKSLASH_ESCAPES"), SqlMode::NO_BACKSLASH_ESCAPES);

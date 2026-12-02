@@ -111,38 +111,6 @@ key! {
     "Stall that triggers a direct fence"
 }
 key! {
-    /// `failover.writer_lease_seconds`.
-    WRITER_LEASE_SECONDS: u64 = "failover.writer_lease_seconds", 10, CDG, 2, 600,
-    "Writer lease TTL"
-}
-key! {
-    /// `failover.cluster_detect_seconds`.
-    CLUSTER_DETECT_SECONDS: u64 = "failover.cluster_detect_seconds", 5, CDG, 1, 3600,
-    "Probe failures before a primary is lost"
-}
-key! {
-    /// `failover.observe_settle_ms`: how long an observed writer
-    /// change (Kubernetes, provider failover) must hold before it is
-    /// published to gateways.
-    OBSERVE_SETTLE_MS: u64 = "failover.observe_settle_ms", 2000, CDG, 0, 60000,
-    "An observed writer change holds this long before it is published"
-}
-key! {
-    /// `failover.cluster_detect_sources`.
-    CLUSTER_DETECT_SOURCES: u32 = "failover.cluster_detect_sources", 2, CDG, 1, 3,
-    "Sources that must agree a writer is down"
-}
-key! {
-    /// `failover.min_interval_minutes`.
-    MIN_INTERVAL_MINUTES: u64 = "failover.min_interval_minutes", 30, CDG, 0, 10_080,
-    "Only hard failures fail over again within it"
-}
-key! {
-    /// `failover.galera_quorum_wait_seconds`.
-    GALERA_QUORUM_WAIT_SECONDS: u64 = "failover.galera_quorum_wait_seconds", 30, CDG, 1, 3600,
-    "Quorum loss before bootstrap"
-}
-key! {
     /// `failover.observer_probes`.
     OBSERVER_PROBES: u32 = "failover.observer_probes", 3, G, 1, 20,
     "Probes per observer"
@@ -176,11 +144,6 @@ key! {
     /// `recovery.rebuild_threshold_gb`.
     REBUILD_THRESHOLD_GB: u64 = "recovery.rebuild_threshold_gb", 50, CDG, 0, 100_000,
     "Binlog to replay above which a node is rebuilt"
-}
-key! {
-    /// `recovery.rebuild_max_mb_per_second`.
-    REBUILD_MAX_MB_PER_SECOND: u64 = "recovery.rebuild_max_mb_per_second", 200, CDG, 1, 100_000,
-    "Rebuild stream rate cap"
 }
 key! {
     /// `recovery.max_latency_increase_pct`.

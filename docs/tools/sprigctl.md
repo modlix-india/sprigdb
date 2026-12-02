@@ -161,9 +161,7 @@ sprigctl cluster probe fra1-c1 --full                      # probe now and publi
 sprigctl cluster set-nodes fra1-c1 --node n2=db2-new:3306 [--remove n3] [--only]
 sprigctl cluster drain fra1-c1                             # stop placing; move its shards away
 sprigctl cluster retire fra1-c1                            # a drained cluster's record; probes stop
-sprigctl cluster extract fra1-c1 n1                        # a diverged former writer's transactions, sealed
 sprigctl cluster extract-open --key-file /etc/sprigdb/keys/extract.keys n1-t42.extract
-sprigctl cluster rebuild fra1-c1 n1 [--from n3] [--no-extract]
 ```
 
 `register` prechecks the cluster and fails with 39511 listing every missing item. Topologies are `single`, `primary_replica`, `galera` and `external`. See [Clusters](../operate/clusters.md) and [Failover](../operate/failover.md).

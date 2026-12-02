@@ -212,11 +212,19 @@ innodb_snapshot_isolation
 
 User variables (`SET @v = ...`) and `LAST_INSERT_ID()` follow the session too.
 
-The gateway owns `wait_timeout`, `interactive_timeout`, `net_read_timeout`, `net_write_timeout` and the `session_track_*` variables. You may set them, and `SELECT` shows your value. `@@version`, `@@version_comment`, `@@protocol_version`, `@@max_allowed_packet` and `@@hostname` come from the persona.
+The gateway owns `wait_timeout`, `interactive_timeout`, `net_read_timeout`, `net_write_timeout`, `lock_wait_timeout` and the `session_track_*` variables. You may set them, and `SELECT` shows your value. `@@version`, `@@version_comment`, `@@protocol_version`, `@@max_allowed_packet` and `@@hostname` come from the persona.
 
 `SET GLOBAL` never changes the server for other tenants. With `SYSTEM_VARIABLES_ADMIN`, `SET GLOBAL` of `sql_mode`, `time_zone`, `transaction_isolation`, `max_execution_time` (3306) or `wait_timeout` sets the tenant's default for new sessions; any other variable fails with 1227. See [SET GLOBAL sets the tenant's defaults](../sql/overview.md#set-global-sets-the-tenants-defaults).
 
 On 3306, `innodb_snapshot_isolation` starts `OFF`, so a `REPEATABLE READ` update never fails with 1020, as in MySQL.
+
+### sql_mode
+
+Each port takes its server's names: 3306 MySQL 8.4's, 3307 MariaDB 11.8's. A name the port's server doesn't know fails with 1231, as on that server.
+
+- The combination modes set their members as the server does: `ANSI` and `TRADITIONAL` on both ports; `DB2` and `POSTGRESQL` on 3307, where `SELECT @@sql_mode` lists the combination's own name beside its members, as MariaDB does.
+- The members change statements as on the servers: `PIPES_AS_CONCAT` makes `||` concatenate (otherwise `||` is `OR`), `REAL_AS_FLOAT` makes `REAL` columns `FLOAT`, `ANSI_QUOTES` reads `"x"` as a name, `ONLY_FULL_GROUP_BY` (MySQL's default on 3306) checks grouping, and the strict, zero-date and fractional-seconds modes apply to writes. `ANSI_QUOTES`, `ANSI` and 3307's `NO_KEY_OPTIONS`, `NO_TABLE_OPTIONS` and `NO_FIELD_OPTIONS` change `SHOW CREATE TABLE` as on the servers.
+- These modes fail with 39960, and nothing is set: `ORACLE`, `MSSQL` and `MAXDB` (3307), `HIGH_NOT_PRECEDENCE` and the `MYSQL323` / `MYSQL40` modes that set it, `PAD_CHAR_TO_FULL_LENGTH`, `EMPTY_STRING_IS_NULL` and `SIMULTANEOUS_ASSIGNMENT`. `CAST(x AS REAL)` under `REAL_AS_FLOAT` fails with 39960 too.
 
 ## Drivers known to work
 

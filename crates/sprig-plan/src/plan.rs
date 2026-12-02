@@ -348,6 +348,7 @@ impl<'a> Planner<'a> {
             bound_outer: None,
             recording: Vec::new(),
             shared: Vec::new(),
+            refs: 0,
         };
         let mut json = false;
         let (query, explain, extended) = match &statement {
@@ -488,6 +489,7 @@ impl Planner<'_> {
             bound_outer: None,
             recording: Vec::new(),
             shared: Vec::new(),
+            refs: 0,
         };
         let cols = table
             .columns
@@ -572,6 +574,9 @@ pub(crate) struct Cx<'a> {
     /// expression, the key values pushed into it (as text), the reference
     /// that computes it.
     pub(crate) shared: Vec<(Rc<crate::recursive::CteDef>, String, Rc<Derived>)>,
+    /// How many column names the block being resolved is written with
+    /// (see [`exprs::COPY_BUDGET`]).
+    pub(crate) refs: usize,
 }
 
 impl<'a> Cx<'a> {
@@ -601,6 +606,7 @@ impl<'a> Cx<'a> {
             bound_outer: Some(bound),
             recording: Vec::new(),
             shared: Vec::new(),
+            refs: 0,
         }
     }
 
@@ -632,6 +638,7 @@ impl<'a> Cx<'a> {
             bound_outer: bound,
             recording: Vec::new(),
             shared: Vec::new(),
+            refs: 0,
         }
     }
 }
@@ -2859,10 +2866,19 @@ impl<'a> Cx<'a> {
             // A column that is neither grouped nor aggregated shows one of
             // its group's values.
             let mut loose: Vec<Expr> = Vec::new();
+            // The loose columns `ONLY_FULL_GROUP_BY` checks: not those only
+            // read inside MySQL's `ANY_VALUE()` (SE1177).
+            let mut checked: Vec<Expr> = Vec::new();
             let having = block.having.clone();
             {
                 let mut find = |e: &Expr| {
-                    fn walk(e: &Expr, groups: &[Expr], out: &mut Vec<Expr>) {
+                    fn walk(
+                        e: &Expr,
+                        groups: &[Expr],
+                        out: &mut Vec<Expr>,
+                        checked: &mut Vec<Expr>,
+                        exempt: bool,
+                    ) {
                         if groups.iter().any(|g| g == e) {
                             return;
                         }
@@ -2873,19 +2889,24 @@ impl<'a> Cx<'a> {
                             if c.slot < AGG_BASE && !out.iter().any(|o| o == e) {
                                 out.push(e.clone());
                             }
+                            if c.slot < AGG_BASE && !exempt && !checked.iter().any(|o| o == e) {
+                                checked.push(e.clone());
+                            }
                             return;
                         }
-                        exprs::for_children(e, &mut |x| walk(x, groups, out));
+                        let exempt = exempt
+                            || matches!(e, Expr::Func(n, _) if n.eq_ignore_ascii_case("ANY_VALUE"));
+                        exprs::for_children(e, &mut |x| walk(x, groups, out, checked, exempt));
                     }
-                    walk(e, &groups, &mut loose);
+                    walk(e, &groups, &mut loose, &mut checked, false);
                 };
                 items.iter().for_each(&mut find);
                 wins.iter().flat_map(|w| w.exprs()).for_each(&mut find);
                 having.iter().for_each(&mut find);
                 order.iter().for_each(|(e, _)| find(e));
             }
-            if !loose.is_empty() && self.options.only_full_group_by {
-                self.check_dependent(rels, &groups, &loose, &items)?;
+            if !checked.is_empty() && self.options.only_full_group_by {
+                self.check_dependent(rels, &groups, &checked, &items)?;
             }
             let loose_base = aggs.len();
             for e in &loose {

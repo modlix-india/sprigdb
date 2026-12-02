@@ -6,7 +6,8 @@
 //! chain of n operators is a tree n levels deep. The walkers after it (the
 //! privilege check, name resolution, the planner, the expression compiler,
 //! dropping the tree) recurse once per level, and a release build's worker
-//! stack (8 MiB) overflowed at a few thousand levels, aborting the gateway.
+//! stack (8 MiB then, 32 MiB now) overflowed at a few thousand levels,
+//! aborting the gateway.
 //!
 //! [`check`] bounds that depth from the tokens: per level of parentheses it
 //! counts the operators since the last separator (`,`, or a clause keyword
@@ -17,7 +18,7 @@
 //! separated by commas.
 
 /// Most operators a statement's chains may stack along one path.
-pub const MAX_CHAIN: usize = 1000;
+pub const MAX_CHAIN: usize = 2000;
 
 /// Keywords that end an expression (a new list item or clause begins).
 const SEPARATORS: &[&str] = &[
@@ -322,12 +323,12 @@ mod tests {
     #[test]
     fn chains_are_bounded_and_lists_are_not() {
         let chain = |n: usize, op: &str| format!("SELECT 1{}", format!(" {op} 1").repeat(n));
-        assert_eq!(depth_of(&chain(500, "+")), None);
+        assert_eq!(depth_of(&chain(1500, "+")), None);
         assert!(depth_of(&chain(MAX_CHAIN, "+")).is_some());
         assert!(depth_of(&chain(5_000, "OR")).is_some());
         // An OR chain of comparisons is as deep as the chain, not twice.
         let ors = |n: usize| format!("SELECT 1 FROM t WHERE id = 1{}", " OR id = 1".repeat(n));
-        assert_eq!(depth_of(&ors(900)), None);
+        assert_eq!(depth_of(&ors(1900)), None);
         assert!(depth_of(&ors(MAX_CHAIN)).is_some());
         assert!(
             depth_of(&format!(
@@ -337,17 +338,17 @@ mod tests {
             .is_some()
         );
         // Parentheses add to the chains around them.
-        let nested = format!("SELECT {}1{}", "(1 + ".repeat(600), ")".repeat(600));
+        let nested = format!("SELECT {}1{}", "(1 + ".repeat(1200), ")".repeat(1200));
         assert!(depth_of(&nested).is_some());
         // A chain after a deep group is as deep as both (left-deep).
         let after = |k: usize| {
             (0..k).fold("1".to_owned(), |acc, _| {
-                format!("({acc}){}", " + 1".repeat(400))
+                format!("({acc}){}", " + 1".repeat(800))
             })
         };
         assert_eq!(depth_of(&format!("SELECT {}", after(2))), None);
         assert!(depth_of(&format!("SELECT {}", after(3))).is_some());
-        let args = format!("SELECT f({}1{}, 2)", "(".repeat(990), ")".repeat(990));
+        let args = format!("SELECT f({}1{}, 2)", "(".repeat(1990), ")".repeat(1990));
         assert!(depth_of(&format!("SELECT ({args}) + 1{}", " + 1".repeat(100))).is_some());
         // Lists, separate clauses and many rows are fine.
         let list = format!("SELECT 1 FROM t WHERE id IN ({}1)", "1, ".repeat(100_000));

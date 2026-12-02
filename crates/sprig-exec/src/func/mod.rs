@@ -83,6 +83,12 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         return hybrid::build_scores(args, nodes, env);
     }
     match name {
+        // MySQL's `ANY_VALUE(x)`: `x`, which `ONLY_FULL_GROUP_BY` doesn't
+        // check (SE1177). MariaDB has no such function.
+        "ANY_VALUE" if env.s.persona == crate::Persona::MySql => {
+            let [a] = take(name, nodes)?;
+            Ok(a)
+        }
         "IF" => {
             let [c, a, b] = take(name, nodes)?;
             control::if_(c, a, b, env)

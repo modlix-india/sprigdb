@@ -390,10 +390,23 @@ impl Cx<'_> {
         {
             return;
         }
+        let size = block
+            .items
+            .iter()
+            .map(|i| exprs::nodes(&i.expr, exprs::COPY_BUDGET + 1))
+            .max()
+            .unwrap_or(1);
+        let mut refs = 0usize;
         for c in push {
             if unstable(c) {
                 continue;
             }
+            // A condition that would copy too much stays above the block.
+            let more = refs + exprs::column_refs(c);
+            if exprs::copies_too_much(more, size) {
+                continue;
+            }
+            refs = more;
             let mut ok = true;
             let pushed = exprs::rewrite(c, &mut |e| match e {
                 Expr::Column(col) => {

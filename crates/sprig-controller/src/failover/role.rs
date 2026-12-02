@@ -246,7 +246,6 @@ impl FailoverRole {
             Arc::new(move || lock(&me.global).as_ref().map(|(_, g)| Arc::clone(g)));
         let app = router(self.internal())
             .merge(super::two_tier::router(handle))
-            .merge(super::relay::router(Arc::clone(&self.stores.dc)))
             .merge(extra);
         tokio::spawn(async move {
             let r = match tls {
@@ -597,13 +596,6 @@ impl FailoverRole {
                 role: Arc::clone(self),
                 kind: Kind::TenantPromote,
             }),
-            // Failover inside a cluster.
-            crate::runtime::Loop::new(super::cluster::ClusterFailover::new(
-                self.dc.clone(),
-                self.node.clone(),
-                Arc::clone(&self.clock),
-                self.live.clone(),
-            )),
         ]
     }
 }

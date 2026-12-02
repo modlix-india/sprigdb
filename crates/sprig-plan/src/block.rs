@@ -69,6 +69,33 @@ fn split_and<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
     }
 }
 
+/// How many column names (and `*`s) a block is written with, those of its
+/// subqueries included.
+fn names_in(select: &ast::Select, order_by: Option<&ast::OrderBy>) -> usize {
+    let mut n = 0usize;
+    let mut count = |e: &ast::Expr| {
+        n += usize::from(matches!(
+            e,
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)
+        ));
+        std::ops::ControlFlow::<()>::Continue(())
+    };
+    let _ = ast::visit_expressions(select, &mut count);
+    if let Some(o) = order_by {
+        let _ = ast::visit_expressions(o, &mut count);
+    }
+    n + select
+        .projection
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)
+            )
+        })
+        .count()
+}
+
 impl Cx<'_> {
     fn add_rel(&mut self, from: &mut From, mut rel: Rel) -> Result<usize> {
         if from
@@ -371,7 +398,16 @@ impl Cx<'_> {
             // Under a left join a computed column would be computed on
             // the NULL row too: only plain columns pass through.
             && (!inner || block.items.iter().all(|i| matches!(i.expr, Expr::Column(_))));
-        if merge && plain {
+        let copies = || {
+            let size = block
+                .items
+                .iter()
+                .map(|i| exprs::nodes(&i.expr, exprs::COPY_BUDGET + 1))
+                .max()
+                .unwrap_or(1);
+            exprs::copies_too_much(self.refs, size)
+        };
+        if merge && plain && !copies() {
             let rel = block.rels.remove(0);
             let mut pending = rel.pending;
             pending.extend(block.filters);
@@ -786,7 +822,13 @@ impl Cx<'_> {
             mut filters,
             deferred_on,
             ..
-        } = self.from_clause(&select.from, outer)?;
+        } = {
+            // What a merged derived table's columns would be copied into.
+            let saved = std::mem::replace(&mut self.refs, names_in(select, order_by));
+            let from = self.from_clause(&select.from, outer);
+            self.refs = saved;
+            from?
+        };
         let mut semis = Vec::new();
         let mut correlated = Vec::new();
         let mut applies: Vec<Apply> = Vec::new();

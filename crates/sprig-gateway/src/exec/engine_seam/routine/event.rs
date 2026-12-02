@@ -392,34 +392,7 @@ impl PassSession {
             })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
-        let dt = |n: &str| coldef("", "", n, "", 63, 19, 0x0c, 0x0080, 0);
-        let defs = vec![
-            c("Db", 256),
-            c("Name", 256),
-            c("Definer", if mysql { 1152 } else { 1536 }),
-            c("Time zone", 256),
-            c("Type", 36),
-            dt("Execute at"),
-            c("Interval value", 1024),
-            c("Interval field", 72),
-            dt("Starts"),
-            dt("Ends"),
-            c("Status", if mysql { 84 } else { 72 }),
-            coldef(
-                "",
-                "",
-                "Originator",
-                "",
-                63,
-                10,
-                if mysql { 0x03 } else { 0x08 },
-                0x1021,
-                0,
-            ),
-            c("character_set_client", if mysql { 256 } else { 128 }),
-            c("collation_connection", 256),
-            c("Database Collation", 256),
-        ];
+        let defs = events_defs(mysql);
         let rows = list
             .iter()
             .filter_map(|e| {
@@ -466,4 +439,39 @@ impl PassSession {
             None => Some(Ok(answer)),
         }
     }
+}
+
+/// `SHOW EVENTS`' columns on each port.
+pub(in crate::exec) fn events_defs(mysql: bool) -> Vec<bytes::Bytes> {
+    use crate::engine::show::coldef;
+    let cs = if mysql { 45u16 } else { 224 };
+    let c = |n: &str, len: u32| coldef("", "", n, "", cs, len, 0xfd, 0x1001, 0);
+    let dt = |n: &str| coldef("", "", n, "", 63, 19, 0x0c, 0x0080, 0);
+    vec![
+        c("Db", 256),
+        c("Name", 256),
+        c("Definer", if mysql { 1152 } else { 1536 }),
+        c("Time zone", 256),
+        c("Type", 36),
+        dt("Execute at"),
+        c("Interval value", 1024),
+        c("Interval field", 72),
+        dt("Starts"),
+        dt("Ends"),
+        c("Status", if mysql { 84 } else { 72 }),
+        coldef(
+            "",
+            "",
+            "Originator",
+            "",
+            63,
+            10,
+            if mysql { 0x03 } else { 0x08 },
+            0x1021,
+            0,
+        ),
+        c("character_set_client", if mysql { 256 } else { 128 }),
+        c("collation_connection", 256),
+        c("Database Collation", 256),
+    ]
 }

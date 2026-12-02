@@ -17,7 +17,11 @@
 //!   `CREATE TABLE`) after an implicit commit, and its rows are committed
 //!   with it; a failure drops it again.
 //!
-//! `ALTER TABLE`, `CREATE INDEX` and `DROP INDEX` of a temporary table,
+//! - `ALTER TABLE`, `CREATE INDEX` and `DROP INDEX`: commit, then the
+//!   table is made again with the new definition and its rows copied
+//!   (SE1181); a change that drops or renames a column of a table with rows
+//!   is refused.
+//!
 //! `CREATE TABLE` with its own columns and a `SELECT`, and statements
 //! mixing temporary and other tables are refused (39960).
 
@@ -472,11 +476,131 @@ impl PassSession {
                 kind: DdlKind::Table,
                 name,
                 ..
-            } if self.temp_find(name).is_some() => Err(not_on_engine(
-                "ALTER TABLE, CREATE INDEX or DROP INDEX of a temporary table",
-            )),
+            } if self.temp_find(name).is_some() => {
+                Box::pin(self.temp_alter(cx, name, text, mysql)).await
+            }
             _ => Ok((Act::Pass, false)),
         }
+    }
+
+    /// `ALTER TABLE`, `CREATE INDEX` or `DROP INDEX` of temporary table
+    /// `name` (SE1181): commits first (the servers' rule for these, unlike
+    /// `CREATE` / `DROP TEMPORARY TABLE`), then the table is made again
+    /// with the changed definition under a new object number and its rows
+    /// are copied in by column name; the old rows go in the background. A
+    /// table with rows whose change drops or renames a column is refused
+    /// (39960): copying by name would lose that column's values silently.
+    #[allow(clippy::too_many_lines)] // the new definition, then the copy and the swap
+    async fn temp_alter(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        name: &DdlName,
+        text: &[u8],
+        mysql: bool,
+    ) -> Result<(Act, bool)> {
+        let Some(i) = self.temp_find(name) else {
+            return Ok((Act::Pass, false));
+        };
+        let Some((db, db_name)) = self.temp_db(name) else {
+            return Ok((Act::Pass, false));
+        };
+        let Some(old) = self.eng.temps.get(i).cloned() else {
+            return Ok((Act::Pass, false));
+        };
+        let tenant = self.tenant.as_deref().map_or(0, |t| t.tenant.0);
+        let db_cs = self
+            .tenant
+            .as_deref()
+            .and_then(|ts| ts.catalog())
+            .and_then(|c| c.databases.get(db))
+            .map(|d| (d.default_charset.clone(), d.default_collation.clone()))
+            .filter(|(cs, co)| !cs.is_empty() && !co.is_empty())
+            .unwrap_or_else(|| ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()));
+        let before = define::parse_stored(&old.text)?;
+        let sql = String::from_utf8_lossy(text);
+        let mut after = define::alter(&before, &sql, &define::Ctx { mysql, db_cs })?;
+        old.name.clone_into(&mut after.name);
+        if !after.fks.is_empty() {
+            return Err(no_foreign_keys(mysql, &db_name, &old.name));
+        }
+        let rendered = define::render(&after);
+        // The engine must be able to serve it before anything changes.
+        TempTable::new(db, &old.name, temp::TEMP_BASE, rendered.clone())?;
+        self.engine_implicit_commit().await?;
+        let eng = engine::engine()?;
+        let rows = temp::row_count(eng, tenant, old.object)?;
+        let kept: Vec<String> = before
+            .cols
+            .iter()
+            .map(|c| c.name.clone())
+            .filter(|n| after.cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)))
+            .collect();
+        if rows > 0 && kept.len() < before.cols.len() {
+            return Err(not_on_engine(
+                "ALTER TABLE of a temporary table with rows that drops or renames a column",
+            ));
+        }
+        let object = temp::new_object(eng, tenant).await?;
+        let fresh = TempTable::new(db, &old.name, object, rendered)?.with_engine(old.engine);
+        if rows == 0 {
+            self.eng.temps.replace(i, fresh);
+            temp::discard(tenant, vec![old.object]);
+            self.temp_changed();
+            return Ok((Act::Copied(0), true));
+        }
+        // The new table beside the old one under a name of its own, filled
+        // from it, then put in its place.
+        let side = format!("sprig_alter_{object:08x}");
+        let staged = fresh.renamed(db, &side)?;
+        self.eng.temps.add(tenant, staged);
+        let side_key = (Some(db_name.clone()), side.to_ascii_lowercase());
+        if let Some(ts) = self.tenant.as_deref_mut() {
+            ts.temp.insert(side_key.clone());
+        }
+        self.temp_changed();
+        let q = |n: &str| format!("`{}`", n.replace('`', "``"));
+        let cols = kept.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        let copy = format!(
+            "INSERT INTO {}.{} ({cols}) SELECT {cols} FROM {}.{}",
+            q(&db_name),
+            q(&side),
+            q(&db_name),
+            q(&old.name)
+        );
+        let filled = self.run_checked(cx, &copy, false).await;
+        if let Some(ts) = self.tenant.as_deref_mut() {
+            ts.temp.remove(&side_key);
+        }
+        let lctn = self
+            .tenant
+            .as_deref()
+            .is_some_and(crate::tenant::session::TenantSession::lower_case_table_names);
+        let Some(j) = self.eng.temps.find(db, &side, lctn) else {
+            return Err(SprigError::internal(
+                "engine: the altered table went missing",
+            ));
+        };
+        if let Err(e) = filled {
+            if let Some(t) = self.eng.temps.remove(j) {
+                temp::discard(tenant, vec![t.object]);
+            }
+            self.temp_changed();
+            return Err(e);
+        }
+        let Some(staged) = self.eng.temps.remove(j) else {
+            return Err(SprigError::internal(
+                "engine: the altered table went missing",
+            ));
+        };
+        let Some(i) = self.eng.temps.find(db, &old.name, lctn) else {
+            return Err(SprigError::internal(
+                "engine: the temporary table went missing",
+            ));
+        };
+        self.eng.temps.replace(i, staged.renamed(db, &old.name)?);
+        temp::discard(tenant, vec![old.object]);
+        self.temp_changed();
+        Ok((Act::Copied(rows), true))
     }
 
     /// `CREATE [TEMPORARY] TABLE name [AS] SELECT ...`: the query runs, the

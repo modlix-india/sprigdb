@@ -163,7 +163,7 @@ impl PassSession {
             use sprig_sql::lex::versioned::{EngineTextError, engine_text};
             match engine_text(text, &opts) {
                 Ok(t) => t,
-                Err(EngineTextError::Unterminated) => {
+                Err(EngineTextError::Unterminated | EngineTextError::RealOutsideDdl) => {
                     return Err(super::sqlprep::near(self.persona, text, 0));
                 }
             }

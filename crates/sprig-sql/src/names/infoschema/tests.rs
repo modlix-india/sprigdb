@@ -52,6 +52,7 @@ fn ctx_with<'a>(
         in_information_schema: false,
         user: Some(("alice", "203.0.113.7")),
         stored_names: false,
+        engine_only: false,
     };
     f(&mut c);
     c
@@ -339,6 +340,25 @@ fn classes() {
         "SELECT * FROM information_schema.GLOBAL_STATUS.x",
         StmtKind::Select,
         |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(e.errno(), 1142);
+    // A tenant without MariaDB: the gateway answers GLOBAL_STATUS from the
+    // tenant's own figures (SE1186); the server-wide tables stay denied.
+    let sql = "SELECT * FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'UPTIME'";
+    assert_eq!(
+        run_with(sql, StmtKind::Select, |_| {}).unwrap_err().errno(),
+        1142
+    );
+    assert!(
+        run_with(sql, StmtKind::Select, |c| c.engine_only = true)
+            .unwrap()
+            .is_none()
+    );
+    let e = run_with(
+        "SELECT * FROM information_schema.INNODB_TRX",
+        StmtKind::Select,
+        |c| c.engine_only = true,
     )
     .unwrap_err();
     assert_eq!(e.errno(), 1142);

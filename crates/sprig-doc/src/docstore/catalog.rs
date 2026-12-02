@@ -241,7 +241,17 @@ pub fn parse_index(s: &Document, id: u16) -> Result<IndexMeta, MongoError> {
     };
     let partial = match s.get(PARTIAL) {
         None => None,
-        Some(Bson::Document(f)) => Some(filter::parse(f)?),
+        Some(Bson::Document(f)) => {
+            // What MongoDB refuses in a partial filter (`$ne`, `$nin`,
+            // `$not`, `$exists: false`, ...): its 67, as the SQL path
+            // answers (SE1188). The store evaluates anything else.
+            if let Err(e) = crate::policy::partial_to_sql(f)
+                && e.code == code::CANNOT_CREATE_INDEX
+            {
+                return Err(e);
+            }
+            Some(filter::parse(f)?)
+        }
         Some(_) => {
             return Err(MongoError::new(
                 code::TYPE_MISMATCH,
@@ -694,6 +704,31 @@ impl CollMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MongoDB's 67 for what it refuses in a partial filter; what it takes
+    /// is kept (SE1188).
+    #[test]
+    fn partial_filters_mongodb_refuses_are_67() {
+        let spec =
+            |f: Document| doc! {"key": {"x": 1}, "name": "x_1", "partialFilterExpression": f};
+        for f in [
+            doc! {"x": {"$ne": 1}},
+            doc! {"x": {"$exists": false}},
+            doc! {"x": {"$nin": [1]}},
+        ] {
+            let e = parse_index(&spec(f.clone()), 1).unwrap_err();
+            assert_eq!(e.code, code::CANNOT_CREATE_INDEX, "{f}");
+        }
+        for f in [
+            doc! {"x": {"$gt": 5}},
+            doc! {"x": {"$exists": true}, "$or": [{"y": 1}, {"z": {"$in": [1, 2]}}]},
+        ] {
+            assert!(
+                parse_index(&spec(f.clone()), 1).unwrap().partial.is_some(),
+                "{f}"
+            );
+        }
+    }
 
     #[test]
     fn specs_parse_and_conflict() {

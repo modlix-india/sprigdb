@@ -239,8 +239,6 @@ Commands:
   drain         Stop placing on a cluster and move its shards away
   retire        Retire a drained cluster's record; probes stop
   set-nodes     Change a cluster's node addresses: nodes named get the new address, new ids are added
-  extract       Extract a diverged former writer's transactions (row images, sealed) to the workers' extract store
-  rebuild       Rebuild a node from a replica's backup and attach it to the writer
   extract-open  Print a sealed errant extract as JSON lines (needs the workers' key file)
   help          Print this message or the help of the given subcommand(s)
 
@@ -419,56 +417,6 @@ Options:
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --only                       The --node list is the whole set, in order (the writer first)
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl cluster extract`
-
-```text
-Extract a diverged former writer's transactions (row images, sealed) to the workers' extract store
-
-Usage: sprigctl cluster extract [OPTIONS] <id> <node>
-
-Arguments:
-  <id>    Cluster id, such as mum1-c7
-  <node>  The diverged node
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl cluster rebuild`
-
-```text
-Rebuild a node from a replica's backup and attach it to the writer
-
-Usage: sprigctl cluster rebuild [OPTIONS] <id> <node>
-
-Arguments:
-  <id>    Cluster id, such as mum1-c7
-  <node>  The node to rebuild (never the writer)
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --from <from>                The replica to stream from [default: the healthiest]
-      --no-extract                 Rebuild a diverged node without a verified extract; its old data directory is kept
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in

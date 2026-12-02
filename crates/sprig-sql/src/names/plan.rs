@@ -392,6 +392,7 @@ fn plan_statement(
         in_information_schema: in_is,
         user: ctx.rewrite.account.map(|a| (a.user, a.client_host)),
         stored_names: ctx.stored_names,
+        engine_only: ctx.prepares_replanned,
     };
     if !info.system_refs.is_empty() || in_is {
         if let Some(r) = rewrite_information_schema(&text, info.kind, &is_ctx)? {

@@ -15,7 +15,7 @@
 //! any, are copied into it once and dropped.
 
 mod engine;
-mod guard;
+pub(crate) mod guard;
 
 use std::sync::{Arc, OnceLock};
 

@@ -43,8 +43,10 @@ use super::streamtable::StreamSource;
 use super::table;
 
 /// Where Redis tables' objects are numbered (apart from tables',
-/// collections', streams', queues' and temporary tables').
-const REDIS_BASE: u64 = 0x9000_0000;
+/// collections', streams', queues' and temporary tables'); the ids of
+/// their catalog objects too, once a statement names one (`engine::kvcat`,
+/// SE1190).
+use super::kvcat::REDIS_TABLES as REDIS_BASE;
 
 /// Where `KeyValue` API namespaces' tables are numbered (namespace object
 /// `kvdir::NAMESPACE_BASE + i` gives `NAMESPACE_TABLES + 8i + rel`, the
@@ -144,6 +146,32 @@ fn table_text(name: &str, rel: Rel) -> String {
     )
 }
 
+/// The Redis database's number and relation of table `name` of SQL
+/// database `db_name`, when it is one of the Redis databases' tables (in
+/// `redis.logical_database`, below `redis.databases`).
+pub(crate) fn redis_named(db_name: &str, name: &str, lower_case: bool) -> Option<(u32, Rel)> {
+    let (home, databases) = home();
+    let same_db = if lower_case {
+        db_name.eq_ignore_ascii_case(&home)
+    } else {
+        db_name == home
+    };
+    if !same_db {
+        return None;
+    }
+    parse_name(name, lower_case, databases)
+}
+
+/// `redis.logical_database` and `redis.databases`, as the Redis front end
+/// last read them.
+#[must_use]
+pub(crate) fn home() -> (String, u32) {
+    config()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The database number and table of name `name` (`db3`, `db3__hash`);
 /// `None` when it names none.
 fn parse_name(name: &str, lower_case: bool, databases: u32) -> Option<(u32, Rel)> {
@@ -176,19 +204,7 @@ pub(crate) fn find(
     name: &str,
     lower_case: bool,
 ) -> Option<Arc<StreamSource>> {
-    let (home, databases) = config()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let same_db = if lower_case {
-        db_name.eq_ignore_ascii_case(&home)
-    } else {
-        db_name == home
-    };
-    if !same_db {
-        return namespace(tenant, db, name, lower_case);
-    }
-    let Some((n, rel)) = parse_name(name, lower_case, databases) else {
+    let Some((n, rel)) = redis_named(db_name, name, lower_case) else {
         return namespace(tenant, db, name, lower_case);
     };
     let object = ObjectId(REDIS_BASE + (u64::from(n) << 3) + rel.number());

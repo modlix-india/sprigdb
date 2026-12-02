@@ -392,26 +392,6 @@ fn cluster_group() -> Command {
                         .help("The --node list is the whole set, in order (the writer first)"),
                 ),
         )
-        // Recovery jobs for a diverged or broken node.
-        .subcommand(
-            Command::new("extract")
-                .about("Extract a diverged former writer's transactions (row images, sealed) to the workers' extract store")
-                .arg(id())
-                .arg(Arg::new("node").required(true).help("The diverged node")),
-        )
-        .subcommand(
-            Command::new("rebuild")
-                .about("Rebuild a node from a replica's backup and attach it to the writer")
-                .arg(id())
-                .arg(Arg::new("node").required(true).help("The node to rebuild (never the writer)"))
-                .arg(Arg::new("from").long("from").help("The replica to stream from [default: the healthiest]"))
-                .arg(
-                    Arg::new("no-extract")
-                        .long("no-extract")
-                        .action(ArgAction::SetTrue)
-                        .help("Rebuild a diverged node without a verified extract; its old data directory is kept"),
-                ),
-        )
         .subcommand(
             Command::new("extract-open")
                 .about("Print a sealed errant extract as JSON lines (needs the workers' key file)")
@@ -948,42 +928,6 @@ async fn run_cluster(
                 )
                 .await?;
             print(out, &r, render::cluster_show);
-            Ok(ExitCode::SUCCESS)
-        }
-        "extract" => {
-            let node = sub.get_one::<String>("node").cloned().unwrap_or_default();
-            let r: serde_json::Value = c
-                .post(
-                    &format!("/admin/v1/clusters/{}:extract", id()),
-                    &serde_json::json!({ "node": node }),
-                )
-                .await?;
-            print(out, &r, |r| {
-                format!(
-                    "errant_extract {} submitted for {node}; follow it with `sprigctl job show`\n",
-                    r["job_id"].as_str().unwrap_or_default()
-                )
-            });
-            Ok(ExitCode::SUCCESS)
-        }
-        "rebuild" => {
-            let node = sub.get_one::<String>("node").cloned().unwrap_or_default();
-            let r: serde_json::Value = c
-                .post(
-                    &format!("/admin/v1/clusters/{}:rebuild", id()),
-                    &serde_json::json!({
-                        "node": node,
-                        "source": sub.get_one::<String>("from"),
-                        "no_extract": sub.get_flag("no-extract"),
-                    }),
-                )
-                .await?;
-            print(out, &r, |r| {
-                format!(
-                    "node_rebuild {} submitted for {node}; follow it with `sprigctl job show`\n",
-                    r["job_id"].as_str().unwrap_or_default()
-                )
-            });
             Ok(ExitCode::SUCCESS)
         }
         "extract-open" => {

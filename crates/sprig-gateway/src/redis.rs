@@ -19,6 +19,7 @@ pub mod hub;
 mod keyspace_engine;
 mod keyspace_feed;
 pub mod logic;
+mod rls;
 pub mod search;
 
 use std::borrow::Cow;
@@ -400,6 +401,8 @@ impl Frontend for RedisFrontend {
             moved: moved.clone(),
             done: done.clone(),
             reader: std::sync::atomic::AtomicBool::new(false),
+            node: Arc::clone(&self.node),
+            guard: std::sync::Mutex::new(None),
         });
         let peer = conn.peer;
         // A reader connection handed here: its `READONLY` came before the
@@ -504,9 +507,36 @@ struct GatewayAuth {
     /// A reader connection ([`Auth::serve_reader_elsewhere`]): it doesn't
     /// follow its tenant's leader.
     reader: std::sync::atomic::AtomicBool,
+    /// The node's Redis databases on the engine.
+    node: Arc<engine::NodeEngine>,
+    /// Row-level security per key for the last login ([`rls`], SE1191).
+    guard: std::sync::Mutex<Option<Arc<rls::RedisRls>>>,
 }
 
 impl GatewayAuth {
+    /// The row-level security per key of a login as `principal` (SE1191).
+    fn rls_of(
+        &self,
+        principal: &crate::session::Principal,
+        claims: Option<Arc<serde_json::Value>>,
+    ) -> Option<Arc<rls::RedisRls>> {
+        let (t, svc) = (principal.tenant?, self.node.services()?);
+        Some(Arc::new(rls::RedisRls::new(
+            svc,
+            t,
+            rls::Opener {
+                sessions: Arc::clone(&self.d.sessions),
+                executor: Arc::clone(&self.d.executor),
+                principal: principal.clone(),
+                listener: self.listener,
+                generation: self.generation,
+                peer: self.peer,
+                tls: self.tls.clone(),
+                claims,
+            },
+        )))
+    }
+
     /// The login name an `AUTH` with `user` (`None`: the default user)
     /// stands for.
     fn named(&self, user: Option<&[u8]>) -> Option<String> {
@@ -602,6 +632,14 @@ impl Auth for GatewayAuth {
         }
     }
 
+    fn engine_guard(&self) -> Option<Arc<dyn sprig_redis::engine::EngineGuard>> {
+        self.guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .map(|g| g as Arc<dyn sprig_redis::engine::EngineGuard>)
+    }
+
     async fn login(&self, user: Option<&[u8]>, pass: &[u8]) -> std::result::Result<Login, Frame> {
         let user = if let Some(u) = user {
             String::from_utf8_lossy(u).into_owned()
@@ -685,8 +723,13 @@ impl Auth for GatewayAuth {
         )
         .map_err(|e| Frame::err(&e.message))?;
         // SPRIG_CLAIM(): the claims of the issuer's token the login used.
-        sql.exec
-            .set_claims(login.token().map(|t| std::sync::Arc::clone(&t.claims)));
+        let claims = login.token().map(|t| std::sync::Arc::clone(&t.claims));
+        sql.exec.set_claims(claims.clone());
+        // Row-level security per key on its Redis databases (SE1191).
+        *self
+            .guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.rls_of(&principal, claims);
         Ok(Login {
             sql: Box::new(sql),
             scope,

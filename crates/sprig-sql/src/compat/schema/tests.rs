@@ -29,6 +29,7 @@ fn rewrite(sql: &str, persona: Persona) -> Result<Option<String>, NameError> {
         in_information_schema: false,
         user: Some(("alice", "203.0.113.7")),
         stored_names: false,
+        engine_only: false,
     };
     rewrite_information_schema(sql.as_bytes(), StmtKind::Select, &ctx)
         .map(|o| o.map(|r| String::from_utf8(r.sql).unwrap()))

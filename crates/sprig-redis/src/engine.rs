@@ -43,6 +43,20 @@ pub trait EngineBackend: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Row-level security per key on the engine's databases for one login
+/// (the gateway's, SE1191): what the session runs its commands on, and
+/// which keyspace notifications reach it.
+#[async_trait]
+pub trait EngineGuard: Send + Sync + std::fmt::Debug {
+    /// Database `db` as the login uses it: `inner`, or `inner` behind the
+    /// login's checks.
+    fn database(&self, db: u32, inner: Arc<dyn EngineDatabase>) -> Arc<dyn EngineDatabase>;
+
+    /// Whether a keyspace notification naming `key` of database `db` may
+    /// reach the login.
+    async fn notify(&self, db: u32, key: &Bytes) -> bool;
+}
+
 /// A key a transaction watches on the engine (`WATCH`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Watched {

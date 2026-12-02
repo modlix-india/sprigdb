@@ -68,6 +68,12 @@ pub trait Auth: Send + Sync {
     async fn serve_reader_elsewhere(&self, _user: Option<&[u8]>) -> Option<HandOff> {
         None
     }
+
+    /// Row-level security per key on the engine's databases for the login
+    /// [`Self::login`] returned last (the default: none).
+    fn engine_guard(&self) -> Option<Arc<dyn crate::engine::EngineGuard>> {
+        None
+    }
 }
 
 /// A connection to hand to the node that serves its tenant.
@@ -550,7 +556,12 @@ impl Session {
         self.engine = match (&self.login, &self.ns_override, self.env.engine()) {
             (Some(l), None, Some(b)) => {
                 let placed = l.sql.engine_placed(&self.env.config().logical_database);
+                // Behind the login's row-level security per key (SE1191).
                 b.database(&l.scope, self.db, placed)
+                    .map(|d| match self.auth.engine_guard() {
+                        Some(g) => g.database(self.db, d),
+                        None => d,
+                    })
             }
             _ => None,
         };
@@ -778,12 +789,20 @@ impl Session {
     /// A pub/sub message as this connection may see it (row-level
     /// security): a keyspace notification goes out only when the session may
     /// read its key (the gateway's [`crate::keyspace::KeyFilter`]). On the
-    /// engine, Redis keys have no row policies: the channel's own check at
-    /// `SUBSCRIBE` is all.
+    /// engine, the login's guard decides ([`crate::engine::EngineGuard`],
+    /// SE1191); with none, the channel's own check at `SUBSCRIBE` is all.
     pub async fn deliver(&mut self, m: Msg) -> Option<Frame> {
         let (channel, data) = match &m {
             Msg::Message(c, d) | Msg::PMessage(_, c, d) | Msg::SMessage(c, d) => (c, d),
         };
+        if self.engine.is_some()
+            && self.ns_override.is_none()
+            && let Some((db, key)) = crate::keyspace::key_of(channel, data)
+            && let Some(g) = self.auth.engine_guard()
+            && !g.notify(db, &key).await
+        {
+            return None;
+        }
         if self.engine.is_none()
             && let Some((db, key)) = crate::keyspace::key_of(channel, data)
             && let Some(f) = self.env.key_filter().cloned()
@@ -1841,6 +1860,36 @@ impl Session {
         out
     }
 
+    /// The login's guard of keyspace channels' names, on the engine.
+    fn channel_guard(&self) -> Option<Arc<dyn crate::engine::EngineGuard>> {
+        if self.engine.is_some() && self.ns_override.is_none() {
+            self.auth.engine_guard()
+        } else {
+            None
+        }
+    }
+
+    /// `PUBSUB CHANNELS`' list as the login may see it: a keyspace
+    /// channel names a key, so on the engine it is listed only when the
+    /// login's guard would deliver its notifications (SE1191).
+    async fn listed_channels(
+        guard: Option<Arc<dyn crate::engine::EngineGuard>>,
+        list: Vec<Bytes>,
+    ) -> Vec<Frame> {
+        let mut out = Vec::with_capacity(list.len());
+        for c in list {
+            if let Some(g) = &guard
+                && c.starts_with(b"__keyspace@")
+                && let Some((db, key)) = crate::keyspace::key_of(&c, &Bytes::new())
+                && !g.notify(db, &key).await
+            {
+                continue;
+            }
+            out.push(Frame::Bulk(c));
+        }
+        out
+    }
+
     async fn pubsub(&mut self, a: &[Bytes]) -> Frame {
         let scope = self
             .login
@@ -1857,12 +1906,15 @@ impl Session {
                 let all = mesh.introspect(&scope, shard).await;
                 return match sub.as_str() {
                     "CHANNELS" | "SHARDCHANNELS" => Frame::Array(
-                        all.channels
-                            .keys()
-                            .filter(|c| a.get(2).is_none_or(|p| crate::glob::matches(p, c)))
-                            .cloned()
-                            .map(Frame::Bulk)
-                            .collect(),
+                        Self::listed_channels(
+                            self.channel_guard(),
+                            all.channels
+                                .keys()
+                                .filter(|c| a.get(2).is_none_or(|p| crate::glob::matches(p, c)))
+                                .cloned()
+                                .collect(),
+                        )
+                        .await,
                     ),
                     "NUMPAT" => Frame::Integer(all.patterns.len() as i64),
                     _ => Frame::Array(
@@ -1882,14 +1934,11 @@ impl Session {
         match upper(&a[1]).as_str() {
             "CHANNELS" | "SHARDCHANNELS" => {
                 let shard = upper(&a[1]) == "SHARDCHANNELS";
-                Frame::Array(
-                    self.env
-                        .hub
-                        .channels(&scope, a.get(2).map(|p| &p[..]), shard)
-                        .into_iter()
-                        .map(Frame::Bulk)
-                        .collect(),
-                )
+                let list = self
+                    .env
+                    .hub
+                    .channels(&scope, a.get(2).map(|p| &p[..]), shard);
+                Frame::Array(Self::listed_channels(self.channel_guard(), list).await)
             }
             "NUMSUB" | "SHARDNUMSUB" => {
                 let shard = upper(&a[1]) == "SHARDNUMSUB";

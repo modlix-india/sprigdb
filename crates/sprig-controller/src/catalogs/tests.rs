@@ -11,7 +11,6 @@ use sprig_meta::conformance::unique_tier;
 use sprig_meta::{MemStore, Op, Txn};
 
 use super::*;
-use crate::failover::cluster::{ClusterFailoverRecord, record_key};
 
 /// `db1` registered first (the writer at registration), `db2` and `db3`
 /// its replicas.
@@ -41,57 +40,34 @@ fn lease(n: &str, agent: &str, epoch: u64) -> WriterLease {
     }
 }
 
-fn recorded(w: &str, epoch: u64) -> ClusterFailoverRecord {
-    ClusterFailoverRecord {
-        cluster_id: "dc-a-c2".into(),
-        state: "healthy".into(),
-        writer: Some(w.into()),
-        writer_epoch: epoch,
-        ..ClusterFailoverRecord::default()
-    }
-}
-
 #[test]
 fn after_a_failover_the_published_writer_wins() {
     let rec = repl();
     // db1 failed over to db2 (epoch 2). The driver still says db1 (its
     // next pass hasn't run), or nothing (it sees no writer): either way
     // the old primary, now read-only, must not be chosen.
-    let p = published(
-        Some(&lease("db2", "agent-db2", 2)),
-        Some(&recorded("db2", 2)),
-    );
+    let p = published(Some(&lease("db2", "agent-db2", 2)));
     assert_eq!(p, Published::Node(node("db2"), 2));
     assert_eq!(
         writer_of(&rec, &p, Some(node("db1"))).unwrap().node,
         node("db2")
     );
     assert_eq!(writer_of(&rec, &p, None).unwrap().node, node("db2"));
-    // The failover record alone (the lease expired with its agent).
-    let p = published(None, Some(&recorded("db3", 3)));
-    assert_eq!(writer_of(&rec, &p, None).unwrap().node, node("db3"));
 }
 
 #[test]
 fn nobody_writes_while_the_writer_is_in_transit() {
     let rec = repl();
-    for p in [
-        published(Some(&lease("db2", "controller:ctl-1", 2)), None),
-        published(
-            Some(&lease("db1", "agent-db1", 1)),
-            Some(&recorded("db2", 2)),
-        ),
-    ] {
-        assert!(matches!(p, Published::InTransit(_)), "{p:?}");
-        let e = writer_of(&rec, &p, Some(node("db1"))).unwrap_err();
-        assert_eq!(e.code(), Some(SprigCode::ClusterUnavailable));
-    }
+    let p = published(Some(&lease("db2", "controller:ctl-1", 2)));
+    assert!(matches!(p, Published::InTransit(_)), "{p:?}");
+    let e = writer_of(&rec, &p, Some(node("db1"))).unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::ClusterUnavailable));
 }
 
 #[test]
 fn without_a_failover_the_driver_then_the_registration_decide() {
     let rec = repl();
-    assert_eq!(published(None, None), Published::Nothing);
+    assert_eq!(published(None), Published::Nothing);
     assert_eq!(
         writer_of(&rec, &Published::Nothing, Some(node("db3")))
             .unwrap()
@@ -119,16 +95,10 @@ async fn the_published_writer_is_read_from_the_dc_tier() {
     };
     dc.txn(Txn {
         when: Vec::new(),
-        then: vec![
-            put(
-                writer_lease_key(dc.tier(), &c).unwrap(),
-                Record::new(lease("db2", "agent-db2", 2)).encode().unwrap(),
-            ),
-            put(
-                record_key(dc.tier(), &c).unwrap(),
-                Record::new(recorded("db2", 2)).encode().unwrap(),
-            ),
-        ],
+        then: vec![put(
+            writer_lease_key(dc.tier(), &c).unwrap(),
+            Record::new(lease("db2", "agent-db2", 2)).encode().unwrap(),
+        )],
         otherwise: Vec::new(),
     })
     .await

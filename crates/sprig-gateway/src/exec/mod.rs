@@ -1621,10 +1621,19 @@ impl PassSession {
     }
 
     /// 3306: `performance_schema` and `sys` as derived tables over the
-    /// session and the tenant's sessions (`compat::perfschema`). `None` when nothing changes.
+    /// session and the tenant's sessions (`compat::perfschema`); 3307 of an
+    /// engine-only tenant: its empty tables. `None` when nothing changes.
     pub(super) fn ps_rewrite(&self, cx: &ExecCtx<'_>, sql: &[u8]) -> Option<Result<Vec<u8>>> {
         if self.persona != Persona::MySql84 {
-            return None;
+            // 3307 of a tenant without MariaDB: `performance_schema` is
+            // MariaDB's with `performance_schema = OFF`, every table empty
+            // (SE1186). With MariaDB, its own answers.
+            if !self.engine_only() {
+                return None;
+            }
+            let (lex, _) = self.lex_opts();
+            return sprig_sql::compat::perfschema::rewrite_mariadb_empty(sql, &lex)
+                .map(|r| r.map_err(|e| SprigError::standard(e.code, e.sqlstate, e.message)));
         }
         let current = self.current_logical();
         if !sprig_sql::compat::perfschema::wanted(sql, current.as_deref()) {

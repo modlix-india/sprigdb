@@ -40,12 +40,20 @@ use crate::lex::{LexOptions, Token, TokenKind, lex};
 /// changes.
 #[must_use]
 pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
+    rewrite_with(sql, opts, false)
+}
+
+/// [`rewrite`], keeping `ANY_VALUE(x)` when `keep_any_value`: a tenant
+/// without MariaDB, whose engine has the function and checks
+/// `ONLY_FULL_GROUP_BY` itself (SE1177).
+#[must_use]
+pub fn rewrite_with(sql: &[u8], opts: &LexOptions, keep_any_value: bool) -> Option<Vec<u8>> {
     let lower = sql.to_ascii_lowercase();
     let has = |w: &[u8]| lower.windows(w.len()).any(|x| x == w);
     if (has(b"share") || (has(b"update") && has(b"of")))
         && let Some(t) = lock_clauses(sql, opts)
     {
-        return Some(rewrite(&t, opts).unwrap_or(t));
+        return Some(rewrite_with(&t, opts, keep_any_value).unwrap_or(t));
     }
     if !(has(b"any_value")
         || has(b"uuid_to_bin")
@@ -58,7 +66,7 @@ pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
     let mut cur: Option<Vec<u8>> = None;
     // Nested calls: each pass rewrites the calls with no target inside.
     for _ in 0..8 {
-        match pass(cur.as_deref().unwrap_or(sql), *opts) {
+        match pass(cur.as_deref().unwrap_or(sql), *opts, keep_any_value) {
             Some(next) => cur = Some(next),
             None => break,
         }
@@ -92,7 +100,7 @@ const ENDS_LIST: &[&[u8]] = &[
 ];
 
 #[allow(clippy::too_many_lines)] // one walk over the tokens
-fn pass(sql: &[u8], opts: LexOptions) -> Option<Vec<u8>> {
+fn pass(sql: &[u8], opts: LexOptions, keep_any_value: bool) -> Option<Vec<u8>> {
     let tokens = lex(sql, &opts).ok()?;
     let sig: Vec<Token> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
     let word_at = |j: usize| -> Option<&[u8]> {
@@ -170,7 +178,10 @@ fn pass(sql: &[u8], opts: LexOptions) -> Option<Vec<u8>> {
             args.push(text(from, k - 1));
         }
         let name = String::from_utf8_lossy(word_at(j).unwrap_or_default()).to_ascii_uppercase();
-        let Some(body) = replacement(&name, &args, opts.no_backslash_escapes) else {
+        let Some(body) = (!(keep_any_value && name == "ANY_VALUE"))
+            .then(|| replacement(&name, &args, opts.no_backslash_escapes))
+            .flatten()
+        else {
             j = k + 1;
             continue;
         };
@@ -399,6 +410,18 @@ mod tests {
 
     fn r(q: &str) -> Option<String> {
         rewrite(q.as_bytes(), &LexOptions::mysql84()).map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn any_value_is_kept_for_the_engine() {
+        let o = LexOptions::mysql84();
+        assert_eq!(
+            rewrite_with(b"SELECT a, ANY_VALUE(b) FROM t GROUP BY a", &o, true),
+            None
+        );
+        let t = rewrite_with(b"SELECT ANY_VALUE(IS_UUID(b)) FROM t", &o, true).unwrap();
+        let t = String::from_utf8(t).unwrap();
+        assert!(t.starts_with("SELECT ANY_VALUE("), "{t}");
     }
 
     #[test]

@@ -270,6 +270,19 @@ pub(super) async fn route(
     {
         return None;
     }
+    // `$currentOp` and `$listSessions` first: the gateway answers them
+    // (`diag`), with MongoDB's 73 for a namespace they don't run on, never
+    // the store's "only valid as the first stage" (SE1188).
+    if name == "aggregate"
+        && body
+            .get_array("pipeline")
+            .ok()
+            .and_then(|p| p.first())
+            .and_then(Bson::as_document)
+            .is_some_and(|st| st.contains_key("$currentOp") || st.contains_key("$listSessions"))
+    {
+        return None;
+    }
     match on_engine(c, target_db) {
         Ok(false) => return None,
         Ok(true) => {}

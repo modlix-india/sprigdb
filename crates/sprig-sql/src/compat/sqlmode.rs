@@ -223,15 +223,12 @@ const fn expand(bits: u64) -> u64 {
 /// MariaDB-only modes that SprigDB's own output can carry: stored programs keep
 /// the `sql_mode` MariaDB recorded, and `mysqldump` through 3306 writes it back
 /// as `SET sql_mode = '...,NO_AUTO_CREATE_USER,...'` (measured). They are
-/// accepted and ignored, so a dump restores; MySQL 8.4 itself would refuse them
-/// with 1231.
-const MARIADB_REPORTED: &[&str] = &[
-    "NO_AUTO_CREATE_USER",
-    "TIME_ROUND_FRACTIONAL",
-    "EMPTY_STRING_IS_NULL",
-    "SIMULTANEOUS_ASSIGNMENT",
-    "IGNORE_BAD_TABLE_OPTIONS",
-];
+/// accepted and dropped, so a dump restores; MySQL 8.4 itself would refuse them
+/// with 1231. Only those that change nothing on MySQL's terms (SE1177): MySQL's
+/// `GRANT` never creates an account, and MySQL always rounds fractional
+/// seconds. The others (`EMPTY_STRING_IS_NULL`, `SIMULTANEOUS_ASSIGNMENT`,
+/// `IGNORE_BAD_TABLE_OPTIONS`) are MySQL's 1231, not dropped unread.
+const MARIADB_REPORTED: &[&str] = &["NO_AUTO_CREATE_USER", "TIME_ROUND_FRACTIONAL"];
 
 /// Parses a value the MySQL way: comma-separated names, any case, empty
 /// items skipped. The first item MySQL 8.4 doesn't know is the error.

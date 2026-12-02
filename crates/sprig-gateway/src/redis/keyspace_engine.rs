@@ -86,7 +86,12 @@ impl EngineKeyspace {
             tokio::spawn(async move {
                 let scope = tenant.to_string();
                 let flags = parse_flags(env.keyspace_flags(&scope).as_bytes()).unwrap_or(0);
-                for e in events {
+                // A row-level security check's stand-in for a hidden key
+                // (`http::kv::guard::HIDDEN`, SE1191) names no key.
+                for e in events
+                    .into_iter()
+                    .filter(|e| e.key.as_ref() != crate::http::kv::guard::HIDDEN)
+                {
                     publish(&env, &scope, flags, e.db, e.name, &e.key).await;
                 }
             });

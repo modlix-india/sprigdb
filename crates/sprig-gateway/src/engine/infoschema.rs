@@ -886,6 +886,8 @@ const COLS: &[(&str, &str, u16, u32, u8, u16)] = &[
     ),
     ("SESSION_STATUS", "VARIABLE_NAME", 224, 256, 0xfd, 0x1001),
     ("SESSION_STATUS", "VARIABLE_VALUE", 224, 16384, 0xfd, 0x1001),
+    ("GLOBAL_STATUS", "VARIABLE_NAME", 224, 256, 0xfd, 0x1001),
+    ("GLOBAL_STATUS", "VARIABLE_VALUE", 224, 16384, 0xfd, 0x1001),
 ];
 
 /// The tables built here.
@@ -909,7 +911,7 @@ pub(crate) const TABLES: [&str; 14] = [
 /// Tables built only for a tenant without MariaDB (another tenant's
 /// backend answers them as before): those that name no schema, from the
 /// engine's own facts (`super::infoschema_static`), and `SEQUENCES`.
-pub(crate) const EXTRA_TABLES: [&str; 22] = [
+pub(crate) const EXTRA_TABLES: [&str; 23] = [
     "CHARACTER_SETS",
     "COLLATIONS",
     "COLLATION_CHARACTER_SET_APPLICABILITY",
@@ -932,11 +934,15 @@ pub(crate) const EXTRA_TABLES: [&str; 22] = [
     "GLOBAL_VARIABLES",
     "SYSTEM_VARIABLES",
     "SESSION_STATUS",
+    "GLOBAL_STATUS",
 ];
 
 /// The tables of [`EXTRA_TABLES`] whose rows come from the session
 /// ([`SessionFacts`]): its grants and roles, variables and status.
-pub(crate) const SESSION_TABLES: [&str; 10] = [
+/// `GLOBAL_STATUS` has the same rows as `SESSION_STATUS`: the server-wide
+/// ones are the tenant's own on this gateway (SE1172), so any user may read
+/// it, as on MariaDB (SE1186).
+pub(crate) const SESSION_TABLES: [&str; 11] = [
     "USER_PRIVILEGES",
     "SCHEMA_PRIVILEGES",
     "TABLE_PRIVILEGES",
@@ -947,6 +953,7 @@ pub(crate) const SESSION_TABLES: [&str; 10] = [
     "GLOBAL_VARIABLES",
     "SYSTEM_VARIABLES",
     "SESSION_STATUS",
+    "GLOBAL_STATUS",
 ];
 
 /// MariaDB's tables that MySQL 8.4 doesn't have: the MySQL port answers
@@ -1995,14 +2002,16 @@ fn add_session(db: &mut MemDb, f: &SessionFacts, mysql: bool) {
         put(db, "SYSTEM_VARIABLES", &t);
     }
     for (name, value) in &f.status {
-        put(
-            db,
-            "SESSION_STATUS",
-            &HashMap::from([
-                ("VARIABLE_NAME", s(name.to_ascii_uppercase())),
-                ("VARIABLE_VALUE", s(value.clone())),
-            ]),
-        );
+        for t in ["SESSION_STATUS", "GLOBAL_STATUS"] {
+            put(
+                db,
+                t,
+                &HashMap::from([
+                    ("VARIABLE_NAME", s(name.to_ascii_uppercase())),
+                    ("VARIABLE_VALUE", s(value.clone())),
+                ]),
+            );
+        }
     }
     let (user, host) = (&f.account.0, &f.account.1);
     let g = grantee(user, host);

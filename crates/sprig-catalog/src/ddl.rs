@@ -2529,14 +2529,15 @@ async fn find<T: DdlTx + ?Sized>(
                 ),
             ))
         }
-        // A key-value namespace's relation (P8): changed through the
-        // KeyValue API only, and gone with its database.
+        // A key-value namespace's relation (P8), or a Redis database's
+        // (SE1190): changed through the KeyValue API or Redis commands
+        // only.
         Some(o) if o.kind == ObjectKind::KvNamespace && kind != ObjectKind::KvNamespace => {
             Err(std_err(
                 1347,
                 *b"HY000",
                 format!(
-                    "'{}.{}' is not of type 'BASE TABLE' (it is a key-value namespace: write it with the KeyValue API; it goes with its database)",
+                    "'{}.{}' is not of type 'BASE TABLE' (it is a key-value namespace or a Redis database read as a table: write it with the KeyValue API or Redis commands)",
                     d.name, o.name
                 ),
             ))

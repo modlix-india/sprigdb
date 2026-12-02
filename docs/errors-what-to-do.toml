@@ -1596,4 +1596,4 @@ what_to_do = "Read the message: it names the column and the reason. Use an alias
 
 [ER_SPRIG_NOT_ON_ENGINE]
 meaning = "The statement names a table (every table is on SprigDB's storage engine), and the engine can't run that kind of statement or definition yet. The statement didn't run; an open transaction stays open."
-what_to_do = "Read the message: it names what the engine can't run. Rewrite the statement into a form the engine runs (SELECT, INSERT, UPDATE and DELETE on tables; CREATE, ALTER, RENAME, TRUNCATE and DROP TABLE; CREATE and DROP INDEX), inside or outside a transaction."
+what_to_do = "Read the message: it names what the engine can't run. Rewrite the statement into a form the engine runs (SELECT, INSERT, UPDATE and DELETE on tables; CREATE, ALTER, RENAME, TRUNCATE and DROP TABLE; CREATE and DROP INDEX), inside or outside a transaction. A `SET sql_mode` that fails with it names a mode the engine doesn't have (`ORACLE`, `MSSQL`, `MAXDB`, `HIGH_NOT_PRECEDENCE`, `MYSQL323`, `MYSQL40`, `PAD_CHAR_TO_FULL_LENGTH`, `EMPTY_STRING_IS_NULL`, `SIMULTANEOUS_ASSIGNMENT`): set the modes without it; nothing was set."

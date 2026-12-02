@@ -785,16 +785,16 @@ impl PassSession {
 }
 
 /// Whether `cp` may read stream `def` of the database keyed `db_key`:
-/// `SELECT` on it by name, or on the database; a key-value namespace's
-/// relation also on its catalog object (`engine::kvcat`; namespace ids
-/// only, so a stream's id never matches another object's grant).
+/// `SELECT` on it by name, or on the database; a key-value namespace's or
+/// Redis database's relation also on its catalog object (`engine::kvcat`;
+/// their ids only, so a stream's id never matches another object's grant).
 fn stream_readable(
     cp: &CompiledPrivileges,
     db_key: &str,
     def: &crate::engine::table::TableDef,
     lctn: bool,
 ) -> bool {
-    if crate::engine::kvcat::namespace_of(def.object).is_some()
+    if crate::engine::kvcat::is_kv_relation(def.object)
         && cp
             .actions_on(Target::Object {
                 db_key,

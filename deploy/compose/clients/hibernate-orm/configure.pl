@@ -8,7 +8,8 @@
 # The profile lives in a Gradle script (local-build-plugins/.../
 # local.databases.gradle in 6.x, gradle/databases.gradle before): its URL
 # uses dbHost (localhost by default) and the login hibernate_orm_test. Only
-# that block changes: the URL's host part, jdbc.user and jdbc.pass. Fails
+# that block changes: the URL's host part (and a lock_wait_timeout of five
+# minutes for each connection), jdbc.user and jdbc.pass. Fails
 # when no file defines the profile, so an upstream rename is noticed.
 use strict;
 use warnings;
@@ -37,6 +38,11 @@ for my $f (@files) {
         $body =~ s{('jdbc\.pass'\s*:\s*)'[^']*'}{$1'$pass'};
         $body =~ s{'jdbc:mysql://'\s*\+\s*dbHost\s*\+\s*'}{'jdbc:mysql://$hostport};
         $body =~ s{jdbc:mysql://localhost(:\d+)?}{jdbc:mysql://$hostport};
+        # A test that fails with its transaction open keeps its tables'
+        # metadata locks; the next schema change would then wait
+        # lock_wait_timeout (a year on MySQL 8.4) and stall the whole run.
+        # Five minutes, on every endpoint alike (SE1180).
+        $body =~ s{('jdbc\.url'\s*:\s*'jdbc:mysql://[^'?]*\?[^']*)'}{$1&sessionVariables=lock_wait_timeout=300'};
         print "mysql_ci in $f:\n$body\n";
         "$head$body$tail";
     }se);

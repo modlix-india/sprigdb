@@ -41,6 +41,10 @@ impl PassSession {
         if let Some(a) = self.engine_table_admin(sql, &toks).await {
             return Some(a);
         }
+        // `CHECKSUM TABLE`.
+        if let Some(a) = self.engine_checksum_table(sql, &toks).await {
+            return Some(a);
+        }
         // `DESCRIBE t [col]` is `SHOW COLUMNS FROM t [LIKE 'col']` (the MySQL
         // port's comes here already rewritten as a query).
         let described = sprig_sql::compat::schema::describe_target(sql, &toks, false).map(|d| {
@@ -80,6 +84,11 @@ impl PassSession {
         // SQL events (`routine::event`).
         if matches!(info.kind, ShowKind::CreateEvent | ShowKind::Events) {
             return self.engine_show_event(&info, sql);
+        }
+        // `SHOW OPEN TABLES`: the engine keeps no table cache, so no table
+        // is open in it (SE1187).
+        if info.kind == ShowKind::OpenTables && self.engine_only() {
+            return Some(Ok(open_tables_answer(self.persona)));
         }
         if !matches!(
             info.kind,
@@ -312,6 +321,140 @@ impl PassSession {
                 def("Op", 40, 0xfd),
                 def("Msg_type", 40, 0xfd),
                 def("Msg_text", 1_572_864, 0xfa),
+            ],
+            rows,
+            no_index: false,
+        }))
+    }
+
+    /// `CHECKSUM TABLE t [, ...] [QUICK | EXTENDED]` of engine tables
+    /// (SE1182): each table's number as both servers compute it
+    /// (`engine::checksum`); `QUICK` is `NULL` (InnoDB keeps no live
+    /// checksum); a view or a missing table is `NULL`, as on both servers.
+    /// `None`: another statement, or a
+    /// table of a database that isn't the engine's.
+    #[allow(clippy::too_many_lines)] // read the statement, find the tables, one row per table
+    async fn engine_checksum_table(
+        &self,
+        sql: &[u8],
+        toks: &[sprig_sql::lex::Token],
+    ) -> Option<Result<Answer>> {
+        use sprig_proto_mysql::resultset::encode_text_row;
+        use sprig_sql::lex::TokenKind;
+        let word = |i: usize| {
+            toks.get(i)
+                .filter(|t| t.kind == TokenKind::Word)
+                .map(|t| t.bytes(sql).to_ascii_uppercase())
+        };
+        let punct = |i: usize, c: &[u8]| {
+            toks.get(i)
+                .is_some_and(|t| t.kind == TokenKind::Punct && t.bytes(sql) == c)
+        };
+        if word(0).as_deref() != Some(b"CHECKSUM")
+            || !matches!(word(1).as_deref(), Some(b"TABLE" | b"TABLES"))
+        {
+            return None;
+        }
+        let mut i = 2;
+        let mut names: Vec<(Option<String>, String)> = Vec::new();
+        loop {
+            let a = super::sqlprep::ident(toks.get(i)?, sql)?;
+            i += 1;
+            if punct(i, b".") {
+                let b = super::sqlprep::ident(toks.get(i + 1)?, sql)?;
+                i += 2;
+                names.push((Some(a), b));
+            } else {
+                names.push((None, a));
+            }
+            if !punct(i, b",") {
+                break;
+            }
+            i += 1;
+        }
+        let quick = match word(i).as_deref() {
+            Some(b"QUICK") => {
+                i += 1;
+                true
+            }
+            Some(b"EXTENDED") => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        if toks.get(i).is_some_and(|_| !punct(i, b";")) {
+            return None;
+        }
+        let ts = self.tenant.as_deref()?;
+        let cat = self.eng.temps.overlay(ts.catalog()?);
+        let eng = catalog::of(&cat)?;
+        let lctn = ts.lower_case_table_names();
+        let current = match self.bs.as_ref().and_then(|b| b.vars().schema.clone()) {
+            Some(s) => Some(s),
+            None => ts.schema_of(self.current_logical().as_deref()),
+        };
+        let mut found = Vec::with_capacity(names.len());
+        for (db, t) in names {
+            let schema_name = match db {
+                Some(d) => d,
+                None => current.clone()?,
+            };
+            let schema: SchemaName = schema_name.parse().ok()?;
+            if schema.tenant() != ts.tenant {
+                return None;
+            }
+            let db: DbId = schema.db()?;
+            if !eng.dbs.contains(&db) {
+                return None;
+            }
+            found.push((schema_name, db, t));
+        }
+        let e = match engine::engine() {
+            Ok(e) => e,
+            Err(x) => return Some(Err(x)),
+        };
+        let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
+        let mut rows = Vec::new();
+        for (schema_name, db, t) in found {
+            let shown = format!("{schema_name}.{t}");
+            let value = match eng.table(db, &t, lctn) {
+                Some(td) => match td.as_ref().as_ref() {
+                    Ok(td) if !quick => match e.checksum(ts.tenant.0, td, mysql).await {
+                        Ok(v) => Some(v.to_string()),
+                        Err(x) => return Some(Err(x)),
+                    },
+                    Ok(_) => None,
+                    Err(_) => {
+                        return Some(Err(not_on_engine(
+                            "CHECKSUM TABLE of a table whose definition the engine can't read",
+                        )));
+                    }
+                },
+                // A view or a missing table (both servers also list error
+                // 1146 in the diagnostics; not kept here).
+                None => None,
+            };
+            rows.push(encode_text_row([
+                Some(shown.as_bytes()),
+                value.as_deref().map(str::as_bytes),
+            ]));
+        }
+        let cs = if mysql { 45 } else { 224 };
+        Some(Ok(Answer {
+            defs: vec![
+                show::coldef("", "", "Table", "", cs, 1536, 0xfd, 0, 0x27),
+                show::coldef(
+                    "",
+                    "",
+                    "Checksum",
+                    "",
+                    63,
+                    if mysql { 22 } else { 21 },
+                    0x08,
+                    0x8080,
+                    0,
+                ),
             ],
             rows,
             no_index: false,
@@ -981,6 +1124,25 @@ impl PassSession {
         if answer.no_index {
             status |= StatusFlags::NO_INDEX_USED;
         }
+        // `SHOW CREATE TABLE | VIEW` under the display flags of `sql_mode`
+        // (SE1178): edited as the client gets it.
+        let shown = answer.defs.get(1).is_some_and(|d| {
+            d.windows(12).any(|w| w == b"Create Table")
+                || d.windows(11).any(|w| w == b"Create View")
+        });
+        let mut edited;
+        let out: &mut dyn crate::pipeline::ResultSink =
+            match shown.then(|| self.show_display()).flatten() {
+                Some(display) => {
+                    edited = super::display_modes::DisplayEdit {
+                        inner: out,
+                        display,
+                        columns: 0,
+                    };
+                    &mut edited
+                }
+                None => out,
+            };
         let relayed = crate::exec::relay::relay_local(
             out,
             &r,
@@ -1039,6 +1201,108 @@ impl PassSession {
 }
 
 impl PassSession {
+    /// How the session's `sql_mode` changes `SHOW CREATE` texts (SE1178):
+    /// the MySQL port's own view of it, MariaDB's value on 3307.
+    fn show_display(&self) -> Option<super::display_modes::Display> {
+        let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
+        let vars = self.bs.as_ref()?.vars();
+        let mode = if mysql {
+            vars.client_sql_mode.as_deref()?
+        } else {
+            vars.vars.get("sql_mode")?.as_str()
+        };
+        super::display_modes::Display::of(mode, mysql)
+    }
+}
+
+/// `SHOW OPEN TABLES`' columns, no rows.
+fn open_tables_answer(persona: sprig_proto_mysql::Persona) -> Answer {
+    let mysql = persona == sprig_proto_mysql::Persona::MySql84;
+    let (cs, nn) = if mysql {
+        (45u16, 0x0001)
+    } else {
+        (224, 0x1001)
+    };
+    let num = |n: &str| {
+        show::coldef(
+            "",
+            "",
+            n,
+            "",
+            63,
+            if mysql { 2 } else { 1 },
+            0x08,
+            nn | 0x8000,
+            0,
+        )
+    };
+    Answer {
+        defs: vec![
+            show::coldef("", "", "Database", "", cs, 256, 0xfd, nn, 0),
+            show::coldef("", "", "Table", "", cs, 256, 0xfd, nn, 0),
+            num("In_use"),
+            num("Name_locked"),
+        ],
+        rows: Vec::new(),
+        no_index: false,
+    }
+}
+
+impl PassSession {
+    /// A statement the name layer found naming database `db`, which the
+    /// tenant doesn't have, on an engine-only tenant (SE1187): `SHOW EVENTS`
+    /// and `SHOW OPEN TABLES` of it are empty sets on both servers, and the
+    /// MariaDB port's `DESCRIBE` / `SHOW COLUMNS` / `SHOW INDEX` / `SHOW CREATE
+    /// TABLE` of one of its tables is 1146 (MySQL's 1049 stays). `None`: the
+    /// name layer's 1049 stands.
+    pub(in crate::exec) fn engine_missing_db(
+        &self,
+        sql: &[u8],
+        db: &str,
+    ) -> Option<Result<Answer>> {
+        if !self.engine_only() {
+            return None;
+        }
+        let lex = sprig_sql::lex::LexOptions::mariadb();
+        let toks: Vec<_> = sprig_sql::lex::lex(sql, &lex)
+            .ok()?
+            .into_iter()
+            .filter(|t| !t.kind.is_trivia())
+            .collect();
+        let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
+        let table = if let Some(d) = sprig_sql::compat::schema::describe_target(sql, &toks, false) {
+            Some((d.schema, d.table))
+        } else {
+            let info = classify(sql, &toks, false)?;
+            match info.kind {
+                ShowKind::Events => {
+                    return Some(Ok(Answer {
+                        defs: super::routine::events_defs(mysql),
+                        rows: Vec::new(),
+                        no_index: false,
+                    }));
+                }
+                ShowKind::OpenTables => return Some(Ok(open_tables_answer(self.persona))),
+                ShowKind::Columns | ShowKind::Index | ShowKind::CreateTable => {
+                    Some((info.schema, info.object?))
+                }
+                _ => None,
+            }
+        }?;
+        if mysql {
+            return None;
+        }
+        let (schema, name) = table;
+        Some(Err(SprigError::standard(
+            1146,
+            *b"42S02",
+            format!(
+                "Table '{}.{name}' doesn't exist",
+                schema.as_deref().unwrap_or(db)
+            ),
+        )))
+    }
+
     /// What the session tables and `SHOW VARIABLES` / `SHOW STATUS` read on
     /// an engine-only tenant (SE641, SE642).
     pub(in crate::exec) fn session_facts(

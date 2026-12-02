@@ -64,15 +64,22 @@ ref_redis() { # a reference Redis on 127.0.0.1:$REF
     done
     die "the reference Redis didn't start"
 }
-ref_mongo() { # a reference MongoDB on 127.0.0.1:$REF+1
+ref_mongo() { # a reference MongoDB on 127.0.0.1:$REF+1, a one-node replica set
     # 7.0.48, not 8.0.34: mongod 8.0.34 exits at start on Linux 6.19 and newer kernels
     # (7.0 included) with "a known incompatibility" (SERVER-121912). The recorded corpora
-    # in the tests stay MongoDB 8.0.34's answers.
+    # in the tests stay MongoDB 8.0.34's answers. A replica set because change streams
+    # need one (the tests dial it with directConnection=true; SE1188).
     docker rm -f "$MONGO_REF" >/dev/null 2>&1 || true
     docker run -d --name "$MONGO_REF" --memory 768m -p "127.0.0.1:$((REF + 1)):27017" mongo:7.0.48 \
-        --wiredTigerCacheSizeGB 0.25 >/dev/null
+        --replSet rs0 --bind_ip_all --wiredTigerCacheSizeGB 0.25 >/dev/null
     for _ in $(seq 1 120); do
-        docker exec "$MONGO_REF" mongosh --quiet --eval 'db.runCommand({ping: 1}).ok' 2>/dev/null | grep -q 1 && return
+        docker exec "$MONGO_REF" mongosh --quiet --eval 'db.runCommand({ping: 1}).ok' 2>/dev/null | grep -q 1 && break
+        sleep 0.5
+    done
+    docker exec "$MONGO_REF" mongosh --quiet --eval \
+        'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' >/dev/null 2>&1 || true
+    for _ in $(seq 1 120); do
+        docker exec "$MONGO_REF" mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q true && return
         sleep 0.5
     done
     die "the reference MongoDB didn't start"

@@ -38,6 +38,7 @@ use crate::pipeline::{EndOfRows, ExecCtx, ResultSink, RowFormat, RowValues, Wire
 use crate::tenant::session::LocalWarning;
 
 mod event;
+pub(super) use event::events_defs;
 mod schedule;
 mod trigger;
 mod validation;

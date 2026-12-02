@@ -216,6 +216,7 @@ pub(super) fn listing(
         in_information_schema: false,
         user: ctx.rewrite.account.map(|a| (a.user, a.client_host)),
         stored_names: ctx.stored_names,
+        engine_only: ctx.prepares_replanned,
     };
     let Some(r) = rewrite_information_schema(&sql, StmtKind::Select, &is_ctx)? else {
         return Ok(None);

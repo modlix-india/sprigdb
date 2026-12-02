@@ -111,6 +111,9 @@ const P_SHIFT: u8 = 10;
 const P_ADD: u8 = 11;
 const P_MUL: u8 = 12;
 const P_BITXOR: u8 = 13;
+/// `PIPES_AS_CONCAT`'s `||` (spelled `|/` by the engine text): between `^`
+/// and the unary operators (SE1176).
+const P_CONCAT: u8 = 14;
 const P_NEG: u8 = 15;
 const P_BANG: u8 = 17;
 const P_COLLATE: u8 = 18;
@@ -189,6 +192,7 @@ impl Reader<'_> {
                 },
                 T::Op(o) => match *o {
                     "||" => (P_OR, "or"),
+                    "|/" => (P_CONCAT, "concat"),
                     "&&" => (P_AND, "and"),
                     "=" | "<=>" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => (P_CMP, o),
                     "|" => (P_BITOR, "|"),
@@ -226,6 +230,10 @@ impl Reader<'_> {
                     E::Collate(Box::new(left), n)
                 }
                 "between" => self.between(left, false)?,
+                "concat" => {
+                    let right = self.binary(prec + 1)?;
+                    E::Func("concat".to_owned(), vec![left, right])
+                }
                 "cmpword" => self.cmp_word(&t, left)?,
                 _ => {
                     let right = self.binary(prec + 1)?;

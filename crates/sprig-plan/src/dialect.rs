@@ -7,6 +7,14 @@
 //! - the `INTERVAL(n, n1, n2, ...)` function, which is a call, not an
 //!   interval.
 //!
+//! - MySQL's operator precedence where `sqlparser`'s differs (SE1176):
+//!   `||` is `OR`, at `OR`'s precedence; `^` binds tighter than `*`; the
+//!   unary `-`, `+` and `~` bind tighter than every binary operator;
+//! - `PIPES_AS_CONCAT`'s `||`: the gateway's engine text spells it `|/`
+//!   (`sprig_sql::lex::versioned::engine_text_with`), which this dialect
+//!   reads as `CONCAT(a, b)` between `^` and the unary operators, as both
+//!   servers do under that mode.
+//!
 //! Everything else is [`MySqlDialect`]'s: the dialect reports itself as
 //! that dialect, so the parser's MySQL rules all still apply.
 
@@ -15,6 +23,18 @@ use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
+
+/// `^`'s precedence: above `*` (MySQL's order).
+const CARET: u8 = 42;
+/// `PIPES_AS_CONCAT`'s `||`: above `^`, below the unary operators.
+const CONCAT: u8 = 43;
+/// The operand of a unary `-`, `+` or `~`: above every binary operator.
+const UNARY: u8 = 44;
+
+/// `CONCAT(left, right)`: what `PIPES_AS_CONCAT`'s `||` means.
+fn concat(left: Expr, right: Expr) -> Expr {
+    call("concat", vec![left, right])
+}
 
 /// [`MySqlDialect`] with MySQL's compound interval units and `INTERVAL()`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -180,6 +200,20 @@ impl Dialect for SprigMySql {
     }
 
     fn parse_prefix(&self, parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+        // MySQL's unary operators bind tighter than any binary one.
+        let op = match parser.peek_token_ref().token {
+            Token::Minus => Some(ast::UnaryOperator::Minus),
+            Token::Plus => Some(ast::UnaryOperator::Plus),
+            Token::Tilde => Some(ast::UnaryOperator::BitwiseNot),
+            _ => None,
+        };
+        if let Some(op) = op {
+            parser.advance_token();
+            return Some(parser.parse_subexpr(UNARY).map(|e| Expr::UnaryOp {
+                op,
+                expr: Box::new(e),
+            }));
+        }
         if parser.peek_keyword(Keyword::INTERVAL) {
             parser.advance_token();
             return Some(interval(parser));
@@ -232,7 +266,37 @@ impl Dialect for SprigMySql {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        M.parse_infix(parser, expr, precedence)
+        match parser.peek_token_ref().token {
+            // `||` outside `PIPES_AS_CONCAT`: `OR`.
+            Token::StringConcat => {
+                parser.advance_token();
+                let p = self.prec_value(sqlparser::dialect::Precedence::Or);
+                Some(parser.parse_subexpr(p).map(|right| Expr::BinaryOp {
+                    left: Box::new(expr.clone()),
+                    op: ast::BinaryOperator::Or,
+                    right: Box::new(right),
+                }))
+            }
+            // `PIPES_AS_CONCAT`'s `||`, as the engine text spells it.
+            Token::PGSquareRoot => {
+                parser.advance_token();
+                Some(
+                    parser
+                        .parse_subexpr(CONCAT)
+                        .map(|right| concat(expr.clone(), right)),
+                )
+            }
+            _ => M.parse_infix(parser, expr, precedence),
+        }
+    }
+
+    fn get_next_precedence(&self, parser: &Parser<'_>) -> Option<Result<u8, ParserError>> {
+        match parser.peek_token_ref().token {
+            Token::StringConcat => Some(Ok(self.prec_value(sqlparser::dialect::Precedence::Or))),
+            Token::PGSquareRoot => Some(Ok(CONCAT)),
+            Token::Caret => Some(Ok(CARET)),
+            _ => M.get_next_precedence(parser),
+        }
     }
     fn parse_statement(
         &self,
@@ -333,6 +397,46 @@ mod tests {
         // MySQL's own rules still apply.
         assert!(one("SELECT 7 DIV 2").contains("DIV"));
         assert!(one("SELECT a FROM t LIMIT 1, 2").contains("LIMIT"));
+    }
+
+    /// MySQL's precedence (SE1176): `||` is `OR` at `OR`'s level; `^` above
+    /// `*`; unary operators above both; `PIPES_AS_CONCAT`'s `||` (the
+    /// engine text's `|/`) between `^` and the unary operators.
+    #[test]
+    fn mysql_operator_precedence() {
+        assert_eq!(one("SELECT 1 || 0 AND 0"), "SELECT 1 OR 0 AND 0");
+        assert_eq!(one("SELECT 1 + 1 || 0"), "SELECT 1 + 1 OR 0");
+        assert_eq!(one("SELECT 2 * 3 ^ 1"), "SELECT 2 * 3 ^ 1");
+        let tree = |sql: &str| {
+            let Some(ast::Statement::Query(q)) = Parser::parse_sql(&SprigMySql, sql).unwrap().pop()
+            else {
+                panic!("{sql}");
+            };
+            let ast::SetExpr::Select(s) = *q.body else {
+                panic!("{sql}");
+            };
+            let ast::SelectItem::UnnamedExpr(e) = &s.projection[0] else {
+                panic!("{sql}");
+            };
+            format!("{e:?}")
+        };
+        // `2 * (3 ^ 1)`: the multiplication is outermost.
+        assert!(tree("SELECT 2 * 3 ^ 1").contains("op: Multiply"));
+        assert!(
+            tree("SELECT 2 * 3 ^ 1").find("Multiply") < tree("SELECT 2 * 3 ^ 1").find("BitwiseXor")
+        );
+        // `(-2) ^ 3`.
+        assert!(tree("SELECT -2 ^ 3").starts_with("BinaryOp"));
+        // `(1 + 1) OR 0`.
+        assert!(tree("SELECT 1 + 1 || 0").contains("op: Or"));
+        assert!(tree("SELECT 1 + 1 || 0").starts_with("BinaryOp { left: BinaryOp"));
+        // PIPES_AS_CONCAT: `2 * (3 || 4)`, `(-1) || 2`, `2 ^ (3 || 4)`, a
+        // chain from the left.
+        assert_eq!(one("SELECT 'a' |/ 'b'"), "SELECT concat('a', 'b')");
+        assert_eq!(one("SELECT 2 * 3 |/ 4"), "SELECT 2 * concat(3, 4)");
+        assert_eq!(one("SELECT -1 |/ 2"), "SELECT concat(-1, 2)");
+        assert_eq!(one("SELECT 2 ^ 3 |/ 4"), "SELECT 2 ^ concat(3, 4)");
+        assert_eq!(one("SELECT 1 |/ 2 |/ 3"), "SELECT concat(concat(1, 2), 3)");
     }
 
     #[test]

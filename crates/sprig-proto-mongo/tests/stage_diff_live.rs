@@ -9,7 +9,8 @@
 //!
 //! - `SPRIG_TEST_MONGO_URI`: a gateway's MongoDB listener with a tenant
 //!   login.
-//! - `SPRIG_TEST_MONGO_REF_URI`: a private MongoDB 8.0 (optional).
+//! - `SPRIG_TEST_MONGO_REF_URI`: a private MongoDB 8.0 (optional; a 7.0
+//!   reference differs in one known error code, see the test).
 //!
 //! Skipped without `SPRIG_TEST_MONGO_URI`. Uses the database
 //! `m2_stage_live` and drops it at the end. Known differences are listed
@@ -183,8 +184,19 @@ async fn diagnostic_stages_have_mongodb_shapes() {
         panic!("live test run without its environment: see tools/live/README.md");
     };
     let mut targets = vec![("sprig", Client::with_uri_str(&u).await.unwrap())];
+    let mut ref_major: Option<u32> = None;
     if let Some(r) = uri("SPRIG_TEST_MONGO_REF_URI") {
-        targets.push(("mongo", Client::with_uri_str(&r).await.unwrap()));
+        let c = Client::with_uri_str(&r).await.unwrap();
+        let info = c
+            .database("admin")
+            .run_command(doc! {"buildInfo": 1})
+            .await
+            .unwrap();
+        ref_major = info
+            .get_str("version")
+            .ok()
+            .and_then(|v| v.split('.').next()?.parse().ok());
+        targets.push(("mongo", c));
     }
     let mut shapes: Vec<Vec<Shape>> = Vec::new();
     for (who, client) in &targets {
@@ -294,11 +306,20 @@ async fn diagnostic_stages_have_mongodb_shapes() {
             "command",
         ],
     );
-    // Errors match the reference's codes where it is given.
+    // Errors match the reference's codes where it is given. The gateway
+    // answers as MongoDB 8.0 does; a 7.0 reference (the build VMs', whose
+    // kernels 8.0.34 doesn't start on) parses `$currentOp` with an older
+    // parser: 9 FailedToParse where 8.0.34 answers 40415 (both seen
+    // black-box, SE1188).
     if let Some(m) = shapes.get(1) {
+        let major = ref_major.unwrap_or(8);
         for ((n, a), (_, b)) in sprig.iter().zip(m) {
             if let (Err(x), Err(y)) = (a, b) {
-                assert_eq!(x, y, "{n}: error codes differ");
+                if major < 8 && n == "currentOp.bad" && (*x, *y) == (40415, 9) {
+                    eprintln!("{n}: 40415 here, 9 on MongoDB {major}.x (8.0 answers 40415)");
+                } else {
+                    assert_eq!(x, y, "{n}: error codes differ");
+                }
             }
             assert_eq!(a.is_ok(), b.is_ok(), "{n}: {a:?} vs MongoDB {b:?}");
             if let (Ok(x), Ok(y)) = (a, b) {

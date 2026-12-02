@@ -672,6 +672,27 @@ impl Scope {
 impl EnumLits<'_> {
     /// The members and collation of the `ENUM` column `e` names.
     fn column(&self, e: &Expr) -> Option<(Arc<[bytes::Bytes]>, crate::engine::table::Column)> {
+        self.column_of(e, |t| matches!(t, ColType::Enum { .. }))
+    }
+
+    /// Whether `e` (inside any parentheses) names a `BIT` column: then the
+    /// reference to mark safe.
+    fn bit<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let mut e = e;
+        while let Expr::Nested(x) = e {
+            e = x;
+        }
+        self.column_of(e, |t| matches!(t, ColType::Bit { .. }))
+            .map(|_| e)
+    }
+
+    /// The column `e` names when every table it may be a column of has it
+    /// with a type `wanted` takes, all alike.
+    fn column_of(
+        &self,
+        e: &Expr,
+        wanted: impl Fn(&ColType) -> bool,
+    ) -> Option<(Arc<[bytes::Bytes]>, crate::engine::table::Column)> {
         let (qual, name) = match e {
             Expr::Identifier(i) => (None, i.value.to_lowercase()),
             Expr::CompoundIdentifier(p) if p.len() >= 2 => (
@@ -718,7 +739,7 @@ impl EnumLits<'_> {
             }
             let Some(c) = def.column(&name) else { continue };
             let col = &def.columns[c];
-            if !matches!(col.ty, ColType::Enum { .. }) {
+            if !wanted(&col.ty) {
                 return None;
             }
             match &found {
@@ -893,6 +914,28 @@ impl VisitorMut for EnumLits<'_> {
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
         self.scopes.push(Scope::of(s, &self.ctes));
+        // A `BIT` column as a whole condition: its truth, a number (SE1179).
+        let mut whole: Vec<&Expr> = s.selection.iter().chain(s.having.iter()).collect();
+        for t in &s.from {
+            for j in &t.joins {
+                if let JoinOperator::Join(JoinConstraint::On(c))
+                | JoinOperator::Inner(JoinConstraint::On(c))
+                | JoinOperator::Left(JoinConstraint::On(c))
+                | JoinOperator::LeftOuter(JoinConstraint::On(c))
+                | JoinOperator::Right(JoinConstraint::On(c))
+                | JoinOperator::RightOuter(JoinConstraint::On(c))
+                | JoinOperator::StraightJoin(JoinConstraint::On(c)) = &j.join_operator
+                {
+                    whole.push(c);
+                }
+            }
+        }
+        let marked: Vec<*const Expr> = whole
+            .into_iter()
+            .filter_map(|c| self.bit(c))
+            .map(std::ptr::from_ref)
+            .collect();
+        self.safe.extend(marked);
         ControlFlow::Continue(())
     }
 
@@ -901,8 +944,62 @@ impl VisitorMut for EnumLits<'_> {
         ControlFlow::Continue(())
     }
 
+    #[allow(clippy::too_many_lines)] // the BIT contexts, then the ENUM rewrites
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         use sqlparser::ast::BinaryOperator as B;
+        // A `BIT` column where the servers read it as a number or a truth
+        // value (SE1179): the expression engine holds it as its number. In
+        // a string context (a function's argument, a comparison with a
+        // string) it stays refused: the servers read its bytes there.
+        let numeric = |x: &Expr| {
+            let mut x = x;
+            while let Expr::Nested(y) = x {
+                x = y;
+            }
+            matches!(
+                x,
+                Expr::Value(ValueWithSpan {
+                    value: SqlValue::Number(..) | SqlValue::Boolean(_) | SqlValue::Placeholder(_),
+                    ..
+                })
+            )
+        };
+        let mut marked: Vec<*const Expr> = Vec::new();
+        match &*e {
+            Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Not,
+                expr,
+            } => marked.extend(self.bit(expr).map(std::ptr::from_ref)),
+            Expr::BinaryOp {
+                left,
+                op: B::And | B::Or | B::Xor,
+                right,
+            } => {
+                marked.extend(self.bit(left).map(std::ptr::from_ref));
+                marked.extend(self.bit(right).map(std::ptr::from_ref));
+            }
+            Expr::BinaryOp {
+                left,
+                op: B::Eq | B::NotEq | B::Spaceship | B::Lt | B::LtEq | B::Gt | B::GtEq,
+                right,
+            } => match (self.bit(left), self.bit(right)) {
+                (Some(l), Some(r)) => {
+                    marked.push(std::ptr::from_ref(l));
+                    marked.push(std::ptr::from_ref(r));
+                }
+                (Some(l), None) if numeric(right) => marked.push(std::ptr::from_ref(l)),
+                (None, Some(r)) if numeric(left) => marked.push(std::ptr::from_ref(r)),
+                _ => {}
+            },
+            Expr::IsNull(x)
+            | Expr::IsNotNull(x)
+            | Expr::IsTrue(x)
+            | Expr::IsFalse(x)
+            | Expr::IsNotTrue(x)
+            | Expr::IsNotFalse(x) => marked.extend(self.bit(x).map(std::ptr::from_ref)),
+            _ => {}
+        }
+        self.safe.extend(marked);
         match e {
             Expr::BinaryOp {
                 left,
@@ -1052,7 +1149,7 @@ fn enum_literals(
                         && def
                             .columns
                             .iter()
-                            .any(|c| matches!(c.ty, ColType::Enum { .. }))
+                            .any(|c| matches!(c.ty, ColType::Enum { .. } | ColType::Bit { .. }))
                     {
                         let a = alias.as_ref().map_or_else(
                             || t.value.to_lowercase(),
@@ -2429,8 +2526,10 @@ fn written_name(cx: &BindCtx<'_>, tables: &[TableUse], e: &Expr, text: &str) -> 
         }
     }
     let cut = cut?;
+    // `PIPES_AS_CONCAT`'s `||` reads as the client wrote it (the engine
+    // text spells it `|/`, SE1176).
+    let mut t = sprig_sql::lex::versioned::client_pipes(cut);
     // A database name in its physical form reads as the logical one.
-    let mut t = cut.to_owned();
     for u in tables {
         let p = format!("t{}_d{}_g", cx.tenant.0, u.def.db.0);
         while let Some(i) = t.find(&p) {

@@ -762,6 +762,28 @@ impl DocStore {
             let mut t = self.begin(false);
             if let Some(k) = &rk {
                 t.lock_entry(k).await?;
+                // A later `txnNumber` of the session ran already: this one
+                // is too old, as MongoDB answers (225), even when its own
+                // record is still kept.
+                if let Some((l, n)) = &retry
+                    && let Some(next) = n.checked_add(1)
+                {
+                    let lo = super::layout::retry_record(tenant, l, next);
+                    let mut hi = super::layout::retry_record(tenant, l, i64::MAX);
+                    hi.push(0xFF);
+                    if !t
+                        .scan(&lo, &hi, sprig_engine::txn::Dir::Forward, 1)?
+                        .is_empty()
+                    {
+                        t.rollback();
+                        return Err(MongoError::new(
+                            code::TRANSACTION_TOO_OLD,
+                            format!(
+                                "Retryable write with txnNumber {n} is prohibited on session because a newer retryable write has already started"
+                            ),
+                        ));
+                    }
+                }
                 if let Some(v) = t.get_current(k)? {
                     t.rollback();
                     let mut d = Document::from_reader(&mut &v[..]).map_err(|e| {

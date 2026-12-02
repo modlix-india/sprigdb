@@ -366,84 +366,10 @@ impl ControllerHealth {
         }
     }
 
-    fn cluster_failovers(v: &Value) -> Option<crate::failover::cluster::ClusterFailoverRecord> {
-        serde_json::from_value(v.clone())
-            .ok()
-            .or_else(|| serde_json::from_value(v.get("body")?.clone()).ok())
-    }
-
     fn dc_failover(v: &Value) -> Option<crate::failover::record::FailoverRecord> {
         serde_json::from_value(v.clone())
             .ok()
             .or_else(|| serde_json::from_value(v.get("body")?.clone()).ok())
-    }
-
-    fn failover_event(c: &str, e: &crate::failover::cluster::FailoverEvent) -> Event {
-        let at = e.at_unix_ms;
-        let mut facts = vec![
-            (
-                Some(at.saturating_sub(e.rto_ms)),
-                format!(
-                    "the writer {} of cluster {c} stopped answering (sources: {})",
-                    if e.from.is_empty() { "?" } else { &e.from },
-                    if e.sources.is_empty() {
-                        "probes".to_owned()
-                    } else {
-                        e.sources.join(", ")
-                    }
-                ),
-            ),
-            (
-                Some(at.saturating_sub(e.rto_ms).saturating_add(e.detect_ms)),
-                format!(
-                    "SprigDB decided to fail over after {} ms of failed probes",
-                    e.detect_ms
-                ),
-            ),
-            (
-                Some(at),
-                format!(
-                    "{} {} became the writer (writer epoch {}); recovery took {} ms from the first failed probe{}",
-                    if e.kind == "galera_bootstrap" {
-                        "bootstrapped node"
-                    } else {
-                        "promoted replica"
-                    },
-                    e.to,
-                    e.writer_epoch,
-                    e.rto_ms,
-                    e.loss_estimate_ms
-                        .map(|l| format!("; expected loss up to {l} ms of writes"))
-                        .unwrap_or_default()
-                ),
-            ),
-        ];
-        if let Some(f) = &e.former {
-            let fate = serde_json::to_value(f)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let errant = e
-                .errant
-                .as_ref()
-                .map(|r| format!(" with {} diverged transactions", r.count))
-                .unwrap_or_default();
-            facts.push((None, format!("the former writer is {fate}{errant}")));
-        }
-        if e.recovery_error.is_some() {
-            facts.push((
-                None,
-                "its recovery job failed; an operator retries it with sprigctl cluster extract|rebuild"
-                    .to_owned(),
-            ));
-        }
-        Event {
-            id: format!("cf-{}-{}", cluster_tag(c), e.writer_epoch),
-            kind: "cluster_failover".to_owned(),
-            at_ms: at,
-            cluster: Some(c.to_owned()),
-            facts,
-        }
     }
 }
 
@@ -557,13 +483,6 @@ impl HealthEnv for ControllerHealth {
 
     async fn events(&self, since_ms: u64) -> Result<Vec<Event>> {
         let mut out = Vec::new();
-        for (c, v) in Self::list_values(&*self.dc_store, "cluster-failover/").await? {
-            if let Some(r) = Self::cluster_failovers(&v) {
-                for e in r.history.iter().filter(|e| e.at_unix_ms >= since_ms) {
-                    out.push(Self::failover_event(&c, e));
-                }
-            }
-        }
         for (_, v) in Self::list_values(&*self.global, "failovers/").await? {
             let Some(r) = Self::dc_failover(&v) else {
                 continue;
@@ -651,42 +570,6 @@ impl HealthEnv for ControllerHealth {
 
     async fn entries(&self, since_ms: u64) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
-        for (c, v) in Self::list_values(&*self.dc_store, "cluster-failover/").await? {
-            let Some(r) = Self::cluster_failovers(&v) else {
-                continue;
-            };
-            for e in r.history.iter().filter(|e| e.at_unix_ms >= since_ms) {
-                let ev = Self::failover_event(&c, e);
-                out.push(Entry {
-                    id: ev.id.clone(),
-                    at_ms: Some(e.at_unix_ms),
-                    kind: format!("cluster.failover.{}", e.kind),
-                    subject: format!("cluster {c}"),
-                    summary: ev
-                        .facts
-                        .iter()
-                        .map(|(_, f)| f.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                });
-            }
-            if r.state != "healthy" {
-                out.push(Entry {
-                    id: format!("cf-{}-state", cluster_tag(&c)),
-                    at_ms: None,
-                    kind: "cluster.failover.state".to_owned(),
-                    subject: format!("cluster {c}"),
-                    summary: format!(
-                        "the failover loop holds the cluster {}{}",
-                        r.state,
-                        r.reason
-                            .as_deref()
-                            .map(|x| format!(": {x}"))
-                            .unwrap_or_default()
-                    ),
-                });
-            }
-        }
         for e in self.events(since_ms).await? {
             if e.kind == "cluster_failover" {
                 continue;

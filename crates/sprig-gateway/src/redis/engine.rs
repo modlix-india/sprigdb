@@ -93,6 +93,12 @@ impl NodeEngine {
         });
     }
 
+    /// The tenants' services (installed with keyspace notifications):
+    /// row-level security per key reads their catalogs (`redis::rls`).
+    pub(crate) fn services(&self) -> Option<Arc<crate::tenant::TenantServices>> {
+        self.keyspace.get().map(|k| Arc::clone(&k.svc))
+    }
+
     /// The running notifications, started on first use.
     fn keyspace(&self) -> Option<&Arc<super::keyspace_engine::EngineKeyspace>> {
         let k = self.keyspace.get()?;

@@ -42,6 +42,7 @@ pub(crate) mod alter;
 pub(crate) mod applyidx;
 pub(crate) mod assign;
 pub(crate) mod catalog;
+pub(crate) mod checksum;
 pub(crate) mod collection;
 pub(crate) mod collwrite;
 pub(crate) mod control;
@@ -524,6 +525,34 @@ impl Engine {
             }
         }
         Ok(n)
+    }
+
+    /// `CHECKSUM TABLE`'s number for `def`'s committed rows, on the
+    /// persona's rules (`checksum`, SE1182).
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) async fn checksum(&self, tenant: u64, def: &TableDef, mysql: bool) -> Result<u32> {
+        let sp = self.space(tenant, def).await?;
+        let mut tx = self.begin(TxnOptions::default())?;
+        let p = sp.rows();
+        let end = keys::prefix_end(&p);
+        let mut lo = p;
+        let mut sum: u32 = 0;
+        let mut pace = Pace::default();
+        loop {
+            let batch = tx.scan(&lo, &end, false, WALK_BATCH)?;
+            for (k, v) in &batch {
+                let r = row::decode(def, &sp, k, v)?;
+                sum = sum.wrapping_add(checksum::row(def, &r, mysql));
+            }
+            pace.add(batch.len()).await;
+            match batch.last() {
+                Some((k, _)) if batch.len() == WALK_BATCH => lo = keys::prefix_end(k),
+                _ => break,
+            }
+        }
+        Ok(sum)
     }
 
     /// A partitioned table's rows per partition, up to `cap` rows read

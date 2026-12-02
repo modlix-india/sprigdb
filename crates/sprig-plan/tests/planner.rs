@@ -731,3 +731,54 @@ fn introducers_of_the_engines_sets() {
         out.outcome
     );
 }
+
+/// A long chain over a derived table whose column is itself a long chain is
+/// not multiplied out: past the copy budget the derived table is read on
+/// its own, with the same rows (SE1201). Short ones still merge.
+#[test]
+fn long_chains_over_computed_columns_are_not_multiplied_out() {
+    // Debug frames are large: the chains here are planned on a big stack.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let (rows, sig, _) =
+                run("SELECT x.y FROM (SELECT id + 0 AS y FROM emp) x WHERE x.y = 1 OR x.y = 2");
+            assert_eq!(rows, ["1", "2"]);
+            assert!(!sig.contains("derived"), "short chains merge: {sig}");
+            let add = " + 0".repeat(300);
+            let or = " OR y = 2".repeat(300);
+            for q in [
+                format!("SELECT y FROM (SELECT id{add} AS y FROM emp) x WHERE y = 1{or} ORDER BY y"),
+                format!("WITH x AS (SELECT id{add} AS y FROM emp) SELECT y FROM x WHERE y = 1{or} ORDER BY y"),
+                // Conditions moving into a derived table that can't merge.
+                format!(
+                    "SELECT y FROM (SELECT DISTINCT id{add} AS y FROM emp) x WHERE y = 1{or} ORDER BY y"
+                ),
+                format!(
+                    "SELECT y FROM (SELECT id{add} AS y FROM emp UNION ALL SELECT id{add} FROM emp WHERE id < 0) x \
+                     WHERE y = 1{or} ORDER BY y"
+                ),
+                // As many separate conditions as one long one.
+                format!(
+                    "SELECT y FROM (SELECT DISTINCT id{add} AS y FROM emp) x WHERE y IN (1, 2){} ORDER BY y",
+                    " AND y < 3".repeat(300)
+                ),
+            ] {
+                let t = std::time::Instant::now();
+                let (rows, sig, _) = run(&q);
+                assert_eq!(rows, ["1", "2"], "{}", &q[..40]);
+                assert!(sig.contains("derived"), "{sig}");
+                // Multiplied out this took over a minute in a debug build.
+                assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+            }
+            // `y + y - y` triples the copies at every level; 20 levels would be 3^20 nodes.
+            let nest = (0..20).fold("SELECT id AS y FROM emp WHERE id = 1".to_owned(), |q, i| {
+                format!("SELECT y + y - y AS y FROM ({q}) t{i}")
+            });
+            let (rows, _, _) = run(&nest);
+            assert_eq!(rows, ["1"]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

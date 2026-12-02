@@ -373,6 +373,17 @@ fn lex_opts_of(persona: Persona, version: Option<u32>, mode: Option<&str>) -> (L
 }
 
 impl PassSession {
+    /// The session's `sql_mode` flags that change how the engine reads a
+    /// statement (`PIPES_AS_CONCAT`, `REAL_AS_FLOAT`; on their own or
+    /// through `ANSI`, `DB2`, ...: the value lists the members; SE1176).
+    pub(super) fn engine_modes(&self) -> sprig_sql::lex::versioned::EngineModes {
+        self.bs
+            .as_ref()
+            .and_then(|b| b.vars().vars.get("sql_mode"))
+            .map(|m| sprig_sql::lex::versioned::EngineModes::of(m))
+            .unwrap_or_default()
+    }
+
     /// The lexer options of the session: the persona, and `sql_mode`'s
     /// `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` as the session last set
     /// them.
@@ -1510,7 +1521,9 @@ impl PassSession {
         }
         let mysql_funcs;
         let text: &Bytes = if self.persona == Persona::MySql84 {
-            match sprig_sql::compat::funcs::rewrite(text, &lex) {
+            // An engine-only tenant keeps `ANY_VALUE()`: the engine has it
+            // and checks ONLY_FULL_GROUP_BY itself (SE1177).
+            match sprig_sql::compat::funcs::rewrite_with(text, &lex, self.engine_only()) {
                 Some(t) => {
                     mysql_funcs = Bytes::from(t);
                     &mysql_funcs
@@ -1620,6 +1633,31 @@ impl PassSession {
         };
         let (p, map) = match planned {
             Ok(x) => x,
+            Err(NameError::UnknownDatabase(db)) => {
+                // An engine-only tenant: what the servers answer for a few
+                // statements about a database that doesn't exist (SE1187).
+                if let Some(answer) = self.engine_missing_db(text, &db) {
+                    let Some(map) = self
+                        .tenant
+                        .as_deref()
+                        .map(crate::tenant::session::TenantSession::map)
+                    else {
+                        return Err(SprigError::internal("no tenant"));
+                    };
+                    return self
+                        .engine_show_answer(
+                            cx,
+                            answer,
+                            more,
+                            format,
+                            sprig_sql::names::ResultMapper::relay(),
+                            &*map,
+                            out,
+                        )
+                        .await;
+                }
+                return self.fail(out, &NameError::UnknownDatabase(db).into()).await;
+            }
             Err(e) => return self.fail(out, &e.into()).await,
         };
         self.subst = p
@@ -2976,7 +3014,7 @@ impl PassSession {
             return Err(e);
         }
         let sql = match (self.persona == Persona::MySql84)
-            .then(|| sprig_sql::compat::funcs::rewrite(&sql, &lex))
+            .then(|| sprig_sql::compat::funcs::rewrite_with(&sql, &lex, self.engine_only()))
             .flatten()
         {
             Some(t) => Bytes::from(t),

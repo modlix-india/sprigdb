@@ -504,3 +504,41 @@ fn long_digests_stay_under_the_packet_limit() {
     assert!(sql.contains("\"d\":\"000000000000270f\""));
     assert!(!sql.contains("\"d\":\"0000000000000000\""));
 }
+
+/// The MariaDB port of an engine-only tenant: `performance_schema`'s tables
+/// are there and empty (SE1186).
+#[test]
+fn mariadb_port_reads_empty_tables() {
+    let o = LexOptions::mariadb();
+    let q = String::from_utf8(
+        rewrite_mariadb_empty(
+            b"SELECT * FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime'",
+            &o,
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(q.starts_with("SELECT * FROM (SELECT CAST(NULL AS "), "{q}");
+    assert!(
+        q.contains("AS `VARIABLE_NAME`") && q.contains("LIMIT 0) AS `global_status` WHERE"),
+        "{q}"
+    );
+    let q = String::from_utf8(
+        rewrite_mariadb_empty(
+            b"SELECT g.VARIABLE_VALUE, performance_schema.session_status.VARIABLE_NAME FROM performance_schema.session_status, performance_schema.global_status g",
+            &o,
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(q.contains("`session_status`.VARIABLE_NAME"), "{q}");
+    assert!(q.contains("LIMIT 0) g"), "{q}");
+    let e = rewrite_mariadb_empty(b"SELECT * FROM performance_schema.nope", &o)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.code, 1146);
+    assert!(rewrite_mariadb_empty(b"SELECT 'performance_schema'", &o).is_none());
+    assert!(rewrite_mariadb_empty(b"SELECT 1", &o).is_none());
+}

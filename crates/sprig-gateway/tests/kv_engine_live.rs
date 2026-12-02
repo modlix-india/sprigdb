@@ -22,6 +22,16 @@
 //!   gRPC and the SQL relations; writes outside it 39363; scripts and
 //!   commands the guard can't tell 39366; a value policy reaches the
 //!   element relations through the key row.
+//! - `redis_row_level_security` (SE1190-SE1192): a key policy on
+//!   `redis.db3` binds the Redis listener as it binds the API: hidden keys
+//!   read as absent through every read, writes 39363, pipelines command by
+//!   command, `MULTI`/`EXEC` with the refused command's error in its place,
+//!   `WATCH`, scripts and what reaches another database 39366, keyspace
+//!   notifications and `PUBSUB CHANNELS` without hidden keys' names, the
+//!   SQL relations on both ports, on every gateway of the stack.
+//! - `redis_dump` / `redis_policy_attaches_after_upgrade`: the upgrade
+//!   check for Redis databases (keys written by the previous binary, dumps
+//!   equal after, a policy attaches and binds).
 //! - `kv_transcript` / `kv_dump`: the REST and gRPC differential and the
 //!   upgrade check: each writes what the API answered (versions numbered by
 //!   first appearance) to `SPRIG_KV_TRANSCRIPT` / `SPRIG_KV_DUMP`, to be
@@ -1780,4 +1790,717 @@ async fn kv_row_level_security() {
         let _ = c.query_drop(format!("DROP USER IF EXISTS '{u}'@'%'")).await;
     }
     let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
+}
+
+// ---- Redis databases (SE1190-SE1192): the same per-key row-level
+// security through the Redis listener ----
+
+/// A plain RESP2 connection: commands written as sent, every reply read
+/// back as text (`+OK`, `-ERR ...`, `:1`, `$v`, `$nil`, `*[a, b]`), so a
+/// pipeline's or `EXEC`'s error replies stay in their places.
+struct Resp {
+    r: tokio::io::BufReader<tokio::net::TcpStream>,
+}
+
+impl Resp {
+    async fn open(addr: &str, who: &str, pw: &str, db: u32) -> Self {
+        let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut c = Self {
+            r: tokio::io::BufReader::new(s),
+        };
+        let auth = c.cmd(&["AUTH", who, pw]).await;
+        assert_eq!(auth, "+OK", "AUTH {who}");
+        assert_eq!(c.cmd(&["SELECT", &db.to_string()]).await, "+OK");
+        c
+    }
+
+    fn encode(cmd: &[&str]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", cmd.len()).into_bytes();
+        for a in cmd {
+            out.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+            out.extend_from_slice(a.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    /// `cmds` sent at once (a pipeline); their replies.
+    async fn pipe(&mut self, cmds: &[&[&str]]) -> Vec<String> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut buf = Vec::new();
+        for c in cmds {
+            buf.extend(Self::encode(c));
+        }
+        self.r.get_mut().write_all(&buf).await.unwrap();
+        let mut out = Vec::new();
+        for _ in cmds {
+            out.push(self.read().await);
+        }
+        out
+    }
+
+    async fn cmd(&mut self, cmd: &[&str]) -> String {
+        self.pipe(&[cmd]).await.remove(0)
+    }
+
+    async fn line(&mut self) -> String {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut l = String::new();
+        tokio::time::timeout(Duration::from_secs(30), self.r.read_line(&mut l))
+            .await
+            .expect("a reply within 30 s")
+            .unwrap();
+        l.trim_end_matches(['\r', '\n']).to_owned()
+    }
+
+    fn read(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt as _;
+            let l = self.line().await;
+            let (t, rest) = l.split_at(1);
+            match t {
+                "$" => {
+                    let n: i64 = rest.parse().unwrap();
+                    if n < 0 {
+                        return "$nil".to_owned();
+                    }
+                    let mut b = vec![0; usize::try_from(n).unwrap() + 2];
+                    self.r.read_exact(&mut b).await.unwrap();
+                    b.truncate(b.len() - 2);
+                    format!("${}", String::from_utf8_lossy(&b))
+                }
+                "*" => {
+                    let n: i64 = rest.parse().unwrap();
+                    if n < 0 {
+                        return "*nil".to_owned();
+                    }
+                    let mut items = Vec::new();
+                    for _ in 0..n {
+                        items.push(self.read().await);
+                    }
+                    format!("*[{}]", items.join(", "))
+                }
+                _ => l,
+            }
+        })
+    }
+
+    /// The next pushed message (a subscriber's), within `secs`.
+    async fn message(&mut self, secs: u64) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(secs), self.read())
+            .await
+            .ok()
+    }
+}
+
+/// The elements of a `*[...]` reply (one level).
+fn items(reply: &str) -> std::collections::BTreeSet<String> {
+    let inner = reply
+        .strip_prefix("*[")
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or("");
+    inner
+        .split(", ")
+        .filter(|s| !s.is_empty() && !s.starts_with('*'))
+        .map(|s| s.trim_start_matches('$').to_owned())
+        .collect()
+}
+
+/// The keys of a `SCAN` reply (`*[$cursor, *[keys]]`).
+fn scan_keys(reply: &str) -> std::collections::BTreeSet<String> {
+    reply
+        .split_once(", *[")
+        .map(|(_, k)| items(&format!("*[{}]", k.trim_end_matches(']'))))
+        .unwrap_or_default()
+}
+
+fn redis_addr(n: u64) -> String {
+    let v = format!("SPRIG_LIVE_GW{n}_REDIS");
+    std::env::var(&v).unwrap_or_else(|_| {
+        let base: u64 = var("SPRIG_LIVE_PORT").parse().unwrap();
+        format!("127.0.0.1:{}", base + 100 * n + 9)
+    })
+}
+
+/// How many gateways the stack runs (the ones whose Redis port answers).
+async fn gateways() -> u64 {
+    let mut n = 1;
+    while n < 5
+        && tokio::net::TcpStream::connect(redis_addr(n + 1))
+            .await
+            .is_ok()
+    {
+        n += 1;
+    }
+    n
+}
+
+fn refused(reply: &str, code: &str) -> bool {
+    reply.starts_with('-') && reply.contains(code)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_REDIS, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn redis_row_level_security() {
+    const PW: &str = "Kv3-suite-pw-1";
+    const D: u32 = 3;
+    const OTHER: u32 = 4;
+    let mut c = sql_conn().await;
+    c.query_drop("CREATE DATABASE IF NOT EXISTS redis")
+        .await
+        .unwrap();
+    for p in ["kv3_own", "kv3_sets"] {
+        let _ = c
+            .query_drop(format!("DROP POLICY IF EXISTS {p} ON redis.db{D}"))
+            .await;
+    }
+    let (u, pw) = (user(), password());
+    let mut ar = Resp::open(&redis_addr(1), &u, &pw, D).await;
+    let mut ar4 = Resp::open(&redis_addr(1), &u, &pw, OTHER).await;
+    for a in [&mut ar, &mut ar4] {
+        assert_eq!(a.cmd(&["FLUSHDB"]).await, "+OK");
+    }
+    // The owner's keys: alice's and bob's.
+    for cmd in [
+        &["SET", "kv3_alice:s1", "v"][..],
+        &["SET", "kv3_alice:s2", "v"],
+        &["SET", "kv3_bob:s1", "v"],
+        &["HSET", "kv3_alice:h", "f1", "a", "f2", "b"],
+        &["HSET", "kv3_bob:h", "f1", "a", "f2", "b"],
+        &["SADD", "kv3_bob:set", "m1", "m2"],
+        &["ZADD", "kv3_bob:z", "1", "m1"],
+        &["ZADD", "kv3_alice:z", "2", "m2"],
+        &["RPUSH", "kv3_bob:l", "x", "y"],
+    ] {
+        let r = ar.cmd(cmd).await;
+        assert!(!r.starts_with('-'), "{cmd:?}: {r}");
+    }
+    assert_eq!(ar4.cmd(&["SET", "kv3_bob:d4", "v"]).await, "+OK");
+    for who in ["kv3_alice", "kv3_bob", "kv3_ro"] {
+        let _ = c
+            .query_drop(format!("DROP USER IF EXISTS '{who}'@'%'"))
+            .await;
+        c.query_drop(format!("CREATE USER '{who}'@'%' IDENTIFIED BY '{PW}'"))
+            .await
+            .unwrap();
+    }
+    for who in ["kv3_alice", "kv3_bob"] {
+        c.query_drop(format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE, DROP, EXECUTE ON redis.* TO '{who}'@'%'"
+        ))
+        .await
+        .unwrap();
+    }
+    // Before any statement named it, db<D> has no catalog object: a
+    // policy statement adds its five (SE1190), and the names are taken.
+    let r = c
+        .query_drop(format!(
+            "CREATE POLICY kv3_bad ON redis.db{D}__hash USING (k = 'x')"
+        ))
+        .await;
+    assert_eq!(code_of(&r), Some(39364), "policy on an element: {r:?}");
+    for st in [
+        format!(
+            "CREATE POLICY kv3_own ON redis.db{D} USING (k LIKE CONCAT(SUBSTRING_INDEX(CURRENT_USER(), '@', 1), ':%'))"
+        ),
+        format!("ALTER TABLE redis.db{D} ENABLE ROW LEVEL SECURITY"),
+    ] {
+        c.query_drop(&st)
+            .await
+            .unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    for st in [
+        format!("CREATE TABLE redis.db{D} (id INT PRIMARY KEY)"),
+        format!("CREATE TABLE redis.db{D}__set (id INT PRIMARY KEY)"),
+    ] {
+        let r = c.query_drop(&st).await;
+        assert_eq!(code_of(&r), Some(1050), "{st}: {r:?}");
+    }
+    let r = c.query_drop(format!("DROP TABLE redis.db{D}")).await;
+    assert!(matches!(code_of(&r), Some(1347 | 39729)), "DROP: {r:?}");
+    // A grant on the Redis database's object reads it from SQL.
+    let ro = login_of("kv3_ro");
+    let mut s = sql_conn_as(&var("SPRIG_LIVE_GW1_MYSQL"), &ro, PW).await;
+    let r = s
+        .query_drop(format!("SELECT COUNT(*) FROM redis.db{D}"))
+        .await;
+    assert_eq!(code_of(&r), Some(1142), "no grant: {r:?}");
+    c.query_drop(format!("GRANT SELECT ON redis.db{D} TO '{}'@'%'", "kv3_ro"))
+        .await
+        .unwrap();
+    let n: Option<i64> = s
+        .query_first(format!("SELECT COUNT(*) FROM redis.db{D}"))
+        .await
+        .unwrap();
+    assert_eq!(n, Some(0), "kv3_ro reads, and sees none of the keys");
+    drop(s);
+
+    let alice = login_of("kv3_alice");
+    let own = set_of(&["kv3_alice:h", "kv3_alice:s1", "kv3_alice:s2", "kv3_alice:z"]);
+    for gw in 1..=gateways().await {
+        let mut a = Resp::open(&redis_addr(gw), &alice, PW, D).await;
+        let at = format!("gateway {gw}");
+        // Reads.
+        assert_eq!(a.cmd(&["GET", "kv3_bob:s1"]).await, "$nil", "{at}");
+        assert_eq!(a.cmd(&["GET", "kv3_alice:s1"]).await, "$v", "{at}");
+        assert_eq!(a.cmd(&["EXISTS", "kv3_bob:s1", "kv3_bob:h"]).await, ":0");
+        assert_eq!(a.cmd(&["EXISTS", "kv3_alice:s1", "kv3_bob:h"]).await, ":1");
+        assert_eq!(a.cmd(&["HGET", "kv3_bob:h", "f1"]).await, "$nil");
+        assert_eq!(a.cmd(&["HGETALL", "kv3_bob:h"]).await, "*[]");
+        assert_eq!(items(&a.cmd(&["HGETALL", "kv3_alice:h"]).await).len(), 4);
+        assert_eq!(a.cmd(&["SMEMBERS", "kv3_bob:set"]).await, "*[]");
+        assert_eq!(a.cmd(&["ZRANGE", "kv3_bob:z", "0", "-1"]).await, "*[]");
+        assert_eq!(a.cmd(&["LRANGE", "kv3_bob:l", "0", "-1"]).await, "*[]");
+        assert_eq!(a.cmd(&["LLEN", "kv3_bob:l"]).await, ":0");
+        assert_eq!(a.cmd(&["ZRANGE", "kv3_alice:z", "0", "-1"]).await, "*[$m2]");
+        assert_eq!(
+            a.cmd(&["MGET", "kv3_alice:s1", "kv3_bob:s1"]).await,
+            "*[$v, $nil]"
+        );
+        assert_eq!(a.cmd(&["TYPE", "kv3_bob:h"]).await, "+none");
+        assert_eq!(a.cmd(&["TTL", "kv3_bob:s1"]).await, ":-2");
+        assert_eq!(a.cmd(&["STRLEN", "kv3_bob:s1"]).await, ":0");
+        assert_eq!(a.cmd(&["SUNION", "kv3_bob:set"]).await, "*[]");
+        assert_eq!(items(&a.cmd(&["KEYS", "kv3_*"]).await), own, "{at}: KEYS");
+        assert_eq!(
+            scan_keys(
+                &a.cmd(&["SCAN", "0", "MATCH", "kv3_*", "COUNT", "1000"])
+                    .await
+            ),
+            own,
+            "{at}: SCAN"
+        );
+        assert_eq!(a.cmd(&["DBSIZE"]).await, ":4", "{at}: DBSIZE");
+        // Writes.
+        assert_eq!(a.cmd(&["DEL", "kv3_bob:s1", "kv3_bob:h"]).await, ":0");
+        assert_eq!(a.cmd(&["GETDEL", "kv3_bob:s1"]).await, "$nil");
+        assert_eq!(a.cmd(&["UNLINK", "kv3_bob:l"]).await, ":0");
+        for cmd in [
+            &["SET", "kv3_bob:new", "x"][..],
+            &["SET", "kv3_bob:s1", "x"],
+            &["HSET", "kv3_bob:h", "f9", "z"],
+            &["APPEND", "kv3_bob:s1", "z"],
+            &["EXPIRE", "kv3_bob:s1", "100"],
+            &["PERSIST", "kv3_bob:s1"],
+            &["RENAME", "kv3_bob:s1", "kv3_alice:stolen"],
+            &["COPY", "kv3_bob:s1", "kv3_alice:copy"],
+            &["SUNIONSTORE", "kv3_alice:u", "kv3_bob:set"],
+            &["MSET", "kv3_alice:m", "1", "kv3_bob:m", "2"],
+            &["LPUSH", "kv3_bob:l", "z"],
+            &["LMOVE", "kv3_bob:l", "kv3_alice:l", "LEFT", "LEFT"],
+            &["ZADD", "kv3_bob:z", "5", "m9"],
+            &["INCR", "kv3_bob:n"],
+        ] {
+            let r = a.cmd(cmd).await;
+            assert!(refused(&r, "39363"), "{at}: {cmd:?}: {r}");
+        }
+        // Commands that can't be guarded per key.
+        let sha = a
+            .cmd(&["SCRIPT", "LOAD", "return redis.call('GET', KEYS[1])"])
+            .await;
+        let sha = sha.trim_start_matches('$').to_owned();
+        for cmd in [
+            &[
+                "EVAL",
+                "return redis.call('GET', KEYS[1])",
+                "1",
+                "kv3_bob:s1",
+            ][..],
+            &["EVALSHA", &sha, "1", "kv3_bob:s1"],
+            &["SORT", "kv3_bob:set", "BY", "nosort", "GET", "kv3_bob:s1"],
+            &["RANDOMKEY"],
+            &["FLUSHDB"],
+            &["FLUSHALL"],
+            &["MOVE", "kv3_alice:s1", "4"],
+        ] {
+            let r = a.cmd(cmd).await;
+            assert!(refused(&r, "39366"), "{at}: {cmd:?}: {r}");
+        }
+        // From a database with no policy: what reaches db<D> is refused,
+        // the rest runs as before.
+        assert_eq!(a.cmd(&["SELECT", &OTHER.to_string()]).await, "+OK");
+        assert_eq!(a.cmd(&["GET", "kv3_bob:d4"]).await, "$v", "{at}: db{OTHER}");
+        for cmd in [
+            &["FLUSHALL"][..],
+            &["MOVE", "kv3_bob:d4", "3"],
+            &["COPY", "kv3_bob:d4", "kv3_alice:c", "DB", "3"],
+            &["EVAL", "return 1", "0"],
+        ] {
+            let r = a.cmd(cmd).await;
+            assert!(refused(&r, "39366"), "{at}: db{OTHER} {cmd:?}: {r}");
+        }
+        assert_eq!(a.cmd(&["SET", "kv3_alice:x4", "1"]).await, "+OK");
+        assert_eq!(a.cmd(&["DEL", "kv3_alice:x4"]).await, ":1");
+        assert_eq!(a.cmd(&["SELECT", &D.to_string()]).await, "+OK");
+        // A pipeline: each command as alone.
+        let r = a
+            .pipe(&[
+                &["SET", "kv3_alice:p1", "x"],
+                &["GET", "kv3_alice:p1"],
+                &["GET", "kv3_bob:s1"],
+                &["SET", "kv3_bob:p", "1"],
+                &["DEL", "kv3_alice:p1"],
+            ])
+            .await;
+        assert_eq!(&r[..3], &["+OK", "$x", "$nil"], "{at}: pipeline {r:?}");
+        assert!(
+            refused(&r[3], "39363") && r[4] == ":1",
+            "{at}: pipeline {r:?}"
+        );
+        // MULTI/EXEC: a refused command's error in its place, the others
+        // run; a key the transaction writes is the session's own.
+        let r = a
+            .pipe(&[
+                &["MULTI"],
+                &["SET", "kv3_alice:t1", "v"],
+                &["GET", "kv3_alice:t1"],
+                &["GET", "kv3_bob:s1"],
+                &["SET", "kv3_bob:t", "1"],
+                &["INCR", "kv3_alice:cnt"],
+                &["EXISTS", "kv3_bob:h", "kv3_alice:t1"],
+                &["DEL", "kv3_alice:t1", "kv3_alice:cnt"],
+                &["EXEC"],
+            ])
+            .await;
+        let exec = r.last().unwrap();
+        assert!(
+            exec.starts_with("*[+OK, $v, $nil, -") && exec.contains("39363"),
+            "{at}: EXEC {exec}"
+        );
+        assert!(exec.ends_with(", :1, :1, :2]"), "{at}: EXEC {exec}");
+        // WATCH: a hidden key's changes don't abort; the session's own do.
+        assert_eq!(a.cmd(&["WATCH", "kv3_bob:s1"]).await, "+OK");
+        assert_eq!(ar.cmd(&["SET", "kv3_bob:s1", "v"]).await, "+OK");
+        let r = a
+            .pipe(&[&["MULTI"], &["SET", "kv3_alice:w", "1"], &["EXEC"]])
+            .await;
+        assert_eq!(r[2], "*[+OK]", "{at}: WATCH hidden");
+        assert_eq!(a.cmd(&["WATCH", "kv3_alice:s1"]).await, "+OK");
+        assert_eq!(ar.cmd(&["SET", "kv3_alice:s1", "v"]).await, "+OK");
+        let r = a
+            .pipe(&[&["MULTI"], &["SET", "kv3_alice:w", "2"], &["EXEC"]])
+            .await;
+        assert_eq!(r[2], "*nil", "{at}: WATCH own");
+        assert_eq!(a.cmd(&["DEL", "kv3_alice:w"]).await, ":1");
+        // A MULTI that SELECTs the guarded database from another one.
+        assert_eq!(a.cmd(&["SELECT", &OTHER.to_string()]).await, "+OK");
+        let r = a
+            .pipe(&[
+                &["MULTI"],
+                &["GET", "kv3_bob:d4"],
+                &["SELECT", &D.to_string()],
+                &["GET", "kv3_bob:s1"],
+                &["GET", "kv3_alice:s2"],
+                &["EXEC"],
+            ])
+            .await;
+        assert_eq!(
+            r.last().unwrap(),
+            "*[$v, +OK, $nil, $v]",
+            "{at}: MULTI with SELECT"
+        );
+        assert_eq!(a.cmd(&["SELECT", &D.to_string()]).await, "+OK");
+    }
+
+    // Keyspace notifications and PUBSUB CHANNELS name only keys alice may
+    // see.
+    assert_eq!(
+        ar.cmd(&["CONFIG", "SET", "notify-keyspace-events", "KEA"])
+            .await,
+        "+OK"
+    );
+    let mut sub = Resp::open(&redis_addr(1), &alice, PW, D).await;
+    let r = sub
+        .pipe(&[
+            &["PSUBSCRIBE", &format!("__keyspace@{D}__:kv3_*")],
+            &["SUBSCRIBE", &format!("__keyevent@{D}__:set")],
+        ])
+        .await;
+    assert!(r.iter().all(|x| x.starts_with("*[")), "{r:?}");
+    let mut spy = Resp::open(&redis_addr(1), &u, &pw, D).await;
+    let r = spy
+        .cmd(&["SUBSCRIBE", &format!("__keyspace@{D}__:kv3_bob:s1")])
+        .await;
+    assert!(r.starts_with("*["), "{r}");
+    let mut spy2 = Resp::open(&redis_addr(1), &u, &pw, D).await;
+    let r = spy2
+        .cmd(&["SUBSCRIBE", &format!("__keyspace@{D}__:kv3_alice:s2")])
+        .await;
+    assert!(r.starts_with("*["), "{r}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut a = Resp::open(&redis_addr(1), &alice, PW, D).await;
+    let chans = items(
+        &a.cmd(&["PUBSUB", "CHANNELS", &format!("__keyspace@{D}__:kv3_*")])
+            .await,
+    );
+    assert!(
+        chans.contains(&format!("__keyspace@{D}__:kv3_alice:s2"))
+            && !chans.iter().any(|c| c.contains("kv3_bob")),
+        "PUBSUB CHANNELS {chans:?}"
+    );
+    assert_eq!(ar.cmd(&["SET", "kv3_bob:s1", "n1"]).await, "+OK");
+    assert_eq!(ar.cmd(&["SET", "kv3_alice:s1", "n2"]).await, "+OK");
+    assert_eq!(ar.cmd(&["DEL", "kv3_bob:s1"]).await, ":1");
+    let mut got = Vec::new();
+    while let Some(m) = sub.message(6).await {
+        got.push(m);
+    }
+    assert!(
+        got.iter().any(|m| m.contains("kv3_alice:s1")),
+        "alice's own notifications: {got:?}"
+    );
+    assert!(
+        !got.iter().any(|m| m.contains("kv3_bob")),
+        "a hidden key's name reached alice: {got:?}"
+    );
+    assert!(
+        spy.message(6)
+            .await
+            .is_some_and(|m| m.contains("kv3_bob:s1")),
+        "the owner's subscriber still hears bob's key"
+    );
+    drop((sub, spy, spy2));
+    assert_eq!(
+        ar.cmd(&["CONFIG", "SET", "notify-keyspace-events", ""])
+            .await,
+        "+OK"
+    );
+    assert_eq!(ar.cmd(&["SET", "kv3_bob:s1", "v"]).await, "+OK");
+
+    // SQL as alice, both ports: the key relation and the element relations
+    // through the key policy.
+    let own_now = set_of(&["kv3_alice:h", "kv3_alice:s1", "kv3_alice:s2", "kv3_alice:z"]);
+    for port in ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"] {
+        let mut s = sql_conn_as(&var(port), &alice, PW).await;
+        let keys: Vec<Vec<u8>> = s
+            .query(format!("SELECT k FROM redis.db{D} ORDER BY k"))
+            .await
+            .unwrap();
+        let keys: std::collections::BTreeSet<String> = keys
+            .iter()
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        assert_eq!(keys, own_now, "{port}: keys");
+        let hk: Vec<Vec<u8>> = s
+            .query(format!("SELECT DISTINCT k FROM redis.db{D}__hash"))
+            .await
+            .unwrap();
+        assert_eq!(hk, vec![b"kv3_alice:h".to_vec()], "{port}: hash");
+        for rel in ["set", "list"] {
+            let k: Vec<Vec<u8>> = s
+                .query(format!("SELECT k FROM redis.db{D}__{rel}"))
+                .await
+                .unwrap();
+            assert!(k.is_empty(), "{port}: {rel} {k:?}");
+        }
+        let n: Option<i64> = s
+            .query_first(format!(
+                "SELECT COUNT(*) FROM redis.db{D}__hash AS e JOIN redis.db{D} AS k ON k.k = e.k"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(n, Some(2), "{port}: join");
+    }
+    // The owner (it manages the table) sees every key.
+    assert_eq!(ar.cmd(&["GET", "kv3_bob:s1"]).await, "$v");
+    assert_eq!(items(&ar.cmd(&["HGETALL", "kv3_bob:h"]).await).len(), 4);
+    // A value policy (sets for everyone to read) reaches the set's members
+    // through its key row; writing it still needs kv3_own.
+    c.query_drop(format!(
+        "CREATE POLICY kv3_sets ON redis.db{D} FOR SELECT USING (type = 'set')"
+    ))
+    .await
+    .unwrap();
+    let mut a = Resp::open(&redis_addr(1), &alice, PW, D).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut members = a.cmd(&["SMEMBERS", "kv3_bob:set"]).await;
+    while members == "*[]" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        members = a.cmd(&["SMEMBERS", "kv3_bob:set"]).await;
+    }
+    assert_eq!(items(&members), set_of(&["m1", "m2"]), "value policy");
+    let r = a.cmd(&["SADD", "kv3_bob:set", "m3"]).await;
+    assert!(refused(&r, "39363"), "SADD: {r}");
+    // The guarded keys are untouched.
+    assert_eq!(
+        ar.cmd(&["SMEMBERS", "kv3_bob:set"])
+            .await
+            .matches('$')
+            .count(),
+        2
+    );
+    assert_eq!(
+        ar.cmd(&["LRANGE", "kv3_bob:l", "0", "-1"]).await,
+        "*[$x, $y]"
+    );
+    assert_eq!(ar.cmd(&["ZRANGE", "kv3_bob:z", "0", "-1"]).await, "*[$m1]");
+    assert_eq!(
+        ar.cmd(&[
+            "EXISTS",
+            "kv3_bob:new",
+            "kv3_bob:m",
+            "kv3_alice:stolen",
+            "kv3_alice:copy",
+            "kv3_bob:t",
+            "kv3_bob:p"
+        ])
+        .await,
+        ":0"
+    );
+    assert_eq!(
+        ar4.cmd(&["EXISTS", "kv3_alice:c", "kv3_bob:d4"]).await,
+        ":1"
+    );
+    // Security off: alice sees every key again.
+    c.query_drop(format!(
+        "ALTER TABLE redis.db{D} DISABLE ROW LEVEL SECURITY"
+    ))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut g = a.cmd(&["GET", "kv3_bob:s1"]).await;
+    while g == "$nil" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        g = a.cmd(&["GET", "kv3_bob:s1"]).await;
+    }
+    assert_eq!(g, "$v", "security off");
+    for p in ["kv3_own", "kv3_sets"] {
+        let _ = c
+            .query_drop(format!("DROP POLICY IF EXISTS {p} ON redis.db{D}"))
+            .await;
+    }
+    for a in [&mut ar, &mut ar4] {
+        assert_eq!(a.cmd(&["FLUSHDB"]).await, "+OK");
+    }
+    for who in ["kv3_alice", "kv3_bob", "kv3_ro"] {
+        let _ = c
+            .query_drop(format!("DROP USER IF EXISTS '{who}'@'%'"))
+            .await;
+    }
+}
+
+/// Every key of Redis database `db` with its type, value and whether it
+/// has an expiry, one line each, sorted.
+async fn redis_dump_lines(a: &mut Resp) -> Vec<String> {
+    let keys = scan_keys(&a.cmd(&["SCAN", "0", "COUNT", "100000"]).await);
+    let mut out = Vec::new();
+    for k in keys {
+        let t = a.cmd(&["TYPE", &k]).await;
+        let v = match t.as_str() {
+            "+string" => a.cmd(&["GET", &k]).await,
+            "+hash" => format!("{:?}", items(&a.cmd(&["HGETALL", &k]).await)),
+            "+list" => a.cmd(&["LRANGE", &k, "0", "-1"]).await,
+            "+set" => format!("{:?}", items(&a.cmd(&["SMEMBERS", &k]).await)),
+            "+zset" => a.cmd(&["ZRANGE", &k, "0", "-1", "WITHSCORES"]).await,
+            "+stream" => a.cmd(&["XRANGE", &k, "-", "+"]).await,
+            other => other.to_owned(),
+        };
+        let ttl = a.cmd(&["PTTL", &k]).await != ":-1";
+        out.push(format!("{k}\t{t}\t{v}\tttl={ttl}"));
+    }
+    out.sort();
+    out
+}
+
+/// The upgrade check's two halves (SE1192): with `SPRIG_REDIS_POPULATE`
+/// (the previous binary), keys of every type into Redis database 7; then
+/// the database written to `SPRIG_REDIS_DUMP`, to be compared with the
+/// dump the new binary writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_REDIS, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_REDIS_DUMP; tools/live/README.md"]
+async fn redis_dump() {
+    let mut a = Resp::open(&redis_addr(1), &user(), &password(), 7).await;
+    if std::env::var("SPRIG_REDIS_POPULATE").is_ok() {
+        assert_eq!(a.cmd(&["FLUSHDB"]).await, "+OK");
+        for i in 0..200 {
+            let who = if i % 2 == 0 { "up_alice" } else { "up_bob" };
+            let r = a
+                .pipe(&[
+                    &["SET", &format!("{who}:s{i}"), &format!("v{i}")],
+                    &[
+                        "HSET",
+                        &format!("{who}:h{i}"),
+                        "f",
+                        &i.to_string(),
+                        "g",
+                        "x",
+                    ],
+                    &["RPUSH", &format!("{who}:l{i}"), "a", "b", &i.to_string()],
+                    &["SADD", &format!("{who}:set{i}"), "m1", &format!("m{i}")],
+                    &[
+                        "ZADD",
+                        &format!("{who}:z{i}"),
+                        &i.to_string(),
+                        "m",
+                        "-inf",
+                        "n",
+                    ],
+                    &["SET", &format!("{who}:e{i}"), "x", "EX", "100000"],
+                ])
+                .await;
+            assert!(r.iter().all(|x| !x.starts_with('-')), "{r:?}");
+        }
+        let r = a.cmd(&["XADD", "up_alice:stream", "1-1", "f", "v"]).await;
+        assert!(!r.starts_with('-'), "{r}");
+    }
+    let lines = redis_dump_lines(&mut a).await;
+    assert!(lines.len() > 1000, "{} keys", lines.len());
+    std::fs::write(var("SPRIG_REDIS_DUMP"), lines.join("\n") + "\n").unwrap();
+    println!("dumped {} keys", lines.len());
+}
+
+/// After the upgrade: a policy attaches to the upgraded database 7 and
+/// binds at once; the owner's dump is unchanged by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_REDIS, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn redis_policy_attaches_after_upgrade() {
+    const PW: &str = "Kv3-up-pw-1";
+    let mut c = sql_conn().await;
+    c.query_drop("CREATE DATABASE IF NOT EXISTS redis")
+        .await
+        .unwrap();
+    let _ = c.query_drop("DROP USER IF EXISTS 'up_alice'@'%'").await;
+    c.query_drop(format!("CREATE USER 'up_alice'@'%' IDENTIFIED BY '{PW}'"))
+        .await
+        .unwrap();
+    c.query_drop("GRANT SELECT, INSERT, UPDATE, DELETE ON redis.* TO 'up_alice'@'%'")
+        .await
+        .unwrap();
+    let _ = c
+        .query_drop("DROP POLICY IF EXISTS up_own ON redis.db7")
+        .await;
+    let mut ar = Resp::open(&redis_addr(1), &user(), &password(), 7).await;
+    let before = redis_dump_lines(&mut ar).await;
+    for st in [
+        "CREATE POLICY up_own ON redis.db7 USING (k LIKE 'up_alice:%')",
+        "ALTER TABLE redis.db7 ENABLE ROW LEVEL SECURITY",
+    ] {
+        c.query_drop(st)
+            .await
+            .unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    let mut a = Resp::open(&redis_addr(1), &login_of("up_alice"), PW, 7).await;
+    assert_eq!(a.cmd(&["GET", "up_bob:s1"]).await, "$nil");
+    assert_eq!(a.cmd(&["GET", "up_alice:s0"]).await, "$v0");
+    let keys = scan_keys(&a.cmd(&["SCAN", "0", "COUNT", "100000"]).await);
+    assert!(
+        !keys.is_empty() && keys.iter().all(|k| k.starts_with("up_alice:")),
+        "{} keys",
+        keys.len()
+    );
+    let r = a.cmd(&["SET", "up_bob:s1", "x"]).await;
+    assert!(refused(&r, "39363"), "{r}");
+    let after = redis_dump_lines(&mut ar).await;
+    assert_eq!(before, after, "the owner's view is unchanged");
+    c.query_drop("DROP POLICY up_own ON redis.db7")
+        .await
+        .unwrap();
+    c.query_drop("ALTER TABLE redis.db7 DISABLE ROW LEVEL SECURITY")
+        .await
+        .unwrap();
+    let _ = c.query_drop("DROP USER IF EXISTS 'up_alice'@'%'").await;
+    println!(
+        "policy attached to the upgraded database; {} keys",
+        after.len()
+    );
 }

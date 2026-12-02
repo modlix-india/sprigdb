@@ -437,3 +437,19 @@ fn deep_definition_expressions_are_refused() {
         );
     }
 }
+
+/// `PIPES_AS_CONCAT`'s `||` in a definition, as the engine text spells it
+/// (`|/`, SE1176): `concat(...)`, as MariaDB prints it.
+#[test]
+fn pipes_as_concat_in_a_definition_is_concat() {
+    let s =
+        shown("CREATE TABLE pg (a VARCHAR(5), b VARCHAR(12) AS (a |/ 'x'), c INT AS (1 + 2 |/ 3))");
+    assert!(
+        s.contains("GENERATED ALWAYS AS (concat(`a`,'x')) VIRTUAL"),
+        "{s}"
+    );
+    assert!(
+        s.contains("GENERATED ALWAYS AS (1 + concat(2,3)) VIRTUAL"),
+        "{s}"
+    );
+}

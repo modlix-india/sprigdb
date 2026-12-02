@@ -289,6 +289,57 @@ mod tests {
 /// [`EngineTextError::Unterminated`] for a statement with an unterminated
 /// token, which no reading agrees on.
 pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, EngineTextError> {
+    engine_text_with(src, opts, EngineModes::default())
+}
+
+/// The `sql_mode` flags besides the lexer's that change how the engine
+/// reads a statement (SE1176).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineModes {
+    /// `PIPES_AS_CONCAT`: `||` is `CONCAT()`.
+    pub pipes_as_concat: bool,
+    /// `REAL_AS_FLOAT`: the type `REAL` is `FLOAT`.
+    pub real_as_float: bool,
+}
+
+impl EngineModes {
+    /// The flags `sql_mode` value `mode` sets (its member names: both ports
+    /// list a combination mode's members).
+    #[must_use]
+    pub fn of(mode: &str) -> Self {
+        let has = |f: &str| mode.split(',').any(|x| x.trim().eq_ignore_ascii_case(f));
+        Self {
+            pipes_as_concat: has("PIPES_AS_CONCAT"),
+            real_as_float: has("REAL_AS_FLOAT"),
+        }
+    }
+}
+
+/// [`engine_text`] under `modes`: with `PIPES_AS_CONCAT` each `||` is
+/// spelled `|/`, which the engine's dialect reads as `CONCAT()` at that
+/// mode's precedence (`sprig_plan::dialect`); without it `||` stays, the
+/// engine's `OR`. A `|` the client wrote right before a `/` gets a space
+/// after it either way, so no text reads as that spelling. With
+/// `REAL_AS_FLOAT` the reserved word `REAL` (a type, never a name unless
+/// quoted or after a `.`) is written `FLOAT`.
+///
+/// # Errors
+/// As [`engine_text`].
+pub fn engine_text_with(
+    src: &[u8],
+    opts: &super::LexOptions,
+    modes: EngineModes,
+) -> Result<Vec<u8>, EngineTextError> {
+    let pipes_as_concat = modes.pipes_as_concat;
+    // `REAL_AS_FLOAT` changes a definition's types; elsewhere (MySQL's
+    // `CAST(x AS REAL)`) it is refused.
+    let ddl = {
+        let tk = super::lex(src, opts).map_err(|_| EngineTextError::Unterminated)?;
+        tk.iter().find(|t| !t.kind.is_trivia()).is_some_and(|t| {
+            let w = t.bytes(src);
+            w.eq_ignore_ascii_case(b"CREATE") || w.eq_ignore_ascii_case(b"ALTER")
+        })
+    };
     let tokens = super::lex(src, opts).map_err(|_| EngineTextError::Unterminated)?;
     // An unterminated token anywhere is the servers' syntax error, before
     // any backslash a string ahead of it holds.
@@ -296,11 +347,24 @@ pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, Engi
         return Err(EngineTextError::Unterminated);
     }
     let mut out = Vec::with_capacity(src.len() + 8);
+    let mut prev: Option<&[u8]> = None;
     for t in &tokens {
         let b = t.bytes(src);
+        let after_dot = prev == Some(b".");
+        if !t.kind.is_trivia() {
+            prev = Some(b);
+        }
         match t.kind {
             TokenKind::InactiveExec | TokenKind::ExecOpen | TokenKind::ExecClose => {
                 out.extend(std::iter::repeat_n(b' ', b.len()));
+            }
+            TokenKind::Word
+                if modes.real_as_float && !after_dot && b.eq_ignore_ascii_case(b"REAL") =>
+            {
+                if !ddl {
+                    return Err(EngineTextError::RealOutsideDdl);
+                }
+                out.extend_from_slice(b"FLOAT");
             }
             TokenKind::String | TokenKind::NationalString
                 if opts.no_backslash_escapes && b.contains(&b'\\') =>
@@ -311,6 +375,10 @@ pub fn engine_text(src: &[u8], opts: &super::LexOptions) -> Result<Vec<u8>, Engi
                     }
                     out.push(c);
                 }
+            }
+            TokenKind::Op if b == b"||" && pipes_as_concat => out.extend_from_slice(b"|/"),
+            TokenKind::Op if b == b"|" && src.get(t.end as usize) == Some(&b'/') => {
+                out.extend_from_slice(b"| ");
             }
             TokenKind::QuotedIdent if b.first() == Some(&b'"') => {
                 // `"a""b"` is the identifier a"b: `` `a"b` ``.
@@ -395,6 +463,46 @@ pub fn respell(src: &[u8], from: &super::LexOptions, to: &super::LexOptions) -> 
 pub enum EngineTextError {
     /// An unterminated string, identifier or comment.
     Unterminated,
+    /// `REAL` outside a definition under `REAL_AS_FLOAT` (`CAST(x AS
+    /// REAL)`): the engine would name its column after the spelling it
+    /// reads, so it is refused (SE1176).
+    RealOutsideDdl,
+}
+
+/// A cut of an engine text (a select item's name) with `PIPES_AS_CONCAT`'s
+/// `|/` spelled back as the client wrote it, `||` ([`engine_text_with`]
+/// writes a `|` the client put right before a `/` with a space, so `|/`
+/// is only ever that spelling).
+#[must_use]
+pub fn client_pipes(cut: &str) -> String {
+    if !cut.contains("|/") {
+        return cut.to_owned();
+    }
+    let src = cut.as_bytes();
+    let Ok(tokens) = super::lex(src, &super::LexOptions::mysql84()) else {
+        return cut.to_owned();
+    };
+    let mut out = Vec::with_capacity(src.len());
+    let mut skip = false;
+    for (i, t) in tokens.iter().enumerate() {
+        let b = t.bytes(src);
+        if skip {
+            skip = false;
+            continue;
+        }
+        if t.kind == TokenKind::Op
+            && b == b"|"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| n.start == t.end && n.bytes(src) == b"/")
+        {
+            out.extend_from_slice(b"||");
+            skip = true;
+            continue;
+        }
+        out.extend_from_slice(b);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| cut.to_owned())
 }
 
 #[cfg(test)]
@@ -406,6 +514,52 @@ mod engine_text_tests {
     fn et(s: &str, o: LexOptions) -> String {
         let t = String::from_utf8(engine_text(s.as_bytes(), &o).expect("terminated")).unwrap();
         t.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn pipes_as_concat_is_spelled_for_the_engine() {
+        let o = LexOptions::mysql84();
+        let t = |s: &str, p: bool| {
+            let m = super::EngineModes {
+                pipes_as_concat: p,
+                real_as_float: false,
+            };
+            String::from_utf8(super::engine_text_with(s.as_bytes(), &o, m).unwrap()).unwrap()
+        };
+        assert_eq!(t("SELECT 'a'||'b', '||'", true), "SELECT 'a'|/'b', '||'");
+        assert_eq!(t("SELECT 'a'||'b', '||'", false), "SELECT 'a'||'b', '||'");
+        assert_eq!(t("SELECT 5|/2", false), "SELECT 5| /2");
+        assert_eq!(t("SELECT a /* || */ || b", true), "SELECT a /* || */ |/ b");
+        let m =
+            super::EngineModes::of("REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI");
+        assert!(m.pipes_as_concat && m.real_as_float);
+        assert_eq!(
+            super::EngineModes::of("STRICT_TRANS_TABLES"),
+            super::EngineModes::default()
+        );
+        let r = String::from_utf8(
+            super::engine_text_with(
+                b"CREATE TABLE t (a REAL, b real(10,2), `real` INT, c INT, d INT AS (t.real)) /* REAL */",
+                &o,
+                m,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            "CREATE TABLE t (a FLOAT, b FLOAT(10,2), `real` INT, c INT, d INT AS (t.real)) /* REAL */"
+        );
+        assert_eq!(
+            super::engine_text_with(b"SELECT CAST(1 AS REAL), t.real", &o, m),
+            Err(super::EngineTextError::RealOutsideDdl)
+        );
+        assert!(super::engine_text_with(b"SELECT t.real", &o, m).is_ok());
+        assert_eq!(
+            super::client_pipes("'a' |/ 'b' = '|/'"),
+            "'a' || 'b' = '|/'"
+        );
+        assert_eq!(super::client_pipes("5| /2"), "5| /2");
     }
 
     #[test]

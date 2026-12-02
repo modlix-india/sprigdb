@@ -100,6 +100,10 @@ mod show_server;
 mod temp;
 // Multi-table and subquery UPDATE and DELETE.
 mod write;
+// `EXPLAIN UPDATE`, `DELETE` and `INSERT`.
+mod explain_dml;
+// `SHOW CREATE` texts under `sql_mode`'s display flags.
+mod display_modes;
 
 mod collwrite;
 
@@ -935,6 +939,10 @@ impl PassSession {
                         .filter(|ms| *ms > 0)
                         .map(std::time::Duration::from_millis),
                 },
+                // The MySQL port's own view of `sql_mode` (the backend value
+                // has no `ONLY_FULL_GROUP_BY` or `TIME_TRUNCATE_FRACTIONAL`):
+                // the planner and the expression engine read MySQL's flags
+                // from it (SE1177).
                 general: crate::engine::general::Seed::from_vars(
                     persona == sprig_proto_mysql::Persona::MySql84,
                     &crate::engine::assign::Env::from_vars(
@@ -942,7 +950,12 @@ impl PassSession {
                         get("sql_mode"),
                         get("time_zone"),
                     ),
-                    get,
+                    |k: &str| match (k, &sv.client_sql_mode) {
+                        ("sql_mode", Some(m)) if persona == sprig_proto_mysql::Persona::MySql84 => {
+                            Some(m.as_str())
+                        }
+                        _ => get(k),
+                    },
                 ),
             }
         };
@@ -2452,13 +2465,18 @@ impl PassSession {
     /// must run exactly that, not every `/*! ... */` body sqlparser would
     /// run or strings its backslash rule would split otherwise: default-mode
     /// SQL (under `NO_BACKSLASH_ESCAPES` each `\` in a string spelled `\\`),
-    /// which every engine reader of it reads with [`Self::reading_lex`]. An
+    /// which every engine reader of it reads with [`Self::reading_lex`].
+    /// Under `PIPES_AS_CONCAT` its `||` is spelled for the engine's
+    /// `CONCAT()`, under `REAL_AS_FLOAT` its `REAL` is `FLOAT` (SE1176). An
     /// unterminated token is the servers' syntax error.
     pub(super) fn engine_reading(&self, sql: &[u8]) -> Result<Vec<u8>> {
-        use sprig_sql::lex::versioned::{EngineTextError, engine_text};
+        use sprig_sql::lex::versioned::{EngineTextError, engine_text_with};
         let (lex, _) = self.lex_opts();
-        engine_text(sql, &lex).map_err(|e| match e {
+        engine_text_with(sql, &lex, self.engine_modes()).map_err(|e| match e {
             EngineTextError::Unterminated => sqlprep::near(self.persona, sql, 0),
+            EngineTextError::RealOutsideDdl => crate::engine::not_on_engine(
+                "REAL outside a table definition under sql_mode REAL_AS_FLOAT (CAST(... AS REAL))",
+            ),
         })
     }
 
@@ -2651,6 +2669,12 @@ impl PassSession {
             return Ok(Some(step));
         }
         if let Some(step) = Box::pin(self.engine_do(cx, cat, current, sql, more, out)).await? {
+            return Ok(Some(step));
+        }
+        // `EXPLAIN` of a write (SE1183).
+        if let Some(step) =
+            Box::pin(self.engine_explain_dml(cx, cat, current, sql, more, format, out)).await?
+        {
             return Ok(Some(step));
         }
         if let Some(text) = self.engine_var_reads(cx, cat, sql) {

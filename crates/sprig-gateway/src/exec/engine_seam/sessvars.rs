@@ -41,6 +41,9 @@ enum Kind {
     Num,
     /// A string.
     Str,
+    /// A value that may be `NULL`: the text `NULL` reads as SQL's `NULL`
+    /// (`SHOW VARIABLES` shows the word, as MySQL does).
+    Nullable,
 }
 
 /// Server defaults of the variables clients read at connect and in their
@@ -105,6 +108,14 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
     ),
     ("concurrent_insert", Kind::Str, Some("AUTO"), Some("AUTO")),
     ("connect_timeout", Kind::Num, Some("10"), Some("10")),
+    // A fixed, conventional path: the tenant's data is in no directory it
+    // could reach, and the host's own layout isn't shown (SE1185).
+    (
+        "datadir",
+        Kind::Str,
+        Some("/var/lib/mysql/"),
+        Some("/var/lib/mysql/"),
+    ),
     ("cte_max_recursion_depth", Kind::Num, None, Some("1000")),
     ("default_password_lifetime", Kind::Num, Some("0"), Some("0")),
     (
@@ -120,6 +131,12 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
         Some("InnoDB"),
     ),
     ("default_week_format", Kind::Num, Some("0"), Some("0")),
+    (
+        "disconnect_on_expired_password",
+        Kind::Bool,
+        Some("OFF"),
+        Some("ON"),
+    ),
     ("div_precision_increment", Kind::Num, Some("4"), Some("4")),
     ("event_scheduler", Kind::Str, Some("OFF"), Some("ON")),
     (
@@ -129,13 +146,19 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
         Some("ON"),
     ),
     ("foreign_key_checks", Kind::Bool, Some("ON"), Some("ON")),
+    // No server query log a tenant could read (the gateway's own statement
+    // log is the operator's).
+    ("general_log", Kind::Bool, Some("OFF"), Some("OFF")),
     (
         "group_concat_max_len",
         Kind::Num,
         Some("1048576"),
         Some("1024"),
     ),
+    ("gtid_mode", Kind::Str, None, Some("OFF")),
     ("have_ssl", Kind::Str, Some("YES"), None),
+    // Not the gateway's host name (the operator's detail).
+    ("hostname", Kind::Str, Some("sprigdb"), Some("sprigdb")),
     ("init_connect", Kind::Str, Some(""), Some("")),
     ("innodb_autoinc_lock_mode", Kind::Num, Some("1"), Some("2")),
     (
@@ -175,6 +198,7 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
         Some("OFF"),
         Some("OFF"),
     ),
+    ("log_output", Kind::Str, Some("FILE"), Some("FILE")),
     (
         "long_query_time",
         Kind::Num,
@@ -228,6 +252,9 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
         Some("OFF"),
         Some("OFF"),
     ),
+    // `LOAD DATA INFILE` and `SELECT ... INTO OUTFILE` of server files
+    // aren't served: MySQL's NULL says so (MariaDB has no NULL form).
+    ("secure_file_priv", Kind::Nullable, None, Some("NULL")),
     ("session_track_gtids", Kind::Str, None, Some("OFF")),
     ("session_track_schema", Kind::Bool, Some("ON"), Some("ON")),
     (
@@ -257,6 +284,8 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
     // No local socket to switch to (drivers such as mysql_async read it at
     // connect and try the path when it names one).
     ("socket", Kind::Str, Some(""), Some("")),
+    // The gateway's TLS certificates are its operator's: no CA file to name.
+    ("ssl_ca", Kind::Str, Some(""), Some("")),
     (
         "sort_buffer_size",
         Kind::Num,
@@ -364,6 +393,32 @@ pub(super) fn default_sql_mode(on_mysql: bool) -> &'static str {
     default_of(persona, "sql_mode").map_or("", |(_, v)| v)
 }
 
+/// MySQL's `server_uuid` for tenant `tenant`: a UUID of the tenant's own,
+/// the same on every gateway and across restarts (the server's identity as
+/// the tenant sees it), never the host's: RFC 9562's version 8 layout over
+/// a hash of the tenant's number.
+fn server_uuid(tenant: u64) -> String {
+    use std::hash::Hasher;
+    let half = |seed: u64| {
+        let mut h = twox_hash::XxHash3_64::with_seed(seed);
+        h.write(b"sprigdb server_uuid");
+        h.write(&tenant.to_be_bytes());
+        h.finish()
+    };
+    let mut x = (u128::from(half(1)) << 64) | u128::from(half(2));
+    x = (x & !(0xF_u128 << 76)) | (0x8_u128 << 76);
+    x = (x & !(0x3_u128 << 62)) | (0x2_u128 << 62);
+    let h = format!("{x:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
 /// Whole-number variables both servers report as signed.
 const SIGNED_NUMS: &[&str] = &["innodb_autoinc_lock_mode"];
 
@@ -377,6 +432,7 @@ fn kind_of(name: &str) -> Kind {
 /// A value as the literal a `SELECT` of the variable reads as.
 fn literal(kind: Kind, v: &str, nbe: bool) -> String {
     match kind {
+        Kind::Nullable if v == "NULL" => "NULL".to_owned(),
         Kind::Bool if v.eq_ignore_ascii_case("ON") || v == "1" => "1".to_owned(),
         Kind::Bool if v.eq_ignore_ascii_case("OFF") || v == "0" => "0".to_owned(),
         Kind::Num if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
@@ -751,6 +807,8 @@ struct Snapshot {
     gateway_vars: std::collections::BTreeMap<String, String>,
     users: std::collections::BTreeMap<String, VarValue>,
     handshake: u16,
+    /// MySQL's `server_uuid`: the tenant's own (SE1185).
+    server_uuid: Option<String>,
 }
 
 impl Snapshot {
@@ -779,6 +837,9 @@ impl Snapshot {
     /// value), from the same sources as [`VarSource::sysvar`], which reads
     /// it as a literal; `None` for a variable the gateway doesn't know.
     fn text(&self, name: &str, global: bool) -> Option<String> {
+        if name == "server_uuid" {
+            return self.server_uuid.clone();
+        }
         if let Some(v) = self.persona_vars.value_at(name, global) {
             return Some(v.into_owned());
         }
@@ -825,6 +886,9 @@ impl Snapshot {
             .filter(|d| default_of(self.persona, d.0).is_some())
             .map(|d| d.0.to_owned())
             .collect();
+        if self.server_uuid.is_some() {
+            names.insert("server_uuid".to_owned());
+        }
         names.extend(
             self.persona_vars
                 .show_rows()
@@ -860,6 +924,12 @@ fn shown(kind: Kind, v: &str) -> String {
 impl VarSource for Snapshot {
     fn sysvar(&self, name: &str, global: bool) -> Option<String> {
         let kind = kind_of(name);
+        if name == "server_uuid" {
+            return self
+                .server_uuid
+                .as_deref()
+                .map(|v| literal(Kind::Str, v, self.nbe));
+        }
         if let Some(v) = self.persona_vars.value_at(name, global) {
             return Some(literal(kind, &v, self.nbe));
         }
@@ -1229,6 +1299,8 @@ impl PassSession {
             gateway_vars: v.gateway_vars.clone(),
             users: v.user_vars.clone(),
             handshake,
+            server_uuid: (persona == Persona::MySql84)
+                .then(|| server_uuid(self.tenant.as_deref().map_or(0, |t| t.tenant.0))),
         }
     }
 
@@ -1684,6 +1756,7 @@ mod rows_tests {
             gateway_vars: BTreeMap::new(),
             users: BTreeMap::new(),
             handshake: 45,
+            server_uuid: (persona == Persona::MySql84).then(|| server_uuid(7)),
         }
     }
 
@@ -1714,6 +1787,25 @@ mod rows_tests {
             );
             assert_eq!(get("sql_mode").1, "ANSI_QUOTES");
             assert!(get("version").1.starts_with("11.8.9"));
+            // What MySQL Connector/J reads (SE1185).
+            for n in ["datadir", "hostname", "ssl_ca", "general_log", "log_output"] {
+                assert!(rows.iter().any(|r| r.0 == n), "{persona:?} {n}");
+            }
+            if persona == Persona::MySql84 {
+                assert_eq!(get("secure_file_priv").1, "NULL");
+                assert_eq!(s.sysvar("secure_file_priv", false).unwrap(), "NULL");
+                assert_eq!(get("gtid_mode").1, "OFF");
+                assert_eq!(get("disconnect_on_expired_password").1, "ON");
+                let u = get("server_uuid").1;
+                assert_eq!(u.len(), 36);
+                assert_eq!(u, server_uuid(7));
+                assert_ne!(u, server_uuid(8));
+            } else {
+                assert!(
+                    rows.iter()
+                        .all(|r| r.0 != "server_uuid" && r.0 != "gtid_mode")
+                );
+            }
             assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "sorted by name");
         }
     }

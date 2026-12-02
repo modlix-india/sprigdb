@@ -277,6 +277,82 @@ pub fn rewrite(
     Some(Ok(out))
 }
 
+/// The MariaDB port of a tenant without MariaDB (SE1186): MariaDB runs
+/// with `performance_schema = OFF` (as the gateway reports), so each of its
+/// tables is there and empty. Each `performance_schema.<table>` becomes an
+/// empty derived table with its columns (MySQL 8.4's names and types, the
+/// catalog this module has; MariaDB's status and variable tables have the
+/// same two columns), a column qualified with the table its alias; a name
+/// the catalog doesn't have is 1146. `None` when nothing changes.
+#[must_use]
+pub fn rewrite_mariadb_empty(sql: &[u8], opts: &LexOptions) -> Option<Result<Vec<u8>, WireError>> {
+    let has = |w: &[u8]| sql.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w));
+    if !has(b"performance_schema") {
+        return None;
+    }
+    let tokens = lex::lex(sql, opts).ok()?;
+    let t: Vec<Token> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut j = 0;
+    while j < t.len() {
+        let ident = |k: usize| {
+            t.get(k)
+                .filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::QuotedIdent))
+                .map(|x| lex::ident_value(x.bytes(sql)).into_owned())
+        };
+        let punct = |k: usize, c: u8| {
+            t.get(k)
+                .is_some_and(|x| x.kind == TokenKind::Punct && sql[x.start as usize] == c)
+        };
+        let after_dot = j > 0 && punct(j - 1, b'.');
+        if !after_dot
+            && ident(j).and_then(|n| Schema::parse(&n)) == Some(Schema::Ps)
+            && punct(j + 1, b'.')
+            && let Some(obj) = ident(j + 2)
+            && !punct(j + 3, b'(')
+        {
+            let obj = String::from_utf8_lossy(&obj).into_owned();
+            if punct(j + 3, b'.') {
+                edits.push((
+                    t[j].start as usize,
+                    t[j + 2].end as usize,
+                    format!("`{}`", obj.replace('`', "``")),
+                ));
+                j += 3;
+                continue;
+            }
+            let lower = obj.to_ascii_lowercase();
+            let Some(cols) = catalog::OBJECTS
+                .iter()
+                .find(|(sc, n, _)| *sc == "performance_schema" && *n == lower)
+                .map(|(_, _, c)| *c)
+            else {
+                return Some(Err(no_such_table(Schema::Ps, &obj)));
+            };
+            let mut rep = format!("({})", empty(cols));
+            if !has_alias(sql, &t, j + 3) {
+                let _ = write!(rep, " AS `{}`", obj.replace('`', "``"));
+            }
+            edits.push((t[j].start as usize, t[j + 2].end as usize, rep));
+            j += 3;
+            continue;
+        }
+        j += 1;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(sql.len() + 256);
+    let mut at = 0;
+    for (start, end, rep) in edits {
+        out.extend_from_slice(&sql[at..start]);
+        out.extend_from_slice(rep.as_bytes());
+        at = end;
+    }
+    out.extend_from_slice(&sql[at..]);
+    Some(Ok(out))
+}
+
 /// `SHOW [FULL] TABLES [{FROM | IN} db] [LIKE 'p']` in `performance_schema`
 /// or `sys` (named, or current after `USE`): the catalog's
 /// names, as MySQL lists them (`sys`' objects are views but `sys_config`).

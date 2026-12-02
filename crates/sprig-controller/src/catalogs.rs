@@ -287,48 +287,33 @@ impl RegistryPools {
     }
 }
 
-/// A cluster's writer as the failover loop publishes it, read as the
+/// A cluster's writer as its writer lease publishes it, read as the
 /// gateway reads it (`sprig_gateway::backend::cluster`):
-/// `leases/writer/<cluster>`, else the `cluster-failover` record's writer.
+/// `leases/writer/<cluster>`. (The `cluster-failover` record went with the
+/// cluster failover loop in P3 slice 5c.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Published {
     /// The writer node and its `writer_epoch`.
     Node(sprig_common::ids::NodeId, u64),
-    /// A promotion is handing the writer over, or the lease is older than
-    /// the last failover: nobody may write yet.
+    /// A promotion is handing the writer over: nobody may write yet.
     InTransit(String),
     /// Nothing published (no failover yet, no agents).
     Nothing,
 }
 
-/// [`Published`] from the lease and the failover record.
+/// [`Published`] from the writer lease.
 #[must_use]
-pub fn published(
-    lease: Option<&sprig_cluster::failover::writer::WriterLease>,
-    recorded: Option<&crate::failover::cluster::ClusterFailoverRecord>,
-) -> Published {
+pub fn published(lease: Option<&sprig_cluster::failover::writer::WriterLease>) -> Published {
     use sprig_common::ids::NodeId;
-    let recorded_epoch = recorded.map_or(0, |r| r.writer_epoch);
-    match (lease, recorded) {
-        (Some(l), _) if l.claimed_by_controller() => {
+    match lease {
+        Some(l) if l.claimed_by_controller() => {
             Published::InTransit(format!("a failover is handing the writer to {}", l.node_id))
         }
-        (Some(l), _) if l.writer_epoch < recorded_epoch => Published::InTransit(format!(
-            "the writer lease (epoch {}) is older than the last failover (epoch {recorded_epoch})",
-            l.writer_epoch
-        )),
-        (Some(l), _) => NodeId::new(&l.node_id).map_or_else(
+        Some(l) => NodeId::new(&l.node_id).map_or_else(
             |_| Published::InTransit(format!("the lease names node {:?}", l.node_id)),
             |n| Published::Node(n, l.writer_epoch),
         ),
-        (None, Some(r)) => match &r.writer {
-            Some(w) => NodeId::new(w).map_or_else(
-                |_| Published::InTransit(format!("the failover record names {w:?}")),
-                |n| Published::Node(n, r.writer_epoch),
-            ),
-            None => Published::Nothing,
-        },
-        (None, None) => Published::Nothing,
+        None => Published::Nothing,
     }
 }
 
@@ -348,19 +333,7 @@ pub async fn read_published(dc: &dyn MetaStore, cluster: &ClusterId) -> Result<P
         Some(kv) => Some(Record::<WriterLease>::decode(&kv.value)?.body),
         None => None,
     };
-    let recorded = match dc
-        .get(
-            &crate::failover::cluster::record_key(dc.tier(), cluster)?,
-            Consistency::Serializable,
-        )
-        .await?
-    {
-        Some(kv) => {
-            Some(Record::<crate::failover::cluster::ClusterFailoverRecord>::decode(&kv.value)?.body)
-        }
-        None => None,
-    };
-    Ok(published(lease.as_ref(), recorded.as_ref()))
+    Ok(published(lease.as_ref()))
 }
 
 /// The node controllers write to on `rec`'s cluster: the published writer

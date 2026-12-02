@@ -11,7 +11,7 @@
 //! | `SET [SESSION] sql_mode = '...' \| DEFAULT` | 3306: MySQL 8.4's rules (the client's view, and the backend value); 3307: MariaDB's names, a combination mode with the members it sets, as MariaDB shows them (`ORACLE`, `MSSQL`, `MAXDB` refused: 39960; SE1171); a bad name: 1231; `DEFAULT`: the server's default, a new session's value |
 //! | `SET [SESSION] time_zone = 'SYSTEM' \| '+HH:MM'` (-12:00 to +14:00) | as the servers show it |
 //! | `SET sql_select_limit = DEFAULT` | as is |
-//! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout = n` | the gateway's own (backend connections keep theirs) |
+//! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout \| lock_wait_timeout = n \| DEFAULT` | the gateway's own (backend connections keep theirs); `lock_wait_timeout` is how long engine DDL waits for the tables' users (SE1180) |
 //! | `SET group_concat_max_len = n`, `max_execution_time = n` (3306), `max_statement_time = x` (3307) | as is |
 //! | `SET max_recursive_iterations = n \| DEFAULT` (3307; 3306's `cte_max_recursion_depth` arrives under this name) | as is (`WITH RECURSIVE`'s limit) |
 //! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
@@ -68,11 +68,14 @@ const SWITCHES: &[&str] = &[
 ];
 
 /// Gateway-owned timeouts a client may set (whole seconds).
+/// `lock_wait_timeout` is how long the engine's definition changes wait for
+/// the statements and transactions using their tables (SE1180).
 const GATEWAY_TIMEOUTS: &[&str] = &[
     "wait_timeout",
     "interactive_timeout",
     "net_read_timeout",
     "net_write_timeout",
+    "lock_wait_timeout",
 ];
 
 /// MariaDB 11.8's `sql_mode` names, in the order it shows them: the
@@ -202,9 +205,26 @@ const MARIADB_COMBOS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Combination modes whose meaning goes past their members, which the
-/// engine doesn't have (SE1171): what each would need.
+/// Modes the engine doesn't implement (SE1171, SE1177): what each would
+/// need. A combination mode that sets one is refused with it (`MYSQL323`
+/// and `MYSQL40` set `HIGH_NOT_PRECEDENCE`).
 const MARIADB_UNSUPPORTED: &[(&str, &str)] = &[
+    (
+        "HIGH_NOT_PRECEDENCE",
+        "sql_mode HIGH_NOT_PRECEDENCE (NOT binding as tightly as !)",
+    ),
+    (
+        "PAD_CHAR_TO_FULL_LENGTH",
+        "sql_mode PAD_CHAR_TO_FULL_LENGTH (CHAR values read with their trailing spaces)",
+    ),
+    (
+        "EMPTY_STRING_IS_NULL",
+        "sql_mode EMPTY_STRING_IS_NULL (the empty string literal read as NULL)",
+    ),
+    (
+        "SIMULTANEOUS_ASSIGNMENT",
+        "sql_mode SIMULTANEOUS_ASSIGNMENT (UPDATE assignments all reading the row before the update)",
+    ),
     (
         "ORACLE",
         "sql_mode ORACLE (MariaDB's Oracle dialect: PL/SQL blocks, Oracle data types and functions)",
@@ -617,6 +637,9 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
             .flatten()
     };
     if let Some(n) = GATEWAY_TIMEOUTS.iter().find(|g| **g == name) {
+        if word(value, sql).as_deref() == Some("default") {
+            return Some(Assign::GatewayDefault(n));
+        }
         let v = number().filter(|v| (1..=31_536_000).contains(v))?;
         return Some(Assign::Gateway {
             name: n,
@@ -1280,19 +1303,29 @@ impl PassSession {
                 }
                 Assign::SqlMode(text) => {
                     new_sql_mode = Some(if on_mysql {
-                        if let Some((view, backend)) = &pending
+                        let (view, backend) = if let Some((view, backend)) = &pending
                             && sprig_sql::compat::sqlmode::same_modes(backend, text)
                         {
-                            (Some(view.clone()), backend.clone())
+                            (view.clone(), backend.clone())
                         } else {
                             match sprig_sql::compat::sqlmode::parse_mysql(text) {
-                                Ok(m) => (Some(m.render()), m.backend()),
+                                Ok(m) => (m.render(), m.backend()),
                                 Err(bad) => {
                                     let e = bad_value("sql_mode", &bad.0);
                                     return self.fail(out, &e).await.map(Some);
                                 }
                             }
+                        };
+                        // What the engine doesn't implement (SE1177):
+                        // refused, never ignored.
+                        if let Some((_, why)) = MARIADB_UNSUPPORTED
+                            .iter()
+                            .find(|(c, _)| view.split(',').any(|x| x == *c))
+                        {
+                            let e = crate::engine::not_on_engine(why);
+                            return self.fail(out, &e).await.map(Some);
                         }
+                        (Some(view), backend)
                     } else {
                         match mariadb_mode(text) {
                             Ok(m) => (None, m),
@@ -1610,6 +1643,19 @@ mod tests {
             Some(vec![Assign::LockWait(Some(0))])
         );
         assert_eq!(p("SET innodb_lock_wait_timeout=1073741825"), None);
+        // The engine's DDL wait (SE1180): kept on the engine path.
+        assert_eq!(
+            p("SET SESSION lock_wait_timeout = 5"),
+            Some(vec![Assign::Gateway {
+                name: "lock_wait_timeout",
+                value: "5".into()
+            }])
+        );
+        assert_eq!(
+            p("SET lock_wait_timeout = DEFAULT"),
+            Some(vec![Assign::GatewayDefault("lock_wait_timeout")])
+        );
+        assert_eq!(p("SET lock_wait_timeout = 31536001"), None);
     }
 
     #[test]
@@ -1782,15 +1828,20 @@ mod tests {
                     .into()
             )
         );
-        assert_eq!(
-            mariadb_mode("MYSQL40,STRICT_ALL_TABLES"),
-            Ok("MYSQL40,STRICT_ALL_TABLES,HIGH_NOT_PRECEDENCE".into())
-        );
-        assert_eq!(
-            mariadb_mode("MYSQL323"),
-            Ok("MYSQL323,HIGH_NOT_PRECEDENCE".into())
-        );
-        for m in ["ORACLE", "ansi,oracle", "MSSQL", "MAXDB"] {
+        // Modes the engine doesn't implement, and the combinations that set
+        // one (SE1177): refused.
+        for m in [
+            "ORACLE",
+            "ansi,oracle",
+            "MSSQL",
+            "MAXDB",
+            "MYSQL40,STRICT_ALL_TABLES",
+            "MYSQL323",
+            "HIGH_NOT_PRECEDENCE",
+            "PAD_CHAR_TO_FULL_LENGTH",
+            "EMPTY_STRING_IS_NULL",
+            "SIMULTANEOUS_ASSIGNMENT",
+        ] {
             assert!(
                 matches!(mariadb_mode(m), Err(ModeError::Unsupported(_))),
                 "{m}"

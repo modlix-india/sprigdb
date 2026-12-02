@@ -28,6 +28,9 @@
 //! `*STORE` commands included. The checks and the command are separate
 //! steps: a concurrent change of a key between them (by a session the
 //! policy lets write it) is not re-checked.
+//!
+//! The Redis front end guards Redis databases (`redis.db<n>`) with the same
+//! checks, from the connection's session (`redis::rls`, SE1191).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -57,7 +60,7 @@ const SCAN_PAGES: usize = 20;
 
 /// The key a hidden key is passed to a command as: never present, since a
 /// client naming it is refused under a policy.
-pub(super) const HIDDEN: &[u8] = b"\x00sprig:rls:hidden\x00";
+pub(crate) const HIDDEN: &[u8] = b"\x00sprig:rls:hidden\x00";
 
 fn unsupported(what: &str) -> SprigError {
     sprig_sql::rls::unsupported(what)
@@ -73,13 +76,19 @@ fn refused(ns: &Namespace, why: &str) -> SprigError {
     )
 }
 
+/// Key `k` as a literal the planner reads as a point on `k` (SE1192: a bare
+/// `X'...'` isn't one, so `k IN (X'...')` read every key of the table).
+fn key_lit(k: &[u8]) -> String {
+    format!("_binary {}", lit(k))
+}
+
 fn sql_err(e: &sprig_kv::SqlError) -> SprigError {
     SprigError::standard(e.errno.unwrap_or(1105), *b"HY000", &e.message)
 }
 
 /// What a command does with keys, as the guard sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Shape {
+pub(crate) enum Shape {
     /// No key.
     Keyless,
     /// `KEYS`: the reply's keys filtered.
@@ -114,7 +123,7 @@ fn numkeys(args: &[Bytes], at: usize) -> Option<Vec<usize>> {
 
 /// What command `args` (name first) does with keys.
 #[must_use]
-pub(super) fn shape(args: &[Bytes]) -> Shape {
+pub(crate) fn shape(args: &[Bytes]) -> Shape {
     let Some(first) = args.first() else {
         return Shape::Keyless;
     };
@@ -130,7 +139,9 @@ pub(super) fn shape(args: &[Bytes]) -> Shape {
     };
     let movable = |at: Option<Vec<usize>>| at.map_or(Shape::Refused("a malformed command"), keys);
     match name.as_str() {
-        "ping" | "echo" | "time" | "select" | "command" | "lastsave" => Shape::Keyless,
+        "ping" | "echo" | "time" | "select" | "command" | "lastsave" | "wait" | "waitaof" => {
+            Shape::Keyless
+        }
         "keys" => Shape::ListKeys,
         "scan" => Shape::ScanKeys,
         "dbsize" => Shape::DbSize,
@@ -194,7 +205,7 @@ pub(super) fn shape(args: &[Bytes]) -> Shape {
 
 /// What the guard does with a command's reply.
 #[derive(Debug)]
-pub(super) enum After {
+pub(crate) enum After {
     /// Nothing.
     Nothing,
     /// `KEYS`: hidden keys left out.
@@ -206,13 +217,14 @@ pub(super) enum After {
 }
 
 /// The guard of one call (see the module docs).
-pub(super) struct Guard {
+pub(crate) struct Guard {
     sql: SqlSession,
     ns: Namespace,
     table: String,
 }
 
-type NsDb =
+/// A namespace's or Redis database's keys on the engine.
+pub(crate) type NsDb =
     Arc<sprig_redis_engine::EngineDb<sprig_redis_engine::Walled<sprig_redis_engine::EngineUnit>>>;
 
 impl Guard {
@@ -242,7 +254,7 @@ impl Guard {
         {
             return Ok(None);
         }
-        let mut sql = SqlSession::open(
+        let sql = SqlSession::open(
             &engine.sessions,
             &engine.executor,
             &caller.principal,
@@ -251,20 +263,45 @@ impl Guard {
             caller.peer,
             caller.tls.clone(),
         )?;
-        match sql
-            .row_policy_predicate(&ns.database, &ns.table, Q, &[Cmd::Select], None)
+        let mut g = Self::new(sql, ns);
+        Ok(g.binds().await?.then_some(g))
+    }
+
+    /// The guard of `ns` in the session `sql` (its user's own), whether or
+    /// not policies bind it ([`Guard::binds`]).
+    pub(crate) fn new(sql: SqlSession, ns: &Namespace) -> Self {
+        Self {
+            sql,
+            table: format!("{}.{}", ident(&ns.database), ident(&ns.table)),
+            ns: ns.clone(),
+        }
+    }
+
+    /// Guards `ns` from now on (the same session).
+    pub(crate) fn target(&mut self, ns: &Namespace) {
+        if self.ns.database != ns.database || self.ns.table != ns.table {
+            self.table = format!("{}.{}", ident(&ns.database), ident(&ns.table));
+            self.ns = ns.clone();
+        }
+    }
+
+    /// Whether row-level security policies on the key table bind the
+    /// session's user now (its `SELECT` policies; an owner or `BYPASS RLS`
+    /// user isn't bound unless the security is forced).
+    ///
+    /// # Errors
+    /// The policy's (39364); 39366 when the executor can't tell.
+    pub(crate) async fn binds(&mut self) -> Result<bool> {
+        match self
+            .sql
+            .row_policy_predicate(&self.ns.database, &self.ns.table, Q, &[Cmd::Select], None)
             .await
         {
             None => Err(unsupported(
                 "a key-value call whose row-level security this gateway can't tell",
             )),
             Some(Err(e)) => Err(e),
-            Some(Ok(None)) => Ok(None),
-            Some(Ok(Some(_))) => Ok(Some(Self {
-                sql,
-                table: format!("{}.{}", ident(&ns.database), ident(&ns.table)),
-                ns: ns.clone(),
-            })),
+            Some(Ok(p)) => Ok(p.is_some()),
         }
     }
 
@@ -299,7 +336,11 @@ impl Guard {
         uniq.sort_unstable();
         uniq.dedup();
         for chunk in uniq.chunks(CHUNK) {
-            let list = chunk.iter().map(|k| lit(k)).collect::<Vec<_>>().join(", ");
+            let list = chunk
+                .iter()
+                .map(|k| key_lit(k))
+                .collect::<Vec<_>>()
+                .join(", ");
             let extra = cond.map(|c| format!(" AND ({c})")).unwrap_or_default();
             let text = format!(
                 "SELECT {Q}.`k` FROM {} AS {Q} WHERE {Q}.`k` IN ({list}){extra}",
@@ -318,7 +359,7 @@ impl Guard {
     ///
     /// # Errors
     /// The statement's.
-    pub(super) async fn visible(&mut self, keys: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
+    pub(crate) async fn visible(&mut self, keys: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
         self.select(keys, None).await
     }
 
@@ -327,7 +368,7 @@ impl Guard {
     ///
     /// # Errors
     /// The statement's; the policy's.
-    pub(super) async fn deletable(&mut self, keys: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
+    pub(crate) async fn deletable(&mut self, keys: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
         let p = self.predicate(&[Cmd::Delete], None).await?;
         self.select(keys, Some(&p)).await
     }
@@ -371,18 +412,34 @@ impl Guard {
     ///
     /// # Errors
     /// 39363; the statements'; the engine's.
-    pub(super) async fn check_write(
+    pub(crate) async fn check_write(
         &mut self,
         db: &NsDb,
         keys: &[Vec<u8>],
         value: Option<&[u8]>,
     ) -> Result<()> {
-        let mut uniq: Vec<Vec<u8>> = keys.to_vec();
-        uniq.sort_unstable();
-        uniq.dedup();
-        if uniq.iter().any(|k| k.as_slice() == HIDDEN) {
+        self.check_write_in(db, keys, value, &HashSet::new()).await
+    }
+
+    /// [`Guard::check_write`], with `written`: keys an earlier command of
+    /// the same transaction passed this check for (checked already).
+    async fn check_write_in(
+        &mut self,
+        db: &NsDb,
+        keys: &[Vec<u8>],
+        value: Option<&[u8]>,
+        written: &HashSet<Vec<u8>>,
+    ) -> Result<()> {
+        if keys.iter().any(|k| k.as_slice() == HIDDEN) {
             return Err(refused(&self.ns, "a reserved key"));
         }
+        let mut uniq: Vec<Vec<u8>> = keys
+            .iter()
+            .filter(|k| !written.contains(*k))
+            .cloned()
+            .collect();
+        uniq.sort_unstable();
+        uniq.dedup();
         let mut exists = Vec::new();
         let mut new = Vec::new();
         for k in uniq {
@@ -427,7 +484,23 @@ impl Guard {
     pub(super) async fn exec(
         &mut self,
         db: &NsDb,
+        args: Vec<Bytes>,
+    ) -> Result<(Vec<Bytes>, After)> {
+        self.exec_in(db, args, &mut HashSet::new()).await
+    }
+
+    /// [`Guard::exec`] of one command of a transaction (Redis's `EXEC`):
+    /// `written` holds the keys earlier commands of it passed the write
+    /// check for. They count as visible, deletable and writable here, since
+    /// the transaction may have made them; a write adds its keys.
+    ///
+    /// # Errors
+    /// 39363, 39366; the statements'.
+    pub(crate) async fn exec_in(
+        &mut self,
+        db: &NsDb,
         mut args: Vec<Bytes>,
+        written: &mut HashSet<Vec<u8>>,
     ) -> Result<(Vec<Bytes>, After)> {
         if args.iter().skip(1).any(|a| a.as_ref() == HIDDEN) {
             return Err(refused(&self.ns, "a reserved key"));
@@ -455,14 +528,16 @@ impl Guard {
                     .map(|k| k.to_vec())
                     .collect();
                 if write && !delete {
-                    self.check_write(db, &keys, None).await?;
+                    self.check_write_in(db, &keys, None, written).await?;
+                    written.extend(keys);
                     return Ok((args, After::Nothing));
                 }
-                let ok = if delete {
+                let mut ok = if delete {
                     self.deletable(&keys).await?
                 } else {
                     self.visible(&keys).await?
                 };
+                ok.extend(keys.iter().filter(|k| written.contains(*k)).cloned());
                 for i in at {
                     if args.get(i).is_some_and(|k| !ok.contains(&k[..])) {
                         args[i] = Bytes::from_static(HIDDEN);
@@ -477,10 +552,20 @@ impl Guard {
     ///
     /// # Errors
     /// The statements'.
-    pub(super) async fn after(
+    pub(crate) async fn after(&mut self, after: After, frames: Vec<Frame>) -> Result<Vec<Frame>> {
+        self.after_in(after, frames, &HashSet::new()).await
+    }
+
+    /// [`Guard::after`] in a transaction: keys of `written` (see
+    /// [`Guard::exec_in`]) count as visible.
+    ///
+    /// # Errors
+    /// The statements'.
+    pub(crate) async fn after_in(
         &mut self,
         after: After,
         mut frames: Vec<Frame>,
+        written: &HashSet<Vec<u8>>,
     ) -> Result<Vec<Frame>> {
         let list = match (&after, frames.first_mut()) {
             (After::Keys, Some(Frame::Array(v) | Frame::Set(v))) => Some(v),
@@ -508,7 +593,9 @@ impl Guard {
         let kept = taken
             .into_iter()
             .filter(|f| match f {
-                Frame::Bulk(b) | Frame::Simple(b) => vis.contains(&b[..]),
+                Frame::Bulk(b) | Frame::Simple(b) => {
+                    vis.contains(&b[..]) || written.contains(&b[..])
+                }
                 _ => false,
             })
             .collect();
@@ -531,7 +618,7 @@ impl Guard {
     ///
     /// # Errors
     /// The engine's; the statements'.
-    pub(super) async fn scan(
+    pub(crate) async fn scan(
         &mut self,
         db: &NsDb,
         prefix: &[u8],
@@ -553,6 +640,30 @@ impl Guard {
     }
 }
 
+impl Guard {
+    /// Whether a notification naming `key` (a keyspace notification) may
+    /// reach the session: the row `(k, NULL, NULL, NULL)` passes its
+    /// `SELECT` policies (so a deleted key's own notification reaches it
+    /// under a policy on `k`), or the key exists and is visible.
+    ///
+    /// # Errors
+    /// The statements'; the policy's.
+    pub(crate) async fn notify(&mut self, key: &[u8]) -> Result<bool> {
+        if key == HIDDEN {
+            return Ok(false);
+        }
+        let p = self.predicate(&[Cmd::Select], None).await?;
+        let text = format!(
+            "SELECT {Q}.`k` FROM (SELECT {} AS `k`, CAST(NULL AS CHAR) AS `type`, CAST(NULL AS BINARY) AS `v`, CAST(NULL AS DATETIME(3)) AS `expires_at`) AS {Q} WHERE {p}",
+            lit(key)
+        );
+        if !self.rows(&text).await?.is_empty() {
+            return Ok(true);
+        }
+        Ok(!self.visible(&[key.to_vec()]).await?.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +677,12 @@ mod tests {
             Shape::Keys { at, write, delete } => (at, write, delete),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn keys_are_binary_literals() {
+        assert_eq!(key_lit(b"ab"), "_binary X'6162'");
+        assert_eq!(key_lit(b""), "_binary ''");
     }
 
     #[test]

@@ -362,6 +362,15 @@ pub enum TableClass {
     Denied,
 }
 
+/// [`classify_table`] for a session: an engine-only tenant's
+/// `GLOBAL_STATUS` is passed to the gateway's answer (SE1186).
+fn class_in(name: &str, ctx: &InfoSchemaCtx<'_>) -> TableClass {
+    if ctx.engine_only && name.eq_ignore_ascii_case("GLOBAL_STATUS") {
+        return TableClass::PassThrough;
+    }
+    classify_table(name)
+}
+
 /// Classifies an `information_schema` table name (ignoring case).
 #[must_use]
 pub fn classify_table(name: &str) -> TableClass {
@@ -407,6 +416,10 @@ pub struct InfoSchemaCtx<'a> {
     /// no expression over them (`HEX(DEFINER)`, `INSERT ... SELECT`) sees a
     /// backend account. Without it they are only scrubbed on output.
     pub stored_names: bool,
+    /// The tenant has no MariaDB (its tables are the engine's): the
+    /// gateway answers `GLOBAL_STATUS` from the tenant's own figures, so it
+    /// isn't denied (SE1186).
+    pub engine_only: bool,
 }
 
 impl std::fmt::Debug for InfoSchemaCtx<'_> {
@@ -731,7 +744,7 @@ pub fn rewrite_information_schema(
             ));
             continue;
         }
-        match classify_table(table) {
+        match class_in(table, ctx) {
             TableClass::PassThrough => {}
             TableClass::Denied => return Err(denied(table, ctx)),
             TableClass::Sprig => {
@@ -809,7 +822,7 @@ fn find_refs(tk: &Toks<'_>, ctx: &InfoSchemaCtx<'_>) -> (Vec<TableRef>, Vec<(usi
             if tk.punct(j + 3, b'.') && (tk.ident(j + 4) || tk.op(j + 4, "*")) {
                 cols.push((j, table));
             } else {
-                let class = classify_table(&table);
+                let class = class_in(&table, ctx);
                 refs.push(TableRef {
                     first: j,
                     last: j + 2,
@@ -828,7 +841,7 @@ fn find_refs(tk: &Toks<'_>, ctx: &InfoSchemaCtx<'_>) -> (Vec<TableRef>, Vec<(usi
             && !tk.punct(j + 1, b'(')
         {
             let table = tk.value(j).to_ascii_uppercase();
-            let class = classify_table(&table);
+            let class = class_in(&table, ctx);
             // A name the registry doesn't know may be a CTE or derived
             // table; MariaDB resolves it.
             let known = class != TableClass::Denied

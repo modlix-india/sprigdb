@@ -58,7 +58,6 @@ pub mod ca_admin;
 // An operator's errant_extract and node_rebuild.
 pub mod graph_admin;
 pub mod logic_admin;
-pub mod recovery;
 // sprigctl search.
 mod search_admin;
 pub mod types;

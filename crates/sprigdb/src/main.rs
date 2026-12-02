@@ -240,11 +240,15 @@ fn start_audit(
 fn build_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
     let mut b = tokio::runtime::Builder::new_multi_thread();
     b.enable_all();
-    // 8 MiB worker stacks (tokio's default is 2 MiB): sqlparser recurses
-    // per nesting level, and a debug build overflowed 2 MiB (aborting the
-    // process) on a 2.8 KB statement nested 14 deep, the MySQL persona's
-    // SRID 4326 distance. Only touched pages are committed.
-    b.thread_stack_size(8 << 20);
+    // 32 MiB worker stacks (tokio's default is 2 MiB): sqlparser recurses
+    // per nesting level (a debug build overflowed 2 MiB, aborting the
+    // process, on a 2.8 KB statement nested 14 deep), and the walkers after
+    // it once per operator of a chain. A release build answers chains of
+    // 8,000 operators in 32 MiB (2,000 in 8 MiB), several times what
+    // `sprig_sql::depth` lets through (SE1200). Only touched pages are
+    // committed.
+    // Debug frames are several times larger.
+    b.thread_stack_size(if cfg!(debug_assertions) { 128 } else { 32 } << 20);
     if worker_threads > 0 {
         b.worker_threads(worker_threads);
     }

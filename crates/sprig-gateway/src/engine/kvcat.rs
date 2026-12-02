@@ -23,6 +23,25 @@
 //!
 //! The key table's object is what grants and row-level security policies
 //! attach to; the element relations follow its policies (`tenant::rls`).
+//!
+//! Redis databases (SE1190) get the same five objects, in the SQL database
+//! that holds them (`redis.logical_database`), under the ids their SQL
+//! tables read under (`engine::redistable`):
+//!
+//! ```text
+//! Redis database n → db<n>, db<n>__hash, __list, __set, __zset, kind
+//!   kv_namespace, object ids 0x9000_0000 + 8n + 0..4 (n < 1024, so below
+//!   the namespaces' 0x9400_0000; tables' and views' ids count up from 1,
+//!   collections' are 0x4D00_0000 + n, queues' 0xA..., streams' 0xB...,
+//!   temporary tables' 0xC...)
+//! when   a GRANT or policy statement names one ([`ensure_named`]); the
+//!        Redis data itself needs no step (its keys never move)
+//! names  as above while the objects exist; a relation that held the name
+//!        first keeps it (no object for that name)
+//! drop   DROP DATABASE of their SQL database drops the objects and their
+//!        policies, never the Redis keys; the objects come back at the next
+//!        statement naming one
+//! ```
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -39,6 +58,13 @@ use crate::tenant::TenantServices;
 
 /// Where namespaces' SQL tables are numbered (`engine::redistable`).
 pub(crate) const NAMESPACE_TABLES: u64 = 0x9400_0000;
+
+/// Where Redis databases' SQL tables (and catalog objects) are numbered:
+/// database `n`'s relation `rel` is `REDIS_TABLES + 8n + rel`.
+pub(crate) const REDIS_TABLES: u64 = 0x9000_0000;
+
+/// The most Redis databases a tenant has (`redis.databases`' bound).
+pub(crate) const REDIS_DATABASES: u32 = 1024;
 
 /// A namespace's relations: (number, name suffix).
 pub(crate) const RELS: [(u64, &str); 5] = [
@@ -70,12 +96,39 @@ pub(crate) fn namespace_of(id: ObjectId) -> Option<(u32, u64)> {
     kvdir::is_namespace(object).then_some((object, rel))
 }
 
-/// The key table's object of a namespace's relation object `id`, when
-/// `id` is one of a namespace's.
+/// The catalog object id (and SQL table id) of relation `rel` of Redis
+/// database `n`.
+#[must_use]
+pub(crate) fn redis_id(n: u32, rel: u64) -> ObjectId {
+    ObjectId(REDIS_TABLES + (u64::from(n) << 3) + rel)
+}
+
+/// The Redis database and relation number of catalog object `id`; `None`
+/// when it isn't a Redis database's.
+#[must_use]
+pub(crate) fn redis_of(id: ObjectId) -> Option<(u32, u64)> {
+    let off = id.0.checked_sub(REDIS_TABLES)?;
+    let rel = off & 7;
+    let n = u32::try_from(off >> 3).ok()?;
+    (rel <= 4 && n < REDIS_DATABASES).then_some((n, rel))
+}
+
+/// The key table's object of a namespace's or Redis database's relation
+/// object `id`, when `id` is one of theirs.
 #[must_use]
 pub(crate) fn key_object(id: ObjectId) -> Option<ObjectId> {
+    if let Some((n, _)) = redis_of(id) {
+        return Some(redis_id(n, 0));
+    }
     let (object, _) = namespace_of(id)?;
     object_id(object, 0)
+}
+
+/// Whether `id` is a relation of a namespace or of a Redis database (its
+/// catalog object, when there is one, takes grants and policies).
+#[must_use]
+pub(crate) fn is_kv_relation(id: ObjectId) -> bool {
+    redis_of(id).is_some() || namespace_of(id).is_some()
 }
 
 fn live<'a>(cat: &'a TenantCatalog, db: DbId, key: &str) -> Option<&'a Arc<ObjectRow>> {
@@ -101,9 +154,32 @@ pub(crate) fn plan(
     object: u32,
     lctn: bool,
 ) -> Vec<ObjectRow> {
+    plan_ids(cat, db, name, lctn, |rel| object_id(object, rel))
+}
+
+/// The rows that give Redis database `n` its catalog objects in SQL
+/// database `db` (its home): those it lacks whose name no other relation
+/// holds.
+#[must_use]
+pub(crate) fn plan_redis(cat: &TenantCatalog, db: DbId, n: u32, lctn: bool) -> Vec<ObjectRow> {
+    if n >= REDIS_DATABASES {
+        return Vec::new();
+    }
+    plan_ids(cat, db, &format!("db{n}"), lctn, |rel| {
+        Some(redis_id(n, rel))
+    })
+}
+
+fn plan_ids(
+    cat: &TenantCatalog,
+    db: DbId,
+    name: &str,
+    lctn: bool,
+    id_of: impl Fn(u64) -> Option<ObjectId>,
+) -> Vec<ObjectRow> {
     let mut out = Vec::new();
     for (rel, suffix) in RELS {
-        let Some(id) = object_id(object, rel) else {
+        let Some(id) = id_of(rel) else {
             continue;
         };
         if cat
@@ -182,6 +258,37 @@ pub(crate) async fn ensure(
     name: &str,
     object: u32,
 ) -> Result<Option<u64>> {
+    ensure_rows(svc, tenant, db, name, |cat, lctn| {
+        plan(cat, db, name, object, lctn)
+    })
+    .await
+}
+
+/// Gives Redis database `n` its catalog objects in SQL database `db` (see
+/// the module docs); the catalog version that has them, when it changed
+/// anything.
+///
+/// # Errors
+/// The catalog's.
+pub(crate) async fn ensure_redis(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    db: DbId,
+    n: u32,
+) -> Result<Option<u64>> {
+    ensure_rows(svc, tenant, db, &format!("db{n}"), |cat, lctn| {
+        plan_redis(cat, db, n, lctn)
+    })
+    .await
+}
+
+async fn ensure_rows(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    db: DbId,
+    name: &str,
+    rows_of: impl Fn(&TenantCatalog, bool) -> Vec<ObjectRow>,
+) -> Result<Option<u64>> {
     let mut last = None;
     for _ in 0..3 {
         let cat = svc.cache.get(tenant, Freshness::Latest).await?;
@@ -192,7 +299,7 @@ pub(crate) async fn ensure(
         {
             return Ok(None);
         }
-        let rows = plan(&cat, db, name, object, lctn(svc, &cat));
+        let rows = rows_of(&cat, lctn(svc, &cat));
         if rows.is_empty() {
             return Ok(None);
         }
@@ -243,6 +350,16 @@ pub(crate) async fn ensure_named(
     };
     if live(cat, d.db_id, &object_key(ObjectKind::Table, name, lctn)).is_some() {
         return Ok(None);
+    }
+    // A Redis database's relation, in the Redis databases' SQL home
+    // (SE1190).
+    if let Some((n, _)) = crate::engine::redistable::redis_named(db, name, lctn) {
+        let svc = Arc::clone(ts.services());
+        let t = ts.tenant;
+        return Ok(match ensure_redis(&svc, t, d.db_id, n).await? {
+            Some(_) => Some(svc.cache.get(t, Freshness::Latest).await?),
+            None => None,
+        });
     }
     let Some(backend) = crate::redis::engine::node_backend() else {
         return Ok(None);
@@ -335,5 +452,29 @@ mod tests {
         assert_eq!(namespace_of(ObjectId(7)), None);
         assert_eq!(object_id(kvdir::DIR_OBJECT, 0), None);
         assert_eq!(object_id(5, 0), None);
+    }
+
+    #[test]
+    fn redis_ids_map_both_ways_and_stay_apart() {
+        let k = redis_id(3, 0);
+        assert_eq!(k, ObjectId(REDIS_TABLES + 24));
+        assert_eq!(redis_of(k), Some((3, 0)));
+        assert_eq!(redis_of(redis_id(3, 4)), Some((3, 4)));
+        assert_eq!(key_object(redis_id(3, 2)), Some(k));
+        assert_eq!(redis_of(ObjectId(REDIS_TABLES + 24 + 5)), None);
+        // The last Redis database's last relation sits below the first
+        // namespace's, and no namespace id reads as a Redis one.
+        let last = redis_id(REDIS_DATABASES - 1, 4);
+        assert!(last.0 < NAMESPACE_TABLES);
+        assert_eq!(redis_of(ObjectId(last.0 + 4)), None);
+        let first_ns = object_id(kvdir::NAMESPACE_BASE, 0).unwrap();
+        assert_eq!(redis_of(first_ns), None);
+        assert_eq!(namespace_of(k), None);
+        assert!(is_kv_relation(k) && is_kv_relation(first_ns));
+        assert!(!is_kv_relation(ObjectId(7)));
+        // Collections', queues', streams' and temporary tables' ranges.
+        for other in [0x4D00_0001_u64, 0xA000_0001, 0xB000_0001, 0xC000_0001] {
+            assert!(!is_kv_relation(ObjectId(other)), "{other:#x}");
+        }
     }
 }

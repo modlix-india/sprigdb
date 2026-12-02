@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-718 settings in 62 groups.
+711 settings in 62 groups.
 
 ## `advisor`
 
@@ -411,17 +411,12 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `failover.clock_drift_margin_ms` | int | `500` | global (operator only) | 0 to 60000 | live | Wait after lease expiry |
-| `failover.cluster_detect_seconds` | int | `5` | cluster, dc, global (operator only) | 1 to 3600 | live | Probe failures before a primary is lost |
-| `failover.cluster_detect_sources` | int | `2` | cluster, dc, global (operator only) | 1 to 3 | live | Sources that must agree a writer is down |
 | `failover.dc_lease_seconds` | int | `10` | dc, global (operator only) | 2 to 600 | live | DC lease TTL |
 | `failover.decision_timeout_seconds` | int | `120` | global (operator only) | 1 to 3600 | live | Then manual_only |
 | `failover.fence_lead_ms` | int | `3000` | dc, global (operator only) | 100 to 600000 | live | Fence this long before a lease could expire |
-| `failover.galera_quorum_wait_seconds` | int | `30` | cluster, dc, global (operator only) | 1 to 3600 | live | Quorum loss before bootstrap |
 | `failover.max_parallel_promotions` | int | `16` | global (operator only) | 1 to 1024 | live | Concurrent tenant promotions |
-| `failover.min_interval_minutes` | int | `30` | cluster, dc, global (operator only) | 0 to 10080 | live | Only hard failures fail over again within it |
 | `failover.min_sites` | int | `3` | global (operator only) | 2 to 64 | live | Sites needed for automatic DC failover |
 | `failover.mode` | text | `auto` | tenant, cluster, dc, global (operator only) | auto, approve, manual | live | auto, approve (held for approval; global scope only) or manual (the dry run) |
-| `failover.observe_settle_ms` | int | `2000` | cluster, dc, global (operator only) | 0 to 60000 | live | An observed writer change holds this long before it is published |
 | `failover.observer_probe_interval_ms` | int | `1000` | global (operator only) | 10 to 60000 | live | Gap between probes |
 | `failover.observer_probes` | int | `3` | global (operator only) | 1 to 20 | live | Probes per observer |
 | `failover.rpo_seconds` | int | `5` | tenant, dc, global (operator only) | 0 to 86400 | live | Most data loss accepted automatically |
@@ -429,7 +424,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `failover.standby_dcs` | int | `1` | tenant, dc, global (operator only) | 0 to 8 | live | Standby DCs per tenant; 0 disables DC failover |
 | `failover.standby_mode` | text | `on` | tenant, dc, global (operator only) | on, approve, recommend, off | live | Automatic standby creation and removal: on, approve, recommend or off |
 | `failover.watchdog_ms` | int | `1000` | dc, global (operator only) | 50 to 60000 | live | Stall that triggers a direct fence |
-| `failover.writer_lease_seconds` | int | `10` | cluster, dc, global (operator only) | 2 to 600 | live | Writer lease TTL |
 
 ## `gateway`
 
@@ -766,7 +760,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 |---|---|---|---|---|---|---|
 | `recovery.admission_connects_per_second` | int | `200` | dc, global (operator only) | 1 to 1000000 | live | New connections per gateway at the first step |
 | `recovery.max_rebuilds_per_cluster` | int | `1` | cluster, dc, global (operator only) | 1 to 64 | live | Concurrent rebuilds or reseeds |
-| `recovery.rebuild_max_mb_per_second` | int | `200` | cluster, dc, global (operator only) | 1 to 100000 | live | Rebuild stream rate cap |
 | `recovery.stability_minutes` | int | `60` | cluster, dc, global (operator only) | 0 to 10080 | live | Healthy time before a recovered cluster receives shards by rebalancing |
 | `recovery.step_minutes` | int | `5` | dc, global (operator only) | 0 to 1440 | live | Time per step |
 | `recovery.traffic_steps_pct` | text | `10,25,50,100` | dc, global (operator only) | - | live | Traffic share per step |
