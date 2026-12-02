@@ -158,6 +158,8 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | `EtcdDbFragmented` | ticket | An etcd database above 128 MiB is more than half free space for 2 hours (defrag isn't running) |
 | `EtcdDbGrowing` | ticket | Live etcd data grew more than 16 MiB in 6 hours (compaction off, or keys leak) |
 | `BackupMissed` | page | A cluster has no full backup younger than 26 hours |
+| `BackupArchiveStalled` | ticket | A node's backup archive hasn't been able to upload for 15 minutes. The units it leads keep their Raft log until the upload succeeds, for up to 1 GiB or one hour. `sprigctl unit list` shows `backup (archive stalled N s)` under HELD BY |
+| `BackupArchiveGap` | page | A stalled archive passed that limit and skipped part of a unit's log: moments in the gap can't be restored. A new backup is taken as soon as the backup location answers |
 | `SprigTracesDropped` | ticket | More than 1,000 spans dropped in 15 minutes |
 | `SprigThrashing` | ticket | The balancer reverted one of its own moves in the last 6 hours |
 | `SprigUnitUnderReplicated` | page | Units have run short of copies for 15 minutes |

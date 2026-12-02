@@ -99,6 +99,7 @@ Each node trims a unit's Raft log below what it applied, but no further than the
 |---|---|---|
 | `sprig_node_log_bytes` grows with writes and doesn't fall | One floor stays behind; `sprig_node_log_held_bytes` names its family (`holder`) | `sprigctl --endpoint <node> -o json unit list`: each unit's `log` shows its trim point, its bytes, every floor and the one holding it (`held_by`) |
 | `holder="backup"` on nodes that don't lead the unit | A copy keeps the log until the archive's head moves past it, and it reads the head from the backup location | Set `SPRIGDB_BACKUP_LOCATION` to storage every node reaches, with the same key file. Without it, a copy keeps at most 1 GiB, or one hour, of log for the archive, then lets it go |
+| `holder="backup"` on the unit's leader, and `unit list` shows `archive stalled N s` | The leader can't upload to the backup location; the gateway's log says why (`archive stalled`) | Make the location reachable and writable from that node, with the same key file as the others. Past 1 GiB of log, or one hour, the leader lets the log go: the archive gets a gap (alert `BackupArchiveGap`) and a new backup is taken once the location answers |
 | `holder="changes"` | The change log on that node stopped after a failed write | Look for `change log: a write failed` in the node's log and restart the node; past 1 GiB of log the change log lets it go, and readers before the gap get history lost |
 
 ## Timeouts and caps

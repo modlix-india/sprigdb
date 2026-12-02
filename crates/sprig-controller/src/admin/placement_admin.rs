@@ -66,11 +66,11 @@ impl AdminService {
         PinStore::new(self.stores.dc.clone())
     }
 
-    /// The balancer's decision log (its pools); a log of its own only for
-    /// a service without the balancer (tests), whose pools last one call.
+    /// The tenants' decision log; a log of its own only for a service
+    /// without one (tests).
     fn decision_log(&self) -> Arc<dyn DecisionLog> {
-        if let Some(p) = &self.placement {
-            return p.decisions();
+        if let Some(d) = &self.decisions {
+            return d.log();
         }
         Arc::new(CatalogDecisionLog::new(Arc::new(
             sprig_catalog::records::remote::RemoteRecords::new(Some(self.stores.dc.clone()), None),

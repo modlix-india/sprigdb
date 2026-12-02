@@ -577,7 +577,7 @@ fn main() -> ExitCode {
         | "advisor" | "shard" | "space" | "sink" | "graph" | "search" | "recommendations"
         | "inherit" | "login" | "logout" | "whoami" | "operator" | "token" | "ai" | "catalog"
         | "ca" => true,
-        "explain" => matches!(name.as_str(), "query" | "decision" | "placement"),
+        "explain" => matches!(name.as_str(), "query" | "decision"),
         "tenant" => !TENANT_LATER.contains(&name.as_str()),
         "logic" => logic::implemented(&name),
         _ => false,

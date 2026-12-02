@@ -121,7 +121,6 @@ fn routes(app: Arc<App>) -> Router {
         .route("/admin/v1/mover/jobs/{id}", get(get_move).post(move_method))
         .route("/admin/v1/jobs", get(list_jobs))
         .route("/admin/v1/jobs/{id}", get(get_job).post(job_method))
-        .route("/admin/v1/tenants/{name}/placement", get(explain_placement))
         .route("/admin/v1/tenants/{name}/search", get(list_search))
         .route(
             "/admin/v1/tenants/{name}/search/{index}",
@@ -1220,18 +1219,6 @@ async fn unpin_tenant_cluster(
     let r = async {
         authorize(&app, &headers)?;
         app.svc.unpin_tenant_cluster(&name).await
-    };
-    respond(r.await)
-}
-
-async fn explain_placement(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.explain_placement(&name).await
     };
     respond(r.await)
 }

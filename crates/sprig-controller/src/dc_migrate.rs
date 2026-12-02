@@ -23,9 +23,9 @@
 //!    by placement.least_busy_margin
 //! 7. hysteresis: the same target must qualify for migration.sustain_minutes
 //!    (a different target restarts the clock; not qualifying clears it)
-//! 8. guards: size <= migration.auto_size_limit_gb (else it waits for an
-//!    operator), fewer than migration.max_concurrent_per_dc moves at both
-//!    ends; a job standby of T in the target is dropped first (the
+//! 8. guards: fewer than migration.max_concurrent_per_dc moves at both
+//!    ends (the size guard, migration.auto_size_limit_gb, read the MariaDB
+//!    cluster balancer's scan and went with it in P3 slice 5b); a job standby of T in the target is dropped first (the
 //!    standby holds the tenant's lock there) and the move starts
 //!    on the next pass
 //! 9. auto: the move (the one-command move, cause traffic or relief);
@@ -44,8 +44,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sprig_balancer::settings::{
-    AUTO_SIZE_LIMIT_GB, LEAST_BUSY_WEIGHTS, LeastBusyWeights, MAX_COOLDOWN_DAYS,
-    RECOVERY_STABILITY_MINUTES,
+    LEAST_BUSY_WEIGHTS, LeastBusyWeights, MAX_COOLDOWN_DAYS, RECOVERY_STABILITY_MINUTES,
 };
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::{Result, SprigCode};
@@ -383,8 +382,6 @@ impl DecisionState {
 /// The loop (module docs).
 pub struct MigrationDecider {
     moves: Arc<DcMoves>,
-    /// Tenants' sizes (the balancer's fleet view).
-    balancer: Option<Arc<crate::balancer_loop::BalancerLoop>>,
     /// `migration.mode = approve` holds moves for approval.
     approvals: Option<Arc<crate::approvals::ControllerApprovals>>,
 }
@@ -408,15 +405,13 @@ fn now_ms() -> u64 {
 }
 
 impl MigrationDecider {
-    /// The loop over `moves`; `balancer` gives tenants' sizes.
+    /// The loop over `moves`. Tenants' sizes came from the MariaDB
+    /// cluster balancer's scan, removed in P3 slice 5b: the size guard
+    /// (`migration.auto_size_limit_gb`) no longer applies.
     #[must_use]
-    pub fn new(
-        moves: Arc<DcMoves>,
-        balancer: Option<Arc<crate::balancer_loop::BalancerLoop>>,
-    ) -> Self {
+    pub fn new(moves: Arc<DcMoves>) -> Self {
         Self {
             moves,
-            balancer,
             approvals: None,
         }
     }
@@ -621,27 +616,6 @@ impl MigrationDecider {
             return Ok(Outcome::RequeueAfter(period));
         }
         // 8. Guards.
-        let limit_gb = m.tenant_setting(tenant, &AUTO_SIZE_LIMIT_GB).await;
-        if let Some(b) = &self.balancer
-            && let Some(bytes) = b.tenant_storage_bytes(tenant).await
-        {
-            #[allow(clippy::cast_precision_loss)]
-            let limit = limit_gb as f64 * 1024.0 * 1024.0 * 1024.0;
-            if bytes > limit {
-                self.record(
-                    tenant,
-                    Some(&ev),
-                    "needs_approval",
-                    &format!(
-                        "{:.1} GB is over migration.auto_size_limit_gb ({limit_gb}); \
-                         sprigctl tenant move {name} --to {best}",
-                        bytes / 1024.0 / 1024.0 / 1024.0
-                    ),
-                );
-                metrics::gauge!("sprig_controller_migration_blocked", "reason" => "size").set(1.0);
-                return Ok(Outcome::RequeueAfter(period));
-            }
-        }
         let max = m.setting(&MAX_CONCURRENT_PER_DC);
         let (here, there) = m.moves_touching(&e.home_dc, &best).await?;
         if here >= max || there >= max {

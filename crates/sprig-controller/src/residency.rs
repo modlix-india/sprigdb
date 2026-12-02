@@ -30,7 +30,7 @@
 //! | Automatic DC failover (`failover::decision`) | standbys outside the set skipped |
 //! | Promotion, commit point (`failover::promote`) | target in the set, same transaction |
 //! | Manual failover, standbys (`failover::manual`) | target / standby DC in the set (39505) |
-//! | Placement (`balancer_loop`) | the set in each tenant's view: no cluster with a DC outside it |
+//! | Placement (the MariaDB cluster balancer, removed in P3 slice 5b) | the set in each tenant's view: no cluster with a DC outside it |
 //! | New tenants (`tenants`) | a child's home must be in its parent's set (39507) |
 //! | Logins (gateway) | outside the set: handed to an allowed DC, or 39302 |
 //!

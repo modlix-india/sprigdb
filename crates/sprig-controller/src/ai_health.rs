@@ -290,7 +290,6 @@ pub struct ControllerHealth {
     global: Arc<dyn MetaStore>,
     registry: ClusterRegistry,
     monitor: Arc<ClusterMonitor>,
-    balancer: Arc<crate::balancer_loop::BalancerLoop>,
     sizes: ShardSizes,
     live: Option<(LiveSettings, DcId)>,
     pools: RegistryPools,
@@ -317,8 +316,6 @@ pub struct HealthSources {
     pub registry: ClusterRegistry,
     /// Their probes.
     pub monitor: Arc<ClusterMonitor>,
-    /// The balancer (cluster fullness).
-    pub balancer: Arc<crate::balancer_loop::BalancerLoop>,
     /// Shard sizes from the sharding loop.
     pub sizes: ShardSizes,
     /// The live settings.
@@ -342,7 +339,6 @@ impl ControllerHealth {
             global: s.global,
             registry: s.registry,
             monitor: s.monitor,
-            balancer: s.balancer,
             sizes: s.sizes,
             live: s.live,
             pools: s.pools,
@@ -497,13 +493,6 @@ impl HealthEnv for ControllerHealth {
                     lag as f64 / 1000.0,
                 ));
             }
-        }
-        for (cluster, dimension, v) in self.balancer.fullness().await {
-            out.push(Sample::new(
-                "sprig_balancer_cluster_full_ratio",
-                &[("cluster", &cluster), ("dimension", &dimension)],
-                v,
-            ));
         }
         for (id, v) in Self::list_values(&*self.dc_store, "gateways/").await? {
             let n = v

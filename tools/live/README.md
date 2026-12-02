@@ -27,7 +27,14 @@ tools/live/stack.sh down                    # stop; `purge` also deletes target/
 checkers in `tools/checkers`. Ports are on 127.0.0.1 from a base of 45000
 (`SPRIG_LIVE_PORT`): gateway n's MySQL port is 45000 + 100n + 6, MariaDB +7,
 Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0; `stack.sh port
-<n> <listener>` prints one. The script's header lists every variable.
+<n> <listener>` prints one. The script's header lists every variable. Two
+of them matter for CI's heavy suites:
+
+- `SPRIG_LIVE_WORKER=1` makes `up` start a worker as well, so sinks and
+  scheduled jobs run.
+- `SPRIG_LIVE_GW1_LISTEN` gives some of gateway 1's listeners fixed ports
+  as `listener=port` pairs (`mongo=28017,redis=26379`), so a client
+  harness keeps the port it expects.
 
 ## Suites
 

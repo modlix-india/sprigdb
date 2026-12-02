@@ -122,7 +122,7 @@ The token is printed once. Save it in a file and pass it with `--token-file`.
 | `settings` (alias `config`) | See and change settings at every scope |
 | `index` | Automatic indexes, their events, and an operator's drop, pin, unpin and restore |
 | `recommendations` | The approvals inbox and its policies |
-| `explain` | A decision, a tenant's placement |
+| `explain` | A decision |
 | `shard` | Split and merge a table's shards on the storage engine, and list them; `move` moves a tenant between MariaDB clusters of the earlier layout |
 | `job` | Mover jobs of the earlier layout |
 | `gateway` | The DC's gateways, and draining one |
@@ -258,7 +258,6 @@ sprigctl index pin orders.sprig_auto_3f9a1c2b --tenant acme      # keep it whate
 sprigctl index unpin orders.sprig_auto_3f9a1c2b --tenant acme    # alias unfreeze
 sprigctl index restore orders.sprig_auto_3f9a1c2b --tenant acme  # build a dropped or failed index again, pinned
 sprigctl explain decision <id> --tenant acme
-sprigctl explain placement acme
 ```
 
 An index is named by `sprig_auto_<hex>`, `table.name` or `db.table.name`. States are `recommended`, `building`, `observing`, `active`, `dropped`, `rejected` and `failed`. Recommendations are approved in the approvals inbox (`sprigctl recommendations`, below). See [Working with automatic indexes](../performance/automatic-indexing.md).

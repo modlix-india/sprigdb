@@ -154,7 +154,6 @@ Fingerprints are also in Studio's workload views and the REST API; see [Workload
 |---|---|
 | `GET /v1/indexing/queries/{fingerprint}` | Why an index was or wasn't built for a query shape |
 | `sprigctl explain decision` | A recorded decision |
-| `sprigctl explain placement` | Why a tenant's data is where it is |
 
 See [sprigctl](../tools/sprigctl.md).
 

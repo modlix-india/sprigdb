@@ -104,7 +104,6 @@ Each trace shows the `gateway.request` span with the tenant id, protocol and res
 | `sprigctl index list`, `sprigctl index events` | Automatic indexes and their candidates, builds and drops |
 | `sprigctl recommendations list` | Recommendations waiting for approval |
 | `sprigctl explain decision <id>` | Why an automatic decision (a move, an index, a failover) was made |
-| `sprigctl explain placement acme` | Why a tenant lives where it does |
 | `sprigctl settings get <key>` | The effective value of a setting and the scope it comes from |
 
 Add `--output json` to any command to get machine-readable output. There is no single `status` command; start with `tenant show` and `node list`.

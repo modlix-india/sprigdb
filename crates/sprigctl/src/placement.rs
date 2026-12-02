@@ -1,24 +1,17 @@
-//! `sprigctl explain placement <tenant>` and `sprigctl explain decision
-//! <id> --tenant <tenant>`, over the Admin
-//! API's `GET /admin/v1/tenants/{name}/placement` and
-//! `GET /admin/v1/tenants/{name}/decisions/{id}`.
+//! `sprigctl explain decision <id> --tenant <tenant>`, over the Admin
+//! API's `GET /admin/v1/tenants/{name}/decisions/{id}`, and the cluster
+//! pins (`tenant pin|unpin`). (`explain placement` explained the MariaDB
+//! cluster balancer's plan; it went with it in P3 slice 5b.)
 
 use clap::{Arg, ArgMatches, Command};
 use sprig_balancer::decisions::DecisionRow;
-use sprig_balancer::explain::{PlacementExplanation, decision_text, placement_text};
+use sprig_balancer::explain::decision_text;
 use sprig_balancer::pins::TenantPin;
 use sprig_controller::admin::placement_admin::{PinRequest, UnpinResponse};
 
 use crate::client::AdminClient;
 use crate::settings::escape;
 use crate::{Failed, Output, print};
-
-/// `explain placement`.
-pub(crate) fn placement_cmd() -> Command {
-    Command::new("placement")
-        .about("Explain where a tenant's shards are and what the balancer plans")
-        .arg(Arg::new("tenant").required(true).help("The tenant"))
-}
 
 /// `explain decision`.
 pub(crate) fn decision_cmd() -> Command {
@@ -34,35 +27,21 @@ pub(crate) fn decision_cmd() -> Command {
         )
 }
 
-/// Runs `explain placement` or `explain decision`.
-pub(crate) async fn run(
-    c: &AdminClient,
-    cmd: &str,
-    sub: &ArgMatches,
-    out: Output,
-) -> Result<(), Failed> {
+/// Runs `explain decision`.
+pub(crate) async fn run(c: &AdminClient, sub: &ArgMatches, out: Output) -> Result<(), Failed> {
     let tenant = sub.get_one::<String>("tenant").cloned().unwrap_or_default();
-    if cmd == "placement" {
-        let r: PlacementExplanation = c
-            .get(&format!("/admin/v1/tenants/{}/placement", escape(&tenant)))
-            .await?;
-        print(out, &r, placement_text);
-    } else {
-        {
-            let id = sub.get_one::<String>("id").cloned().unwrap_or_default();
-            if id.parse::<u64>().is_err() {
-                return Err(Failed(format!("decision id {id:?} is not a number")));
-            }
-            let r: DecisionRow = c
-                .get(&format!(
-                    "/admin/v1/tenants/{}/decisions/{}",
-                    escape(&tenant),
-                    escape(&id)
-                ))
-                .await?;
-            print(out, &r, decision_text);
-        }
+    let id = sub.get_one::<String>("id").cloned().unwrap_or_default();
+    if id.parse::<u64>().is_err() {
+        return Err(Failed(format!("decision id {id:?} is not a number")));
     }
+    let r: DecisionRow = c
+        .get(&format!(
+            "/admin/v1/tenants/{}/decisions/{}",
+            escape(&tenant),
+            escape(&id)
+        ))
+        .await?;
+    print(out, &r, decision_text);
     Ok(())
 }
 
@@ -169,11 +148,10 @@ pub(crate) async fn run_pin(
 /// `sprigctl explain`: `decision` and `placement`.
 pub(crate) fn explain_group() -> Command {
     Command::new("explain")
-        .about("Explain a decision or a tenant's placement")
+        .about("Explain a decision")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(decision_cmd())
-        .subcommand(placement_cmd())
 }
 
 /// Runs `sprigctl explain <cmd>`.
@@ -183,7 +161,7 @@ pub(crate) async fn explain(
     out: Output,
 ) -> Result<(), Failed> {
     match group.subcommand() {
-        Some((cmd @ ("decision" | "placement"), sub)) => run(c, cmd, sub, out).await,
+        Some(("decision", sub)) => run(c, sub, out).await,
         _ => Err(Failed("not available in this version".into())),
     }
 }

@@ -23,7 +23,7 @@ Commands:
   settings         See and change settings at every scope [alias: config]
   recommendations  Recommendations held for approval, and their policies
   index            Automatic indexes and the decisions behind them
-  explain          Explain a decision or a tenant's placement
+  explain          Explain a decision
   shard            Shards
   job              Mover jobs
   gateway          Gateways of the DC
@@ -1906,14 +1906,13 @@ Options:
 ### `sprigctl explain`
 
 ```text
-Explain a decision or a tenant's placement
+Explain a decision
 
 Usage: sprigctl explain [OPTIONS] <COMMAND>
 
 Commands:
-  decision   Show one decision from a tenant's decision log
-  placement  Explain where a tenant's shards are and what the balancer plans
-  help       Print this message or the help of the given subcommand(s)
+  decision  Show one decision from a tenant's decision log
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -1941,29 +1940,6 @@ Arguments:
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --tenant <tenant>            The tenant [env: SPRIGCTL_TENANT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl explain placement`
-
-```text
-Explain where a tenant's shards are and what the balancer plans
-
-Usage: sprigctl explain placement [OPTIONS] <tenant>
-
-Arguments:
-  <tenant>  The tenant
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]

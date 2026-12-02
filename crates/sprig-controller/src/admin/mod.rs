@@ -111,7 +111,7 @@ pub struct AdminService {
     tenants: Option<Arc<dyn TenantAdmin>>,
     users: Option<Arc<dyn UserAdmin>>,
     settings: Option<Arc<dyn SettingsAdmin>>,
-    placement: Option<Arc<crate::balancer_loop::BalancerLoop>>,
+    decisions: Option<Arc<crate::decisions::Decisions>>,
     moves: Option<Arc<crate::migrate::DcMoves>>,
     failover: Option<Arc<crate::failover::role::FailoverRole>>,
     graphs: Option<Arc<crate::graph_views::GraphViews>>,
@@ -150,7 +150,7 @@ impl AdminService {
             tenants: None,
             users: None,
             settings: None,
-            placement: None,
+            decisions: None,
             moves: None,
             failover: None,
             residency: None,
@@ -212,51 +212,36 @@ impl AdminService {
         self
     }
 
-    /// The same service with the balancer's explain calls.
+    /// The same service with the tenants' decision logs.
     #[must_use]
-    pub fn with_placement(mut self, b: Arc<crate::balancer_loop::BalancerLoop>) -> Self {
-        self.placement = Some(b);
+    pub fn with_decisions(mut self, d: Arc<crate::decisions::Decisions>) -> Self {
+        self.decisions = Some(d);
         self
     }
 
-    fn placement(&self) -> Result<&Arc<crate::balancer_loop::BalancerLoop>> {
-        self.placement
+    fn decisions(&self) -> Result<&Arc<crate::decisions::Decisions>> {
+        self.decisions
             .as_ref()
-            .ok_or_else(|| invalid("this controller doesn't run the balancer"))
-    }
-
-    /// `Explain.ExplainPlacement`: the DC leader's view of a tenant.
-    ///
-    /// # Errors
-    /// As `BalancerLoop::explain_placement`.
-    pub async fn explain_placement(
-        &self,
-        tenant: &str,
-    ) -> Result<sprig_balancer::explain::PlacementExplanation> {
-        let mut e = self.placement()?.explain_placement(tenant).await?;
-        if e.pin.is_none() {
-            e.pin = self.pin_of(e.tenant).await;
-        }
-        Ok(e)
+            .ok_or_else(|| invalid("this controller doesn't keep the decision logs"))
     }
 
     /// `Explain.ExplainDecision`: one row of a tenant's decision log.
     ///
     /// # Errors
-    /// As `BalancerLoop::decision`.
+    /// As `Decisions::decision`.
     pub async fn explain_decision(
         &self,
         tenant: &str,
         id: u64,
     ) -> Result<sprig_balancer::decisions::DecisionRow> {
-        self.placement()?.decision(tenant, id).await
+        self.decisions()?.decision(tenant, id).await
     }
 
     /// A tenant's decisions about a subject (an id, or words), newest
     /// first, for the DBA assistant's `decision_log`.
     ///
     /// # Errors
-    /// As `BalancerLoop::search_decisions`.
+    /// As `Decisions::search_decisions`.
     pub async fn search_decisions(
         &self,
         tenant: &str,
@@ -264,7 +249,7 @@ impl AdminService {
         days: u64,
     ) -> Result<serde_json::Value> {
         let (rows, note) = self
-            .placement()?
+            .decisions()?
             .search_decisions(tenant, subject, days)
             .await?;
         Ok(serde_json::json!({"decisions": rows, "note": note.unwrap_or_default(), "days": days}))

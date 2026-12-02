@@ -72,13 +72,14 @@ pub mod approvals;
 pub mod autoindex_admin;
 // The BackupMissed alert's gauge, from the backup tools' records.
 pub mod backups;
-pub mod balancer_loop;
 pub mod catalog_reconciler;
 pub mod catalogs;
 pub mod contracts;
 pub mod dc;
 // Automatic moves between DCs.
 pub mod dc_migrate;
+// The decision logs and the DC's load record.
+pub mod decisions;
 pub mod dispatch;
 pub mod drain;
 pub mod failover;
@@ -229,7 +230,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         build: env!("CARGO_PKG_VERSION").to_owned(),
     };
     let registry = ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?;
-    let registry_for_balancer = registry.clone();
     let registry_for_scopes = registry.clone();
     let monitor = Arc::new(ClusterMonitor::new(
         registry.clone(),
@@ -334,16 +334,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         Some(settings.live.clone()),
         Arc::clone(&clock),
     );
-    // The balancer: plans and decisions; in `auto` mode its moves
-    // become mover jobs in the DC tier, which workers (`sprigdb
-    // worker`) claim and run. `recommend` and `dry_run` only record.
-    let move_exec: Arc<dyn sprig_balancer::MoveExecutor> = Arc::new(
-        sprig_balancer::mover::MoverExecutor::new(Arc::new(sprig_mover::MetaMover::new(
-            sprig_mover::JobStore::new(Arc::clone(&stores.dc), Arc::clone(&clock)),
-        ))),
-    );
     // Tenant, database and object scopes from the tenants' catalogs, for
-    // the loops below that decide per tenant (the balancer too).
+    // the loops below that decide per tenant.
     let tenant_scopes = tenant_scopes::TenantScopes::new(
         Arc::clone(&stores.global),
         Arc::clone(&stores.dc),
@@ -352,21 +344,15 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
                 .budget("tenant_settings", 4),
         ),
     )?;
-    let balancer = Arc::new(
-        balancer_loop::BalancerLoop::new(
+    // The tenants' decision logs (the MariaDB cluster balancer that kept
+    // them went in P3 slice 5b).
+    let decisions = Arc::new(
+        decisions::Decisions::new(
             dc.clone(),
-            ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
-            Arc::clone(&stores.dc),
-            Arc::new(
-                RegistryPools::new(registry_for_balancer, Some(Arc::clone(&monitor)))
-                    .budget("balancer", catalogs::POOL_MAX),
-            ),
             Arc::clone(&auth_records),
             Directory::new(Arc::clone(&stores.global)),
             Some(settings.live.clone()),
             Arc::clone(&clock),
-            Some(move_exec),
-            cfg.node.id().clone(),
         )
         .with_tenant_scopes(Arc::clone(&tenant_scopes)),
     );
@@ -459,7 +445,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         );
         a
     };
-    let _ = balancer.approvals.set(Arc::clone(&approvals));
     approvals::install(Arc::clone(&approvals));
     notifier.bind(Arc::clone(&approvals));
     let tenants = Arc::new(TenantService::new(
@@ -471,7 +456,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         // A member below FOR EACH TENANT messaging
         // definitions gets their catalog modules at creation.
         Arc::new(inherit_loop::WithMessagingModules::new(
-            balancer_loop::WithDecisions(users::AuthHooks),
+            decisions::WithDecisions(users::AuthHooks),
             Arc::clone(&auth_records),
         )),
         Arc::clone(&clock),
@@ -530,7 +515,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             global: Arc::clone(&stores.global),
             registry: ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
             monitor: Arc::clone(&monitor),
-            balancer: Arc::clone(&balancer),
             sizes: ai_health::ShardSizes::default(),
             live: Some((settings.live.clone(), dc.clone())),
             locator: Arc::new(locator.clone()),
@@ -565,11 +549,18 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         .with_loop(Loop::new(reconciler))
         .with_loop(Loop::new(workload_rollup))
         .with_loop(Loop::new(ai_purge))
-        .with_loop(Loop::new(Arc::clone(&balancer)))
+        // This DC's load for least-busy placement; the decisions' retention.
+        .with_loop(Loop::new(decisions::DcLoadLoop::new(
+            dc.clone(),
+            Arc::clone(&stores.dc),
+            Some(settings.live.clone()),
+            Arc::clone(&clock),
+            Arc::clone(&decisions),
+        )))
         .with_loop(Loop::new(migrate::MigrationLoop::new(Arc::clone(&moves))))
         // Tenants follow their traffic.
         .with_loop(Loop::new(
-            dc_migrate::MigrationDecider::new(Arc::clone(&moves), Some(Arc::clone(&balancer)))
+            dc_migrate::MigrationDecider::new(Arc::clone(&moves))
                 .with_approvals(Arc::clone(&approvals)),
         ))
         // Trigger jobs on streams and queues.
@@ -755,7 +746,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             .with_tenants(tenants)
             .with_users(users)
             .with_settings(Arc::clone(&settings_admin) as Arc<dyn settings_admin::SettingsAdmin>)
-            .with_placement(balancer)
+            .with_decisions(decisions)
             .with_moves(moves)
             .with_graphs(Arc::new(graph_views::GraphViews::new(Arc::clone(
                 &auth_records,
