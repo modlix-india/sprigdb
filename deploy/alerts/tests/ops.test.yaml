@@ -203,6 +203,37 @@ tests:
         alertname: BackupMissed
         exp_alerts: []
 
+  # Backup archives (SE1161): gw-1's archive fails for 20 minutes and then
+  # skips a gap; gw-2's failed for 5 minutes only.
+  - interval: 1m
+    input_series:
+      - series: 'sprig_backup_archive_stalled_units{instance="gw-1"}'
+        values: '1x30'
+      - series: 'sprig_backup_archive_stalled_units{instance="gw-2"}'
+        values: '1x5 0x25'
+      - series: 'sprig_backup_archive_floors_let_go_total{instance="gw-1",role="leader"}'
+        values: '0x20 1x10'
+      - series: 'sprig_backup_archive_floors_let_go_total{instance="gw-2",role="follower"}'
+        values: '0x20 3x10'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupArchiveStalled
+        exp_alerts:
+          - exp_labels: { severity: ticket, instance: gw-1 }
+            exp_annotations:
+              summary: A node's backup archive can't upload; the units it leads keep their Raft log until it can, up to a bound
+              runbook: "Check that the backup location (backup.location, or SPRIGDB_BACKUP_LOCATION) is reachable and writable from this node and that its key file matches the other nodes'; sprigctl unit list shows the units (HELD BY: backup (archive stalled N s)) and the gateway's log says why ('archive stalled'). Past 1 GiB of log or an hour the archive skips ahead with a gap (BackupArchiveGap)"
+      - eval_time: 25m
+        alertname: BackupArchiveGap
+        exp_alerts:
+          - exp_labels: { severity: page, instance: gw-1, role: leader }
+            exp_annotations:
+              summary: A stalled backup archive skipped part of a unit's log; moments in the gap can't be restored
+              runbook: "The archive went on after a gap because its location stayed unreachable past the bound (see BackupArchiveStalled). A new backup is taken as soon as the location answers; until then later moments can't be restored either. Fix the location, then check the gateway's log for 'backup taken after a gap in the archive' (sprigctl unit list no longer shows 'archive gap')"
+      - eval_time: 15m
+        alertname: BackupArchiveGap
+        exp_alerts: []
+
   # Sinks: one paused by failures, one by its owner's lost privilege
   # (39229) on another worker; a resumed one isn't reported.
   - interval: 1m
@@ -253,7 +284,7 @@ tests:
           - exp_labels: { severity: page }
             exp_annotations:
               summary: Units have run short of copies for 15 minutes
-              runbook: "sprigctl node list shows dead or removed nodes and how many units each held; each unit's leader replaces the lost copy on an active node in another failure domain (logs: unit.rereplicate). If none is usable, add a node or restore one (sprigctl node restore <id>); a unit that lost two of three copies needs sprigctl unit recover"
+              runbook: "sprigctl node list shows dead or removed nodes and how many units each held; each unit's leader replaces the lost copy on an active node in another failure domain (logs: unit.rereplicate). If none is usable, add a node or restore one (sprigctl node restore <id>); a unit that lost two of three copies has no majority and can't elect a leader: restart one of the lost nodes with its data directory intact (forced recovery from a single copy is not built yet)"
       - eval_time: 6m
         alertname: SprigUnitLeaderless
         exp_alerts:

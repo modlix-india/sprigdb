@@ -203,3 +203,124 @@ fn the_follower_bound_is_bytes_or_age() {
         std::time::Duration::from_secs(3600)
     ));
 }
+
+/// SE1161: a leader whose backup location is unreachable holds its log
+/// only up to its bound (here `leader_hold_age`, 300 ms: a one-node
+/// engine's log can't tell its bytes; the bytes rule is
+/// `the_leader_bound_is_bytes_or_age`'s and the live run's); past it the
+/// floor moves to the applied index, the archive reports a gap and the
+/// stall, and once the location answers the archive continues after the
+/// floor and a new backup is taken, which covers the gap.
+#[test]
+fn a_leaders_stalled_archive_holds_its_log_only_to_its_bound() {
+    let d = Dir::new("leader-bound");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let mut cfg = backup_cfg(&d);
+    cfg.archive = ArchiveConfig {
+        close_after: std::time::Duration::ZERO,
+        leader_hold_age: std::time::Duration::from_millis(300),
+        rebase_retry: std::time::Duration::ZERO,
+        ..ArchiveConfig::default()
+    };
+    cfg.leads = Some(Arc::new(|_| true));
+    let loc = std::path::PathBuf::from(&cfg.default_location);
+    let away = d.0.join("backups-away");
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    for i in 0..50u32 {
+        commit(&e, &[(key(T, i), Some(format!("a{i}")))]);
+    }
+    settle(&e, T);
+    svc.backup_now(T).unwrap();
+    let p = svc.archive_pass(true).unwrap();
+    assert!(p.segments >= 1 && p.failed.is_empty(), "{p:?}");
+    let floor0 = e.log_floor_of(UnitId(T), "backup").unwrap();
+
+    // The location goes away: a file stands where its directory was.
+    std::fs::rename(&loc, &away).unwrap();
+    std::fs::write(&loc, b"not a directory").unwrap();
+    for i in 50..60u32 {
+        commit(&e, &[(key(T, i), Some("x".repeat(200)))]);
+    }
+    settle(&e, T);
+    let p = svc.archive_pass(false).unwrap();
+    assert_eq!(p.failed.len(), 1, "{p:?}");
+    assert_eq!(p.leader_floors_let_go, 0, "under the bound: held: {p:?}");
+    assert_eq!(e.log_floor_of(UnitId(T), "backup"), Some(floor0));
+    let s = svc.archive_stalls();
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(
+        s[0].unit == T && s[0].passes == 1 && s[0].gap.is_none(),
+        "{s:?}"
+    );
+
+    // Past the bound (failing for longer than 300 ms): the floor moves to
+    // the applied index, with a gap and an alert.
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    for i in 60..200u32 {
+        commit(&e, &[(key(T, i), Some("y".repeat(200)))]);
+    }
+    settle(&e, T);
+    let p = svc.archive_pass(false).unwrap();
+    assert_eq!(p.leader_floors_let_go, 1, "{p:?}");
+    assert_eq!(p.gaps, vec![T], "{p:?}");
+    let applied = e.last_applied_of(UnitId(T));
+    let floor1 = e.log_floor_of(UnitId(T), "backup").unwrap();
+    assert!(
+        floor1 > floor0 && floor1 <= applied,
+        "floor {floor1}, applied {applied}"
+    );
+    assert_eq!(svc.archive_floors_let_go(), (1, 0));
+    let s = svc.archive_stalls();
+    assert_eq!(s[0].gap, Some((floor0 + 1, floor1)), "{s:?}");
+    assert!(s[0].passes >= 2, "{s:?}");
+    // The backup after the gap can't be taken yet; it stays due.
+    assert!(svc.daily(sprig_backup::now_ms()).is_empty());
+
+    // Held again only to the bound: more writes, still unreachable.
+    for i in 200..210u32 {
+        commit(&e, &[(key(T, i), Some("z".into()))]);
+    }
+    settle(&e, T);
+    svc.archive_pass(false).unwrap();
+    assert_eq!(e.log_floor_of(UnitId(T), "backup"), Some(floor1));
+
+    // The location answers again: the archive continues after the floor,
+    // the stall ends, and the backup after the gap is taken.
+    std::fs::remove_file(&loc).unwrap();
+    std::fs::rename(&away, &loc).unwrap();
+    let p = svc.archive_pass(false).unwrap();
+    assert!(p.failed.is_empty() && p.segments >= 1, "{p:?}");
+    let target = svc.target(T).unwrap();
+    let segs = segments(target.as_ref(), T, T).unwrap();
+    assert_eq!(
+        segs.last().map(|s| s.0),
+        Some(floor1 + 1),
+        "continues after its floor: {segs:?}"
+    );
+    let s = svc.archive_stalls();
+    assert!(
+        s.len() == 1 && s[0].passes == 0 && s[0].gap.is_some(),
+        "{s:?}"
+    );
+    assert_eq!(svc.daily(sprig_backup::now_ms()), vec![T]);
+    assert!(svc.archive_stalls().is_empty());
+    assert_eq!(svc.list(T).unwrap().len(), 2);
+}
+
+/// SE1161's bound: bytes past `leader_hold_bytes`, or a floor held past
+/// `leader_hold_age`.
+#[test]
+fn the_leader_bound_is_bytes_or_age() {
+    let cfg = ArchiveConfig::default();
+    let expired = sprig_backup::archive::leader_floor_expired;
+    let min = std::time::Duration::from_secs(60);
+    assert!(!expired(&cfg, Some(1 << 20), min));
+    assert!(!expired(&cfg, None, min));
+    assert!(expired(&cfg, Some((1 << 30) + 1), min));
+    assert!(expired(&cfg, None, std::time::Duration::from_secs(3601)));
+    assert!(!expired(
+        &cfg,
+        Some(1 << 30),
+        std::time::Duration::from_secs(3600)
+    ));
+}

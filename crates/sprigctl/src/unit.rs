@@ -183,10 +183,27 @@ fn row(u: &Value) -> [String; 10] {
             || "-".to_owned(),
             |b| format!("{}.{}", b >> 20, ((b & 0xF_FFFF) * 10) >> 20),
         ),
-        u["log"]["held_by"]
-            .as_str()
-            .map_or_else(|| "-".to_owned(), ToOwned::to_owned),
+        held_by(&u["log"]),
     ]
+}
+
+/// The floor holding a unit's log (SE1151), and whether the unit's archive
+/// is failing here or left a gap a new backup must cover (SE1161).
+fn held_by(log: &Value) -> String {
+    let mut h = log["held_by"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), ToOwned::to_owned);
+    let a = &log["archive"];
+    if a["passes"].as_u64().is_some_and(|p| p > 0) {
+        let _ = write!(
+            h,
+            " (archive stalled {} s)",
+            a["secs"].as_u64().unwrap_or(0)
+        );
+    } else if !a["gap"].is_null() && a.is_object() {
+        h.push_str(" (archive gap: backup due)");
+    }
+    h
 }
 
 /// The text `unit list` prints for the gateway's report.
@@ -304,7 +321,9 @@ mod tests {
             {"unit": 7, "voters": [2, 4, 5], "learners": [], "home": 2, "leader": 2,
              "leading": true, "term": 6, "committed": 12, "applied": 11,
              "log": {"trimmed_to": 5, "last": 12, "bytes": 3_145_728, "floors": {"backup": 5},
-                     "held_by": "backup", "held_bytes": 3_000_000}}]});
+                     "held_by": "backup", "held_bytes": 3_000_000,
+                     "archive": {"unit": 7, "secs": 95, "error": "unreachable", "passes": 19,
+                                 "gap": null}}}]});
         let t = render(&v, false);
         assert!(
             t.starts_with("node 2 (placed per tenant): 2 unit(s), leading 1\n"),
@@ -316,6 +335,7 @@ mod tests {
             t.contains("HELD BY") && t.contains("3.0") && t.contains("backup"),
             "{t}"
         );
+        assert!(t.contains("backup (archive stalled 95 s)"), "{t}");
         let only = render(&v, true);
         assert!(
             only.contains("1 unit(s)") && !only.contains("1,2,3"),

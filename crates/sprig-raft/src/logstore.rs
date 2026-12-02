@@ -1144,12 +1144,23 @@ impl LogStore for EngineLogStore {
     }
 
     fn maintain(&self) {
-        let _ = on_fresh_thread(|| {
+        let began = std::time::Instant::now();
+        let r = on_fresh_thread(|| {
             self.engine
                 .purge_expired_files()
-                .map(drop)
                 .map_err(|e| engine_err("purge", &e))
         });
+        // raft-engine names the groups whose entries in old files it would
+        // rather see trimmed (a floor holds them); past a few asks it
+        // rewrites them itself, which is the slow part (SE1160).
+        let took = began.elapsed();
+        if took >= std::time::Duration::from_secs(1) {
+            tracing::warn!(
+                took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                held_groups = ?r.as_ref().ok(),
+                "raft log: purging old log files took long (entries old files still hold are rewritten)"
+            );
+        }
         // With a holder (the stream log) registered, its own maintenance
         // removes blob files: it knows which ones its segments refer to.
         if let Some(b) = self.blobs.get()

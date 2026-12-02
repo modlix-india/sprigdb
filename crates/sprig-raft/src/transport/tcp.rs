@@ -51,6 +51,16 @@ pub const MAX_FRAME: usize = 1 << 30;
 const QUEUE: usize = 4096;
 /// Bytes gathered into one write.
 const WRITE_CHUNK: usize = 1 << 20;
+/// A frame that waited this long in its peer's queue before its write
+/// began is logged (at most every [`LATE_LOG_EVERY`] per peer): longer
+/// than a heartbeat interval or two, it is time a quorum check or a
+/// follower's election timer counts (SE1160).
+const LATE_FRAME: Duration = Duration::from_millis(300);
+/// How often a peer's late or dropped frames are logged at most.
+const LATE_LOG_EVERY: Duration = Duration::from_secs(5);
+
+/// A frame and when it was queued.
+type Queued = (std::time::Instant, Vec<u8>);
 
 /// Mutual TLS for the transport: the client side presents this node's
 /// certificate, the server side requires the peer's (the configs say how
@@ -280,7 +290,11 @@ pub struct TcpTransport {
     tls: Arc<RwLock<Option<TlsConfig>>>,
     policy: watch::Sender<Policy>,
     peers: Mutex<BTreeMap<NodeId, SocketAddr>>,
-    queues: Mutex<BTreeMap<NodeId, mpsc::Sender<Vec<u8>>>>,
+    queues: Mutex<BTreeMap<NodeId, mpsc::Sender<Queued>>>,
+    /// Frames dropped because their peer's queue was full, and when that
+    /// was last logged.
+    dropped: std::sync::atomic::AtomicU64,
+    dropped_logged: Mutex<Option<std::time::Instant>>,
     /// Peers cut off (a test's network partition): frames to them and
     /// from them are dropped.
     cut: Arc<RwLock<BTreeSet<NodeId>>>,
@@ -308,6 +322,8 @@ impl TcpTransport {
             policy: watch::Sender::new(Policy::default()),
             peers: Mutex::new(BTreeMap::new()),
             queues: Mutex::new(BTreeMap::new()),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            dropped_logged: Mutex::new(None),
             cut: Arc::new(RwLock::new(BTreeSet::new())),
             preface: std::sync::atomic::AtomicBool::new(false),
         })
@@ -484,7 +500,13 @@ impl TcpTransport {
         Ok(bound)
     }
 
-    fn queue(&self, to: NodeId) -> Option<mpsc::Sender<Vec<u8>>> {
+    /// Frames dropped so far because a peer's queue was full.
+    #[must_use]
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn queue(&self, to: NodeId) -> Option<mpsc::Sender<Queued>> {
         let preface = self.preface.load(std::sync::atomic::Ordering::Relaxed);
         let mut qs = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(q) = qs.get(&to)
@@ -520,8 +542,28 @@ impl Transport for TcpTransport {
         {
             return;
         }
-        if let Some(q) = self.queue(to) {
-            let _ = q.try_send(frame);
+        if let Some(q) = self.queue(to)
+            && let Err(mpsc::error::TrySendError::Full(_)) =
+                q.try_send((std::time::Instant::now(), frame))
+        {
+            let n = self
+                .dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            let mut last = self
+                .dropped_logged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
+                *last = Some(std::time::Instant::now());
+                tracing::warn!(
+                    node = self.me,
+                    peer = to,
+                    dropped = n,
+                    queued = QUEUE,
+                    "raft tcp: a peer's queue is full; frames to it are dropped"
+                );
+            }
         }
     }
 }
@@ -626,11 +668,21 @@ async fn read_frames<S: AsyncRead + Unpin>(
         // Snapshot chunks the node's receive thread hasn't written yet fill
         // its queue: this connection waits (the sender, paced or not, is held
         // back by TCP), not the node's driver (SE1136).
+        let held = std::time::Instant::now();
         while node.snapshot_chunks_backlogged() {
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
                 () = &mut gone => return,
             }
+        }
+        let held = held.elapsed();
+        if held >= LATE_FRAME {
+            tracing::warn!(
+                node = node.id(),
+                ?peer,
+                held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                "raft tcp: a connection's frames waited for snapshot chunks to be written"
+            );
         }
         node.deliver(buf);
     }
@@ -699,11 +751,12 @@ async fn write_frames(
     addr: SocketAddr,
     tls: Arc<RwLock<Option<TlsConfig>>>,
     mut policy: watch::Receiver<Policy>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Queued>,
     (me, to, preface): (NodeId, NodeId, bool),
 ) {
     let mut backoff = Duration::from_millis(50);
     let mut buf = Vec::with_capacity(64 << 10);
+    let mut late_logged: Option<std::time::Instant> = None;
     loop {
         let generation = policy.borrow_and_update().generation;
         let t = tls.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -743,19 +796,42 @@ async fn write_frames(
                 f = rx.recv() => f,
                 () = &mut renewed => break,
             };
-            let Some(f) = f else {
+            let Some((queued, f)) = f else {
                 return;
             };
+            let waited = queued.elapsed();
+            if waited >= LATE_FRAME && late_logged.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
+                late_logged = Some(std::time::Instant::now());
+                tracing::warn!(
+                    node = me,
+                    peer = to,
+                    waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    behind = rx.len(),
+                    "raft tcp: a frame waited long in its peer's queue (a slow write or a busy runtime)"
+                );
+            }
             buf.clear();
             push_frame(&mut buf, &f);
             while buf.len() < WRITE_CHUNK {
                 match rx.try_recv() {
-                    Ok(f) => push_frame(&mut buf, &f),
+                    Ok((_, f)) => push_frame(&mut buf, &f),
                     Err(_) => break,
                 }
             }
+            let began = std::time::Instant::now();
             if conn.write_all(&buf).await.is_err() {
                 break;
+            }
+            let took = began.elapsed();
+            if took >= LATE_FRAME && late_logged.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
+                late_logged = Some(std::time::Instant::now());
+                tracing::warn!(
+                    node = me,
+                    peer = to,
+                    took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                    bytes = buf.len(),
+                    "raft tcp: a write to a peer took long (the peer reads slowly)"
+                );
             }
         }
     }

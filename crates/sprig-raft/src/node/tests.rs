@@ -291,6 +291,47 @@ fn a_pipelined_log_writer_overlaps_syncs_and_keeps_acknowledged_writes() {
     }
 }
 
+/// SE1160: followers whose log syncs take longer than an election timeout
+/// (a busy disk they share, under a bulk load) answer their leader's
+/// heartbeats without waiting for them, so its quorum check holds and the
+/// leader keeps the group while writes go on. Before, every message of a
+/// follower's ready waited for its sync, and the leader stepped down.
+#[test]
+fn slow_follower_syncs_do_not_cost_the_leader_its_leadership() {
+    // Syncs on their own workers (the gateway's default), each taking the
+    // store's sync delay.
+    let c = Cluster::with_stores(&[1, 2, 3], threaded(), |s| s.set_sync_pipeline(1));
+    c.create(30, &[1, 2, 3]);
+    c.put(30, 0, 1);
+    let l = c.leader(30);
+    // Four election timeouts of the fast timings (10 ms ticks, 10 ticks).
+    for (id, m) in &c.members {
+        if *id != l {
+            m.store.set_sync_delay(|| Duration::from_millis(400));
+        }
+    }
+    let term = c.node(l).status(30).expect("status").term;
+    let began = Instant::now();
+    let mut i = 0;
+    while began.elapsed() < Duration::from_millis(2000) {
+        i += 1;
+        c.put(30, i % 3, i);
+        let st = c.node(l).status(30).expect("status");
+        assert!(
+            st.is_leader && st.term == term,
+            "the leader lost the group after {} ms ({i} writes): {st:?}",
+            began.elapsed().as_millis()
+        );
+    }
+    assert!(i >= 2, "{i} writes");
+    // The followers still sent nothing that needs a sync before it.
+    for (id, m) in &c.members {
+        m.store.set_sync_delay(|| Duration::ZERO);
+        assert!(m.node.stats().syncs > 0, "node {id}");
+    }
+    assert_eq!(c.converged(30).data()[&(i % 3)].last(), Some(&i));
+}
+
 #[test]
 fn a_log_writer_thread_installs_snapshots_on_a_lagging_follower() {
     let cfg = RaftConfig {

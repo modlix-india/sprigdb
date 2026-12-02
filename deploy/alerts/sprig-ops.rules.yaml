@@ -152,6 +152,19 @@ groups:
         annotations:
           summary: A cluster has no full backup younger than 26 hours
           runbook: "VM bundle: check the backup schedule (cron or timer running ./sprig-vm.sh backup) and the newest backup's logs under backups/; a backup records itself only when it completes. Kubernetes: find the SprigCluster whose status.clusterId is this cluster (kubectl get sprigclusters -o wide), then its PhysicalBackup <name>-backup and the newest backup Job's logs; the leading operator exports each cluster's newest successful backup Job"
+      - alert: BackupArchiveStalled
+        expr: max by (instance) (sprig_backup_archive_stalled_units) > 0
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: A node's backup archive can't upload; the units it leads keep their Raft log until it can, up to a bound
+          runbook: "Check that the backup location (backup.location, or SPRIGDB_BACKUP_LOCATION) is reachable and writable from this node and that its key file matches the other nodes'; sprigctl unit list shows the units (HELD BY: backup (archive stalled N s)) and the gateway's log says why ('archive stalled'). Past 1 GiB of log or an hour the archive skips ahead with a gap (BackupArchiveGap)"
+      - alert: BackupArchiveGap
+        expr: increase(sprig_backup_archive_floors_let_go_total{role="leader"}[1h]) > 0
+        labels: { severity: page }
+        annotations:
+          summary: A stalled backup archive skipped part of a unit's log; moments in the gap can't be restored
+          runbook: "The archive went on after a gap because its location stayed unreachable past the bound (see BackupArchiveStalled). A new backup is taken as soon as the location answers; until then later moments can't be restored either. Fix the location, then check the gateway's log for 'backup taken after a gap in the archive' (sprigctl unit list no longer shows 'archive gap')"
       - alert: SprigTracesDropped
         expr: sum by (instance) (increase(sprig_telemetry_spans_dropped_total[15m])) > 1000
         labels: { severity: ticket }

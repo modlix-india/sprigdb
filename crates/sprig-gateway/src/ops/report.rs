@@ -17,6 +17,8 @@
 //! | `sprig_node_stale_snapshots_refused_total` | unit snapshots this node refused because they were taken before its replica's removal from the unit (a replica added back; SE1104) |
 //! | `sprig_node_log_bytes` | payload bytes of the units' Raft logs held here, in memory or on disk (SE1151) |
 //! | `sprig_node_log_held_bytes` | of those, the bytes above an observer's floor and below the applied index, by the floor's family (`holder`: `backup`, `changes`, `streams`, `ai/ft`, `ai/vec`, ...): what that observer keeps that a checkpoint could otherwise trim (SE1151) |
+//! | `sprig_backup_archive_stalled_units` | units this node leads whose archive failed its last pass (the backup location unreachable or failing): their log is held until it uploads, up to a bound (SE1161) |
+//! | `sprig_backup_archive_floors_let_go_total` | archive floors moved to the applied index past their bound, leaving a gap in the archive until a new backup (`role`: `leader`, its archive stalled, SE1161; `follower`, no archive head read, SE1150) |
 //!
 //! The same loop applies `replication.snapshot_mb_per_second` to the node's
 //! Raft driver.
@@ -176,6 +178,8 @@ pub struct LogCounts {
     pub bytes: u64,
     /// Bytes kept by a floor below the applied index, per floor family.
     pub held: std::collections::BTreeMap<String, u64>,
+    /// Led units whose archive failed its last pass (SE1161).
+    pub archive_stalled: u64,
 }
 
 /// Counts what the node's units' logs hold now.
@@ -186,10 +190,14 @@ pub fn log_counts() -> LogCounts {
     };
     let node = raft.node();
     let eng = node_engine::engine().ok();
-    let mut c = LogCounts::default();
+    let stalls = crate::backup::archive_stalls();
+    let mut c = LogCounts {
+        archive_stalled: stalls.iter().filter(|s| s.passes > 0).count() as u64,
+        ..LogCounts::default()
+    };
     for g in node.groups() {
         let applied = node.applied(g);
-        let Some(l) = node_engine::unit_log(node, eng.as_ref(), g, applied) else {
+        let Some(l) = node_engine::unit_log(node, eng.as_ref(), g, applied, &stalls) else {
             continue;
         };
         c.bytes += l.bytes;
@@ -232,6 +240,12 @@ pub(super) fn start(stop: sprig_common::CancellationToken) {
                 metrics::gauge!("sprig_node_log_held_bytes", "holder" => h.clone()).set(*b as f64);
             }
             holders = l.held.into_keys().collect();
+            metrics::gauge!("sprig_backup_archive_stalled_units").set(l.archive_stalled as f64);
+            let (led, followed) = crate::backup::archive_floors_let_go();
+            metrics::counter!("sprig_backup_archive_floors_let_go_total", "role" => "leader")
+                .absolute(led);
+            metrics::counter!("sprig_backup_archive_floors_let_go_total", "role" => "follower")
+                .absolute(followed);
             let state = nodes::state_of(nodes::me()).unwrap_or_default();
             if state != last_state {
                 if !last_state.is_empty() {

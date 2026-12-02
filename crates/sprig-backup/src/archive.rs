@@ -34,6 +34,15 @@
 //! was given a snapshot) logs the gap, and the service takes a new backup
 //! at once so later moments can be restored again.
 //!
+//! **Bounds.** A follower's floor holds at most `follower_hold_bytes` of
+//! its log or `follower_hold_age` without moving (SE1150); the leader's
+//! floor the same with `leader_hold_bytes` / `leader_hold_age`, for an
+//! archive that stalled (its location unreachable, failing or too slow):
+//! past the bound the floor moves to the applied index, the archive has a
+//! gap, and the service takes a new backup as soon as the location answers
+//! (SE1161). [`Archiver::stalls`] says which led units' archives are
+//! failing and since when.
+//!
 //! Segment body: `magic "SPRBKL1\0" | unit u64 | (index u64 | ts u64 |
 //! len u32 | payload)*`; `ts` is the entry's commit timestamp
 //! ([`crate::payload::entry_ts`]).
@@ -82,6 +91,20 @@ pub struct ArchiveConfig {
     /// the leader's archive stalled); then it moves as past
     /// `follower_hold_bytes` (SE1150).
     pub follower_hold_age: Duration,
+    /// The most log bytes the leader's floor keeps above it while its
+    /// archive can't upload them (the location is unreachable, failing or
+    /// slower than the writes). Past it the floor moves to the applied
+    /// index: the archive has a gap, and a new backup is taken as soon as
+    /// the location answers again (SE1161).
+    pub leader_hold_bytes: u64,
+    /// The longest the leader's floor stays put while its archive fails
+    /// and the log grows; then it moves as past `leader_hold_bytes`
+    /// (SE1161).
+    pub leader_hold_age: Duration,
+    /// The first wait before a failed backup after an archive gap is tried
+    /// again (it doubles each time, up to ten times this): the location may
+    /// still be unreachable (SE1161).
+    pub rebase_retry: Duration,
 }
 
 impl Default for ArchiveConfig {
@@ -93,6 +116,9 @@ impl Default for ArchiveConfig {
             follow_every: Duration::from_secs(60),
             follower_hold_bytes: 1 << 30,
             follower_hold_age: Duration::from_secs(3600),
+            leader_hold_bytes: 1 << 30,
+            leader_hold_age: Duration::from_secs(3600),
+            rebase_retry: Duration::from_secs(30),
         }
     }
 }
@@ -103,6 +129,15 @@ impl Default for ArchiveConfig {
 #[must_use]
 pub fn follower_floor_expired(cfg: &ArchiveConfig, bytes: Option<u64>, held: Duration) -> bool {
     bytes.is_some_and(|b| b > cfg.follower_hold_bytes) || held > cfg.follower_hold_age
+}
+
+/// Whether a stalled leader's archive floor has held its log long enough:
+/// more than `leader_hold_bytes` above it (`bytes`, when the log can tell:
+/// a replicated unit's), or longer than `leader_hold_age` since it last
+/// moved or the archive began failing (SE1161).
+#[must_use]
+pub fn leader_floor_expired(cfg: &ArchiveConfig, bytes: Option<u64>, held: Duration) -> bool {
+    bytes.is_some_and(|b| b > cfg.leader_hold_bytes) || held > cfg.leader_hold_age
 }
 
 /// One archived entry.
@@ -187,6 +222,37 @@ pub struct PassReport {
     /// it had held more than `follower_hold_bytes` of log, or for longer
     /// than `follower_hold_age` (SE1150).
     pub floors_let_go: u64,
+    /// Led units whose floor this pass moved to the applied index: their
+    /// archive had failed while the floor held more than
+    /// `leader_hold_bytes` of log, or for longer than `leader_hold_age`
+    /// (SE1161).
+    pub leader_floors_let_go: u64,
+}
+
+/// A led unit whose archive is failing (SE1161), from [`Archiver::stalls`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Stall {
+    /// The unit.
+    pub unit: u64,
+    /// Seconds since its archive last succeeded (or since this node first
+    /// failed it).
+    pub secs: u64,
+    /// The last failure.
+    pub error: String,
+    /// Failed passes in a row.
+    pub passes: u64,
+    /// The archive's gap this node made by letting the floor go
+    /// (`first..=last`), until a new backup covers it.
+    pub gap: Option<(u64, u64)>,
+}
+
+/// Where a led unit's failing archive stands.
+#[derive(Debug, Clone)]
+struct Stalled {
+    since: Instant,
+    error: String,
+    passes: u64,
+    gap: Option<(u64, u64)>,
 }
 
 /// Archives tenant units' log entries.
@@ -207,6 +273,10 @@ pub struct Archiver {
     floor_moved: Mutex<HashMap<UnitId, (Instant, u64)>>,
     /// Tenants whose archive has a gap from this node: a new backup is due.
     rebase: Mutex<std::collections::HashSet<u64>>,
+    /// Led units whose archive is failing (SE1161).
+    stalled: Mutex<HashMap<UnitId, Stalled>>,
+    /// Floors let go so far: (led units, followed units).
+    let_go: Mutex<(u64, u64)>,
 }
 
 impl std::fmt::Debug for Archiver {
@@ -236,6 +306,99 @@ impl Archiver {
             checked: Mutex::new(HashMap::new()),
             floor_moved: Mutex::new(HashMap::new()),
             rebase: Mutex::new(std::collections::HashSet::new()),
+            stalled: Mutex::new(HashMap::new()),
+            let_go: Mutex::new((0, 0)),
+        }
+    }
+
+    /// The led units whose archive is failing now, by unit (SE1161).
+    #[must_use]
+    pub fn stalls(&self) -> Vec<Stall> {
+        let mut v: Vec<Stall> = lock(&self.stalled)
+            .iter()
+            .map(|(u, s)| Stall {
+                unit: u.0,
+                secs: s.since.elapsed().as_secs(),
+                error: s.error.clone(),
+                passes: s.passes,
+                gap: s.gap,
+            })
+            .collect();
+        v.sort_by_key(|s| s.unit);
+        v
+    }
+
+    /// Floors let go since this archiver started: (led units' (SE1161),
+    /// followed units' (SE1150)).
+    #[must_use]
+    pub fn floors_let_go(&self) -> (u64, u64) {
+        *lock(&self.let_go)
+    }
+
+    /// A tenant whose backup after a gap failed: it is due again (the
+    /// service retries it when the location answers).
+    pub fn rebase_again(&self, tenant: u64) {
+        lock(&self.rebase).insert(tenant);
+    }
+
+    /// A led unit's archive failed this pass with `error`.
+    fn note_stall(&self, u: UnitId, error: &str) {
+        let mut m = lock(&self.stalled);
+        let e = m.entry(u).or_insert_with(|| Stalled {
+            since: Instant::now(),
+            error: String::new(),
+            passes: 0,
+            gap: None,
+        });
+        error.clone_into(&mut e.error);
+        e.passes += 1;
+        if e.passes == 1 || e.passes.is_power_of_two() {
+            tracing::warn!(
+                unit = u.0,
+                passes = e.passes,
+                stalled_s = e.since.elapsed().as_secs(),
+                error,
+                "archive stalled: the unit's archive can't upload; its log is held until it can, up to a bound"
+            );
+        }
+    }
+
+    /// A led unit's archive succeeded: it isn't stalled (a gap it made
+    /// stays recorded until the backup after it).
+    fn clear_stall(&self, u: UnitId) {
+        let mut m = lock(&self.stalled);
+        if let Some(s) = m.get(&u) {
+            if s.gap.is_none() {
+                m.remove(&u);
+            } else if s.passes > 0 {
+                tracing::info!(
+                    unit = u.0,
+                    stalled_s = s.since.elapsed().as_secs(),
+                    "archive: the unit's archive uploads again (after a gap; a new backup is due)"
+                );
+                let gap = s.gap;
+                m.insert(
+                    u,
+                    Stalled {
+                        since: Instant::now(),
+                        error: String::new(),
+                        passes: 0,
+                        gap,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The backup after `tenant`'s archive gap was taken: the gap is
+    /// covered.
+    pub fn rebased(&self, tenant: u64) {
+        let u = Engine::unit_of_tenant(tenant);
+        let mut m = lock(&self.stalled);
+        if m.get(&u).is_some_and(|s| s.passes == 0) {
+            m.remove(&u);
+        } else if let Some(s) = m.get_mut(&u) {
+            s.gap = None;
         }
     }
 
@@ -350,14 +513,27 @@ impl Archiver {
                 {
                     tracing::debug!(unit = u.0, error = %e, "reading the archive's head failed; the log stays held");
                 }
+                // Not led here (any more): not this node's stall.
+                lock(&self.stalled).remove(&u);
                 match self.bound_follower(engine, u, applied) {
-                    Ok(true) => report.floors_let_go += 1,
+                    Ok(true) => {
+                        report.floors_let_go += 1;
+                        lock(&self.let_go).1 += 1;
+                    }
                     Ok(false) => {}
                     Err(e) => report.failed.push((u.0, e.to_string())),
                 }
                 continue;
             }
             let Some(target) = targets.get(&u) else {
+                // Led, its archive on, and its location failed to open or
+                // its settings to read: stalled (SE1161).
+                if !off.contains(&u)
+                    && let Some((_, e)) = report.failed.iter().find(|(t, _)| *t == u.0)
+                {
+                    let e = e.clone();
+                    self.leader_stalled(engine, u, applied, &e, &mut report);
+                }
                 continue;
             };
             let Some(mut floor) = engine.log_floor_of(u, FLOOR) else {
@@ -377,6 +553,7 @@ impl Archiver {
                     Ok(None) => continue,
                     Err(e) => {
                         report.failed.push((u.0, e.to_string()));
+                        self.leader_stalled(engine, u, applied, &e.to_string(), &mut report);
                         continue;
                     }
                 }
@@ -384,6 +561,14 @@ impl Archiver {
             now_led.insert(u);
             if floor >= applied {
                 lock(&self.waiting).remove(&u);
+                // Nothing to upload: a stalled archive (its floor let go,
+                // or the log idle) asks its location whether it answers.
+                if lock(&self.stalled).get(&u).is_some_and(|s| s.passes > 0) {
+                    match read_head(target.as_ref(), keys, u) {
+                        Ok(_) => self.clear_stall(u),
+                        Err(e) => self.note_stall(u, &e.to_string()),
+                    }
+                }
                 continue;
             }
             let due = force || {
@@ -391,6 +576,11 @@ impl Archiver {
                 let since = *w.entry(u).or_insert_with(Instant::now);
                 since.elapsed() >= self.cfg.close_after
                     || applied - floor >= self.cfg.segment_entries as u64
+                    // A bulk load's large entries: upload before the floor
+                    // holds a large part of the leader's bound (SE1161).
+                    || engine
+                        .log_bytes_above(u, floor)
+                        .is_some_and(|b| b >= self.cfg.leader_hold_bytes / 4)
             };
             if !due {
                 continue;
@@ -405,10 +595,12 @@ impl Archiver {
                         lock(&self.rebase).insert(u.0);
                     }
                     lock(&self.waiting).remove(&u);
+                    self.clear_stall(u);
                 }
                 Err(e) => {
                     tracing::warn!(unit = u.0, error = %e, "archiving a unit's log failed; retrying next pass");
                     report.failed.push((u.0, e.to_string()));
+                    self.leader_stalled(engine, u, applied, &e.to_string(), &mut report);
                 }
             }
         }
@@ -489,6 +681,74 @@ impl Archiver {
              If this node leads the unit later, its archive has a gap and a new backup is taken"
         );
         Ok(true)
+    }
+
+    /// A led unit's archive failed this pass (`error`): noted as stalled,
+    /// and the leader's bound (SE1161) applied: a floor that holds more
+    /// than `leader_hold_bytes` of the log, or stayed put longer than
+    /// `leader_hold_age` while the log grew, moves to `applied`. The
+    /// archive then has a gap after the floor it had; the tenant gets a new
+    /// backup as soon as the location answers (the service retries it).
+    fn leader_stalled(
+        &self,
+        engine: &Engine,
+        u: UnitId,
+        applied: u64,
+        error: &str,
+        report: &mut PassReport,
+    ) {
+        self.note_stall(u, error);
+        let Some(floor) = engine.log_floor_of(u, FLOOR) else {
+            return;
+        };
+        let now = Instant::now();
+        let since = {
+            let mut m = lock(&self.floor_moved);
+            let e = m.entry(u).or_insert((now, floor));
+            if e.1 != floor {
+                *e = (now, floor);
+            }
+            e.0
+        };
+        if floor >= applied {
+            return;
+        }
+        // Held since the floor last moved or the archive began failing,
+        // whichever is later: an idle unit's floor may not have moved for
+        // hours before its first failed pass.
+        let stalled_since = lock(&self.stalled).get(&u).map_or(now, |s| s.since);
+        let held = now.saturating_duration_since(since.max(stalled_since));
+        let bytes = engine.log_bytes_above(u, floor);
+        if !leader_floor_expired(&self.cfg, bytes, held) {
+            return;
+        }
+        if let Err(e) = engine.set_log_floors(FLOOR, &[(u, applied)]) {
+            report.failed.push((u.0, e.to_string()));
+            return;
+        }
+        lock(&self.floor_moved).insert(u, (now, applied));
+        lock(&self.waiting).remove(&u);
+        {
+            let mut m = lock(&self.stalled);
+            if let Some(s) = m.get_mut(&u) {
+                let first = s.gap.map_or(floor + 1, |(f, _)| f.min(floor + 1));
+                s.gap = Some((first, applied));
+            }
+        }
+        lock(&self.rebase).insert(u.0);
+        lock(&self.let_go).0 += 1;
+        report.leader_floors_let_go += 1;
+        report.gaps.push(u.0);
+        tracing::warn!(
+            unit = u.0,
+            floor,
+            to = applied,
+            log_bytes = bytes,
+            held_s = held.as_secs(),
+            error,
+            "archive stalled past its bound: the leader's floor moves to the applied index and the archive has a gap; \
+             a new backup is taken as soon as the backup location answers"
+        );
     }
 
     /// A unit this node starts archiving: the floor moves up to the

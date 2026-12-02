@@ -112,6 +112,9 @@ struct Inner {
     /// here, else when this node started leading it (for the
     /// `BackupMissed` alert's gauge, [`BackupService::oldest_backup_ms`]).
     newest: Mutex<HashMap<u64, Newest>>,
+    /// Tenants whose backup after an archive gap failed: when to try again
+    /// and the wait after that (SE1161).
+    rebase_retry: Mutex<HashMap<u64, (std::time::Instant, Duration)>>,
     stop: AtomicBool,
 }
 
@@ -171,6 +174,7 @@ impl BackupService {
                 ops: Mutex::new(()),
                 daily: Mutex::new(HashMap::new()),
                 newest: Mutex::new(HashMap::new()),
+                rebase_retry: Mutex::new(HashMap::new()),
                 stop: AtomicBool::new(false),
             }),
         })
@@ -244,6 +248,19 @@ impl BackupService {
         )
     }
 
+    /// The led units whose archive is failing now (SE1161).
+    #[must_use]
+    pub fn archive_stalls(&self) -> Vec<crate::archive::Stall> {
+        self.inner.archiver.stalls()
+    }
+
+    /// Archive floors let go since the service started: (led units'
+    /// (SE1161), followed units' (SE1150)).
+    #[must_use]
+    pub fn archive_floors_let_go(&self) -> (u64, u64) {
+        self.inner.archiver.floors_let_go()
+    }
+
     /// Takes a backup of `tenant` now.
     ///
     /// # Errors
@@ -274,6 +291,9 @@ impl BackupService {
             rate,
         )?;
         self.saw_backup(tenant, r.manifest.taken_ms);
+        // Moments from here on restore from this backup: an archive gap
+        // before it no longer matters (SE1161).
+        self.inner.archiver.rebased(tenant);
         Ok(r)
     }
 
@@ -459,21 +479,35 @@ impl BackupService {
         let day = now / DAY_MS;
         let hour = (now % DAY_MS) / 3_600_000;
         let mut done = Vec::new();
-        // A gap in the archive: later moments need a new base.
+        // A gap in the archive: later moments need a new base. A failed one
+        // is tried again (paced) until it is taken: the gap's moments, and
+        // every later one, can't be restored before (SE1161).
         for t in self.inner.archiver.take_rebase() {
             if !self.leads(Engine::unit_of_tenant(t))
                 || !matches!(self.policy(t), Ok(p) if p.enabled)
             {
+                lock(&self.inner.rebase_retry).remove(&t);
+                continue;
+            }
+            let wait = lock(&self.inner.rebase_retry).get(&t).copied();
+            if wait.is_some_and(|(at, _)| std::time::Instant::now() < at) {
+                self.inner.archiver.rebase_again(t);
                 continue;
             }
             let _g = lock(&self.inner.ops);
             match self.backup_locked(t) {
                 Ok(_) => {
                     tracing::info!(tenant = t, "backup taken after a gap in the archive");
+                    lock(&self.inner.rebase_retry).remove(&t);
                     done.push(t);
                 }
                 Err(e) => {
-                    tracing::warn!(tenant = t, error = %e, "the backup after an archive gap failed; the daily run takes one");
+                    let first = self.inner.cfg.archive.rebase_retry;
+                    let gap = wait.map_or(first, |(_, g)| (g * 2).min(first * 10));
+                    lock(&self.inner.rebase_retry)
+                        .insert(t, (std::time::Instant::now() + gap, gap));
+                    self.inner.archiver.rebase_again(t);
+                    tracing::warn!(tenant = t, error = %e, retry_s = gap.as_secs(), "the backup after an archive gap failed; it is tried again");
                 }
             }
         }

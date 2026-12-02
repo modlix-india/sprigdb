@@ -17,6 +17,7 @@
 //! lock from any thread and leave the rest to the loop.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -445,6 +446,13 @@ fn refuses_vote_after_removal(g: &Group, m: &Message) -> bool {
 /// follower whose apply ran for seconds under a bulk load stopped
 /// answering its leader, which then lost its quorum (check-quorum).
 const APPLY_BUDGET: Duration = Duration::from_millis(100);
+
+/// A log sync this long is logged ([`Node::note_slow_sync`]).
+const SLOW_SYNC: Duration = Duration::from_millis(500);
+
+/// A log store's housekeeping this long is logged (raft-engine's purge
+/// rewrites the entries old files still hold, SE1160).
+const SLOW_MAINTAIN: Duration = Duration::from_secs(2);
 /// The most bytes of entries one state machine apply call takes, so the
 /// budget is checked between calls of bounded size.
 const APPLY_CHUNK: usize = 1 << 20;
@@ -640,6 +648,8 @@ struct Inner {
     machines: Arc<dyn StateMachineFactory>,
     observer: Arc<dyn Observer>,
     logger: slog::Logger,
+    /// When a slow log sync was last logged ([`Node::note_slow_sync`]).
+    slow_sync_logged: Mutex<Option<Instant>>,
     epoch: u64,
     started: Instant,
     groups: RwLock<BTreeMap<GroupId, Arc<Cell>>>,
@@ -848,6 +858,7 @@ impl Node {
         let inner = Arc::new(Inner {
             id: opts.id,
             logger: crate::logger::logger(opts.id),
+            slow_sync_logged: Mutex::new(None),
             cfg: opts.config,
             store: opts.store,
             transport: opts.transport,
@@ -1189,7 +1200,11 @@ impl Node {
         if self.inner.cfg.memory_tail_bytes > 0 && self.inner.store.reads_ranges() {
             storage.read_from(Arc::clone(&self.inner.store), id, self.tail_bytes());
         }
-        let mut raw = RawNode::new(&self.raft_config(applied), storage, &self.inner.logger)?;
+        let mut raw = RawNode::new(
+            &self.raft_config(applied),
+            storage,
+            &crate::logger::for_group(&self.inner.logger, id),
+        )?;
         self.reseed_timeout(&mut raw);
         let role = (raw.raft.term, raw.raft.state);
         self.note_peers(&applied_conf);
@@ -2699,7 +2714,35 @@ impl Node {
                         std::thread::sleep(Duration::from_millis(100));
                         node.inner.watch.check(node.inner.id);
                     }
-                    node.inner.store.maintain();
+                    // The store's housekeeping runs on a thread of its own:
+                    // a long purge (minutes, rewriting what old files still
+                    // hold) must not stop the stuck-turn checks (SE1160).
+                    let began = Instant::now();
+                    let store = Arc::clone(&node.inner.store);
+                    match std::thread::Builder::new()
+                        .name(format!("sprig-raft-purge-{}", node.inner.id))
+                        .spawn(move || store.maintain())
+                    {
+                        Ok(h) => {
+                            while !h.is_finished() {
+                                if node.is_closed() {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                                node.inner.watch.check(node.inner.id);
+                            }
+                            let _ = h.join();
+                        }
+                        Err(_) => node.inner.store.maintain(),
+                    }
+                    let took = began.elapsed();
+                    if took >= SLOW_MAINTAIN {
+                        tracing::warn!(
+                            node = node.inner.id,
+                            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                            "raft log: housekeeping (purging old log files) was slow"
+                        );
+                    }
                     let now = node.stats();
                     if now.writes != last.writes {
                         let syncs = now.syncs - last.syncs;
@@ -2780,6 +2823,7 @@ impl Node {
             if sync && res.is_ok() {
                 bump(&self.inner.counters.syncs, 1);
                 bump(&self.inner.counters.sync_micros, micros(began));
+                self.note_slow_sync(began.elapsed());
             }
             let failed = res.is_err();
             {
@@ -2878,6 +2922,7 @@ impl Node {
                     Ok(()) => {
                         bump(&self.inner.counters.syncs, 1);
                         bump(&self.inner.counters.sync_micros, micros(began));
+                        self.note_slow_sync(began.elapsed());
                         for (_, w) in &mut g.groups {
                             if *w == SyncWait::Syncing(id) {
                                 *w = SyncWait::Done;
@@ -2898,6 +2943,25 @@ impl Node {
             }
             g = q.1.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// A log sync that took [`SLOW_SYNC`] or longer is logged (at most every
+    /// ten seconds per node): what waits for it (a follower's append and
+    /// vote responses, proposals' commits here) waited as long (SE1160).
+    fn note_slow_sync(&self, took: Duration) {
+        if took < SLOW_SYNC {
+            return;
+        }
+        let mut last = lock(&self.inner.slow_sync_logged);
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        tracing::warn!(
+            node = self.inner.id,
+            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            "raft log: a sync was slow (a busy or shared disk); writes waiting for it waited as long"
+        );
     }
 
     /// Moves the persisted mark over the done groups at the front.
@@ -3605,6 +3669,62 @@ impl Node {
         }
     }
 
+    /// Says why a group's role changed where a unit's availability depends
+    /// on it (SE1160): a leader that stepped down in its own term (raft-rs's
+    /// quorum check) and a follower that stands for election name how long
+    /// ago each other member's node was last heard from, in time and in this
+    /// driver's ticks, so the log tells a quiet peer from a held-up driver.
+    fn explain_role(&self, g: &Group, role: (u64, StateRole)) {
+        let r = &g.raw.raft;
+        let quorum_lost = g.role.1 == StateRole::Leader
+            && role.1 != StateRole::Leader
+            && role.0 == g.role.0
+            && r.leader_id == raft::INVALID_ID;
+        // With pre-vote on, an election timeout makes a follower a
+        // pre-candidate; a transfer (or a campaign asked for) makes it a
+        // candidate at once.
+        let stands = g.role.1 == StateRole::Follower && role.1 == StateRole::PreCandidate;
+        if !quorum_lost && !stands {
+            return;
+        }
+        let now = self.inner.clock.now();
+        let ticks = self.inner.ticks.load(Ordering::Relaxed);
+        let mut heard = String::new();
+        {
+            let peers = lock(&self.inner.peers);
+            for id in conf_ids(&r.prs().conf().to_conf_state()) {
+                if id == self.inner.id {
+                    continue;
+                }
+                let _ = match peers.get(&id).and_then(|p| p.last_heard.map(|t| (p, t))) {
+                    Some((p, t)) => write!(
+                        heard,
+                        " {id}:{}ms/{}t",
+                        now.saturating_duration_since(t).as_millis(),
+                        ticks.saturating_sub(p.heard_tick)
+                    ),
+                    None => write!(heard, " {id}:never"),
+                };
+            }
+        }
+        if quorum_lost {
+            tracing::warn!(
+                group = g.id,
+                term = role.0,
+                last_heard = heard.trim_start(),
+                "raft: a leader stepped down: it heard from no quorum within an election timeout"
+            );
+        } else {
+            tracing::info!(
+                group = g.id,
+                term = role.0,
+                role = ?role.1,
+                last_heard = heard.trim_start(),
+                "raft: a follower stands for election: it heard from no leader within its election timeout"
+            );
+        }
+    }
+
     /// Notices role and term changes: leases, election timeouts, events.
     fn check_role(&self, g: &mut Group) {
         let role = (g.raw.raft.term, g.raw.raft.state);
@@ -3612,6 +3732,7 @@ impl Node {
             return;
         }
         bump(&self.inner.counters.role_changes, 1);
+        self.explain_role(g, role);
         let was_leader = g.role.1 == StateRole::Leader;
         if was_leader && role.1 != StateRole::Leader {
             self.release_snapshot_file(g);
@@ -4021,10 +4142,15 @@ impl Node {
             }
             batch.group(gid).entries.extend(entries);
         }
+        // Whether this ready changes the term or the vote: its messages then
+        // all wait for the sync (a vote, or a term a reply speaks for, must
+        // be durable before anyone hears of it).
+        let mut new_vote = false;
         if let Some(hs) = rd.hs() {
             let old = g.raw.store().hard_state();
             if hs.term != old.term || hs.vote != old.vote {
                 *need_sync = true;
+                new_vote = true;
             }
             let hs = hs.clone();
             g.raw.mut_store().set_hard_state(hs.clone());
@@ -4032,7 +4158,16 @@ impl Node {
         }
         // A leader's appends and heartbeats may go before its own write is
         // durable (its entries count towards a quorum only once persisted
-        // here); everything else (votes, responses) waits for the sync.
+        // here); everything else (votes, responses) waits for the sync,
+        // except a follower's heartbeat responses (SE1160). raft-rs hands
+        // out every message of a follower's ready as one to send after its
+        // write, but a heartbeat response says nothing the write makes
+        // durable (as in etcd's raft, where only append and vote responses
+        // wait): held behind a sync, a slow disk (0.3-1.4 s fsyncs on a
+        // shared one under a bulk load) kept both followers' responses from
+        // their leader past an election timeout, and raft-rs's quorum check
+        // stepped a healthy leader down. One in a ready that changes the
+        // term or the vote still waits.
         for m in rd.take_messages() {
             early
                 .entry(m.to)
@@ -4040,7 +4175,12 @@ impl Node {
                 .push(Item::Raft(gid, g.applied, m));
         }
         for m in rd.take_persisted_messages() {
-            out.entry(m.to)
+            let to = if !new_vote && m.get_msg_type() == MessageType::MsgHeartbeatResponse {
+                &mut *early
+            } else {
+                &mut *out
+            };
+            to.entry(m.to)
                 .or_default()
                 .push(Item::Raft(gid, g.applied, m));
         }
@@ -4083,7 +4223,11 @@ impl Node {
             self.wait_persisted(self.inner.writer.next.load(Ordering::Acquire));
         }
         let storage = g.raw.store().clone();
-        match RawNode::new(&self.raft_config(g.applied), storage, &self.inner.logger) {
+        match RawNode::new(
+            &self.raft_config(g.applied),
+            storage,
+            &crate::logger::for_group(&self.inner.logger, g.id),
+        ) {
             Ok(mut raw) => {
                 self.reseed_timeout(&mut raw);
                 g.raw = raw;
@@ -5151,6 +5295,10 @@ impl Node {
             if to == self.inner.id || to == raft::INVALID_ID {
                 continue;
             }
+            // No items at all: a liveness frame (`ping_peers`), which goes
+            // out empty with this node's acknowledgements. Emptied below (a
+            // snapshot handed to the sender thread, repeated appends): none.
+            let ping = items.is_empty();
             // A snapshot that is a file goes to the sender thread: its
             // chunks first, then the message.
             let items: Vec<Item> = items
@@ -5170,7 +5318,11 @@ impl Node {
             if dropped > 0 {
                 bump(&self.inner.counters.appends_deduplicated, dropped as u64);
             }
-            if items.is_empty() {
+            if items.is_empty() && !ping {
+                continue;
+            }
+            if ping {
+                self.send_frame(to, items, now);
                 continue;
             }
             for batch in split_items(items, self.inner.cfg.max_frame_bytes) {

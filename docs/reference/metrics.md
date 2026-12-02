@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-532 metrics in 58 groups.
+534 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -156,6 +156,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
+| `sprig_backup_archive_floors_let_go_total` | counter | `role` | sprig-gateway | Archive floors a gateway's node moved to the applied index past their bound, leaving the unit's archive with a gap until a new backup. `role` is `leader` (this node leads the unit and its archive couldn't upload for more than 1 GiB of log or an hour: the `BackupArchiveGap` alert; a new backup is taken as soon as the location answers) or `follower` (no archive head moved the floor: no shared backup location, or the leader's archive stalled). Unit: count. |
+| `sprig_backup_archive_stalled_units` | gauge | - | sprig-gateway | Units the node leads whose backup archive failed its last pass (the backup location unreachable, failing or refusing the key): each keeps its Raft log from its archive floor until the archive uploads, up to the bound above; `sprigctl unit list` marks them `backup (archive stalled N s)`. The `BackupArchiveStalled` alert fires after 15 minutes. Unit: count. |
 | `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway | When the newest successful backup of each cluster finished, as the backup tool recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
 
 ## `sprig_balancer_*`

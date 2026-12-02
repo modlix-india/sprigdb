@@ -372,6 +372,29 @@ pub fn service() -> Result<BackupService> {
     })
 }
 
+/// The led units whose archive is failing on this node (SE1161); empty
+/// when backups are off here.
+#[must_use]
+pub fn archive_stalls() -> Vec<sprig_backup::archive::Stall> {
+    SERVICE
+        .get()
+        .cloned()
+        .flatten()
+        .map(|s| s.archive_stalls())
+        .unwrap_or_default()
+}
+
+/// Archive floors let go on this node since it started: (led units'
+/// (SE1161), followed units' (SE1150)).
+#[must_use]
+pub fn archive_floors_let_go() -> (u64, u64) {
+    SERVICE
+        .get()
+        .cloned()
+        .flatten()
+        .map_or((0, 0), |s| s.archive_floors_let_go())
+}
+
 fn bad(m: String) -> SprigError {
     SprigError::new(SprigCode::AdminRequestInvalid, m)
 }

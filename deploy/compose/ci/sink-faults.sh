@@ -39,10 +39,11 @@ pg_image=postgres:16.10
 # MinIO's own images (quay.io/minio, Docker Hub minio/minio) stopped being
 # pullable in late 2025; Chainguard's builds, pinned by digest (multi-arch
 # index, 2 Dec 2026). The client image has no shell: mc runs alone, with
-# its target in MC_HOST_l instead of an alias.
+# its target in MC_HOST_l instead of an alias. Current MinIO wants a root
+# user of 3 characters or more.
 minio_image=cgr.dev/chainguard/minio@sha256:fdbc0d5b977a24ad86a8525f49c6bec64fe869742f92b9009957e67f80729ae4
 mc_image=cgr.dev/chainguard/minio-client@sha256:955cfc89a3fb595fa4424fbcbc667a3852a49d445c4ce7c67c0bd4a6ac60530e
-mc_host=MC_HOST_l=http://ci:ci-secret-key@ci-sinkf-minio:9000
+mc_host=MC_HOST_l=http://ci-sinks:ci-secret-key@ci-sinkf-minio:9000
 toxi_image=ghcr.io/shopify/toxiproxy:2.12.0
 py_image=${SPRIG_CI_PY_IMAGE:-python:3.12.12-slim-bookworm}
 out=target/ci-results/sink-faults
@@ -61,7 +62,7 @@ up() {
     docker run -d --name ci-sinkf-pg --network "$net" --memory 768m \
         -e POSTGRES_PASSWORD=ci-secret -e POSTGRES_DB=qcr "$pg_image" >/dev/null
     docker run -d --name ci-sinkf-minio --network "$net" --memory 768m \
-        -e MINIO_ROOT_USER=ci -e MINIO_ROOT_PASSWORD=ci-secret-key "$minio_image" server /data >/dev/null
+        -e MINIO_ROOT_USER=ci-sinks -e MINIO_ROOT_PASSWORD=ci-secret-key "$minio_image" server /data >/dev/null
     docker run -d --name ci-sinkf-kafka --network "$net" --memory 768m -p 127.0.0.1:29092:29092 \
         -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
         -e KAFKA_LISTENERS=PLAINTEXT://:29092,PROXIED://:29094,CONTROLLER://:9093 \
@@ -92,6 +93,9 @@ up() {
         '["127.0.0.1:29093","127.0.0.1:25433","127.0.0.1:29001"]' --scope global --reason ci-sink-faults
     target/release/sprigctl --endpoint "$admin" settings set sink.pause_after_minutes 1 \
         --scope tenant:acme --reason ci-sink-faults
+    # The tenant's admin login (stack.sh tenant) holds SPRIG_TENANT_ADMIN but
+    # not SPRIG_SINK_ADMIN, which connections and sinks need.
+    sql "GRANT SPRIG_SINK_ADMIN ON *.* TO CURRENT_USER()"
     sql "CREATE DATABASE IF NOT EXISTS qcr"
     say "up"
 }
@@ -101,7 +105,8 @@ down() {
     docker network rm "$net" >/dev/null 2>&1 || true
 }
 
-# total and distinct message numbers at the destination of queue $q.
+# total and distinct message numbers at the destination of queue $q
+# ("0 0" before anything arrived).
 count() {
     local kind=$1 q=$2
     case $kind in
@@ -113,7 +118,8 @@ count() {
     pg) docker exec ci-sinkf-pg psql -h 127.0.0.1 -p 5432 -U postgres -d qcr -At \
             -c "SELECT '\"n\": ' || n FROM \"$q\"" 2>/dev/null ;;
     esac | grep -oE 'n\\?": ?[0-9]+' | grep -oE '[0-9]+$' |
-        awk '{n++; s[$0]=1} END {d=0; for (k in s) d++; print n+0, d}'
+        awk '{n++; s[$0]=1} END {d=0; for (k in s) d++; print n+0, d}' ||
+        true # nothing delivered yet (no table, topic or object): "0 0", not an exit under set -e
 }
 
 run() {
@@ -149,7 +155,7 @@ c.close()
         sql "CREATE CONNECTION IF NOT EXISTS qcr.px TYPE POSTGRESQL WITH (host = '127.0.0.1', port = 25433, database = 'qcr', tls = 'off') CREDENTIALS (username = 'postgres', password = 'ci-secret')"
         sql "CREATE SINK qcr.s_$q FROM QUEUE $q TO DATABASE CONNECTION px TABLE '$q' GUARANTEE EXACTLY ONCE WITH (batch_max_wait_ms = 100, schema_policy = 'create', primary_key = 'n')" ;;
     s3)
-        sql "CREATE CONNECTION IF NOT EXISTS qcr.sx TYPE S3 WITH (endpoint = 'http://127.0.0.1:29001', bucket = 'qcr', region = 'us-east-1', path_style = 'on') CREDENTIALS (access_key_id = 'ci', secret_access_key = 'ci-secret-key')"
+        sql "CREATE CONNECTION IF NOT EXISTS qcr.sx TYPE S3 WITH (endpoint = 'http://127.0.0.1:29001', bucket = 'qcr', region = 'us-east-1', path_style = 'on') CREDENTIALS (access_key_id = 'ci-sinks', secret_access_key = 'ci-secret-key')"
         sql "CREATE SINK qcr.s_$q FROM QUEUE $q TO S3 CONNECTION sx PREFIX '$q/' WITH (batch_max_wait_ms = 100, s3.file_max_records = 200, s3.file_max_age_seconds = 2)" ;;
     esac
     local t0 c

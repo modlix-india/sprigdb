@@ -894,6 +894,13 @@ impl ReplicatedLog for RaftConsensus {
     }
 
     fn request_lead(&self, unit: UnitId) {
+        // The engine asks (a cross-unit commit with a unit led elsewhere, or
+        // an undecided anchor): named, as every move of a unit's leadership
+        // is (SE1160).
+        tracing::debug!(
+            unit = unit.0,
+            "raft: the engine asks for a unit's leadership here"
+        );
         match self.node.request_leadership(unit.0) {
             Ok(()) => {}
             // A unit nobody wrote yet: start it here (it campaigns).

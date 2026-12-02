@@ -1530,15 +1530,22 @@ pub struct UnitLog {
     /// Payload bytes between `held_by`'s floor and the applied index: what
     /// the floor keeps that a checkpoint could otherwise trim.
     pub held_bytes: u64,
+    /// This node leads the unit and its archive is failing (`passes` > 0:
+    /// the `backup` floor holds the log until it uploads, up to its bound)
+    /// or has a gap a new backup must cover (SE1161).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<sprig_backup::archive::Stall>,
 }
 
-/// [`UnitLog`] for `group` at `applied` (`None`: no such group here).
+/// [`UnitLog`] for `group` at `applied` (`None`: no such group here);
+/// `stalls` are this node's failing archives ([`crate::backup::archive_stalls`]).
 #[must_use]
 pub fn unit_log(
     node: &sprig_raft::Node,
     eng: Option<&Engine>,
     group: u64,
     applied: u64,
+    stalls: &[sprig_backup::archive::Stall],
 ) -> Option<UnitLog> {
     let held = node.log_held(group)?;
     let floors = eng.map_or_else(Vec::new, |e| e.log_floors_on(sprig_engine::UnitId(group)));
@@ -1555,6 +1562,7 @@ pub fn unit_log(
         floors: floors.into_iter().collect(),
         held_by: holder.map(|(n, _)| n),
         held_bytes,
+        archive: stalls.iter().find(|s| s.unit == group).cloned(),
     })
 }
 
@@ -1589,6 +1597,7 @@ pub fn units_report() -> serde_json::Value {
     };
     let node = raft.node.node();
     let eng = engine().ok();
+    let stalls = crate::backup::archive_stalls();
     let mut groups = node.groups();
     groups.sort_unstable();
     let units: Vec<serde_json::Value> = groups
@@ -1608,7 +1617,7 @@ pub fn units_report() -> serde_json::Value {
                 "term": st.term,
                 "committed": st.committed,
                 "applied": st.applied,
-                "log": unit_log(node, eng.as_ref(), st.group, st.applied),
+                "log": unit_log(node, eng.as_ref(), st.group, st.applied, &stalls),
             })
         })
         .collect();
