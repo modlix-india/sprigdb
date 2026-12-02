@@ -336,7 +336,7 @@ How expiry runs:
 - Each document is checked again under its lock before it is deleted, so refreshing the date keeps it.
 - Deletes are ordinary deletes: change streams show them as `delete` events.
 
-The `doc.ttl_interval_seconds`, `doc.ttl_tenant_deletes_per_second` and `doc.multi_write_batch` settings and the `sprig_doc_ttl_*` metrics belong to the TTL job of SprigDB's earlier MariaDB-based layout.
+The `doc.ttl_interval_seconds`, `doc.ttl_tenant_deletes_per_second` and `doc.multi_write_batch` settings and the `sprig_doc_ttl_*` metrics belonged to the TTL job of SprigDB's earlier MariaDB-based layout, and were removed with it.
 
 ### Arrays and multikey queries
 

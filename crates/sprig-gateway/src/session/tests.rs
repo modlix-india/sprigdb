@@ -152,6 +152,57 @@ fn processlist_rows() {
     assert_eq!(ra.time, Duration::ZERO);
 }
 
+fn principal_of(tenant: Option<u64>) -> Principal {
+    Principal {
+        tenant: tenant.map(TenantId),
+        tenant_name: None,
+        user_id: None,
+        user: "app".into(),
+        host: "%".into(),
+        client_ip: peer().ip(),
+        must_change_password: false,
+        limits: sprig_auth::store::AccountLimits::default(),
+        auth_version: 0,
+        backend: sprig_auth::BackendTarget {
+            cluster: sprig_common::ids::ClusterId::new("dc-a-c1").unwrap(),
+            user: "root".into(),
+            credentials: "env:SPRIG_TEST_BACKEND".parse().unwrap(),
+        },
+    }
+}
+
+/// SE1172: `SHOW STATUS`'s thread rows count one tenant's sessions only.
+#[test]
+fn tenant_threads_count_one_tenants_sessions() {
+    let t = table();
+    let mut a = open(&t, "mysql", 1);
+    let mut b = open(&t, "mysql", 1);
+    let mut other = open(&t, "mysql", 1);
+    let _no_login = open(&t, "mysql", 1);
+    assert_eq!(a.tenant_threads(), None);
+    a.set_principal(principal_of(Some(7)));
+    b.set_principal(principal_of(Some(7)));
+    other.set_principal(principal_of(Some(8)));
+    a.begin_command("Query", Some("SHOW STATUS".into()));
+    b.end_command();
+    let got = a.tenant_threads().unwrap();
+    assert_eq!(
+        got,
+        TenantThreads {
+            connected: 2,
+            running: 1,
+            connections: 2,
+            max_used: 2,
+        }
+    );
+    drop(b);
+    let mut c = open(&t, "mysql", 1);
+    c.set_principal(principal_of(Some(7)));
+    let got = a.tenant_threads().unwrap();
+    assert_eq!((got.connected, got.connections, got.max_used), (2, 3, 2));
+    assert_eq!(other.tenant_threads().unwrap().connected, 1);
+}
+
 #[test]
 fn kill_flags_and_safe_points() {
     let t = table();

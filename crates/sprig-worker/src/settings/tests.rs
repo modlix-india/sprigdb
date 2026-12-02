@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 use sprig_common::CancellationToken;
 use sprig_common::ids::DcId;
 use sprig_meta::{MemStore, MetaStore, Op, Record, Tier, Txn};
-use sprig_mover::MoverSettings;
+use sprig_settings::Value;
 use sprig_settings::etcd::SettingRecord;
-use sprig_settings::{SettingCtx, Value};
 
 use super::WorkerSettings;
 
@@ -69,22 +68,21 @@ async fn dc_scope_changes_reach_job_settings_within_two_seconds() {
     .await
     .unwrap()
     .unwrap();
-    let ctx = || {
-        let snap = s.snapshot();
-        MoverSettings::resolve(&snap, &SettingCtx::process(&dc))
-    };
-    assert_eq!(ctx().source_retain, Duration::from_secs(24 * 3600));
+    let tasks = || s.get(&sprig_sinks::settings::WORKER_MAX_TASKS);
+    assert_eq!(tasks(), 256);
 
-    // The bug: `mover.source_retain_hours = 0` at dc scope.
-    put(&*dc_store, "settings/mover.source_retain_hours", 0).await;
-    let took = within(&Duration::ZERO, || ctx().source_retain).await;
-    eprintln!("dc-scope mover.source_retain_hours reached the worker in {took:?}");
+    // The bug (when it was `mover.source_retain_hours`): a dc-scope value
+    // that never reached a job.
+    put(&*dc_store, "settings/sink.worker_max_tasks", 100).await;
+    let took = within(&100, tasks).await;
+    eprintln!("dc-scope sink.worker_max_tasks reached the worker in {took:?}");
 
     // Global under dc: the dc value still wins; a later global change of
     // another key arrives too.
-    put(&*global, "settings/mover.copy_chunk_rows", 77).await;
-    within(&77, || ctx().copy_chunk_rows).await;
-    assert_eq!(ctx().source_retain, Duration::ZERO);
+    put(&*global, "settings/sink.worker_max_tasks", 200).await;
+    put(&*global, "settings/logic.trigger_budget_ms", 7000).await;
+    within(&Duration::from_secs(7), || s.trigger_budget()).await;
+    assert_eq!(tasks(), 100);
 
     // Trigger settings, re-read at every failure through `RunOpts::live`.
     let opts = s.run_opts();
@@ -92,13 +90,6 @@ async fn dc_scope_changes_reach_job_settings_within_two_seconds() {
     put(&*global, "settings/logic.trigger_max_attempts", 3).await;
     let took = within(&3, || opts.current().max_attempts).await;
     eprintln!("global logic.trigger_max_attempts reached a running trigger in {took:?}");
-
-    // kv.* for the sweeper's next pass.
-    put(&*dc_store, "settings/kv.purge_interval_seconds", 2).await;
-    within(&2, || {
-        s.get(&sprig_controller::kv_sweep_loop::PURGE_INTERVAL_SECONDS)
-    })
-    .await;
     stop.cancel();
 }
 
@@ -112,7 +103,7 @@ async fn defaults_without_mirrors() {
 }
 
 /// A tenant's own catalog rows win over the etcd
-/// scopes for its jobs: trigger options and the mover's cutover hold.
+/// scopes for its jobs: trigger options and budgets.
 #[tokio::test]
 async fn tenant_rows_win_for_that_tenants_jobs() {
     use sprig_catalog::{SettingRow, SettingScope};
@@ -141,7 +132,6 @@ async fn tenant_rows_win_for_that_tenants_jobs() {
     .unwrap()
     .with_tenant_scopes(Arc::clone(&scopes));
     put(&*global, "settings/logic.trigger_max_attempts", 3).await;
-    put(&*dc_store, "settings/mover.cutover_max_hold_ms", 4000).await;
     within(&3, || s.run_opts().max_attempts).await;
     let t = TenantId(77);
     let row = |key: &str, v: serde_json::Value| SettingRow {
@@ -162,7 +152,6 @@ async fn tenant_rows_win_for_that_tenants_jobs() {
             2,
             vec![
                 row("logic.trigger_max_attempts", serde_json::json!(7)),
-                row("mover.cutover_max_hold_ms", serde_json::json!(900)),
                 row("logic.job_budget_ms", serde_json::json!(1500)),
             ],
         ),
@@ -173,18 +162,6 @@ async fn tenant_rows_win_for_that_tenants_jobs() {
     // A scheduled run's budget, read per tenant as declared.
     assert_eq!(s.job_budget_for(t), Duration::from_millis(1500));
     assert_eq!(s.job_budget_for(TenantId(78)), Duration::from_secs(300));
-    // The mover: the tenant's value over the dc's.
-    let snap = s.snapshot();
-    let rows = scopes.cached(t);
-    let ctx = SettingCtx::process(&dc).for_tenant(t, &[]);
-    assert_eq!(
-        MoverSettings::resolve_with(&snap, rows.as_deref(), &ctx).cutover_max_hold,
-        Duration::from_millis(900)
-    );
-    assert_eq!(
-        MoverSettings::resolve(&snap, &ctx).cutover_max_hold,
-        Duration::from_millis(4000)
-    );
     stop.cancel();
 }
 

@@ -1,48 +1,68 @@
-# A SprigDB development stack on a CI runner, for the heavy-suite workflows
-# (.github/workflows/heavy-sql.yml, heavy-protocols.yml): Compose's etcd and
-# one MariaDB 11.8 node, then a release controller, worker and gateway from
-# deploy/compose/gateway-dev.sh (catalog mode: tenants acme and globex, login
-# acme.app / sprig-dev-app; MySQL persona 127.0.0.1:13306, MariaDB persona
-# 127.0.0.1:13307), and optionally the protocol listeners of
-# deploy/compose/ci/listeners.sh. The calling job checks the repository out
-# first and stops the stack with deploy/compose/ci/stack-down.sh.
+# A SprigDB stack on a CI runner for the heavy-suite workflows
+# (.github/workflows/heavy-*.yml): the engine-only stack of tools/live/stack.sh
+# (its etcd container, a release controller, one gateway with its own engine
+# directory, and a worker), port base 13200, so the MySQL persona is
+# 127.0.0.1:13306 and the MariaDB persona 127.0.0.1:13307; tenants acme and
+# globex with the logins acme.app and globex.app (password sprig-dev-app, a
+# mysql_native_password verifier too); and optionally the protocol listeners
+# of deploy/compose/ci/listeners.sh, at the ports the client harnesses use.
+# The calling job checks the repository out first and stops the stack with
+# deploy/compose/ci/stack-down.sh. The stack's logs are in target/live-stack.
+#
+# Every step after this one sees the stack's variables (written to
+# $GITHUB_ENV): SPRIG_LIVE_PORT, SPRIG_LIVE_BIN, SPRIG_LIVE_STATE, LIVE_PREFIX,
+# SPRIG_LIVE_GW1_LISTEN, SPRIG_ETCD (the stack's etcd) and SPRIG_ADMIN (its
+# Admin API).
 name: SprigDB stack
-description: Compose (one node) plus a release gateway in catalog mode
+description: The engine-only stack (tools/live/stack.sh) with tenants acme and globex
 inputs:
   listeners:
-    description: Protocol listeners to turn on (mongo, kafka, amqp, bolt, redis), space-separated
+    description: Protocol listeners to turn on at the harnesses' ports (mongo, kafka, amqp, bolt, redis), space-separated
     required: false
     default: ""
-  topology:
-    description: Compose profile of the backend (single, replication or galera)
-    required: false
-    default: single
 runs:
   using: composite
   steps:
     - shell: bash
       run: rustup toolchain install
-    # etcd-client and tonic build scripts need protoc.
+    # etcd-client and tonic build scripts need protoc; rust-rocksdb's bindgen
+    # needs libclang.
     - shell: bash
       run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler libclang-dev
     - uses: Swatinem/rust-cache@v2
       with:
         key: heavy-release
-    - name: Start Compose
-      shell: bash
-      working-directory: deploy/compose
-      run: docker compose --profile "${{ inputs.topology }}" up -d --wait --wait-timeout 300
     - name: Build the release binaries
       shell: bash
       run: cargo build --release --locked -p sprigdb -p sprigctl
-    - name: Start the gateway (catalog mode)
+    - name: Stack variables
       shell: bash
-      env:
-        SPRIG_GATEWAY_PROFILE: release
-        # Compose starts only the chosen topology's nodes; up skips the
-        # clusters whose nodes don't answer instead of failing on them.
-        SPRIG_GATEWAY_SKIP_CLUSTERS: down
-      run: deploy/compose/gateway-dev.sh up
+      run: |
+        # The listeners each harness reaches at its own port (listeners.sh).
+        listen=
+        for l in ${{ inputs.listeners }}; do
+          case $l in
+          mongo) p=28017 ;; kafka) p=29092 ;; amqp) p=25672 ;; bolt) p=27687 ;; redis) p=26379 ;;
+          *) echo "sprig-stack: unknown listener $l" >&2; exit 2 ;;
+          esac
+          listen="$listen${listen:+,}$l=$p"
+        done
+        {
+          echo "SPRIG_LIVE_PORT=13200"
+          echo "SPRIG_LIVE_BIN=$PWD/target/release"
+          echo "SPRIG_LIVE_STATE=$PWD/target/live-stack"
+          echo "LIVE_PREFIX=ci"
+          echo "SPRIG_LIVE_WORKER=1"
+          echo "SPRIG_LIVE_GW1_LISTEN=$listen"
+          echo "SPRIG_ETCD=http://127.0.0.1:13279"
+          echo "SPRIG_ADMIN=http://127.0.0.1:13280"
+        } >> "$GITHUB_ENV"
+    - name: Start the stack and the tenants
+      shell: bash
+      run: |
+        tools/live/stack.sh up 1
+        tools/live/stack.sh tenant acme sprig-dev-app
+        tools/live/stack.sh tenant globex sprig-dev-app
     - name: Turn on protocol listeners
       if: inputs.listeners != ''
       shell: bash

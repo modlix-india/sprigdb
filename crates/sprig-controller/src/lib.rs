@@ -80,8 +80,6 @@ pub mod dc;
 // Automatic moves between DCs.
 pub mod dc_migrate;
 pub mod dispatch;
-// The docs pack in every cluster's __sprig_docs.
-pub mod docs_loader;
 pub mod drain;
 pub mod failover;
 pub mod inherit_loop;
@@ -104,22 +102,9 @@ pub mod settings;
 pub mod settings_admin;
 // `sprigctl graph list|show`.
 pub mod graph_views;
+pub mod node_health;
 // Job standbys kept current by the mover.
 pub mod standby;
-// The graph mirror applier jobs.
-// `queue.change_exchange` forwarders.
-pub mod change_exchange_loop;
-// Embedded columns' embedding jobs.
-pub mod ai_embed_loop;
-// Search copies on workers.
-pub mod search_loop;
-// The feed-driven queue outbox forwarder jobs.
-pub mod queue_forwarder_loop;
-// The key-value sweeper job.
-pub mod kv_sweep_loop;
-pub mod node_health;
-// The TTL monitor job.
-pub mod doc_ttl_loop;
 // Sink tasks.
 pub mod sinks_loop;
 pub mod tenant_scopes;
@@ -127,7 +112,6 @@ pub mod tenants;
 pub mod traffic;
 pub mod tree;
 pub mod tree_settings;
-pub mod txn_resolver;
 pub mod unit_balance;
 pub mod users;
 pub mod workload_rollup;
@@ -588,25 +572,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             dc_migrate::MigrationDecider::new(Arc::clone(&moves), Some(Arc::clone(&balancer)))
                 .with_approvals(Arc::clone(&approvals)),
         ))
-        // In-doubt distributed transactions and decision rows.
-        .with_loop(Loop::new(txn_resolver::ResolverLoop::for_controller(
-            &dc,
-            &stores,
-            Arc::clone(&monitor),
-            settings.live.clone(),
-        )?))
-        // After-commit trigger jobs and schedules.
-        .with_loop(Loop::new(logic_loop::LogicLoop::new(Arc::clone(&auth_records))))
-        .with_loop(Loop::new(inherit_loop::InheritLoop))
-        .with_loop(Loop::new(change_exchange_loop::ChangeExchangeLoop))
-        .with_loop(Loop::new(ai_embed_loop::AiEmbedLoop))
-        .with_loop(Loop::new(search_loop::SearchPlacementLoop))
-        .with_loop(Loop::new(queue_forwarder_loop::QueueForwarderLoop))
-        .with_loop(Loop::new(kv_sweep_loop::KvSweepLoop::new(Some((
-            settings.live.clone(),
-            dc.clone(),
-        )))))
-        .with_loop(Loop::new(doc_ttl_loop::DocTtlLoop))
+        // Trigger jobs on streams and queues.
+        .with_loop(Loop::new(logic_loop::LogicLoop))
         // Engine nodes gone past replication.dead_node_minutes.
         .with_loop(Loop::new(node_health::NodeHealthLoop::new(Some((
             settings.live.clone(),
@@ -622,19 +589,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             internal_ca::InternalCa::from_env()?,
         )))
         .with_loop(Loop::new(sinks_loop::SinksLoop::default()))
-        // The docs pack on every cluster, with its own connections.
-        .with_loop(Loop::new(docs_loader::DocsLoader::new(
-            Arc::new(docs_loader::RegistryDocs::new(
-                ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
-                RegistryPools::new(
-                    ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
-                    Some(Arc::clone(&monitor)),
-                )
-                .budget("docs", 1),
-            )),
-            Some((settings.live.clone(), dc.clone())),
-            docs_loader::PackSource::Settings,
-        )))
         // The administration assistant's conversations in the system
         // catalog records: their payloads' retention.
         .with_loop(Loop::new(ai_system::AiSystemLoop::new(

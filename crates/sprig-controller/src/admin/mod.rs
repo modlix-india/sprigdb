@@ -61,7 +61,6 @@ pub mod logic_admin;
 pub mod recovery;
 // sprigctl search.
 mod search_admin;
-pub mod txn_admin;
 pub mod types;
 pub mod unit_admin;
 
@@ -119,8 +118,6 @@ pub struct AdminService {
     /// Tenants' logic catalogs (`sprigctl logic`).
     logic: Option<Arc<dyn sprig_catalog::RecordStore>>,
     residency: Option<Arc<crate::residency::Residency>>,
-    /// The in-doubt transaction calls, built on first use.
-    txn: std::sync::OnceLock<Arc<txn_admin::TxnAdmin>>,
     /// Tenant catalog changes for `sprigctl search rebuild`.
     search_catalog: Option<sprig_catalog::Versioner<sprig_catalog::MariaBackend>>,
     /// Contract migrations (`sprigctl catalog contracts`).
@@ -159,7 +156,6 @@ impl AdminService {
             residency: None,
             graphs: None,
             logic: None,
-            txn: std::sync::OnceLock::new(),
             search_catalog: None,
             contracts: None,
         }

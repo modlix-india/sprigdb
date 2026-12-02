@@ -22,19 +22,6 @@ pub static ENABLED: Setting<bool> = Setting {
 };
 sprig_settings::register!(ENABLED);
 
-/// `docs.keep_versions`.
-pub static KEEP_VERSIONS: Setting<u64> = Setting {
-    key: "docs.keep_versions",
-    default: 2,
-    scopes: Scopes::PROCESS,
-    hard: HardBounds::range(1, 20),
-    apply: Apply::Live,
-    operator_only: true,
-    owner: OWNER,
-    doc: "Releases of the docs kept on each MariaDB cluster, the running one included (2: current and previous, for a rollback); engine nodes serve their own release from memory",
-};
-sprig_settings::register!(KEEP_VERSIONS);
-
 /// `docs.pack_path`.
 pub static PACK_PATH: Setting<Cow<'static, str>> = Setting {
     key: "docs.pack_path",

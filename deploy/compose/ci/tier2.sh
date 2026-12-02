@@ -5,19 +5,23 @@
 # when a test or step passes on the reference and not through the gateway.
 #
 #   tier2.sh <framework>
+#
+# Ports: the reference at SPRIG_CI_REF_MYSQL_PORT (23306, refs.sh) and the
+# gateway at SPRIG_CI_GW_MYSQL_PORT (13306, the CI stack's).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 fw=${1:?framework}
 export SPRIG_TIER2_RESULTS=${SPRIG_TIER2_RESULTS:-$PWD/target/ci-results/tier2}
 export SPRIG_TIER2_MEMORY=${SPRIG_TIER2_MEMORY:-4g}
-export SPRIG_TIER2_PREFIX=ci-tier2
+export SPRIG_TIER2_PREFIX=${SPRIG_TIER2_PREFIX:-ci-tier2}
+ref_port=${SPRIG_CI_REF_MYSQL_PORT:-23306} gw_port=${SPRIG_CI_GW_MYSQL_PORT:-13306}
 mysqlc() { docker run --rm --network host mysql:8.4.11 mysql -h127.0.0.1 "$@"; }
 for db in tiertwo_prisma tiertwo_mig tiertwo_gorm tiertwo_sequelize tiertwo_typeorm tiertwo_laravel; do
-    mysqlc -P23306 -uroot -psprig-dev-root -e "CREATE DATABASE IF NOT EXISTS $db" 2>/dev/null
-    mysqlc -P13306 -uacme.app -psprig-dev-app --ssl-mode=REQUIRED -e "CREATE DATABASE IF NOT EXISTS $db" 2>/dev/null
+    mysqlc -P"$ref_port" -uroot -psprig-dev-root -e "CREATE DATABASE IF NOT EXISTS $db" 2>/dev/null
+    mysqlc -P"$gw_port" -uacme.app -psprig-dev-app --ssl-mode=REQUIRED -e "CREATE DATABASE IF NOT EXISTS $db" 2>/dev/null
 done
-deploy/compose/clients/tier2/run.sh "$fw" 127.0.0.1 23306 root sprig-dev-root reference || true
-deploy/compose/clients/tier2/run.sh "$fw" 127.0.0.1 13306 acme.app sprig-dev-app gateway || true
+deploy/compose/clients/tier2/run.sh "$fw" 127.0.0.1 "$ref_port" root sprig-dev-root reference || true
+deploy/compose/clients/tier2/run.sh "$fw" 127.0.0.1 "$gw_port" acme.app sprig-dev-app gateway || true
 ref=$SPRIG_TIER2_RESULTS/$fw/reference/steps.tsv gw=$SPRIG_TIER2_RESULTS/$fw/gateway/steps.tsv
 [[ -s $ref ]] || { echo "tier2: the reference run produced no results" >&2; exit 1; }
 # Passed on the reference, not through the gateway.

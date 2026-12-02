@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-728 settings in 63 groups.
+718 settings in 62 groups.
 
 ## `advisor`
 
@@ -382,14 +382,11 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `doc.allow_disk_use_by_default` | bool | `true` | dc, global | - | live | aggregate may spill when allowDiskUse is not given (MongoDB's allowDiskUseByDefault) |
 | `doc.graph_lookup_max_bytes` | int | `104857600` | dc, global | 4096 to 1099511627776 | live | $graphLookup memory per input document |
 | `doc.max_sort_bytes` | int | `104857600` | dc, global | 4096 to 1099511627776 | live | In-memory sort limit |
-| `doc.multi_write_batch` | int | `100` | object, database, tenant, global | 1 to 100000 | live | Documents per transaction in multi-document writes (as built: TTL deletes, per tenant) |
 | `doc.path_publish_timeout_ms` | int | `10000` | object, database, tenant, global | 100 to 600000 | live | Wait for gateways to load a new path or flag |
 | `doc.spill_dir` | text | `` | dc, global | - | live | Directory for spill files |
 | `doc.spill_max_bytes` | int | `10737418240` | dc, global | 0 to 17592186044416 | live | Spill bytes on disk per gateway |
 | `doc.spill_tenant_max_bytes` | int | `4294967296` | dc, global | 0 to 17592186044416 | live | Spill bytes on disk per tenant |
 | `doc.sql_writes` | text | `on` | object, database, tenant, global | on, off | live | SQL writes to MongoDB collections: off makes them read-only to SQL (39661) |
-| `doc.ttl_interval_seconds` | int | `60` | dc, global | 1 to 86400 | live | TTL pass interval: how often expired documents of TTL indexes are deleted |
-| `doc.ttl_tenant_deletes_per_second` | int | `5000` | tenant, dc, global | 0 to 10000000 | live | Most TTL deletes per second for one tenant; 0 for no limit |
 
 ## `docs`
 
@@ -398,7 +395,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `docs.embed_queries` | bool | `true` | dc, global (operator only) | - | live | Embed docs search queries with the bundled model for hybrid search; off: keyword search only (the model is never loaded) |
 | `docs.embed_threads` | int | `2` | dc, global (operator only) | 1 to 64 | live | CPU threads the gateway's embedding model may use for one docs query |
 | `docs.enabled` | bool | `true` | dc, global (operator only) | - | live | Serve docs search from the docs pack (the REST call, pages and the sprig_docs database); each node reads the pack into memory |
-| `docs.keep_versions` | int | `2` | dc, global (operator only) | 1 to 20 | live | Releases of the docs kept on each MariaDB cluster, the running one included (2: current and previous, for a rollback); engine nodes serve their own release from memory |
 | `docs.model_dir` | text | `` | dc, global (operator only) | - | live | The embedding model's directory (config.json, tokenizer.json, model.safetensors); empty: models/bge-small-en-v1.5 next to the sprigdb binary |
 | `docs.pack_mismatch` | text | `auto` | dc, global (operator only) | auto, refuse, serve | live | What a node (and the controller's docs readers) does with a docs pack that isn't the one compiled into its binary (docs/pack.sha256 at build time; the same pages and model built elsewhere count as that pack): refuse (docs search answers from elsewhere or 39989), serve (with the docs.pack.unverified warning and sprig_docs_pack_verified 0), or auto: refuse in a release-profile build, serve in any other |
 | `docs.pack_path` | text | `` | dc, global (operator only) | - | live | The docs pack each node reads (and a controller with MariaDB clusters loads); empty: sprig-docs-<version>.pack next to the sprigdb binary |
@@ -515,15 +511,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `kafka.group_initial_rebalance_delay_ms` | int | `3000` | dc, global | 0 to 300000 | live | Delay of the first rebalance of an empty consumer group |
 | `kafka.group_session_timeout_max_ms` | int | `300000` | dc, global | 6000 to 3600000 | live | Largest session timeout a consumer group member may ask for |
 | `kafka.sasl_mechanisms` | text | `SCRAM-SHA-512,SCRAM-SHA-256,PLAIN` | dc, global | - | live | Offered SASL mechanisms on the Kafka listener |
-
-## `kv`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `kv.inline_delete_max_elements` | int | `128` | dc, global | 0 to 1000000 | live | Larger collections' elements are deleted after the key row |
-| `kv.orphan_scan_hours` | int | `24` | dc, global | 0 to 8760 | live | Hours between scans for orphaned elements; 0 scans every pass |
-| `kv.purge_batch_rows` | int | `500` | dc, global | 1 to 100000 | live | Rows per sweeper delete |
-| `kv.purge_interval_seconds` | int | `10` | dc, global | 1 to 3600 | live | Longest sweeper sleep |
 
 ## `limits`
 
@@ -850,8 +837,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `search.overfetch_factor` | int | `3` | dc, global | 1 to 100 | live | Page multiplier for residual filters and facets |
 | `search.query_timeout_ms` | int | `5000` | dc, global | 100 to 600000 | live | Per partition |
 | `search.scoring` | text | `global` | dc, global | - | live | global or local statistics |
-| `search.snapshot_interval_minutes` | int | `60` | dc, global | 1 to 10080 | live | Snapshot period |
-| `search.snapshot_keep` | int | `3` | dc, global | 1 to 100 | live | Manifests kept |
 | `search.wait_timeout_ms` | int | `2000` | dc, global | 0 to 600000 | live | Longest consistency wait |
 | `search.writer_memory_mb` | int | `32` | dc, global | 15 to 4096 | live | Tantivy writer budget per partition |
 

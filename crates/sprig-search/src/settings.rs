@@ -88,16 +88,6 @@ key!(
     "Copies per partition, on different workers"
 );
 key!(
-    /// `search.snapshot_interval_minutes`.
-    SNAPSHOT_INTERVAL_MINUTES: u64 = "search.snapshot_interval_minutes", 60, HardBounds::range(1, 10_080),
-    "Snapshot period"
-);
-key!(
-    /// `search.snapshot_keep`.
-    SNAPSHOT_KEEP: u64 = "search.snapshot_keep", 3, HardBounds::range(1, 100),
-    "Manifests kept"
-);
-key!(
     /// `search.query_timeout_ms`.
     QUERY_TIMEOUT_MS: u64 = "search.query_timeout_ms", 5000, HardBounds::range(100, 600_000),
     "Per partition"

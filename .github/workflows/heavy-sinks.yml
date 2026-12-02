@@ -84,7 +84,7 @@ jobs:
           name: heavy-sinks-${{ matrix.target }}-${{ matrix.fault }}
           path: |
             target/ci-results/sink-faults
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always() && steps.pick.outputs.run == 'yes'

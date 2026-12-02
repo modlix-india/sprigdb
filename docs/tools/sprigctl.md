@@ -94,7 +94,7 @@ sprigctl token list [--owner bob | --all]
 sprigctl token revoke <key_id> --reason "rotated"
 ```
 
-- `--scope <area>:read` or `<area>:write` narrows what the token may do. The area is the first part of the Admin API path, such as `clusters`, `tenants`, `settings`, `dcs`, `jobs`, `mover`, `txns` or `recommendations`; `*` means every area. A token never has more rights than its owner.
+- `--scope <area>:read` or `<area>:write` narrows what the token may do. The area is the first part of the Admin API path, such as `clusters`, `tenants`, `settings`, `dcs`, `jobs`, `mover` or `recommendations`; `*` means every area. A token never has more rights than its owner.
 - `--days` (default 30) is the lifetime, at most `operators.token_max_days` (90). `--dcs` limits it to some DCs.
 - `--service <name>` issues a service identity (`sprigsvc_...`) instead of a personal token; `--kind` is `ci` (default) or `gateway`, and only a service identity may be `--never-expires`.
 
@@ -130,11 +130,10 @@ The token is printed once. Save it in a file and pass it with `--token-file`.
 | `logic` | Compile, deploy and roll back logic; logs and dead letters |
 | `space` | Spaces and shares |
 | `inherit` | Inherited tables, shares, tree-wide ids and delete blockers |
-| `txn` | In-doubt distributed transactions |
 | `catalog` | Catalog contract migrations |
 | `sink` | Sinks, their dead letters and connections |
 | `graph` | Graphs and their partitioning |
-| `search` | Search indexes on workers |
+| `search` | Search index copies on workers (earlier MariaDB layout) |
 | `login`, `logout`, `whoami`, `operator`, `token` | Operators and their credentials (above) |
 
 ### dc
@@ -360,16 +359,6 @@ sprigctl inherit blockers shop.products --where "id = 7" --gateway ...
 
 The gateway commands run SQL (`CREATE SPACE`, `CREATE SHARE`, `SHOW INHERITABLE TABLES`, `SPRIG CHECK IDS`, `SPRIG CHECK REFERENCES`) as the user in the URL, so that user's privileges decide what is shown. See [Inheritance](../data-models/inheritance.md).
 
-### txn
-
-```sh
-sprigctl txn list [--tenant acme]      # in-doubt transactions on this DC's clusters, oldest first
-sprigctl txn show <dtid>               # its branches and its decision
-sprigctl txn resolve <dtid>            # finish it now, by its recorded decision
-```
-
-A transaction is in doubt while one of its XA branches is prepared. The controller's resolver finishes such branches on its own; `resolve` does the same at once. The recorded decision commits it; with none recorded it is aborted. You never pick the outcome.
-
 ### catalog
 
 ```sh
@@ -407,6 +396,8 @@ sprigctl search list acme                        # search indexes on workers and
 sprigctl search show acme shop.product_text
 sprigctl search rebuild acme shop.product_text   # a new generation, built from MariaDB
 ```
+
+The `search` commands manage the copies of search indexes on workers in the earlier MariaDB layout. On the storage engine each node builds a table's search indexes itself, with no copies on workers (the search workers were removed on 2 December 2026), so these commands list nothing for engine tenants: use `SHOW SEARCH INDEXES` and `ALTER SEARCH INDEX ... REBUILD` instead.
 
 See [Graphs](../data-models/graphs.md) and [Search](../data-models/search.md).
 

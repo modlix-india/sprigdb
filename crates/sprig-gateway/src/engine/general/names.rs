@@ -1890,6 +1890,13 @@ fn analyze_in(
         _ => None,
     };
     if w.tables.is_empty() && (!tableless || w.elsewhere) {
+        // A table of an engine database that isn't there (`EXPLAIN SELECT
+        // ... FROM db.missing`): 1146, as no MariaDB has it either (SE1170).
+        if !w.elsewhere
+            && let Some(e) = w.err
+        {
+            return Err(e);
+        }
         // Not the engine's: whatever it names is MariaDB's to answer.
         return Ok(None);
     }

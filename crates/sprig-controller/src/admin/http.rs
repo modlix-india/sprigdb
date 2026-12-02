@@ -159,11 +159,8 @@ fn routes(app: Arc<App>) -> Router {
             "/admin/v1/tenants/{name}/decisions/{id}",
             get(explain_decision),
         )
-        // In-doubt distributed transactions.
-        .route("/admin/v1/txns", get(list_txns))
         .route("/admin/v1/catalog/contracts", get(contracts_status))
         .route("/admin/v1/catalog/contracts:run", post(contracts_run))
-        .route("/admin/v1/txns/{dtid}", get(show_txn).post(txn_method))
         // The internal CA (`sprigctl ca`).
         .route("/admin/v1/ca", get(ca_show))
         .route("/admin/v1/ca:init", post(ca_init))
@@ -1439,12 +1436,6 @@ async fn show_graph(
     respond(r.await)
 }
 
-/// `GET /admin/v1/txns?tenant=`.
-#[derive(Debug, Default, serde::Deserialize)]
-struct TxnsQuery {
-    tenant: Option<String>,
-}
-
 /// `GET /admin/v1/catalog/contracts`: the registered readers and every
 /// catalog module's contract ceiling.
 async fn contracts_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -1499,44 +1490,6 @@ async fn ca_node(
         app.svc.ca_node(&id, req).await
     };
     respond(r.await)
-}
-
-async fn list_txns(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        let q: TxnsQuery = query(&uri)?;
-        app.svc.list_txns(q.tenant.as_deref()).await
-    };
-    respond(r.await)
-}
-
-async fn show_txn(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(dtid): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.show_txn(&dtid).await
-    };
-    respond(r.await)
-}
-
-/// `{dtid}:resolve`.
-async fn txn_method(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    if let Err(e) = authorize(&app, &headers) {
-        return error_response(&e);
-    }
-    match name.rsplit_once(':') {
-        Some((dtid, "resolve")) => respond(app.svc.resolve_txn(dtid).await),
-        _ => error_response(&invalid(format!(
-            "POST /admin/v1/txns/{name}: expected {{dtid}}:resolve"
-        ))),
-    }
 }
 
 async fn not_routed() -> Response {

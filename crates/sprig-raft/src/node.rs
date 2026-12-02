@@ -411,6 +411,34 @@ struct Group {
     removed_at: u64,
 }
 
+/// Whether a replica created again after its removal at `removed_at` drops
+/// a vote request (SE1155). Its earlier incarnation acknowledged entries up
+/// to the removal, which may have counted toward their commit (the joint
+/// configuration that removed it needed it); the new one starts with an
+/// empty log, so it would grant its vote to any candidate, even one that
+/// lacks those entries and still lists this node as a voter (a replica cut
+/// off before the removal): that candidate wins with the old membership
+/// and overwrites what the new one committed (the simulator's split brains,
+/// seeds 7,304,905 and 7,309,864). Until its log reaches past the removal
+/// it answers no vote, as before it was created again (a vote request
+/// never creates a replica over a tombstone). The leader that re-added it
+/// needs no vote from it: it is a learner, and a promotion comes after the
+/// re-add, which is past the removal.
+fn refuses_vote_after_removal(g: &Group, m: &Message) -> bool {
+    if g.removed_at == 0 || g.raw.raft.raft_log.last_index() > g.removed_at {
+        return false;
+    }
+    tracing::debug!(
+        group = g.id,
+        from = m.from,
+        term = m.term,
+        candidate_last = m.index,
+        removed_at = g.removed_at,
+        "raft: a vote request to a replica created again after its removal was dropped; it votes once its log is past the removal"
+    );
+    true
+}
+
 /// The most time one driver turn spends applying committed entries: past
 /// it, what is left waits for the next turn, so the driver goes back to
 /// its messages and ticks (heartbeats, votes, replies) in between. A
@@ -3377,6 +3405,13 @@ impl Node {
                         continue;
                     }
                     if t == MessageType::MsgSnapshot && self.refuses_stale_snapshot(&g, &m) {
+                        continue;
+                    }
+                    if matches!(
+                        t,
+                        MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
+                    ) && refuses_vote_after_removal(&g, &m)
+                    {
                         continue;
                     }
                     if t == MessageType::MsgSnapshot && self.start_restore(&cell, &mut g, &m) {

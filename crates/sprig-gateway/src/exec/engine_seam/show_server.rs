@@ -9,7 +9,7 @@
 //! | `SHOW [STORAGE] ENGINES` | the one engine, `InnoDB DEFAULT` |
 //! | `SHOW PLUGINS` | none: the engine loads no plugins |
 //! | `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE \| WHERE]` | the variables the gateway answers `@@x` for, with the session's values |
-//! | `SHOW [GLOBAL \| SESSION] STATUS [LIKE \| WHERE]` | the session's counters, `Uptime`, `Questions` |
+//! | `SHOW [GLOBAL \| SESSION] STATUS [LIKE \| WHERE]` | the session's counters, `Uptime`, `Questions`, and the server-wide rows drivers read: `Threads_connected`, `Threads_running`, `Connections`, `Max_used_connections` (the tenant's sessions on this gateway), `Ssl_cipher`, ... (SE1172) |
 //!
 //! The columns are each server's (captured from MariaDB 11.8 and MySQL 8.4
 //! on 28 November 2026); `ENGINES` and `PLUGINS` take no filter on either

@@ -1,0 +1,26 @@
+suite = "repl_gates"
+seed = 4700000938
+failure = "SE1156: a leader cut off by a one-way cut (n2, n3 -> n1) answered a FOR UPDATE from its own older state: repl client 1: a missing account"
+
+[[plan.faults]]
+at_ms = 619
+kind = "kill"
+node = "n3"
+
+[[plan.faults]]
+at_ms = 1885
+kind = "pause"
+node = "n1"
+for_ms = 2102
+
+[[plan.faults]]
+at_ms = 3069
+kind = "one_way"
+from = ["n2", "n3"]
+to = ["n1"]
+for_ms = 2921
+
+[[plan.faults]]
+at_ms = 4526
+kind = "kill"
+node = "n2"

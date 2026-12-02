@@ -20,7 +20,8 @@
 #   sink-faults.sh down
 #
 # Runs against the CI stack (.github/actions/sprig-stack with the amqp
-# listener: tenant acme, login acme.app, MySQL persona 127.0.0.1:13306).
+# listener and a worker: tenant acme, login acme.app, MySQL persona
+# 127.0.0.1:13306, the Admin API at SPRIG_ADMIN).
 # Every client names its host and port. Images are pinned; containers get
 # at most 768 MB (toxiproxy 128 MB) and are removed by `down`.
 set -euo pipefail
@@ -29,13 +30,19 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 net=ci-sinkf
 toxi=http://127.0.0.1:${SPRIG_CI_TOXI_API:-28474}
 sql_port=${SPRIG_CI_SQL_PORT:-13306}
+admin=${SPRIG_ADMIN:-http://127.0.0.1:13280}
 user=${SPRIG_CI_SQL_USER:-acme.app}
 pass=${SPRIG_CI_SQL_PASSWORD:-sprig-dev-app}
 mariadb_image=${SPRIG_CI_MARIADB_IMAGE:-mariadb:11.8.9}
 kafka_image=apache/kafka:3.9.0
 pg_image=postgres:16.10
-minio_image=quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
-mc_image=quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z
+# MinIO's own images (quay.io/minio, Docker Hub minio/minio) stopped being
+# pullable in late 2025; Chainguard's builds, pinned by digest (multi-arch
+# index, 2 Dec 2026). The client image has no shell: mc runs alone, with
+# its target in MC_HOST_l instead of an alias.
+minio_image=cgr.dev/chainguard/minio@sha256:fdbc0d5b977a24ad86a8525f49c6bec64fe869742f92b9009957e67f80729ae4
+mc_image=cgr.dev/chainguard/minio-client@sha256:955cfc89a3fb595fa4424fbcbc667a3852a49d445c4ce7c67c0bd4a6ac60530e
+mc_host=MC_HOST_l=http://ci:ci-secret-key@ci-sinkf-minio:9000
 toxi_image=ghcr.io/shopify/toxiproxy:2.12.0
 py_image=${SPRIG_CI_PY_IMAGE:-python:3.12.12-slim-bookworm}
 out=target/ci-results/sink-faults
@@ -74,16 +81,16 @@ up() {
     curl -fsS -X POST "$toxi/proxies" -d '{"name":"s3","listen":"0.0.0.0:29001","upstream":"ci-sinkf-minio:9000"}' >/dev/null
     timeout 120 bash -c 'until docker exec ci-sinkf-pg pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; do sleep 2; done'
     timeout 180 bash -c 'until docker exec ci-sinkf-kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:29092 >/dev/null 2>&1; do sleep 3; done'
-    timeout 120 bash -c "until docker run --rm --network $net --entrypoint sh $mc_image -c 'mc alias set l http://ci-sinkf-minio:9000 ci ci-secret-key >/dev/null && mc mb -p l/qcr' >/dev/null 2>&1; do sleep 2; done"
+    timeout 120 bash -c "until docker run --rm --network $net -e $mc_host $mc_image mb -p l/qcr >/dev/null 2>&1; do sleep 2; done"
     # Sinks may reach the proxies; short retries so the faults show in
     # minutes, and pausing after 1 minute for the long faults.
-    target/release/sprigctl --endpoint http://127.0.0.1:7480 settings set sink.destination_allowlist \
+    target/release/sprigctl --endpoint "$admin" settings set sink.destination_allowlist \
         '["127.0.0.1:29093","127.0.0.1:25433","127.0.0.1:29001"]' --scope global --reason ci-sink-faults
     # The proxies are on this machine: internal addresses, which the
     # allowlist opens only together with the operator's own list.
-    target/release/sprigctl --endpoint http://127.0.0.1:7480 settings set sink.internal_destinations \
+    target/release/sprigctl --endpoint "$admin" settings set sink.internal_destinations \
         '["127.0.0.1:29093","127.0.0.1:25433","127.0.0.1:29001"]' --scope global --reason ci-sink-faults
-    target/release/sprigctl --endpoint http://127.0.0.1:7480 settings set sink.pause_after_minutes 1 \
+    target/release/sprigctl --endpoint "$admin" settings set sink.pause_after_minutes 1 \
         --scope tenant:acme --reason ci-sink-faults
     sql "CREATE DATABASE IF NOT EXISTS qcr"
     say "up"
@@ -101,8 +108,7 @@ count() {
     kafka) docker run --rm --network "container:ci-sinkf-kafka" --entrypoint /opt/kafka/bin/kafka-console-consumer.sh \
                "$kafka_image" --bootstrap-server 127.0.0.1:29092 --topic "$q" --from-beginning \
                --isolation-level read_committed --timeout-ms 5000 2>/dev/null ;;
-    s3) docker run --rm --network "$net" --entrypoint sh "$mc_image" -c \
-            "mc alias set l http://ci-sinkf-minio:9000 ci ci-secret-key >/dev/null && for o in \$(mc find l/qcr/$q/); do mc cat \$o; done" 2>/dev/null |
+    s3) docker run --rm --network "$net" -e "$mc_host" "$mc_image" find "l/qcr/$q/" --exec "mc cat {}" 2>/dev/null |
             gunzip -c 2>/dev/null ;;
     pg) docker exec ci-sinkf-pg psql -h 127.0.0.1 -p 5432 -U postgres -d qcr -At \
             -c "SELECT '\"n\": ' || n FROM \"$q\"" 2>/dev/null ;;

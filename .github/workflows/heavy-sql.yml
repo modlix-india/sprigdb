@@ -9,8 +9,8 @@
 #   hibernate-orm    Hibernate ORM 6.6.33's own hibernate-core suite
 #                    (-Pdb=mysql_ci), in shards by package
 #
-# Each job starts a SprigDB stack (.github/actions/sprig-stack: Compose's
-# MariaDB 11.8 node and a release gateway, tenant acme) and a reference
+# Each job starts a SprigDB stack (.github/actions/sprig-stack: the
+# engine-only stack of tools/live/stack.sh, tenant acme) and a reference
 # server (deploy/compose/ci/refs.sh: MySQL 8.4.11 or MariaDB 11.8.9, 3 GB),
 # runs the suite on the reference, then through the gateway's port for the
 # same persona (deploy/compose/ci/sql-suite.sh). It fails only on an outcome
@@ -110,7 +110,7 @@ jobs:
           name: heavy-sql-${{ matrix.suite }}-${{ strategy.job-index }}
           path: |
             target/ci-results
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()
@@ -152,7 +152,7 @@ jobs:
           name: heavy-sql-hibernate-orm-${{ matrix.shard }}
           path: |
             target/ci-results
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()
@@ -200,7 +200,7 @@ jobs:
           name: heavy-sql-tier2-${{ matrix.framework }}
           path: |
             target/ci-results
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()

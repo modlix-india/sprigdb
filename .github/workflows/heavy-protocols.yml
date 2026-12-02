@@ -1,6 +1,6 @@
 # Heavy client suites of the non-SQL protocols, too big for a laptop.
 # Nightly and on demand. Each job starts a SprigDB stack
-# (.github/actions/sprig-stack: Compose, a release gateway in catalog mode,
+# (.github/actions/sprig-stack: the engine-only stack of tools/live/stack.sh,
 # tenant acme, login acme.app / sprig-dev-app) with the protocol's listener
 # (deploy/compose/ci/listeners.sh), starts a pinned reference server, runs
 # the suite on the reference and then through SprigDB, and compares the two
@@ -15,7 +15,7 @@
 #   kafka     Apache Kafka 3.9.0 reference: kafka-python, the Java client
 #             through the image's own tools, franz-go, Confluent.Kafka
 #             (deploy/compose/clients-kafka)
-#   mongoose  MongoDB 8.0.34 reference: Mongoose 8.24.8's whole suite in 8
+#   mongoose  MongoDB 7.0.48 reference: Mongoose 8.24.8's whole suite in 8
 #             shards (deploy/compose/clients-mongo)
 #   neo4j     Neo4j 5.26.0 reference: the drivers' testkit through the Python,
 #             Go and Java drivers (deploy/compose/clients-bolt)
@@ -76,7 +76,7 @@ jobs:
           path: |
             target/ci-results
             !target/ci-results/**/cache
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()
@@ -113,7 +113,7 @@ jobs:
           name: heavy-kafka-${{ matrix.check }}
           path: |
             target/ci-results
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()
@@ -151,9 +151,11 @@ jobs:
       - uses: ./.github/actions/sprig-stack
         with:
           listeners: mongo
-      - name: Start the MongoDB 8.0.34 reference (one-node replica set, for transactions)
+      - name: Start the MongoDB 7.0.48 reference (one-node replica set, for transactions)
+        # 7.0.48, not 8.0.34: mongod 8.0.34 exits at start on Linux 6.19 and newer kernels
+        # (7.0 included) with "a known incompatibility" (SERVER-121912).
         run: |
-          docker run -d --name ci-ref-mongo --memory 2g -p 127.0.0.1:27017:27017 mongo:8.0.34 --replSet rs0 --bind_ip_all
+          docker run -d --name ci-ref-mongo --memory 2g -p 127.0.0.1:27017:27017 mongo:7.0.48 --replSet rs0 --bind_ip_all
           timeout 120 bash -c 'until docker exec ci-ref-mongo mongosh --quiet --eval "db.runCommand({ping: 1}).ok" >/dev/null 2>&1; do sleep 2; done'
           docker exec ci-ref-mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
           timeout 120 bash -c 'until docker exec ci-ref-mongo mongosh --quiet --eval "db.hello().isWritablePrimary" | grep -q true; do sleep 2; done'
@@ -178,7 +180,7 @@ jobs:
           path: |
             target/ci-results
             target/clients-mongo/results
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()
@@ -230,7 +232,7 @@ jobs:
           path: |
             target/ci-results
             !target/ci-results/**/work
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()

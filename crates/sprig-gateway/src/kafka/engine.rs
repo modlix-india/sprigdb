@@ -173,6 +173,15 @@ impl Gate for GatewayGate {
         self.data.limits(p).await
     }
 
+    fn named_leader(&self, unit: u64) -> bool {
+        // As Metadata reads it (`cluster.rs`): this node leads the unit, or
+        // no replica has started it and its first write starts it here.
+        matches!(
+            crate::node_engine::unit_leader(unit),
+            crate::node_engine::UnitLeader::Here | crate::node_engine::UnitLeader::Any
+        )
+    }
+
     async fn fan_in(&self, p: &Principal) -> Vec<sprig_streams::seg::kafka::FanInTopic> {
         match self.data.catalog_res(p).await {
             Ok(cat) => (*self.data.fan_in_topics(p, &cat).await).clone(),

@@ -14,7 +14,7 @@
 #   redis         the gateway's Redis listener against a reference Redis 7.4.11
 #                 (sprig-redis: diff_live, all but the sharded case). Needs Docker
 #                 and the stack's binaries.
-#   mongo         the gateway's MongoDB listener against a reference MongoDB 8.0.34
+#   mongo         the gateway's MongoDB listener against a reference MongoDB 7.0.48
 #                 (sprig-proto-mongo: driver_live, expr_live, stage_diff_live).
 #                 Needs Docker and the stack's binaries.
 #   elle          Elle list-append on engine databases (sprig-testkit: elle_engine) on a
@@ -65,8 +65,11 @@ ref_redis() { # a reference Redis on 127.0.0.1:$REF
     die "the reference Redis didn't start"
 }
 ref_mongo() { # a reference MongoDB on 127.0.0.1:$REF+1
+    # 7.0.48, not 8.0.34: mongod 8.0.34 exits at start on Linux 6.19 and newer kernels
+    # (7.0 included) with "a known incompatibility" (SERVER-121912). The recorded corpora
+    # in the tests stay MongoDB 8.0.34's answers.
     docker rm -f "$MONGO_REF" >/dev/null 2>&1 || true
-    docker run -d --name "$MONGO_REF" --memory 768m -p "127.0.0.1:$((REF + 1)):27017" mongo:8.0.34 \
+    docker run -d --name "$MONGO_REF" --memory 768m -p "127.0.0.1:$((REF + 1)):27017" mongo:7.0.48 \
         --wiredTigerCacheSizeGB 0.25 >/dev/null
     for _ in $(seq 1 120); do
         docker exec "$MONGO_REF" mongosh --quiet --eval 'db.runCommand({ping: 1}).ok' 2>/dev/null | grep -q 1 && return

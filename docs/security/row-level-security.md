@@ -199,6 +199,7 @@ Policies are table policies, so they apply wherever the table's rows go:
 | Change streams, Kafka change topics, stream triggers, sinks | Each change record is filtered by the reader's `SELECT` policies, over its before and after images: an update whose row becomes visible arrives as an insert, one that becomes hidden as a delete |
 | Redis keyspace notifications | Filtered the same way, per key |
 | Redis hashes, sets, lists and sorted sets | Their elements follow the policies of the key-value table, so a user sees only the elements of keys they may read |
+| Key-value API namespaces on the storage engine (REST and gRPC `Get`, `Put`, `Delete`, `Scan`, `Exec`) | Policies go on the namespace's key table `db.<ns>`; each call asks the caller's SQL session about its keys, so hidden keys read as absent and writes outside the policies answer 39363; scripts and commands whose keys can't be told answer 39366; the element relations (`<ns>__hash` and the rest) follow the key table, and a policy on one answers 39364. See [Key-value](../data-models/key-value.md#api-namespaces-on-the-storage-engine) |
 | `LOAD DATA` into a protected table | The engine's write checks |
 
 Change records carry some columns in another form than the table, and the filter reads them back as the table types them: binary strings (such as a key-value table's key) as their bytes, `TIMESTAMP` values in the reader's time zone, and `ENUM` and `SET` values as their members' text when the policy compares them with string literals. A policy that uses an `ENUM` or `SET` column any other way, or reads a bit, spatial or vector column, hides every change record of the table from the users it binds; the table itself is filtered as usual.
@@ -271,6 +272,7 @@ The rules:
 
 ## Not supported yet
 
+- **Redis databases on the storage engine.** A Redis database (`redis.db<n>`) on the engine has no catalog object, so it takes no policy yet; per-key policies work on key-value API namespaces.
 - **Claims without a token.** Password logins (HTTP Basic with a password among them) and API keys carry no token, so `SPRIG_CLAIM` returns `NULL` there; put per-user values in account attributes and read them with `SPRIG_USER_ATTR`.
 
 ## Related

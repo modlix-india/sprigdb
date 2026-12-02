@@ -44,7 +44,7 @@ use tokio::sync::Notify;
 use crate::frontend::{Protocol, TlsInfo};
 
 pub use disconnect::{StatementEnd, client_gone, peer_closed, tcp_of, watch_statement};
-pub use table::SessionTable;
+pub use table::{SessionTable, TenantThreads};
 pub use task::PANICS_METRIC;
 
 /// Bits of a connection id that hold the gateway's registration slot.
@@ -589,7 +589,18 @@ impl Session {
             a.tenant = principal.tenant;
             a.user_id = principal.user_id;
         }
+        if let Some(t) = principal.tenant {
+            self.registration.table.tenant_login(t);
+        }
         self.principal = Some(principal);
+    }
+
+    /// This session's tenant's sessions on this gateway, for `SHOW STATUS`
+    /// (SE1172); `None` before a tenant login.
+    #[must_use]
+    pub fn tenant_threads(&self) -> Option<TenantThreads> {
+        let t = self.principal.as_ref()?.tenant?;
+        Some(self.registration.table.tenant_threads(t))
     }
 
     /// Records the default database (the `db` column).

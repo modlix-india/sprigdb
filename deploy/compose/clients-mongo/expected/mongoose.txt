@@ -31,3 +31,9 @@ sprig fail *createCollection()*respects clusteredIndex* :: clustered collections
 
 # The test reads the host from a URI without credentials; SprigDB needs a login.
 sprig fail *openUri*with mongoose.createConnection()* :: the test's URI pattern doesn't allow user:password@
+
+# The storage engine refuses these (39960, not built yet): engine-stack
+# re-baseline of P3 slice 2, 2 Dec 2026 (SE914).
+sprig fail connections :: engine gap, refused on the storage engine (39960): helpers.createCollection(): fail: the create option 'capped' is not supported on collections stored on the SprigDB engine yet
+sprig fail geojson.near :: engine gap, refused on the storage engine (39960): fail: '2dsphere' indexes are not supported on collections stored on the SprigDB engine yet
+sprig fail model :: engine gap, refused on the storage engine (39960): querying: 2d.$nearSphere with invalid coordinate does not crash (gh-1874): fail: '2dsphere' indexes are not supported on collections stored on the Spr

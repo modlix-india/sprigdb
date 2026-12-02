@@ -2620,7 +2620,7 @@ impl PassSession {
             return Ok(Some(step));
         }
         // A `SET` of session variables the gateway keeps.
-        if let Some(step) = Box::pin(self.engine_set(cx, cat, sql, more, out)).await? {
+        if let Some(step) = Box::pin(self.engine_set(cx, cat, current, sql, more, out)).await? {
             return Ok(Some(step));
         }
         // `SET @x = ...`, and reads of variables, kept in the gateway.

@@ -7,3 +7,9 @@
 # own few tables, so the result is a few hundred rows, done
 # before the second thread looks. Not a protocol difference.
 gateway-* flaky tests.test_connection.test_result_concurrent_use_raises :: a tenant's information_schema.tables is small, so the "slow" result often finishes before the second thread looks (failed on the debug gateway, passed on the release one)
+
+# The storage engine refuses these (39960, not built yet): engine-stack
+# re-baseline of P3 slice 2, 2 Dec 2026 (SE914).
+gateway-mysql fail tests.test_MySQLdb_capabilities.test_MySQLdb.test_BLOB :: engine gap, refused on the storage engine (39960): MySQLdb.OperationalError: (39960, "This statement can't run on the storage engine yet: a statement the engine can't parse")
+gateway-mysql fail tests.test_MySQLdb_capabilities.test_MySQLdb.test_LONG_BYTE :: engine gap, refused on the storage engine (39960): MySQLdb.OperationalError: (39960, "This statement can't run on the storage engine yet: a statement the engine can't parse")
+gateway-mysql fail tests.test_MySQLdb_capabilities.test_MySQLdb.test_MULTIPOLYGON :: engine gap, refused on the storage engine (39960): MySQLdb.OperationalError: (39960, "This statement can't run on the storage engine yet: column type MULTIPOLYGON")

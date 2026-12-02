@@ -635,21 +635,21 @@ A waiting search gives up after `search.wait_timeout_ms` (2000) with 39826, whic
 
 ## Building and rebuilding
 
-A new index, or a new copy, is filled in this order of preference: from a ready copy of the same generation on another worker, from the newest snapshot, or from MariaDB. A build from MariaDB reads the object in pages of 2,000 rows by key as the index's creator, then follows the change feed from where it started. A copy whose position is no longer in the binary log builds again from MariaDB.
+On the storage engine, a node builds a table's search indexes itself, from the table's rows, and keeps them current as it applies each commit. No worker builds them, and there are no copies or snapshots to manage: the search workers of the earlier layout were removed on 2 December 2026. `SHOW SEARCH INDEXES` shows a new index as `building on this node` until it has caught up. `ALTER SEARCH INDEX ... ADD FIELD`, `DROP FIELD` and `REBUILD` build a new generation the same way, and the old generation serves until the new one is ready.
 
-`ALTER SEARCH INDEX ... ADD FIELD`, `DROP FIELD` and `REBUILD` raise the index's generation, and new copies are built for it. An operator can do the same with `sprigctl search rebuild acme shop.product_text`. While a copy is being built, searches wait for it up to `search.wait_timeout_ms`, then fail with 39824, which is safe to retry.
-
-The lowest-numbered ready copy writes a snapshot every `search.snapshot_interval_minutes` (60), and the last `search.snapshot_keep` (3) are kept. Operators can list indexes and their copies with `sprigctl search list acme` and `sprigctl search show acme shop.product_text`. See [sprigctl](../tools/sprigctl.md).
+In the earlier MariaDB layout, a new index or copy was filled from a ready copy on another worker, the newest snapshot, or MariaDB, and followed the change feed; while a copy was being built, searches waited up to `search.wait_timeout_ms`, then failed with 39824, which is safe to retry. `sprigctl search list`, `show` and `rebuild` manage those copies on workers, so they list nothing for tables on the storage engine; use `SHOW SEARCH INDEXES` and `ALTER SEARCH INDEX ... REBUILD` there. See [sprigctl](../tools/sprigctl.md).
 
 ## Sharding
 
-An index's partitions are hash buckets of the keys, not shards, and each copy follows the change feed of every cluster that holds the object. When a table group is split, merged or moved, the search index needs no change. The rows that searches return are read back through the normal routing, from whichever shard holds them.
+On the storage engine, a search index is kept beside its table's data, in each unit that holds the table's rows. When a unit moves to another node, the node that receives it builds the unit's indexes from its rows, so the index needs no change of its own.
+
+In the earlier MariaDB layout, an index's partitions were hash buckets of the keys, not shards, and each copy followed the change feed of every cluster that held the object; the rows that searches return were read back through the normal routing.
 
 ## Security
 
 - A search needs `SELECT` on the indexed object.
 - Copies are built without row-level security, and every hit is read back through your session, so you only get rows you may see. For a user bound by a row policy on the object, counts and facets cover only the rows that user may see; past `search.max_window` matches, such a count fails with 39827. Scores still use statistics over all rows.
-- Search index files hold the indexed words. Keep `SPRIG_SEARCH_DIR` and `SPRIG_SEARCH_SNAPSHOTS` on encrypted disks.
+- Search index files hold the indexed words. On the storage engine they live in the node's engine directory; keep it on an encrypted disk. In the earlier layout, keep `SPRIG_SEARCH_DIR` and `SPRIG_SEARCH_SNAPSHOTS` on encrypted disks.
 
 ## Settings
 
@@ -657,7 +657,7 @@ All `search.*` settings are set at dc or global scope and apply live.
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
-| `search.copies` | int | `2` | Copies per index on workers; `0` keeps copies in gateways (0 to 8) |
+| `search.copies` | int | `2` | Earlier layout only: copies per index on workers; `0` keeps copies in gateways (0 to 8) |
 | `search.commit_interval_ms` | int | `500` | Commit period |
 | `search.default_consistency` | text | `stale_ok` | `stale_ok`, `own_writes` or `latest` |
 | `search.wait_timeout_ms` | int | `2000` | Longest wait for consistency or a building copy |
@@ -671,10 +671,8 @@ All `search.*` settings are set at dc or global scope and apply live.
 | `search.writer_memory_mb` | int | `32` | Indexing memory per partition |
 | `search.fulltext_ddl` | text | `convert` | MySQL `FULLTEXT` DDL: `convert`, `mariadb` or `reject` |
 | `search.max_indexes_per_object` | int | `4` | Search indexes per object (1 to 64) |
-| `search.snapshot_interval_minutes` | int | `60` | Snapshot period |
-| `search.snapshot_keep` | int | `3` | Snapshots kept |
 
-Processes that hold copies read these environment variables:
+In the earlier layout, processes that hold copies read these environment variables (they don't apply on the storage engine):
 
 | Variable | Meaning |
 |---|---|
@@ -696,7 +694,6 @@ Processes that hold copies read these environment variables:
 | `sprig_search_remote_queries_total` | counter | `result` | Searches sent to copies on workers |
 | `sprig_search_gateway_copies_total` | counter | none | Searches answered from a gateway's own copy |
 | `sprig_search_seed_page_seconds` | histogram | none | Time per page read while filling a copy |
-| `sprig_search_snapshot_bytes_total` | counter | none | Snapshot bytes written |
 | `sprig_search_top_k_total` | counter | `result` | SQL statements asking for the best rows of one search: `paged` (read a page at a time) or `every_hit` |
 | `sprig_search_like_total` | counter | `result` | `LIKE` conditions on a column with a `SUBSTRING` field, with `search.like_acceleration` on: `narrowed` or `scan` |
 

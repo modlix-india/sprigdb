@@ -1,9 +1,10 @@
 //! Sink tasks on the job runtime: `sink_task`,
 //! one job per task of a sink, long-running, submitted by the controller's
 //! `sinks` loop from the DC's sink index. The job body is
-//! [`sprig_sinks::job::run_sink_task`]; this module gives it the worker's
-//! catalogs, shard pools, the global tier (platform connections), the
-//! master key file (sink credentials) and the platform secret directory.
+//! [`sprig_sinks::job::run_sink_task`]; this module gives it the engine's
+//! catalog records, the global tier (platform connections), the master key
+//! file (sink credentials) and the platform secret directory. Tenants have
+//! no MariaDB catalog or shards (SE445).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,10 +12,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mysql_async::Pool;
 use serde_json::{Value, json};
-use sprig_catalog::CatalogLocator;
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_controller::catalogs::{ClusterPools, ShardMapLocator};
 use sprig_controller::dispatch::JobClass;
 use sprig_meta::MetaStore;
 use sprig_sinks::job::{SinkEnv, run_sink_task_of};
@@ -23,7 +22,6 @@ use sprig_sinks::model::{SinkId, TaskNo};
 use sprig_sinks::runtime::{Cancel, TaskEnd};
 use sprig_sinks::secrets::SinkKeyring;
 
-use crate::logic::LogicEnv;
 use crate::runtime::{JobCtx, JobHandler};
 
 /// What sink tasks share.
@@ -31,8 +29,6 @@ use crate::runtime::{JobCtx, JobHandler};
 pub struct SinksEnv {
     dc: Arc<dyn MetaStore>,
     global: Arc<dyn MetaStore>,
-    pools: Arc<dyn ClusterPools>,
-    locator: Arc<ShardMapLocator>,
     keyring: Option<Arc<dyn SinkKeyring>>,
     /// `SPRIG_SINK_SECRET_DIR`, which overrides `sink.platform_secret_dir`.
     secret_dir: Option<PathBuf>,
@@ -45,19 +41,11 @@ pub struct SinksEnv {
     rls: Option<Arc<RlsCatalogs>>,
 }
 
-/// The most tenant ids worker-run code's context inlines for its
-/// definer's subtree sets (the hard bound of `rls.inline_subtree_max`):
-/// about 1.3 MB of JSON, well under `max_allowed_packet`.
-pub(crate) const WORKER_SUBTREE_MAX: usize = 100_000;
-
 /// Tenant catalogs with the identity and authorization modules (users,
 /// grants, row-level security), cached two seconds per tenant: what a change
 /// sink's owner may see, checked before each batch.
 pub(crate) struct RlsCatalogs {
     source: sprig_catalog::cache::RecordsSource,
-    /// The global tier (the tenant directory) and the worker's settings:
-    /// definers' subtree sets. `None`: they stay empty.
-    tree: Option<(Arc<dyn MetaStore>, crate::settings::WorkerSettings)>,
     cache: std::sync::Mutex<
         std::collections::HashMap<
             TenantId,
@@ -105,20 +93,8 @@ impl RlsCatalogs {
             .ok()
             .map(|source| Self {
                 source,
-                tree: None,
                 cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             })
-    }
-
-    /// Reads definers' tenant subtrees from `global`'s directory, for
-    /// [`Self::context`] (`settings`: the tenant's settings, read there).
-    pub(crate) fn with_tree(
-        mut self,
-        global: Arc<dyn MetaStore>,
-        settings: crate::settings::WorkerSettings,
-    ) -> Self {
-        self.tree = Some((global, settings));
-        self
     }
 
     async fn catalog(&self, tenant: TenantId) -> Result<Arc<sprig_catalog::TenantCatalog>> {
@@ -219,99 +195,6 @@ impl RlsCatalogs {
             lctn,
         ))
     }
-
-    /// The `@sprig_rls` context of user `user` (the row-level security JSON, as
-    /// the gateway builds it for a session): what MariaDB's policy views
-    /// and write triggers apply while worker-run code of that definer runs.
-    /// `None` when the tenant has no row-level security. Claims are absent
-    /// (no token: a claim is a session's). The definer is a user of the
-    /// tenant, so its subtree sets are the tenant's, as for a definer
-    /// routine in the gateway: `"sub"` the tenant's subtree, `"man"` the
-    /// same when the definer administers the tenant. They are read only
-    /// when a policy of the tenant names the subtree functions, and are
-    /// inlined at any size up to [`WORKER_SUBTREE_MAX`], also above
-    /// `rls.inline_subtree_max`: the subtree table's view reads the session
-    /// account's tenant, and worker-run code runs as `sprig_ctl`, so it
-    /// can't read that table; the context is set once per run, and MariaDB
-    /// reads the list once per statement. They stay empty (those policies
-    /// then show nothing) without a directory, when reading it fails, or
-    /// past [`WORKER_SUBTREE_MAX`].
-    pub(crate) async fn context(&self, tenant: TenantId, user: u32) -> Result<Option<String>> {
-        use sprig_auth::authz::{Action, AuthzState, CompiledPrivileges, Target};
-        let cat = self.catalog(tenant).await?;
-        let Some(state) = sprig_auth::authz::rls::RlsState::of(&cat) else {
-            return Ok(None);
-        };
-        let names_tree = state.rows().policies.iter().any(|p| {
-            [p.using_expr.as_deref(), p.check_expr.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|e| e.to_ascii_uppercase().contains("SPRIG_TENANT_"))
-        });
-        let authz = AuthzState::of(&cat).ok_or_else(|| {
-            SprigError::new(
-                SprigCode::RlsUnsupported,
-                "no grants to compile the definer's policies",
-            )
-        })?;
-        let u = sprig_common::ids::UserId(user);
-        let row = sprig_auth::TenantAuth::of(&cat)
-            .and_then(|a| a.user(u))
-            .map(|x| x.row.clone())
-            .ok_or_else(|| {
-                SprigError::new(
-                    SprigCode::RlsUnsupported,
-                    format!("the definer (user {user}) is gone"),
-                )
-            })?;
-        let c = CompiledPrivileges::compile(authz, u, &authz.granted_roles(u));
-        let r = sprig_auth::authz::rls::compile(&cat, &c, u);
-        let tree = match &self.tree {
-            Some((global, settings)) if names_tree => {
-                match sprig_auth::authz::rls::directory_subtree(global.as_ref(), tenant.0).await {
-                    Ok(t) => {
-                        if t.len() <= WORKER_SUBTREE_MAX {
-                            let max = settings.tenant_get(
-                                tenant,
-                                &sprig_auth::authz::settings::RLS_INLINE_SUBTREE_MAX,
-                            );
-                            if t.len() as u64 > max {
-                                tracing::debug!(%tenant, tenants = t.len(), max, "worker-run code: tenant subtree above rls.inline_subtree_max, inlined in its context");
-                            }
-                            t
-                        } else {
-                            tracing::warn!(%tenant, tenants = t.len(), max = WORKER_SUBTREE_MAX, "worker-run code: tenant subtree too large to inline, its subtree policies show nothing");
-                            Vec::new()
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(%tenant, error = %e, "worker-run code: tenant subtree not read, its subtree policies show nothing");
-                        Vec::new()
-                    }
-                }
-            }
-            _ => Vec::new(),
-        };
-        let admin = c.everything || c.allows(Action::TenantAdmin, Target::Tenant);
-        let managed = if admin { tree.clone() } else { Vec::new() };
-        let v = json!({
-            "b": u8::from(r.bypass),
-            "x": r.exempt.iter().map(|o| o.0).collect::<Vec<_>>(),
-            "p": r.policy_ids,
-            "s": {
-                "user": format!("{}@{}", row.name, row.host),
-                "uid": user,
-                "tid": tenant.0,
-                "htid": tenant.0,
-                "space": (row.home_space_id != 0).then_some(row.home_space_id),
-                "claims": Value::Null,
-                "attrs": row.attributes.clone().unwrap_or(Value::Null),
-                "sub": tree,
-                "man": managed,
-            }
-        });
-        Ok(Some(v.to_string()))
-    }
 }
 
 impl std::fmt::Debug for SinksEnv {
@@ -323,13 +206,14 @@ impl std::fmt::Debug for SinksEnv {
 }
 
 impl SinksEnv {
-    /// The logic jobs' catalogs and pools, the global tier, and the key
+    /// The DC and global tiers, the worker's live settings, and the key
     /// file (`[gateway] workload_key_file`, the master secrets that workload
     /// credentials and sink secrets derive their keys from). `SPRIG_SINK_SECRET_DIR` overrides
     /// `sink.platform_secret_dir`.
     #[must_use]
     pub fn new(
-        env: &LogicEnv,
+        dc: Arc<dyn MetaStore>,
+        settings: crate::settings::WorkerSettings,
         global: Arc<dyn MetaStore>,
         key_file: Option<&std::path::Path>,
         worker: &str,
@@ -344,14 +228,12 @@ impl SinksEnv {
             },
         );
         Self {
-            dc: Arc::clone(&env.dc),
+            dc,
             global,
-            pools: Arc::clone(&env.pools),
-            locator: Arc::clone(&env.locator),
             keyring,
             secret_dir: std::env::var_os("SPRIG_SINK_SECRET_DIR").map(PathBuf::from),
             worker: worker.to_owned(),
-            settings: env.settings.clone(),
+            settings,
             peer: None,
             rls: RlsCatalogs::new().map(Arc::new),
         }
@@ -365,11 +247,20 @@ impl SinksEnv {
     }
 }
 
+/// 39070 for a tenant's MariaDB catalog or shard: there is none.
+fn no_mariadb(tenant: TenantId) -> SprigError {
+    SprigError::new(
+        SprigCode::CatalogUnavailable,
+        format!("catalog unavailable: tenant {tenant}'s catalog is engine records only"),
+    )
+}
+
 #[async_trait]
 impl SinkEnv for SinksEnv {
+    // No tenant has a MariaDB catalog or shards (SE445): the answer an
+    // engine tenant's never-connecting pool gave, at once (SE924).
     async fn catalog(&self, tenant: TenantId) -> Result<(Pool, String)> {
-        let ep = self.locator.writer(tenant).await?;
-        Ok((ep.pool, ep.store.schema().to_owned()))
+        Err(no_mariadb(tenant))
     }
 
     fn records(&self) -> Arc<dyn sprig_catalog::RecordStore> {
@@ -381,15 +272,7 @@ impl SinkEnv for SinksEnv {
     }
 
     async fn shard_pool(&self, tenant: TenantId) -> Result<Pool> {
-        let cluster = self.locator.cluster_of(tenant).await?.ok_or_else(|| {
-            let mut e = SprigError::new(
-                SprigCode::TenantNotReady,
-                format!("tenant {tenant} has no shard map here"),
-            );
-            e.retryable = true;
-            e
-        })?;
-        self.pools.writer(&cluster).await
+        Err(no_mariadb(tenant))
     }
 
     fn dc(&self) -> Arc<dyn MetaStore> {

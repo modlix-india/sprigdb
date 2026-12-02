@@ -34,11 +34,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
-# The live suite runs the copy worker for materialized copies in the test
-# process.
-sprig-cluster.workspace = true
+# The live suite checks the DC's workers and jobs before its model tests.
 sprig-controller = { path = "../sprig-controller" }
-sprig-worker = { path = "../sprig-worker" }
 
 [lints]
 workspace = true

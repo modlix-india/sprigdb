@@ -5,22 +5,18 @@
 //! and every job resolves its keys from the current snapshot when it uses
 //! them, never once at the start:
 //!
-//! - mover jobs: `mover.*` for the job's tenant and source cluster, at the
-//!   claim and then every second while the job runs (chunks, batches,
-//!   ticks, cutover attempts, the retention's end);
-//! - trigger jobs: `logic.trigger_*` at each failure (lanes when the job
-//!   starts), from the trigger's table, its database and its tenant over
-//!   the etcd scopes ([`LogicScope`]);
-//! - the key-value sweeper: `kv.*` at each pass;
-//! - stream sequencers and sinks: `stream.*` and `sink.*` from the tenant
-//!   catalog's rows over the global value (no longer the default).
+//! - trigger jobs on streams and queues: `logic.trigger_*` at each failure
+//!   (lanes when the job starts), from the trigger's table, its database
+//!   and its tenant over the etcd scopes ([`LogicScope`]);
+//! - sinks: `sink.*` from the tenant catalog's rows over the global value
+//!   (no longer the default).
 //!
 //! A change therefore reaches running jobs within the mirror's watch round
 //! trip plus one second, inside the 2 s target for settings changes.
 //!
 //! Before this, the worker resolved nothing: every job ran on the
-//! registry's defaults, so a `mover.source_retain_hours`
-//! set at dc scope never reached a move, even after a restart.
+//! registry's defaults, so a value set at dc scope never reached a job,
+//! even after a restart.
 
 use std::sync::Arc;
 use std::time::Duration;

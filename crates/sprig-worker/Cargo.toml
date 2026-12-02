@@ -11,10 +11,6 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 gethostname.workspace = true
-# node_rebuild calls the nodes' agents.
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 metrics.workspace = true
 mysql_async.workspace = true
 serde.workspace = true
@@ -22,47 +18,24 @@ serde_json.workspace = true
 # Runs of triggers on streams and queues go to gateways
 # over the peer service.
 sprig-ai.workspace = true
-# Embedded columns: the local model, where it lives (`docs.model_dir`), and
-# the hidden columns' names.
-sprig-docs.workspace = true
-sprig-sql.workspace = true
-sprig-embed.workspace = true
 sprig-api.workspace = true
 # Sink owners' row-level security, checked by the worker.
 sprig-auth.workspace = true
-sprig-binlog.workspace = true
 sprig-catalog.workspace = true
 sprig-cluster.workspace = true
 sprig-common.workspace = true
-# The job runtime and the logic jobs.
+# Row security policies written as MongoDB filters, compiled to SQL.
+sprig-doc = { path = "../sprig-doc" }
+# The job runtime's dispatch, tenant scopes and catalog records.
 sprig-controller = { path = "../sprig-controller" }
-sprig-feed.workspace = true
-# The copy worker (inherit_copy jobs).
-sprig-inherit = { path = "../sprig-inherit" }
-# The graph mirror applier.
-sprig-graph = { path = "../sprig-graph" }
 sprig-logic = { path = "../sprig-logic" }
-# Stream sequencers.
-sprig-streams = { path = "../sprig-streams" }
 # Sink tasks.
 sprig-sinks = { path = "../sprig-sinks" }
-# The key-value sweeper.
-sprig-kv = { path = "../sprig-kv" }
-# The TTL monitor's deletes.
-sprig-doc = { path = "../sprig-doc" }
-bson = "=2.15.0"
 sprig-workload.workspace = true
 sprig-meta.workspace = true
-sprig-mover.workspace = true
 sprig-settings.workspace = true
-sprig-shard.workspace = true
-# The XA resolver drains prepared branches at mover cutovers.
-sprig-txn.workspace = true
 tokio.workspace = true
 tonic = { workspace = true, features = ["codegen", "channel", "tls-ring", "server"] }
-# The search role's copies and service.
-sprig-search.workspace = true
-tokio-stream = { workspace = true, features = ["net"] }
 tracing.workspace = true
 
 [dev-dependencies]

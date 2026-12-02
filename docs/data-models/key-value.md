@@ -20,7 +20,7 @@ On SprigDB's storage engine, each Redis database (`SELECT n`) is stored by the e
 - **Transactions and scripts.** `MULTI`/`EXEC` and Lua scripts commit once, whatever keys they touch: a tenant's Redis databases are all in its own unit.
 - **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. A write to one fails with 39729. They need `SELECT` on the table's name or on the database.
 - **Search** (`FT.CREATE`, `FT.SEARCH` with full-text terms, `KNN`, tags and numbers) works on database 0; see [Search](search.md#query-from-redis). `FT.AGGREGATE` isn't on the storage engine yet.
-- **Not on the storage engine yet:** sharding.
+- **Not on the storage engine yet:** sharding, and row-level security per key: a Redis database has no catalog object for a policy to attach to, so `CREATE POLICY ... ON redis.db0` finds no table. Use an API namespace (below) for keys that need per-user rules.
 
 ## API namespaces on the storage engine
 
@@ -31,8 +31,21 @@ On a database stored on the engine, each namespace you use through the REST and 
 - **Moving in.** A namespace made by the API before this change is copied in the first time a gateway uses it: every live key, element, expiry and version is kept, and then its old tables are dropped. While a large namespace is being copied, other calls get 39131, which is safe to retry.
 - **`Exec`** runs on database 0 of the namespace only (`SELECT` of another database is out of range) and `FT.*` commands are refused.
 - **Rights:** `Get` and `Scan` need `SELECT`, `Put` needs `INSERT` and `Delete` needs `DELETE`, on the namespace's name or its database (1142 otherwise); the first write, which makes the namespace, needs `CREATE`. `Exec` checks each command as port 6379 does. gRPC calls are sent to the node that leads the tenant's data, as REST calls are.
-- **From SQL**, a namespace reads as five read-only tables under its own name, in the namespace's database: `carts` (`k`, `type`, `v`, `expires_at`) and `carts__hash`, `carts__list`, `carts__set` and `carts__zset`, at the statement's snapshot. A write to one fails with 39729. A table, view, collection or stream of the same name comes first, so a later `CREATE TABLE carts` hides the namespace from SQL.
-- **Not on the storage engine yet:** key locations and `GeoSearch` (39960), and row-level security per key.
+- **From SQL**, a namespace reads as five read-only tables under its own name, in the namespace's database: `carts` (`k`, `type`, `v`, `expires_at`) and `carts__hash`, `carts__list`, `carts__set` and `carts__zset`, at the statement's snapshot. A write to one fails with 39729.
+- **Its names are reserved.** The five names are catalog objects of the namespace. `CREATE TABLE`, `CREATE VIEW`, `CREATE SEQUENCE` or `RENAME TABLE ... TO` one of them answers 1050; `DROP TABLE`, `ALTER TABLE` or `TRUNCATE` of one answers 1347 ("it is a key-value namespace"). Making a namespace under a name that a table, view or other relation already holds answers 1050. A namespace made before this change gets its objects the next time it is used.
+- **Grants.** `GRANT SELECT ON shop.carts TO ...` (and the other privileges) attach to the namespace, and the API and SQL both honour them.
+- **`DROP DATABASE`** deletes the keys of the database's namespaces, after the drop. If that clean-up is cut short (a restart), the next `DROP DATABASE` in the tenant finishes it.
+- **Row-level security per key.** Policies go on the namespace's key table, `db.<ns>`, as on any table:
+
+  ```sql
+  CREATE POLICY own_carts ON shop.carts FOR ALL TO PUBLIC
+    USING (k LIKE CONCAT('/users/', SPRIG_USER_ID(), '/%'))
+    WITH CHECK (k LIKE CONCAT('/users/', SPRIG_USER_ID(), '/%'));
+  ALTER TABLE shop.carts ENABLE ROW LEVEL SECURITY;
+  ```
+
+  While a policy binds the caller, every API call asks the caller's own SQL session about the keys it touches, so the rules are exactly SQL's. A key the policies hide reads as absent: `Get` answers not found, `Scan`, `KEYS` and `SCAN` leave it out, `DBSIZE` counts only visible keys, and a command run through `Exec` sees it as missing. A delete removes a key only when it is visible and the `DELETE` policies allow it, and otherwise reads as absent. Any other write (a `Put`, or a write command through `Exec`, for every key it names) answers 39363 when the key exists but is hidden, or the new row fails the `UPDATE` or `INSERT` policy's `WITH CHECK`; the new row is `(k, type, v, expires_at)` with the value and type being written. Under a binding policy, scripts (`EVAL`, `FCALL`, `SCRIPT`, `FUNCTION`), `SORT` with `BY` or `GET`, `RANDOMKEY`, `FLUSHDB`, `FLUSHALL`, `SWAPDB`, `MOVE`, `MIGRATE`, pub/sub, `MEMORY` and any command whose keys can't be told from its arguments answer 39366. The element tables (`carts__hash` and the rest) follow the key table's policies; a policy on an element table itself answers 39364. As for tables, the namespace's owner (a user who can `ALTER` it) is exempt unless the security is `FORCE`d, and `BYPASS RLS` users are too. The check and the command are separate steps, and a call costs one to three extra SQL statements while a policy binds (none otherwise).
+- **Not on the storage engine yet:** key locations and `GeoSearch` (39960), and search indexes on a namespace (39823).
 
 The rest of this page describes namespaces as MariaDB tables, the layout of SprigDB's earlier MariaDB-based design. Where a section says MariaDB, it applies to that layout.
 
@@ -156,21 +169,12 @@ TRYAGAIN SPRIG REDIS_SHARD_BUSY 39846 conflicting writes; retry
 
 ## Expiry
 
-Set a time to live with `SET ... EX`, `EXPIRE`, `PEXPIREAT` and the rest, or with `ttl_ms` on the REST API. The expiry instant is stored in the key row's `expires_at` column (`DATETIME(3)`, UTC).
+Set a time to live with `SET ... EX`, `EXPIRE`, `PEXPIREAT` and the rest, or with `ttl_ms` on the REST API. The expiry instant is stored with the key, in milliseconds; from SQL it reads as the `expires_at` column (`DATETIME(3)`, UTC).
 
 Expiry works in two steps:
 
-1. **Reads hide expired keys at once.** Every read checks `expires_at` against MariaDB's own clock (`UTC_TIMESTAMP(3)`), so all gateways agree on when a key has expired, to the millisecond. A write to an expired key replaces it.
-2. **A sweeper deletes the rows.** A background job in the workers finds expired keys in every namespace, deletes their key rows, and deletes their elements. It sleeps until the next expiry is due, but never longer than `kv.purge_interval_seconds`.
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `kv.purge_interval_seconds` | `10` | Longest sleep between sweeps |
-| `kv.purge_batch_rows` | `500` | Keys per sweep transaction, and element rows per delete |
-| `kv.inline_delete_max_elements` | `128` | Keys with more elements than this have their elements deleted after the key row's transaction |
-| `kv.orphan_scan_hours` | `24` | Hours between scans for element rows whose key is gone; `0` scans on every pass |
-
-The sweeper skips keys that a client has locked, and deletes the elements of large collections in batches, so a 100,000-item list expiring doesn't hold a long transaction. Watch `sprig_kv_purged_keys_total` and `sprig_kv_orphan_elements_deleted_total` in [Monitoring](../operate/monitoring.md).
+1. **Reads hide expired keys at once.** Every read compares a key's expiry with the clock of the node serving it, to the millisecond. Keep the nodes' clocks in sync: SprigDB warns when a node's clock drifts from its peers (see [Monitoring](../operate/monitoring.md)). A write to an expired key replaces it.
+2. **Active expiry deletes the rows.** In the background, the storage engine deletes keys whose expiry passed and that nobody read or wrote since, as Redis's own expiry cycle does, and gives their space back.
 
 Keys are never evicted to free memory: they stay until they are deleted or expire, and the `evicted` keyspace event never occurs.
 

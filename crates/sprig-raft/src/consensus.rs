@@ -802,7 +802,24 @@ impl ReplicatedLog for RaftConsensus {
     }
 
     fn leader_barrier(&self, unit: UnitId) -> Result<()> {
-        if !self.barriers || self.node.lease_holds(unit.0) {
+        if !self.barriers {
+            // The simulator steps the driver on the reader's thread, so a
+            // read can't wait for a quorum here. A leader whose lease holds
+            // answers; one without it refuses at once, as one that couldn't
+            // confirm in time does: a leader cut off from the others
+            // answered `FOR UPDATE` reads from its own older state in the
+            // simulator, which the product never did (SE1156).
+            return match self.node.leader_barrier(unit.0) {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => Err(unconfirmed_leader()),
+                Err(RaftError::NoGroup(_)) => Err(sprig_common::SprigError::new(
+                    sprig_common::SprigCode::ShardMoved,
+                    "this node no longer holds the unit; retry",
+                )),
+                Err(e) => Err(e.into()),
+            };
+        }
+        if self.node.lease_holds(unit.0) {
             return Ok(());
         }
         // A leader that reached no majority a moment ago: fail at once

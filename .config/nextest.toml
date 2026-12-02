@@ -252,8 +252,8 @@ test-group = 'binlog-scratch'
 #   sinks PostgreSQL, Kafka and MinIO. Covered nowhere.
 # - inherit_live (sprig-inherit): a tenant tree on a deployment without a
 #   worker process. Covered nowhere.
-# - docs_live and docs_loader_live: the docs pack built (sprig-docs-gen,
-#   release) and loaded on the clusters first. Covered nowhere.
+# - docs_live: the docs pack built (sprig-docs-gen, release) and loaded
+#   on the clusters first. Covered nowhere.
 # - binlog live_tls and live_resume's promoted-replica case: a TLS-only
 #   scratch server with its CA and a second CA, and a scratch primary and
 #   replica pair. Covered nowhere.
@@ -282,7 +282,6 @@ not (
   | binary_id(sprig-gateway::sink_test_live)
   | binary_id(sprig-inherit::inherit_live)
   | binary_id(sprig-gateway::docs_live)
-  | binary_id(sprig-controller::docs_loader_live)
   | binary_id(sprig-binlog::live_tls)
   | (binary_id(sprig-binlog::live_resume) & test(=follow_a_promoted_replica_and_refuse_a_lost_position))
   | binary_id(sprig-gateway::exec_live)

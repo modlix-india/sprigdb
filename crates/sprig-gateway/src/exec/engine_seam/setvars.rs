@@ -8,7 +8,7 @@
 //! | `SET [SESSION] transaction_read_only \| tx_read_only = ...` | both names, `ON` / `OFF` |
 //! | `SET [SESSION] innodb_lock_wait_timeout = n` (1 to 1073741824; 0 too on 3307, where it fails a wait at once), `= DEFAULT` | the engine's lock wait |
 //! | `SET SESSION TRANSACTION ISOLATION LEVEL ... \| READ ONLY \| READ WRITE` | the two variables above |
-//! | `SET [SESSION] sql_mode = '...' \| DEFAULT` | 3306: MySQL 8.4's rules (the client's view, and the backend value); 3307: MariaDB's member names (combination modes such as `ANSI` stay MariaDB's); `DEFAULT`: the server's default, a new session's value |
+//! | `SET [SESSION] sql_mode = '...' \| DEFAULT` | 3306: MySQL 8.4's rules (the client's view, and the backend value); 3307: MariaDB's names, a combination mode with the members it sets, as MariaDB shows them (`ORACLE`, `MSSQL`, `MAXDB` refused: 39960; SE1171); a bad name: 1231; `DEFAULT`: the server's default, a new session's value |
 //! | `SET [SESSION] time_zone = 'SYSTEM' \| '+HH:MM'` (-12:00 to +14:00) | as the servers show it |
 //! | `SET sql_select_limit = DEFAULT` | as is |
 //! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout = n` | the gateway's own (backend connections keep theirs) |
@@ -17,6 +17,9 @@
 //! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
 //! | `SET NAMES cs [COLLATE c]` (a character set the engine knows) | `character_set_client`, `_connection`, `_results`, `collation_connection` (without `COLLATE`: the session's `character_set_collations` entry, else the default) |
 //! | `SET character_set_client \| character_set_results = cs` (a character set the engine knows; `_results` also `NULL`), `SET character_set_connection = cs` (with `collation_connection` as `SET NAMES cs` gives it), `SET collation_connection = c` (with its character set) (SE1015) | as is; `NULL` as `NULL` |
+//! | `SET session_track_schema \| session_track_state_change \| session_track_transaction_info \| session_track_system_variables = v` (SE1174) | the client's own values (the gateway's tracking goes on); MariaDB's list sorted; a value the server refuses: 1231 |
+//! | `SET CHARACTER SET cs` / `SET CHARSET cs` (SE1174) | client and results `cs`; the connection the database's character set |
+//! | a list of the above with `NAMES`, `CHARACTER SET`, expressions (`CONCAT(@@sql_mode, ...)`) or user variables (SE1173) | every expression run as `SELECT e` on the engine from the values before the statement, then the whole list kept as literals; a failure keeps nothing |
 //!
 //! Switches: `autocommit`, `foreign_key_checks`, `unique_checks`,
 //! `sql_notes`, `sql_warnings`, `sql_safe_updates`, `sql_auto_is_null`,
@@ -24,8 +27,8 @@
 //! `innodb_snapshot_isolation` (the next engine transaction's rule; the
 //! inheritance and type layers turn it off around their plans).
 //!
-//! Anything else still goes to MariaDB as before: other variables, an
-//! expression or a quoted switch value, a value the servers would refuse
+//! Anything else still goes to MariaDB as before: other variables, a
+//! quoted switch value, a value the servers would refuse
 //! or adjust with a warning (their exact errors and warnings stay theirs),
 //! `GLOBAL`, user variables, `SET NAMES DEFAULT`. So do the isolation and
 //! read-only variables inside a transaction, and with `@@` and no scope
@@ -72,9 +75,9 @@ const GATEWAY_TIMEOUTS: &[&str] = &[
     "net_write_timeout",
 ];
 
-/// MariaDB 11.8's `sql_mode` members, in the order it shows them. The
-/// combination modes (`ANSI`, `TRADITIONAL`, `ORACLE`, ...) are left to
-/// MariaDB.
+/// MariaDB 11.8's `sql_mode` names, in the order it shows them: the
+/// members and the combination modes, which it shows as names of their
+/// own beside the members they set (observed on mariadb:11.8, SE1171).
 const MARIADB_MODES: &[&str] = &[
     "REAL_AS_FLOAT",
     "PIPES_AS_CONCAT",
@@ -84,9 +87,17 @@ const MARIADB_MODES: &[&str] = &[
     "ONLY_FULL_GROUP_BY",
     "NO_UNSIGNED_SUBTRACTION",
     "NO_DIR_IN_CREATE",
+    "POSTGRESQL",
+    "ORACLE",
+    "MSSQL",
+    "DB2",
+    "MAXDB",
     "NO_KEY_OPTIONS",
     "NO_TABLE_OPTIONS",
     "NO_FIELD_OPTIONS",
+    "MYSQL323",
+    "MYSQL40",
+    "ANSI",
     "NO_AUTO_VALUE_ON_ZERO",
     "NO_BACKSLASH_ESCAPES",
     "STRICT_TRANS_TABLES",
@@ -95,6 +106,7 @@ const MARIADB_MODES: &[&str] = &[
     "NO_ZERO_DATE",
     "ALLOW_INVALID_DATES",
     "ERROR_FOR_DIVISION_BY_ZERO",
+    "TRADITIONAL",
     "NO_AUTO_CREATE_USER",
     "HIGH_NOT_PRECEDENCE",
     "NO_ENGINE_SUBSTITUTION",
@@ -104,26 +116,159 @@ const MARIADB_MODES: &[&str] = &[
     "TIME_ROUND_FRACTIONAL",
 ];
 
-/// A MariaDB `sql_mode` value as MariaDB shows it: members only, in its
-/// order, upper case; `None` for anything else (MariaDB answers).
-fn mariadb_mode(v: &str) -> Option<String> {
+/// MariaDB's combination modes and the members each sets (MariaDB's
+/// `sql_mode` documentation, checked against mariadb:11.8).
+const MARIADB_COMBOS: &[(&str, &[&str])] = &[
+    (
+        "ANSI",
+        &[
+            "REAL_AS_FLOAT",
+            "PIPES_AS_CONCAT",
+            "ANSI_QUOTES",
+            "IGNORE_SPACE",
+        ],
+    ),
+    (
+        "DB2",
+        &[
+            "PIPES_AS_CONCAT",
+            "ANSI_QUOTES",
+            "IGNORE_SPACE",
+            "NO_KEY_OPTIONS",
+            "NO_TABLE_OPTIONS",
+            "NO_FIELD_OPTIONS",
+        ],
+    ),
+    (
+        "MAXDB",
+        &[
+            "PIPES_AS_CONCAT",
+            "ANSI_QUOTES",
+            "IGNORE_SPACE",
+            "NO_KEY_OPTIONS",
+            "NO_TABLE_OPTIONS",
+            "NO_FIELD_OPTIONS",
+            "NO_AUTO_CREATE_USER",
+        ],
+    ),
+    (
+        "MSSQL",
+        &[
+            "PIPES_AS_CONCAT",
+            "ANSI_QUOTES",
+            "IGNORE_SPACE",
+            "NO_KEY_OPTIONS",
+            "NO_TABLE_OPTIONS",
+            "NO_FIELD_OPTIONS",
+        ],
+    ),
+    ("MYSQL323", &["HIGH_NOT_PRECEDENCE"]),
+    ("MYSQL40", &["HIGH_NOT_PRECEDENCE"]),
+    (
+        "ORACLE",
+        &[
+            "PIPES_AS_CONCAT",
+            "ANSI_QUOTES",
+            "IGNORE_SPACE",
+            "NO_KEY_OPTIONS",
+            "NO_TABLE_OPTIONS",
+            "NO_FIELD_OPTIONS",
+            "NO_AUTO_CREATE_USER",
+            "SIMULTANEOUS_ASSIGNMENT",
+        ],
+    ),
+    (
+        "POSTGRESQL",
+        &[
+            "PIPES_AS_CONCAT",
+            "ANSI_QUOTES",
+            "IGNORE_SPACE",
+            "NO_KEY_OPTIONS",
+            "NO_TABLE_OPTIONS",
+            "NO_FIELD_OPTIONS",
+        ],
+    ),
+    (
+        "TRADITIONAL",
+        &[
+            "STRICT_TRANS_TABLES",
+            "STRICT_ALL_TABLES",
+            "NO_ZERO_IN_DATE",
+            "NO_ZERO_DATE",
+            "ERROR_FOR_DIVISION_BY_ZERO",
+            "NO_AUTO_CREATE_USER",
+            "NO_ENGINE_SUBSTITUTION",
+        ],
+    ),
+];
+
+/// Combination modes whose meaning goes past their members, which the
+/// engine doesn't have (SE1171): what each would need.
+const MARIADB_UNSUPPORTED: &[(&str, &str)] = &[
+    (
+        "ORACLE",
+        "sql_mode ORACLE (MariaDB's Oracle dialect: PL/SQL blocks, Oracle data types and functions)",
+    ),
+    (
+        "MSSQL",
+        "sql_mode MSSQL (MariaDB's subset of SQL Server's language)",
+    ),
+    (
+        "MAXDB",
+        "sql_mode MAXDB (TIMESTAMP columns created as DATETIME)",
+    ),
+];
+
+/// Why a MariaDB `sql_mode` value isn't kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeError {
+    /// A name MariaDB doesn't know: its 1231, naming it.
+    Bad(String),
+    /// A combination mode the engine doesn't implement: what it needs.
+    Unsupported(&'static str),
+}
+
+/// A MariaDB `sql_mode` value as MariaDB shows it: members and combination
+/// modes (each with the members it sets) in its order, upper case.
+fn mariadb_mode(v: &str) -> std::result::Result<String, ModeError> {
     let mut set = Vec::new();
+    let pos = |name: &str| MARIADB_MODES.iter().position(|m| *m == name);
     for item in v.split(',') {
         if item.is_empty() {
             continue;
         }
-        let i = MARIADB_MODES
+        let Some(i) = MARIADB_MODES
             .iter()
-            .position(|m| m.eq_ignore_ascii_case(item))?;
+            .position(|m| m.eq_ignore_ascii_case(item))
+        else {
+            return Err(ModeError::Bad(item.to_owned()));
+        };
         set.push(i);
+        if let Some((_, members)) = MARIADB_COMBOS.iter().find(|(c, _)| *c == MARIADB_MODES[i]) {
+            set.extend(members.iter().filter_map(|m| pos(m)));
+        }
+    }
+    if let Some((_, why)) = MARIADB_UNSUPPORTED
+        .iter()
+        .find(|(c, _)| pos(c).is_some_and(|p| set.contains(&p)))
+    {
+        return Err(ModeError::Unsupported(why));
     }
     set.sort_unstable();
     set.dedup();
-    Some(
-        set.into_iter()
-            .map(|i| MARIADB_MODES[i])
-            .collect::<Vec<_>>()
-            .join(","),
+    Ok(set
+        .into_iter()
+        .map(|i| MARIADB_MODES[i])
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+/// The 1231 both servers answer for a value a variable doesn't take.
+fn bad_value(var: &str, value: &str) -> sprig_common::SprigError {
+    sprig_common::SprigError::standard(
+        1231,
+        *b"42000",
+        format!("Variable '{var}' can't be set to the value of '{value}'"),
     )
 }
 
@@ -217,6 +362,20 @@ pub(super) enum Assign {
         /// The collation written, if any.
         collation: Option<String>,
     },
+    /// `SET CHARACTER SET cs` (`CHARSET cs`): the client's and the
+    /// results' character set; the connection's becomes the database's
+    /// (SE1174).
+    CharacterSet(&'static str),
+    /// A gateway-owned variable set to `DEFAULT`: the client's own value
+    /// goes, and reads answer the server's default again.
+    GatewayDefault(&'static str),
+    /// A value the variable doesn't take: both servers' 1231 (SE1174).
+    Bad {
+        /// The variable.
+        var: &'static str,
+        /// The value as written.
+        value: String,
+    },
 }
 
 impl Assign {
@@ -293,12 +452,35 @@ pub(super) fn parse(sql: &[u8], opts: LexOptions) -> Option<Vec<Assign>> {
     {
         return transaction(&t[3..], sql);
     }
-    if second.as_deref() == Some("names") {
-        return names(&t[2..], sql, opts).map(|a| vec![a]);
-    }
     let mut out = Vec::new();
     let mut i = 1;
     loop {
+        // `NAMES ...` and `CHARACTER SET cs` / `CHARSET cs` anywhere in the
+        // list (SE1173): up to the next comma.
+        let lead = word(t.get(i)?, sql);
+        let charset_item = lead.as_deref() == Some("charset")
+            || (lead.as_deref() == Some("character")
+                && t.get(i + 1).and_then(|x| word(x, sql)).as_deref() == Some("set"));
+        if lead.as_deref() == Some("names") || charset_item {
+            let from = i + if lead.as_deref() == Some("character") {
+                2
+            } else {
+                1
+            };
+            let end = (from..t.len())
+                .find(|&j| t[j].kind == TokenKind::Punct && t[j].bytes(sql) == b",")
+                .unwrap_or(t.len());
+            out.push(if charset_item {
+                character_set(t.get(from..end)?, sql, opts)?
+            } else {
+                names(t.get(from..end)?, sql, opts)?
+            });
+            if end == t.len() {
+                return Some(out);
+            }
+            i = end + 1;
+            continue;
+        }
         let (name, plain_sysvar) = target(&t, sql, &mut i)?;
         let op = t.get(i)?;
         if !(op.kind == TokenKind::Op && matches!(op.bytes(sql), b"=" | b":=")) {
@@ -378,6 +560,13 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
         if word(value, sql).as_deref() == Some("default") {
             return Some(Assign::SqlModeDefault);
         }
+        // A name written as a word (`SET sql_mode = ansi`) as both servers
+        // take it.
+        if value.kind == TokenKind::Word {
+            return Some(Assign::SqlMode(
+                String::from_utf8_lossy(value.bytes(sql)).into_owned(),
+            ));
+        }
         if value.kind != TokenKind::String {
             return None;
         }
@@ -387,6 +576,9 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
         )?)
         .ok()?;
         return Some(Assign::SqlMode(v));
+    }
+    if let Some(a) = session_track(name, value, sql, opts) {
+        return Some(a);
     }
     if let Some(var) = [
         "character_set_client",
@@ -506,6 +698,91 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
             .then_some(Assign::LockWait(Some(n)));
     }
     None
+}
+
+/// The session tracking variables (SE1174), kept as the client's own values
+/// (the gateway's tracking goes on as before; `@@` reads and `SHOW
+/// VARIABLES` answer them). `None`: another variable, or a value left as
+/// before (`session_track_system_variables = NULL`).
+fn session_track(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option<Assign> {
+    let var: &'static str = [
+        "session_track_schema",
+        "session_track_state_change",
+        "session_track_transaction_info",
+        "session_track_system_variables",
+    ]
+    .into_iter()
+    .find(|v| *v == name)?;
+    let text = match value.kind {
+        TokenKind::String => String::from_utf8(lex::string_value(
+            value.bytes(sql),
+            opts.no_backslash_escapes,
+        )?)
+        .ok()?,
+        _ => String::from_utf8_lossy(value.bytes(sql)).into_owned(),
+    };
+    let up = text.to_ascii_uppercase();
+    let bad = || Assign::Bad {
+        var,
+        value: text.clone(),
+    };
+    let kept = |v: &str| Assign::Gateway {
+        name: var,
+        value: v.to_owned(),
+    };
+    if value.kind == TokenKind::Word && up == "DEFAULT" {
+        return Some(Assign::GatewayDefault(var));
+    }
+    Some(match var {
+        "session_track_schema" | "session_track_state_change" => match (value.kind, up.as_str()) {
+            (TokenKind::Number, "1") | (TokenKind::Word | TokenKind::String, "ON" | "TRUE") => {
+                kept("ON")
+            }
+            (TokenKind::Number, "0") | (TokenKind::Word | TokenKind::String, "OFF" | "FALSE") => {
+                kept("OFF")
+            }
+            _ => bad(),
+        },
+        "session_track_transaction_info" => match (value.kind, up.as_str()) {
+            (TokenKind::Number, "0") | (TokenKind::Word | TokenKind::String, "OFF") => kept("OFF"),
+            (TokenKind::Number, "1") | (TokenKind::Word | TokenKind::String, "STATE") => {
+                kept("STATE")
+            }
+            (TokenKind::Number, "2") | (TokenKind::Word | TokenKind::String, "CHARACTERISTICS") => {
+                kept("CHARACTERISTICS")
+            }
+            _ => bad(),
+        },
+        // A list of variable names (or `*`), as written.
+        _ => match value.kind {
+            TokenKind::String => kept(&text),
+            _ => return None,
+        },
+    })
+}
+
+/// `SET CHARACTER SET cs` / `SET CHARSET cs` (the tokens after the
+/// keywords): a character set the gateway converts text of, as a word or a
+/// string. `DEFAULT` and anything else stay as before.
+fn character_set(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
+    let [v] = t else {
+        return None;
+    };
+    let text = match v.kind {
+        TokenKind::Word | TokenKind::QuotedIdent => {
+            String::from_utf8_lossy(&lex::ident_value(v.bytes(sql))).into_owned()
+        }
+        TokenKind::String => {
+            String::from_utf8(lex::string_value(v.bytes(sql), opts.no_backslash_escapes)?).ok()?
+        }
+        _ => return None,
+    };
+    if text.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let charset = crate::engine::define::charset_name(&text)
+        .filter(|c| matches!(*c, "utf8mb4" | "utf8mb3" | "latin1" | "ascii" | "binary"))?;
+    Some(Assign::CharacterSet(charset))
 }
 
 /// `SET NAMES` (the tokens after `NAMES`): a character set the engine
@@ -651,6 +928,224 @@ fn transaction(t: &[Token], sql: &[u8]) -> Option<Vec<Assign>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// One assignment of a `SET` list, as [`items`] splits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Item {
+    /// Kept as written (`NAMES ...`, `CHARACTER SET ...`, or a system
+    /// variable given one literal): its text.
+    Fixed(std::ops::Range<usize>),
+    /// A system variable given an expression: the text up to and with the
+    /// `=`, and the expression's.
+    Expr {
+        /// `[SESSION] v =`.
+        head: std::ops::Range<usize>,
+        /// The expression.
+        expr: std::ops::Range<usize>,
+    },
+    /// `@name = expression`.
+    User {
+        /// The variable, as the session keeps it.
+        name: String,
+        /// The expression.
+        expr: std::ops::Range<usize>,
+    },
+}
+
+/// The assignments of a `SET` list (SE1173); `None` for another statement,
+/// `GLOBAL` (or `@@global.`) anywhere, `SET [SESSION] TRANSACTION`, or a
+/// shape the servers would refuse.
+pub(super) fn items(sql: &[u8], opts: LexOptions) -> Option<Vec<Item>> {
+    let t = tokens(sql, opts)?;
+    if word(t.first()?, sql)? != "set" {
+        return None;
+    }
+    let comma = |j: usize| t[j].kind == TokenKind::Punct && t[j].bytes(sql) == b",";
+    let paren = |j: usize, c: &[u8]| t[j].kind == TokenKind::Punct && t[j].bytes(sql) == c;
+    // The end of the item starting at `from`: the next comma outside
+    // parentheses.
+    let end_of = |from: usize| -> Option<usize> {
+        let mut depth = 0i32;
+        for j in from..t.len() {
+            if paren(j, b"(") {
+                depth += 1;
+            } else if paren(j, b")") {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            } else if depth == 0 && comma(j) {
+                return Some(j);
+            }
+        }
+        (depth == 0).then_some(t.len())
+    };
+    let span = |a: usize, b: usize| t[a].start as usize..t[b - 1].end as usize;
+    let mut out = Vec::new();
+    let mut i = 1;
+    loop {
+        let first = t.get(i)?;
+        let end = end_of(i)?;
+        if end == i {
+            return None;
+        }
+        let w = word(first, sql);
+        if matches!(w.as_deref(), Some("global" | "persist" | "persist_only"))
+            || (first.kind == TokenKind::SysVar
+                && first
+                    .bytes(sql)
+                    .to_ascii_lowercase()
+                    .starts_with(b"@@global."))
+            || (matches!(w.as_deref(), Some("session" | "local"))
+                && t.get(i + 1).and_then(|x| word(x, sql)).as_deref() == Some("transaction"))
+        {
+            return None;
+        }
+        let names_like = matches!(w.as_deref(), Some("names" | "charset"))
+            || (w.as_deref() == Some("character")
+                && t.get(i + 1).and_then(|x| word(x, sql)).as_deref() == Some("set"));
+        if names_like {
+            out.push(Item::Fixed(span(i, end)));
+        } else {
+            // The operator: after the variable, perhaps after a scope word.
+            let op = if matches!(w.as_deref(), Some("session" | "local")) {
+                i + 2
+            } else {
+                i + 1
+            };
+            let is_op = t
+                .get(op)
+                .is_some_and(|o| o.kind == TokenKind::Op && matches!(o.bytes(sql), b"=" | b":="));
+            if !is_op || op + 1 >= end {
+                return None;
+            }
+            let at = t.get(op - 1)?;
+            if !matches!(
+                at.kind,
+                TokenKind::Word | TokenKind::SysVar | TokenKind::UserVar | TokenKind::QuotedIdent
+            ) {
+                return None;
+            }
+            let expr = span(op + 1, end);
+            if first.kind == TokenKind::UserVar {
+                out.push(Item::User {
+                    name: super::sessvars::uservar_name(first.bytes(sql)),
+                    expr,
+                });
+            } else if end == op + 2
+                && matches!(
+                    t[op + 1].kind,
+                    TokenKind::Word | TokenKind::Number | TokenKind::String
+                )
+            {
+                out.push(Item::Fixed(span(i, end)));
+            } else {
+                out.push(Item::Expr {
+                    head: span(i, op + 1),
+                    expr,
+                });
+            }
+        }
+        if end == t.len() {
+            return Some(out);
+        }
+        i = end + 1;
+    }
+}
+
+/// What [`PassSession::engine_set_values`] made of a `SET` list.
+pub(super) enum Literal {
+    /// Not a list it computes: the statement goes on as before.
+    NotMine,
+    /// Answered (an expression failed: its error).
+    Answered(Step),
+    /// The system variables' assignments with each value computed, and the
+    /// user variables' values, kept together.
+    Set(Vec<Assign>, Vec<(String, crate::backend::state::VarValue)>),
+}
+
+/// A computed value as the literal [`assignment`] reads.
+fn value_literal(v: &crate::backend::state::VarValue) -> String {
+    use crate::backend::state::VarValue;
+    match v {
+        VarValue::Null => "NULL".to_owned(),
+        VarValue::Integer(s) | VarValue::Decimal(s) => s.clone(),
+        VarValue::Text(b) | VarValue::Binary(b) | VarValue::Collated(b, _) => {
+            sprig_sql::names::rewrite::sql_string(&String::from_utf8_lossy(b), false)
+        }
+    }
+}
+
+impl PassSession {
+    /// A `SET` list [`parse`] doesn't take whole because a value is an
+    /// expression or a user variable is set beside system variables
+    /// (SE1173): every expression is computed first, from the values before
+    /// the statement (as both servers do), then the list is read again with
+    /// literals.
+    async fn engine_set_values(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        cat: &std::sync::Arc<TenantCatalog>,
+        current: Option<sprig_common::ids::DbId>,
+        sql: &[u8],
+        out: &mut dyn ResultSink,
+    ) -> Result<Literal> {
+        let lex = self.reading_lex();
+        let Some(list) = items(sql, lex) else {
+            return Ok(Literal::NotMine);
+        };
+        let computed = list
+            .iter()
+            .any(|i| matches!(i, Item::Expr { .. } | Item::User { .. }));
+        let system = list.iter().any(|i| !matches!(i, Item::User { .. }));
+        // Only user variables: `engine_user_set` sets them.
+        if !computed || !system {
+            return Ok(Literal::NotMine);
+        }
+        let mut text = String::from("SET ");
+        let mut users = Vec::new();
+        let mut first = true;
+        for it in &list {
+            let piece = match it {
+                Item::Fixed(r) => String::from_utf8_lossy(&sql[r.clone()]).into_owned(),
+                Item::Expr { expr, .. } | Item::User { expr, .. } => {
+                    let e = String::from_utf8_lossy(&sql[expr.clone()]).into_owned();
+                    let v = match Box::pin(self.engine_value(cx, cat, current, &e, out.wire()))
+                        .await?
+                    {
+                        super::sessvars::Value::NotEngine => return Ok(Literal::NotMine),
+                        super::sessvars::Value::Failed(err) => {
+                            return self.fail(out, &err).await.map(Literal::Answered);
+                        }
+                        super::sessvars::Value::Got(v) => v,
+                    };
+                    let head = match it {
+                        Item::User { name, .. } => {
+                            users.push((name.clone(), v));
+                            continue;
+                        }
+                        Item::Expr { head, .. } => head,
+                        Item::Fixed(r) => r,
+                    };
+                    format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&sql[head.clone()]),
+                        value_literal(&v)
+                    )
+                }
+            };
+            if !first {
+                text.push_str(", ");
+            }
+            first = false;
+            text.push_str(&piece);
+        }
+        Ok(match parse(text.as_bytes(), lex) {
+            Some(a) => Literal::Set(a, users),
+            None => Literal::NotMine,
+        })
+    }
+}
+
 /// Every database of the tenant is on the engine.
 fn all_engine(cat: &TenantCatalog) -> bool {
     // A tenant with no database yet counts: every new database is an
@@ -696,7 +1191,8 @@ impl PassSession {
     pub(super) async fn engine_set(
         &mut self,
         cx: &mut ExecCtx<'_>,
-        cat: &TenantCatalog,
+        cat: &std::sync::Arc<TenantCatalog>,
+        current: Option<sprig_common::ids::DbId>,
         sql: &[u8],
         more: bool,
         out: &mut dyn ResultSink,
@@ -705,9 +1201,23 @@ impl PassSession {
             return Ok(None);
         }
         let lex = self.reading_lex();
-        let Some(assigns) = parse(sql, lex) else {
-            return Ok(None);
+        // A list with expressions or user variables (SE1173): each value
+        // computed first, then the whole list kept as literals.
+        let (assigns, users) = match parse(sql, lex) {
+            Some(a) => (a, Vec::new()),
+            None => match Box::pin(self.engine_set_values(cx, cat, current, sql, out)).await? {
+                Literal::NotMine => return Ok(None),
+                Literal::Answered(step) => return Ok(Some(step)),
+                Literal::Set(a, users) => (a, users),
+            },
         };
+        // A value a variable doesn't take: nothing is set.
+        if let Some(Assign::Bad { var, value }) =
+            assigns.iter().find(|a| matches!(a, Assign::Bad { .. }))
+        {
+            let e = bad_value(var, value);
+            return self.fail(out, &e).await.map(Some);
+        }
         let open = self.eng.txn.is_open();
         if open && assigns.iter().any(Assign::transactional) {
             return Ok(None);
@@ -777,13 +1287,23 @@ impl PassSession {
                         } else {
                             match sprig_sql::compat::sqlmode::parse_mysql(text) {
                                 Ok(m) => (Some(m.render()), m.backend()),
-                                Err(_) => return Ok(None),
+                                Err(bad) => {
+                                    let e = bad_value("sql_mode", &bad.0);
+                                    return self.fail(out, &e).await.map(Some);
+                                }
                             }
                         }
                     } else {
                         match mariadb_mode(text) {
-                            Some(m) => (None, m),
-                            None => return Ok(None),
+                            Ok(m) => (None, m),
+                            Err(ModeError::Bad(item)) => {
+                                let e = bad_value("sql_mode", &item);
+                                return self.fail(out, &e).await.map(Some);
+                            }
+                            Err(ModeError::Unsupported(why)) => {
+                                let e = crate::engine::not_on_engine(why);
+                                return self.fail(out, &e).await.map(Some);
+                            }
                         }
                     });
                 }
@@ -871,10 +1391,52 @@ impl PassSession {
                             });
                         }
                     }
+                    Assign::CharacterSet(charset) => {
+                        // MySQL's and MariaDB's rule: the connection takes
+                        // the database's character set (utf8mb4 here, as
+                        // `@@character_set_database` answers) and collation.
+                        let coll = names_collation(
+                            "utf8mb4",
+                            bs.vars()
+                                .vars
+                                .get("character_set_collations")
+                                .map(String::as_str),
+                        );
+                        for (n, v) in [
+                            ("character_set_client", (*charset).to_owned()),
+                            ("character_set_results", (*charset).to_owned()),
+                            ("character_set_connection", "utf8mb4".to_owned()),
+                            ("collation_connection", coll),
+                        ] {
+                            bs.vars_mut().vars.insert(n.to_owned(), v.clone());
+                            changes.push(SessionChange::SystemVariable {
+                                name: Bytes::from_static(n.as_bytes()),
+                                value: Bytes::from(v),
+                            });
+                        }
+                    }
                     Assign::Gateway { name, value } => {
-                        bs.vars_mut()
-                            .gateway_vars
-                            .insert((*name).to_owned(), value.clone());
+                        // MariaDB keeps the tracked list sorted, once each
+                        // (SE1174); MySQL keeps it as written.
+                        let value = if *name == "session_track_system_variables"
+                            && !on_mysql
+                            && value != "*"
+                        {
+                            let mut l: Vec<String> = value
+                                .split(',')
+                                .map(|v| v.trim().to_ascii_lowercase())
+                                .filter(|v| !v.is_empty())
+                                .collect();
+                            l.sort();
+                            l.dedup();
+                            l.join(",")
+                        } else {
+                            value.clone()
+                        };
+                        bs.vars_mut().gateway_vars.insert((*name).to_owned(), value);
+                    }
+                    Assign::GatewayDefault(name) => {
+                        bs.vars_mut().gateway_vars.remove(*name);
                     }
                     Assign::PersonaVar { name, value, .. } => {
                         bs.vars_mut().vars.insert((*name).to_owned(), value.clone());
@@ -889,24 +1451,29 @@ impl PassSession {
                             value: Bytes::from_static(v.as_bytes()),
                         });
                     }
-                    Assign::SqlMode(_) | Assign::SqlModeDefault | Assign::LockWait(_) => {}
+                    Assign::SqlMode(_)
+                    | Assign::SqlModeDefault
+                    | Assign::LockWait(_)
+                    | Assign::Bad { .. } => {}
                 }
             }
         }
         // From here on MySQL reports the results character set's
         // collation, not the handshake's.
         if assigns.iter().any(|a| {
-            matches!(a, Assign::Names { .. })
+            matches!(a, Assign::Names { .. } | Assign::CharacterSet(_))
                 || matches!(a, Assign::Charset { var, .. } if *var == "character_set_results")
         }) {
             self.eng.results_set = true;
         }
         // The login's character set is settled: the session named its own
         // (with no MariaDB, nothing else settles it; SE1015).
-        if assigns
-            .iter()
-            .any(|a| matches!(a, Assign::Names { .. } | Assign::Charset { .. }))
-        {
+        if assigns.iter().any(|a| {
+            matches!(
+                a,
+                Assign::Names { .. } | Assign::Charset { .. } | Assign::CharacterSet(_)
+            )
+        }) {
             self.bs(cx).vars_mut().login_charset = None;
         }
         for a in &assigns {
@@ -916,6 +1483,13 @@ impl PassSession {
                     name: Bytes::from_static(b"innodb_lock_wait_timeout"),
                     value: Bytes::from(n.map_or_else(|| "50".to_owned(), |n| n.to_string())),
                 });
+            }
+        }
+        // User variables of the list (SE1173), now the rest is kept.
+        if !users.is_empty() {
+            let bs = self.bs(cx);
+            for (n, v) in users {
+                bs.vars_mut().user_vars.insert(n, v);
             }
         }
         // The engine path reads the variables again.
@@ -1102,10 +1676,9 @@ mod tests {
     fn modes_and_zones() {
         assert_eq!(
             mariadb_mode("strict_trans_tables,,ANSI_QUOTES"),
-            Some("ANSI_QUOTES,STRICT_TRANS_TABLES".into())
+            Ok("ANSI_QUOTES,STRICT_TRANS_TABLES".into())
         );
-        assert_eq!(mariadb_mode(""), Some(String::new()));
-        assert_eq!(mariadb_mode("TRADITIONAL"), None);
+        assert_eq!(mariadb_mode(""), Ok(String::new()));
         // SE766: `DEFAULT` is the server's default, kept here (before: off
         // to MariaDB, 39960 on an engine-only tenant).
         assert_eq!(
@@ -1148,7 +1721,6 @@ mod tests {
             "SET GLOBAL autocommit = 0",
             "SET @@global.autocommit = 0",
             "SET @x = 1",
-            "SET NAMES utf8mb4, autocommit = 0",
             "SET autocommit = 'ON'",
             "SET autocommit = 2",
             "SET autocommit = 1 + 0",
@@ -1161,9 +1733,203 @@ mod tests {
             "SET GLOBAL TRANSACTION READ ONLY",
             "SET autocommit = 0, sql_mode = CONCAT('')",
             "SET autocommit",
+            "SET CHARACTER SET DEFAULT",
+            "SET NAMES utf8mb4, @@global.autocommit = 0",
+            "SET session_track_system_variables = NULL",
             "SELECT 1",
         ] {
             assert_eq!(p(s), None, "{s}");
         }
+    }
+
+    /// SE1171: MariaDB's combination modes, as mariadb:11.8 shows them.
+    #[test]
+    fn combination_modes_as_mariadb_shows_them() {
+        assert_eq!(
+            mariadb_mode("ANSI"),
+            Ok("REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI".into())
+        );
+        assert_eq!(
+            mariadb_mode("traditional"),
+            Ok(
+                "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
+                ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
+                    .into()
+            )
+        );
+        assert_eq!(
+            mariadb_mode("ANSI,STRICT_TRANS_TABLES,TRADITIONAL"),
+            Ok(
+                "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI,STRICT_TRANS_TABLES,\
+                STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,\
+                TRADITIONAL,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
+                    .into()
+            )
+        );
+        assert_eq!(
+            mariadb_mode("DB2"),
+            Ok(
+                "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,DB2,NO_KEY_OPTIONS,NO_TABLE_OPTIONS,\
+                NO_FIELD_OPTIONS"
+                    .into()
+            )
+        );
+        assert_eq!(
+            mariadb_mode("POSTGRESQL"),
+            Ok(
+                "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,POSTGRESQL,NO_KEY_OPTIONS,\
+                NO_TABLE_OPTIONS,NO_FIELD_OPTIONS"
+                    .into()
+            )
+        );
+        assert_eq!(
+            mariadb_mode("MYSQL40,STRICT_ALL_TABLES"),
+            Ok("MYSQL40,STRICT_ALL_TABLES,HIGH_NOT_PRECEDENCE".into())
+        );
+        assert_eq!(
+            mariadb_mode("MYSQL323"),
+            Ok("MYSQL323,HIGH_NOT_PRECEDENCE".into())
+        );
+        for m in ["ORACLE", "ansi,oracle", "MSSQL", "MAXDB"] {
+            assert!(
+                matches!(mariadb_mode(m), Err(ModeError::Unsupported(_))),
+                "{m}"
+            );
+        }
+        assert_eq!(
+            mariadb_mode("ansi,bogus"),
+            Err(ModeError::Bad("bogus".into()))
+        );
+        assert_eq!(mariadb_mode(" ansi"), Err(ModeError::Bad(" ansi".into())));
+        // A name written as a word.
+        assert_eq!(
+            p("SET sql_mode = ansi"),
+            Some(vec![Assign::SqlMode("ansi".into())])
+        );
+    }
+
+    /// SE1173, SE1174: `NAMES` and `CHARACTER SET` anywhere in a list, and
+    /// the session tracking variables.
+    #[test]
+    fn lists_with_names_and_tracking() {
+        let names = Assign::Names {
+            charset: "utf8mb4",
+            collation: None,
+        };
+        assert_eq!(
+            p("SET NAMES utf8mb4, autocommit = 0"),
+            Some(vec![names.clone(), var(&["autocommit"], "OFF")])
+        );
+        assert_eq!(
+            p("SET autocommit=1, NAMES utf8mb4"),
+            Some(vec![var(&["autocommit"], "ON"), names.clone()])
+        );
+        assert_eq!(
+            p("SET autocommit=1, NAMES utf8mb4 COLLATE utf8mb4_bin"),
+            Some(vec![
+                var(&["autocommit"], "ON"),
+                Assign::Names {
+                    charset: "utf8mb4",
+                    collation: Some("utf8mb4_bin".into())
+                }
+            ])
+        );
+        assert_eq!(
+            p("SET CHARACTER SET latin1, CHARSET 'utf8'"),
+            Some(vec![
+                Assign::CharacterSet("latin1"),
+                Assign::CharacterSet("utf8mb3")
+            ])
+        );
+        let g = |name: &'static str, v: &str| Assign::Gateway {
+            name,
+            value: v.into(),
+        };
+        assert_eq!(
+            p(
+                "SET autocommit=1, session_track_schema=1, session_track_state_change = OFF, \
+               session_track_transaction_info = 2, \
+               session_track_system_variables = 'autocommit,time_zone'"
+            ),
+            Some(vec![
+                var(&["autocommit"], "ON"),
+                g("session_track_schema", "ON"),
+                g("session_track_state_change", "OFF"),
+                g("session_track_transaction_info", "CHARACTERISTICS"),
+                g("session_track_system_variables", "autocommit,time_zone"),
+            ])
+        );
+        assert_eq!(
+            p("SET session_track_schema = 'bogus'"),
+            Some(vec![Assign::Bad {
+                var: "session_track_schema",
+                value: "bogus".into()
+            }])
+        );
+        assert_eq!(
+            p("SET session_track_system_variables = DEFAULT"),
+            Some(vec![Assign::GatewayDefault(
+                "session_track_system_variables"
+            )])
+        );
+    }
+
+    /// SE1173: a list's items, with the expressions and user variables
+    /// computed before anything is kept.
+    #[test]
+    fn list_items() {
+        let at = |sql: &str, r: &std::ops::Range<usize>| sql[r.clone()].to_owned();
+        let sql = "SET NAMES utf8mb4,  @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, \
+                   ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.sql_auto_is_null = 0, \
+                   @@SESSION.wait_timeout = 2147483, @v := 1 + 2;";
+        let got = items(sql.as_bytes(), LexOptions::mariadb()).unwrap();
+        assert_eq!(got.len(), 5);
+        let Item::Fixed(r) = &got[0] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(at(sql, r), "NAMES utf8mb4");
+        let Item::Expr { head, expr } = &got[1] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(at(sql, head), "@@SESSION.sql_mode =");
+        assert_eq!(
+            at(sql, expr),
+            "CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO')"
+        );
+        let Item::Fixed(r) = &got[2] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(at(sql, r), "@@SESSION.sql_auto_is_null = 0");
+        let Item::User { name, expr } = &got[4] else {
+            panic!("{got:?}")
+        };
+        assert_eq!((name.as_str(), at(sql, expr).as_str()), ("v", "1 + 2"));
+        let sql = "SET autocommit=1, session_track_schema=1, sql_mode=CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')";
+        let got = items(sql.as_bytes(), LexOptions::mariadb()).unwrap();
+        assert!(matches!(got[2], Item::Expr { .. }), "{got:?}");
+        let sql = "SET time_zone = @tz";
+        assert!(matches!(
+            items(sql.as_bytes(), LexOptions::mariadb()).unwrap()[..],
+            [Item::Expr { .. }]
+        ));
+        for s in [
+            "SET GLOBAL max_connections = 10, autocommit = 0",
+            "SET autocommit = 0, @@global.sql_mode = ''",
+            "SET SESSION TRANSACTION READ ONLY",
+            "SET autocommit = (1",
+            "SET autocommit = 1,",
+            "SET = 1",
+            "SELECT 1",
+        ] {
+            assert_eq!(items(s.as_bytes(), LexOptions::mariadb()), None, "{s}");
+        }
+        assert_eq!(
+            value_literal(&crate::backend::state::VarValue::Text(b"a'b".to_vec())),
+            "'a''b'"
+        );
+        assert_eq!(
+            value_literal(&crate::backend::state::VarValue::Integer("0".into())),
+            "0"
+        );
     }
 }

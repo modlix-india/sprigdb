@@ -26,6 +26,30 @@ pub struct SessionTable {
     /// The last counter handed out.
     counter: Mutex<u32>,
     sessions: RwLock<HashMap<ConnId, Arc<SessionHandle>>>,
+    /// Logins per tenant since start, and the most sessions a tenant had
+    /// open at once (`SHOW STATUS`'s `Connections`, `Max_used_connections`).
+    logins: Mutex<HashMap<TenantId, TenantLogins>>,
+}
+
+/// One tenant's logins on this gateway.
+#[derive(Debug, Clone, Copy, Default)]
+struct TenantLogins {
+    connections: u64,
+    max_used: u64,
+}
+
+/// One tenant's sessions on this gateway, as `SHOW STATUS` reports them
+/// (SE1172): a tenant sees no other tenant's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantThreads {
+    /// Its open sessions (`Threads_connected`).
+    pub connected: u64,
+    /// Those running a command now (`Threads_running`).
+    pub running: u64,
+    /// Its logins since the gateway started (`Connections`).
+    pub connections: u64,
+    /// The most sessions it had open at once (`Max_used_connections`).
+    pub max_used: u64,
 }
 
 impl fmt::Debug for SessionTable {
@@ -46,6 +70,7 @@ impl SessionTable {
             slot: AtomicU16::new(0),
             counter: Mutex::new(0),
             sessions: RwLock::new(HashMap::new()),
+            logins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -249,6 +274,51 @@ impl SessionTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Counts a login of `tenant` (its session already carries the tenant).
+    pub(crate) fn tenant_login(&self, tenant: TenantId) {
+        let open = self.tenant_open(tenant).0;
+        let mut l = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
+        let e = l.entry(tenant).or_default();
+        e.connections += 1;
+        e.max_used = e.max_used.max(open);
+    }
+
+    /// `tenant`'s open sessions, and how many of them run a command now.
+    fn tenant_open(&self, tenant: TenantId) -> (u64, u64) {
+        let handles: Vec<_> = self.read().values().cloned().collect();
+        let mut open = 0;
+        let mut running = 0;
+        for h in &handles {
+            let a = h.activity();
+            if a.tenant == Some(tenant) {
+                open += 1;
+                if !matches!(a.command, "" | "Sleep") {
+                    running += 1;
+                }
+            }
+        }
+        (open, running)
+    }
+
+    /// `tenant`'s sessions on this gateway (SE1172).
+    #[must_use]
+    pub fn tenant_threads(&self, tenant: TenantId) -> TenantThreads {
+        let (connected, running) = self.tenant_open(tenant);
+        let l = self
+            .logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tenant)
+            .copied()
+            .unwrap_or_default();
+        TenantThreads {
+            connected,
+            running,
+            connections: l.connections.max(connected),
+            max_used: l.max_used.max(connected),
+        }
     }
 
     /// `SHOW PROCESSLIST`: one row per session, by id.

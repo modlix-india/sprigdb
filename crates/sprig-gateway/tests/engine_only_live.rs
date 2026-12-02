@@ -3617,3 +3617,330 @@ async fn prepared_stream_publishes_on_both_ports() {
     let _ = admin.query_drop(format!("DROP DATABASE {DB}")).await;
     assert_eq!(got, expect, "each prepared publish read back once");
 }
+
+/// SE1175: on a replicated node, a new stream's first produce to each
+/// partition is acknowledged on its first try. The partition's group had no
+/// replica started yet: its first write started it here, where Metadata
+/// already named this node the leader, and the produce answered
+/// `NOT_LEADER_OR_FOLLOWER` once; a client that doesn't retry
+/// (kafka-python's default `retries=0`) failed. The check is sharpest on a
+/// fresh tenant (`stack.sh tenant <new>`), whose partition group no write
+/// has started yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs a stack (tools/live/stack.sh up 1) with a Kafka listener; tools/live/README.md"]
+async fn a_new_streams_first_produce_is_acknowledged_at_once() {
+    use sprig_proto_kafka::messages::*;
+    use sprig_proto_kafka::records::{Record, RecordBatch};
+    const DB: &str = "nonly_fp";
+    let mut conn = connect_gw(1, 30).await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.fp IMMEDIATE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut conn, &format!("CREATE STREAM {DB}.fp PARTITIONS 3")).await;
+    let mut prod = kafka_conn(&var("SPRIG_LIVE_GW1_KAFKA")).await;
+    let mut codes = Vec::new();
+    for part in 0..3 {
+        let batch = RecordBatch {
+            last_offset_delta: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: vec![Record {
+                offset_delta: 0,
+                value: Some(format!("v{part}").into_bytes()),
+                ..Record::default()
+            }],
+            ..RecordBatch::default()
+        }
+        .to_bytes()
+        .unwrap();
+        let req = ProduceRequest {
+            acks: -1,
+            timeout_ms: 10_000,
+            topic_data: vec![produce_request::TopicProduceData {
+                name: format!("{DB}.fp"),
+                partition_data: vec![produce_request::PartitionProduceData {
+                    index: part,
+                    records: Some(batch),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Version 7, as kafka-python 2.0 sends it.
+        let r: ProduceResponse = prod.call(7, &req).await.unwrap();
+        codes.push(r.responses[0].partition_responses[0].error_code);
+    }
+    let rows: Vec<String> = conn
+        .query(format!(
+            "SELECT CAST(value AS CHAR) FROM {DB}.fp ORDER BY partition_no"
+        ))
+        .await
+        .unwrap();
+    let _ = conn
+        .query_drop(format!("DROP STREAM {DB}.fp IMMEDIATE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    assert_eq!(codes, [0, 0, 0], "each first produce acknowledged");
+    assert_eq!(rows, ["v0", "v1", "v2"]);
+}
+
+/// The error number of a failed statement (0 when it ran).
+async fn errno_of(c: &mut Conn, q: &str) -> u16 {
+    match c.query_drop(q).await {
+        Ok(()) => 0,
+        Err(mysql_async::Error::Server(e)) => e.code,
+        Err(e) => panic!("{q}: {e}"),
+    }
+}
+
+/// One text value of a one-row query.
+async fn one(c: &mut Conn, q: &str) -> String {
+    let v: Option<Option<String>> = c
+        .query_first(q)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    v.flatten().unwrap_or_default()
+}
+
+/// The two SQL ports of gateway 1, MySQL's first.
+const BOTH_PORTS: [&str; 2] = ["SPRIG_LIVE_GW1_MYSQL", "SPRIG_LIVE_GW1_MARIADB"];
+
+/// SE1170 (F1 of the heavy client suites, P3 slice 2): `DESCRIBE`, `SHOW
+/// COLUMNS`, `SHOW INDEX` and `EXPLAIN SELECT` of a table an engine
+/// database doesn't have answer 1146 on both ports (3306 answered 39960
+/// "needs MariaDB"; `SQLAlchemy`'s `has_table` reads `DESCRIBE`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn a_missing_table_is_1146_on_both_ports() {
+    const DB: &str = "nonly_f1";
+    let mut setup = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = setup
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut setup, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut setup,
+        &format!("CREATE TABLE {DB}.a (i INT PRIMARY KEY)"),
+    )
+    .await;
+    for port in BOTH_PORTS {
+        let mut c = connect(port).await;
+        for q in [
+            format!("DESCRIBE {DB}.nosuch"),
+            format!("DESC `{DB}`.`nosuch`"),
+            format!("DESCRIBE {DB}.nosuch i"),
+            format!("SHOW COLUMNS FROM {DB}.nosuch"),
+            format!("SHOW FULL COLUMNS FROM nosuch FROM {DB}"),
+            format!("SHOW COLUMNS FROM {DB}.nosuch LIKE 'i'"),
+            format!("SHOW INDEX FROM {DB}.nosuch"),
+            format!("SHOW KEYS FROM nosuch IN {DB}"),
+            format!("SHOW CREATE TABLE {DB}.nosuch"),
+            format!("EXPLAIN {DB}.nosuch"),
+            format!("EXPLAIN SELECT * FROM {DB}.nosuch"),
+            format!("EXPLAIN FORMAT=JSON SELECT * FROM {DB}.nosuch"),
+        ] {
+            assert_eq!(errno_of(&mut c, &q).await, 1146, "{port}: {q}");
+        }
+        must(&mut c, &format!("USE {DB}")).await;
+        assert_eq!(errno_of(&mut c, "DESCRIBE nosuch").await, 1146, "{port}");
+        assert_eq!(errno_of(&mut c, "DESCRIBE a").await, 0, "{port}");
+        assert_eq!(errno_of(&mut c, "SHOW INDEX FROM a").await, 0, "{port}");
+        assert_eq!(
+            errno_of(&mut c, "EXPLAIN SELECT * FROM a").await,
+            0,
+            "{port}"
+        );
+        drop(c.disconnect().await);
+    }
+    let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
+}
+
+/// SE1171 (F2): the MariaDB port keeps MariaDB's combination `sql_mode`s as
+/// mariadb:11.8 shows them (`PyMySQL`'s and mysqlclient's test connections
+/// set `ANSI,STRICT_TRANS_TABLES,TRADITIONAL`); `ORACLE` is refused naming
+/// what it needs; a name it doesn't know is 1231. The MySQL port as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn mariadb_combination_sql_modes_are_kept() {
+    let mut m = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(
+        &mut m,
+        "SET sql_mode = 'ANSI,STRICT_TRANS_TABLES,TRADITIONAL'",
+    )
+    .await;
+    assert_eq!(errno_of(&mut m, "SET sql_mode = 'ORACLE'").await, 1231);
+    drop(m.disconnect().await);
+    let mut c = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    must(&mut c, "SET sql_mode = 'ANSI'").await;
+    assert_eq!(
+        one(&mut c, "SELECT @@sql_mode").await,
+        "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI"
+    );
+    // ANSI_QUOTES in force (PIPES_AS_CONCAT and REAL_AS_FLOAT aren't on the
+    // engine yet, as members either: SE1171).
+    assert_eq!(errno_of(&mut c, "SELECT \"nosuch\"").await, 1054);
+    must(
+        &mut c,
+        "SET sql_mode = 'ANSI,STRICT_TRANS_TABLES,TRADITIONAL'",
+    )
+    .await;
+    assert_eq!(
+        one(&mut c, "SELECT @@sql_mode").await,
+        "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI,STRICT_TRANS_TABLES,\
+         STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,\
+         TRADITIONAL,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
+    );
+    must(&mut c, "SET sql_mode = traditional").await;
+    assert_eq!(errno_of(&mut c, "SET sql_mode = 'ORACLE'").await, 39960);
+    assert_eq!(errno_of(&mut c, "SET sql_mode = 'MAXDB'").await, 39960);
+    assert_eq!(errno_of(&mut c, "SET sql_mode = 'ansi,bogus'").await, 1231);
+    // Nothing changed by the refusals.
+    assert!(
+        one(&mut c, "SELECT @@sql_mode")
+            .await
+            .starts_with("STRICT_TRANS_TABLES,STRICT_ALL_TABLES")
+    );
+    must(&mut c, "SET sql_mode = 'DB2'").await;
+    assert_eq!(
+        one(&mut c, "SELECT @@sql_mode").await,
+        "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,DB2,NO_KEY_OPTIONS,NO_TABLE_OPTIONS,NO_FIELD_OPTIONS"
+    );
+    drop(c.disconnect().await);
+}
+
+/// SE1172 (F3): `SHOW [GLOBAL] STATUS LIKE 'Threads_connected'` has its row
+/// on both ports (MySQL Connector/J reads it before every test), with the
+/// other server-wide rows tools read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn status_has_the_rows_drivers_read() {
+    for port in BOTH_PORTS {
+        let mut c = connect(port).await;
+        let other = connect(port).await;
+        for q in [
+            "SHOW STATUS LIKE 'Threads_connected'",
+            "SHOW GLOBAL STATUS LIKE 'threads_connected'",
+        ] {
+            let rows: Vec<(String, String)> = c.query(q).await.unwrap();
+            assert_eq!(rows.len(), 1, "{port}: {q}");
+            assert!(
+                rows[0].1.parse::<u64>().unwrap() >= 2,
+                "{port}: two sessions open: {rows:?}"
+            );
+        }
+        let rows: Vec<(String, String)> = c
+            .query(
+                "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_running', 'Connections', \
+                 'Max_used_connections', 'Uptime', 'Questions', 'Ssl_cipher')",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 6, "{port}: {rows:?}");
+        let auto: Vec<(String, String)> = c
+            .query("SHOW VARIABLES LIKE 'auto_generate_certs'")
+            .await
+            .unwrap();
+        assert_eq!(auto.len(), usize::from(port.ends_with("MYSQL")), "{port}");
+        drop(other.disconnect().await);
+        drop(c.disconnect().await);
+    }
+}
+
+/// SE1173, SE1174 (F4): a `SET` list with `NAMES`, expressions, user
+/// variables and the session tracking variables, as Rails' and MariaDB
+/// Connector/J's connection set-up send them; each value computed from the
+/// values before the statement, as both servers do; a failure sets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn set_lists_as_drivers_send_them() {
+    const DB: &str = "nonly_f4";
+    let mut setup = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = setup
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut setup, &format!("CREATE DATABASE {DB}")).await;
+    for port in BOTH_PORTS {
+        let mut c = connect(port).await;
+        // Rails.
+        must(
+            &mut c,
+            "SET NAMES utf8mb4,  @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), \
+             ',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483",
+        )
+        .await;
+        let m = one(&mut c, "SELECT @@sql_mode").await;
+        assert!(
+            m.contains("STRICT_ALL_TABLES") && m.contains("NO_AUTO_VALUE_ON_ZERO"),
+            "{port}: {m}"
+        );
+        assert_eq!(one(&mut c, "SELECT @@wait_timeout").await, "2147483");
+        // MariaDB Connector/J.
+        must(
+            &mut c,
+            "SET autocommit=1, NAMES utf8mb4 COLLATE utf8mb4_bin",
+        )
+        .await;
+        assert_eq!(
+            one(&mut c, "SELECT @@collation_connection").await,
+            "utf8mb4_bin"
+        );
+        must(
+            &mut c,
+            "SET autocommit=1, session_track_schema=1, session_track_system_variables = \
+             CONCAT(@@global.session_track_system_variables, ',auto_increment_increment')",
+        )
+        .await;
+        assert!(
+            one(&mut c, "SELECT @@session_track_system_variables")
+                .await
+                .contains("auto_increment_increment"),
+            "{port}"
+        );
+        assert_eq!(one(&mut c, "SELECT @@session_track_schema").await, "1");
+        // Every value from the values before the statement.
+        must(
+            &mut c,
+            "SET @@session.sql_mode = 'STRICT_ALL_TABLES', @x = @@sql_mode",
+        )
+        .await;
+        assert_ne!(
+            one(&mut c, "SELECT @x").await,
+            "STRICT_ALL_TABLES",
+            "{port}"
+        );
+        must(&mut c, "SET @a = 1").await;
+        must(&mut c, "SET @a = 5, @b = @a + 1").await;
+        assert_eq!(one(&mut c, "SELECT @b").await, "2", "{port}");
+        must(&mut c, "SET CHARACTER SET latin1").await;
+        assert_eq!(one(&mut c, "SELECT @@character_set_client").await, "latin1");
+        assert_eq!(
+            one(&mut c, "SELECT @@character_set_connection").await,
+            "utf8mb4"
+        );
+        assert_eq!(
+            errno_of(&mut c, "SET session_track_schema = 'bogus'").await,
+            1231,
+            "{port}"
+        );
+        // A failed expression sets nothing.
+        must(&mut c, "SET autocommit = 1").await;
+        assert_eq!(
+            errno_of(
+                &mut c,
+                &format!("SET autocommit = 0, sql_auto_is_null = (SELECT x FROM {DB}.nosuch)")
+            )
+            .await,
+            1146,
+            "{port}"
+        );
+        assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1", "{port}");
+        drop(c.disconnect().await);
+    }
+    let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
+}

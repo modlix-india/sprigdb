@@ -26,3 +26,7 @@ gateway-* fail *.TestOldIssues.test_issue_6 :: connects to database mysql: a ten
 # admin holds ALL (CONNECTION_ADMIN), but the gateway's KILL still allows
 # only the user's own sessions (1095). Gaps row 33.
 gateway-* fail *.TestNewIssues.test_issue_36 :: KILL of another user's session in the tenant: CONNECTION_ADMIN not applied yet (1095)
+
+# The storage engine refuses these (39960, not built yet): engine-stack
+# re-baseline of P3 slice 2, 2 Dec 2026 (SE914).
+gateway-mysql fail pymysql.tests.test_issues.TestGitHubIssues.test_issue_363 :: engine gap, refused on the storage engine (39960): pymysql.err.InternalError: (-25576, "This statement can't run on the storage engine yet: column type LINESTRING")

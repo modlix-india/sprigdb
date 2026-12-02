@@ -28,8 +28,6 @@
 //! - `sprigctl logic compile|deploy|list|show`: see [`logic`].
 //! - `sprigctl check no-restart`: settings, listener
 //!   and certificate changes under load with no restart; see [`check`].
-//! - `sprigctl txn list|show|resolve`: in-doubt distributed
-//!   transactions; see [`txn`].
 //! - `sprigctl ai provider add|list|test|remove`: the AI assistants'
 //!   providers; see [`ai`].
 //! - `sprigctl catalog contracts [show|run]`: catalog contract
@@ -80,7 +78,6 @@ mod sink;
 mod space;
 // Tenant suspension.
 mod suspend;
-mod txn;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
@@ -517,7 +514,6 @@ fn cli() -> Command {
         .subcommand(logic::group())
         .subcommand(space::group())
         .subcommand(inherit::group())
-        .subcommand(txn::group())
         .subcommand(catalog::group())
         .subcommand(ca::group())
         .subcommand(ai::group())
@@ -578,9 +574,9 @@ fn main() -> ExitCode {
     let name = sub.subcommand_name().unwrap_or_default().to_owned();
     let implemented = match group {
         "dc" | "cluster" | "settings" | "index" | "job" | "gateway" | "unit" | "node" | "check"
-        | "advisor" | "shard" | "space" | "txn" | "sink" | "graph" | "search"
-        | "recommendations" | "inherit" | "login" | "logout" | "whoami" | "operator" | "token"
-        | "ai" | "catalog" | "ca" => true,
+        | "advisor" | "shard" | "space" | "sink" | "graph" | "search" | "recommendations"
+        | "inherit" | "login" | "logout" | "whoami" | "operator" | "token" | "ai" | "catalog"
+        | "ca" => true,
         "explain" => matches!(name.as_str(), "query" | "decision" | "placement"),
         "tenant" => !TENANT_LATER.contains(&name.as_str()),
         "logic" => logic::implemented(&name),
@@ -660,9 +656,6 @@ fn main() -> ExitCode {
                 .await
                 .map(|()| ExitCode::SUCCESS),
             "search" => search::run(&client, sub, output(&matches))
-                .await
-                .map(|()| ExitCode::SUCCESS),
-            "txn" => txn::run(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
             "ca" => ca::run(&client, sub, output(&matches))

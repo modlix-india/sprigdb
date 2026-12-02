@@ -30,11 +30,9 @@
 //! isn't finished, they say so and skip (and fail under
 //! `SPRIG_TEST_STRICT=1`).
 //!
-//! The tests with an in-process copy worker also need `SPRIG_TEST_ETCD`,
-//! and `prepare_phase_sees_a_share_the_snapshot_missed` a root login on
-//! the tenant's node (`SPRIG_TEST_R6I_ROOT_DSN=mysql://root:...@host:port`).
-//! Neither has a default, so a run against a private deployment never
-//! reaches the shared dev stack.
+//! `SPRIG_TEST_ETCD` has no default, so a run against a private deployment
+//! never reaches the shared dev stack. (The tests with an in-process
+//! MariaDB copy worker went with the MariaDB backend, P3 slice 4.)
 //!
 //! Without the variable every test reports what it needs and passes (or
 //! fails under `SPRIG_TEST_STRICT=1`). Each test uses its own database
@@ -414,7 +412,7 @@ async fn merged_views_match_the_model() {
     if Box::pin(worker_copies_the_tree("merged_views_match_the_model")).await {
         return;
     }
-    model_run(&eps, None, false).await;
+    model_run(&eps, false).await;
 }
 
 /// The materialized workload on engine databases: the gateway hosting them
@@ -434,7 +432,7 @@ async fn engine_copies_converge_to_the_model() {
     {
         return;
     }
-    model_run(&eps, None, true).await;
+    model_run(&eps, true).await;
 }
 
 /// The ids tenant `c` (in its root space `space`) reads from `db.products`.
@@ -981,14 +979,13 @@ async fn engine_read_depth() {
     }
 }
 
-/// The reference-model workload. With a worker, every share is
-/// materialized (`inherit.merge = materialized`), the copy worker runs in
-/// this process, and after each write the test waits until every space's
-/// view equals the model (the copies converged), measuring how long that
-/// took.
-async fn model_run(eps: &[String], mut worker: Option<&mut copyw::Worker>, engine_copies: bool) {
+/// The reference-model workload. With `engine_copies`, every share is
+/// materialized (`inherit.merge = materialized`), the gateway keeps the
+/// copies, and after each write the test waits until every space's view
+/// equals the model (the copies converged), measuring how long that took.
+async fn model_run(eps: &[String], engine_copies: bool) {
     let t = tenants();
-    let materialized = worker.is_some() || engine_copies;
+    let materialized = engine_copies;
     let ops: u64 = std::env::var("SPRIG_TEST_R6I_OPS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1020,17 +1017,7 @@ async fn model_run(eps: &[String], mut worker: Option<&mut copyw::Worker>, engin
         // Progress over long runs: each 1,000 writes' convergence and the
         // mean time of one read of all six levels.
         let (mut read_us, mut read_n) = (0u128, 0u128);
-        if let Some(w) = worker.as_deref_mut() {
-            w.ensure_running();
-            let t0 = Instant::now();
-            w.wait_serving(&t, &db, 5).await;
-            eprintln!(
-                "{p}: 5 copies serving {:.1?} after the shares",
-                t0.elapsed()
-            );
-            // The gateways' copy-state cache.
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        } else if engine_copies {
+        if engine_copies {
             let t0 = Instant::now();
             loop {
                 let n = serving_copies(&mut conns, &db).await;
@@ -1258,9 +1245,6 @@ async fn model_run(eps: &[String], mut worker: Option<&mut copyw::Worker>, engin
                 "{p}: p99 convergence {} ms is above inherit.copy_max_lag_ms",
                 pct(99)
             );
-            if let Some(w) = worker.as_deref_mut() {
-                copyw::kill_and_resume(w, &mut conns, &spaces, &mut m, &t).await;
-            }
         }
         let rows_total: usize = spaces.iter().map(|x| m.view(x.id).len()).sum();
         eprintln!(
@@ -1283,32 +1267,6 @@ async fn model_run(eps: &[String], mut worker: Option<&mut copyw::Worker>, engin
             }
         }
     }
-}
-
-#[ignore = "live: needs SPRIG_TEST_R6I_GATEWAY, SPRIG_TEST_R6I_TENANTS, SPRIG_TEST_R6I_PASSWORD, ...; tools/live/README.md"]
-#[tokio::test]
-async fn materialized_views_converge_to_the_model() {
-    let Some(eps) = endpoints("materialized_views_converge_to_the_model") else {
-        panic!("live test run without its environment: see tools/live/README.md");
-    };
-    if Box::pin(worker_copies_the_tree(
-        "materialized_views_converge_to_the_model",
-    ))
-    .await
-    {
-        return;
-    }
-    if needs(
-        "materialized_views_converge_to_the_model",
-        "SPRIG_TEST_ETCD",
-    )
-    .is_none()
-    {
-        return;
-    }
-    let mut w = copyw::Worker::new(&tenants()[0]).await;
-    model_run(&eps, Some(&mut w), false).await;
-    w.stop().await;
 }
 
 #[ignore = "live: needs SPRIG_TEST_R6I_GATEWAY, SPRIG_TEST_R6I_TENANTS, SPRIG_TEST_R6I_PASSWORD, ...; tools/live/README.md"]
@@ -1682,125 +1640,15 @@ async fn schema_metadata() {
     }
 }
 
-/// A share the gateway's snapshot doesn't show yet (one
-/// committed by another session an instant earlier) still blocks a
-/// destructive change, because the DDL engine's prepare phase checks the
-/// catalog under its lock. The "other session" here writes the share row
-/// straight into the catalog, so no version moves and the gateway's
-/// snapshot (and its early check) can't see it.
-#[ignore = "live: needs SPRIG_TEST_R6I_GATEWAY, SPRIG_TEST_R6I_TENANTS, SPRIG_TEST_R6I_PASSWORD, ...; tools/live/README.md"]
-#[tokio::test]
-async fn prepare_phase_sees_a_share_the_snapshot_missed() {
-    let Some(eps) = endpoints("prepare_phase_sees_a_share_the_snapshot_missed") else {
-        panic!("live test run without its environment: see tools/live/README.md");
-    };
-    let test = "prepare_phase_sees_a_share_the_snapshot_missed";
-    // A root login on the tenant's node, and the deployment's etcd: no
-    // defaults (before, root on the shared dev node 13301).
-    let (Some(dsn), Some(_)) = (
-        needs(test, "SPRIG_TEST_R6I_ROOT_DSN"),
-        needs(test, "SPRIG_TEST_ETCD"),
-    ) else {
-        return;
-    };
-    let t = tenants();
-    let w = copyw::Worker::new(&t[0]).await;
-    let mut root = Conn::new(mysql_async::Opts::from_url(&dsn).unwrap())
-        .await
-        .unwrap();
-    let cat = format!("t{}_sprig", w.root.0);
-    let mut a = conn(&eps[0], &t[0]).await;
-    let db = "r6inh_prep";
-    root.query_drop(format!(
-        "DELETE FROM `{cat}`.shares WHERE share_id = 1 AND name = 'sprep'"
-    ))
-    .await
-    .unwrap();
-    exec(&mut a, &format!("USE SPACE `{}`", t[0])).await;
-    exec(&mut a, &format!("DROP DATABASE IF EXISTS {db}")).await;
-    exec(&mut a, &format!("CREATE DATABASE {db}")).await;
-    exec(&mut a, &format!("USE {db}")).await;
-    exec(&mut a, DDL).await;
-    exec(&mut a, "ALTER TABLE products SPRIG INHERITABLE KEY (id)").await;
-    exec(&mut a, "CREATE TABLE plain (id INT PRIMARY KEY)").await;
-    let object: u64 = root
-        .query_first(format!(
-            "SELECT i.object_id FROM `{cat}`.inheritable_objects i JOIN `{cat}`.objects o ON \
-             o.object_id = i.object_id JOIN `{cat}`.`databases` d ON d.db_id = o.db_id WHERE \
-             d.name = '{db}' AND o.name = 'products' AND d.state <> 'dropped' AND o.state <> \
-             'dropped'"
-        ))
-        .await
-        .unwrap()
-        .expect("the object");
-    root.query_drop(format!(
-        "INSERT INTO `{cat}`.shares (share_id, role, name, object_id, from_space_id, \
-         merge_mode, version, state, created_by, created_at, changed_version) VALUES \
-         (1, 'granted', 'sprep', {object}, 1, 'read_through', 1, 'active', 0, \
-         UTC_TIMESTAMP(6), 0)"
-    ))
-    .await
-    .unwrap();
-    let refused = [
-        "ALTER TABLE products DROP COLUMN colour",
-        "ALTER TABLE products MODIFY name VARCHAR(10) NULL",
-        "RENAME TABLE products TO products2",
-        "DROP TABLE products",
-        "TRUNCATE TABLE products",
-        &format!("DROP DATABASE {db}"),
-    ];
-    let mut checked = 0;
-    for sql in refused {
-        match a.query_drop(sql).await {
-            Err(e) => {
-                assert_eq!(errno(&e), 39895, "{sql}: {e}");
-                assert!(e.to_string().contains("sprep"), "{sql}: {e}");
-                checked += 1;
-            }
-            Ok(()) => panic!("{sql}: passed while shared"),
-        }
-    }
-    // Additive changes pass; an ordinary table is unaffected.
-    exec(
-        &mut a,
-        "ALTER TABLE products ADD COLUMN note VARCHAR(10) NULL",
-    )
-    .await;
-    exec(&mut a, "DROP TABLE plain").await;
-    root.query_drop(format!(
-        "DELETE FROM `{cat}`.shares WHERE share_id = 1 AND name = 'sprep'"
-    ))
-    .await
-    .unwrap();
-    exec(&mut a, "DROP TABLE products").await;
-    exec(&mut a, &format!("DROP DATABASE {db}")).await;
-    eprintln!("{checked} destructive statements refused in the prepare phase (39895)");
-}
-
-/// The copy worker for materialized copies, in this process:
-/// sprig-worker's `serve` loop over the live feeds, catalogs and clusters,
-/// with the same etcd and clusters as the gateway under test.
+/// Whether a worker process could copy the tree (the model tests skip
+/// then). The in-process MariaDB copy worker was removed with the MariaDB
+/// backend (P3 slice 4).
 mod copyw {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use mysql_async::Conn;
-    use sprig_common::CancellationToken;
     use sprig_common::config::MetaConfig;
-    use sprig_common::ids::{DcId, TenantId};
-    use sprig_inherit::copy::{CopyEnv, Maintainer, copy_schemas, load_states};
-    use sprig_inherit::reference::Model;
-    use sprig_worker::inherit::{Feeds, LiveEnv, ServeOpts, serve};
-
-    use super::{Lcg, Sp, exec, read_view, use_space};
-
-    pub(crate) struct Worker {
-        pub(crate) env: Arc<LiveEnv>,
-        pub(crate) root: TenantId,
-        pub(crate) epoch: u64,
-        handle: Option<tokio::task::JoinHandle<()>>,
-        stop: CancellationToken,
-    }
+    use sprig_common::ids::DcId;
 
     /// Why a worker process could copy the tree rooted at `root_name`, or
     /// `None`: a live worker of the DC with slots for
@@ -1870,311 +1718,5 @@ mod copyw {
                     && root.is_none_or(|r| j.spec["root"].as_u64() == Some(r))
             })
             .map(|j| format!("copy job {} of the tree is owned by a worker", j.job_id)))
-    }
-
-    impl Worker {
-        pub(crate) async fn new(root_name: &str) -> Self {
-            let meta = MetaConfig {
-                dc_seeds: vec![
-                    std::env::var("SPRIG_TEST_ETCD")
-                        .expect("SPRIG_TEST_ETCD (checked by the test)"),
-                ],
-                global_seeds: Vec::new(),
-                deployment_id: "sprigdb-dev".into(),
-            };
-            let tiers = sprig_meta::etcd::connect_tiers(
-                DcId::new("dc-a").unwrap(),
-                &meta,
-                None,
-                Duration::from_secs(5),
-                true,
-            )
-            .await
-            .expect("etcd");
-            let dc: Arc<dyn sprig_meta::MetaStore> = Arc::new(tiers.dc);
-            let global: Arc<dyn sprig_meta::MetaStore> =
-                Arc::new(tiers.global.expect("global tier"));
-            let registry =
-                sprig_cluster::registry::ClusterRegistry::new(Arc::clone(&global), Arc::clone(&dc))
-                    .unwrap();
-            let pools: Arc<dyn sprig_controller::catalogs::ClusterPools> = Arc::new(
-                sprig_controller::catalogs::RegistryPools::new(registry.clone(), None)
-                    .budget("inherit_test", 8),
-            );
-            let locator = Arc::new(sprig_controller::catalogs::ShardMapLocator::new(
-                Arc::clone(&dc),
-                Arc::clone(&pools),
-                sprig_controller::catalogs::default_naming(),
-            ));
-            let clusters = Arc::new(sprig_worker::logic::RegistryClusters::new(
-                registry,
-                Arc::clone(&pools),
-            ));
-            // Through a shared reader, as the worker reads.
-            let shared = sprig_feed::shared::SharedFeed::new(
-                Arc::clone(&clusters) as Arc<dyn sprig_feed::Clusters>,
-                sprig_feed::shared::SharedOpts::default(),
-            );
-            let env = Arc::new(
-                LiveEnv::new(
-                    Arc::clone(&dc),
-                    Arc::clone(&global),
-                    locator,
-                    pools,
-                    clusters,
-                )
-                .unwrap()
-                .with_feed(shared.view(sprig_feed::shared::Kept::All)),
-            );
-            let entries = sprig_controller::tree::Directory::new(global)
-                .list()
-                .await
-                .unwrap();
-            let root = entries
-                .iter()
-                .map(sprig_controller::tree::StoredEntry::body)
-                .find(|e| e.name == root_name)
-                .map(|e| e.tenant_id)
-                .expect("root tenant");
-            Self {
-                env,
-                root,
-                epoch: 0,
-                handle: None,
-                stop: CancellationToken::new(),
-            }
-        }
-
-        pub(crate) fn ensure_running(&mut self) {
-            if self.handle.as_ref().is_some_and(|h| !h.is_finished()) {
-                return;
-            }
-            self.start();
-        }
-
-        /// Starts a worker with the next epoch.
-        pub(crate) fn start(&mut self) {
-            self.epoch += 1;
-            let env = Arc::clone(&self.env);
-            let (root, epoch) = (self.root, self.epoch);
-            let stop = CancellationToken::new();
-            self.stop = stop.clone();
-            self.handle = Some(tokio::spawn(async move {
-                let mut m = Maintainer::new(Arc::clone(&env) as Arc<dyn CopyEnv>, root, epoch);
-                let feeds: Arc<dyn Feeds> = env;
-                let opts = ServeOpts {
-                    ack_every: Duration::from_millis(200),
-                    refresh_every: Duration::from_secs(1),
-                    ..ServeOpts::default()
-                };
-                let mut noop = |_| {};
-                match serve(root, feeds, &mut m, &opts, &stop, &mut noop).await {
-                    Ok(s) => eprintln!("copy worker {epoch} stopped: {s:?}, {:?}", m.counts),
-                    Err(e) => eprintln!("copy worker {epoch} failed: {e}"),
-                }
-            }));
-        }
-
-        /// A crash: the loop is dropped wherever it is; nothing more is
-        /// acknowledged.
-        pub(crate) fn kill(&mut self) {
-            if let Some(h) = self.handle.take() {
-                h.abort();
-            }
-        }
-
-        pub(crate) async fn stop(&mut self) {
-            self.stop.cancel();
-            if let Some(h) = self.handle.take() {
-                let _ = h.await;
-            }
-        }
-
-        /// Waits until `n` copies of `db` in the tree's tenants serve.
-        pub(crate) async fn wait_serving(&self, names: &[String], db: &str, n: usize) {
-            let t0 = Instant::now();
-            loop {
-                let mut serving = 0;
-                for t in self.tenant_ids(names).await {
-                    let cat = self.env.catalog(t).await.unwrap();
-                    let parent = match cat.ancestry.last() {
-                        Some(a) => Some(self.env.catalog(a.id).await.unwrap()),
-                        None => None,
-                    };
-                    let mut c: Conn = self.env.conn(t).await.unwrap();
-                    for s in copy_schemas(&cat, parent.as_deref(), false) {
-                        if !s.contains(&format!("_d{}_", db_id(&cat, db))) {
-                            continue;
-                        }
-                        serving += load_states(&mut c, t, &s)
-                            .await
-                            .unwrap()
-                            .iter()
-                            .filter(|(_, i)| i.serving)
-                            .count();
-                    }
-                }
-                if serving >= n {
-                    return;
-                }
-                assert!(
-                    t0.elapsed() < Duration::from_secs(60),
-                    "only {serving} of {n} copies serve"
-                );
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-
-        pub(crate) async fn tenant_ids(&self, names: &[String]) -> Vec<TenantId> {
-            let mut out = Vec::new();
-            for t in self.env.family(self.root).await.unwrap() {
-                let _ = names;
-                out.push(t);
-            }
-            out
-        }
-    }
-
-    fn db_id(cat: &sprig_catalog::TenantCatalog, db: &str) -> u64 {
-        cat.databases
-            .iter()
-            .find(|d| d.name == db)
-            .map_or(0, |d| u64::from(d.db_id.0))
-    }
-
-    async fn converge(conns: &mut [Conn], spaces: &[Sp], m: &Model, within: Duration) -> Duration {
-        let t0 = Instant::now();
-        loop {
-            let mut same = true;
-            for x in spaces {
-                if read_view(&mut conns[x.t], x).await != m.view(x.id) {
-                    same = false;
-                    break;
-                }
-            }
-            if same {
-                return t0.elapsed();
-            }
-            if t0.elapsed() > within {
-                for x in spaces {
-                    assert_eq!(
-                        read_view(&mut conns[x.t], x).await,
-                        m.view(x.id),
-                        "{} did not converge",
-                        x.name
-                    );
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// Worker loss: writes in the top tenant while the worker is dead stay
-    /// out of the child tenants' views (they read the copies); a new
-    /// worker resumes after the last acknowledged position and they
-    /// converge. Then a burst of writes with the worker killed at random
-    /// moments and restarted each time; afterwards every view equals the
-    /// model (no event missed) and every copy holds one row per key and
-    /// share (none twice).
-    pub(crate) async fn kill_and_resume(
-        w: &mut Worker,
-        conns: &mut [Conn],
-        spaces: &[Sp],
-        m: &mut Model,
-        t: &[String],
-    ) {
-        // 1. Dead worker: a's writes don't reach b and c.
-        w.kill();
-        let top = spaces[0].clone();
-        use_space(&mut conns[0], &top).await;
-        let before_b = read_view(&mut conns[1], &spaces[2]).await;
-        for k in 1..=10i64 {
-            let sql = format!(
-                "INSERT INTO products VALUES ({}, 'dead{k}', 'c1', 5, 'IN')",
-                100 + k
-            );
-            exec(&mut conns[0], &sql).await;
-            m.insert(
-                top.id,
-                100 + k,
-                vec![
-                    Some(format!("dead{k}")),
-                    Some("c1".into()),
-                    Some("5".into()),
-                    Some("IN".into()),
-                ],
-            )
-            .unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let stale_b = read_view(&mut conns[1], &spaces[2]).await;
-        assert_eq!(
-            stale_b, before_b,
-            "b's view moved without a worker: not read from its copy"
-        );
-        w.start();
-        let lag = converge(conns, spaces, m, Duration::from_secs(30)).await;
-        eprintln!(
-            "worker {} resumed; the 10 writes made while it was dead reached every space in {lag:.1?}",
-            w.epoch
-        );
-        // 2. A burst with kills at random moments.
-        let mut g = Lcg(0x6b11);
-        let (mut kills, n) = (0, 60);
-        for i in 0..n {
-            let s = &spaces[g.below(spaces.len() as u64) as usize];
-            use_space(&mut conns[s.t], s).await;
-            let k = g.below(30) as i64 + 1;
-            let v = (g.below(100) + 1).to_string();
-            let sql = format!("UPDATE products SET price = {v} WHERE id = {k}");
-            exec(&mut conns[s.t], &sql).await;
-            m.update(s.id, &move |key, _| key == k, &[(2, Some(v))], false);
-            if g.below(10) == 0 {
-                w.kill();
-                kills += 1;
-                tokio::time::sleep(Duration::from_millis(g.below(300))).await;
-                w.start();
-            }
-            let _ = i;
-        }
-        let lag = converge(conns, spaces, m, Duration::from_secs(60)).await;
-        eprintln!(
-            "{n} writes with {kills} worker kills: every view equal to the model {lag:.1?} after the last"
-        );
-        // No copy row twice: one per (key, share).
-        let mut dup = 0u64;
-        for tid in w.tenant_ids(t).await {
-            let cat = w.env.catalog(tid).await.unwrap();
-            let parent = match cat.ancestry.last() {
-                Some(a) => Some(w.env.catalog(a.id).await.unwrap()),
-                None => None,
-            };
-            let mut c = w.env.conn(tid).await.unwrap();
-            for s in copy_schemas(&cat, parent.as_deref(), false) {
-                let tables: Vec<String> = mysql_async::prelude::Queryable::exec(
-                    &mut c,
-                    "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND \
-                     TABLE_NAME LIKE '\\_\\_sprig\\_ih\\_%' AND TABLE_NAME <> '__sprig_ih_state'",
-                    (s.as_str(),),
-                )
-                .await
-                .unwrap();
-                for tb in tables {
-                    let n: Option<u64> = mysql_async::prelude::Queryable::query_first(
-                        &mut c,
-                        format!(
-                            "SELECT COUNT(*) FROM (SELECT id, _sprig_share FROM `{s}`.`{tb}` \
-                             GROUP BY id, _sprig_share HAVING COUNT(*) > 1) d"
-                        ),
-                    )
-                    .await
-                    .unwrap();
-                    dup += n.unwrap_or(0);
-                }
-            }
-        }
-        assert_eq!(dup, 0, "copy rows held twice");
-        // Leave the keys the model test owns as they were for the final checks.
-        let _ = m.view(top.id);
     }
 }

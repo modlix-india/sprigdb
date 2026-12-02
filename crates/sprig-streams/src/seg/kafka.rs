@@ -112,7 +112,22 @@ pub trait Gate: Send + Sync + 'static {
         let _ = p;
         Vec::new()
     }
+    /// Whether Metadata names this node as engine unit `unit`'s leader
+    /// (it leads it, or the unit has no replica started yet and this node
+    /// is where its first write starts it): a produce refused only because
+    /// the unit's leadership is still being taken here waits for it
+    /// (SE1175). No by default.
+    fn named_leader(&self, unit: u64) -> bool {
+        let _ = unit;
+        false
+    }
 }
+
+/// How long a produce waits for a unit Metadata names this node as the
+/// leader of to be led here (a partition group's first write starts it and
+/// its election takes a moment), before it answers `NOT_LEADER_OR_FOLLOWER`
+/// (SE1175).
+const LEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A fan-in topic: `name` (`__t.<member>.<db>.<stream>`) reads member
 /// `member`'s stream `stream` (`<db>.<stream>`).
@@ -1243,6 +1258,38 @@ impl std::fmt::Debug for RoutedData {
 }
 
 impl RoutedData {
+    /// A produce the log refused because this node doesn't lead the
+    /// partition's unit (`refused`), while Metadata names this node as its
+    /// leader: the unit's first write here asked for it to start, and its
+    /// leadership comes within moments. Waits up to [`LEAD_WAIT`] for it,
+    /// then proposes again; `refused` if it doesn't come (or another node
+    /// is the leader: the client goes back to Metadata at once). Before,
+    /// the first produce to a new stream's partition group answered
+    /// `NOT_LEADER_OR_FOLLOWER` once, and a client that doesn't retry
+    /// (kafka-python's default) failed.
+    async fn propose_once_led(&self, k: Key, batch: &[u8], refused: SprigError) -> Result<Pending> {
+        let unit = self.eng.log().unit_of_part(k);
+        if !self.gate.named_leader(unit) {
+            return Err(refused);
+        }
+        let deadline = std::time::Instant::now() + LEAD_WAIT;
+        let mut last = refused;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            if self.eng.engine.leader_epoch(sprig_engine::UnitId(unit)) == 0 {
+                if !self.gate.named_leader(unit) {
+                    break;
+                }
+                continue;
+            }
+            match self.eng.propose(k, batch) {
+                Err(e) if e.code() == Some(SprigCode::ShardMoved) => last = e,
+                r => return r,
+            }
+        }
+        Err(last)
+    }
+
     /// Over the engine streams, the gate and the other data plane (none:
     /// only engine streams are served).
     #[must_use]
@@ -1594,10 +1641,14 @@ impl StreamData for RoutedData {
             }
         }
         let count = Head::parse(batch).map_or(0, |h| usize::try_from(h.count).unwrap_or(0));
-        let pending = self
-            .eng
-            .propose(key(p.tenant_id, t.stream_id, partition), batch)
-            .map_err(|e| append_err(&e))?;
+        let k = key(p.tenant_id, t.stream_id, partition);
+        let pending = match self.eng.propose(k, batch) {
+            Err(e) if e.code() == Some(SprigCode::ShardMoved) => {
+                self.propose_once_led(k, batch, e).await
+            }
+            r => r,
+        }
+        .map_err(|e| append_err(&e))?;
         Ok(ticket_of(pending, partition, count))
     }
 

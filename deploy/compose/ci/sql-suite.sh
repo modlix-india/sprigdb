@@ -8,6 +8,10 @@
 #
 #   sql-suite.sh <suite> <mysql|mariadb>
 #
+# Ports: the references at SPRIG_CI_REF_MYSQL_PORT / _MARIADB_PORT (23306,
+# 23307, refs.sh) and the gateway at SPRIG_CI_GW_MYSQL_PORT / _MARIADB_PORT
+# (13306, 13307, the CI stack's).
+#
 # SPRIG_CLIENTS_FILTER, SPRIG_CLIENTS_PATHS and SPRIG_CLIENTS_MEMORY pass
 # through to run.sh; results go to SPRIG_CLIENTS_RESULTS (default
 # target/ci-results).
@@ -15,8 +19,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 suite=${1:?suite} persona=${2:?persona}
 case $persona in
-mysql) ref_port=23306 gw_port=13306 ;;
-mariadb) ref_port=23307 gw_port=13307 ;;
+mysql) ref_port=${SPRIG_CI_REF_MYSQL_PORT:-23306} gw_port=${SPRIG_CI_GW_MYSQL_PORT:-13306} ;;
+mariadb) ref_port=${SPRIG_CI_REF_MARIADB_PORT:-23307} gw_port=${SPRIG_CI_GW_MARIADB_PORT:-13307} ;;
 *) echo "sql-suite: persona must be mysql or mariadb" >&2; exit 2 ;;
 esac
 export SPRIG_CLIENTS_RESULTS=${SPRIG_CLIENTS_RESULTS:-$PWD/target/ci-results}

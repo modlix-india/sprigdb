@@ -35,7 +35,8 @@ Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0; `stack.sh port
 tools/live/run.sh list
 tools/live/run.sh redis-engine     # Docker only: a reference Redis 7.4.11
 tools/live/run.sh redis            # + the stack: the gateway's Redis port
-tools/live/run.sh mongo            # + the stack and a reference MongoDB 8.0.34
+tools/live/run.sh mongo            # + the stack and a reference MongoDB 7.0.48 (8.0.34 won't start on Linux 6.19+)
+tools/live/run.sh elle             # three gateways, placement on: Elle list-append on both SQL ports (SE1106)
 ```
 
 `run.sh` starts what the suite needs, sets its `SPRIG_TEST_*` variables,

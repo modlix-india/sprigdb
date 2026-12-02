@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# An engine-only SprigDB stack on this machine, for the live test suites and
-# the checkers in tools/checkers: one etcd container, a controller and one
-# to five gateways, each gateway with its own engine directory. With three
-# or more gateways every tenant's unit is replicated over Raft. No MariaDB.
+# An engine-only SprigDB stack on this machine, for the live test suites,
+# the checkers in tools/checkers and CI's heavy client suites: one etcd
+# container, a controller, one to five gateways (each with its own engine
+# directory) and, with SPRIG_LIVE_WORKER=1, a worker. With three or more
+# gateways every tenant's unit is replicated over Raft. No MariaDB.
 #
 #   tools/live/stack.sh up [N]                 start etcd, the controller and N gateways (default 1)
 #   tools/live/stack.sh tenant <name> [pw]     create tenant <name> and its login <name>.app
 #                                              (password pw, default sprig-live-app)
 #   tools/live/stack.sh env [tenant] [pw]      print the stack's addresses as VAR=value lines
-#   tools/live/stack.sh start|stop|kill gwN    one gateway: start, stop (SIGTERM), kill -9
+#   tools/live/stack.sh start|stop|kill gwN    one gateway (or worker): start, stop (SIGTERM), kill -9
 #   tools/live/stack.sh status | down | purge  down stops the processes and etcd; purge also
 #                                              deletes the state directory
 #   tools/live/stack.sh ctl <sprigctl args>    sprigctl against this stack's controller
@@ -22,7 +23,11 @@
 #                       etcd B+79; controller admin B+80, readyz B+81;
 #                       gateway n (1..5): bolt B+100n, http +1, kafka +2, peer +3,
 #                       mongo +4, amqp +5, mysql +6, mariadb +7, redis +9;
-#                       Raft B+70+n; readyz B+90+n
+#                       Raft B+70+n; readyz B+90+n; worker readyz B+82
+#   SPRIG_LIVE_GW1_LISTEN  gateway 1's port for some listeners instead, as
+#                     listener=port pairs separated by commas (mongo=28017,redis=26379):
+#                     CI keeps its client harnesses' ports this way
+#   SPRIG_LIVE_WORKER  1: up also starts a worker (sinks and scheduled jobs run on it)
 #   SPRIG_LIVE_NAME   name of the etcd container (default $LIVE_PREFIX-etcd)
 #   LIVE_PREFIX       prefix of this stack's container names (default sprig-live-$USER),
 #                     so two agents' stacks on one machine don't share or remove one etcd
@@ -54,7 +59,12 @@ die() {
 }
 need() { command -v "$1" >/dev/null || die "needs $1 on the path"; }
 port() { # port <gateway n> <listener>
-    local n=$1 off
+    local n=$1 off kv
+    if [[ $n == 1 && -n ${SPRIG_LIVE_GW1_LISTEN:-} ]]; then
+        for kv in ${SPRIG_LIVE_GW1_LISTEN//,/ }; do
+            [[ ${kv%%=*} == "$2" ]] && { echo "${kv#*=}"; return; }
+        done
+    fi
     case $2 in
     bolt) off=0 ;; http) off=1 ;; kafka) off=2 ;; peer) off=3 ;; mongo) off=4 ;;
     amqp) off=5 ;; mysql) off=6 ;; mariadb) off=7 ;; redis) off=9 ;;
@@ -79,7 +89,7 @@ running() {
     p=$(pid_of "$1")
     [[ -n $p ]] && kill -0 "$p" 2>/dev/null
 }
-readyz_port() { case $1 in controller) echo $((B + 81)) ;; gw[1-5]) port "${1#gw}" readyz ;; esac; }
+readyz_port() { case $1 in controller) echo $((B + 81)) ;; worker) echo $((B + 82)) ;; gw[1-5]) port "${1#gw}" readyz ;; esac; }
 ready() {
     local p
     p=$(readyz_port "$1")
@@ -146,6 +156,9 @@ start() {
     local name=$1 role cfg extra=()
     case $name in
     controller) role=controller cfg=$S/controller.toml extra=("SPRIGDB_CONTROLLER_ADMIN_ADDR=127.0.0.1:$((B + 80))") ;;
+    # The worker reads the controller's file under its own node id.
+    worker) role=worker cfg=$S/controller.toml extra=(SPRIGDB_NODE_ID=live-wkr-1
+        "SPRIGDB_TELEMETRY_BOOTSTRAP_ADDR=127.0.0.1:$((B + 82))") ;;
     gw[1-5])
         role=gateway cfg=$S/$name.toml
         local n=${name#gw} peers
@@ -251,6 +264,13 @@ up() {
             die "gw$i didn't become ready"
         }
     done
+    if [[ ${SPRIG_LIVE_WORKER:-0} == 1 ]]; then
+        start worker
+        ready worker || {
+            tail -30 "$S/worker.log"
+            die "the worker didn't become ready"
+        }
+    fi
     say "up: $n gateway(s); gw1 mysql 127.0.0.1:$(port 1 mysql), admin $ADMIN, state $S"
 }
 
@@ -286,14 +306,14 @@ env_lines() {
 
 status() {
     local p
-    for p in controller gw1 gw2 gw3 gw4 gw5; do
-        if running "$p"; then echo "$p up $(pid_of "$p")"; elif [[ -f $S/$p.toml ]]; then echo "$p down"; fi
+    for p in controller worker gw1 gw2 gw3 gw4 gw5; do
+        if running "$p"; then echo "$p up $(pid_of "$p")"; elif [[ -f $S/$p.toml || -f $S/$p.pid ]]; then echo "$p down"; fi
     done
     docker inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null | sed "s/^/$NAME /" || true
 }
 down() {
     local p
-    for p in gw5 gw4 gw3 gw2 gw1 controller; do stop "$p"; done
+    for p in worker gw5 gw4 gw3 gw2 gw1 controller; do stop "$p"; done
     docker rm -f "$NAME" >/dev/null 2>&1 || true
     say "down"
 }

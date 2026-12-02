@@ -133,6 +133,52 @@ impl SessionStatus {
     }
 }
 
+/// The server-wide rows drivers and tools read on a tenant without
+/// MariaDB (SE1172; MySQL Connector/J reads `Threads_connected` before every
+/// test): the tenant's sessions on this gateway (a tenant sees no other
+/// tenant's), the session's TLS, and the counters the gateway doesn't keep
+/// at 0 as an idle server shows them. `counted` is the session's rows
+/// ([`SessionStatus::rows`]), for `Queries`.
+pub(crate) fn server_rows(
+    session: &crate::session::Session,
+    counted: &[(String, String)],
+) -> Vec<(&'static str, String)> {
+    let t = session.tenant_threads().unwrap_or_default();
+    // This session is open and running the `SHOW`.
+    let connected = t.connected.max(1);
+    let running = t.running.max(1);
+    let max_used = t.max_used.max(connected);
+    let questions = counted
+        .iter()
+        .find(|(n, _)| n == "Questions")
+        .map_or_else(|| "0".to_owned(), |(_, v)| v.clone());
+    let (cipher, version) = session.tls.as_ref().map_or_else(
+        || (String::new(), String::new()),
+        // TLS 1.3 suites by their IANA names, as both servers show them.
+        |tls| {
+            let cipher = tls
+                .cipher
+                .strip_prefix("TLS13_")
+                .map_or_else(|| tls.cipher.to_owned(), |rest| format!("TLS_{rest}"));
+            (cipher, format!("TLSv{}", tls.version))
+        },
+    );
+    vec![
+        ("Aborted_clients", "0".to_owned()),
+        ("Aborted_connects", "0".to_owned()),
+        ("Connections", t.connections.max(connected).to_string()),
+        ("Max_used_connections", max_used.to_string()),
+        ("Queries", questions),
+        ("Slow_queries", "0".to_owned()),
+        ("Ssl_cipher", cipher),
+        ("Ssl_version", version),
+        ("Threads_cached", "0".to_owned()),
+        ("Threads_connected", connected.to_string()),
+        ("Threads_created", max_used.to_string()),
+        ("Threads_running", running.to_string()),
+    ]
+}
+
 impl super::PassSession {
     /// Counts a request in the session's status before it runs, as MySQL
     /// counts at dispatch.

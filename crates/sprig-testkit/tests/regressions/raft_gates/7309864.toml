@@ -1,0 +1,47 @@
+suite = "raft_gates"
+seed = 7309864
+failure = "SE1155: group 2 split brain: n3, removed at 284 and created again empty as a learner, voted for n1, cut off at 280 with the old membership; n1 led term 11 and replaced what n2/n5 committed"
+
+[[plan.faults]]
+at_ms = 656
+kind = "one_way"
+from = ["n4"]
+to = ["n1", "n2", "n3", "n5"]
+for_ms = 3097
+
+[[plan.faults]]
+at_ms = 2819
+kind = "kill"
+node = "n3"
+
+[[plan.faults]]
+at_ms = 5012
+kind = "one_way"
+from = ["n1", "n2", "n4", "n5"]
+to = ["n3"]
+for_ms = 5313
+
+[[plan.faults]]
+at_ms = 6344
+kind = "kill"
+node = "n4"
+
+[[plan.faults]]
+at_ms = 9614
+kind = "skew"
+node = "n2"
+offset_ms = 0
+rate_ppm = -13265
+for_ms = 2731
+
+[[plan.faults]]
+at_ms = 26495
+kind = "kill"
+node = "n3"
+
+[[plan.faults]]
+at_ms = 28497
+kind = "one_way"
+from = ["n2", "n3", "n4", "n5"]
+to = ["n1"]
+for_ms = 5834

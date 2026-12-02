@@ -23,7 +23,6 @@ use sprig_api::proto::logic_peer::RunTriggerRequest;
 use sprig_api::proto::logic_peer::logic_peer_client::LogicPeerClient;
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_controller::catalogs::{ClusterPools, ShardMapLocator};
 use sprig_controller::dispatch::JobClass;
 use sprig_logic::LogicStore;
 use sprig_logic::declare::SourceKind;
@@ -486,10 +485,6 @@ impl Gateway for GwClient {
 pub struct MsgEnv {
     /// This DC's tier (the index).
     pub dc: Arc<dyn MetaStore>,
-    /// Tenant catalogs.
-    pub locator: Arc<ShardMapLocator>,
-    /// `sprig_ctl` pools per cluster.
-    pub pools: Arc<dyn ClusterPools>,
     /// The gateways runs go to.
     pub gateways: Arc<Gateways>,
     /// Retries, attempts, lanes (following the worker's live settings).

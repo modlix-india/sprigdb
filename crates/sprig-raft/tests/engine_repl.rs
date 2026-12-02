@@ -912,6 +912,23 @@ fn an_isolated_leader_does_not_serve_stale_reads() {
         ),
     }
     drop(r);
+    // Nor a locking read (`FOR UPDATE`, an `UPDATE`'s read phase): its
+    // current read takes the same leader barrier (SE1156).
+    let mut r = old.begin(TxnOptions::default()).unwrap();
+    match r.lock_get_blocking(
+        &Bytes::from(k.clone()),
+        sprig_engine::txn::LockRequest::for_update(),
+    ) {
+        Ok(v) => panic!(
+            "the isolated leader answered a locking read with {v:?} after the new leader acknowledged v1"
+        ),
+        Err(e) => assert_eq!(
+            e.code(),
+            Some(sprig_common::SprigCode::ShardMoved),
+            "retryable: {e}"
+        ),
+    }
+    r.rollback();
 
     // Back in touch, it follows the new leader and reads the new value.
     c.net.isolate(1, false);

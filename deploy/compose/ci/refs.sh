@@ -10,6 +10,10 @@
 #   mysql     mysql:8.4.11 on 127.0.0.1:23306, root / sprig-dev-root, 3 GB
 #   mariadb   mariadb:11.8.9 on 127.0.0.1:23307, root / sprig-dev-root, 3 GB
 #
+# SPRIG_CI_REF_MYSQL_PORT and SPRIG_CI_REF_MARIADB_PORT move the two ports
+# (for a machine that other stacks share), and SPRIG_CI_REF_PREFIX the
+# container names (default ci-ref).
+#
 # Unlike the laptop's 768 MB references (agent brief rule 4) these use the
 # servers' normal memory profile, 64 MiB max_allowed_packet and local_infile,
 # so the Connector/J blob and big-packet tests can run against them.
@@ -18,24 +22,25 @@ set -euo pipefail
 MYSQL_IMAGE=${SPRIG_CI_MYSQL_IMAGE:-mysql:8.4.11}
 MARIADB_IMAGE=${SPRIG_CI_MARIADB_IMAGE:-mariadb:11.8.9}
 PASS=sprig-dev-root
+PREFIX=${SPRIG_CI_REF_PREFIX:-ci-ref}
 
 up() {
     case $1 in
     mysql)
-        docker run -d --name ci-ref-mysql --memory 3g -p 127.0.0.1:23306:3306 \
+        docker run -d --name "$PREFIX-mysql" --memory 3g -p "127.0.0.1:${SPRIG_CI_REF_MYSQL_PORT:-23306}:3306" \
             -e MYSQL_ROOT_PASSWORD=$PASS -e MYSQL_ROOT_HOST=% "$MYSQL_IMAGE" \
             --max-allowed-packet=67108864 --local-infile=1 --log-bin-trust-function-creators=1 \
             --max-connections=500 >/dev/null
         ;;
     mariadb)
-        docker run -d --name ci-ref-mariadb --memory 3g -p 127.0.0.1:23307:3306 \
+        docker run -d --name "$PREFIX-mariadb" --memory 3g -p "127.0.0.1:${SPRIG_CI_REF_MARIADB_PORT:-23307}:3306" \
             -e MARIADB_ROOT_PASSWORD=$PASS -e MARIADB_ROOT_HOST=% "$MARIADB_IMAGE" \
             --max-allowed-packet=67108864 --local-infile=1 --log-bin-trust-function-creators=1 \
             --max-connections=500 >/dev/null
         ;;
     *) echo "refs: unknown reference $1" >&2; exit 2 ;;
     esac
-    local name=ci-ref-$1 cli=mysql
+    local name=$PREFIX-$1 cli=mysql
     [[ $1 == mariadb ]] && cli=mariadb
     for _ in $(seq 1 120); do
         # The entrypoint's temporary server listens only on the socket; the
@@ -57,7 +62,7 @@ shift
 for r in "$@"; do
     case $cmd in
     up) up "$r" ;;
-    down) docker rm -f "ci-ref-$r" >/dev/null 2>&1 || true ;;
+    down) docker rm -f "$PREFIX-$r" >/dev/null 2>&1 || true ;;
     *) echo "refs: up or down" >&2; exit 2 ;;
     esac
 done

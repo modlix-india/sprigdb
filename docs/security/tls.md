@@ -232,6 +232,14 @@ key = "/etc/sprigdb/internal/node-key.pem"
 
 `listener.peer.bind` (default `0.0.0.0:7403`) is read when the gateway starts.
 
+**`[tls]` also means mutual TLS to etcd.** A gateway, controller or worker with a `[tls]` section connects to etcd with the same identity, and refuses to start if any etcd seed in `[meta]` is an `http://` URL (error 39998, "etcd endpoint ... is http:// but TLS is configured"). So when you turn on `[tls]`, also configure etcd:
+
+- give every seed as `https://<host>:<port>`, for both the DC and the global tier;
+- serve etcd's client port with a server certificate signed by your internal CA (`[tls] ca`) and valid for the host name each seed uses (the process checks the name it dials);
+- turn on client-certificate authentication in etcd (`--client-cert-auth`) with `--trusted-ca-file` set to the same internal CA, so it accepts the `[tls] cert` that SprigDB's processes present.
+
+A process without `[tls]` can't reach an etcd that requires client certificates, so turn `[tls]` on for every gateway, controller and worker at once. Plain `http://` etcd is for development clusters without `[tls]` only.
+
 Connect `sprigctl` to an Admin API served over HTTPS with:
 
 ```sh

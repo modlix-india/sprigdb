@@ -1046,11 +1046,16 @@ impl PassSession {
         cx: &crate::exec::ExecCtx<'_>,
     ) -> crate::engine::infoschema::SessionFacts {
         let vars = self.variable_rows(cx);
-        let status = self
+        let mut status: Vec<(String, String)> = self
             .status_rows()
             .into_iter()
             .map(|(n, v)| (n.to_owned(), v))
             .collect();
+        status.extend(
+            crate::exec::status::server_rows(&*cx.session, &status)
+                .into_iter()
+                .map(|(n, v)| (n.to_owned(), v)),
+        );
         let mut f = crate::engine::infoschema::SessionFacts {
             vars,
             status,
@@ -1178,10 +1183,28 @@ impl PassSession {
                     return None;
                 }
                 let db = schema.db()?;
-                eng.table(db, &p.table, ts.lower_case_table_names())?
-                    .as_ref()
-                    .as_ref()
-                    .ok()?;
+                let lctn = ts.lower_case_table_names();
+                match eng.table(db, &p.table, lctn) {
+                    Some(t) => {
+                        t.as_ref().as_ref().ok()?;
+                    }
+                    // A view of an engine database: its columns.
+                    None if eng.view(db, &p.table, lctn).is_some() => {}
+                    // A table an engine database doesn't have doesn't
+                    // exist: no MariaDB has it either (SE1170).
+                    None if eng.dbs.contains(&db) => {
+                        let db_name = cat
+                            .databases
+                            .get(db)
+                            .map_or_else(String::new, |d| d.name.clone());
+                        return Some(Err(SprigError::standard(
+                            1146,
+                            *b"42S02",
+                            format!("Table '{db_name}.{}' doesn't exist", p.table),
+                        )));
+                    }
+                    None => return None,
+                }
                 stripped = p.rest;
                 stripped.as_str()
             }

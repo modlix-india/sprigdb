@@ -47,6 +47,9 @@ enum Kind {
 /// dialect checks: name, kind, MariaDB 11.8's value, MySQL 8.4's value
 /// (`None`: the server has no such variable).
 const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
+    // MySQL 8.4 makes its own TLS certificates at start (MySQL
+    // Connector/J's test set-up reads it, SE1172); the gateway has its own.
+    ("auto_generate_certs", Kind::Bool, None, Some("ON")),
     ("auto_increment_increment", Kind::Num, Some("1"), Some("1")),
     ("auto_increment_offset", Kind::Num, Some("1"), Some("1")),
     ("autocommit", Kind::Bool, Some("ON"), Some("ON")),
@@ -401,7 +404,7 @@ fn sysvar_name(text: &[u8]) -> (String, bool) {
 
 /// A user variable token's name, as the session keeps it (lower case,
 /// unquoted).
-fn uservar_name(text: &[u8]) -> String {
+pub(super) fn uservar_name(text: &[u8]) -> String {
     let t = text.strip_prefix(b"@").unwrap_or(text);
     let t = match t.first() {
         Some(q @ (b'`' | b'\'' | b'"')) if t.len() >= 2 && t.last() == Some(q) => {
@@ -1191,6 +1194,17 @@ fn captured(col: &ColumnDef, v: Option<&[u8]>) -> Option<VarValue> {
     Some(VarValue::from_column(col.col_type, col.charset, v))
 }
 
+/// What [`PassSession::engine_value`] computed.
+pub(super) enum Value {
+    /// The engine can't run the expression: the statement goes on as
+    /// before.
+    NotEngine,
+    /// The expression's error.
+    Failed(SprigError),
+    /// The value.
+    Got(VarValue),
+}
+
 impl PassSession {
     fn var_snapshot(&mut self, cx: &ExecCtx<'_>) -> Snapshot {
         let persona = self.persona;
@@ -1299,6 +1313,86 @@ impl PassSession {
         rewrite(sql, lex, &snap).map(Bytes::from)
     }
 
+    /// The value `expr` computes, run as `SELECT expr` on the engine with
+    /// the session's variables read as literals; a variable keeps the
+    /// collation its text has (`SET @v = 'x' COLLATE utf8mb4_bin`, or text
+    /// in a session whose collation isn't the port's default).
+    pub(super) async fn engine_value(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        cat: &std::sync::Arc<TenantCatalog>,
+        current: Option<DbId>,
+        expr: &str,
+        wire: Wire,
+    ) -> Result<Value> {
+        let lex = self.reading_lex();
+        let default_conn = self
+            .bs(cx)
+            .vars()
+            .vars
+            .get("collation_connection")
+            .is_none_or(|c| {
+                c.eq_ignore_ascii_case("utf8mb4_uca1400_ai_ci")
+                    || c.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
+            });
+        // A value given a collation keeps it (`SET @v = 'x' COLLATE
+        // utf8mb4_bin`), and so does text in a session whose
+        // collation isn't the port's default (a MySQL client's
+        // `utf8mb4_general_ci` login): its name is read with it.
+        let collated = expr.to_ascii_uppercase().contains("COLLATE") || !default_conn;
+        let select = if collated {
+            format!("SELECT {expr}, COLLATION({expr})")
+        } else {
+            format!("SELECT {expr}")
+        };
+        let snap = self.var_snapshot(cx);
+        let text = rewrite(select.as_bytes(), lex, &Assigned(&snap))
+            .unwrap_or_else(|| select.into_bytes());
+        let mut cap = Capture {
+            wire,
+            columns: Vec::new(),
+            row: None,
+            error: None,
+            done: false,
+        };
+        let text = Bytes::from(text);
+        let step = Box::pin(self.engine_text_in(
+            cx,
+            cat,
+            current,
+            &text,
+            None,
+            false,
+            RowFormat::Text,
+            &mut cap,
+        ))
+        .await?;
+        if step.is_none() {
+            return Ok(Value::NotEngine);
+        }
+        if let Some(e) = cap.error {
+            return Ok(Value::Failed(e));
+        }
+        let (Some(col), Some(row)) = (cap.columns.first(), cap.row.as_ref()) else {
+            return Ok(Value::NotEngine);
+        };
+        let Some(v) = captured(col, row.first().and_then(|c| c.as_deref())) else {
+            return Ok(Value::NotEngine);
+        };
+        // A latin1 session's text is kept as text (UTF-8): the
+        // variable's own collation would be latin1's, which the
+        // engine's variable reads don't take (SE1013).
+        let latin1 = row
+            .get(1)
+            .and_then(|c| c.as_deref())
+            .is_some_and(|c| c.starts_with(b"latin1_") || c.starts_with(b"ascii_"));
+        Ok(Value::Got(if collated && !latin1 {
+            v.with_collation(row.get(1).and_then(|c| c.as_deref()))
+        } else {
+            v
+        }))
+    }
+
     /// `SET @a = e, ...` run on the engine (see the module docs): `Some`
     /// once answered, `None` when MariaDB still answers it.
     #[allow(clippy::too_many_arguments)]
@@ -1318,75 +1412,19 @@ impl PassSession {
         let Some(sets) = user_sets(sql, lex) else {
             return Ok(None);
         };
-        let default_conn = self
-            .bs(cx)
-            .vars()
-            .vars
-            .get("collation_connection")
-            .is_none_or(|c| {
-                c.eq_ignore_ascii_case("utf8mb4_uca1400_ai_ci")
-                    || c.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
-            });
+        // Every value first, then all of them kept (SE1173): a failure sets
+        // none.
+        let mut kept = Vec::with_capacity(sets.len());
         for (name, expr) in &sets {
-            // A value given a collation keeps it (`SET @v = 'x' COLLATE
-            // utf8mb4_bin`), and so does text in a session whose
-            // collation isn't the port's default (a MySQL client's
-            // `utf8mb4_general_ci` login): its name is read with it.
-            let collated = expr.to_ascii_uppercase().contains("COLLATE") || !default_conn;
-            let select = if collated {
-                format!("SELECT {expr}, COLLATION({expr})")
-            } else {
-                format!("SELECT {expr}")
-            };
-            let snap = self.var_snapshot(cx);
-            let text = rewrite(select.as_bytes(), lex, &Assigned(&snap))
-                .unwrap_or_else(|| select.into_bytes());
-            let mut cap = Capture {
-                wire: out.wire(),
-                columns: Vec::new(),
-                row: None,
-                error: None,
-                done: false,
-            };
-            let text = Bytes::from(text);
-            let step = Box::pin(self.engine_text_in(
-                cx,
-                cat,
-                current,
-                &text,
-                None,
-                false,
-                RowFormat::Text,
-                &mut cap,
-            ))
-            .await?;
-            if step.is_none() {
-                // MariaDB answers the whole `SET`; what was kept so far
-                // goes with it (the same values).
-                return Ok(None);
+            match Box::pin(self.engine_value(cx, cat, current, expr, out.wire())).await? {
+                // MariaDB answers the whole `SET`.
+                Value::NotEngine => return Ok(None),
+                Value::Failed(e) => return self.fail(out, &e).await.map(Some),
+                Value::Got(v) => kept.push((name.clone(), v)),
             }
-            if let Some(e) = cap.error {
-                return self.fail(out, &e).await.map(Some);
-            }
-            let (Some(col), Some(row)) = (cap.columns.first(), cap.row.as_ref()) else {
-                return Ok(None);
-            };
-            let Some(v) = captured(col, row.first().and_then(|c| c.as_deref())) else {
-                return Ok(None);
-            };
-            // A latin1 session's text is kept as text (UTF-8): the
-            // variable's own collation would be latin1's, which the
-            // engine's variable reads don't take (SE1013).
-            let latin1 = row
-                .get(1)
-                .and_then(|c| c.as_deref())
-                .is_some_and(|c| c.starts_with(b"latin1_") || c.starts_with(b"ascii_"));
-            let v = if collated && !latin1 {
-                v.with_collation(row.get(1).and_then(|c| c.as_deref()))
-            } else {
-                v
-            };
-            self.bs(cx).vars_mut().user_vars.insert(name.clone(), v);
+        }
+        for (name, v) in kept {
+            self.bs(cx).vars_mut().user_vars.insert(name, v);
         }
         let sv = self.engine_vars(cx);
         let mut status = self.engine_status(&sv);

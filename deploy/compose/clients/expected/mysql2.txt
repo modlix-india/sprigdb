@@ -13,12 +13,7 @@ gateway-* fail test/integration/test-pool-disconnect.test.mts :: KILL inside a m
 
 # 3306 against MySQL 8.4's answers (all pass on a real MySQL 8.4 and on 3307):
 # result metadata and values the translator doesn't reshape yet.
-gateway-mysql fail test/integration/connection/test-multiple-results.test.mts :: SELECT 1 is LONG (3) on MariaDB, LONGLONG (8) on MySQL
 gateway-mysql fail test/integration/connection/test-binary-multiple-results.test.mts :: integer literal metadata LONG vs LONGLONG
-gateway-mysql fail test/integration/connection/test-execute-nocolumndef.test.mts :: EXPLAIN keeps MariaDB's columns and types (no partitions/filtered)
-gateway-mysql fail test/integration/connection/test-date-parameter.test.mts :: UNIX_TIMESTAMP(<DATETIME parameter>) is an integer on MariaDB, '631152000.000000' on MySQL
-gateway-mysql fail test/integration/connection/test-custom-date-parameter.test.mts :: as test-date-parameter
-gateway-mysql fail test/integration/parsers/json-string.test.mts :: JSON values keep MariaDB's text ({"test":true}); MySQL prints its canonical form ({"test": true})
 
 # Connection set-up under load: 10 s connectTimeout on a shared, loaded host
 # (seen once on 3307, 9 November 2026).

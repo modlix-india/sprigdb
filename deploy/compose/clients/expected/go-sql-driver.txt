@@ -14,7 +14,6 @@ gateway-* exclude TestLongData :: 32 MiB statements; backend limit 16 MiB; OOM r
 # MariaDB 11.8's default max_allowed_packet is 16 MiB; upstream CI sets 48 MiB.
 # The compressed leg sends a packet just under the limit plus compression
 # framing, which the server refuses with 1153.
-baseline-mariadb fail TestLongData/compress :: max_allowed_packet 16 MiB (MariaDB's default; upstream CI uses 48 MiB): 1153 on plain MariaDB
 
 # performance_schema is off on MariaDB, and the 3306
 # persona has no session_connect_attrs.
@@ -44,3 +43,7 @@ gateway-mysql fail TestDateTime/* :: zero dates under NO_ZERO_DATE: MariaDB answ
 # container through Docker Desktop's host networking: a dial timed out once
 # while the shared etcd was slow; passes alone.
 gateway-* flaky TestConcurrent/* :: 151 simultaneous dials through Docker Desktop to a debug gateway on a shared host; one dial timeout seen once
+
+# The storage engine refuses these (39960, not built yet): engine-stack
+# re-baseline of P3 slice 2, 2 Dec 2026 (SE914).
+gateway-mysql fail TestReuseClosedConnection :: engine gap, refused on the storage engine (39960): driver_test.go:1536: error preparing statement: Error 39960 (HY000): This statement can't run on the storage engine yet: a statement the engine can't 

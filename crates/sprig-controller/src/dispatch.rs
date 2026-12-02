@@ -738,7 +738,6 @@ pub struct PassReport {
 /// change exchanges) goes on, so the data stays as the tenant left it.
 pub const PAUSED_WHILE_SUSPENDED: &[&str] = &[
     sprig_sinks::meta::JOB_KIND,
-    crate::logic_loop::TRIGGER_KIND,
     sprig_logic::messages::STREAM_JOB_KIND,
     sprig_logic::messages::QUEUE_JOB_KIND,
     sprig_logic::schedule::JOB_KIND,

@@ -1693,3 +1693,104 @@ fn a_membership_change_waits_for_the_apply_thread() {
     c.put(7, 100, 100);
     c.converged(7);
 }
+
+/// SE1155. Node 1 leaves group 7 and is added back as a learner; the
+/// leader's heartbeat creates the new, empty replica. A candidate that
+/// lacks the removal (a replica cut off before it, still listing node 1 as
+/// a voter) asks for its vote: the new replica must not grant it, as its
+/// earlier incarnation, whose acknowledgements counted toward the removal's
+/// commit, wouldn't have. Before, it granted any vote (the simulator's
+/// split brains, `raft_gates` seeds 7,304,905 and 7,309,864). Once caught up
+/// past the removal it takes vote requests again.
+#[test]
+fn a_replica_added_back_gives_no_vote_until_its_log_is_past_its_removal() {
+    let c = Cluster::new(&[1, 2, 3], fast());
+    c.create(7, &[1, 2, 3]);
+    for i in 0..10 {
+        c.put(7, i, i);
+    }
+    let change = |changes: &[(ConfChangeType, NodeId)]| {
+        until("a membership change", || {
+            let l = c.leader(7);
+            let mut cc = ConfChangeV2::default();
+            for (t, id) in changes {
+                let mut s = ConfChangeSingle::default();
+                s.set_change_type(*t);
+                s.node_id = *id;
+                cc.mut_changes().push(s);
+            }
+            let slot = c.node(l).change_membership(7, cc).ok()?;
+            slot.wait_timeout(WAIT).and_then(Result::ok)
+        })
+    };
+    change(&[(ConfChangeType::RemoveNode, 1)]);
+    until("node 1 to drop the group", || {
+        c.node(1).status(7).is_none().then_some(())
+    });
+    c.net.isolate(1, true);
+    change(&[(ConfChangeType::AddLearnerNode, 1)]);
+    let leader = c.leader(7);
+    let st = c.node(leader).status(7).expect("status");
+    let send = |c: &Cluster, from: NodeId, seq: u64, applied: u64, msg: Message| {
+        let frame = Frame {
+            from,
+            to: 1,
+            seq,
+            items: vec![Item::Raft(7, applied, msg)],
+            ..Frame::default()
+        };
+        c.node(1).deliver(frame.encode());
+    };
+    send(
+        &c,
+        leader,
+        1,
+        st.applied,
+        raft_msg(MessageType::MsgHeartbeat, leader, 1, st.term),
+    );
+    until("the new replica", || c.node(1).status(7));
+    let candidate = if leader == 2 { 3 } else { 2 };
+    let vote = |term: u64| {
+        let mut m = raft_msg(MessageType::MsgRequestVote, candidate, 1, term);
+        m.index = 3;
+        m.log_term = 1;
+        m
+    };
+    // Past an election timeout since the leader's heartbeat (raft-rs takes
+    // no vote request before that), asked again and again.
+    std::thread::sleep(Duration::from_millis(400));
+    for seq in 1..=15 {
+        let mut m = vote(st.term + 5);
+        if seq % 2 == 1 {
+            m.set_msg_type(MessageType::MsgRequestPreVote);
+        }
+        send(&c, candidate, seq, 0, m);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let now = c.node(1).status(7).expect("replica");
+    assert_eq!(
+        now.term, st.term,
+        "the new replica took a vote request from a candidate without its removal: {now:?}"
+    );
+
+    // Caught up past the removal (the leader's snapshot), it hears votes
+    // again: raft-rs moves to a higher term it is asked in.
+    c.net.isolate(1, false);
+    c.put(7, 100, 100);
+    until("node 1 to catch up as a learner", || {
+        let now = c.node(1).status(7)?;
+        let (_, values) = c.node(1).query_local(7, &toy::history(100))?;
+        (now.learners == vec![1] && toy::values(&values) == vec![100]).then_some(())
+    });
+    c.net.isolate(1, true);
+    // (raft-rs ignores votes for an election timeout after its leader's
+    // last message: asked again until then.)
+    let term = c.node(1).status(7).expect("replica").term;
+    until("node 1 to hear the vote request", || {
+        let mut m = vote(term + 5);
+        m.index = u64::MAX / 2;
+        m.log_term = term + 5;
+        send(&c, candidate, 3, 0, m);
+        (c.node(1).status(7)?.term == term + 5).then_some(())
+    });
+}

@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-541 metrics in 59 groups.
+532 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -275,21 +275,18 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_doc_path_publications_total` | counter | `kind` | sprig-gateway | Document paths published as typed columns so they can be indexed; `kind` is `array` or `timeout` when publishing gave up. Unit: count. |
 | `sprig_doc_path_publish_seconds` | histogram | - | sprig-gateway | Time a document write waited for a new document path to be published as a typed column before continuing. Unit: seconds. |
-| `sprig_doc_ttl_deleted_total` | counter | `cluster` | sprig-worker | Documents deleted by TTL indexes because their date field was older than the index's `expireAfterSeconds`; `cluster` is the cluster that held them. Unit: count. |
-| `sprig_doc_ttl_passes_total` | counter | - | sprig-worker | Passes of the worker's TTL task over the collections that have TTL indexes, one every `doc.ttl_interval_seconds`. Unit: count. |
 
 ## `sprig_docs_*`
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_docs_load_seconds` | histogram | - | sprig-controller, sprig-gateway | Time to load the docs pack: on a gateway, to read it into memory (verify its SHA-256, index its chunks); on a controller with MariaDB clusters, to load it into one cluster's `__sprig_docs`. Unit: seconds. |
-| `sprig_docs_pack_info` | gauge | `sha`, `version` | sprig-controller, sprig-gateway | The docs pack this process verified and serves (a gateway) or loads (a controller with MariaDB clusters); `version` is its release, `sha` its SHA-256. Always 1. Unit: 0 or 1. |
+| `sprig_docs_load_seconds` | histogram | - | sprig-gateway | Time to load the docs pack: on a gateway, to read it into memory (verify its SHA-256, index its chunks); on a controller with MariaDB clusters, to load it into one cluster's `__sprig_docs`. Unit: seconds. |
+| `sprig_docs_pack_info` | gauge | `sha`, `version` | sprig-gateway | The docs pack this process verified and serves (a gateway) or loads (a controller with MariaDB clusters); `version` is its release, `sha` its SHA-256. Always 1. Unit: 0 or 1. |
 | `sprig_docs_pack_refused_total` | counter | - | sprig-gateway | Docs packs this gateway refused because their SHA-256 isn't the one compiled into its binary (`docs/pack.sha256` at build time; `docs.pack_mismatch`). Unit: count. |
 | `sprig_docs_pack_verified` | gauge | - | sprig-gateway | 1 when the docs pack this gateway serves is the one compiled into its binary; 0 when it serves another (`docs.pack_mismatch = serve`, or a debug build) or its binary has no pack hash compiled in. Unit: 0 or 1. |
 | `sprig_docs_search_degraded_total` | counter | - | sprig-gateway | Docs searches answered by keywords only because the gateway's embedding model couldn't be loaded or run (`docs.model_dir`). Unit: count. |
 | `sprig_docs_search_seconds` | histogram | `mode` | sprig-gateway | Duration of docs searches on this gateway; `mode` is `hybrid` (full-text and embedding), `keyword` (full-text only) or `sql` (a statement on the `sprig_docs` database). Unit: seconds. |
 | `sprig_docs_search_total` | counter | `result` | sprig-gateway | Docs searches and `sprig_docs` statements; `result` is `ok`, `empty`, `invalid`, `refused` (a write), `unavailable` (no docs pack, or SQL over `sprig_docs` on an engine node) or `error`. Unit: count. |
-| `sprig_docs_verify_failures_total` | counter | - | sprig-controller | Times the docs rows on a cluster didn't match the pack: edited rows found at start, or rows that didn't read back after a load. Each is reloaded. Unit: count. |
 
 ## `sprig_feed_*`
 
@@ -446,13 +443,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_kafka_request_duration_seconds` | histogram | `api` | sprig-proto-kafka | Duration of Kafka protocol requests; `api` is the Kafka API name. Unit: seconds. |
 | `sprig_kafka_requests_total` | counter | `api`, `result` | sprig-proto-kafka | Kafka protocol requests; `api` is the Kafka API name, `result` is `ok`, `auth_failed` or `error`. Unit: count. |
 
-## `sprig_kv_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_kv_orphan_elements_deleted_total` | counter | - | sprig-worker | Elements of deleted key-value collections (hash fields, set members) removed by the background sweep. Unit: count. |
-| `sprig_kv_purged_keys_total` | counter | - | sprig-worker | Expired keys removed by the key-value expiry sweep. Unit: count. |
-
 ## `sprig_logic_*`
 
 | Metric | Type | Labels | Recorded by | Description |
@@ -603,15 +593,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_queue_acked_by_owner_total` | counter | - | sprig-gateway | Queue acknowledgements over SQL settled by the queue's owner for a user without `DELETE` on the database. Unit: count. |
 | `sprig_queue_acked_total` | counter | `in_txn` | sprig-queues | Queue messages acknowledged; `in_txn` is `yes` when acknowledged inside a transaction. Unit: count. |
-| `sprig_queue_change_exchange_published_total` | counter | - | sprig-worker | Row changes published to queues by `queue.change_exchange` forwarders. Unit: count. |
 | `sprig_queue_confirm_seconds` | histogram | - | sprig-queues | Time from publishing to a queue to the publish being confirmed (written). Unit: seconds. |
 | `sprig_queue_consumer_timeouts_total` | counter | - | sprig-queues | Queue consumers cancelled for holding a message unacknowledged past `amqp.consumer_timeout_ms`. Unit: count. |
 | `sprig_queue_dead_lettered_total` | counter | `reason` | sprig-queues | Queue messages dead-lettered; `reason` is why, such as rejected or over the delivery limit (expiry is counted in `sprig_queue_expired_total`). Unit: count. |
 | `sprig_queue_delivered_total` | counter | `ack_mode` | sprig-queues | Queue messages delivered to consumers; `ack_mode` is `manual` or `auto`. Unit: count. |
 | `sprig_queue_expired_total` | counter | - | sprig-queues | Queue messages that expired by their time to live. Unit: count. |
 | `sprig_queue_forward_fallback_total` | counter | - | sprig-queues | Transactional publishes the polling forwarder picked up although `queue.forwarder` is `feed`, because the feed hadn't delivered them in time (`queue.forward_fallback_ms`). Unit: count. |
-| `sprig_queue_forward_feed_rows_total` | counter | `result` | sprig-worker | Outbox rows handled by the feed-driven queue forwarder; `result` is `forwarded`, `gone` or `given_up`. Unit: count. |
-| `sprig_queue_forwarder_tenants` | gauge | `cluster` | sprig-worker | Tenants a cluster's queue forwarder job serves; `cluster` is the cluster. Unit: count. |
 | `sprig_queue_info_unanswered_total` | counter | - | sprig-queues | `mq_info` calls whose queue owner didn't answer, so every stored message was counted as ready and no consumers were reported. Unit: count. |
 | `sprig_queue_lease_tag_releases_total` | counter | - | sprig-queues | `mq_release` calls that sent the messages held under a lease tag back to their queue. Unit: count. |
 | `sprig_queue_lease_tag_returned_total` | counter | - | sprig-queues | Queue messages given back with `mq_release` for another consumer. Unit: count. |
@@ -650,7 +637,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_rls_feed_events_filtered_total` | counter | `protocol` | sprig-gateway, sprig-worker | Change events withheld from a reader by row-level security; `protocol` is where they were read, such as `kafka` or `trigger`. Unit: count. |
+| `sprig_rls_feed_events_filtered_total` | counter | `protocol` | sprig-gateway | Change events withheld from a reader by row-level security; `protocol` is where they were read, such as `kafka` or `trigger`. Unit: count. |
 | `sprig_rls_merged_reads_total` | counter | - | sprig-gateway | Statements that read a table with row-level security merged with a parent's shared rows (inheritance): the policy views let the shared layers through for that statement only. Unit: count. |
 | `sprig_rls_policies_recompiled_total` | counter | - | sprig-gateway | Row-level security policies written as MongoDB filters whose stored SQL was compiled again with this build's translator, because an earlier build had stored a different rendering; rewritten on the tenant's first statement on a gateway. Unit: policies. |
 | `sprig_rls_reprepares_total` | counter | - | sprig-gateway | Prepared statements prepared again because the row-level security policies they depend on changed. Unit: count. |
@@ -667,11 +654,10 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_search_index_lag_seconds` | gauge | `cluster` | sprig-search | How far the searchable state of the search index copies on this process trails each cluster: the wall clock minus the commit time a copy last made searchable, the largest over the copies; `cluster` is the source cluster. Unit: seconds. |
 | `sprig_search_like_total` | counter | `result` | sprig-gateway | `LIKE` conditions on a column with a search index's `SUBSTRING` field, with `search.like_acceleration` on; `result` is `narrowed` (the condition read only the rows the index found) or `scan` (it ran unchanged: no run of three characters, a row policy binds the user, or the search failed). Unit: count. |
 | `sprig_search_queries_total` | counter | `flavor`, `result` | sprig-gateway | Search queries; `flavor` is the index flavour, `result` `ok` or `error`. Unit: count. |
-| `sprig_search_query_duration_seconds` | histogram | `phase` | sprig-gateway, sprig-worker | Duration of search queries; `phase` is `search` (the whole query at the gateway) or `copy` (one copy's part on a worker). Unit: seconds. |
+| `sprig_search_query_duration_seconds` | histogram | `phase` | sprig-gateway | Duration of search queries; `phase` is `search` (the whole query at the gateway) or `copy` (one copy's part on a worker). Unit: seconds. |
 | `sprig_search_remote_queries_total` | counter | `result` | sprig-gateway | Search requests sent to worker copies; `result` is `ok` or `retried`. Unit: count. |
 | `sprig_search_seed_page_seconds` | histogram | - | sprig-gateway | Time to read one page of rows from MariaDB while seeding a search index. Unit: seconds. |
-| `sprig_search_seeds_total` | counter | `source` | sprig-search, sprig-worker | Search index copies seeded; `source` is `mariadb` (built from the rows) or `peer` (copied from another worker's snapshot). Unit: count. |
-| `sprig_search_snapshot_bytes_total` | counter | - | sprig-worker | Bytes of search index snapshots written by workers. Unit: bytes. |
+| `sprig_search_seeds_total` | counter | `source` | sprig-search | Search index copies seeded; `source` is `mariadb` (built from the rows) or `peer` (copied from another worker's snapshot). Unit: count. |
 | `sprig_search_top_k_total` | counter | `result` | sprig-gateway | SQL statements reading the best rows of one search (`ORDER BY` its score `DESC LIMIT n`); `result` is `paged` (answered from the search's best hits, a page at a time) or `every_hit` (they read every hit, as other statements do). Unit: count. |
 | `sprig_search_window_exceeded_total` | counter | - | sprig-gateway | Searches refused with `ER_SPRIG_SEARCH_WINDOW_EXCEEDED` for reading more hits than `search.max_window`. Unit: count. |
 
