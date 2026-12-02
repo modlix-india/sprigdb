@@ -242,10 +242,10 @@ async fn operators_through_the_gateway() {
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["recovery_codes_left"], 10, "{v}");
 
-    // A scoped token from the session; it reads clusters and nothing else.
+    // A scoped token from the session; it reads DCs and nothing else.
     let r = ops
         .create_token(with_auth(
-            body(&json!({"label": "op12", "scopes": ["clusters:read"], "expires_in_days": 1})),
+            body(&json!({"label": "op12", "scopes": ["dcs:read"], "expires_in_days": 1})),
             &session,
         ))
         .await
@@ -254,7 +254,7 @@ async fn operators_through_the_gateway() {
     let v = parse(&r.json);
     let tok = format!("Bearer {}", v["token"].as_str().unwrap());
     let key_id = v["record"]["key_id"].as_str().unwrap().to_owned();
-    let (s, _) = rest(&addr, "GET", "/admin/v1/clusters", Some(&tok), &Value::Null).await;
+    let (s, _) = rest(&addr, "GET", "/admin/v1/dcs", Some(&tok), &Value::Null).await;
     assert_eq!(s, 200);
     let (s, v) = rest(&addr, "GET", "/admin/v1/tenants", Some(&tok), &Value::Null).await;
     assert_eq!(s, 403, "{v}");
@@ -277,7 +277,7 @@ async fn operators_through_the_gateway() {
     ))
     .await
     .unwrap();
-    let (s, v) = rest(&addr, "GET", "/admin/v1/clusters", Some(&tok), &Value::Null).await;
+    let (s, v) = rest(&addr, "GET", "/admin/v1/dcs", Some(&tok), &Value::Null).await;
     assert_eq!(s, 401, "{v}");
     assert_eq!(v["code"], 39316, "{v}");
 

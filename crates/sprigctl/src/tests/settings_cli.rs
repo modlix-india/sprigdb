@@ -580,14 +580,7 @@ impl SettingsAdmin for FakeSettings {
 async fn settings_calls_over_the_admin_api() {
     let store = MemStore::new(Tier::Dc(DcId::new("ctl-t").unwrap()));
     let global = store.with_tier(Tier::Global);
-    let live = LiveSettings::start(
-        Registry::global().unwrap(),
-        SettingsStores::new(Arc::new(global.clone()), Arc::new(store.clone())).unwrap(),
-    )
-    .unwrap();
-    live.ready().await;
-    let registry = ClusterRegistry::new(Arc::new(global.clone()), Arc::new(store.clone())).unwrap();
-    let monitor = Arc::new(ClusterMonitor::new(registry, live, Arc::new(SystemClock)));
+    let dc = DcId::new("ctl-t").unwrap();
     let (status_tx, rx) = tokio::sync::watch::channel(Status::default());
     let stores = Stores {
         dc: Arc::new(store.clone()),
@@ -597,18 +590,13 @@ async fn settings_calls_over_the_admin_api() {
     let svc = Arc::new(
         AdminService::new(
             stores.clone(),
-            Arc::clone(&monitor),
+            dc.clone(),
             rx.clone(),
             Arc::new(SystemClock),
         )
         .with_settings(Arc::clone(&fake) as Arc<dyn SettingsAdmin>),
     );
-    let bare = Arc::new(AdminService::new(
-        stores,
-        monitor,
-        rx,
-        Arc::new(SystemClock),
-    ));
+    let bare = Arc::new(AdminService::new(stores, dc, rx, Arc::new(SystemClock)));
     let stop = sprig_common::CancellationToken::new();
     let mut ends = Vec::new();
     for s in [svc, bare] {

@@ -79,12 +79,6 @@ key! {
 /// registry when both crates are linked, as the balancer does).
 pub use sprig_mover::settings::MAX_COPIES_PER_CLUSTER;
 key! {
-    /// `recovery.max_rebuilds_per_cluster`: the `recovery`
-    /// slot pool.
-    MAX_REBUILDS_PER_CLUSTER: u32 = "recovery.max_rebuilds_per_cluster", 1, Scopes::OPERATIONAL, 1, 64, 25,
-    "Concurrent rebuilds or reseeds"
-}
-key! {
     /// `tenant.max_depth`: the deepest tenant tree (root at depth 0).
     TENANT_MAX_DEPTH: u32 = "tenant.max_depth", 64, Scopes(0b10_0000), 1, 4096, 23,
     "Deepest tenant tree (root at depth 0)"
@@ -125,8 +119,6 @@ pub struct ControlSettings {
     pub max_copies_per_cluster: u32,
     /// `build` slots per cluster.
     pub max_builds_per_cluster: u32,
-    /// `recovery` slots per cluster.
-    pub max_rebuilds_per_cluster: u32,
 }
 
 impl Default for ControlSettings {
@@ -142,7 +134,6 @@ impl Default for ControlSettings {
             max_copies_per_cluster: u32::try_from(MAX_COPIES_PER_CLUSTER.default)
                 .unwrap_or(u32::MAX),
             max_builds_per_cluster: MAX_BUILDS_PER_CLUSTER.default,
-            max_rebuilds_per_cluster: MAX_REBUILDS_PER_CLUSTER.default,
         }
     }
 }
@@ -164,7 +155,6 @@ impl ControlSettings {
             max_copies_per_cluster: u32::try_from(settings.get(&MAX_COPIES_PER_CLUSTER, &ctx))
                 .unwrap_or(u32::MAX),
             max_builds_per_cluster: settings.get(&MAX_BUILDS_PER_CLUSTER, &ctx),
-            max_rebuilds_per_cluster: settings.get(&MAX_REBUILDS_PER_CLUSTER, &ctx),
         }
     }
 }

@@ -1,6 +1,5 @@
-//! Operator placement calls (manual moves and pins):
-//! pinning and unpinning a tenant, and the decision rows of operator
-//! moves and pins. Any controller answers them: pins are DC-tier records
+//! Operator pins: pinning and unpinning a tenant, and the decision rows
+//! of operator pins. Any controller answers them: pins are DC-tier records
 //! (`sprig_balancer::pins`).
 //!
 //! ```text
@@ -9,12 +8,9 @@
 //! ```
 //!
 //! A pin names the cluster the tenant is on, or the target of a mover job
-//! already moving it there (`sprigctl shard move --to <c> --pin` submits
-//! the move, then pins). An operator's move of a pinned tenant takes the
-//! pin with it: the pin is re-pointed at the target when the job is
-//! submitted, and the balancer's run puts it back where the tenant is if
-//! the move rolls back (`sprig_balancer::pins` module docs). Operator
-//! decisions of a move carry its job id.
+//! already moving it there. (The operator's mover routes, whose moves took
+//! a pin with them, went in P3 slice 5d; pins go with sprig-mover and the
+//! balancer in slices 13 and 15.)
 
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -25,7 +21,7 @@ use sprig_balancer::decisions::{CatalogDecisionLog, DecisionLog, Mode, NewDecisi
 use sprig_balancer::pins::{PinStore, TenantPin};
 use sprig_common::Result;
 use sprig_common::ids::{ClusterId, JobId, TenantId};
-use sprig_mover::{JobFilter, JobStatus, JobStore, MetaMover, Mover};
+use sprig_mover::{JobFilter, JobStore, MetaMover, Mover};
 use sprig_shard::{Placement, TenantMaps};
 
 use super::{AdminService, invalid};
@@ -112,63 +108,6 @@ impl AdminService {
         }
     }
 
-    /// Records an operator's `sprigctl shard move` as a `shard.move`
-    /// decision with mode `operator` (operator moves skip the balancer's
-    /// rules, the 7-day move-back rule included).
-    pub(crate) async fn record_operator_move(&self, st: &JobStatus) {
-        let (Some(from), Some(to)) = (&st.source, &st.target) else {
-            return;
-        };
-        self.operator_decision(
-            st.tenant,
-            "shard.move",
-            "operator",
-            format!(
-                "an operator moved t{}/g0/s0 from {from} to {to} (job {})",
-                st.tenant, st.id
-            ),
-            json!({"from": from.to_string(), "to": to.to_string(), "job": st.id.to_string()}),
-            "operator",
-            Some(st.id),
-        )
-        .await;
-        self.pin_follows_move(st, to).await;
-    }
-
-    /// A pinned tenant's operator move re-points its pin at the target
-    /// (module docs). Best effort, like the decision: the move runs.
-    async fn pin_follows_move(&self, st: &JobStatus, to: &ClusterId) {
-        let Some(old) = self.pin_of(st.tenant).await else {
-            return;
-        };
-        if old.cluster == *to {
-            return;
-        }
-        let pin = TenantPin {
-            cluster: to.clone(),
-            ..old.clone()
-        };
-        if let Err(e) = self.pins().pin(&pin).await {
-            tracing::warn!(tenant = %st.tenant, error = %e, "the pin didn't follow the move");
-            return;
-        }
-        self.operator_decision(
-            st.tenant,
-            "shard.pin",
-            "pin_follows_move",
-            format!(
-                "the pin of t{} moved from {} to {} with the operator's move (job {}); it \
-                 returns to {} if the move rolls back",
-                st.tenant, old.cluster, to, st.id, old.cluster
-            ),
-            json!({"from": old.cluster.to_string(), "to": to.to_string(),
-                "job": st.id.to_string(), "pinned_by": old.pinned_by}),
-            "operator",
-            Some(st.id),
-        )
-        .await;
-    }
-
     /// Pins a tenant (module docs).
     ///
     /// # Errors
@@ -244,10 +183,5 @@ impl AdminService {
             tenant: name.to_owned(),
             was,
         })
-    }
-
-    /// A tenant's pin, for `explain placement`.
-    pub(crate) async fn pin_of(&self, tenant: TenantId) -> Option<TenantPin> {
-        self.pins().get(tenant).await.ok().flatten()
     }
 }

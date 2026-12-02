@@ -97,7 +97,6 @@ use crate::admin::types::{
     CreateTenantRequest, CreateTenantResponse, ListTenantsResponse, TenantView,
 };
 use crate::catalogs::ShardMapLocator;
-use crate::monitor::leader_guard;
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler, WatchSpec};
 use crate::settings::{TENANT_ID_MAX, TENANT_ID_MIN, TENANT_MAX_DEPTH};
 use crate::tree::{Directory, DirectoryEntry, IdRange, NewTenant, StoredEntry, TenantState};
@@ -1539,6 +1538,16 @@ async fn late_account_sweep(pools: &dyn crate::catalogs::ClusterPools, id: Tenan
             }
         }
     }
+}
+
+/// The guard every leader write carries: its leader key's create revision.
+/// (It lived in the cluster monitor until P3 slice 5d.)
+///
+/// # Errors
+/// 39504 when `cx` doesn't lead.
+pub fn leader_guard(cx: &LoopCx) -> Result<Vec<Cmp>> {
+    let l = cx.leader()?;
+    Ok(vec![Cmp::CreateRev(l.key().clone(), l.token)])
 }
 
 /// The `tenant_bootstrap` loop: finishes or fails `creating` tenants and

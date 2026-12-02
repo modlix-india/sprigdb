@@ -4,7 +4,7 @@
 //! `authorization: Bearer <token>` when a token is configured.
 //!
 //! Custom methods follow the `google.api.http` convention:
-//! `POST /admin/v1/clusters/{cluster_id}:probe`.
+//! `POST /admin/v1/jobs/{job_id}:cancel`.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -22,8 +22,8 @@ use sprig_common::{CancellationToken, ErrorKind, Result, SprigCode, SprigError};
 use tokio::net::TcpListener;
 
 use super::types::{
-    ErrorBody, LockSettingRequest, ProbeClusterRequest, ResetSettingRequest, ScopeRef,
-    SetBoundsRequest, SetClusterNodesRequest, SetSettingRequest, SettingOp, SettingWrite,
+    ErrorBody, LockSettingRequest, ResetSettingRequest, ScopeRef, SetBoundsRequest,
+    SetSettingRequest, SettingOp, SettingWrite,
 };
 use super::{AdminService, invalid};
 
@@ -74,14 +74,6 @@ pub fn router_guarded(svc: Arc<AdminService>) -> Router {
 #[allow(clippy::too_many_lines)] // one line per route
 fn routes(app: Arc<App>) -> Router {
     Router::new()
-        .route(
-            "/admin/v1/clusters",
-            get(list_clusters).post(register_cluster),
-        )
-        .route(
-            "/admin/v1/clusters/{name}",
-            get(get_cluster).post(cluster_method),
-        )
         .route("/admin/v1/dcs", get(list_dcs).post(register_dc))
         .route("/admin/v1/dcs/{dc}", get(get_dc).post(dc_method))
         .route("/admin/v1/nodes", get(list_nodes))
@@ -117,8 +109,6 @@ fn routes(app: Arc<App>) -> Router {
             "/admin/v1/tenants/{name}/accounts",
             get(export_accounts).post(import_accounts),
         )
-        .route("/admin/v1/mover/jobs", get(list_moves).post(submit_move))
-        .route("/admin/v1/mover/jobs/{id}", get(get_move).post(move_method))
         .route("/admin/v1/jobs", get(list_jobs))
         .route("/admin/v1/jobs/{id}", get(get_job).post(job_method))
         .route("/admin/v1/tenants/{name}/search", get(list_search))
@@ -406,73 +396,6 @@ fn parse_required<T: DeserializeOwned>(body: &Bytes) -> Result<T> {
     serde_json::from_slice(body).map_err(|e| invalid(format!("request body: {e}")))
 }
 
-async fn list_clusters(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let r = match authorize(&app, &headers) {
-        Ok(()) => app.svc.list_clusters().await,
-        Err(e) => Err(e),
-    };
-    respond(r)
-}
-
-async fn register_cluster(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.register_cluster(parse_required(&body)?).await
-    };
-    respond(r.await)
-}
-
-async fn get_cluster(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.get_cluster(&name).await
-    };
-    respond(r.await)
-}
-
-/// `{cluster_id}:probe`, `:drain`, `:retire`, `:setNodes`, `:extract` and
-/// `:rebuild`.
-async fn cluster_method(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-    body: Bytes,
-) -> Response {
-    if let Err(e) = authorize(&app, &headers) {
-        return error_response(&e);
-    }
-    match name.rsplit_once(':') {
-        Some((id, "probe")) => {
-            let r = async {
-                let req: ProbeClusterRequest = parse(&body, true)?;
-                app.svc.probe_cluster(id, req).await
-            };
-            respond(r.await)
-        }
-        Some((id, "drain")) => respond(app.svc.drain_cluster(id).await),
-        Some((id, "retire")) => respond(app.svc.retire_cluster(id).await),
-        Some((id, "setNodes")) => {
-            let r = async {
-                let req: SetClusterNodesRequest = parse(&body, false)?;
-                app.svc.set_cluster_nodes(id, req).await
-            };
-            respond(r.await)
-        }
-        _ => error_response(&invalid(format!(
-            "POST /admin/v1/clusters/{name}: expected {{cluster_id}}:probe, :drain, :retire \
-             or :setNodes"
-        ))),
-    }
-}
-
 /// `GET /admin/v1/jobs?state=&kind=`.
 #[derive(Debug, Default, serde::Deserialize)]
 struct JobsQuery {
@@ -516,60 +439,6 @@ async fn job_method(
         Some((id, "cancel")) => respond(app.svc.cancel_job(id).await),
         _ => error_response(&invalid(format!(
             "POST /admin/v1/jobs/{name}: expected {{job_id}}:cancel"
-        ))),
-    }
-}
-
-/// `?tenant=` of `GET /admin/v1/mover/jobs`.
-#[derive(Debug, Default, serde::Deserialize)]
-struct MovesQuery {
-    tenant: Option<String>,
-}
-
-async fn list_moves(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        let q: MovesQuery = query(&uri)?;
-        app.svc.list_moves(q.tenant.as_deref()).await
-    };
-    respond(r.await)
-}
-
-async fn submit_move(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        let req: super::mover::MoveRequest = parse_required(&body)?;
-        app.svc.submit_move(req).await
-    };
-    respond(r.await)
-}
-
-async fn get_move(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(id): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.get_move(&id).await
-    };
-    respond(r.await)
-}
-
-/// `{job_id}:cancel` and `{job_id}:cutover`.
-async fn move_method(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    if let Err(e) = authorize(&app, &headers) {
-        return error_response(&e);
-    }
-    match name.rsplit_once(':') {
-        Some((id, "cancel")) => respond(app.svc.cancel_move(id).await),
-        Some((id, "cutover")) => respond(app.svc.cutover_move(id).await),
-        _ => error_response(&invalid(format!(
-            "POST /admin/v1/mover/jobs/{name}: expected {{job_id}}:cancel or :cutover"
         ))),
     }
 }

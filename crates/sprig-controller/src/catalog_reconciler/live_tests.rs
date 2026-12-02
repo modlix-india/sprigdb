@@ -344,7 +344,7 @@ async fn pass_one_live_tenant() {
         sprig_cluster::registry::ClusterRegistry::new(Arc::clone(&global), Arc::clone(&dcs))
             .unwrap();
     let pools: Arc<dyn crate::catalogs::ClusterPools> =
-        Arc::new(crate::catalogs::RegistryPools::new(registry, None).budget("reconcile_test", 4));
+        Arc::new(crate::catalogs::RegistryPools::new(registry).budget("reconcile_test", 4));
     let locator = crate::catalogs::ShardMapLocator::new(
         Arc::clone(&dcs),
         pools,

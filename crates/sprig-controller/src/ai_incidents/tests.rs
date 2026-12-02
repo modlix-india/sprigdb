@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use sprig_ai::incidents::Flusher;
+use sprig_ai::incidents::{ClusterShape, Flusher};
 use sprig_ai::provider::Usage;
 use sprig_ai::provider::scripted::{Reply, ScriptedProvider};
 use sprig_ai::settings::Defaults;

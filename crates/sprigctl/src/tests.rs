@@ -23,19 +23,16 @@ use sprig_cluster::record::{
     AdminState, Capacity, ClusterRecord, GaleraWriters, HealthSummary, NodeSpec, ProvisionerKind,
     SecretRefs, TopologyKind, WriterWeight,
 };
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_cluster::settings::ClusterSettings;
 use sprig_common::ids::{ClusterId, DcId, NodeId};
 use sprig_common::time::SystemClock;
 use sprig_controller::admin::types::{ClusterView, ProbeClusterResponse};
 use sprig_controller::admin::{AdminService, http};
 use sprig_controller::dc::{DcView, LeaderView};
-use sprig_controller::monitor::ClusterMonitor;
 use sprig_controller::runtime::{Status, Stores};
 use sprig_meta::bootstrap::DcRecord;
 use sprig_meta::{MemStore, Tier};
 use sprig_provision::{NodeReport, PrecheckReport};
-use sprig_settings::{LiveSettings, Registry, SettingsStores};
 
 use super::*;
 
@@ -512,21 +509,14 @@ async fn the_client_over_https_with_the_deployment_ca() {
 async fn the_client_against_the_admin_api() {
     let store = MemStore::new(Tier::Dc(DcId::new("ctl-t").unwrap()));
     let global = store.with_tier(Tier::Global);
-    let live = LiveSettings::start(
-        Registry::global().unwrap(),
-        SettingsStores::new(Arc::new(global.clone()), Arc::new(store.clone())).unwrap(),
-    )
-    .unwrap();
-    live.ready().await;
-    let registry = ClusterRegistry::new(Arc::new(global.clone()), Arc::new(store.clone())).unwrap();
-    let monitor = Arc::new(ClusterMonitor::new(registry, live, Arc::new(SystemClock)));
+    let dc = DcId::new("ctl-t").unwrap();
     let (_status, rx) = tokio::sync::watch::channel(Status::default());
     let svc = Arc::new(AdminService::new(
         Stores {
             dc: Arc::new(store.clone()),
             global: Arc::new(global.clone()),
         },
-        monitor,
+        dc,
         rx,
         Arc::new(SystemClock),
     ));
@@ -560,30 +550,13 @@ async fn the_client_against_the_admin_api() {
     assert_eq!(render::dc_list(&l.dcs).lines().count(), 2);
     let v: GetDcResponse = c.get("/admin/v1/dcs/ctl-t").await.unwrap();
     assert!(render::dc_show(&v).contains("leader:        none"));
-    let empty: ListClustersResponse = c.get("/admin/v1/clusters").await.unwrap();
-    assert!(empty.clusters.is_empty());
-
-    let req = cluster::build(&RegisterFlags {
-        name: Some("x1".into()),
-        topology: Some("single".into()),
-        nodes: vec!["127.0.0.1:1".into()],
-        credentials: Some("env:SPRIGCTL_TEST_NO_SUCH_VAR".into()),
-        ..RegisterFlags::default()
-    })
-    .unwrap();
+    // The MariaDB cluster routes went in P3 slice 5d (`sprigctl cluster`
+    // goes in slice 17).
     let e = c
-        .post::<_, RegisterClusterResponse>("/admin/v1/clusters", &req)
+        .get::<ListDcsResponse>("/admin/v1/clusters")
         .await
         .unwrap_err();
-    assert_eq!(
-        e.to_string(),
-        "39504 ER_SPRIG_NOT_LEADER: dc ctl-t has no leader yet; try again"
-    );
-    let e = c
-        .get::<ClusterView>("/admin/v1/clusters/ctl-t-c5")
-        .await
-        .unwrap_err();
-    assert!(matches!(&e, CallError::Api(b) if b.code == 39104), "{e}");
+    assert!(matches!(&e, CallError::Api(b) if b.code == 39792), "{e}");
 
     let anon = AdminClient::new(&endpoint, None).unwrap();
     let e = anon
@@ -821,14 +794,7 @@ impl sprig_controller::tenants::TenantAdmin for FakeTenants {
 async fn tenant_calls_over_the_admin_api() {
     let store = MemStore::new(Tier::Dc(DcId::new("ctl-t").unwrap()));
     let global = store.with_tier(Tier::Global);
-    let live = LiveSettings::start(
-        Registry::global().unwrap(),
-        SettingsStores::new(Arc::new(global.clone()), Arc::new(store.clone())).unwrap(),
-    )
-    .unwrap();
-    live.ready().await;
-    let registry = ClusterRegistry::new(Arc::new(global.clone()), Arc::new(store.clone())).unwrap();
-    let monitor = Arc::new(ClusterMonitor::new(registry, live, Arc::new(SystemClock)));
+    let dc = DcId::new("ctl-t").unwrap();
     let (status_tx, rx) = tokio::sync::watch::channel(Status::default());
     let stores = Stores {
         dc: Arc::new(store.clone()),
@@ -836,12 +802,12 @@ async fn tenant_calls_over_the_admin_api() {
     };
     let bare = Arc::new(AdminService::new(
         stores.clone(),
-        Arc::clone(&monitor),
+        dc.clone(),
         rx.clone(),
         Arc::new(SystemClock),
     ));
     let svc = Arc::new(
-        AdminService::new(stores, monitor, rx, Arc::new(SystemClock))
+        AdminService::new(stores, dc, rx, Arc::new(SystemClock))
             .with_tenants(Arc::new(FakeTenants)),
     );
     let mut ends = Vec::new();

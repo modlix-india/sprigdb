@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-711 settings in 62 groups.
+710 settings in 62 groups.
 
 ## `advisor`
 
@@ -759,7 +759,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `recovery.admission_connects_per_second` | int | `200` | dc, global (operator only) | 1 to 1000000 | live | New connections per gateway at the first step |
-| `recovery.max_rebuilds_per_cluster` | int | `1` | cluster, dc, global (operator only) | 1 to 64 | live | Concurrent rebuilds or reseeds |
 | `recovery.stability_minutes` | int | `60` | cluster, dc, global (operator only) | 0 to 10080 | live | Healthy time before a recovered cluster receives shards by rebalancing |
 | `recovery.step_minutes` | int | `5` | dc, global (operator only) | 0 to 1440 | live | Time per step |
 | `recovery.traffic_steps_pct` | text | `10,25,50,100` | dc, global (operator only) | - | live | Traffic share per step |

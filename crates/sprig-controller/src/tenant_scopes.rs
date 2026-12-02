@@ -293,15 +293,6 @@ impl TenantScopes {
     }
 }
 
-/// Workers' mover jobs read their tenant's rows through the cache.
-pub struct MoverRows(pub Arc<TenantScopes>);
-
-impl sprig_mover::settings::TenantRows for MoverRows {
-    fn rows(&self, tenant: TenantId) -> Option<Arc<TenantSettings>> {
-        self.0.cached(tenant)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::SystemTime;

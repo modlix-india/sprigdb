@@ -94,8 +94,7 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         Arc::clone(&global),
         dc.clone(),
         Arc::new(
-            sprig_controller::catalogs::RegistryPools::new(registry, None)
-                .budget("tenant_settings", 2),
+            sprig_controller::catalogs::RegistryPools::new(registry).budget("tenant_settings", 2),
         ),
     )?;
     let live = live.with_tenant_scopes(Arc::clone(&tenant_scopes));

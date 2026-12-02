@@ -59,8 +59,6 @@ use sprig_approvals::Kind;
 use sprig_approvals::gate::Approvals;
 use sprig_approvals::model::{RecId, State as RecState};
 use sprig_catalog::CatalogLocator;
-use sprig_cluster::health::ClusterHealth;
-use sprig_cluster::record::AdminState;
 use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
@@ -71,7 +69,6 @@ use crate::admin::http::respond;
 use crate::admin::invalid;
 use crate::ai_incidents::{Advisory, IncidentEnv, Knobs, MAX_ADVICE, raise_advisory};
 use crate::catalogs::{ClusterPools, RegistryPools};
-use crate::monitor::ClusterMonitor;
 use crate::operators::http::principal;
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler, WatchSpec};
 use crate::tree::{Directory, TenantState};
@@ -289,7 +286,6 @@ pub struct ControllerHealth {
     dc_store: Arc<dyn MetaStore>,
     global: Arc<dyn MetaStore>,
     registry: ClusterRegistry,
-    monitor: Arc<ClusterMonitor>,
     sizes: ShardSizes,
     live: Option<(LiveSettings, DcId)>,
     pools: RegistryPools,
@@ -314,8 +310,6 @@ pub struct HealthSources {
     pub global: Arc<dyn MetaStore>,
     /// Its clusters.
     pub registry: ClusterRegistry,
-    /// Their probes.
-    pub monitor: Arc<ClusterMonitor>,
     /// Shard sizes from the sharding loop.
     pub sizes: ShardSizes,
     /// The live settings.
@@ -338,7 +332,6 @@ impl ControllerHealth {
             dc_store: s.dc_store,
             global: s.global,
             registry: s.registry,
-            monitor: s.monitor,
             sizes: s.sizes,
             live: s.live,
             pools: s.pools,
@@ -380,46 +373,11 @@ pub fn cluster_tag(c: &str) -> String {
     sprig_ai::admin::history::series_id(c, &BTreeMap::new())[..8].to_owned()
 }
 
-fn health_value(h: ClusterHealth) -> f64 {
-    match h {
-        ClusterHealth::Healthy => 0.0,
-        ClusterHealth::Degraded => 1.0,
-        ClusterHealth::NoWriter => 2.0,
-        ClusterHealth::Unknown => 3.0,
-    }
-}
-
 #[async_trait::async_trait]
 impl HealthEnv for ControllerHealth {
     #[allow(clippy::cast_precision_loss)]
     async fn sample(&self, now_ms: u64) -> Result<Vec<Sample>> {
         let mut out = self.sizes.samples(now_ms);
-        for c in self.registry.list().await? {
-            let r = c.body();
-            if !matches!(
-                r.admin_state,
-                AdminState::Active | AdminState::Draining | AdminState::Drained
-            ) {
-                continue;
-            }
-            let id = r.cluster_id.to_string();
-            if let Some(h) = &r.health {
-                out.push(Sample::new(
-                    "sprig_cluster_health_state",
-                    &[("cluster", &id)],
-                    health_value(h.state),
-                ));
-            }
-            if let Some(rep) = self.monitor.last_report(&r.cluster_id).await
-                && let Some(lag) = rep.nodes.iter().filter_map(|n| n.lag_ms).max()
-            {
-                out.push(Sample::new(
-                    "sprig_backend_replica_lag_seconds",
-                    &[("cluster", &id)],
-                    lag as f64 / 1000.0,
-                ));
-            }
-        }
         for (id, v) in Self::list_values(&*self.dc_store, "gateways/").await? {
             let n = v
                 .pointer("/load/connections")

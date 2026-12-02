@@ -1,19 +1,15 @@
-//! The Admin API (`sprig.admin.v1`): the `Clusters` and `DataCenters`
-//! services and the others below, as the REST face carries them.
+//! The Admin API (`sprig.admin.v1`): the `DataCenters`, `Tenants` and
+//! other services below, as the REST face carries them. (The MariaDB
+//! `Clusters` service and its `/admin/v1/clusters*` routes went in P3
+//! slice 5d; `sprigctl cluster` goes in slice 17.)
 //!
 //! [`AdminService`] implements the calls; [`http`] serves them as JSON
 //! under `/admin/v1/`. Reads are answered by any controller; calls that
-//! write cluster records (`RegisterCluster`, `ProbeCluster`,
-//! `DrainCluster`) only by the DC leader, with its fencing token on every
-//! write. Elsewhere they fail with 39504, naming the leader.
+//! write the DC's records only by the DC leader, with its fencing token on
+//! every write. Elsewhere they fail with 39504, naming the leader.
 //!
 //! | Call | Route |
 //! |---|---|
-//! | `Clusters.RegisterCluster` | `POST /admin/v1/clusters` |
-//! | `Clusters.ListClusters` | `GET /admin/v1/clusters` |
-//! | `Clusters.GetCluster` | `GET /admin/v1/clusters/{cluster_id}` |
-//! | `Clusters.ProbeCluster` | `POST /admin/v1/clusters/{cluster_id}:probe` |
-//! | `Clusters.DrainCluster` | `POST /admin/v1/clusters/{cluster_id}:drain` |
 //! | `DataCenters.RegisterDc` | `POST /admin/v1/dcs` |
 //! | `DataCenters.ListDcs` | `GET /admin/v1/dcs` |
 //! | `DataCenters.GetDc` | `GET /admin/v1/dcs/{dc_id}` |
@@ -50,12 +46,11 @@ pub mod dcmove;
 pub mod failover;
 pub mod http;
 pub mod jobs;
-pub mod mover;
 pub mod node_admin;
 pub mod placement_admin;
 // The internal CA (`sprigctl ca`).
 pub mod ca_admin;
-// An operator's errant_extract and node_rebuild.
+// Graph views (`sprigctl graph`).
 pub mod graph_admin;
 pub mod logic_admin;
 // sprigctl search.
@@ -65,28 +60,22 @@ pub mod unit_admin;
 
 use std::sync::Arc;
 
-use sprig_cluster::probe::ProbeDepth;
-use sprig_cluster::record::{AdminState, ProvisionerKind};
-use sprig_cluster::registry::{ClusterRegistry, StoredCluster};
-use sprig_common::ids::{ClusterId, DcId};
+use sprig_common::ids::DcId;
 use sprig_common::time::Clock;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_meta::{Cmp, Consistency, MetaStore, Tier, elect};
-use sprig_provision::{ExternalProvisioner, RegisterCluster, unsupported};
+use sprig_meta::{Cmp, MetaStore, elect};
 use tokio::sync::watch;
 
 use crate::dc::{self, DcKind, DcRegistration, Registered};
-use crate::monitor::ClusterMonitor;
 use crate::runtime::{Status, Stores};
 use crate::settings_admin::SettingsAdmin;
 use crate::tenants::TenantAdmin;
 use crate::users::UserAdmin;
 use types::{
-    ClusterView, CreateTenantRequest, CreateTenantResponse, GetDcResponse, ListClustersResponse,
-    ListDcsResponse, ListSettingKeysQuery, ListSettingKeysResponse, ListTenantsResponse,
-    ProbeClusterRequest, ProbeClusterResponse, RegisterClusterRequest, RegisterClusterResponse,
-    RegisterDcRequest, RegisterDcResponse, ScopeRef, SetClusterNodesRequest, SettingContextQuery,
-    SettingExplanation, SettingWrite, SettingWriteResponse, TenantSettingsResponse, TenantView,
+    CreateTenantRequest, CreateTenantResponse, GetDcResponse, ListDcsResponse,
+    ListSettingKeysQuery, ListSettingKeysResponse, ListTenantsResponse, RegisterDcRequest,
+    RegisterDcResponse, ScopeRef, SettingContextQuery, SettingExplanation, SettingWrite,
+    SettingWriteResponse, TenantSettingsResponse, TenantView,
 };
 
 /// 39792 `ER_SPRIG_ADMIN_REQUEST_INVALID`.
@@ -94,17 +83,10 @@ pub fn invalid(message: impl Into<String>) -> SprigError {
     SprigError::new(SprigCode::AdminRequestInvalid, message)
 }
 
-fn not_found(id: &ClusterId, dc: &DcId) -> SprigError {
-    SprigError::new(
-        SprigCode::ClusterNotFound,
-        format!("no cluster {id} in dc {dc}"),
-    )
-}
-
 /// The Admin API's calls, over one controller's stores.
 pub struct AdminService {
     stores: Stores,
-    monitor: Arc<ClusterMonitor>,
+    dc: DcId,
     status: watch::Receiver<Status>,
     clock: Arc<dyn Clock>,
     tenants: Option<Arc<dyn TenantAdmin>>,
@@ -132,18 +114,18 @@ impl std::fmt::Debug for AdminService {
 }
 
 impl AdminService {
-    /// The service of a controller: its stores, its cluster monitor (which
-    /// also holds the registry and settings) and its leadership status.
+    /// The service of a controller: its stores, its DC and its leadership
+    /// status.
     #[must_use]
     pub fn new(
         stores: Stores,
-        monitor: Arc<ClusterMonitor>,
+        dc: DcId,
         status: watch::Receiver<Status>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             stores,
-            monitor,
+            dc,
             status,
             clock,
             tenants: None,
@@ -503,11 +485,7 @@ impl AdminService {
     /// The data center this controller serves.
     #[must_use]
     pub fn dc(&self) -> &DcId {
-        self.monitor.registry().dc()
-    }
-
-    fn registry(&self) -> &ClusterRegistry {
-        self.monitor.registry()
+        &self.dc
     }
 
     /// The DC leader's guard, if this controller leads.
@@ -532,299 +510,6 @@ impl AdminService {
                 None => format!("dc {} has no leader yet; try again", self.dc()),
             },
         ))
-    }
-
-    async fn view(&self, s: StoredCluster) -> ClusterView {
-        let health_report = self.monitor.last_report(&s.body().cluster_id).await;
-        ClusterView {
-            record: s.record.body,
-            mod_revision: s.mod_revision,
-            health_report,
-            tuning_plan: Vec::new(),
-        }
-    }
-
-    fn parse_id(raw: &str) -> Result<ClusterId> {
-        ClusterId::new(raw).map_err(|e| invalid(format!("cluster id {raw:?}: {e}")))
-    }
-
-    /// `Clusters.RegisterCluster`: prechecks, then the record, its first
-    /// profile and `active`.
-    ///
-    /// # Errors
-    /// 39792 for a request naming another DC; 39503 for an unregistered
-    /// DC; 39504 off the leader; 39510 for a provisioner other than
-    /// `external` or `kubernetes`; 39105 for a name in use; 39511 when a precheck fails.
-    pub async fn register_cluster(
-        &self,
-        req: RegisterClusterRequest,
-    ) -> Result<RegisterClusterResponse> {
-        let dc = req.dc.clone().unwrap_or_else(|| self.dc().clone());
-        if &dc != self.dc() {
-            return Err(invalid(format!(
-                "this controller serves dc {}; register clusters of {dc} through its controllers",
-                self.dc()
-            )));
-        }
-        // The Kubernetes operator registers the clusters it built through
-        // the same prechecks; VM clusters are registered by their own
-        // provisioning job.
-        if !matches!(
-            req.provisioner,
-            ProvisionerKind::External | ProvisionerKind::Kubernetes
-        ) {
-            return Err(unsupported(
-                req.provisioner,
-                sprig_provision::ProvisionOp::Register,
-            ));
-        }
-        let key = Tier::Global.key(&format!("dcs/{dc}"))?;
-        if self
-            .stores
-            .global
-            .get(&key, Consistency::Linearizable)
-            .await?
-            .is_none()
-        {
-            return Err(SprigError::new(
-                SprigCode::UnknownDc,
-                format!("dc {dc} isn't registered: sprigctl dc register {dc}"),
-            ));
-        }
-        let guard = self.leader_guard().await?;
-        if self
-            .registry()
-            .list()
-            .await?
-            .iter()
-            .any(|c| c.body().name == req.name && c.body().admin_state != AdminState::Retired)
-        {
-            return Err(SprigError::new(
-                SprigCode::ClusterExists,
-                format!("a cluster named {:?} already exists in {dc}", req.name),
-            ));
-        }
-        let provisioner = ExternalProvisioner::new(
-            self.registry().clone().with_guard(guard),
-            self.monitor.settings_for(None),
-        )
-        .with_clock(Arc::clone(&self.clock))
-        .recorded_as(req.provisioner);
-        let rc = RegisterCluster {
-            dc,
-            name: req.name,
-            topology: req.topology,
-            nodes: req.nodes,
-            secrets: req.secrets,
-            capacity: req.capacity,
-            declared: req.declared,
-        };
-        if req.dry_run {
-            let precheck = provisioner.precheck_report(&rc).await;
-            return Ok(RegisterClusterResponse {
-                cluster: None,
-                precheck,
-            });
-        }
-        let (stored, precheck) = provisioner.register_report(rc).await?;
-        tracing::info!(cluster = %stored.body().cluster_id, name = %stored.body().name,
-            advisories = precheck.advisories.len(), "cluster registered");
-        self.monitor.adopt(&stored, precheck.probes.clone()).await;
-        Ok(RegisterClusterResponse {
-            cluster: Some(self.view(stored).await),
-            precheck,
-        })
-    }
-
-    /// `Clusters.ListClusters`.
-    ///
-    /// # Errors
-    /// 39500 if etcd is unreachable.
-    pub async fn list_clusters(&self) -> Result<ListClustersResponse> {
-        let mut clusters = Vec::new();
-        for s in self.registry().list().await? {
-            clusters.push(self.view(s).await);
-        }
-        clusters.sort_by_key(|c| c.record.cluster_number);
-        Ok(ListClustersResponse {
-            dc: self.dc().clone(),
-            clusters,
-        })
-    }
-
-    /// `Clusters.GetCluster`.
-    ///
-    /// # Errors
-    /// 39104 for an unknown id; 39792 for a malformed one.
-    pub async fn get_cluster(&self, id: &str) -> Result<ClusterView> {
-        let id = Self::parse_id(id)?;
-        match self.registry().get(&id).await? {
-            Some(s) => Ok(self.view(s).await),
-            None => Err(not_found(&id, self.dc())),
-        }
-    }
-
-    /// `Clusters.ProbeCluster`: one pass now, full or (with `full`) deep,
-    /// published with the loop's hysteresis.
-    ///
-    /// # Errors
-    /// 39504 off the leader; 39104 for an unknown or retired cluster.
-    pub async fn probe_cluster(
-        &self,
-        id: &str,
-        req: ProbeClusterRequest,
-    ) -> Result<ProbeClusterResponse> {
-        let id = Self::parse_id(id)?;
-        let guard = self.leader_guard().await?;
-        let depth = if req.full {
-            ProbeDepth::Deep
-        } else {
-            ProbeDepth::Full
-        };
-        let Some(r) = self.monitor.pass(&id, Some(depth), guard).await? else {
-            return Err(not_found(&id, self.dc()));
-        };
-        let stored = r
-            .cluster
-            .ok_or_else(|| SprigError::internal("a pass without its record"))?;
-        Ok(ProbeClusterResponse {
-            cluster: self.view(stored).await,
-            depth,
-            changes: r.changes,
-            held: r.held,
-        })
-    }
-
-    /// `Clusters.DrainCluster`: no new placements; the balancer moves the
-    /// shards away and the cluster becomes `drained`.
-    ///
-    /// # Errors
-    /// 39504 off the leader; 39104 unknown; 39106 unless `active` (a
-    /// draining cluster is returned as is).
-    pub async fn drain_cluster(&self, id: &str) -> Result<ClusterView> {
-        let id = Self::parse_id(id)?;
-        let guard = self.leader_guard().await?;
-        let registry = self.registry().clone().with_guard(guard.clone());
-        let Some(cur) = registry.get(&id).await? else {
-            return Err(not_found(&id, self.dc()));
-        };
-        let state = cur.body().admin_state;
-        let stored = match state {
-            AdminState::Draining | AdminState::Drained => cur,
-            AdminState::Active => {
-                let gaps = cur.body().gaps.clone();
-                registry
-                    .set_admin_state(&id, AdminState::Draining, gaps)
-                    .await?
-            }
-            other => {
-                return Err(SprigError::new(
-                    SprigCode::ClusterStateInvalid,
-                    format!("cluster {id} is {other}; only an active cluster can drain"),
-                ));
-            }
-        };
-        tracing::info!(cluster = %id, "draining");
-        // An empty cluster is drained at once (one used to stay draining
-        // for 20 minutes); the balancer's pass finishes the others once
-        // their shards have moved.
-        let done = crate::drain::finish_drains(self.registry(), &*self.stores.dc, self.dc(), guard)
-            .await?;
-        let stored = if done.contains(&id) {
-            registry.get(&id).await?.unwrap_or(stored)
-        } else {
-            stored
-        };
-        Ok(self.view(stored).await)
-    }
-
-    /// `Clusters.RetireCluster`: a `drained` cluster's record
-    /// becomes `retired`, and the monitor stops probing it. A provisioner
-    /// calls it before it deletes the nodes (Kubernetes: `retire`).
-    ///
-    /// # Errors
-    /// 39504 off the leader; 39104 unknown; 39106 unless `drained` (or
-    /// already `retired`, returned as is).
-    pub async fn retire_cluster(&self, id: &str) -> Result<ClusterView> {
-        let id = Self::parse_id(id)?;
-        let guard = self.leader_guard().await?;
-        let registry = self.registry().clone().with_guard(guard.clone());
-        let Some(mut cur) = registry.get(&id).await? else {
-            return Err(not_found(&id, self.dc()));
-        };
-        if cur.body().admin_state == AdminState::Draining {
-            // Drained in the meantime?
-            crate::drain::finish_drains(self.registry(), &*self.stores.dc, self.dc(), guard)
-                .await?;
-            cur = registry.get(&id).await?.unwrap_or(cur);
-        }
-        let stored = match cur.body().admin_state {
-            AdminState::Retired => cur,
-            AdminState::Drained => {
-                let gaps = cur.body().gaps.clone();
-                registry
-                    .set_admin_state(&id, AdminState::Retired, gaps)
-                    .await?
-            }
-            other => {
-                return Err(SprigError::new(
-                    SprigCode::ClusterStateInvalid,
-                    format!(
-                        "cluster {id} is {other}; only a drained cluster retires \
-                         (sprigctl cluster drain {id}, and wait for drained)"
-                    ),
-                ));
-            }
-        };
-        tracing::info!(cluster = %id, "retired");
-        Ok(self.view(stored).await)
-    }
-
-    /// `Clusters.SetClusterNodes`: replaces the record's nodes
-    /// with the provisioner's current ones (a scale or a replacement). A
-    /// node whose address changed, and a removed node, lose their pinned
-    /// identity.
-    ///
-    /// # Errors
-    /// 39504 off the leader; 39104 unknown or retired; 39792 for an empty
-    /// list or a repeated node id.
-    pub async fn set_cluster_nodes(
-        &self,
-        id: &str,
-        req: SetClusterNodesRequest,
-    ) -> Result<ClusterView> {
-        let id = Self::parse_id(id)?;
-        if req.nodes.is_empty() {
-            return Err(invalid("a cluster needs at least one node"));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        if let Some(dup) = req.nodes.iter().find(|n| !seen.insert(n.node.clone())) {
-            return Err(invalid(format!("node {} is listed twice", dup.node)));
-        }
-        let guard = self.leader_guard().await?;
-        let registry = self.registry().clone().with_guard(guard);
-        match registry.get(&id).await? {
-            Some(s) if s.body().admin_state != AdminState::Retired => {}
-            _ => return Err(not_found(&id, self.dc())),
-        }
-        let nodes = req.nodes;
-        let stored = registry
-            .update(&id, |r| {
-                if r.nodes == nodes {
-                    return Ok(false);
-                }
-                let old = std::mem::replace(&mut r.nodes, nodes.clone());
-                r.node_identities.retain(|n, _| {
-                    let before = old.iter().find(|s| &s.node == n).map(|s| &s.addr);
-                    let now = nodes.iter().find(|s| &s.node == n).map(|s| &s.addr);
-                    before.is_some() && before == now
-                });
-                Ok(true)
-            })
-            .await?;
-        tracing::info!(cluster = %id, nodes = stored.body().nodes.len(), "nodes updated");
-        self.monitor.forget(&id);
-        Ok(self.view(stored).await)
     }
 
     /// `DataCenters.RegisterDc`: writes `dcs/<dc_id>` as `joining`, once.

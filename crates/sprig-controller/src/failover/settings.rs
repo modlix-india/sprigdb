@@ -1,9 +1,8 @@
 //! The `failover.*` and `recovery.*` keys, and a typed snapshot.
 //!
-//! `recovery.max_rebuilds_per_cluster` is the controller's scheduler key
-//! ([`crate::settings::MAX_REBUILDS_PER_CLUSTER`]) and
-//! `recovery.stability_minutes` is the balancer's; both are
-//! declared once, there.
+//! `recovery.stability_minutes` is the balancer's, declared once there.
+//! (`recovery.max_rebuilds_per_cluster`, the scheduler's rebuild slots,
+//! went in P3 slice 5d.)
 
 use std::borrow::Cow;
 use std::time::Duration;

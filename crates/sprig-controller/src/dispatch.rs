@@ -128,7 +128,10 @@ pub enum JobClass {
     Copy,
     /// Index and search builds (`auto_index.max_builds_per_cluster`).
     Build,
-    /// Rebuilds and reseeds (`recovery.max_rebuilds_per_cluster`).
+    /// Rebuilds and reseeds of MariaDB cluster nodes. No job has this
+    /// class since P3 slice 5c (the rebuild route went); kept so stored
+    /// jobs and workers' slot reports still decode. No per-cluster limit
+    /// (`recovery.max_rebuilds_per_cluster` went in slice 5d).
     Recovery,
     /// Everything else: no per-cluster limit.
     Other,
@@ -861,8 +864,7 @@ fn slot_limit(cx: &LoopCx, class: JobClass) -> Option<u32> {
     match class {
         JobClass::Copy => Some(s.max_copies_per_cluster),
         JobClass::Build => Some(s.max_builds_per_cluster),
-        JobClass::Recovery => Some(s.max_rebuilds_per_cluster),
-        JobClass::Other | JobClass::Consumer | JobClass::Search => None,
+        JobClass::Recovery | JobClass::Other | JobClass::Consumer | JobClass::Search => None,
     }
 }
 

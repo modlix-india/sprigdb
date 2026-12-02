@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-524 metrics in 58 groups.
+520 metrics in 58 groups.
 
 ## `sprig_advisor_*`
 
@@ -204,11 +204,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_cluster_capability_changes_total` | counter | `cluster`, `dc`, `direction`, `field` | sprig-controller | Changes in a cluster's capability profile seen by the probes; `dc` and `cluster` identify it, `field` is the capability, `direction` `upgrade`, `downgrade` or `changed`. Unit: count. |
-| `sprig_cluster_health_state` | gauge | `cluster`, `dc` | sprig-controller | Health of each cluster as the controller's monitor judges it: 0 healthy, 1 degraded, 2 no writer, 3 unknown. Labelled by `dc` and `cluster`. Unit: state code. |
-| `sprig_cluster_probe_duration_seconds` | histogram | `cluster`, `dc`, `probe` | sprig-cluster, sprig-controller | Duration of cluster probes; `probe` is the probe (`binlog_dump` for the binlog check), others are labelled by `dc` and `cluster`. Unit: seconds. |
-| `sprig_cluster_probe_failures_total` | counter | `cluster`, `dc`, `node`, `probe` | sprig-cluster, sprig-controller | Failed cluster probes; `dc`, `cluster` and `node` identify the node, `probe` the check that failed. Unit: count. |
-| `sprig_cluster_semi_sync_status` | gauge | `cluster`, `dc` | sprig-controller | Whether semi-synchronous replication is active on the cluster's writer; labelled by `dc` and `cluster`. Unit: 0 or 1. |
+| `sprig_cluster_probe_duration_seconds` | histogram | `probe` | sprig-cluster | Duration of cluster probes; `probe` is the probe (`binlog_dump` for the binlog check), others are labelled by `dc` and `cluster`. Unit: seconds. |
+| `sprig_cluster_probe_failures_total` | counter | `probe` | sprig-cluster | Failed cluster probes; `dc`, `cluster` and `node` identify the node, `probe` the check that failed. Unit: count. |
 
 ## `sprig_controller_*`
 
@@ -216,7 +213,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_controller_catalog_acquire_timeouts_total` | counter | - | sprig-controller | Times a controller waited too long for a connection to a tenant catalog and gave up with `ER_SPRIG_CATALOG_UNAVAILABLE`. Unit: count. |
 | `sprig_controller_catalog_pool_connections` | gauge | `cluster`, `pool`, `state` | sprig-controller | Controller connections to tenant catalogs; `cluster` is the cluster, `pool` the budget they belong to, `state` `leased`, `idle` or `waiting`. Unit: count. |
-| `sprig_controller_clusters_drained_total` | counter | - | sprig-controller | Clusters that finished draining: no shard map names them any more. Unit: count. |
 | `sprig_controller_dc_failovers_total` | counter | `result` | sprig-controller | Data-centre failovers run by the global leader; `result` is `started` or `done`. Unit: count. |
 | `sprig_controller_dc_lease_remaining_seconds` | gauge | - | sprig-controller | Time left on this data centre's lease in the global tier; 0 means the lease is lost and the data centre fences itself. Unit: seconds. |
 | `sprig_controller_dc_rtt_seconds` | gauge | `to_dc` | sprig-controller | Measured round-trip time from this data centre to another; `to_dc` is the other data centre. Unit: seconds. |

@@ -15,9 +15,7 @@
 //!   settings, then run the loops and the Admin API until shutdown;
 //! - [`settings`]: the `control.*` keys and the slot limits; [`live`]: the
 //!   etcd mirrors they are resolved from;
-//! - [`monitor`]: the `registry` loop, which probes every cluster and keeps
-//!   its capability profile and health current;
-//! - [`admin`]: the Admin API's `Clusters`, `DataCenters` and `Tenants`
+//! - [`admin`]: the Admin API's `DataCenters`, `Tenants` and other
 //!   services, served as REST on `[controller] admin_addr`;
 //! - [`tree`]: the tenant tree in the directory: entries, names, ids,
 //!   create under a parent and the delete guard (the parts bootstrap
@@ -81,7 +79,6 @@ pub mod dc_migrate;
 // The decision logs and the DC's load record.
 pub mod decisions;
 pub mod dispatch;
-pub mod drain;
 pub mod failover;
 pub mod inherit_loop;
 // The internal CA: node certificates for the links between nodes.
@@ -93,7 +90,6 @@ pub mod live;
 pub mod logic_loop;
 // One sequencer job per stream.
 pub mod migrate;
-pub mod monitor;
 // Named platform and DC operators.
 pub mod operators;
 pub mod registration;
@@ -141,7 +137,6 @@ use sprig_catalog::{DirectoryAllocator, MariaBackend, Versioner};
 use crate::admin::{AdminService, http};
 use crate::catalog_reconciler::{CatalogReconciler, LogDecisions, PoolExecutors};
 use crate::catalogs::{ClusterPools, RegistryPools, ShardMapLocator, default_naming};
-use crate::monitor::{ClusterMonitor, RegistryLoop};
 use crate::runtime::{Loop, Runtime, Stores};
 use crate::settings::ControlSettings;
 use crate::settings_admin::SettingsService;
@@ -229,13 +224,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         dc: Some(dc.to_string()),
         build: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    let registry = ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?;
-    let registry_for_scopes = registry.clone();
-    let monitor = Arc::new(ClusterMonitor::new(
-        registry.clone(),
-        settings.live.clone(),
-        Arc::clone(&clock),
-    ));
+    let registry_for_scopes =
+        ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?;
     // Tenant catalogs: found through their shard maps, changed with
     // versions allocated in the directory. An ancestor homed in another
     // DC is followed to its home's map and cluster: through the one etcd,
@@ -249,10 +239,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         Arc::clone(&stores.dc)
     };
     let catalog_registry = ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&homes))?;
-    let pools: Arc<dyn ClusterPools> = Arc::new(RegistryPools::new(
-        catalog_registry.clone(),
-        Some(Arc::clone(&monitor)),
-    ));
+    let pools: Arc<dyn ClusterPools> = Arc::new(RegistryPools::new(catalog_registry.clone()));
     let locator = ShardMapLocator::new(Arc::clone(&homes), pools, default_naming())
         .with_directory(Arc::clone(&stores.global));
     // Users, privileges, the other auth rows and modules' rows on the
@@ -339,10 +326,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     let tenant_scopes = tenant_scopes::TenantScopes::new(
         Arc::clone(&stores.global),
         Arc::clone(&stores.dc),
-        Arc::new(
-            RegistryPools::new(registry_for_scopes, Some(Arc::clone(&monitor)))
-                .budget("tenant_settings", 4),
-        ),
+        Arc::new(RegistryPools::new(registry_for_scopes).budget("tenant_settings", 4)),
     )?;
     // The tenants' decision logs (the MariaDB cluster balancer that kept
     // them went in P3 slice 5b).
@@ -514,14 +498,13 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             dc_store: Arc::clone(&stores.dc),
             global: Arc::clone(&stores.global),
             registry: ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
-            monitor: Arc::clone(&monitor),
             sizes: ai_health::ShardSizes::default(),
             live: Some((settings.live.clone(), dc.clone())),
             locator: Arc::new(locator.clone()),
-            pools: RegistryPools::new(
-                ClusterRegistry::new(Arc::clone(&stores.global), Arc::clone(&stores.dc))?,
-                Some(Arc::clone(&monitor)),
-            )
+            pools: RegistryPools::new(ClusterRegistry::new(
+                Arc::clone(&stores.global),
+                Arc::clone(&stores.dc),
+            )?)
             .budget("ai_health", 1),
             clock: Arc::clone(&clock),
         })),
@@ -543,7 +526,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         .with_loop(Loop::new(contracts::ContractLoop(Arc::clone(&contracts))))
         .with_loop(Loop::new(dispatch::Dispatch))
         .with_loop(Loop::new(dispatch::JobGc))
-        .with_loop(Loop::new(RegistryLoop::new(Arc::clone(&monitor))))
         .with_loop(Loop::new(tree_loop))
         .with_loop(Loop::new(TenantLifecycle::new(Arc::clone(&tenants))))
         .with_loop(Loop::new(reconciler))
@@ -742,7 +724,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     let reg_store = Arc::clone(&stores.dc);
     let _backups = backups::spawn(Arc::clone(&reg_store), ctx.shutdown.clone());
     let svc = Arc::new(
-        AdminService::new(stores, monitor, rt.status(), Arc::clone(&clock))
+        AdminService::new(stores, dc.clone(), rt.status(), Arc::clone(&clock))
             .with_tenants(tenants)
             .with_users(users)
             .with_settings(Arc::clone(&settings_admin) as Arc<dyn settings_admin::SettingsAdmin>)

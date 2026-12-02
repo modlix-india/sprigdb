@@ -56,8 +56,6 @@ use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Consistency, MetaStore, Record, Tier, TierView};
 use sprig_provision::credentials::CredentialConnector;
 
-use crate::monitor::ClusterMonitor;
-
 /// Connections a controller keeps per cluster for its short catalog calls.
 pub const POOL_MAX: usize = 4;
 
@@ -158,13 +156,11 @@ fn pool_for(opts: mysql_async::Opts, max: usize) -> Pool {
 }
 
 /// [`ClusterPools`] over the DC's cluster registry: credentials from the
-/// record's secret references, the writer from the `registry` loop's
-/// driver when it has one, else the record's first node (the writer at
-/// registration for primary-replica clusters; the heaviest writer of a
-/// Galera writer set).
+/// record's secret references, the writer as [`writer_of`] picks it
+/// without a driver (the `registry` loop that had one went in P3 slice
+/// 5d).
 pub struct RegistryPools {
     registry: ClusterRegistry,
-    monitor: Option<Arc<ClusterMonitor>>,
     pools: Mutex<HashMap<ClusterId, (String, Pool)>>,
     /// The budget's name in metrics.
     name: &'static str,
@@ -218,12 +214,11 @@ impl std::fmt::Debug for RegistryPools {
 }
 
 impl RegistryPools {
-    /// Pools over `registry`, asking `monitor` for writers.
+    /// Pools over `registry`.
     #[must_use]
-    pub fn new(registry: ClusterRegistry, monitor: Option<Arc<ClusterMonitor>>) -> Self {
+    pub fn new(registry: ClusterRegistry) -> Self {
         Self {
             registry,
-            monitor,
             pools: Mutex::new(HashMap::new()),
             name: "catalog",
             max: POOL_MAX,
@@ -279,11 +274,7 @@ impl RegistryPools {
             _ => Arc::clone(self.registry.dc_store()),
         };
         let published = read_published(&*store, &rec.cluster_id).await?;
-        let driver = match &self.monitor {
-            Some(m) => m.writer_node(&rec.cluster_id).await,
-            None => None,
-        };
-        writer_of(rec, &published, driver)
+        writer_of(rec, &published, None)
     }
 }
 

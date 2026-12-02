@@ -39,8 +39,8 @@ use sprig_ai::audit::rec::RecAudit;
 use sprig_ai::egress::NameKind;
 use sprig_ai::incidents::advise::Model;
 use sprig_ai::incidents::{
-    Advisor, Case, ClusterShape, INCIDENTS, IncidentRecord, IncidentStore, Merger, Names, Status,
-    Topology, Why, intake,
+    Advisor, Case, INCIDENTS, IncidentRecord, IncidentStore, Merger, Names, Status, Topology, Why,
+    intake,
 };
 use sprig_ai::keys::AiKeyring;
 use sprig_ai::providers::ProviderStore;
@@ -52,8 +52,6 @@ use sprig_approvals::model::{
     Action, Level, Mode, Proposal, RecId, Recommendation, State as RecState, Subject,
 };
 use sprig_approvals::{Kind, Policy, Verdict};
-use sprig_cluster::record::AdminState;
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::ids::DcId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{ListOpts, MetaStore};
@@ -103,7 +101,6 @@ pub struct ControllerEnv {
     global: Arc<dyn MetaStore>,
     providers: ProviderStore,
     keys: Arc<dyn AiKeyring>,
-    registry: ClusterRegistry,
     docs: Arc<DocsHost>,
 }
 
@@ -147,7 +144,6 @@ impl ControllerEnv {
         };
         Ok(Self {
             providers: ProviderStore::new(Arc::clone(&global))?,
-            registry: ClusterRegistry::new(Arc::clone(&global), Arc::clone(&dc_store))?,
             dc,
             dc_store,
             global,
@@ -210,35 +206,6 @@ impl IncidentEnv for ControllerEnv {
                         names.add(NameKind::Host, s);
                     }
                 }
-            }
-        }
-        for c in self.registry.list().await? {
-            let r = c.body();
-            names.add(NameKind::Host, r.cluster_id.as_str());
-            names.add(NameKind::Host, &r.name);
-            for n in &r.nodes {
-                add_node_name(&mut names, NameKind::Host, &n.node.to_string());
-                names.add(NameKind::Address, &n.addr);
-                if let Some(z) = &n.zone {
-                    add_node_name(&mut names, NameKind::Host, z);
-                }
-            }
-            for id in r.node_identities.values() {
-                names.add(NameKind::Host, id.split('#').next().unwrap_or_default());
-            }
-            if matches!(
-                r.admin_state,
-                AdminState::Active | AdminState::Draining | AdminState::Drained
-            ) {
-                t.clusters.push(ClusterShape {
-                    kind: r.topology.as_str().to_owned(),
-                    nodes: u32::try_from(r.nodes.len()).unwrap_or(u32::MAX),
-                    server: r
-                        .profile
-                        .as_ref()
-                        .and_then(|p| p.server.version.as_ref())
-                        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch)),
-                });
             }
         }
         // The storage engine's nodes by state and its units by voters: the
