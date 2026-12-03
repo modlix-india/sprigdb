@@ -1792,6 +1792,12 @@ impl PassSession {
             if let Some(r) = Box::pin(self.engine_temp_ddl(cx, target, original, s, out)).await {
                 return r.map(Route::Done);
             }
+            // `ALTER TABLE t <changes>, RENAME TO u` of an engine table: the
+            // changes, then the rename (SE1261).
+            if let Some(r) = Box::pin(self.engine_alter_rename(cx, target, original, s, out)).await
+            {
+                return r.map(Route::Done);
+            }
             // DDL an engine database's rows can't follow.
             if let Err(e) = self.engine_ddl_check(target, original) {
                 return Ok(Route::Done(self.fail(out, &e).await?));
@@ -1934,6 +1940,9 @@ impl PassSession {
                 .and_then(|ts| super::dropdb::DbDrop::before(ts, name, lctn)),
             _ => None,
         };
+        if let Some(d) = &db_drop {
+            Box::pin(d.drop_collections_first(&svc)).await;
+        }
         let req = DdlRequest {
             tenant,
             statement: stmt.clone(),

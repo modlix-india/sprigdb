@@ -158,14 +158,27 @@ fn counted(f: &FpWindowStats, s: &AutoIndexSettings) -> bool {
 /// unless `auto_index.include_studio` is set.
 #[must_use]
 pub fn qualify(window: &[FpWindowStats], s: &AutoIndexSettings) -> Vec<(usize, Reason)> {
+    qualify_each(window, s, &|_| s)
+}
+
+/// [`qualify`] with each pattern's own settings (`per(i)`: the narrowest
+/// scope of the pattern's table, SE1258); the top-N ranking's size is the
+/// tenant's (`s`).
+#[must_use]
+pub fn qualify_each<'a>(
+    window: &[FpWindowStats],
+    s: &AutoIndexSettings,
+    per: &dyn Fn(usize) -> &'a AutoIndexSettings,
+) -> Vec<(usize, Reason)> {
     let mut by_total: Vec<usize> = (0..window.len())
-        .filter(|&i| counted(&window[i], s))
+        .filter(|&i| counted(&window[i], per(i)))
         .collect();
     by_total.sort_by(|&a, &b| window[b].total_ms().total_cmp(&window[a].total_ms()));
     let top: BTreeSet<usize> = by_total.into_iter().take(s.top_n as usize).collect();
     let mut out = Vec::new();
     for (i, f) in window.iter().enumerate() {
-        if !counted(f, s) || !indexable(f) || f.runs() == 0 {
+        let s = per(i);
+        if !s.enabled || !counted(f, s) || !indexable(f) || f.runs() == 0 {
             continue;
         }
         let slow = f.runs() >= u64::from(s.min_runs) && f.p95_ms() > s.p95_threshold_ms;

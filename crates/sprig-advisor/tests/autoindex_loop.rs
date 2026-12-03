@@ -48,6 +48,8 @@ struct Bucket {
 struct Sim {
     now: AtomicU64,
     settings: Mutex<AutoIndexSettings>,
+    /// Table `app.t`'s own values (its narrowest scope), when set.
+    table_settings: Mutex<Option<AutoIndexSettings>>,
     paused: Mutex<Option<String>>,
     log: Mutex<Vec<Bucket>>,
     indexes: Mutex<Vec<ExistingIndex>>,
@@ -98,6 +100,7 @@ impl Sim {
         Arc::new(Self {
             now: AtomicU64::new(1_000 * DAY_US),
             settings: Mutex::new(AutoIndexSettings::default()),
+            table_settings: Mutex::new(None),
             paused: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             indexes: Mutex::new(Vec::new()),
@@ -230,6 +233,13 @@ impl Env for SimEnv {
 
     fn settings(&self) -> AutoIndexSettings {
         self.0.settings.lock().unwrap().clone()
+    }
+
+    fn settings_for(&self, db: &str, table: &str) -> AutoIndexSettings {
+        match &*self.0.table_settings.lock().unwrap() {
+            Some(s) if db == "app" && table == "t" => s.clone(),
+            _ => self.settings(),
+        }
     }
 
     fn paused(&self) -> Option<String> {
@@ -557,6 +567,32 @@ async fn recommend_mode_waits_for_approval() {
         let r = tick(&sim, &[2], 100).await;
         assert!(r.recommended.is_empty(), "{r:?}");
     }
+}
+
+/// A table's own values win over the tenant's (SE1258): `recommend` on the
+/// table while the tenant builds on its own, and `enabled = false` on it.
+#[tokio::test]
+async fn a_tables_own_settings_win_over_the_tenants() {
+    let sim = Sim::new();
+    *sim.table_settings.lock().unwrap() = Some(AutoIndexSettings {
+        mode: Mode::Recommend,
+        ..AutoIndexSettings::default()
+    });
+    let r = tick(&sim, &[1], 100).await;
+    assert_eq!(r.recommended, vec![spec("a").name()], "{r:?}");
+    assert!(r.built.is_empty(), "{r:?}");
+    assert!(sim.builds.lock().unwrap().is_empty());
+    assert_eq!(sim.record("a").await.unwrap().state, State::Recommended);
+    let sim = Sim::new();
+    *sim.table_settings.lock().unwrap() = Some(AutoIndexSettings {
+        enabled: false,
+        ..AutoIndexSettings::default()
+    });
+    for _ in 0..3 {
+        let r = tick(&sim, &[2], 100).await;
+        assert!(r.recommended.is_empty() && r.built.is_empty(), "{r:?}");
+    }
+    assert!(sim.record("b").await.is_none());
 }
 
 async fn request(sim: &Arc<Sim>, col: &str, action: Action) {

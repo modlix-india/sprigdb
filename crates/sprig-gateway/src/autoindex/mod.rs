@@ -65,6 +65,7 @@ use sprig_approvals::model::{
 };
 use sprig_approvals::{Approvals, LocatorStores, Policy, Verdict};
 use sprig_catalog::records::RecordTx;
+use sprig_catalog::store::Namespace;
 use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::TenantId;
 use sprig_common::time::SystemClock;
@@ -90,7 +91,40 @@ fn of_us(us: u64) -> SystemTime {
 
 /// The loop's settings for the tenant whose catalog is `cat`.
 pub(crate) fn settings_of(svc: &TenantServices, cat: &TenantCatalog) -> AutoIndexSettings {
-    let ctx = cat.setting_ctx(&svc.dc);
+    settings_in(svc, cat, cat.setting_ctx(&svc.dc))
+}
+
+/// The settings of table `table` of database `db` (each key from the
+/// narrowest scope that sets it: the table, its database, the tenant); the
+/// tenant's for a name the catalog doesn't have. Names match as stored,
+/// else in lower case (`lower_case_table_names`).
+pub(crate) fn table_settings_of(
+    svc: &TenantServices,
+    cat: &TenantCatalog,
+    db: &str,
+    table: &str,
+) -> AutoIndexSettings {
+    let Some(d) = cat
+        .database(db)
+        .or_else(|| cat.database(&db.to_lowercase()))
+    else {
+        return settings_of(svc, cat);
+    };
+    let o = cat
+        .object(d.db_id, Namespace::Relation, table)
+        .or_else(|| cat.object(d.db_id, Namespace::Relation, &table.to_lowercase()));
+    let ctx = match o {
+        Some(o) => cat.object_ctx(&svc.dc, o.object_id),
+        None => cat.setting_ctx(&svc.dc).with_db(d.db_id),
+    };
+    settings_in(svc, cat, ctx)
+}
+
+fn settings_in(
+    svc: &TenantServices,
+    cat: &TenantCatalog,
+    ctx: sprig_settings::SettingCtx<'_>,
+) -> AutoIndexSettings {
     let s = &svc.settings;
     AutoIndexSettings::read(
         |k| s.get(k, &ctx, Some(&cat.settings)),
@@ -149,6 +183,10 @@ impl Env for GatewayEnv {
 
     fn settings(&self) -> AutoIndexSettings {
         self.settings.clone()
+    }
+
+    fn settings_for(&self, db: &str, table: &str) -> AutoIndexSettings {
+        table_settings_of(&self.svc, &self.cat, db, table)
     }
 
     fn paused(&self) -> Option<String> {

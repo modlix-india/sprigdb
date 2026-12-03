@@ -1088,6 +1088,31 @@ async fn a_snapshots_floor_stays_durable_across_a_restart() {
     assert!(!listed(db.path()).iter().any(|(u, _)| *u == U5.0));
 }
 
+/// A tenant's unit that leaves the node takes its dropped-stream markers
+/// along: a stream later given the same id (the unit's records start
+/// again) takes appends (SE1257).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departed_unit_forgets_its_dropped_streams() {
+    let d = TempDir::new("forget-dropped");
+    let l = open(d.path());
+    assert_eq!(base(&put(&l, key(0), &batch_bytes(1, 0, 1)).await), 0);
+    l.drop_stream(5, 1).unwrap();
+    assert!(matches!(
+        put(&l, key(0), &batch_bytes(1, 0, 1)).await,
+        Outcome::Refused { code: 3, .. }
+    ));
+    l.forget_unit(U5.0);
+    assert!(lock(&l.inner.apply).dropped.is_empty());
+    drop(l);
+    // Also after a restart: the manifest doesn't list them either. (This
+    // test's engine still holds the unit, so its earlier append comes back
+    // and the new one follows it.)
+    let l = open(d.path());
+    assert!(lock(&l.inner.apply).dropped.is_empty());
+    let o = put(&l, key(0), &batch_bytes(2, 0, 1)).await;
+    assert!(!matches!(o, Outcome::Refused { .. }), "{o:?}");
+}
+
 /// Partition groups: partition `p` rides on its tenant's group unit
 /// `p % n`, and a log holding partitions keeps the groups it was written
 /// with when reopened with another setting.

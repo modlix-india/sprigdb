@@ -11,6 +11,8 @@
 mod ask;
 // AI functions in statements (`AI_CLASSIFY(...)` and the others).
 mod ai_fn;
+// `ALTER TABLE ..., RENAME TO ...` of an engine table as two steps.
+mod alter_rename;
 mod capture;
 mod compat_sink;
 mod dc;

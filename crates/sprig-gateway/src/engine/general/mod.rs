@@ -593,6 +593,25 @@ pub(crate) trait RowStream {
     fn take(&mut self, tx: &mut Tx, rows: &[Vec<Datum>]) -> Result<()>;
 }
 
+/// Where a `SELECT`'s answer goes as the plan finds its rows, once the
+/// statement reads past its first stretch (SE1259): the session's client,
+/// which reads them as they come, so the statement holds one batch instead
+/// of its whole answer (and a long one isn't refused with 39003). Called on
+/// the plan's thread, off the runtime's worker; the implementation waits
+/// for its client there.
+pub(crate) trait AnswerStream {
+    /// The answer's columns, before its first row.
+    ///
+    /// # Errors
+    /// The client's: the statement stops there.
+    fn begin(&mut self, columns: &[sprig_plan::Column]) -> Result<()>;
+    /// The next rows, in order.
+    ///
+    /// # Errors
+    /// The client's: the statement stops there.
+    fn rows(&mut self, rows: &[Vec<Datum>]) -> Result<()>;
+}
+
 /// Rows a streamed write's `SELECT` hands over at a time (SE1230): one
 /// store batch.
 const STREAM_BATCH: usize = 256;
@@ -618,6 +637,9 @@ pub(crate) struct Rows {
     pub full_scan: bool,
     /// `SQL_CALC_FOUND_ROWS`: the rows found without the `LIMIT`.
     pub found: Option<u64>,
+    /// Rows already sent through an [`AnswerStream`] (then `rows` is
+    /// empty): `None` when the answer wasn't streamed.
+    pub streamed: Option<u64>,
     /// What the rows hold, charged to the node's memory governor while
     /// they are kept (a statement past [`INLINE_ROWS`] rows; SE1111).
     _held: Option<super::memgov::Charge>,
@@ -766,6 +788,7 @@ impl Engine {
         a: &RunArgs<'_>,
         lock: Option<Lock>,
         mut stream: Option<&mut dyn RowStream>,
+        mut answer: Option<&mut (dyn AnswerStream + Send)>,
     ) -> (Option<Tx>, Result<Rows>) {
         // Without a transaction storage holds no rows: the plan is only
         // described.
@@ -866,6 +889,8 @@ impl Engine {
         // before it writes the first).
         let mut held: Option<super::memgov::Charge> = None;
         let mut refused: Option<SprigError> = None;
+        // The client's error while the answer streamed (SE1259).
+        let mut unsent: Option<SprigError> = None;
         let mut run = || -> std::result::Result<Rows, SqlError> {
             let mut planner = Planner::new(&catalog, storage.shared(), &session);
             planner.options = PlanOptions {
@@ -939,7 +964,55 @@ impl Engine {
                     None => done = true,
                 }
             }
-            if !done {
+            // A long answer goes to the client as the plan finds it, a
+            // batch at a time, from the plan's thread (SE1259): only off
+            // the runtime's worker, where the stream may wait for its
+            // client.
+            let mut streamed: Option<u64> = None;
+            let streams = !done
+                && !g.explain
+                && g.analyze.is_none()
+                && answer.is_some()
+                && tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+            if streams && let Some(ans) = answer.as_mut() {
+                let mut send = || -> std::result::Result<(), SqlError> {
+                    if let Err(e) = ans.begin(&plan.columns) {
+                        unsent = Some(e);
+                        return Ok(());
+                    }
+                    let mut sent = 0u64;
+                    let mut batch = std::mem::take(&mut rows);
+                    loop {
+                        while !done && batch.len() < STREAM_BATCH {
+                            match plan.source.next(&mut ctx)? {
+                                Some(r) => batch.push(r),
+                                None => done = true,
+                            }
+                        }
+                        if !batch.is_empty() {
+                            sent += batch.len() as u64;
+                            streamed = Some(sent);
+                            if let Err(e) = ans.rows(&batch) {
+                                unsent = Some(e);
+                                return Ok(());
+                            }
+                            batch.clear();
+                        }
+                        if done {
+                            streamed = Some(sent);
+                            return Ok(());
+                        }
+                    }
+                };
+                if off_worker {
+                    send()?;
+                } else {
+                    crate::offload::block_in_place(send)?;
+                }
+            }
+            if !done && streamed.is_none() && unsent.is_none() {
                 let mut rest = || -> std::result::Result<(), SqlError> {
                     let mut bytes: u64 = rows.iter().map(|r| answer_row_bytes(r)).sum();
                     while let Some(r) = plan.source.next(&mut ctx)? {
@@ -1009,6 +1082,7 @@ impl Engine {
                     .found_rows
                     .as_ref()
                     .map(|f| f.load(std::sync::atomic::Ordering::Relaxed)),
+                streamed,
                 _held: held.take(),
             })
         };
@@ -1029,6 +1103,9 @@ impl Engine {
         let r = match (failed, r) {
             // The store's or the time limit's own error, not its stand-in.
             (Some(e), _) => Err(e),
+            (None, _) if unsent.is_some() => Err(unsent.take().unwrap_or_else(|| {
+                SprigError::internal("engine: a streamed answer lost its error")
+            })),
             (None, _) if refused.is_some() => Err(refused.take().unwrap_or_else(|| {
                 SprigError::internal("engine: a refused statement lost its error")
             })),
@@ -1050,13 +1127,26 @@ impl Engine {
         opts: TxnOptions,
         env: Env,
     ) -> Result<Rows> {
+        self.general_run_answering(g, a, opts, env, None).await
+    }
+
+    /// [`Self::general_run`], its answer sent through `answer` once it
+    /// reads past its first stretch (SE1259).
+    pub(crate) async fn general_run_answering(
+        &self,
+        g: &General,
+        a: &RunArgs<'_>,
+        opts: TxnOptions,
+        env: Env,
+        answer: Option<&mut (dyn AnswerStream + Send)>,
+    ) -> Result<Rows> {
         let spaces = self.general_spaces(a.tenant, g, None).await?;
         let mut tx = self.begin(opts)?;
         tx.set_env(env);
         // An autocommit statement's reads lock only for its locking clause
         // (a SERIALIZABLE autocommit read is a consistent read).
         let lock = g.lock.map(|l| lock_of(l, false));
-        let (tx, r) = Self::general_exec(g, spaces, Some(tx), a, lock, None);
+        let (tx, r) = Self::general_exec(g, spaces, Some(tx), a, lock, None, answer);
         let Some(tx) = tx else {
             return Err(SprigError::internal(
                 "engine: a statement lost its transaction",
@@ -1087,7 +1177,20 @@ impl Engine {
         a: &RunArgs<'_>,
         txn: &mut SessionTxn,
     ) -> Result<Rows> {
-        self.general_run_in_with(g, a, txn, None).await
+        self.general_run_in_with(g, a, txn, None, None).await
+    }
+
+    /// [`Self::general_run_in`], its answer sent through `answer` once it
+    /// reads past its first stretch (SE1259).
+    pub(crate) async fn general_answer_in(
+        &self,
+        g: &General,
+        a: &RunArgs<'_>,
+        txn: &mut SessionTxn,
+        answer: &mut (dyn AnswerStream + Send),
+    ) -> Result<Rows> {
+        self.general_run_in_with(g, a, txn, None, Some(answer))
+            .await
     }
 
     /// [`Engine::general_run_in`] for a write's `SELECT` (`multiwrite`):
@@ -1106,7 +1209,8 @@ impl Engine {
         txn: &mut SessionTxn,
         stream: &mut (dyn RowStream + Send),
     ) -> Result<Rows> {
-        self.general_run_in_with(g, a, txn, Some(stream)).await
+        self.general_run_in_with(g, a, txn, Some(stream), None)
+            .await
     }
 
     async fn general_run_in_with(
@@ -1115,6 +1219,7 @@ impl Engine {
         a: &RunArgs<'_>,
         txn: &mut SessionTxn,
         stream: Option<&mut (dyn RowStream + Send)>,
+        answer: Option<&mut (dyn AnswerStream + Send)>,
     ) -> Result<Rows> {
         let Some(tx) = txn.statement() else {
             return Err(SprigError::internal("engine: no open transaction"));
@@ -1143,7 +1248,7 @@ impl Engine {
             return Err(SprigError::internal("engine: no open transaction"));
         };
         let stream = stream.map(|s| s as &mut dyn RowStream);
-        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, stream);
+        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, stream, answer);
         let Some(owned) = owned else {
             return Err(SprigError::internal(
                 "engine: a statement lost its transaction",
@@ -1191,7 +1296,7 @@ impl Engine {
         let Some(owned) = txn.lend() else {
             return Err(SprigError::internal("engine: no open transaction"));
         };
-        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, None);
+        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, None, None);
         let Some(owned) = owned else {
             return Err(SprigError::internal(
                 "engine: a statement lost its transaction",
@@ -1289,7 +1394,7 @@ impl Engine {
         // The locking clause too: a statement refused under it (hybrid
         // search) is refused at PREPARE, not only at each EXECUTE.
         let lock = g.lock.map(|l| lock_of(l, false));
-        Self::general_exec(g, spaces, None, &a, lock, None)
+        Self::general_exec(g, spaces, None, &a, lock, None, None)
             .1
             .map(|ran| ran.columns)
     }

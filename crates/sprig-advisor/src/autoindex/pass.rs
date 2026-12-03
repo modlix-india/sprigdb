@@ -66,6 +66,13 @@ pub trait Env: Send + Sync {
     fn now_us(&self) -> u64;
     /// The tenant's `auto_index.*` values.
     fn settings(&self) -> AutoIndexSettings;
+    /// The `auto_index.*` values of table `table` of database `db`: its
+    /// own, else its database's, else the tenant's (the narrowest scope
+    /// that sets each key, SE1258). Without a resolver: the tenant's.
+    fn settings_for(&self, db: &str, table: &str) -> AutoIndexSettings {
+        let _ = (db, table);
+        self.settings()
+    }
     /// Why builds must wait (units moving, a failover), if they must.
     fn paused(&self) -> Option<String>;
     /// The workload window `[from, to)`.
@@ -202,6 +209,19 @@ struct Chosen {
     after: f64,
     benefit: f64,
     reason: Reason,
+}
+
+/// Table `table` of `db`'s narrowest `auto_index.*` values, asked of the
+/// environment once per pass.
+fn table_settings(
+    env: &dyn Env,
+    memo: &mut HashMap<(String, String), AutoIndexSettings>,
+    db: &str,
+    table: &str,
+) -> AutoIndexSettings {
+    memo.entry((db.to_owned(), table.to_owned()))
+        .or_insert_with(|| env.settings_for(db, table))
+        .clone()
 }
 
 /// Rows written per hour to `table_key` over the window.
@@ -401,8 +421,24 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
         }
     }
 
-    // 4. Decide.
-    let qualified = candidates::qualify(&window, &s);
+    // 4. Decide. Each pattern by its table's narrowest settings (its first
+    // named table's), each candidate by its own table's (SE1258).
+    let mut memo: HashMap<(String, String), AutoIndexSettings> = HashMap::new();
+    let fp_s: Vec<AutoIndexSettings> = window
+        .iter()
+        .map(|f| {
+            f.shape
+                .tables
+                .iter()
+                .filter(|t| !t.derived)
+                .find_map(|t| t.db.as_deref().map(|db| (db, t.table.as_str())))
+                .map_or_else(
+                    || s.clone(),
+                    |(db, t)| table_settings(env, &mut memo, db, t),
+                )
+        })
+        .collect();
+    let qualified = candidates::qualify_each(&window, &s, &|i| &fp_s[i]);
     report.qualified = qualified.len();
     let mut order: Vec<(usize, Reason)> = qualified;
     order.sort_by(|a, b| window[b.0].total_ms().total_cmp(&window[a.0].total_ms()));
@@ -420,7 +456,7 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
             records: &records,
             paused: None,
         };
-        if d.cooling(f.id.0, last, &s) {
+        if d.cooling(f.id.0, last, &fp_s[i]) {
             continue;
         }
         let mut best: Option<Chosen> = None;
@@ -435,6 +471,10 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
             let Some(info) = tables[&key].clone() else {
                 continue;
             };
+            let ts = table_settings(env, &mut memo, &db, &t.table);
+            if !ts.enabled {
+                continue;
+            }
             for spec in candidates::generate(&f.shape, t, &info, f.in_list_max()) {
                 let name = spec.name();
                 if records
@@ -443,14 +483,14 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
                 {
                     continue;
                 }
-                if d.blocked(spec.def_hash(), &spec.table_key(), &s) {
+                if d.blocked(spec.def_hash(), &spec.table_key(), &ts) {
                     report.rejected.push((name, "blocked".into()));
                     continue;
                 }
                 tried = true;
                 report.candidates += 1;
-                let replays = env.replay(f, &spec, s.replay_samples as usize).await?;
-                match policy::verdict(&replays, &s) {
+                let replays = env.replay(f, &spec, ts.replay_samples as usize).await?;
+                match policy::verdict(&replays, &ts) {
                     Verdict::Reject(why) => {
                         rec.event("rejected_candidate", &spec, &[f.id.0], why, None)
                             .await?;
@@ -514,8 +554,9 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
     for c in chosen {
         let name = c.spec.name();
         let key = c.spec.table_key();
+        let cs = table_settings(env, &mut memo, &c.spec.db, &c.spec.table);
         if let Err(why) =
-            policy::worth_building(c.benefit, writes_per_hour(&window, &key, hours), &s)
+            policy::worth_building(c.benefit, writes_per_hour(&window, &key, hours), &cs)
         {
             // Not worth it: decided.
             for fp in &c.fps {
@@ -534,7 +575,7 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
         };
         // A damper only holds the build back: the patterns are not decided,
         // and the next pass tries again.
-        if let Err(why) = d.may_build(&key, &s) {
+        if let Err(why) = d.may_build(&key, &cs) {
             rec.event("deferred", &c.spec, &c.fps, why, Some((c.before, c.after)))
                 .await?;
             report.deferred.push((name, why.into()));
@@ -557,9 +598,9 @@ pub async fn run(env: &dyn Env) -> Result<PassReport> {
             Some((c.before, c.after)),
         )
         .await?;
-        match s.mode {
+        match cs.mode {
             Mode::Auto => {
-                build(env, &mut rec, &mut r, &s, &mut report).await?;
+                build(env, &mut rec, &mut r, &cs, &mut report).await?;
             }
             Mode::Recommend => {
                 r.state = State::Recommended;

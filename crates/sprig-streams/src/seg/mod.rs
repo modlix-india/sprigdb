@@ -1184,6 +1184,14 @@ impl SegLog {
             a.ingested.remove(&unit);
             a.unit_terms.remove(&unit);
             a.unit_epochs.remove(&unit);
+            // A tenant's unit takes its dropped-stream markers along, as an
+            // ingest replaces them: stream ids are numbered in the unit's
+            // records, so markers kept past the unit refused a later
+            // stream given the same id (a tenant created again over this
+            // node's engine, SE1257).
+            if group_of_unit(unit).is_none() {
+                a.dropped.retain(|(t, _)| unit_of(*t) != unit);
+            }
             a.dirty = true;
             gone
         };

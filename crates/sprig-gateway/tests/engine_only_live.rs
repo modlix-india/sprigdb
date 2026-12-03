@@ -229,6 +229,134 @@ async fn drop_database_drops_its_mongo_collections() {
     must(&mut c, &format!("DROP DATABASE {DB}")).await;
 }
 
+/// A stream created after another was dropped takes appends, and so does
+/// one of a dropped name in a database created again (SE1257: dropped
+/// markers outlived their tenant's unit and refused a reused id with
+/// "the stream was dropped").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn streams_take_appends_after_others_were_dropped() {
+    const DB: &str = "nonly_streams";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let ins =
+        |s: &str| format!("INSERT INTO {DB}.{s} (`key`, `value`) VALUES ('k', '{{\"n\": 1}}')");
+    let count = |s: &str| format!("SELECT COUNT(*) FROM {DB}.{s}");
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut c, &format!("CREATE STREAM {DB}.a PARTITIONS 2")).await;
+    must(&mut c, &ins("a")).await;
+    must(&mut c, &format!("DROP STREAM {DB}.a")).await;
+    must(&mut c, &format!("CREATE STREAM {DB}.b PARTITIONS 2")).await;
+    must(&mut c, &ins("b")).await;
+    let n: Option<u64> = c.query_first(count("b")).await.unwrap();
+    assert_eq!(n, Some(1));
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut c, &format!("CREATE STREAM {DB}.a PARTITIONS 2")).await;
+    must(&mut c, &ins("a")).await;
+    let n: Option<u64> = c.query_first(count("a")).await.unwrap();
+    assert_eq!(n, Some(1), "only the new stream's record");
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
+/// `ALTER TABLE t <changes>, RENAME TO u` runs both, as MySQL and MariaDB
+/// do; a rename it can't make changes nothing (SE1261: it was refused with
+/// 39960).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn alter_table_with_changes_and_a_rename() {
+    const DB: &str = "nonly_altren";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut c, &format!("USE {DB}")).await;
+    must(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+    must(&mut c, "INSERT INTO t VALUES (1, 10), (2, 20)").await;
+    must(
+        &mut c,
+        "ALTER TABLE t ADD COLUMN z INT DEFAULT 7, RENAME TO t2",
+    )
+    .await;
+    let rows: Vec<(i64, i64, i64)> = c
+        .query("SELECT id, v, z FROM t2 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 10, 7), (2, 20, 7)]);
+    let e = c
+        .query_drop("SELECT * FROM t")
+        .await
+        .expect_err("t is renamed");
+    assert!(e.to_string().contains("1146"), "{e}");
+    // The rename first, then other changes; and AS.
+    must(&mut c, "ALTER TABLE t2 RENAME AS t3, DROP COLUMN z").await;
+    let cols: Vec<String> = c
+        .query(format!(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{DB}' AND TABLE_NAME = 't3' ORDER BY ORDINAL_POSITION"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cols, vec!["id".to_owned(), "v".to_owned()]);
+    // A name that is taken: 1050, and the table keeps its definition.
+    must(&mut c, "CREATE TABLE taken (a INT)").await;
+    let e = c
+        .query_drop("ALTER TABLE t3 ADD COLUMN w INT, RENAME TO taken")
+        .await
+        .expect_err("the name is taken");
+    assert!(e.to_string().contains("1050"), "{e}");
+    let n: Option<u64> = c
+        .query_first(format!(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{DB}' AND TABLE_NAME = 't3' AND COLUMN_NAME = 'w'"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(n, Some(0));
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
+/// A long answer goes to the client as the plan finds it (SE1259): a
+/// CROSS JOIN of a million rows reads to its end through the text protocol
+/// on a gateway whose engine has 64 MB (`SPRIGDB_ENGINE_MB=64` for the
+/// stack), where collecting it first was refused with 39003.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, a stack started with SPRIGDB_ENGINE_MB=64; tools/live/README.md"]
+async fn a_long_answer_streams_to_the_client() {
+    const DB: &str = "nonly_stream_answer";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut c,
+        &format!("CREATE TABLE {DB}.big (id INT PRIMARY KEY, note VARCHAR(100) NOT NULL)"),
+    )
+    .await;
+    for b in 0..10 {
+        let vals: Vec<String> = (0..100)
+            .map(|i| format!("({}, REPEAT('x', 60))", b * 100 + i))
+            .collect();
+        must(
+            &mut c,
+            &format!("INSERT INTO {DB}.big VALUES {}", vals.join(", ")),
+        )
+        .await;
+    }
+    let started = std::time::Instant::now();
+    let mut r = c
+        .query_iter(format!(
+            "SELECT a.id, b.note FROM {DB}.big a CROSS JOIN {DB}.big b"
+        ))
+        .await
+        .expect("the statement starts");
+    let mut n = 0u64;
+    while let Some(row) = r.next().await.expect("the rows read to the end") {
+        let _ = row;
+        n += 1;
+    }
+    drop(r);
+    println!("{n} rows in {:?}", started.elapsed());
+    assert_eq!(n, 1_000_000);
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
 // ---- 2. Row-level security: definer routines' definers ---------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

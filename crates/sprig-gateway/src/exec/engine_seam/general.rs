@@ -32,7 +32,7 @@ use sprig_proto_mysql::{Caps, StatusFlags};
 
 use super::{EnginePrepared, SessVars, diag};
 use crate::engine::general::results::{self, Layout};
-use crate::engine::general::{General, Rows, RunArgs};
+use crate::engine::general::{AnswerStream, General, Rows, RunArgs};
 use crate::engine::meta;
 use crate::engine::row::Datum;
 use crate::engine::session::{Start, XaPhase};
@@ -318,6 +318,21 @@ impl PassSession {
         sv: &SessVars,
         stop: std::sync::Arc<crate::session::SessionHandle>,
     ) -> Result<Rows> {
+        self.general_run_answering(tenant, g, params, sv, stop, None)
+            .await
+    }
+
+    /// [`Self::general_run`], its answer sent through `answer` once the
+    /// statement reads past its first stretch (SE1259).
+    async fn general_run_answering(
+        &mut self,
+        tenant: u64,
+        g: &General,
+        params: &[Datum],
+        sv: &SessVars,
+        stop: std::sync::Arc<crate::session::SessionHandle>,
+        answer: Option<&mut (dyn AnswerStream + Send)>,
+    ) -> Result<Rows> {
         let e = engine::engine()?;
         // An XA branch takes statements only while it is active; one that
         // reads no table (`SELECT 1`) runs, as on both servers.
@@ -343,7 +358,9 @@ impl PassSession {
         };
         if !self.eng.txn.is_open() {
             if !sv.autocommit_off {
-                return e.general_run(g, &a, sv.opts, sv.env).await;
+                return e
+                    .general_run_answering(g, &a, sv.opts, sv.env, answer)
+                    .await;
             }
             // `autocommit = 0`: the statement opens the transaction.
             self.eng
@@ -357,7 +374,10 @@ impl PassSession {
         if let Some(tx) = self.eng.txn.open_tx() {
             tx.set_env(sv.env);
         }
-        let r = e.general_run_in(g, &a, &mut self.eng.txn).await;
+        let r = match answer {
+            Some(ans) => e.general_answer_in(g, &a, &mut self.eng.txn, ans).await,
+            None => e.general_run_in(g, &a, &mut self.eng.txn).await,
+        };
         self.eng.txn.statement_done();
         r
     }
@@ -385,11 +405,20 @@ impl PassSession {
             self.diag_set(area, extra.max(beyond));
         }
         self.eng.calc_found = rows.found;
-        let Layout { shapes, defs } = results::layout(g, &rows.columns, sv.results);
         let mut s = status;
         if rows.no_index || results::set_operation_scans(&g.stmt) {
             s |= StatusFlags::NO_INDEX_USED;
         }
+        // Streamed: the columns and the rows went as the plan found them.
+        if rows.streamed.is_some() {
+            return out
+                .end_rows(EndOfRows {
+                    status: s,
+                    warnings: rows.warnings,
+                })
+                .await;
+        }
+        let Layout { shapes, defs } = results::layout(g, &rows.columns, sv.results);
         match format {
             RowFormat::Binary => {
                 // Every value is made before anything is sent: one that
@@ -435,7 +464,7 @@ impl PassSession {
         StmtOutcome {
             status,
             affected_rows: 0,
-            rows: rows.rows.len() as u64,
+            rows: rows.streamed.unwrap_or(rows.rows.len() as u64),
             examined: Some(rows.examined),
         }
     }
@@ -460,15 +489,27 @@ impl PassSession {
         }
         let sv = self.engine_vars(cx);
         let pending = logical.and_then(|l| self.wl_start(l));
+        // A text answer streams once it is long (SE1259); a binary one is
+        // made whole first (a value that doesn't fit its column's type
+        // fails the statement before anything is sent).
+        let mut text = (format == RowFormat::Text).then(|| TextAnswer {
+            g: &g,
+            sv: &sv,
+            out: &mut *out,
+            shapes: Vec::new(),
+            started: false,
+        });
         let r = self
-            .general_run(
+            .general_run_answering(
                 cat.tenant.0,
                 &g,
                 &[],
                 &sv,
                 std::sync::Arc::clone(cx.session.handle()),
+                text.as_mut().map(|t| t as &mut (dyn AnswerStream + Send)),
             )
             .await;
+        let streamed = text.is_some_and(|t| t.started);
         let mut status = self.engine_status(&sv);
         if more {
             status |= StatusFlags::MORE_RESULTS_EXISTS;
@@ -503,6 +544,7 @@ impl PassSession {
                 // for the change: outside a transaction it is read again
                 // against the new catalog and run once more.
                 if e.protocol().mysql_errno == 1412
+                    && !streamed
                     && !self.eng.retrying
                     && !self.eng.txn.is_open()
                     && let Some(t) = g.tables.first()
@@ -800,4 +842,47 @@ fn stream_readable(
         || cp
             .actions_on(Target::Database { db_key })
             .has(Action::Select)
+}
+
+/// A text-protocol answer sent as the plan finds its rows (SE1259): the
+/// column definitions once planned, then the rows a batch at a time. It
+/// runs on the plan's thread, off the runtime's worker, and waits there
+/// for the client (`block_on`): a client that reads slowly holds the plan
+/// back, as a slow reader holds back a server sending a result.
+struct TextAnswer<'a> {
+    g: &'a General,
+    sv: &'a SessVars,
+    out: &'a mut dyn ResultSink,
+    shapes: Vec<results::Shape>,
+    /// The column definitions went: whatever follows is this answer's.
+    started: bool,
+}
+
+impl AnswerStream for TextAnswer<'_> {
+    fn begin(&mut self, columns: &[sprig_plan::Column]) -> Result<()> {
+        let Layout { shapes, defs } = results::layout(self.g, columns, self.sv.results);
+        self.shapes = shapes;
+        self.started = true;
+        let out = &mut *self.out;
+        tokio::runtime::Handle::current().block_on(out.begin_rows(&defs, RowFormat::Text))
+    }
+
+    fn rows(&mut self, rows: &[Vec<Datum>]) -> Result<()> {
+        let (g, sv, shapes) = (self.g, self.sv, &self.shapes);
+        let out = &mut *self.out;
+        tokio::runtime::Handle::current().block_on(async move {
+            let mut texts: Vec<Option<Bytes>> = Vec::with_capacity(shapes.len());
+            for r in rows {
+                texts.clear();
+                texts.extend(
+                    r.iter()
+                        .zip(shapes)
+                        .map(|(v, shape)| results::text(g, shape, v, &sv.env, sv.results)),
+                );
+                let refs: Vec<Option<&[u8]>> = texts.iter().map(|t| t.as_deref()).collect();
+                out.row(RowValues::Text(&refs)).await?;
+            }
+            Ok(())
+        })
+    }
 }
