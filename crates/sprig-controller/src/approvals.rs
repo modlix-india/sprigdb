@@ -13,7 +13,7 @@ use sprig_approvals::machine::{EventKind, Ticket};
 use sprig_approvals::model::{Proposal, RecId, Recommendation, State, Subject};
 use sprig_approvals::store::{Filter, RecStore};
 use sprig_approvals::{Kind, Policy, Verdict, settings as keys};
-use sprig_balancer::decisions::{DecisionLog, Mode, NewDecision, Outcome as DecOutcome};
+use sprig_catalog::decisions::{DecisionLog, Mode, NewDecision, Outcome as DecOutcome};
 use sprig_common::Result;
 use sprig_common::ids::{ClusterId, DbId, DcId, ObjectId, TenantId};
 use sprig_settings::{LiveSettings, Resolved, SettingCtx};

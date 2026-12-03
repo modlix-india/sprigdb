@@ -860,6 +860,7 @@ const VOLATILE: &[&str] = &[
     "UUID_SHORT",
     "SYSDATE",
     "RANDOM_BYTES",
+    "SLEEP",
     "NEXTVAL",
     "LASTVAL",
     "SETVAL",

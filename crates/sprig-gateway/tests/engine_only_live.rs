@@ -357,6 +357,55 @@ async fn a_long_answer_streams_to_the_client() {
     must(&mut c, &format!("DROP DATABASE {DB}")).await;
 }
 
+/// A long prepared (binary-protocol) answer streams too (SE1372): the same
+/// million-row CROSS JOIN through `COM_STMT_EXECUTE` on a gateway whose
+/// engine has 64 MB (`SPRIGDB_ENGINE_MB=64`), where collecting it first was
+/// refused with 39003.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, a stack started with SPRIGDB_ENGINE_MB=64; tools/live/README.md"]
+async fn a_long_prepared_answer_streams_to_the_client() {
+    const DB: &str = "nonly_stream_prepared";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut c,
+        &format!("CREATE TABLE {DB}.big (id INT PRIMARY KEY, note VARCHAR(100) NOT NULL)"),
+    )
+    .await;
+    for b in 0..10 {
+        let vals: Vec<String> = (0..100)
+            .map(|i| format!("({}, REPEAT('x', 60))", b * 100 + i))
+            .collect();
+        must(
+            &mut c,
+            &format!("INSERT INTO {DB}.big VALUES {}", vals.join(", ")),
+        )
+        .await;
+    }
+    let started = std::time::Instant::now();
+    let mut r = c
+        .exec_iter(
+            format!("SELECT a.id, b.note FROM {DB}.big a CROSS JOIN {DB}.big b WHERE a.id >= ?"),
+            (0,),
+        )
+        .await
+        .expect("the statement starts");
+    let mut n = 0u64;
+    let mut ids = 0u64;
+    while let Some(row) = r.next().await.expect("the rows read to the end") {
+        let id: u32 = row.get(0).expect("an id");
+        ids += u64::from(id);
+        n += 1;
+    }
+    drop(r);
+    println!("{n} prepared rows in {:?}", started.elapsed());
+    assert_eq!(n, 1_000_000);
+    // Each id appears once per row of b: 1000 * (0 + ... + 999).
+    assert_eq!(ids, 1000 * 999 * 1000 / 2);
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
 /// Reserved words that call a function without parentheses
 /// (`CURRENT_USER`, `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`) in a view and a
 /// table's query, as MySQL and MariaDB take them (SE1260: 1054 "Unknown

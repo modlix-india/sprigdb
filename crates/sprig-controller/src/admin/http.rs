@@ -132,10 +132,6 @@ fn routes(app: Arc<App>) -> Router {
             post(logic_discard),
         )
         .route(
-            "/admin/v1/tenants/{name}/pin",
-            post(pin_tenant_cluster).delete(unpin_tenant_cluster),
-        )
-        .route(
             "/admin/v1/tenants/{name}/decisions",
             get(search_decisions),
         )
@@ -963,36 +959,6 @@ async fn setting_method(
             }
         };
         app.svc.write_setting(key, w).await
-    };
-    respond(r.await)
-}
-
-async fn pin_tenant_cluster(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-    body: Bytes,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        let req: super::placement_admin::PinRequest = if body.is_empty() {
-            super::placement_admin::PinRequest::default()
-        } else {
-            parse_required(&body)?
-        };
-        app.svc.pin_tenant_cluster(&name, req).await
-    };
-    respond(r.await)
-}
-
-async fn unpin_tenant_cluster(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.unpin_tenant_cluster(&name).await
     };
     respond(r.await)
 }

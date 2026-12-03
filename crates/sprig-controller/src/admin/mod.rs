@@ -45,7 +45,6 @@
 pub mod http;
 pub mod jobs;
 pub mod node_admin;
-pub mod placement_admin;
 pub mod residency_admin;
 // The internal CA (`sprigctl ca`).
 pub mod ca_admin;
@@ -211,7 +210,7 @@ impl AdminService {
         &self,
         tenant: &str,
         id: u64,
-    ) -> Result<sprig_balancer::decisions::DecisionRow> {
+    ) -> Result<sprig_catalog::decisions::DecisionRow> {
         self.decisions()?.decision(tenant, id).await
     }
 

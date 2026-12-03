@@ -16,9 +16,9 @@
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use sprig_balancer::decisions::{CatalogDecisionLog, DecisionLog, DecisionRow};
-use sprig_balancer::model::FleetView;
-use sprig_balancer::settings::BalancerSettings;
+/// A decision row, as `explain decision` answers it (sprigctl renders it).
+pub use sprig_catalog::decisions::DecisionRow;
+use sprig_catalog::decisions::{CatalogDecisionLog, DecisionLog};
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::time::Clock;
 use sprig_common::{Result, SprigCode, SprigError};
@@ -50,12 +50,7 @@ fn retention_days(
     t: TenantId,
 ) -> u32 {
     let ctx = SettingCtx::process(dc).for_tenant(t, &[]);
-    crate::tenant_scopes::get(
-        etcd,
-        rows,
-        &sprig_balancer::settings::DECISIONS_RETENTION_DAYS,
-        &ctx,
-    )
+    crate::tenant_scopes::get(etcd, rows, &crate::settings::DECISIONS_RETENTION_DAYS, &ctx)
 }
 
 /// The tenants' decision logs (module docs).
@@ -315,12 +310,14 @@ impl DcLoadLoop {
 
     /// `balancer.interval_seconds` at DC scope.
     fn interval(&self) -> Duration {
-        match &self.live {
-            Some(l) => {
-                BalancerSettings::resolve(&l.snapshot(), &SettingCtx::process(&self.dc)).interval
-            }
-            None => BalancerSettings::default().interval,
-        }
+        let secs = match &self.live {
+            Some(l) => l.get(
+                &crate::settings::BALANCER_INTERVAL_SECONDS,
+                &SettingCtx::process(&self.dc),
+            ),
+            None => crate::settings::BALANCER_INTERVAL_SECONDS.default,
+        };
+        Duration::from_secs(secs)
     }
 
     /// This DC's spare capacity for least-busy placement: its active engine
@@ -342,10 +339,7 @@ impl DcLoadLoop {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
             .saturating_mul(1000);
-        if let Err(e) =
-            crate::least_busy::publish(global, &self.dc, &FleetView::default(), engine_nodes, now)
-                .await
-        {
+        if let Err(e) = crate::least_busy::publish(global, &self.dc, engine_nodes, now).await {
             tracing::warn!(error = %e, "dc-load not written");
         }
     }
@@ -393,9 +387,9 @@ impl<H: crate::tenants::BootstrapHooks> crate::tenants::BootstrapHooks for WithD
         let mut m = self.0.modules();
         if !m
             .iter()
-            .any(|x| x.name == sprig_balancer::DECISIONS_MODULE.name)
+            .any(|x| x.name == sprig_catalog::decisions::DECISIONS_MODULE.name)
         {
-            m.push(sprig_balancer::DECISIONS_MODULE);
+            m.push(sprig_catalog::decisions::DECISIONS_MODULE);
         }
         m
     }

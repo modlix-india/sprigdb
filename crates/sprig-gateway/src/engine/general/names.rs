@@ -610,7 +610,32 @@ struct EnumLits<'a> {
     texts: bool,
     /// The outermost query.
     top: Option<*const Query>,
+    /// `BIT` columns a derived table gives as plain select-list columns
+    /// (SE1363).
+    dbits: Vec<DerivedBit>,
     _cx: std::marker::PhantomData<&'a ()>,
+}
+
+/// A derived table's select-list column that is a `BIT` column of its own
+/// `FROM`, and how the statement around it reads it (SE1363). The
+/// expression engine holds a `BIT` as its number, so the column may pass
+/// through when every reference to it outside is a number or a truth
+/// value (the contexts [`EnumLits::bit`] marks for a base column), and no
+/// `*` passes it on.
+struct DerivedBit {
+    /// The derived table's name (lower case).
+    alias: String,
+    /// The column's name there (lower case).
+    name: String,
+    /// The depth of the `SELECT` whose `FROM` has the derived table.
+    owner: usize,
+    /// The select-list column inside.
+    item: *const Expr,
+    /// References outside, and those in a number or truth context.
+    refs: usize,
+    numeric: usize,
+    /// A `*` reads it on.
+    starred: bool,
 }
 
 /// The names one `SELECT`'s `FROM` gives its tables (lower case).
@@ -684,6 +709,161 @@ impl EnumLits<'_> {
         }
         self.column_of(e, |t| matches!(t, ColType::Bit { .. }))
             .map(|_| e)
+    }
+
+    /// The derived tables' `BIT` columns `e` (inside any parentheses) may
+    /// name (SE1363): a qualified name by the derived table's name where
+    /// the nearest `FROM` naming it is the derived table's; an unqualified
+    /// one, every such column of that name in a `FROM` around it.
+    fn derived_bits(&self, e: &Expr) -> Vec<usize> {
+        let mut e = e;
+        while let Expr::Nested(x) = e {
+            e = x;
+        }
+        let (qual, name) = match e {
+            Expr::Identifier(i) => (None, i.value.to_lowercase()),
+            Expr::CompoundIdentifier(p) if p.len() >= 2 => (
+                Some(p[p.len() - 2].value.to_lowercase()),
+                p[p.len() - 1].value.to_lowercase(),
+            ),
+            _ => return Vec::new(),
+        };
+        let item = std::ptr::from_ref(e);
+        let depth = match &qual {
+            Some(q) => {
+                let Some(at) = self
+                    .scopes
+                    .iter()
+                    .rposition(|sc| sc.derived.contains(q) || sc.base.contains(q))
+                else {
+                    return Vec::new();
+                };
+                if !self.scopes[at].derived.contains(q) {
+                    return Vec::new();
+                }
+                Some(at + 1)
+            }
+            None => None,
+        };
+        self.dbits
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.name == name
+                    && d.item != item
+                    && match (&qual, depth) {
+                        (Some(q), Some(at)) => *q == d.alias && d.owner == at,
+                        _ => d.owner <= self.scopes.len(),
+                    }
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Notes the derived tables' `BIT` columns the `FROM` of `s` (at depth
+    /// `owner`) gives, and the `*` of its select list that reads them on.
+    fn note_derived_bits(&mut self, s: &Select, owner: usize) {
+        fn derived<'s>(
+            f: &'s TableFactor,
+            out: &mut Vec<(&'s Query, &'s sqlparser::ast::TableAlias)>,
+        ) {
+            match f {
+                TableFactor::Derived {
+                    subquery,
+                    alias: Some(a),
+                    ..
+                } => out.push((subquery, a)),
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => {
+                    derived(&table_with_joins.relation, out);
+                    for j in &table_with_joins.joins {
+                        derived(&j.relation, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn branches<'q>(b: &'q SetExpr, v: &mut Vec<&'q Select>) {
+            match b {
+                SetExpr::Select(s) => v.push(s),
+                SetExpr::SetOperation { left, right, .. } => {
+                    branches(left, v);
+                    branches(right, v);
+                }
+                SetExpr::Query(q) => branches(&q.body, v),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for t in &s.from {
+            derived(&t.relation, &mut found);
+            for j in &t.joins {
+                derived(&j.relation, &mut found);
+            }
+        }
+        for (q, a) in found {
+            let alias = a.name.value.to_lowercase();
+            let mut parts = Vec::new();
+            branches(&q.body, &mut parts);
+            for sel in parts {
+                self.scopes.push(Scope::of(sel, &self.ctes));
+                for (pos, item) in sel.projection.iter().enumerate() {
+                    let (e, named) = match item {
+                        SelectItem::UnnamedExpr(e) => (e, None),
+                        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+                        _ => continue,
+                    };
+                    if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                        || self.bit(e).is_none()
+                    {
+                        continue;
+                    }
+                    let name = a
+                        .columns
+                        .get(pos)
+                        .map(|c| c.name.value.clone())
+                        .or_else(|| {
+                            named.map(|n| n.value.clone()).or_else(|| match e {
+                                Expr::Identifier(i) => Some(i.value.clone()),
+                                Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.clone()),
+                                _ => None,
+                            })
+                        });
+                    let Some(name) = name else { continue };
+                    self.dbits.push(DerivedBit {
+                        alias: alias.clone(),
+                        name: name.to_lowercase(),
+                        owner,
+                        item: std::ptr::from_ref(e),
+                        refs: 0,
+                        numeric: 0,
+                        starred: false,
+                    });
+                }
+                self.scopes.pop();
+            }
+        }
+        // A `*` over a derived table (or over all) passes its columns on.
+        for item in &s.projection {
+            let q = match item {
+                SelectItem::Wildcard(_) => None,
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(n),
+                    _,
+                ) => {
+                    n.0.last()
+                        .and_then(ident_of)
+                        .map(|i| i.value.to_lowercase())
+                }
+                _ => continue,
+            };
+            for d in &mut self.dbits {
+                if d.owner == owner && q.as_ref().is_none_or(|q| *q == d.alias) {
+                    d.starred = true;
+                }
+            }
+        }
     }
 
     /// The column `e` names when every table it may be a column of has it
@@ -1101,6 +1281,7 @@ impl VisitorMut for EnumLits<'_> {
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
         self.scopes.push(Scope::of(s, &self.ctes));
+        self.note_derived_bits(s, self.scopes.len());
         // `GROUP BY e`: groups of member numbers are the groups of the
         // members (SE1342).
         if let sqlparser::ast::GroupByExpr::Expressions(list, _) = &s.group_by {
@@ -1128,10 +1309,14 @@ impl VisitorMut for EnumLits<'_> {
             }
         }
         let marked: Vec<*const Expr> = whole
-            .into_iter()
+            .iter()
             .filter_map(|c| self.bit(c))
             .map(std::ptr::from_ref)
             .collect();
+        let numeric: Vec<usize> = whole.iter().flat_map(|c| self.derived_bits(c)).collect();
+        for i in numeric {
+            self.dbits[i].numeric += 1;
+        }
         self.safe.extend(marked);
         ControlFlow::Continue(())
     }
@@ -1161,31 +1346,40 @@ impl VisitorMut for EnumLits<'_> {
                 })
             )
         };
-        let mut marked: Vec<*const Expr> = Vec::new();
+        // A reference to a derived table's `BIT` column (SE1363).
+        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            for i in self.derived_bits(e) {
+                self.dbits[i].refs += 1;
+            }
+        }
+        // Base `BIT` columns, or derived tables' (SE1363), in a number or
+        // truth context.
+        let isbit = |x: &Expr| self.bit(x).is_some() || !self.derived_bits(x).is_empty();
+        let mut ctx: Vec<&Expr> = Vec::new();
         match &*e {
             Expr::UnaryOp {
                 op: sqlparser::ast::UnaryOperator::Not,
                 expr,
-            } => marked.extend(self.bit(expr).map(std::ptr::from_ref)),
+            } => ctx.push(expr),
             Expr::BinaryOp {
                 left,
                 op: B::And | B::Or | B::Xor,
                 right,
             } => {
-                marked.extend(self.bit(left).map(std::ptr::from_ref));
-                marked.extend(self.bit(right).map(std::ptr::from_ref));
+                ctx.push(left);
+                ctx.push(right);
             }
             Expr::BinaryOp {
                 left,
                 op: B::Eq | B::NotEq | B::Spaceship | B::Lt | B::LtEq | B::Gt | B::GtEq,
                 right,
-            } => match (self.bit(left), self.bit(right)) {
-                (Some(l), Some(r)) => {
-                    marked.push(std::ptr::from_ref(l));
-                    marked.push(std::ptr::from_ref(r));
+            } => match (isbit(left), isbit(right)) {
+                (true, true) => {
+                    ctx.push(left);
+                    ctx.push(right);
                 }
-                (Some(l), None) if numeric(right) => marked.push(std::ptr::from_ref(l)),
-                (None, Some(r)) if numeric(left) => marked.push(std::ptr::from_ref(r)),
+                (true, false) if numeric(right) => ctx.push(left),
+                (false, true) if numeric(left) => ctx.push(right),
                 _ => {}
             },
             Expr::IsNull(x)
@@ -1193,7 +1387,7 @@ impl VisitorMut for EnumLits<'_> {
             | Expr::IsTrue(x)
             | Expr::IsFalse(x)
             | Expr::IsNotTrue(x)
-            | Expr::IsNotFalse(x) => marked.extend(self.bit(x).map(std::ptr::from_ref)),
+            | Expr::IsNotFalse(x) => ctx.push(x),
             // `CASE WHEN b THEN ...`: a truth value; `CASE b WHEN 1 ...`
             // against numbers (SE1353).
             Expr::Case {
@@ -1202,13 +1396,12 @@ impl VisitorMut for EnumLits<'_> {
                 ..
             } => {
                 for w in conditions {
-                    marked.extend(self.bit(&w.condition).map(std::ptr::from_ref));
+                    ctx.push(&w.condition);
                 }
                 if let Some(o) = operand
-                    && let Some(b) = self.bit(o)
                     && conditions.iter().all(|w| numeric(&w.condition))
                 {
-                    marked.push(std::ptr::from_ref(b));
+                    ctx.push(o);
                 }
             }
             // `b IN (1, 0)`, `(b, x) IN ((1, 2), ...)`: a `BIT` column
@@ -1228,23 +1421,28 @@ impl VisitorMut for EnumLits<'_> {
                 match &**expr {
                     Expr::Tuple(items) => {
                         for (i, it) in items.iter().enumerate() {
-                            if let Some(b) = self.bit(it)
-                                && list.iter().all(|v| at(v, Some(i)))
-                            {
-                                marked.push(std::ptr::from_ref(b));
+                            if list.iter().all(|v| at(v, Some(i))) {
+                                ctx.push(it);
                             }
                         }
                     }
                     one => {
-                        if let Some(b) = self.bit(one)
-                            && list.iter().all(|v| at(v, None))
-                        {
-                            marked.push(std::ptr::from_ref(b));
+                        if list.iter().all(|v| at(v, None)) {
+                            ctx.push(one);
                         }
                     }
                 }
             }
             _ => {}
+        }
+        let marked: Vec<*const Expr> = ctx
+            .iter()
+            .filter_map(|x| self.bit(x))
+            .map(std::ptr::from_ref)
+            .collect();
+        let numeric_refs: Vec<usize> = ctx.iter().flat_map(|x| self.derived_bits(x)).collect();
+        for i in numeric_refs {
+            self.dbits[i].numeric += 1;
         }
         self.safe.extend(marked);
         match e {
@@ -1253,7 +1451,23 @@ impl VisitorMut for EnumLits<'_> {
                 op: op @ (B::Eq | B::NotEq | B::Spaceship),
                 right,
             } => {
-                if let Some((_, col)) = self.column(left)
+                // `e = NULL` (a client that writes its parameters into the
+                // text sends a NULL one so): NULL whatever the member, as
+                // the number compares (SE1369).
+                let null = |x: &Expr| {
+                    matches!(
+                        x,
+                        Expr::Value(ValueWithSpan {
+                            value: SqlValue::Null,
+                            ..
+                        })
+                    )
+                };
+                if self.column(left).is_some() && null(right) {
+                    self.safe.insert(std::ptr::from_ref(&**left));
+                } else if self.column(right).is_some() && null(left) {
+                    self.safe.insert(std::ptr::from_ref(&**right));
+                } else if let Some((_, col)) = self.column(left)
                     && let Some(n) = self.number(&col, right)
                 {
                     **right = Self::num(n);
@@ -1318,10 +1532,23 @@ impl VisitorMut for EnumLits<'_> {
             }
             Expr::InList { expr, list, .. } => {
                 if let Some((_, col)) = self.column(expr) {
-                    let nums: Option<Vec<i64>> =
-                        list.iter().map(|v| self.number(&col, v)).collect();
+                    // A NULL in the list stays NULL (SE1369).
+                    let nums: Option<Vec<Option<i64>>> = list
+                        .iter()
+                        .map(|v| match v {
+                            Expr::Value(ValueWithSpan {
+                                value: SqlValue::Null,
+                                ..
+                            }) => Some(None),
+                            _ => self.number(&col, v).map(Some),
+                        })
+                        .collect();
                     if let Some(nums) = nums {
-                        *list = nums.into_iter().map(Self::num).collect();
+                        for (v, n) in list.iter_mut().zip(nums) {
+                            if let Some(n) = n {
+                                *v = Self::num(n);
+                            }
+                        }
                         self.safe.insert(std::ptr::from_ref(&**expr));
                     }
                 } else if let Expr::Tuple(items) = &**expr {
@@ -1590,9 +1817,17 @@ fn enum_literals(
         ctes: c.ctes,
         texts,
         top,
+        dbits: Vec::new(),
         _cx: std::marker::PhantomData,
     };
     let _ = VisitMut::visit(stmt, &mut e);
+    // A derived table's `BIT` column read on only as a number or a truth
+    // value: its number is what the statement computes with (SE1363).
+    for d in &e.dbits {
+        if !d.starred && d.refs == d.numeric {
+            e.safe.insert(d.item);
+        }
+    }
     (e.safe, derived)
 }
 

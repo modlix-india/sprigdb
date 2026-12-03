@@ -39,9 +39,9 @@ use std::time::{Duration, SystemTime};
 use mysql_async::prelude::Queryable;
 use serde_json::json;
 use sprig_approvals::store::RecStore as _;
-use sprig_balancer::decisions::DecisionLog as _;
 use sprig_catalog::cache::{CatalogExtension, CatalogSource, ExtensionStates, MariaSource, Node};
 use sprig_catalog::ddl::DdlTx;
+use sprig_catalog::decisions::DecisionLog as _;
 use sprig_catalog::migrate::MigrateOpts;
 use sprig_catalog::records::RecordStore;
 use sprig_catalog::rows::SettingsTx;
@@ -366,7 +366,7 @@ async fn child(url: &str, schema: &str, dir: &Path) {
     let _ = seqs
         .create(SeqId(SEQ), 1, Some("id"), 1, Ordering::Blocks)
         .await;
-    let log = sprig_balancer::decisions::CatalogDecisionLog::new(Arc::clone(&records));
+    let log = sprig_catalog::decisions::CatalogDecisionLog::new(Arc::clone(&records));
     let recs = sprig_approvals::catalog::CatalogRecStore::new(Arc::clone(&records), T);
     println!("ready");
     loop {
@@ -417,15 +417,15 @@ fn sequences(records: &Arc<dyn RecordStore>) -> sprig_shard::ids::records::Recor
         .held_by("kill-child", Duration::from_secs(60))
 }
 
-fn decision(v: u64) -> sprig_balancer::decisions::NewDecision {
-    sprig_balancer::decisions::NewDecision {
+fn decision(v: u64) -> sprig_catalog::decisions::NewDecision {
+    sprig_catalog::decisions::NewDecision {
         decided_at_us: i64::try_from(v).unwrap(),
         component: "balancer".into(),
         kind: "shard.move".into(),
         subject_type: "shard".into(),
         subject_id: format!("s{v}"),
-        mode: sprig_balancer::decisions::Mode::Applied,
-        outcome: sprig_balancer::decisions::Outcome::Scheduled,
+        mode: sprig_catalog::decisions::Mode::Applied,
+        outcome: sprig_catalog::decisions::Outcome::Scheduled,
         reason_code: "test".into(),
         summary: format!("decision {v}"),
         evidence: serde_json::json!({}),
@@ -575,7 +575,7 @@ async fn live_module_catalogs_survive_kill_9() {
             std::panic::resume_unwind(e);
         }
         // Acknowledged unversioned records are all there.
-        let log = sprig_balancer::decisions::CatalogDecisionLog::new(Arc::clone(&records));
+        let log = sprig_catalog::decisions::CatalogDecisionLog::new(Arc::clone(&records));
         for (id, v) in &decisions {
             let d = log.get(T, u64::try_from(*id).unwrap()).await.unwrap();
             assert_eq!(

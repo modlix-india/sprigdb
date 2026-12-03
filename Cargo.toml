@@ -158,9 +158,6 @@ prost-types = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 base64 = "0.22"
-# sprig-balancer (chapter 11, M0.6): placement, the decision log, the fleet
-# simulator's planner.
-sprig-balancer = { path = "crates/sprig-balancer" }
 # Approvals and recommendations (chapter 52).
 sprig-approvals = { path = "crates/sprig-approvals" }
 # The logic layer's fallback tier (chapter 41, R7 order 4): sprig-logic-js

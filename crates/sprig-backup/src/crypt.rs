@@ -200,19 +200,22 @@ impl DataKey {
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| err("no randomness"))?;
+        // One buffer, sealed where it lies: a copy of the body and the
+        // tag's append (a reallocation) held a large segment three times.
         let mut out = Vec::with_capacity(HEAD + plain.len() + 16);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.id);
         out.extend_from_slice(&nonce);
-        let mut body = plain.to_vec();
-        self.seal
-            .seal_in_place_append_tag(
+        out.extend_from_slice(plain);
+        let tag = self
+            .seal
+            .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(name.as_bytes()),
-                &mut body,
+                &mut out[HEAD..],
             )
             .map_err(|_| err("seal"))?;
-        out.extend_from_slice(&body);
+        out.extend_from_slice(tag.as_ref());
         Ok(out)
     }
 

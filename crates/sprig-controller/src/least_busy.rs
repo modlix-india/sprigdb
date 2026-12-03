@@ -4,11 +4,10 @@
 //! dc-load/<dc> (global tier), written by that DC's leader after each
 //! balancer run when a value moved 2 points, the DC's lease epoch or state
 //! changed, or the record is 2 minutes old:
-//!   storage_spare, cpu_spare, conn_spare = 1 - used/capacity over the DC's
-//!     placeable clusters (the balancer's fleet view); cpu counts busy time
-//!     and probe pressure; a dimension no cluster declares is 1 (unknown:
-//!     no preference)
-//!   clusters = placeable clusters; engine_nodes = active storage-engine
+//!   storage_spare, cpu_spare, conn_spare = 1 (unknown: no preference;
+//!     they were 1 - used/capacity over the DC's placeable MariaDB
+//!     clusters, which went with the cluster balancer in P3)
+//!   clusters = 0 (the same); engine_nodes = active storage-engine
 //!   nodes (the DC's node registry); stable_since_ms = when the DC last
 //!   became active under its current lease epoch
 //! least_busy(A):          # A = allowed, active DCs
@@ -30,8 +29,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sprig_balancer::model::{ClusterState, FleetView};
-use sprig_balancer::settings::LeastBusyWeights;
 use sprig_common::ids::DcId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Consistency, ListOpts, MetaStore, Op, Record, Tier, Txn, Versioned};
@@ -43,18 +40,72 @@ pub const REFRESH_MS: u64 = 2 * 60 * 1000;
 /// A value moving this much is written at once.
 pub const PUBLISH_STEP: f64 = 0.02;
 
+/// `placement.least_busy_weights` ([`crate::settings::LEAST_BUSY_WEIGHTS`]),
+/// parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LeastBusyWeights {
+    /// Weight of spare storage.
+    pub storage: f64,
+    /// Weight of spare CPU (busy time or pressure).
+    pub cpu: f64,
+    /// Weight of spare connections.
+    pub connections: f64,
+}
+
+impl Default for LeastBusyWeights {
+    fn default() -> Self {
+        Self {
+            storage: 0.4,
+            cpu: 0.4,
+            connections: 0.2,
+        }
+    }
+}
+
+impl LeastBusyWeights {
+    /// Parses `storage=0.4,cpu=0.4,connections=0.2`; missing names keep
+    /// their default, and a text that doesn't parse (or sums to zero) gives
+    /// the defaults.
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        let mut w = Self::default();
+        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let Some((k, v)) = part.split_once('=') else {
+                return Self::default();
+            };
+            let Ok(v) = v.trim().parse::<f64>() else {
+                return Self::default();
+            };
+            if !v.is_finite() || v < 0.0 {
+                return Self::default();
+            }
+            match k.trim() {
+                "storage" => w.storage = v,
+                "cpu" => w.cpu = v,
+                "connections" => w.connections = v,
+                _ => return Self::default(),
+            }
+        }
+        if w.storage + w.cpu + w.connections <= 0.0 {
+            return Self::default();
+        }
+        w
+    }
+}
+
 /// `dc-load/<dc_id>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DcLoad {
     /// The DC.
     pub dc_id: DcId,
-    /// `1 - used/capacity` of storage over its placeable clusters.
+    /// `1 - used/capacity` of storage over its placeable MariaDB clusters
+    /// (records written since P3 slice 15: 1, unknown).
     pub storage_spare: f64,
     /// The same for busy time (and probe pressure).
     pub cpu_spare: f64,
     /// The same for connections.
     pub conn_spare: f64,
-    /// Placeable clusters.
+    /// Placeable MariaDB clusters (records written since P3 slice 15: 0).
     pub clusters: u32,
     /// Active storage-engine nodes (an engine-only DC has no cluster but
     /// takes tenants on these; 0 in records written before SE764).
@@ -78,47 +129,6 @@ impl Versioned for DcLoad {
 /// Internal never in practice.
 pub fn load_key(dc: &DcId) -> Result<sprig_meta::Key> {
     Tier::Global.key(&format!("dc-load/{dc}"))
-}
-
-fn clamp01(v: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        1.0
-    }
-}
-
-/// Spare storage, CPU and connections of `dc`'s placeable clusters in
-/// `view`, and how many there are.
-#[must_use]
-pub fn spare_of(view: &FleetView, dc: &DcId) -> (f64, f64, f64, u32) {
-    let loads = view.loads();
-    let (mut su, mut sc, mut bu, mut bc, mut cu, mut cc) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let mut pressure: f64 = 0.0;
-    let mut n = 0u32;
-    for c in view.clusters.values() {
-        if &c.dc != dc || c.state != ClusterState::Placeable {
-            continue;
-        }
-        n += 1;
-        let l = loads.get(&c.id).copied().unwrap_or_default();
-        if c.cap.storage_bytes > 0.0 {
-            su += l.storage_bytes;
-            sc += c.cap.storage_bytes;
-        }
-        if c.cap.busy_ms_per_sec > 0.0 {
-            bu += l.busy_ms_per_sec;
-            bc += c.cap.busy_ms_per_sec;
-        }
-        if c.cap.connections > 0.0 {
-            cu += l.connections;
-            cc += c.cap.connections;
-        }
-        pressure = pressure.max(c.pressure.value(c.cap.threads));
-    }
-    let spare = |u: f64, c: f64| if c > 0.0 { clamp01(1.0 - u / c) } else { 1.0 };
-    let cpu = spare(bu, bc).min(clamp01(1.0 - pressure));
-    (spare(su, sc), cpu, spare(cu, cc), n)
 }
 
 /// `score(d)` (module docs): 0 for a missing or stale record.
@@ -202,15 +212,14 @@ pub fn due(old: Option<&DcLoad>, new: &DcLoad) -> bool {
         || new.at_ms.saturating_sub(o.at_ms) >= REFRESH_MS
 }
 
-/// Writes `dc`'s record from the balancer's `view` and its count of active
-/// engine nodes when due; returns it.
+/// Writes `dc`'s record from its count of active engine nodes when due;
+/// returns it. The spares are 1 and `clusters` 0 (module docs).
 ///
 /// # Errors
 /// The store's errors.
 pub async fn publish(
     global: &Arc<dyn MetaStore>,
     dc: &DcId,
-    view: &FleetView,
     engine_nodes: u32,
     now_ms: u64,
 ) -> Result<Option<DcLoad>> {
@@ -227,7 +236,7 @@ pub async fn publish(
         .await?
         .and_then(|kv| Record::<DcLoad>::decode(&kv.value).ok())
         .map(|r| r.body);
-    let (storage_spare, cpu_spare, conn_spare, clusters) = spare_of(view, dc);
+    let (storage_spare, cpu_spare, conn_spare, clusters) = (1.0, 1.0, 1.0, 0);
     for (r, v) in [
         ("storage", storage_spare),
         ("cpu", cpu_spare),
@@ -340,8 +349,6 @@ mod tests {
     #![allow(clippy::many_single_char_names, clippy::float_cmp, clippy::unwrap_used)]
 
     use super::*;
-    use sprig_balancer::model::{Capacity, ClusterView, LoadVector, ShardKey, ShardView};
-    use sprig_common::ids::ClusterId;
 
     fn d(s: &str) -> DcId {
         DcId::new(s).unwrap()
@@ -442,35 +449,22 @@ mod tests {
     }
 
     #[test]
-    fn spare_from_the_fleet_view() {
-        let gb = 1024.0 * 1024.0 * 1024.0;
-        let mut v = FleetView::default();
-        let c = ClusterId::new("fra1-c1").unwrap();
-        v.add_cluster(ClusterView::new(
-            c.clone(),
-            d("fra1"),
-            Capacity {
-                storage_bytes: 10.0 * gb,
-                connections: 100.0,
-                ..Capacity::default()
-            },
-        ));
-        v.add_shard(ShardView::new(
-            ShardKey::new(5, 0, 0),
-            c,
-            LoadVector {
-                storage_bytes: 4.0 * gb,
-                connections: 25.0,
-                ..LoadVector::default()
-            },
-        ));
-        let (s, cpu, n, k) = spare_of(&v, &d("fra1"));
-        assert!((s - 0.6).abs() < 1e-9);
-        assert!((n - 0.75).abs() < 1e-9);
-        // Busy time isn't declared: unknown, no preference.
-        assert!((cpu - 1.0).abs() < 1e-9);
-        assert_eq!(k, 1);
-        assert_eq!(spare_of(&v, &d("ams1")).3, 0);
+    fn least_busy_weights_parse() {
+        assert_eq!(LeastBusyWeights::parse(""), LeastBusyWeights::default());
+        let w = LeastBusyWeights::parse("storage=1, cpu=0 ,connections=0");
+        assert_eq!((w.storage, w.cpu, w.connections), (1.0, 0.0, 0.0));
+        assert_eq!(
+            LeastBusyWeights::parse("disk=1"),
+            LeastBusyWeights::default()
+        );
+        assert_eq!(
+            LeastBusyWeights::parse("storage=0,cpu=0,connections=0"),
+            LeastBusyWeights::default()
+        );
+        assert_eq!(
+            LeastBusyWeights::parse("cpu=x"),
+            LeastBusyWeights::default()
+        );
     }
 
     /// A recovered DC looks idle: until it has been active for

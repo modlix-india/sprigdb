@@ -193,7 +193,7 @@ pub(crate) fn case(
     if otherwise.is_none() || (env.maria() && any_nullable) {
         ty.nullable = true;
     }
-    let cmps: Vec<Option<Comparator>> = match &operand {
+    let mut cmps: Vec<Option<Comparator>> = match &operand {
         Some(op) => {
             let whens: Vec<&Node> = pairs.iter().map(|(w, _)| w).collect();
             pairwise(op, &whens, "case", false, !env.maria(), env)?
@@ -203,6 +203,37 @@ pub(crate) fn case(
         }
         None => vec![None; pairs.len()],
     };
+    // MySQL compares a JSON operand with a `WHEN` that isn't JSON in the
+    // `WHEN`'s type, not as JSON: its text (`null`, `"null"`, `true`,
+    // `1.5`) against a string, its number (`true` 1, `false` 0) against a
+    // number (SE1373; `CASE j WHEN 'null'` matches JSON null, not the
+    // string "null", where `j = 'null'` is the other way round).
+    let mut as_plain: Vec<Option<(JsonAs, Node)>> = vec![None; pairs.len()];
+    if !env.maria()
+        && let Some(op) = operand.as_ref().filter(|o| o.ty.json)
+    {
+        for (i, (w, _)) in pairs.iter().enumerate() {
+            if w.ty.json || w.ty.kind == Kind::Null {
+                continue;
+            }
+            let (mode, ty) = if w.ty.kind == Kind::Str {
+                (
+                    JsonAs::Text,
+                    ExprType::string(
+                        op.ty.len.max(1),
+                        crate::types::bin_collation(w.ty.coll),
+                        Derivation::Implicit,
+                    ),
+                )
+            } else {
+                (JsonAs::Number, ExprType::double())
+            };
+            let left = Node::literal(ty, "json", Value::Null);
+            let c = pairwise(&left, &[w], "case", false, true, env)?;
+            cmps[i] = c.into_iter().next();
+            as_plain[i] = Some((mode, left));
+        }
+    }
     let (whens, mut branches): (Vec<Node>, Vec<Node>) = pairs.into_iter().unzip();
     let has_else = otherwise.is_some();
     if let Some(o) = otherwise {
@@ -216,7 +247,17 @@ pub(crate) fn case(
                 let mut left = LeftKeys::new(row);
                 for (i, w) in whens.iter().enumerate() {
                     let Some(c) = &cmps[i] else { continue };
-                    let kx = left.get(ctx, c, &x, o)?;
+                    let kx = match &as_plain[i] {
+                        Some((mode, n)) => {
+                            let v = json_as(&x, &o.ty, *mode);
+                            if v.is_null() {
+                                None
+                            } else {
+                                c.key(ctx, &v, n.info(), &n.text, &n.ty)?
+                            }
+                        }
+                        None => left.get(ctx, c, &x, o)?,
+                    };
                     let ky = c.node_key(ctx, w, row)?;
                     if let (Some(kx), Some(ky)) = (&kx, &ky) {
                         if c.order(kx, ky) == Some(Ordering::Equal) {
@@ -235,6 +276,38 @@ pub(crate) fn case(
         Ok(has_else.then_some(else_index))
     });
     Ok(branching(ty, "case", pick, branches, env))
+}
+
+/// How a JSON `CASE` operand meets a `WHEN` that isn't JSON (SE1373).
+#[derive(Debug, Clone, Copy)]
+enum JsonAs {
+    /// Its MySQL text.
+    Text,
+    /// Its number: `true` 1, `false` 0, a number as it is, a string read
+    /// as a number; `NULL` for JSON null, arrays and objects.
+    Number,
+}
+
+fn json_as(v: &Value, ty: &ExprType, mode: JsonAs) -> Value {
+    match mode {
+        JsonAs::Text => {
+            crate::value_text(v, ty, crate::Persona::MySql).map_or(Value::Null, Value::Str)
+        }
+        JsonAs::Number => {
+            let j = match v {
+                Value::Json(b) | Value::Str(b) | Value::Bytes(b) => crate::func::json::parse(b),
+                _ => None,
+            };
+            match j {
+                Some(crate::func::json::J::Bool(b)) => Value::Int(i64::from(b)),
+                Some(crate::func::json::J::Num(n)) => {
+                    n.parse::<f64>().map_or(Value::Null, Value::Double)
+                }
+                Some(crate::func::json::J::Str(t)) => Value::Str(t.into_bytes().into()),
+                _ => Value::Null,
+            }
+        }
+    }
 }
 
 /// `IF(c, a, b)`.

@@ -64,7 +64,7 @@ async fn mem_log_records_updates_and_purges() {
 /// the retention purge by key range.
 #[tokio::test]
 async fn records_round_trip_and_retention() {
-    use sprig_catalog::records::mem::MemRecords;
+    use crate::records::mem::MemRecords;
     let store: Arc<dyn RecordStore> = Arc::new(MemRecords::new());
     let log = CatalogDecisionLog::new(Arc::clone(&store));
     let t = TenantId(57_406_000_005);
@@ -136,7 +136,7 @@ async fn records_round_trip_and_retention() {
 
 #[tokio::test]
 async fn the_purge_works_in_batches() {
-    use sprig_catalog::records::mem::MemRecords;
+    use crate::records::mem::MemRecords;
     let store: Arc<dyn RecordStore> = Arc::new(MemRecords::new());
     let log = CatalogDecisionLog::new(Arc::clone(&store));
     let t = TenantId(57_406_000_006);

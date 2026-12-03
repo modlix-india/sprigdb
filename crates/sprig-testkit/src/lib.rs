@@ -20,8 +20,6 @@
 //! - [`faults`]: the [`faults::Faults`] trait, toxiproxy and `faultd` for
 //!   Compose, throwaway `sprig-sim-*` containers, operation histories and
 //!   `elle-cli`;
-//! - [`fleet`]: the fleet simulator (placement and
-//!   rebalancing over months of synthetic load, with a fake mover).
 //!
 //! The differential suites live with the crates they test (for example
 //! `sprig-router`'s `differential_live`).
@@ -46,7 +44,6 @@ pub mod compose;
 pub mod connectors;
 pub mod env;
 pub mod faults;
-pub mod fleet;
 pub mod sim;
 pub mod skip;
 pub mod util;

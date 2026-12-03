@@ -90,6 +90,10 @@ impl Fake {
                 "addrs",
                 "CREATE TABLE `addrs` (\n  `id` int(11) NOT NULL,\n  `u` uuid DEFAULT NULL,\n  `a` inet4 DEFAULT NULL,\n  `b` inet6 DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `u` (`u`),\n  KEY `b` (`b`)",
             ),
+            (
+                "flags",
+                "CREATE TABLE `flags` (\n  `id` int(11) NOT NULL,\n  `b` bit(1) DEFAULT NULL,\n  PRIMARY KEY (`id`)",
+            ),
         ];
         let mut tables = HashMap::new();
         for (i, (name, body)) in defs.iter().enumerate() {
@@ -1879,4 +1883,31 @@ fn a_hybrid_search_is_described_and_refused_under_a_lock() {
     // EXPLAIN of it is refused too: the clause stays in the parsed text.
     let explain = format!("EXPLAIN {sql} FOR UPDATE");
     assert_eq!(refused(&f, &explain).0, NOT_ON_ENGINE);
+}
+
+/// SE1363: a `BIT` column a derived table gives passes through when the
+/// statement reads it only as a number or a truth value (the expression
+/// engine holds it as its number); printed, in a string context or under
+/// a `*`, it is still refused.
+#[test]
+fn bit_columns_through_derived_tables() {
+    let f = Fake::new();
+    for sql in [
+        "SELECT t.id FROM (SELECT id, b, 1 AS k FROM flags) t WHERE (t.b = 0)",
+        "SELECT t.id FROM (SELECT id, b FROM flags) t WHERE t.b",
+        "SELECT t.id FROM (SELECT id, b AS z FROM flags) t WHERE NOT t.z AND t.id = 1",
+        "SELECT t.id FROM (SELECT id, b FROM flags) t(i, c) WHERE t.c IN (0, 1)",
+    ] {
+        assert!(general(&f, sql).unwrap().is_some(), "{sql}");
+    }
+    for sql in [
+        "SELECT t.b FROM (SELECT id, b FROM flags) t",
+        "SELECT * FROM (SELECT id, b FROM flags) t",
+        "SELECT t.id FROM (SELECT id, b FROM flags) t WHERE t.b = 'x'",
+        "SELECT CONCAT(t.b) FROM (SELECT id, b FROM flags) t",
+    ] {
+        let (code, msg) = refused(&f, sql);
+        assert_eq!(code, NOT_ON_ENGINE, "{sql}: {msg}");
+        assert!(msg.contains("BIT"), "{msg}");
+    }
 }

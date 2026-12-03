@@ -1461,16 +1461,27 @@ impl Engine {
         let mut step: u64 = 16;
         while next <= top {
             let end = (next + step).min(top + 1);
-            let got = self.inner.router.entries(unit, next, end)?;
-            let read: u64 = got.iter().map(|e| e.data.len() as u64).sum();
-            step = (CATCH_UP_BYTES / (read / (end - next).max(1)).max(1)).clamp(1, 512);
             if replicated {
+                // A replicated log stops each read by bytes before it reads
+                // them: a guess from small entries read before (a few DDL
+                // entries ahead of a bulk load) once let one read bring
+                // hundreds of large ones.
+                let (got, upto) =
+                    self.inner
+                        .router
+                        .entries_capped(unit, next, end, CATCH_UP_BYTES)?;
+                let read: u64 = got.iter().map(|e| e.data.len() as u64).sum();
+                let upto = upto.clamp(next + 1, end);
+                step = (CATCH_UP_BYTES / (read / (upto - next)).max(1)).clamp(1, 512);
                 if !got.is_empty() {
                     o.applied(unit, &got);
                 }
-                next = end;
+                next = upto;
                 continue;
             }
+            let got = self.inner.router.entries(unit, next, end)?;
+            let read: u64 = got.iter().map(|e| e.data.len() as u64).sum();
+            step = (CATCH_UP_BYTES / (read / (end - next).max(1)).max(1)).clamp(1, 512);
             if got.first().map(|e| e.index) != Some(next) {
                 return Err(gone(next));
             }

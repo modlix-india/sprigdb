@@ -7,10 +7,16 @@
 //! key went with sprig-mover in P3 slice 13, the recovery key in slice
 //! 5d.)
 //!
+//! The engine balancer's and least-busy placement's keys (the
+//! `unit_balance` loop, `least_busy`, `decisions`) are declared here too,
+//! with the names, defaults, scopes and bounds they had in the balancer crate
+//! (deleted in P3 slice 15).
+//!
 //! Until the etcd mirror of settings lands, the role
 //! runs on [`ControlSettings::default`]; the runtime reads the snapshot
 //! through a `watch` channel so live values need no restart.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 pub use sprig_advisor::autoindex::settings::MAX_BUILDS_PER_CLUSTER;
@@ -19,6 +25,10 @@ use sprig_settings::{Apply, HardBounds, MemSettings, Scopes, Setting, SettingCtx
 
 /// Dc and global.
 const PROCESS: Scopes = Scopes::PROCESS;
+/// Cluster, dc and global.
+const OPS: Scopes = Scopes::OPERATIONAL;
+/// Tenant and global.
+const TENANT_GLOBAL: Scopes = Scopes(0b10_0100);
 
 macro_rules! key {
     ($(#[$doc:meta])* $name:ident: $t:ty = $key:literal, $default:expr, $scopes:expr, $min:expr, $max:expr, $owner:literal, $text:literal) => {
@@ -94,6 +104,64 @@ key! {
     "Highest tenant id this deployment allocates"
 }
 
+/// `balancer.mode`: `auto`, `approve`, `recommend`, `dry_run` or `off`
+/// (the `unit_balance` loop, per DC). Tenant and cluster scopes went with
+/// the cluster balancer, the only reader of them.
+pub static BALANCER_MODE: Setting<Cow<'static, str>> = Setting {
+    key: "balancer.mode",
+    default: Cow::Borrowed("auto"),
+    scopes: PROCESS,
+    hard: HardBounds::one_of(&["auto", "approve", "recommend", "dry_run", "off"]),
+    apply: Apply::Live,
+    operator_only: true,
+    owner: 11,
+    doc: "auto, approve (held for approval), recommend, dry_run or off",
+};
+sprig_settings::register!(BALANCER_MODE);
+
+key! {
+    /// `balancer.interval_seconds`: the `unit_balance` and `dc_load`
+    /// loops' period.
+    BALANCER_INTERVAL_SECONDS: u64 = "balancer.interval_seconds", 60, PROCESS, 5, 86_400, 11,
+    "Planning period"
+}
+key! {
+    /// `balancer.shard_cooldown_hours`: between moves of one unit (per DC;
+    /// tenant and cluster scopes went with the cluster balancer).
+    SHARD_COOLDOWN_HOURS: u64 = "balancer.shard_cooldown_hours", 24, PROCESS, 0, 8760, 11,
+    "Between moves of one shard"
+}
+key! {
+    /// `balancer.max_concurrent_moves_per_dc`: unit moves pending at once.
+    MAX_CONCURRENT_MOVES_PER_DC: u32 = "balancer.max_concurrent_moves_per_dc", 4, PROCESS, 0, 1000, 11,
+    "Moves at once per DC"
+}
+
+/// `placement.least_busy_weights` ([`crate::least_busy::LeastBusyWeights`]).
+pub static LEAST_BUSY_WEIGHTS: Setting<Cow<'static, str>> = Setting {
+    key: "placement.least_busy_weights",
+    default: Cow::Borrowed("storage=0.4,cpu=0.4,connections=0.2"),
+    scopes: PROCESS,
+    hard: HardBounds::NONE,
+    apply: Apply::Live,
+    operator_only: true,
+    owner: 11,
+    doc: "Spare-capacity weights when no cluster clearly wins (also across DCs)",
+};
+sprig_settings::register!(LEAST_BUSY_WEIGHTS);
+
+key! {
+    /// `decisions.retention_days`: the decision log's retention.
+    DECISIONS_RETENTION_DAYS: u32 = "decisions.retention_days", 180, TENANT_GLOBAL, 1, 36_500, 11,
+    "Decision log retention"
+}
+key! {
+    /// `recovery.stability_minutes`: how long a DC stays active before
+    /// least-busy placement counts it as stable.
+    RECOVERY_STABILITY_MINUTES: u64 = "recovery.stability_minutes", 60, OPS, 0, 10_080, 25,
+    "Healthy time before a recovered cluster receives shards by rebalancing"
+}
+
 /// A snapshot of the controller's keys, resolved for one DC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlSettings {
@@ -162,6 +230,13 @@ mod tests {
             "control.job_max_attempts",
             "control.tenant_jobs_per_hour",
             "control.leader_lease_seconds",
+            "balancer.mode",
+            "balancer.interval_seconds",
+            "balancer.shard_cooldown_hours",
+            "balancer.max_concurrent_moves_per_dc",
+            "placement.least_busy_weights",
+            "decisions.retention_days",
+            "recovery.stability_minutes",
         ] {
             assert!(reg.get(k).is_some(), "{k}");
         }
@@ -179,5 +254,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ControlSettings::resolve(&s, &dc).job_max_attempts, 3);
+        // Hard bounds refuse a balancer mode that doesn't exist.
+        assert!(
+            s.set_value(
+                Level::Dc,
+                &SettingCtx::process(&dc),
+                "balancer.mode",
+                &Value::Str("fast".into())
+            )
+            .is_err()
+        );
     }
 }

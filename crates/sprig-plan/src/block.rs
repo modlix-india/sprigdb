@@ -127,8 +127,18 @@ impl Cx<'_> {
     /// A relation from a table factor, with slots counted from zero (the
     /// caller places it). `merge` allows a derived table to become its
     /// underlying table; `inner` says the relation is the inner side of a
-    /// left join.
-    fn relation(&mut self, tf: &ast::TableFactor, merge: bool, inner: bool) -> Result<Rel> {
+    /// left join. `outer`: the enclosing query's names, which a derived
+    /// table or a common table expression reads on the MySQL port (SE1362).
+    fn relation(
+        &mut self,
+        tf: &ast::TableFactor,
+        merge: bool,
+        inner: bool,
+        outer: Option<&Scope<'_>>,
+    ) -> Result<Rel> {
+        // MySQL 8.4's derived tables read the enclosing query's columns;
+        // MariaDB's don't (1054).
+        let outer = outer.filter(|_| !self.session.persona.is_maria());
         match tf {
             ast::TableFactor::Table {
                 name, alias, args, ..
@@ -196,7 +206,7 @@ impl Cx<'_> {
                         let later = self.ctes.split_off(def.sees.min(self.ctes.len()));
                         let maria = self.session.persona.is_maria();
                         let rel = self
-                            .derived_rel(&def.cte.query, &columns, shown, merge, inner)
+                            .derived_rel(&def.cte.query, &columns, shown, merge, inner, outer)
                             .and_then(|rel| {
                                 let width = rel.cols.len();
                                 crate::recursive::check_column_list(maria, columns.len(), width)
@@ -286,7 +296,14 @@ impl Cx<'_> {
                 };
                 let columns: Vec<String> =
                     alias.columns.iter().map(|c| c.name.value.clone()).collect();
-                self.derived_rel(subquery, &columns, alias.name.value.clone(), merge, inner)
+                self.derived_rel(
+                    subquery,
+                    &columns,
+                    alias.name.value.clone(),
+                    merge,
+                    inner,
+                    outer,
+                )
             }
             ast::TableFactor::NestedJoin {
                 table_with_joins,
@@ -310,6 +327,7 @@ impl Cx<'_> {
         alias: String,
         merge: bool,
         inner: bool,
+        outer: Option<&Scope<'_>>,
     ) -> Result<Rel> {
         let rename = |mut names: Vec<String>| -> Result<Vec<String>> {
             for (i, c) in columns.iter().enumerate() {
@@ -360,7 +378,7 @@ impl Cx<'_> {
                     derived_id: Some(id),
                 });
             }
-            let planned = self.query(q, None, "DERIVED")?;
+            let planned = self.query(q, outer, "DERIVED")?;
             let names = rename(planned.names.clone())?;
             let id = planned.id;
             let derived = Derived::new(planned.source, planned.est_rows);
@@ -389,7 +407,7 @@ impl Cx<'_> {
             select,
             q.order_by.as_ref(),
             q.limit_clause.as_ref(),
-            None,
+            outer,
             false,
             id,
         );
@@ -530,7 +548,7 @@ impl Cx<'_> {
                 };
                 self.lateral_rel(&twj.relation, &scope, false)?
             } else {
-                self.relation(&twj.relation, !any_right, false)?
+                self.relation(&twj.relation, !any_right, false, outer)?
             };
             let first = self.add_rel(&mut from, first)?;
             let pending = std::mem::take(&mut from.rels[first].pending);
@@ -577,7 +595,7 @@ impl Cx<'_> {
                 let rel = if let Some(on) = on_lateral {
                     let nested = match &join.relation {
                         ast::TableFactor::NestedJoin { .. } => {
-                            Some(self.relation(&join.relation, true, left)?)
+                            Some(self.relation(&join.relation, true, left, outer)?)
                         }
                         _ => None,
                     };
@@ -614,7 +632,7 @@ impl Cx<'_> {
                     };
                     self.lateral_rel(&join.relation, &scope, left)?
                 } else {
-                    self.relation(&join.relation, true, left)?
+                    self.relation(&join.relation, true, left, outer)?
                 };
                 let r = self.add_rel(&mut from, rel)?;
                 let pending = std::mem::take(&mut from.rels[r].pending);

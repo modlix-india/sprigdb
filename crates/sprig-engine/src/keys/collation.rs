@@ -11,6 +11,10 @@
 //!   (and nopad). One weight per character.
 //! - UCA 4.0.0 and 5.2.0: `utf8mb4_unicode_ci`, `utf8mb4_unicode_520_ci` and
 //!   their nopad twins. One level, no contractions.
+//! - The UCA 4.0.0 language collations both servers have under the same
+//!   names and ids (`utf8mb4_icelandic_ci` to `utf8mb4_german2_ci`, ids 225
+//!   to 244): `utf8mb4_unicode_ci` with the code points and two-letter
+//!   contractions each language weighs differently ([`Tailor`]).
 //! - UCA 14.0.0, MariaDB's `utf8mb4_uca1400_*`: `ai_ci` (level 1), `as_ci`
 //!   (levels 1 and 2), `ai_cs` (1 and 3), `as_cs` (1 to 3), each PAD SPACE and
 //!   `nopad`, with the DUCET's contractions.
@@ -64,6 +68,7 @@
 //! `0900` collations compare whole weight strings, nothing dropped.
 
 mod tables;
+mod tailored;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -165,6 +170,119 @@ pub enum Collation {
     AsciiBin,
     /// `ascii_nopad_bin` (MariaDB only).
     AsciiNopadBin,
+    /// A UCA 4.0.0 language collation, `utf8mb4_<language>_ci` (SE1364).
+    Utf8mb4Tailored(Tailor),
+}
+
+/// The languages of the UCA 4.0.0 language collations (SE1364), in the
+/// order of their ids (225 to 244). Each is `utf8mb4_unicode_ci` with its
+/// own weights for some code points and two-letter contractions, probed
+/// from both servers (`tailored.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tailor {
+    /// `utf8mb4_icelandic_ci`.
+    Icelandic,
+    /// `utf8mb4_latvian_ci`.
+    Latvian,
+    /// `utf8mb4_romanian_ci`.
+    Romanian,
+    /// `utf8mb4_slovenian_ci`.
+    Slovenian,
+    /// `utf8mb4_polish_ci`.
+    Polish,
+    /// `utf8mb4_estonian_ci`.
+    Estonian,
+    /// `utf8mb4_spanish_ci`: `ñ` after `n`.
+    Spanish,
+    /// `utf8mb4_swedish_ci`.
+    Swedish,
+    /// `utf8mb4_turkish_ci`.
+    Turkish,
+    /// `utf8mb4_czech_ci`.
+    Czech,
+    /// `utf8mb4_danish_ci`.
+    Danish,
+    /// `utf8mb4_lithuanian_ci`.
+    Lithuanian,
+    /// `utf8mb4_slovak_ci`.
+    Slovak,
+    /// `utf8mb4_spanish2_ci`: traditional Spanish, `ch` after `c`, `ll`
+    /// after `l`, `ñ` after `n`.
+    Spanish2,
+    /// `utf8mb4_roman_ci`.
+    Roman,
+    /// `utf8mb4_persian_ci`.
+    Persian,
+    /// `utf8mb4_esperanto_ci`.
+    Esperanto,
+    /// `utf8mb4_hungarian_ci`.
+    Hungarian,
+    /// `utf8mb4_sinhala_ci`.
+    Sinhala,
+    /// `utf8mb4_german2_ci`: `ä` as `ae`, and the like.
+    German2,
+}
+
+impl Tailor {
+    const ALL: [Tailor; 20] = [
+        Self::Icelandic,
+        Self::Latvian,
+        Self::Romanian,
+        Self::Slovenian,
+        Self::Polish,
+        Self::Estonian,
+        Self::Spanish,
+        Self::Swedish,
+        Self::Turkish,
+        Self::Czech,
+        Self::Danish,
+        Self::Lithuanian,
+        Self::Slovak,
+        Self::Spanish2,
+        Self::Roman,
+        Self::Persian,
+        Self::Esperanto,
+        Self::Hungarian,
+        Self::Sinhala,
+        Self::German2,
+    ];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+}
+
+/// One language's weights: by code point, and by two-letter contraction.
+struct TailorMap {
+    singles: HashMap<u32, &'static [u16]>,
+    pairs: HashMap<(u32, u32), &'static [u16]>,
+}
+
+fn tailor_map(t: Tailor) -> &'static TailorMap {
+    static T: OnceLock<Vec<TailorMap>> = OnceLock::new();
+    &T.get_or_init(|| {
+        tailored::TAILORINGS
+            .iter()
+            .map(|(_, entries)| {
+                let mut m = TailorMap {
+                    singles: HashMap::new(),
+                    pairs: HashMap::new(),
+                };
+                for &(cps, ws) in *entries {
+                    match cps {
+                        [c] => {
+                            m.singles.insert(*c, ws);
+                        }
+                        [a, b] => {
+                            m.pairs.insert((*a, *b), ws);
+                        }
+                        _ => {}
+                    }
+                }
+                m
+            })
+            .collect()
+    })[t.index()]
 }
 
 /// How a column's bytes split into characters: what length checks and
@@ -224,6 +342,8 @@ enum Source {
     Uca,
     /// A probed table and the physical levels (from 1) the collation uses.
     Table(TableId, &'static [u8]),
+    /// `utf8mb4_unicode_ci` with a language's own weights (SE1364).
+    Tailored(Tailor),
 }
 
 const L1: &[u8] = &[1];
@@ -266,6 +386,26 @@ impl Collation {
             Self::AsciiGeneralNopadCi,
             Self::AsciiBin,
             Self::AsciiNopadBin,
+            Self::Utf8mb4Tailored(Tailor::Icelandic),
+            Self::Utf8mb4Tailored(Tailor::Latvian),
+            Self::Utf8mb4Tailored(Tailor::Romanian),
+            Self::Utf8mb4Tailored(Tailor::Slovenian),
+            Self::Utf8mb4Tailored(Tailor::Polish),
+            Self::Utf8mb4Tailored(Tailor::Estonian),
+            Self::Utf8mb4Tailored(Tailor::Spanish),
+            Self::Utf8mb4Tailored(Tailor::Swedish),
+            Self::Utf8mb4Tailored(Tailor::Turkish),
+            Self::Utf8mb4Tailored(Tailor::Czech),
+            Self::Utf8mb4Tailored(Tailor::Danish),
+            Self::Utf8mb4Tailored(Tailor::Lithuanian),
+            Self::Utf8mb4Tailored(Tailor::Slovak),
+            Self::Utf8mb4Tailored(Tailor::Spanish2),
+            Self::Utf8mb4Tailored(Tailor::Roman),
+            Self::Utf8mb4Tailored(Tailor::Persian),
+            Self::Utf8mb4Tailored(Tailor::Esperanto),
+            Self::Utf8mb4Tailored(Tailor::Hungarian),
+            Self::Utf8mb4Tailored(Tailor::Sinhala),
+            Self::Utf8mb4Tailored(Tailor::German2),
         ]
     }
 
@@ -361,6 +501,28 @@ impl Collation {
             Self::AsciiGeneralNopadCi => "ascii_general_nopad_ci",
             Self::AsciiBin => "ascii_bin",
             Self::AsciiNopadBin => "ascii_nopad_bin",
+            Self::Utf8mb4Tailored(t) => match t {
+                Tailor::Icelandic => "utf8mb4_icelandic_ci",
+                Tailor::Latvian => "utf8mb4_latvian_ci",
+                Tailor::Romanian => "utf8mb4_romanian_ci",
+                Tailor::Slovenian => "utf8mb4_slovenian_ci",
+                Tailor::Polish => "utf8mb4_polish_ci",
+                Tailor::Estonian => "utf8mb4_estonian_ci",
+                Tailor::Spanish => "utf8mb4_spanish_ci",
+                Tailor::Swedish => "utf8mb4_swedish_ci",
+                Tailor::Turkish => "utf8mb4_turkish_ci",
+                Tailor::Czech => "utf8mb4_czech_ci",
+                Tailor::Danish => "utf8mb4_danish_ci",
+                Tailor::Lithuanian => "utf8mb4_lithuanian_ci",
+                Tailor::Slovak => "utf8mb4_slovak_ci",
+                Tailor::Spanish2 => "utf8mb4_spanish2_ci",
+                Tailor::Roman => "utf8mb4_roman_ci",
+                Tailor::Persian => "utf8mb4_persian_ci",
+                Tailor::Esperanto => "utf8mb4_esperanto_ci",
+                Tailor::Hungarian => "utf8mb4_hungarian_ci",
+                Tailor::Sinhala => "utf8mb4_sinhala_ci",
+                Tailor::German2 => "utf8mb4_german2_ci",
+            },
         }
     }
 
@@ -395,7 +557,8 @@ impl Collation {
             | Self::Latin1GeneralCs
             | Self::Latin1Bin
             | Self::AsciiGeneralCi
-            | Self::AsciiBin => Pad::Space,
+            | Self::AsciiBin
+            | Self::Utf8mb4Tailored(_) => Pad::Space,
             _ => Pad::NoPad,
         }
     }
@@ -451,6 +614,7 @@ impl Collation {
             Self::Latin1Bin | Self::Latin1NopadBin | Self::AsciiBin | Self::AsciiNopadBin => {
                 Source::ByteIdentity
             }
+            Self::Utf8mb4Tailored(t) => Source::Tailored(t),
         }
     }
 
@@ -471,6 +635,7 @@ impl Collation {
             Source::General => GENERAL_SPACE,
             Source::Uca => UCA_SPACE,
             Source::Table(t, levels) => tables::table(t).space(usize::from(levels[level]) - 1),
+            Source::Tailored(_) => tables::table(TableId::Unicode).space(0),
         }
     }
 
@@ -533,6 +698,11 @@ impl Collation {
                 for_each_char(s, |c| cps.push(c));
                 tables::table(t).level_weights(&cps, usize::from(levels[level]) - 1, out);
             }
+            Source::Tailored(t) => {
+                let mut cps = Vec::with_capacity(s.len());
+                for_each_char(s, |c| cps.push(c));
+                tailored_weights(tailor_map(t), &cps, out);
+            }
         }
     }
 
@@ -558,7 +728,7 @@ impl Collation {
         match self.source() {
             Source::CodePoint => put_utf8,
             Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => put_u8,
-            Source::General | Source::Uca | Source::Table(..) => put_u16,
+            Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => put_u16,
         }
     }
 
@@ -666,7 +836,7 @@ impl Collation {
                     _ => return Err(malformed()),
                 },
                 Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => 1,
-                Source::General | Source::Uca | Source::Table(..) => 2,
+                Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => 2,
             };
         }
     }
@@ -729,7 +899,9 @@ impl Collation {
                     Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => {
                         put_u8(&mut out, x);
                     }
-                    Source::General | Source::Uca | Source::Table(..) => put_u16(&mut out, x),
+                    Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => {
+                        put_u16(&mut out, x);
+                    }
                 }
             }
         }
@@ -779,6 +951,15 @@ impl AsciiWeights {
             }
             Source::Table(t, _) => {
                 if tables::table(t).ascii_contractions() {
+                    return None;
+                }
+            }
+            Source::Tailored(t) => {
+                if tailor_map(t)
+                    .pairs
+                    .keys()
+                    .any(|&(a, b)| a < 0x80 && b < 0x80)
+                {
                     return None;
                 }
             }
@@ -1038,6 +1219,27 @@ fn uca_weights(cps: &[u32], out: &mut Vec<u32>) {
     }
 }
 
+/// The level-1 weights of `cps` under a language collation: a contraction
+/// first, then the code point's own weights, else `utf8mb4_unicode_ci`'s.
+fn tailored_weights(m: &TailorMap, cps: &[u32], out: &mut Vec<u32>) {
+    let unicode = tables::table(TableId::Unicode);
+    let mut i = 0;
+    while i < cps.len() {
+        if let Some(&next) = cps.get(i + 1)
+            && let Some(ws) = m.pairs.get(&(cps[i], next))
+        {
+            out.extend(ws.iter().map(|&w| u32::from(w)));
+            i += 2;
+            continue;
+        }
+        match m.singles.get(&cps[i]) {
+            Some(ws) => out.extend(ws.iter().map(|&w| u32::from(w))),
+            None => unicode.level_weights(&cps[i..=i], 0, out),
+        }
+        i += 1;
+    }
+}
+
 fn general_table() -> &'static [u16] {
     static T: OnceLock<Vec<u16>> = OnceLock::new();
     T.get_or_init(|| {
@@ -1097,6 +1299,50 @@ mod tests {
         assert_eq!(hex_weights(uca, "\u{4E00}"), "FB40CE00");
         assert_eq!(hex_weights(uca, "\u{18D80}"), "FBC38D80");
         assert_eq!(hex_weights(uca, "\u{18D00}"), "FB009D00");
+    }
+
+    /// SE1364: the language collations, as both servers weigh them
+    /// (`HEX(WEIGHT_STRING(...))` on MySQL 8.4.13 and MariaDB 11.8.10).
+    #[test]
+    fn language_collations_weigh_as_the_servers() {
+        let s2 = Collation::Utf8mb4Tailored(Tailor::Spanish2);
+        assert_eq!(
+            Collation::resolve("utf8mb4_spanish2_ci", Flavor::MySql),
+            Some(s2)
+        );
+        assert_eq!(
+            Collation::resolve("utf8mb3_spanish2_ci", Flavor::MariaDb),
+            Some(s2)
+        );
+        for (text, hex) in [
+            ("c", "0E60"),
+            ("ch", "0E61"),
+            ("Ch", "0E61"),
+            ("CH", "0E61"),
+            ("cH", "0E600EE1"),
+            ("ll", "0F2F"),
+            ("lL", "0F2E0F2E"),
+            ("\u{f1}", "0F65"),
+            ("n\u{303}", "0F64"),
+            ("a b", "0E3302090E4A"),
+        ] {
+            assert_eq!(hex_weights(s2, text), hex, "{text:?}");
+        }
+        assert_eq!(
+            hex_weights(Collation::Utf8mb4Tailored(Tailor::Spanish), "ch\u{f1}"),
+            "0E600EE10F65"
+        );
+        assert_eq!(
+            hex_weights(Collation::Utf8mb4Tailored(Tailor::German2), "\u{e4}"),
+            "0E330E8B"
+        );
+        // Traditional Spanish order (both servers): cz < ch < d, luz <
+        // llama, nz < ñ; PAD SPACE.
+        assert!(key(s2, "cz") < key(s2, "ch") && key(s2, "ch") < key(s2, "d"));
+        assert!(key(s2, "luz") < key(s2, "llama"));
+        assert!(key(s2, "nz") < key(s2, "\u{f1}"));
+        assert_eq!(key(s2, "Ch"), key(s2, "ch  "));
+        assert_eq!(s2.weight_string(b"ch", Flavor::MySql), vec![0x0E, 0x61]);
     }
 
     #[test]
@@ -1406,8 +1652,17 @@ mod tests {
             Some(Collation::Utf8mb4Uca1400AsCs)
         );
         assert_eq!(Collation::resolve("utf8mb3_0900_ai_ci", MySql), None);
-        assert_eq!(Collation::resolve("utf8mb4_swedish_ci", MariaDb), None);
-        assert_eq!(Collation::all().len(), 30);
+        // The UCA 4.0.0 language collations (SE1364); not the uca1400 ones.
+        assert_eq!(
+            Collation::resolve("utf8mb4_swedish_ci", MariaDb),
+            Some(Collation::Utf8mb4Tailored(Tailor::Swedish))
+        );
+        assert_eq!(
+            Collation::resolve("utf8mb4_uca1400_swedish_ai_ci", MariaDb),
+            None
+        );
+        assert_eq!(Collation::resolve("utf8mb4_croatian_ci", MySql), None);
+        assert_eq!(Collation::all().len(), 50);
         let mut none = Vec::new();
         Collation::Utf8mb4Uca1400AsCi.level_weights(b"a", 2, &mut none);
         Collation::Utf8mb4Bin.level_weights(b"a", 1, &mut none);

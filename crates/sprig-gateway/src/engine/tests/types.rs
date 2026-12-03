@@ -2008,7 +2008,6 @@ async fn the_current_date_and_time_are_values() {
         "INSERT INTO nw (id, d) VALUES (30, CURTIME())",
         "INSERT INTO nw (id, v) VALUES (30, NOW(3))",
         "INSERT INTO nw (id, dt) VALUES (30, NOW(7))",
-        "INSERT INTO nw (id, dt) VALUES (30, SYSDATE())",
         "SELECT id FROM nw WHERE v <= NOW()",
         "SELECT id FROM nw WHERE id = NOW()",
         "SELECT id FROM nw WHERE t <= NOW()",
@@ -2021,6 +2020,13 @@ async fn the_current_date_and_time_are_values() {
     ] {
         assert_eq!(err(&e, &f, sql).await.0, 39960, "{sql}");
     }
+    // `SYSDATE()` is the expression engine's since SE1367: the time it
+    // runs, as both servers store it.
+    ok(&e, &f, "INSERT INTO nw (id, dt) VALUES (32, SYSDATE())").await;
+    assert_eq!(
+        flat(&e, &f, "SELECT id FROM nw WHERE id = 32 AND dt IS NOT NULL").await,
+        "32"
+    );
     // An integer column takes the digits (SE767), as both servers store
     // them.
     ok(&e, &f, "INSERT INTO nw (id, b) VALUES (31, NOW())").await;

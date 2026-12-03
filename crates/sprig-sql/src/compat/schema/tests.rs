@@ -516,3 +516,22 @@ fn number_defaults_are_quoted_as_mysql_prints_them() {
     let want = "CREATE TABLE `d` (\n  `i` int DEFAULT '5',\n  `d` decimal(5,2) DEFAULT '1.50',\n  `s` varchar(5) DEFAULT 'x',\n  `f` float DEFAULT '2',\n  `b` bit(1) DEFAULT b'1',\n  `j` int DEFAULT NULL,\n  `k` bigint NOT NULL DEFAULT '-3',\n  `y` year DEFAULT '2020',\n  `dbl` double DEFAULT '1000'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
     assert_eq!(mysql_create_table(maria), want);
 }
+
+/// SE1374: MySQL lists foreign keys by name, case blind (measured: `aa`,
+/// `Bb`, `c_ibfk_1`, `zz`; MariaDB: `Bb`, `aa`, ...).
+#[test]
+fn foreign_keys_in_mysqls_order() {
+    let maria = "CREATE TABLE `c` (\n  `id` int(11) NOT NULL,\n  `w` int(11) DEFAULT NULL,\n  `y` int(11) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `Bb` FOREIGN KEY (`y`) REFERENCES `p` (`id`),\n  CONSTRAINT `aa` FOREIGN KEY (`w`) REFERENCES `p` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+    let out = mysql_create_table(maria);
+    let aa = out.find("`aa` FOREIGN").unwrap();
+    let bb = out.find("`Bb` FOREIGN").unwrap();
+    assert!(aa < bb, "{out}");
+    assert!(
+        out.contains("REFERENCES `p` (`id`),\n  CONSTRAINT `Bb`"),
+        "{out}"
+    );
+    assert!(
+        out.contains("CONSTRAINT `Bb` FOREIGN KEY (`y`) REFERENCES `p` (`id`)\n)"),
+        "{out}"
+    );
+}

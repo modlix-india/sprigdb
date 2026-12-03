@@ -42,8 +42,6 @@ sprig-auth.workspace = true
 sprig-approvals.workspace = true
 # Automatic indexing's decision logic (the loop runs here, beside the engine).
 sprig-advisor.workspace = true
-# The balancer's load report and write sketches.
-sprig-balancer.workspace = true
 # Logic declarations.
 sprig-logic = { path = "../sprig-logic" }
 # MongoDB's server-side JavaScript: `sprig_logic_js::mongo`.

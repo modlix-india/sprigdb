@@ -809,12 +809,12 @@ fn governed_write_sets_take_room_from_caches_then_refuse_retryably() {
     );
     let mut t = e.begin(TxnOptions::default()).unwrap();
     let value = vec![7u8; 64 << 10];
-    // 3 MiB written cost 12 MiB at commit (the buffer and three copies,
-    // SE901): past the pool's 6.4, taken from the block cache.
-    for i in 0..48 {
+    // 1 MiB written costs 11 MiB at commit (the buffer and ten copies,
+    // SE901, p1-oom): past the pool's 6.4, taken from the block cache.
+    for i in 0..16 {
         t.put(row_key(i), value.clone()).unwrap();
     }
-    assert!(t.charged_bytes() >= 12 << 20);
+    assert!(t.charged_bytes() >= 11 << 20);
     let block_now = gov.view(Class::BlockCache).cap;
     assert!(block_now < block_start, "the block cache gave room");
     let (rocks_block, _) = e.inner.rocks.as_ref().unwrap().memory_limits();
@@ -824,7 +824,7 @@ fn governed_write_sets_take_room_from_caches_then_refuse_retryably() {
     );
     // Keep writing until the governor can make no more room.
     let mut refused = None;
-    for i in 48..2000 {
+    for i in 16..2000 {
         // One statement per row, as a session's statements are: a refusal
         // rolls back only its own statement.
         t.begin_statement();

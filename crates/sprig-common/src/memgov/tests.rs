@@ -338,6 +338,53 @@ fn the_budget_never_grows_into_memory_it_doesnt_size() {
 }
 
 #[test]
+fn pool_charges_ahead_of_their_memory_dont_raise_the_ceiling() {
+    let mut s = Setup::new(100, 40, 15, 25, 20);
+    // 1280 MB limit, 320 MB reserve; the process holds 400 MB the governor
+    // doesn't size plus the block cache: the ceiling is 1280 - 320 - 400.
+    let rss = |s: &Setup| 400 + s.cap(Class::BlockCache);
+    for _ in 0..120 {
+        s.block.miss(2000, 4096);
+        let r = rss(&s);
+        s.tick(node(1280, r));
+        s.block.fill();
+    }
+    let quiet = s.g.budget();
+    assert!(quiet > 500 * MB && quiet <= 570 * MB, "{}", quiet / MB);
+    // A pool now holds 300 MB of charges ahead of its memory (a large
+    // transaction's commit copies): the resident set doesn't move, so the
+    // memory outside the governor is still 400 MB, and the budget must not
+    // grow into the 300 MB the charges seem to free.
+    s.query.limit.store(300 * MB, Ordering::Relaxed);
+    s.query.used.store(300 * MB, Ordering::Relaxed);
+    for _ in 0..40 {
+        s.block.miss(2000, 4096);
+        let r = rss(&s);
+        s.tick(node(1280, r));
+        s.block.fill();
+    }
+    assert!(
+        s.g.budget() <= quiet,
+        "{} > {}",
+        s.g.budget() / MB,
+        quiet / MB
+    );
+    // Once the pool is quiet again, the resident set is read as it is.
+    s.query.used.store(0, Ordering::Relaxed);
+    for _ in 0..3 {
+        let r = rss(&s);
+        s.tick(node(1280, r - 100));
+    }
+    for _ in 0..40 {
+        s.block.miss(2000, 4096);
+        let r = rss(&s);
+        s.tick(node(1280, r - 100));
+        s.block.fill();
+    }
+    assert!(s.g.budget() > quiet, "{}", s.g.budget() / MB);
+}
+
+#[test]
 fn pools_give_back_what_they_dont_use() {
     let mut s = Setup::new(100, 40, 15, 0, 20);
     assert!(s.g.make_room(Class::Query, 25 * MB));
@@ -486,6 +533,49 @@ fn a_pools_request_under_pressure_shrinks_caches_first_and_sets_pressed() {
     // The pressure goes: pressed clears at the next look.
     s.g.tick(node(1024, 300), Instant::now());
     assert!(!s.g.pressed());
+}
+
+#[test]
+fn a_large_commit_waits_for_its_copies_to_fit_and_asks_for_a_trim() {
+    let g = Governor::new(
+        256 * MB,
+        Config {
+            write_wait: Duration::from_millis(300),
+            ..cfg()
+        },
+    );
+    let trims = Arc::new(AtomicU64::new(0));
+    let t = Arc::clone(&trims);
+    g.on_pressure(move || {
+        t.fetch_add(1, Ordering::Relaxed);
+    });
+    // 1 GiB limit, 256 MB reserve: 200 MB of copies need 328 MB free.
+    assert_eq!(
+        g.wait_free_with(|| node(1024, 690), 200 * MB, || {}),
+        Ok(())
+    );
+    assert_eq!(trims.load(Ordering::Relaxed), 0, "room: no wait, no trim");
+    // 300 MB free: the copies wait; a trim gives back what the caches freed.
+    let rss = AtomicU64::new(724);
+    let betweens = AtomicU64::new(0);
+    let got = g.wait_free_with(
+        || node(1024, rss.load(Ordering::Relaxed)),
+        264 * MB,
+        || {
+            if betweens.fetch_add(1, Ordering::Relaxed) == 2 {
+                rss.store(600, Ordering::Relaxed);
+            }
+        },
+    );
+    assert_eq!(got, Ok(()));
+    assert_eq!(betweens.load(Ordering::Relaxed), 3);
+    assert_eq!(trims.load(Ordering::Relaxed), 1, "asked for a trim once");
+    // Never room: refused after the wait.
+    let got = g.wait_free_with(|| node(1024, 900), 200 * MB, || {});
+    assert!(
+        matches!(got, Err(d) if d >= Duration::from_millis(300)),
+        "{got:?}"
+    );
 }
 
 #[test]

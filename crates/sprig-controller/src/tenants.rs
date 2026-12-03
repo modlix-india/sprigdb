@@ -539,16 +539,16 @@ where
         let (weights, stability_min) = self.live.as_ref().map_or_else(
             || {
                 (
-                    sprig_balancer::settings::LeastBusyWeights::default(),
-                    sprig_balancer::settings::RECOVERY_STABILITY_MINUTES.default,
+                    crate::least_busy::LeastBusyWeights::default(),
+                    crate::settings::RECOVERY_STABILITY_MINUTES.default,
                 )
             },
             |l| {
                 (
-                    sprig_balancer::settings::LeastBusyWeights::parse(
-                        &l.get(&sprig_balancer::settings::LEAST_BUSY_WEIGHTS, &ctx),
+                    crate::least_busy::LeastBusyWeights::parse(
+                        &l.get(&crate::settings::LEAST_BUSY_WEIGHTS, &ctx),
                     ),
-                    l.get(&sprig_balancer::settings::RECOVERY_STABILITY_MINUTES, &ctx),
+                    l.get(&crate::settings::RECOVERY_STABILITY_MINUTES, &ctx),
                 )
             },
         );
@@ -850,12 +850,12 @@ where
                 },
             ),
         };
-        let loads: Vec<sprig_balancer::units::NodeLoad> = nodes
+        let loads: Vec<crate::unit_balance::placement::NodeLoad> = nodes
             .iter()
             .filter(|n| ready.contains(&n.id))
             .map(|n| {
                 let (units, homes) = counts.get(&n.id).copied().unwrap_or_default();
-                sprig_balancer::units::NodeLoad {
+                crate::unit_balance::placement::NodeLoad {
                     id: n.id,
                     failure_domain: n.failure_domain.clone(),
                     units,
@@ -871,7 +871,7 @@ where
             tracing::warn!(tenant = %b.tenant_id, nodes = nodes.len(),
                 "the cluster has fewer than three nodes: the tenant's unit gets fewer copies");
         }
-        let p = sprig_balancer::units::place(&loads, copies)?;
+        let p = crate::unit_balance::placement::place(&loads, copies)?;
         let desc = units::UnitDescriptor {
             tenant,
             unit: tenant,

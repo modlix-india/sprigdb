@@ -174,6 +174,12 @@ pub(crate) fn create_database(name: &str, text: &str) -> Answer {
 /// The definition's text with `AUTO_INCREMENT=next` as the server shows it
 /// (the next value the table gives, when it is above 1).
 pub(crate) fn with_counter(def: &Def, next: Option<u64>) -> String {
+    with_counter_for(def, next, false)
+}
+
+/// [`with_counter`] for the port: MySQL 8.4 shows a `RESTRICT` the DDL
+/// wrote (SE1380); MariaDB doesn't.
+pub(crate) fn with_counter_for(def: &Def, next: Option<u64>, mysql: bool) -> String {
     let mut d = def.clone();
     d.auto_increment = next;
     // MariaDB prints neither `RESTRICT` (the default) nor `SET DEFAULT`
@@ -181,7 +187,7 @@ pub(crate) fn with_counter(def: &Def, next: Option<u64>) -> String {
     for f in &mut d.fks {
         for a in [&mut f.on_delete, &mut f.on_update] {
             if a.as_deref()
-                .is_some_and(|x| x == "RESTRICT" || x == "SET DEFAULT")
+                .is_some_and(|x| (x == "RESTRICT" && !mysql) || x == "SET DEFAULT")
             {
                 *a = None;
             }

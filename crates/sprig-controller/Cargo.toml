@@ -33,8 +33,6 @@ sprig-ai.workspace = true
 # Approvals and recommendations.
 sprig-approvals.workspace = true
 sprig-auth.workspace = true
-# The balancer loop, decision log and explain calls.
-sprig-balancer.workspace = true
 sprig-catalog.workspace = true
 sprig-cluster.workspace = true
 sprig-common.workspace = true

@@ -85,7 +85,7 @@ pub mod hybrid {
 }
 pub use func::json::json_order;
 pub use func::jsontable::{JsonTable, JtColumn, JtOnMiss};
-pub use func::misc::{SessionInfo, take_set_insert_id};
+pub use func::misc::{SessionInfo, Sleeper, take_set_insert_id};
 pub use func::sequence::Sequences;
 pub use func::uservar::UserVars;
 pub use func::vecsearch::{VecHits, VecMetric, VecSpec, VectorIndexes};

@@ -6,7 +6,14 @@
 //! session's statement time limit) ends the wait early, and the value is
 //! then 1, else 0, as both servers answer. JDBC drivers' query timeouts
 //! (Connector/J's `KILL QUERY` from a second connection) and health checks
-//! use this form; `SLEEP` inside a larger query stays refused.
+//! use this form.
+//!
+//! `SLEEP` inside any other query (SE1371) is the expression engine's,
+//! which waits through [`EngineSleeper`]: in steps of at most 10 ms, each
+//! checking `KILL QUERY` and the statement's time limit, on the session's
+//! thread with the runtime worker's queue handed to another thread
+//! (`offload::block_in_place`), so no worker is held and the stall
+//! watchdog doesn't take the wait for a stuck poll.
 
 use std::time::Duration;
 
@@ -81,6 +88,53 @@ pub(super) fn sleep_query(text: &str) -> Option<(Duration, String)> {
         return None;
     }
     Some((Duration::from_secs_f64(secs.min(1e9)), name))
+}
+
+/// The wait behind the expression engine's `SLEEP(n)` (SE1371).
+pub(super) struct EngineSleeper {
+    /// The session: its pending `KILL QUERY`.
+    pub(super) handle: std::sync::Arc<crate::session::SessionHandle>,
+    /// When the statement's time limit passes, if it has one.
+    pub(super) deadline: Option<std::time::Instant>,
+}
+
+impl std::fmt::Debug for EngineSleeper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineSleeper")
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl sprig_exec::Sleeper for EngineSleeper {
+    fn sleep(&self, d: Duration) -> bool {
+        let wait = || {
+            let end = std::time::Instant::now() + d;
+            loop {
+                if self.handle.flags().kill_query_requested() {
+                    return true;
+                }
+                let now = std::time::Instant::now();
+                if self.deadline.is_some_and(|x| now >= x) {
+                    return true;
+                }
+                if now >= end {
+                    return false;
+                }
+                let mut step = (end - now).min(Duration::from_millis(10));
+                if let Some(x) = self.deadline {
+                    step = step.min(x.saturating_duration_since(now));
+                }
+                std::thread::sleep(step);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                crate::offload::block_in_place(wait)
+            }
+            _ => wait(),
+        }
+    }
 }
 
 impl PassSession {

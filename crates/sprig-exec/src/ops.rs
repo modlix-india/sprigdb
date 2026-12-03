@@ -664,6 +664,8 @@ pub enum AggKind {
 pub struct Aggregate {
     kind: AggKind,
     arg: Option<Compiled>,
+    /// `COUNT(DISTINCT a, b, ...)`: the arguments after the first.
+    more: Vec<Compiled>,
     distinct: bool,
     separator: Bytes,
     /// `GROUP_CONCAT ... ORDER BY`: the keys and whether each descends.
@@ -777,6 +779,7 @@ impl Aggregate {
         Ok(Self {
             kind,
             arg,
+            more: Vec::new(),
             distinct,
             order: Vec::new(),
             limit: None,
@@ -788,6 +791,15 @@ impl Aggregate {
             max_len: usize::try_from(session.group_concat_max_len).unwrap_or(usize::MAX),
             maria: session.persona.is_maria(),
         })
+    }
+
+    /// `COUNT(DISTINCT a, b, ...)`: the arguments after the first. A row
+    /// counts when none of its values is `NULL`, once per distinct
+    /// combination (both servers).
+    #[must_use]
+    pub fn more(mut self, more: Vec<Compiled>) -> Self {
+        self.more = more;
+        self
     }
 
     /// `GROUP_CONCAT`'s separator (a comma by default).
@@ -861,6 +873,25 @@ impl Aggregate {
         if self.distinct {
             let mut key = Vec::new();
             OrdKey::of_in(&v, arg.ty(), ctx.maria()).hash_bytes(&mut key);
+            // The other arguments of `COUNT(DISTINCT a, b, ...)`: each key
+            // after its length, so that no two combinations meet.
+            if !self.more.is_empty() {
+                let first = u32::try_from(key.len()).unwrap_or(u32::MAX);
+                let mut all = first.to_be_bytes().to_vec();
+                all.append(&mut key);
+                for m in &self.more {
+                    let w = m.eval(ctx, row)?;
+                    if w.is_null() {
+                        return Ok(());
+                    }
+                    let mut part = Vec::new();
+                    OrdKey::of_in(&w, m.ty(), ctx.maria()).hash_bytes(&mut part);
+                    let n = u32::try_from(part.len()).unwrap_or(u32::MAX);
+                    all.extend_from_slice(&n.to_be_bytes());
+                    all.append(&mut part);
+                }
+                key = all;
+            }
             if !st.seen.insert(key) {
                 return Ok(());
             }

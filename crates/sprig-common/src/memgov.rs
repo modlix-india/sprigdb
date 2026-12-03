@@ -410,7 +410,16 @@ struct State {
     moves: u64,
     /// The first look at a known node clamped the budget to its ceiling.
     clamped: bool,
+    /// The memory the governor doesn't size (the resident set less what
+    /// the members hold) at the last look while the pools held at most
+    /// [`QUIET_POOLS_STEPS`] steps: the ceiling's floor for that memory
+    /// while pools hold charges not yet resident.
+    other_quiet: Option<u64>,
 }
+
+/// Pools holding at most this many steps leave the memory outside the
+/// governor readable from the resident set (their charges ahead are small).
+const QUIET_POOLS_STEPS: u64 = 4;
 
 impl State {
     fn assigned(&self) -> u64 {
@@ -497,6 +506,7 @@ impl Governor {
                 last_tick: None,
                 moves: 0,
                 clamped: false,
+                other_quiet: None,
             }),
             pressed: std::sync::atomic::AtomicBool::new(false),
             on_pressure: Mutex::new(Vec::new()),
@@ -618,6 +628,72 @@ impl Governor {
 
     /// Whether `at` (ms since the epoch plus one; 0: never) is at least
     /// `every` ms old; if so it becomes now.
+    /// Waits until the node has `bytes` free beyond half the reserve: the
+    /// memory a large commit is about to take at once (its copies; a
+    /// 400,000-row commit at 2,560 MB came within 19 MB of the cap with a
+    /// quarter). The caches made room for its charge already, but what they
+    /// gave back stays with the allocator until a trim: meanwhile the
+    /// pressure hooks ask for one at most once a second, and `between`
+    /// runs every 20 ms (the engine lets applied commits go). Counted as a
+    /// write wait. `Err` gives how long it waited (`Config::write_wait`):
+    /// refuse the commit, retryably. Without a known limit, no wait.
+    ///
+    /// # Errors
+    /// The node never had the room within the wait.
+    pub fn wait_free(&self, bytes: u64, between: impl FnMut()) -> Result<(), Duration> {
+        self.wait_free_with(Node::probe, bytes, between)
+    }
+
+    /// [`Governor::wait_free`] with the node as `probe` says.
+    ///
+    /// # Errors
+    /// As for [`Governor::wait_free`].
+    pub fn wait_free_with(
+        &self,
+        probe: impl Fn() -> Node,
+        bytes: u64,
+        mut between: impl FnMut(),
+    ) -> Result<(), Duration> {
+        let room = |n: Node| match (n.limit, n.available()) {
+            (Some(limit), Some(avail)) => {
+                avail >= bytes.saturating_add(self.lock().cfg.reserve(limit) / 2)
+            }
+            _ => true,
+        };
+        if room(probe()) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let max = self.write_wait();
+        metrics::counter!("sprig_memory_write_waits_total").increment(1);
+        let got = loop {
+            if self.due(&self.hook_at, HOOK_EVERY_MS) {
+                for f in self
+                    .on_pressure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                {
+                    f();
+                }
+            }
+            between();
+            std::thread::sleep(WRITE_POLL.min(max));
+            if room(probe()) {
+                break Ok(());
+            }
+            if started.elapsed() >= max {
+                break Err(started.elapsed());
+            }
+        };
+        metrics::histogram!("sprig_memory_write_wait_seconds")
+            .record(started.elapsed().as_secs_f64());
+        if got.is_err() {
+            metrics::counter!("sprig_memory_writes_refused_total").increment(1);
+        }
+        got
+    }
+
     fn due(&self, at: &std::sync::atomic::AtomicU64, every: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let now = u64::try_from(self.epoch.elapsed().as_millis())
@@ -1022,7 +1098,25 @@ fn plan(st: &mut State, node: Node, may_cut: bool) -> Vec<Move> {
         // Charges are estimates, not yet resident, so they don't count as
         // governed here.
         let held: u64 = st.slots.values().map(|s| s.used).sum();
-        let other = node.rss.unwrap_or(0).saturating_sub(held);
+        let other_now = node.rss.unwrap_or(0).saturating_sub(held);
+        // A pool's use is mostly what it was charged ahead: a large
+        // transaction's write set is charged with its commit's copies
+        // before they exist, so while pools hold much, the resident set
+        // less `held` understates the memory outside the governor, and
+        // the ceiling grew with every charge (a 400,000-row UPDATE at
+        // 1280 MB grew the budget 548 -> 723 MB, then its commit got the
+        // node killed). That memory is taken from the last look while the
+        // pools held little.
+        let pools: u64 = st
+            .slots
+            .iter()
+            .filter(|(c, _)| c.is_pool())
+            .map(|(_, s)| s.used.max(s.charged))
+            .sum();
+        if pools <= QUIET_POOLS_STEPS * step {
+            st.other_quiet = Some(other_now);
+        }
+        let other = other_now.max(st.other_quiet.unwrap_or(0));
         let ceiling = limit.saturating_sub(reserve).saturating_sub(other);
         let max = (limit / 100 * st.cfg.max_pct).min(ceiling);
         // The budget never drops below what pools hold and floors keep.

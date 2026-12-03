@@ -34,6 +34,11 @@ pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
         sig.get(j)
             .is_some_and(|t| t.kind == TokenKind::Punct && t.bytes(sql) == [c])
     };
+    // `=` is an operator token, not punctuation (SE1368).
+    let is_eq = |j: usize| {
+        sig.get(j)
+            .is_some_and(|t| t.kind == TokenKind::Op && t.bytes(sql) == b"=")
+    };
     let is_ident = |j: usize| {
         sig.get(j)
             .is_some_and(|t| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent))
@@ -152,7 +157,7 @@ pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
     } else if let Some(s) = set {
         let mut k = s + 1;
         while k < as_at {
-            if is_ident(k) && is_punct(k + 1, b'=') && (k == s + 1 || is_punct(k - 1, b',')) {
+            if is_ident(k) && is_eq(k + 1) && (k == s + 1 || is_punct(k - 1, b',')) {
                 cols.push(ident(k));
             }
             k += 1;
@@ -197,8 +202,7 @@ pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
                 continue;
             }
             // A column alias on its own, not an assignment's target.
-            let assigned =
-                is_punct(k + 1, b'=') && (k == o + 4 || (is_punct(k - 1, b',') && top(k)));
+            let assigned = is_eq(k + 1) && (k == o + 4 || (is_punct(k - 1, b',') && top(k)));
             let qualified = is_punct(k + 1, b'.') || (k > 0 && is_punct(k - 1, b'.'));
             let alone = is_ident(k) && !assigned && !qualified && !is_punct(k + 1, b'(');
             if !alias_cols.is_empty()
@@ -377,5 +381,11 @@ mod tests {
         );
         // INSERT ... SELECT keeps its aliases.
         assert_eq!(r("INSERT INTO t SELECT a AS b FROM s"), None);
+        // Column aliases named as the table's columns (Hibernate's
+        // `as excluded(id,data)`) (SE1368).
+        assert_eq!(
+            r("insert into BasicEntity(id,data) values (1,'John') as excluded(id,data) on duplicate key update data=excluded.data").as_deref(),
+            Some("insert into BasicEntity(id,data) values (1,'John')  on duplicate key update data=VALUE(`data`)")
+        );
     }
 }

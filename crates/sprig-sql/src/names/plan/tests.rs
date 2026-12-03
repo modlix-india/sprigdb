@@ -356,3 +356,26 @@ fn sprig_statement_comment_is_found() {
     assert_eq!(super::sprig_comment(b""), None);
     assert_eq!(super::sprig_comment(b"/*sprig unterminated"), None);
 }
+
+/// SE1360: MariaDB's `SESSION_USER()` is the account, as `CURRENT_USER()`;
+/// MySQL's is `USER()` (both measured).
+#[test]
+fn session_user_per_persona() {
+    let text = |persona| match plan_on("SELECT SESSION_USER(), USER()", persona)
+        .unwrap()
+        .statements
+        .remove(0)
+        .action
+    {
+        Action::Forward { sql, .. } => String::from_utf8(sql).unwrap(),
+        a => panic!("{a:?}"),
+    };
+    assert_eq!(
+        text(Persona::MariaDb),
+        "SELECT 'alice@%', 'alice@203.0.113.7'"
+    );
+    assert_eq!(
+        text(Persona::MySql84),
+        "SELECT 'alice@203.0.113.7', 'alice@203.0.113.7'"
+    );
+}

@@ -68,7 +68,7 @@ pub fn known_modules() -> Vec<Module> {
         sprig_logic::catalog::LOGIC_MODULE,
         sprig_queues::catalog::MQ_MODULE,
         sprig_approvals::catalog::APPROVALS_MODULE,
-        sprig_balancer::decisions::DECISIONS_MODULE,
+        sprig_catalog::decisions::DECISIONS_MODULE,
         sprig_sinks::store::SINKS_MODULE,
     ]
 }

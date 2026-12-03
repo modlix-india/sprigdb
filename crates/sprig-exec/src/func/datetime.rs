@@ -93,23 +93,38 @@ pub(crate) fn current(name: &str, args: &[Node], env: Env<'_>) -> Result<Node> {
             } else {
                 ExprType::datetime(fsp)
             };
-            Node::new(ty, "now", move |ctx, _| {
-                let shift = if utc {
-                    0
-                } else {
-                    ctx.session.zone_offset_at(ctx.session.now_seconds)
-                };
-                let dt = temporal::datetime_from_unix(
-                    ctx.session.now_seconds + shift,
-                    ctx.session.now_micros,
-                );
-                Ok(temporal::tm_value(
-                    ctx,
-                    cut(Tm::from_datetime(dt), fsp),
-                    Kind::DateTime,
-                    fsp,
-                ))
-            })
+            // `SYSDATE()`: the time it is called, not the statement's
+            // start (SE1367).
+            let sysdate = name == "SYSDATE";
+            Node::new(
+                ty,
+                if sysdate { "sysdate" } else { "now" },
+                move |ctx, _| {
+                    let (secs, micros) = if sysdate {
+                        let d = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        (
+                            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                            d.subsec_micros(),
+                        )
+                    } else {
+                        (ctx.session.now_seconds, ctx.session.now_micros)
+                    };
+                    let shift = if utc {
+                        0
+                    } else {
+                        ctx.session.zone_offset_at(secs)
+                    };
+                    let dt = temporal::datetime_from_unix(secs + shift, micros);
+                    Ok(temporal::tm_value(
+                        ctx,
+                        cut(Tm::from_datetime(dt), fsp),
+                        Kind::DateTime,
+                        fsp,
+                    ))
+                },
+            )
         }
     })
 }

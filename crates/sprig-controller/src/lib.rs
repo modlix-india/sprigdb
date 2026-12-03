@@ -369,7 +369,7 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             .with_global(Arc::clone(&stores.global));
         let hub = sprig_approvals::Approvals::new(Arc::new(stores_), Arc::clone(&clock))
             .with_hook(Arc::new(approvals::DecisionHook::new(
-                Arc::new(sprig_balancer::decisions::CatalogDecisionLog::new(
+                Arc::new(sprig_catalog::decisions::CatalogDecisionLog::new(
                     Arc::clone(&auth_records),
                 )),
                 dc.clone(),

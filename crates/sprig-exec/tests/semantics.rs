@@ -909,3 +909,38 @@ fn a_long_union_chain_is_linear() {
         .join()
         .unwrap();
 }
+
+/// SE1373: MySQL's simple `CASE` meets a JSON operand in each `WHEN`'s own
+/// type: a string `WHEN` against the JSON's text, a number against its
+/// number (measured on MySQL 8.4.13; `=` compares as JSON instead).
+#[test]
+fn case_of_a_json_operand_compares_in_the_whens_type() {
+    let case = |doc: &str, whens: Vec<Expr>| Expr::Case {
+        operand: Some(b(js(doc))),
+        whens: whens
+            .into_iter()
+            .enumerate()
+            .map(|(k, w)| (w, s(&format!("w{k}"))))
+            .collect(),
+        otherwise: Some(b(s("else"))),
+    };
+    assert_eq!(mysql(&case("null", vec![s("null")])), "w0");
+    assert_eq!(mysql(&case(r#""null""#, vec![s("null")])), "else");
+    assert_eq!(mysql(&case(r#""null""#, vec![s(r#""null""#)])), "w0");
+    assert_eq!(mysql(&case("1.5", vec![s("1.5")])), "w0");
+    assert_eq!(mysql(&case("true", vec![s("null"), i(1)])), "w1");
+    assert_eq!(mysql(&case("false", vec![s("null"), i(1)])), "else");
+    assert_eq!(mysql(&case("false", vec![i(0)])), "w0");
+    assert_eq!(mysql(&case("true", vec![s("true")])), "w0");
+    assert_eq!(mysql(&case("3", vec![s("3")])), "w0");
+    // `=` still compares as JSON: JSON null isn't the string 'null'.
+    assert_eq!(mysql(&bin(BinOp::Eq, js("null"), s("null"))), "0");
+}
+
+/// SE1373: a `TRUE` literal against JSON is the JSON boolean on MySQL.
+#[test]
+fn json_against_a_boolean_literal() {
+    assert_eq!(mysql(&bin(BinOp::Eq, js("true"), Expr::Bool(true))), "1");
+    assert_eq!(mysql(&bin(BinOp::Eq, js("true"), i(1))), "0");
+    assert_eq!(mysql(&bin(BinOp::Eq, js("false"), Expr::Bool(false))), "1");
+}

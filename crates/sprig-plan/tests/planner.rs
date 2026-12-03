@@ -290,6 +290,15 @@ fn grouping_and_distinct() {
     // 'Ann' and 'ann' are one name under the column's collation.
     let (rows, _, _) = run("SELECT COUNT(DISTINCT name), COUNT(DISTINCT dept) FROM emp");
     assert_eq!(rows, ["5|3"]);
+    // Several values (SE1361): rows with a NULL among them don't count;
+    // each value compares in its own type and collation.
+    let (rows, _, _) = run(
+        "SELECT COUNT(DISTINCT dept, name), COUNT(DISTINCT dept, sal), COUNT(DISTINCT name, 1) FROM emp",
+    );
+    assert_eq!(rows, ["5|4|5"]);
+    let (rows, _, _) =
+        run("SELECT dept, COUNT(DISTINCT name, sal) FROM emp GROUP BY dept ORDER BY dept");
+    assert_eq!(rows, ["NULL|1", "10|2", "20|1", "30|1"]);
     let (rows, _, _) = run("SELECT DISTINCT dept FROM emp ORDER BY dept");
     assert_eq!(rows, ["NULL", "10", "20", "30"]);
     let (rows, _, _) = run("SELECT COUNT(*) FROM emp WHERE id > 100");

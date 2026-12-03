@@ -754,6 +754,28 @@ impl ReplicatedLog for RaftConsensus {
             .collect())
     }
 
+    fn entries_capped(
+        &self,
+        unit: UnitId,
+        from: u64,
+        to: u64,
+        max_bytes: u64,
+    ) -> Result<(Vec<LogEntry>, u64)> {
+        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        let raw = self.node.log_entries_capped(unit.0, from, to, max)?;
+        // The store's entries are consecutive: the read stopped after the
+        // last one it returned (all of the range when it returned none).
+        let stop = raw.last().map_or(to, |e| e.index + 1);
+        let got = raw
+            .into_iter()
+            .filter(|e| {
+                !e.data.is_empty() && e.get_entry_type() == raft::prelude::EntryType::EntryNormal
+            })
+            .map(|e| LogEntry::new(e.term, e.index, Vec::from(e.data)))
+            .collect();
+        Ok((got, stop))
+    }
+
     fn first_index(&self, unit: UnitId) -> Option<u64> {
         self.node.log_first_index(unit.0)
     }

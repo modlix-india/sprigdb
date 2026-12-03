@@ -367,6 +367,8 @@ pub(crate) struct StarCol {
 pub(crate) struct AggSpec {
     pub(crate) kind: AggKind,
     pub(crate) arg: Option<Expr>,
+    /// `COUNT(DISTINCT a, b, ...)`: the arguments after the first (SE1361).
+    pub(crate) more: Vec<Expr>,
     pub(crate) distinct: bool,
     pub(crate) separator: Option<Vec<u8>>,
     /// `GROUP_CONCAT(... ORDER BY ...)`: the keys and whether each descends.
@@ -2702,8 +2704,32 @@ impl Cx<'_> {
                 x.in_agg = false;
                 (kind, Some(r?))
             }
+            // `COUNT(DISTINCT a, b, ...)` (SE1361): the first argument, the
+            // others below.
+            [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)), ..]
+                if kind == AggKind::Count && distinct =>
+            {
+                x.in_agg = true;
+                let r = self.expr_in(e, x, false);
+                x.in_agg = false;
+                (kind, Some(r?))
+            }
             _ => return Err(unsupported(&format!("{name} with these arguments"))),
         };
+        let mut more = Vec::new();
+        if kind == AggKind::Count && distinct {
+            for a in args.iter().skip(1) {
+                let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) = a else {
+                    return Err(unsupported(&format!("{name} with these arguments")));
+                };
+                x.in_agg = true;
+                let r = self.expr_in(e, x, false);
+                x.in_agg = false;
+                let e = r?;
+                compile(&e, &self.session)?;
+                more.push(e);
+            }
+        }
         let compiled = match &arg {
             Some(a) => Some(compile(a, &self.session)?),
             None => None,
@@ -2712,6 +2738,7 @@ impl Cx<'_> {
         let spec = AggSpec {
             kind,
             arg,
+            more,
             distinct,
             separator,
             order,
@@ -2726,6 +2753,7 @@ impl Cx<'_> {
             .position(|a| {
                 a.kind == spec.kind
                     && a.arg == spec.arg
+                    && a.more == spec.more
                     && a.distinct == spec.distinct
                     && a.separator == spec.separator
                     && a.order == spec.order
@@ -2821,6 +2849,7 @@ impl Cx<'_> {
                     aggs: vec![AggSpec {
                         kind: AggKind::CountStar,
                         arg: None,
+                        more: Vec::new(),
                         distinct: false,
                         separator: None,
                         order: Vec::new(),

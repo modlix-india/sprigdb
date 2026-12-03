@@ -745,15 +745,29 @@ impl PassSession {
             Some(l) => self.wl_start_stmt_known(stmt, l, sv.current.as_deref(), sv.lex),
             None => None,
         };
+        // A long binary answer streams as a text one does (SE1372): each
+        // batch's values are made before any of them is sent, so a value
+        // that doesn't fit its column's announced type stops the answer
+        // between rows, with the error.
+        let mut bin = BinaryAnswer {
+            g: &g,
+            sv: &sv,
+            out: &mut *out,
+            shapes: Vec::new(),
+            defs: Vec::new(),
+            started: false,
+        };
         let r = self
-            .general_run(
+            .general_run_answering(
                 cat.tenant.0,
                 &g,
                 &vals,
                 &sv,
                 std::sync::Arc::clone(cx.session.handle()),
+                Some(&mut bin as &mut (dyn AnswerStream + Send)),
             )
             .await;
+        let streamed = bin.started;
         // Once per statement, after it: the engine may have ended the
         // transaction.
         let status = self.engine_status(&sv);
@@ -786,6 +800,7 @@ impl PassSession {
                     self.wl_finish(cx, pending, l, &ran);
                 }
                 if e.protocol().mysql_errno == 1412
+                    && !streamed
                     && !self.eng.retrying
                     && !self.eng.txn.is_open()
                     && let Some(t) = g.tables.first()
@@ -881,6 +896,52 @@ impl AnswerStream for TextAnswer<'_> {
                 );
                 let refs: Vec<Option<&[u8]>> = texts.iter().map(|t| t.as_deref()).collect();
                 out.row(RowValues::Text(&refs)).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A binary-protocol (prepared) answer sent as the plan finds its rows
+/// (SE1372), as [`TextAnswer`] sends a text one: the column definitions
+/// once planned, then the rows a batch at a time, from the plan's thread.
+/// A batch's values are all made before any is sent.
+struct BinaryAnswer<'a> {
+    g: &'a General,
+    sv: &'a SessVars,
+    out: &'a mut dyn ResultSink,
+    shapes: Vec<results::Shape>,
+    defs: Vec<sprig_proto_mysql::ColumnDef>,
+    /// The column definitions went: whatever follows is this answer's.
+    started: bool,
+}
+
+impl AnswerStream for BinaryAnswer<'_> {
+    fn begin(&mut self, columns: &[sprig_plan::Column]) -> Result<()> {
+        let Layout { shapes, defs } = results::layout(self.g, columns, self.sv.results);
+        self.shapes = shapes;
+        self.started = true;
+        let out = &mut *self.out;
+        let r =
+            tokio::runtime::Handle::current().block_on(out.begin_rows(&defs, RowFormat::Binary));
+        self.defs = defs;
+        r
+    }
+
+    fn rows(&mut self, rows: &[Vec<Datum>]) -> Result<()> {
+        let (g, sv) = (self.g, self.sv);
+        let mut all = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut vals = Vec::with_capacity(self.defs.len());
+            for ((v, shape), def) in r.iter().zip(&self.shapes).zip(&self.defs) {
+                vals.push(results::binary(g, shape, def, v, &sv.env, sv.results)?);
+            }
+            all.push(vals);
+        }
+        let out = &mut *self.out;
+        tokio::runtime::Handle::current().block_on(async move {
+            for vals in &all {
+                out.row(RowValues::Binary(vals)).await?;
             }
             Ok(())
         })

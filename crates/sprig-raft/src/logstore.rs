@@ -340,6 +340,34 @@ pub trait LogStore: Send + Sync {
             })
             .unwrap_or_default())
     }
+
+    /// [`LogStore::entries`], stopping once the entries read hold more
+    /// than `max_bytes` (at least one entry is read): a reader that sizes
+    /// its reads by bytes never holds a range of large entries at once.
+    /// The default reads the whole range and cuts it after.
+    ///
+    /// # Errors
+    /// The log could not be read.
+    fn entries_capped(
+        &self,
+        group: GroupId,
+        from: u64,
+        to: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<Entry>, RaftError> {
+        let mut out = self.entries(group, from, to)?;
+        let mut held = 0usize;
+        let keep = out
+            .iter()
+            .take_while(|e| {
+                let first = held == 0;
+                held = held.saturating_add(e.data.len());
+                first || held <= max_bytes
+            })
+            .count();
+        out.truncate(keep);
+        Ok(out)
+    }
 }
 
 #[derive(Default)]
@@ -929,6 +957,33 @@ impl EngineLogStore {
 }
 
 impl EngineLogStore {
+    /// The entries `from..to` of `group`, on a fresh thread (raft-engine's
+    /// per-thread read cache starts empty); with `max_bytes`, only as many
+    /// as hold about that much (at least one).
+    fn read_range(
+        &self,
+        group: GroupId,
+        from: u64,
+        to: u64,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<Entry>, RaftError> {
+        on_fresh_thread(|| {
+            let Some(first) = self.engine.first_index(group) else {
+                return Ok(Vec::new());
+            };
+            let last = self.engine.last_index(group).unwrap_or(0);
+            let (lo, hi) = (from.max(first), to.min(last + 1));
+            let mut out = Vec::new();
+            if lo < hi {
+                self.engine
+                    .fetch_entries_to::<EntryExt>(group, lo, hi, max_bytes, &mut out)
+                    .map_err(|e| engine_err("read", &e))?;
+            }
+            self.put_back(group, &mut out)?;
+            Ok(out)
+        })
+    }
+
     /// Writes raft-engine batches in order, the sync with the last one that
     /// writes anything (raft-engine skips an empty one, sync and all).
     fn write_lbs(&self, lbs: Vec<LogBatch>, sync: bool) -> Result<(), (usize, RaftError)> {
@@ -1075,21 +1130,19 @@ impl LogStore for EngineLogStore {
     }
 
     fn entries(&self, group: GroupId, from: u64, to: u64) -> Result<Vec<Entry>, RaftError> {
-        on_fresh_thread(|| {
-            let Some(first) = self.engine.first_index(group) else {
-                return Ok(Vec::new());
-            };
-            let last = self.engine.last_index(group).unwrap_or(0);
-            let (lo, hi) = (from.max(first), to.min(last + 1));
-            let mut out = Vec::new();
-            if lo < hi {
-                self.engine
-                    .fetch_entries_to::<EntryExt>(group, lo, hi, None, &mut out)
-                    .map_err(|e| engine_err("read", &e))?;
-            }
-            self.put_back(group, &mut out)?;
-            Ok(out)
-        })
+        self.read_range(group, from, to, None)
+    }
+
+    fn entries_capped(
+        &self,
+        group: GroupId,
+        from: u64,
+        to: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<Entry>, RaftError> {
+        // raft-engine stops by the entries' sizes in its index, before it
+        // reads (and decompresses) anything.
+        self.read_range(group, from, to, Some(max_bytes))
     }
 
     fn recover(&self) -> Result<Vec<RecoveredGroup>, RaftError> {

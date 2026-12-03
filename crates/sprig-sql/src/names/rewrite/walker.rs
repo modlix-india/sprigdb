@@ -997,7 +997,16 @@ impl Walker<'_, '_> {
                 self.i = j + 3;
             }
             Builtin::User if empty_args => {
-                self.substitute_account(j, j + 2, EditKind::User);
+                // MariaDB's `SESSION_USER()` is the account (`alice@%`), as
+                // `CURRENT_USER()` (measured on 11.8.10; SE1360).
+                let kind = if self.ctx.lex.persona != sprig_proto_mysql::packets::Persona::MySql84
+                    && self.bytes(j).eq_ignore_ascii_case(b"SESSION_USER")
+                {
+                    EditKind::CurrentUser
+                } else {
+                    EditKind::User
+                };
+                self.substitute_account(j, j + 2, kind);
                 self.i = j + 3;
             }
             Builtin::QueryAttribute

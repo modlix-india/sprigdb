@@ -157,9 +157,6 @@ impl WatchSpec {
 
 /// What a loop gets: the stores, the leadership it acts under, the clock,
 /// the step-down token and the settings.
-///
-/// The balancer's decision-log writer joins this once `sprig-balancer`
-/// exists.
 #[derive(Clone)]
 pub struct LoopCx {
     /// This DC's tier.

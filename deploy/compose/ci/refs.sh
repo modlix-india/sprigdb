@@ -24,19 +24,23 @@ MARIADB_IMAGE=${SPRIG_CI_MARIADB_IMAGE:-mariadb:11.8.9}
 PASS=sprig-dev-root
 PREFIX=${SPRIG_CI_REF_PREFIX:-ci-ref}
 
+# The references run without Linux native AIO: on a build VM shared by many
+# MySQL/MariaDB containers the kernel's AIO contexts (fs.aio-max-nr) run out
+# and mysqld can't start ("io_setup() failed with EAGAIN"); results don't
+# depend on it.
 up() {
     case $1 in
     mysql)
         docker run -d --name "$PREFIX-mysql" --memory 3g -p "127.0.0.1:${SPRIG_CI_REF_MYSQL_PORT:-23306}:3306" \
             -e MYSQL_ROOT_PASSWORD=$PASS -e MYSQL_ROOT_HOST=% "$MYSQL_IMAGE" \
             --max-allowed-packet=67108864 --local-infile=1 --log-bin-trust-function-creators=1 \
-            --max-connections=500 >/dev/null
+            --max-connections=500 --innodb-use-native-aio=0 >/dev/null
         ;;
     mariadb)
         docker run -d --name "$PREFIX-mariadb" --memory 3g -p "127.0.0.1:${SPRIG_CI_REF_MARIADB_PORT:-23307}:3306" \
             -e MARIADB_ROOT_PASSWORD=$PASS -e MARIADB_ROOT_HOST=% "$MARIADB_IMAGE" \
             --max-allowed-packet=67108864 --local-infile=1 --log-bin-trust-function-creators=1 \
-            --max-connections=500 >/dev/null
+            --max-connections=500 --innodb-use-native-aio=0 >/dev/null
         ;;
     *) echo "refs: unknown reference $1" >&2; exit 2 ;;
     esac

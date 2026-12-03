@@ -1312,7 +1312,7 @@ pub(crate) fn finish(name: String, raw: Raw, cx: &Ctx) -> Result<Def, Fail> {
         add_key(&mut def, k)?;
     }
     for f in fks {
-        add_fk(&mut def, f)?;
+        add_fk(&mut def, f, cx.mysql)?;
     }
     for (n, e) in rchecks {
         add_check(&mut def, n, e)?;
@@ -1569,7 +1569,8 @@ pub(crate) fn add_key(def: &mut Def, mut k: Key) -> Result<(), Fail> {
 }
 
 /// Adds a foreign key, naming it and giving it an index.
-pub(crate) fn add_fk(def: &mut Def, mut f: Fk) -> Result<(), Fail> {
+#[allow(clippy::too_many_lines)] // the checks, in the servers' order
+pub(crate) fn add_fk(def: &mut Def, mut f: Fk, mysql: bool) -> Result<(), Fail> {
     for c in &mut f.cols {
         let Some(ci) = def.col(c) else {
             return Err(err(
@@ -1609,7 +1610,12 @@ pub(crate) fn add_fk(def: &mut Def, mut f: Fk) -> Result<(), Fail> {
         return Err(err(
             1826,
             "HY000",
-            format!("Duplicate FOREIGN KEY constraint name '{}'", f.name),
+            // MySQL's wording; MariaDB's (SE1374).
+            if mysql {
+                format!("Duplicate foreign key constraint name '{}'", f.name)
+            } else {
+                format!("Duplicate FOREIGN KEY constraint name '{}'", f.name)
+            },
         ));
     }
     // An index whose first columns are the foreign key's.
@@ -2240,7 +2246,12 @@ pub(crate) fn render(def: &Def) -> String {
     for k in &def.keys {
         lines.push(format!("  {}", key_text(k)));
     }
-    for f in &def.fks {
+    // Foreign keys in the order of their names, as MariaDB 11.8 lists them
+    // (bytes; MySQL's case-blind order is sprig-sql's mysql_create_table)
+    // (SE1374).
+    let mut fks: Vec<_> = def.fks.iter().collect();
+    fks.sort_by(|a, b| a.name.cmp(&b.name));
+    for f in fks {
         let mut l = format!(
             "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}{} ({})",
             quote_name(&f.name),
@@ -2293,7 +2304,8 @@ pub(crate) fn render(def: &Def) -> String {
     if let Some(k) = def.key_block_size {
         _ = write!(s, " KEY_BLOCK_SIZE={k}");
     }
-    if let Some(c) = &def.comment {
+    // An empty comment isn't shown (both servers; SE1380).
+    if let Some(c) = def.comment.as_ref().filter(|c| !c.is_empty()) {
         _ = write!(s, " COMMENT={}", quote_str(c).replace("\\'", "''"));
     }
     if let Some(p) = &def.partition {

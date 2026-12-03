@@ -1207,6 +1207,33 @@ fn bit_bytes(s: &str) -> Option<Bytes> {
     Some(Bytes::from(out))
 }
 
+/// A decimal literal of more than 65 digits (both servers take one, and a
+/// client such as Connector/J writes a `BigDecimal` of a double in full):
+/// its fraction cut to what a decimal holds (at most 38 digits, 65 in
+/// all) (SE1365). Cutting, not rounding, keeps the column's own rounding
+/// right: half-up to a scale `s` reads only the digit after it, which
+/// stays while the cut keeps more than `s` digits. `None`: more than 65
+/// integer digits, more than any column holds.
+fn long_decimal(n: &str) -> Option<Decimal> {
+    let (negative, body) = match n.as_bytes().first()? {
+        b'-' => (true, &n[1..]),
+        b'+' => (false, &n[1..]),
+        _ => (false, n),
+    };
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let int = int.trim_start_matches('0');
+    if int.len() > Decimal::MAX_PRECISION {
+        return None;
+    }
+    let keep = Decimal::MAX_SCALE.min(Decimal::MAX_PRECISION - int.len());
+    let frac = frac.get(..keep).unwrap_or(frac);
+    let sign = if negative { "-" } else { "" };
+    Decimal::parse(&format!(
+        "{sign}{}.{frac}",
+        if int.is_empty() { "0" } else { int }
+    ))
+}
+
 fn literal(v: &SqlValue, backslash: bool) -> Result<Datum> {
     Ok(match v {
         SqlValue::Null => Datum::Null,
@@ -1225,7 +1252,7 @@ fn literal(v: &SqlValue, backslash: bool) -> Result<Datum> {
             } else {
                 // A number with a point, or more digits than BIGINT has,
                 // is an exact decimal.
-                match Decimal::parse(n) {
+                match Decimal::parse(n).or_else(|| long_decimal(n)) {
                     Some(d) => Datum::Decimal(d),
                     None => return Err(not_on_engine("a decimal literal of more than 65 digits")),
                 }
@@ -2258,6 +2285,23 @@ fn arith(op: Arith, x: &Datum, y: &Datum) -> Result<Datum> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE1365: a literal of more than 65 digits keeps its integer digits
+    /// and as many fraction digits as a decimal holds.
+    #[test]
+    fn long_decimal_literals_are_cut() {
+        let lit = |n: &str| literal(&SqlValue::Number(n.into(), false), true);
+        let long = format!("1.298{}1", "0".repeat(70));
+        let Ok(Datum::Decimal(d)) = lit(&long) else {
+            panic!("{long}")
+        };
+        assert_eq!(d.to_string(), format!("1.298{}", "0".repeat(35)));
+        let Ok(Datum::Decimal(d)) = lit(&format!("-{}.25", "9".repeat(64))) else {
+            panic!("64 digits")
+        };
+        assert_eq!(d.to_string(), format!("-{}.2", "9".repeat(64)));
+        assert!(lit(&format!("{}.5", "1".repeat(66))).is_err());
+    }
 
     fn s(v: &str) -> Datum {
         Datum::Str(Bytes::copy_from_slice(v.as_bytes()))

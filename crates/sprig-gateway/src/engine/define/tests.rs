@@ -54,6 +54,19 @@ fn expressions_print_with_the_servers_rewrites() {
     assert!(s.contains("CHECK (`a`  not like 'x')"), "{s}");
 }
 
+/// SE1370: `EXTRACT(unit FROM x)` in a default (Django's `db_default`),
+/// printed as MariaDB 11.8 prints it.
+#[test]
+fn extract_in_a_default() {
+    let s = shown(
+        "CREATE TABLE t1 (id int primary key, `year` integer DEFAULT (EXTRACT(YEAR FROM CURRENT_TIMESTAMP(6))) NOT NULL)",
+    );
+    assert!(
+        s.contains("`year` int(11) NOT NULL DEFAULT extract(year from current_timestamp(6))"),
+        "{s}"
+    );
+}
+
 #[test]
 fn definition_errors_are_the_servers() {
     assert_eq!(

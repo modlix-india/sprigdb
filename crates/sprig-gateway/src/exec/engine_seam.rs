@@ -461,6 +461,75 @@ fn bare_values(text: &str) -> Option<SprigError> {
     ))
 }
 
+/// `LIMIT` and `OFFSET` take a number or a `?` only (a stored program's
+/// variable too): an expression there (`LIMIT 1+1`, `LIMIT (2)`) is both
+/// servers' 1064 near the token that doesn't fit (SE1376).
+fn limit_syntax(text: &str, mysql: bool) -> Option<SprigError> {
+    use sprig_sql::lex::{LexOptions, TokenKind, lex};
+    let b = text.as_bytes();
+    let opts = if mysql {
+        LexOptions::mysql84()
+    } else {
+        LexOptions::mariadb()
+    };
+    let toks: Vec<_> = lex(b, &opts)
+        .ok()?
+        .into_iter()
+        .filter(|t| !t.kind.is_trivia())
+        .collect();
+    let value = |i: usize| {
+        toks.get(i).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Number | TokenKind::Param | TokenKind::Word
+            ) && !(t.kind == TokenKind::Number && t.bytes(b).contains(&b'.'))
+        })
+    };
+    let word = |i: usize, w: &[u8]| {
+        toks.get(i)
+            .is_some_and(|t| t.kind == TokenKind::Word && t.bytes(b).eq_ignore_ascii_case(w))
+    };
+    let mut bad = None;
+    for i in 0..toks.len() {
+        if !(word(i, b"LIMIT") || word(i, b"OFFSET")) {
+            continue;
+        }
+        let mut j = i + 1;
+        if !value(j) {
+            bad = toks.get(j).map(|t| t.start as usize);
+            break;
+        }
+        j += 1;
+        if word(i, b"LIMIT") && toks.get(j).is_some_and(|t| t.bytes(b) == b",") {
+            if !value(j + 1) {
+                bad = toks.get(j + 1).map(|t| t.start as usize);
+                break;
+            }
+            j += 2;
+        }
+        if let Some(t) = toks.get(j)
+            && (t.kind == TokenKind::Op || t.bytes(b) == b"(")
+            && t.bytes(b) != b";"
+        {
+            bad = Some(t.start as usize);
+            break;
+        }
+    }
+    let at = bad?;
+    let rest = text.get(at..)?.trim_end().trim_end_matches(';').trim_end();
+    let shown: String = rest.chars().take(80).collect();
+    let line = text.get(..at)?.matches('\n').count() + 1;
+    Some(SprigError::standard(
+        1064,
+        *b"42000",
+        format!(
+            "You have an error in your SQL syntax; check the manual that corresponds to your \
+             {} server version for the right syntax to use near '{shown}' at line {line}",
+            if mysql { "MySQL" } else { "MariaDB" }
+        ),
+    ))
+}
+
 /// Statements that read or write rows: one of these that names an engine
 /// table without being a plan the engine runs is refused. Data definition
 /// isn't among them: it goes to the catalog and the database's MariaDB
@@ -509,6 +578,21 @@ fn row_statement(text: &[u8]) -> bool {
 
 /// Whether `stmt` names a table outside the system schemas (which hold
 /// no transactional rows).
+/// Whether a statement names any table, view or relation at all (`DUAL`
+/// isn't one).
+fn reads_any_relation(stmt: &Statement) -> bool {
+    use std::ops::ControlFlow;
+    sqlparser::ast::visit_relations(stmt, |n: &sqlparser::ast::ObjectName| {
+        let dual = n.0.len() == 1 && n.to_string().eq_ignore_ascii_case("dual");
+        if dual {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })
+    .is_break()
+}
+
 fn names_user_table(stmt: &Statement) -> bool {
     use std::ops::ControlFlow;
     sqlparser::ast::visit_relations(stmt, |name: &sqlparser::ast::ObjectName| {
@@ -853,6 +937,11 @@ impl PassSession {
             .user_vars
             .clone()
             .map(|h| h as Arc<dyn sprig_exec::UserVars>);
+        // `SLEEP(n)` inside a query: interruptible, off the workers (SE1371).
+        info.sleeper = Some(Arc::new(sleep::EngineSleeper {
+            handle: Arc::clone(cx.session.handle()),
+            deadline: v.time_limit.map(|d| std::time::Instant::now() + d),
+        }) as Arc<dyn sprig_exec::Sleeper>);
         // MariaDB's sequences, read through the session's catalog.
         info.sequences = None;
         if self.persona != sprig_proto_mysql::Persona::MySql84
@@ -1097,8 +1186,16 @@ impl PassSession {
         let t = std::str::from_utf8(text).ok()?;
         let t = locking::split(t).map_or(t, |(rest, _)| rest);
         let stmts = Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t).ok()?;
+        // `SHOW [FULL] TABLES FROM db` names a database, not a table
+        // (SE1383: 1046 without a current database; both servers list).
         stmts
             .iter()
+            .filter(|s| {
+                !matches!(
+                    s,
+                    Statement::ShowTables { .. } | Statement::ShowViews { .. }
+                )
+            })
             .any(crate::engine::general::names_unqualified_table)
             .then(|| SprigError::standard(1046, *b"3D000", "No database selected"))
     }
@@ -1204,6 +1301,20 @@ impl PassSession {
         if self.persona == sprig_proto_mysql::Persona::MySql84
             && matches!(stmt, Statement::Query(_))
             && let Some(e) = whole.and_then(bare_values)
+        {
+            return Err(e);
+        }
+        // An expression as `LIMIT` or `OFFSET` (SE1376).
+        if matches!(
+            stmt,
+            Statement::Query(_) | Statement::Update(_) | Statement::Delete(_)
+        ) && let Some(e) = self
+            .eng
+            .entry
+            .as_deref()
+            .and_then(|t| std::str::from_utf8(t).ok())
+            .or(whole)
+            .and_then(|t| limit_syntax(t, self.persona == sprig_proto_mysql::Persona::MySql84))
         {
             return Err(e);
         }
@@ -1328,8 +1439,12 @@ impl PassSession {
         }
         // The MySQL port: a set operation or `VALUES` without tables is
         // planned here (MariaDB, which would run it, types it its way).
+        // A locking clause on a query that reads no table locks nothing:
+        // both servers answer the rows (SE1381; SQLAlchemy's `SELECT 1 FOR
+        // UPDATE`).
+        let lock_free = locking.is_none() || !reads_any_relation(&stmt);
         if self.persona == sprig_proto_mysql::Persona::MySql84
-            && locking.is_none()
+            && lock_free
             && let Ok(Some(g)) = crate::engine::general::bind_tableless(&cx, &stmt, plain)
         {
             return Ok(Bound::General(Box::new(g)));
@@ -1338,7 +1453,7 @@ impl PassSession {
         // planned here too (MariaDB has nothing of the tenant's).
         // (A variable read the gateway couldn't answer stays out: the
         // planner would take it for a column.)
-        if locking.is_none()
+        if lock_free
             && !sessvars::reads_sys_vars(text, self.reading_lex())
             && sessvars::all_engine(cat)
             && let Ok(Some(g)) = crate::engine::general::bind_no_tables(&cx, &stmt, plain)
@@ -3918,6 +4033,38 @@ fn long_xid_error(sql: &[u8], opts: sprig_sql::lex::LexOptions, mysql: bool) -> 
             "You have an error in your SQL syntax; check the manual that corresponds to your {server} server version for the right syntax to use near '{near}' at line {line}"
         ),
     ))
+}
+
+#[cfg(test)]
+mod limit_syntax_tests {
+    use super::limit_syntax;
+
+    #[test]
+    fn expressions_in_limit_are_a_syntax_error() {
+        let e = limit_syntax("select 1 limit 1+1", true).expect("refused");
+        assert!(e.message.contains("near '+1' at line 1"), "{}", e.message);
+        let e = limit_syntax("SELECT a FROM t LIMIT (2)", false).expect("refused");
+        assert!(
+            e.message.contains("MariaDB server version"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("near '(2)'"), "{}", e.message);
+        let e = limit_syntax("select 1 limit 2, 1+0", true).expect("refused");
+        assert!(e.message.contains("near '+0'"), "{}", e.message);
+        assert!(limit_syntax("select 1 limit 2 offset 1+0", true).is_some());
+        for ok in [
+            "select 1 limit 3",
+            "select 1 limit ?, ?",
+            "select 1 limit 3 offset 0;",
+            "select a from t order by a limit 10 for update",
+            "select (select 1 limit 1) x from t limit 2",
+            "delete from t where a = 1 limit 5",
+            "select group_concat(a limit 2) from t",
+        ] {
+            assert!(limit_syntax(ok, true).is_none(), "{ok}");
+        }
+    }
 }
 
 #[cfg(test)]

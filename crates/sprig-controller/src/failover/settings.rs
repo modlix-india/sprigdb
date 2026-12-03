@@ -1,6 +1,7 @@
 //! The DC lease's `failover.*` keys, and a typed snapshot.
 //!
-//! `recovery.stability_minutes` is the balancer's, declared once there.
+//! `recovery.stability_minutes` is least-busy placement's, declared in
+//! [`crate::settings`].
 //! (`recovery.max_rebuilds_per_cluster`, the scheduler's rebuild slots,
 //! went in P3 slice 5d; the tenant DC failover's keys (`failover.rpo_seconds`,
 //! `standby_dcs`, `min_sites`, the observers', `recovery.*` traffic steps,

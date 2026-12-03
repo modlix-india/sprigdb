@@ -1930,6 +1930,7 @@ impl<'a> Cx<'a> {
                 .chain(block.items.iter().map(|i| &i.expr))
                 .chain(block.group_by.iter())
                 .chain(block.aggs.iter().filter_map(|a| a.arg.as_ref()))
+                .chain(block.aggs.iter().flat_map(|a| a.more.iter()))
                 .chain(
                     block
                         .aggs
@@ -2003,6 +2004,7 @@ impl<'a> Cx<'a> {
             .chain(block.items.iter().map(|i| &i.expr))
             .chain(block.group_by.iter())
             .chain(block.aggs.iter().filter_map(|a| a.arg.as_ref()))
+            .chain(block.aggs.iter().flat_map(|a| a.more.iter()))
             .chain(
                 block
                     .aggs
@@ -2970,6 +2972,7 @@ impl<'a> Cx<'a> {
                 aggs.push(AggSpec {
                     kind: AggKind::Min,
                     arg: Some(e.clone()),
+                    more: Vec::new(),
                     distinct: false,
                     separator: None,
                     order: Vec::new(),
@@ -3011,6 +3014,13 @@ impl<'a> Cx<'a> {
                     None => None,
                 };
                 let mut agg = Aggregate::new(a.kind, arg, a.distinct, &self.session)?;
+                if !a.more.is_empty() {
+                    let mut more = Vec::with_capacity(a.more.len());
+                    for e in &a.more {
+                        more.push(self.compile_at(e, &*layout_map)?);
+                    }
+                    agg = agg.more(more);
+                }
                 if let Some(sep) = &a.separator {
                     agg = agg.separator(sep);
                 }
@@ -3282,7 +3292,7 @@ impl<'a> Cx<'a> {
         // in the scope it was defined in.
         if let Some(r) = d.take_deferred() {
             let saved = std::mem::replace(&mut self.ctes, r.ctes);
-            let rel = self.derived_rel(&r.def.cte.query, &r.columns, r.alias, false, r.inner);
+            let rel = self.derived_rel(&r.def.cte.query, &r.columns, r.alias, false, r.inner, None);
             self.ctes = saved;
             match rel?.kind {
                 RelKind::Derived(fresh) => d.adopt(&fresh),
@@ -3649,6 +3659,11 @@ impl<'a> Cx<'a> {
             if !a.order.is_empty() || a.limit.is_some() {
                 return Err(unsupported(
                     "GROUP_CONCAT with ORDER BY or LIMIT in a subquery that reads its outer query",
+                ));
+            }
+            if !a.more.is_empty() {
+                return Err(unsupported(
+                    "COUNT(DISTINCT) of several values in a subquery that reads its outer query",
                 ));
             }
             aggs.push(ApplyAgg {

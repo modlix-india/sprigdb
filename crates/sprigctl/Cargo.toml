@@ -22,8 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 # sprigctl sink.
 sprig-sinks = { path = "../sprig-sinks" }
-# `explain placement|decision` render the balancer's types.
-sprig-balancer.workspace = true
 sprig-cluster.workspace = true
 sprig-common.workspace = true
 # `sprigctl logic`.

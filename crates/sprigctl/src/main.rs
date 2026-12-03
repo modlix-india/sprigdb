@@ -21,7 +21,7 @@
 //!   [`shard`];
 //! - `sprigctl index list|events`: automatic indexes and the loop's
 //!   decisions, see [`index`];
-//!   `sprigctl explain decision|placement`: see [`placement`].
+//!   `sprigctl explain decision`: see [`explain`].
 //!
 //! - `sprigctl logic compile|deploy|list|show`: see [`logic`].
 //! - `sprigctl check no-restart`: settings, listener
@@ -64,8 +64,8 @@ mod search;
 mod logic;
 mod shard;
 // Named operators, login and tokens.
+mod explain;
 mod operator;
-mod placement;
 mod recommendations;
 mod render;
 mod residency;
@@ -195,7 +195,6 @@ fn tenant_group() -> Command {
                         .help("Also its copies of its ancestors' rows"),
                 ),
         );
-    g = placement::add_pin_cmds(g);
     g = suspend::add_cmds(g);
     // Backups and point-in-time restore (crate::backup).
     g = backup::add_cmds(g);
@@ -473,7 +472,7 @@ fn cli() -> Command {
         .subcommand(settings::group())
         .subcommand(recommendations::group())
         .subcommand(index::group())
-        .subcommand(placement::explain_group())
+        .subcommand(explain::explain_group())
         .subcommand(shard::shard_group())
         .subcommand(gateway::group())
         .subcommand(unit::group())
@@ -583,7 +582,7 @@ fn main() -> ExitCode {
             "index" => index::run(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
-            "explain" => placement::explain(&client, sub, output(&matches))
+            "explain" => explain::explain(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
             "check" => check::no_restart(&client, sub, output(&matches))
@@ -1002,10 +1001,6 @@ async fn run_tenant(
     };
     let name = || sub.get_one::<String>("name").cloned().unwrap_or_default();
     match cmd {
-        "pin" | "unpin" => {
-            placement::run_pin(c, cmd, sub, out).await?;
-            Ok(ExitCode::SUCCESS)
-        }
         "suspend" | "resume" => {
             suspend::run(c, cmd, sub, m.get_flag("dry-run"), out).await?;
             Ok(ExitCode::SUCCESS)

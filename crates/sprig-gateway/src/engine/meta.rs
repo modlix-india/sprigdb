@@ -371,13 +371,17 @@ pub(crate) fn column_def(
             if results.mysql {
                 (63, u32::MAX, column_type::JSON, 0)
             } else {
-                ext_type = Some(Bytes::from_static(b"json"));
+                // MariaDB's extended metadata block: `format=json`
+                // (SE1378; the bare name was read as a broken block).
+                ext_type = ColumnDef::ext_metadata(None, Some(b"json"));
                 (string().id, u32::MAX, column_type::BLOB, 0)
             }
         }
         // MariaDB's UUID, INET4 and INET6: their text, as a fixed string.
         ColType::Fbt(f) => {
-            ext_type = Some(Bytes::from_static(f.name().as_bytes()));
+            // `type=uuid` (`inet4`, `inet6`) as MariaDB's extended metadata
+            // block (SE1378).
+            ext_type = ColumnDef::ext_metadata(Some(f.name().as_bytes()), None);
             let (cs, len) = chars(u64::from(f.text_len()));
             (cs, len, column_type::STRING, 0)
         }

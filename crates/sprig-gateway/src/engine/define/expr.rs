@@ -425,6 +425,22 @@ impl Reader<'_> {
             if u == "TRIM" && (self.word("LEADING") || self.word("TRAILING") || self.word("BOTH")) {
                 return self.raw_until_close("trim(");
             }
+            // `EXTRACT(unit FROM x)` (Django's `db_default=ExtractYear(Now())`)
+            // (SE1370).
+            if u == "EXTRACT"
+                && let Some(T::Word(unit)) = self.peek().map(|t| t.t.clone())
+            {
+                self.i += 1;
+                if !self.eat_word("FROM") {
+                    return Err(Bad::Syntax(self.i));
+                }
+                let x = self.expr()?;
+                self.expect_op(")")?;
+                return Ok(E::Func(
+                    "extract".to_owned(),
+                    vec![E::Raw(unit.to_ascii_lowercase()), x],
+                ));
+            }
             let mut args = Vec::new();
             if !self.op(")") {
                 if self.word("SELECT") {
@@ -943,6 +959,13 @@ fn put(e: &E, s: &mut String) {
                 s.push(' ');
             }
             s.push_str("end");
+        }
+        E::Func(n, args) if n == "extract" && matches!(args.as_slice(), [E::Raw(_), _]) => {
+            s.push_str("extract(");
+            put(&args[0], s);
+            s.push_str(" from ");
+            put(&args[1], s);
+            s.push(')');
         }
         E::Func(n, args) => {
             s.push_str(n);

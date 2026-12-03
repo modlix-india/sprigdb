@@ -465,8 +465,6 @@ Commands:
   export        Export a tenant: schemas, rows, users and grants, settings
   import        Load a tenant export into a tenant and verify checksums and grants
   settings      The tenant's own setting rows (tenant, database and object scope)
-  pin           Pin a tenant to its cluster and DC: the balancer won't move it; drains and residency changes report it as blocked
-  unpin         Let the balancer manage a pinned tenant again
   suspend       Suspend a tenant and its subtree: logins fail with 39303, open sessions close (auth.close_sessions_on_revoke), triggers, sinks and schedules wait
   resume        Resume a suspended tenant: logins and background work start again
   backup        Take a backup of the tenant's engine data now (on the gateway at --endpoint)
@@ -707,54 +705,6 @@ Arguments:
 
 Options:
       --all                        Also its copies of its ancestors' rows
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl tenant pin`
-
-```text
-Pin a tenant to its cluster and DC: the balancer won't move it; drains and residency changes report it as blocked
-
-Usage: sprigctl tenant pin [OPTIONS] <name>
-
-Arguments:
-  <name>  The tenant
-
-Options:
-      --cluster <cluster>          The cluster; the tenant's current cluster when absent
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --reason <reason>            Why, for the decision log
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl tenant unpin`
-
-```text
-Let the balancer manage a pinned tenant again
-
-Usage: sprigctl tenant unpin [OPTIONS] <name>
-
-Arguments:
-  <name>  The tenant
-
-Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]

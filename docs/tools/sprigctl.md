@@ -200,14 +200,7 @@ sprigctl tenant import /backups/acme --into acme --verify-only --gateway gw.fra1
 
 See [Backups and moves](../operate/backups-and-moves.md).
 
-Placement:
-
-```sh
-sprigctl tenant pin acme --reason "contract requires fra1"   # the balancer leaves it alone
-sprigctl tenant unpin acme
-```
-
-(`tenant move`, `tenant traffic`, `tenant failover` and `tenant standby` went with the DC moves and the tenant DC failover.) See [Data centres](../operate/data-centres.md) and [Failover](../operate/failover.md).
+(`tenant pin` and `tenant unpin`, which pinned a tenant to its MariaDB cluster, went with the cluster balancer; `tenant move`, `tenant traffic`, `tenant failover` and `tenant standby` went with the DC moves and the tenant DC failover.) See [Data centres](../operate/data-centres.md) and [Failover](../operate/failover.md).
 
 Residency:
 

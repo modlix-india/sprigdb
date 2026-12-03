@@ -44,6 +44,27 @@ pub trait ReplicatedLog: Consensus {
     /// The log could not be read.
     fn entries(&self, unit: UnitId, from: u64, to: u64) -> Result<Vec<LogEntry>>;
 
+    /// [`ReplicatedLog::entries`] read only until the entries read hold
+    /// more than `max_bytes` (at least one entry), and the index the read
+    /// stopped at: the entries returned cover `from..stop` (indexes
+    /// without a payload in that stretch are left out, as `entries` does).
+    /// A reader that sizes its reads by bytes this way never holds a long
+    /// run of large entries at once, whatever it guessed from earlier
+    /// reads. The default reads the whole range (`stop` is `to`).
+    ///
+    /// # Errors
+    /// The log could not be read.
+    fn entries_capped(
+        &self,
+        unit: UnitId,
+        from: u64,
+        to: u64,
+        max_bytes: u64,
+    ) -> Result<(Vec<LogEntry>, u64)> {
+        let _ = max_bytes;
+        Ok((self.entries(unit, from, to)?, to))
+    }
+
     /// The lowest index of `unit` the log still holds.
     fn first_index(&self, unit: UnitId) -> Option<u64>;
 
@@ -254,6 +275,24 @@ impl Router {
             Route::Local(l) => l.entries(unit, from, to),
             Route::Repl(r) => r.entries(unit, from, to),
             Route::NotYet => Ok(Vec::new()),
+        }
+    }
+
+    /// [`Router::entries`] capped by bytes for a replicated unit
+    /// ([`ReplicatedLog::entries_capped`]); a local unit's log is read
+    /// whole, as before. Returns the entries and the index the read
+    /// stopped at.
+    pub(crate) fn entries_capped(
+        &self,
+        unit: UnitId,
+        from: u64,
+        to: u64,
+        max_bytes: u64,
+    ) -> Result<(Vec<LogEntry>, u64)> {
+        match self.route(unit) {
+            Route::Local(l) => Ok((l.entries(unit, from, to)?, to)),
+            Route::Repl(r) => r.entries_capped(unit, from, to, max_bytes),
+            Route::NotYet => Ok((Vec::new(), to)),
         }
     }
 

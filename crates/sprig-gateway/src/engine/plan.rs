@@ -1463,6 +1463,120 @@ pub(crate) fn bind_insert_rows(
     bind_insert(cx, ins, Some((rows, width)))
 }
 
+/// `INSERT INTO t (c1, ...) SELECT ... FROM <one table or derived table>
+/// a ON DUPLICATE KEY UPDATE ... a.x ...`: both servers read `a.x` as the
+/// value the row being inserted got from the query's column `x`. Each
+/// such reference becomes that new-row column (as a row alias's do); the
+/// query's select list must name `x` as a plain column (or `*` over a
+/// derived table whose columns are named). `None` when nothing is
+/// rewritten (SE1368).
+fn query_column_sets(
+    ins: &sqlparser::ast::Insert,
+    def: &TableDef,
+    cols: &[usize],
+    sets: &[sqlparser::ast::Assignment],
+) -> Option<Vec<sqlparser::ast::Assignment>> {
+    use sqlparser::ast::visit_expressions_mut;
+    use std::ops::ControlFlow;
+    let q = ins.source.as_ref()?;
+    let SetExpr::Select(s) = &*q.body else {
+        return None;
+    };
+    let [twj] = s.from.as_slice() else {
+        return None;
+    };
+    if !twj.joins.is_empty() {
+        return None;
+    }
+    let last = |e: &Expr| -> Option<String> {
+        match e {
+            Expr::Identifier(i) => Some(i.value.to_lowercase()),
+            Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.to_lowercase()),
+            _ => None,
+        }
+    };
+    let (alias, inner): (String, Option<Vec<String>>) = match &twj.relation {
+        TableFactor::Derived {
+            subquery,
+            alias: Some(a),
+            ..
+        } => {
+            let names = if a.columns.is_empty() {
+                let SetExpr::Select(d) = &*subquery.body else {
+                    return None;
+                };
+                d.projection
+                    .iter()
+                    .map(|it| match it {
+                        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_lowercase()),
+                        SelectItem::UnnamedExpr(e) => last(e),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            } else {
+                a.columns
+                    .iter()
+                    .map(|c| c.name.value.to_lowercase())
+                    .collect()
+            };
+            (a.name.value.to_lowercase(), Some(names))
+        }
+        TableFactor::Table { name, alias, .. } => {
+            let n = match alias {
+                Some(a) => a.name.value.to_lowercase(),
+                None => ident_parts(name)?.last()?.value.to_lowercase(),
+            };
+            (n, None)
+        }
+        _ => return None,
+    };
+    let mut outs: Vec<Option<String>> = Vec::new();
+    for it in &s.projection {
+        match it {
+            SelectItem::Wildcard(_) => outs.extend(inner.clone()?.into_iter().map(Some)),
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                let own = match e {
+                    Expr::Identifier(_) => true,
+                    Expr::CompoundIdentifier(p) => {
+                        p.len() == 2 && p[0].value.eq_ignore_ascii_case(&alias)
+                    }
+                    _ => false,
+                };
+                outs.push(if own { last(e) } else { None });
+            }
+            _ => return None,
+        }
+    }
+    if outs.len() != cols.len() {
+        return None;
+    }
+    let mut out = sets.to_vec();
+    let mut changed = false;
+    let mut unknown = false;
+    for a in &mut out {
+        let _ = visit_expressions_mut(&mut a.value, |x| {
+            if let Expr::CompoundIdentifier(p) = x
+                && p.len() == 2
+                && p[0].value.eq_ignore_ascii_case(&alias)
+            {
+                let c = p[1].value.to_lowercase();
+                match outs.iter().position(|o| o.as_deref() == Some(c.as_str())) {
+                    Some(i) => {
+                        *x = Expr::Identifier(Ident::new(format!(
+                            "\u{1}{}",
+                            def.columns[cols[i]].name
+                        )));
+                        changed = true;
+                    }
+                    None => unknown = true,
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    (changed && !unknown).then_some(out)
+}
+
 /// `INSERT ... SELECT`: marks the byte strings of the query's columns
 /// with how a number column stores them (`how`, by position, SE1312): a
 /// byte string column, `_binary '..'`, MariaDB's `X'..'`, a union's or a
@@ -1640,9 +1754,15 @@ fn bind_insert(
     let aliased = row_alias_sets(&def, ins, &cols, &|ci| {
         Expr::Identifier(Ident::new(format!("\u{1}{}", def.columns[ci].name)))
     })?;
-    let dup_sets = match &aliased {
-        Some(sets) => Some(sets),
-        None => dup_sets,
+    // `INSERT ... SELECT ... FROM (...) a ON DUPLICATE KEY UPDATE c =
+    // a.x`: the query's columns are the new row's (SE1368).
+    let from_query = match (&aliased, dup_sets, supplied) {
+        (None, Some(sets), Some(_)) => query_column_sets(ins, &def, &cols, sets),
+        _ => None,
+    };
+    let dup_sets = match (&aliased, &from_query) {
+        (Some(sets), _) | (None, Some(sets)) => Some(sets),
+        (None, None) => dup_sets,
     };
     let on_dup = match dup_sets {
         Some(sets) => {

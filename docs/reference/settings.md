@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-659 settings in 61 groups.
+616 settings in 59 groups.
 
 ## `advisor`
 
@@ -265,36 +265,10 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `balancer.benefit_cost_ratio` | float | `2` | dc, global (operator only) | 1 to 100 | live | A move's benefit must be at least this many times its cost |
-| `balancer.benefit_evening_weight` | float | `0.5` | dc, global (operator only) | 0 to 100 | live | How much evening the source and target counts in a move's benefit |
-| `balancer.benefit_urgency_weight` | float | `4` | dc, global (operator only) | 0 to 100 | live | How much a source's need for relief multiplies what a move sheds |
-| `balancer.cluster_cooldown_minutes` | int | `30` | cluster, dc, global (operator only) | 0 to 10080 | live | Between moves off one cluster |
-| `balancer.cost_copy_weight` | float | `0.25` | dc, global (operator only) | 0 to 100 | live | Cost of copying a move's bytes, per share of the target's storage |
-| `balancer.cost_fixed_weight` | float | `0.25` | dc, global (operator only) | 0 to 100 | live | Every move's fixed cost, in typical units |
-| `balancer.cost_load_weight` | float | `0.5` | dc, global (operator only) | 0 to 100 | live | Cost of copying between fully busy clusters, in typical units |
-| `balancer.cost_recent_move_weight` | float | `0.5` | dc, global (operator only) | 0 to 100 | live | Cost of moving a tenant that moved in the last 7 days, in typical units |
-| `balancer.cost_running_move_weight` | float | `0.25` | dc, global (operator only) | 0 to 100 | live | Cost per move already running on the source or target, in typical units |
-| `balancer.cost_write_full_rows_per_sec` | float | `500` | dc, global (operator only) | 1 to 10000000 | live | Rows written per second at which the write-rate cost is full |
-| `balancer.cost_write_weight` | float | `0.5` | dc, global (operator only) | 0 to 100 | live | Cost of the tenant's write rate (pause, catch-up) at full rate, in typical units |
-| `balancer.cowrite_min_per_hour` | int | `1` | tenant, cluster, dc, global (operator only) | 0 to 1000000000 | live | Co-writes that bind groups |
-| `balancer.high_pct` | int | `80` | cluster, dc, global (operator only) | 1 to 100 | live | A cluster above this is hot |
 | `balancer.interval_seconds` | int | `60` | dc, global (operator only) | 5 to 86400 | live | Planning period |
-| `balancer.load_report_seconds` | int | `10` | dc, global (operator only) | 1 to 3600 | live | Gateway load report period |
 | `balancer.max_concurrent_moves_per_dc` | int | `4` | dc, global (operator only) | 0 to 1000 | live | Moves at once per DC |
-| `balancer.max_moves_per_tenant_per_day` | int | `2` | tenant, cluster, dc, global (operator only) | 0 to 1000 | live | Moves per tenant per day |
-| `balancer.min_gain_pct` | int | `0` | dc, global (operator only) | 0 to 100 | live | Optional floor: smallest relief of the source worth a move, in points (0: none) |
-| `balancer.mode` | text | `auto` | tenant, cluster, dc, global (operator only) | auto, approve, recommend, dry_run, off | live | auto, approve (held for approval), recommend, dry_run or off |
-| `balancer.new_tenant_load` | float | `1` | dc, global (operator only) | 0 to 1000000 | live | Predicted storage of a new tenant, GB |
-| `balancer.provision_mode` | text | `recommend` | dc, global (operator only) | recommend, auto | live | recommend or auto: who acts on add_cluster and add_replica |
-| `balancer.shard_cooldown_hours` | int | `24` | tenant, cluster, dc, global (operator only) | 0 to 8760 | live | Between moves of one shard |
-| `balancer.spread_pct` | int | `25` | dc, global (operator only) | 1 to 100 | live | Fullest minus emptiest that triggers a move |
-| `balancer.storage_hard_pct` | int | `90` | cluster, dc, global (operator only) | 1 to 100 | live | Hard storage ceiling |
-| `balancer.sustain_minutes` | int | `30` | dc, global (operator only) | 0 to 10080 | live | Conditions must hold this long |
-| `balancer.target_pct` | int | `70` | cluster, dc, global (operator only) | 1 to 100 | live | Moves keep targets at or below this |
-| `balancer.weight_cowrite` | float | `0.3` | dc, global (operator only) | 0 to 100 | live | Score weight, split co-writes |
-| `balancer.weight_rpo` | float | `0.2` | dc, global (operator only) | 0 to 100 | live | Score weight, RPO mismatch |
-| `balancer.weight_xa` | float | `0.2` | dc, global (operator only) | 0 to 100 | live | Score weight, missing XA |
-| `balancer.window_minutes` | int | `30` | dc, global (operator only) | 1 to 10080 | live | Load EWMA window |
+| `balancer.mode` | text | `auto` | dc, global (operator only) | auto, approve, recommend, dry_run, off | live | auto, approve (held for approval), recommend, dry_run or off |
+| `balancer.shard_cooldown_hours` | int | `24` | dc, global (operator only) | 0 to 8760 | live | Between moves of one shard |
 
 ## `bolt`
 
@@ -616,13 +590,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 |---|---|---|---|---|---|---|
 | `meta.request_timeout_ms` | int | `2000` | dc, global (operator only) | 100 to 60000 | live | Timeout per etcd request |
 
-## `migration`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `migration.auto_size_limit_gb` | int | `200` | tenant, dc, global (operator only) | 0 to 1000000 | live | Larger tenants and shards need approval to move |
-| `migration.max_cooldown_days` | int | `7` | tenant, dc, global (operator only) | 0 to 3650 | live | Cooldown cap |
-
 ## `mongo`
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
@@ -661,11 +628,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `placement.clear_win_margin` | float | `0.05` | dc, global (operator only) | 0 to 10 | live | Score lead that makes a clear winner |
 | `placement.least_busy_weights` | text | `storage=0.4,cpu=0.4,connections=0.2` | dc, global (operator only) | - | live | Spare-capacity weights when no cluster clearly wins (also across DCs) |
-| `placement.max_schema_creates_per_minute` | int | `300` | cluster, dc, global (operator only) | 1 to 1000000 | live | New shard schemas created on one cluster per minute |
-| `placement.max_shard_schemas_per_cluster` | int | `15000` | cluster, dc, global (operator only) | 1 to 10000000 | live | Shard schemas per cluster, a backstop to the table cap |
-| `placement.max_tables_per_cluster` | int | `75000` | cluster, dc, global (operator only) | 1 to 100000000 | live | Tables per cluster, side tables included: the cap new shards respect |
 | `placement.read_copies` | int | `0` | tenant, dc, global | 0 to 16 | live | Extra read-only copies (non-voting learners) of each of the tenant's units, serving reads from copies |
 
 ## `queue`
@@ -775,22 +738,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `search.scoring` | text | `global` | dc, global | - | live | global or local statistics |
 | `search.wait_timeout_ms` | int | `2000` | dc, global | 0 to 600000 | live | Longest consistency wait |
 | `search.writer_memory_mb` | int | `32` | dc, global | 15 to 4096 | live | Tantivy writer budget per partition |
-
-## `sharding`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `sharding.check_interval_seconds` | int | `60` | dc, global (operator only) | 1 to 86400 | live | How often triggers are evaluated |
-| `sharding.max_jobs_per_tenant` | int | `2` | tenant, dc, global (operator only) | 1 to 64 | live | Concurrent split, merge and move jobs |
-| `sharding.max_split_ways` | int | `4` | dc, global (operator only) | 2 to 64 | live | Most children from one size split |
-| `sharding.merge_cooldown_hours` | float | `24` | tenant, dc, global (operator only) | 0 to 8760 | live | Minimum age of shards before they merge |
-| `sharding.merge_size_gb` | float | `4` | database, tenant, cluster, dc, global (operator only) | 0 to 65536 | live | Merge quiet neighbours both below this |
-| `sharding.min_shards` | int | `1` | database, tenant, global (operator only) | 1 to 4096 | live | Pre-split count per group |
-| `sharding.mode` | text | `on` | tenant, cluster, dc, global (operator only) | on, approve, recommend, off | live | Automatic split, merge and move: on, approve (held for approval), recommend (log only) or off |
-| `sharding.retire_hours` | float | `24` | tenant, dc, global (operator only) | 0 to 8760 | live | Retired shards kept fenced before drop |
-| `sharding.split_size_gb` | float | `32` | database, tenant, cluster, dc, global (operator only) | 0 to 65536 | live | Split a shard above this size |
-| `sharding.split_sustain_minutes` | int | `30` | tenant, cluster, dc, global (operator only) | 1 to 10080 | live | ...for this long |
-| `sharding.split_write_share_pct` | int | `50` | tenant, cluster, dc, global (operator only) | 1 to 100 | live | Or above this share of a hot cluster's writes... |
 
 ## `sink`
 

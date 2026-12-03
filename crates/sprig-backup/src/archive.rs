@@ -843,7 +843,17 @@ impl Archiver {
                     gap = true;
                     continue;
                 }
-                let got = unit_entries(engine, u, next, to)?;
+                // At most what the segment still has room for (at least
+                // one entry): a guess from small entries read before (DDL
+                // ahead of a bulk load) once made one read bring hundreds
+                // of bulk entries, a few hundred MB at once.
+                let room_now = self.cfg.segment_bytes.saturating_sub(seg_bytes).max(1) as u64;
+                let (got, upto) = unit_entries(engine, u, next, to, room_now)?;
+                let to = if replicated {
+                    upto.clamp(next + 1, to)
+                } else {
+                    to
+                };
                 if !replicated && got.is_empty() {
                     break;
                 }
@@ -913,15 +923,24 @@ impl Archiver {
     }
 }
 
-/// The committed entries `from..to` of `u`, from whichever log holds it.
-fn unit_entries(engine: &Engine, u: UnitId, from: u64, to: u64) -> Result<Vec<LogEntry>> {
+/// The committed entries `from..to` of `u`, from whichever log holds it,
+/// and the index the read stopped at: a replicated log stops once the
+/// entries read hold more than `max_bytes` (at least one); the local log
+/// reads the whole range.
+fn unit_entries(
+    engine: &Engine,
+    u: UnitId,
+    from: u64,
+    to: u64,
+    max_bytes: u64,
+) -> Result<(Vec<LogEntry>, u64)> {
     if engine.is_replicated_unit(u) {
         return match engine.replicated_log() {
-            Some(r) => r.entries(u, from, to),
-            None => Ok(Vec::new()),
+            Some(r) => r.entries_capped(u, from, to, max_bytes),
+            None => Ok((Vec::new(), to)),
         };
     }
-    engine.log().entries(u, from, to)
+    Ok((engine.log().entries(u, from, to)?, to))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

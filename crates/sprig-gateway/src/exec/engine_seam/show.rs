@@ -668,6 +668,23 @@ impl PassSession {
                 },
             )));
         }
+        // A view's columns (SE1375): those of the table its select reads,
+        // under the view's names.
+        if info.kind == ShowKind::Columns
+            && let Some(v) = eng.view(db, &name, lctn)
+            && let Ok(v) = v.as_ref()
+        {
+            let table = |n: &str| {
+                let parsed = eng.table(db, n, lctn)?;
+                let td = parsed.as_ref().as_ref().ok()?;
+                define::parse_stored(eng.texts.get(&td.object)?).ok()
+            };
+            if let Some(def) = crate::engine::infoschema::view_def(v, &table) {
+                let pat = info.like.clone();
+                let f = move |n: &str| pat.as_deref().is_none_or(|p| like_match(p, n, true));
+                return Some(Ok(show::columns(&def, info.full, Some(&f))));
+            }
+        }
         // Every table of an engine database is the engine's: one it doesn't
         // have doesn't exist (MariaDB has no schema to ask).
         let Some(parsed) = eng.table(db, &name, lctn) else {
@@ -694,7 +711,11 @@ impl PassSession {
         Some(match info.kind {
             ShowKind::CreateTable => match e.next_counter(ts.tenant.0, td).await {
                 Ok(next) if eng.temps.contains(&td.object) => {
-                    let text = show::with_counter(&def, next);
+                    let text = show::with_counter_for(
+                        &def,
+                        next,
+                        self.persona == sprig_proto_mysql::packets::Persona::MySql84,
+                    );
                     let shown = self
                         .eng
                         .temps
@@ -705,7 +726,11 @@ impl PassSession {
                 }
                 Ok(next) => Ok(show::create_table(
                     &def.name,
-                    &show::with_counter(&def, next),
+                    &show::with_counter_for(
+                        &def,
+                        next,
+                        self.persona == sprig_proto_mysql::packets::Persona::MySql84,
+                    ),
                 )),
                 Err(x) => Err(x),
             },

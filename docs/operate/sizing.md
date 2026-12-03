@@ -132,21 +132,7 @@ This section is about the earlier MariaDB layout. There is no fixed number of te
 
 So a tenant with one database and a handful of tables starts with well under a hundred MariaDB tables, and a large tenant split across many shards has many more.
 
-Placement enforces these caps when it puts new shards on a cluster:
-
-| Setting | Default | Scopes | Meaning |
-|---|---|---|---|
-| `placement.max_tables_per_cluster` | `75000` | cluster, dc, global | Tables per cluster, side tables included |
-| `placement.max_shard_schemas_per_cluster` | `15000` | cluster, dc, global | Shard schemas per cluster |
-| `placement.max_schema_creates_per_minute` | `300` | cluster, dc, global | New shard schemas created on one cluster per minute |
-| `balancer.storage_hard_pct` | `90` | cluster, dc, global | Storage ceiling |
-| `balancer.high_pct` | `80` | cluster, dc, global | Above this, a cluster is hot and sheds load |
-| `balancer.target_pct` | `70` | cluster, dc, global | Moves keep their target at or below this |
-| `balancer.new_tenant_load` | `1` | dc, global | The storage, in GB, placement assumes for a new tenant |
-
-A cluster at a cap gets no new shards; the balancer moves load away when it is hot.
-
-To fit more tenants on a cluster, raise `placement.max_tables_per_cluster` for it and give MariaDB the memory the table caches need at that count. To fit fewer, lower it. Either way, count the tables MariaDB really holds (`SELECT COUNT(*) FROM information_schema.TABLES` on a node) against the caps and the cache budget above.
+The cluster balancer's caps on tables, shard schemas, schema creation and storage per cluster (`placement.max_tables_per_cluster`, `balancer.high_pct` and the rest) went with the cluster balancer. On the storage engine, the engine balancer spreads a tenant's units over nodes (`balancer.mode`, `balancer.max_concurrent_moves_per_dc`; see [Settings](../reference/settings.md)).
 
 ## Data centres
 

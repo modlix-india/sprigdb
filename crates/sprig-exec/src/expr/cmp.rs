@@ -201,6 +201,18 @@ impl Comparator {
             CmpKind::Date | CmpKind::DateTime | CmpKind::Time => {
                 temporal::cmp_key_strict(ctx, self.kind, v, self.strict_dates)?.map(Key::Dec)
             }
+            // MySQL reads a `TRUE` / `FALSE` literal against JSON as the
+            // JSON boolean (`j = TRUE` matches `true`; `j = 1` doesn't)
+            // (SE1373).
+            CmpKind::Json
+                if matches!(v, Value::Int(0 | 1))
+                    && (text.eq_ignore_ascii_case("TRUE")
+                        || text.eq_ignore_ascii_case("FALSE")) =>
+            {
+                Some(Key::Json(crate::func::json::J::Bool(
+                    text.eq_ignore_ascii_case("TRUE"),
+                )))
+            }
             CmpKind::Json => crate::func::json::compared(v, ty).map(Key::Json),
             CmpKind::Fbt(f) => match super::fbt_stored(f, v, ty) {
                 Some(b) => Some(Key::Str(Bytes::from(b))),

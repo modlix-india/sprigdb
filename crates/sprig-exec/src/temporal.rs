@@ -329,6 +329,34 @@ fn fraction(s: &[u8], mut i: usize, round: bool) -> (u32, bool, usize) {
     }
 }
 
+/// A time zone offset that is all of `rest`: `+hh:mm` or `-hh:mm` (one or
+/// two hour digits) from -13:59 to +14:00, `-00:00` excepted (MySQL's
+/// rule), in seconds east of UTC.
+fn zone_offset(rest: &[u8]) -> Option<i64> {
+    let (&sign, body) = rest.split_first()?;
+    if sign != b'+' && sign != b'-' {
+        return None;
+    }
+    let colon = body.iter().position(|&b| b == b':')?;
+    let (h, m) = (&body[..colon], &body[colon + 1..]);
+    if h.is_empty() || h.len() > 2 || m.len() != 2 {
+        return None;
+    }
+    if !h.iter().chain(m).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let num = |d: &[u8]| d.iter().fold(0i64, |a, &b| a * 10 + i64::from(b - b'0'));
+    let (h, m) = (num(h), num(m));
+    let mins = h * 60 + m;
+    let ok = m < 60
+        && if sign == b'-' {
+            mins > 0 && mins <= 13 * 60 + 59
+        } else {
+            mins <= 14 * 60
+        };
+    ok.then_some(if sign == b'-' { -mins * 60 } else { mins * 60 })
+}
+
 fn two_digit_year(y: u32) -> u32 {
     if y < 70 { 2000 + y } else { 1900 + y }
 }
@@ -425,6 +453,7 @@ pub(crate) fn parse_datetime_mode(ctx: &Ctx<'_>, s: &[u8], mode: DateMode) -> Op
     let compact = run == s.len() || s[run] == b'.' || n > 4;
     let mut carry = false;
     let mut short_time = false;
+    let mut full_time = false;
     if compact && (run == s.len() || s[run] == b'.' || s[run] == b'T' || is_space(s[run])) && n >= 5
     {
         let year_len = if n == 8 || n >= 14 { 4 } else { 2 };
@@ -512,6 +541,7 @@ pub(crate) fn parse_datetime_mode(ctx: &Ctx<'_>, s: &[u8], mode: DateMode) -> Op
             carry = c;
             i = p;
         }
+        full_time = count == 6;
     }
     if t.hour > 23 || t.minute > 59 || t.second > 59 || !valid_date(ctx, &t, mode, false) {
         return None;
@@ -519,7 +549,27 @@ pub(crate) fn parse_datetime_mode(ctx: &Ctx<'_>, s: &[u8], mode: DateMode) -> Op
     if carry {
         carry_second(&mut t);
     }
-    let rest = &s[i..];
+    let mut rest = &s[i..];
+    // MySQL 8.4: a time zone offset after a full time (`2024-01-05
+    // 10:00:00+05:30`) gives that moment in the session's time zone
+    // (SE1366). MariaDB reads no offset.
+    if !ctx.maria()
+        && full_time
+        && let Some(off) = zone_offset(rest)
+    {
+        let days = days_from_civil(i64::from(t.year), t.month, t.day);
+        let utc = days * 86_400
+            + i64::from(t.hour) * 3600
+            + i64::from(t.minute) * 60
+            + i64::from(t.second)
+            - off;
+        let local = datetime_from_unix(utc + ctx.session.zone_offset_at(utc), t.micros);
+        t = Tm {
+            has_date: true,
+            ..Tm::from_datetime(local)
+        };
+        rest = &[];
+    }
     let read = if rest.iter().all(|&b| is_space(b)) {
         Read::Clean
     } else {

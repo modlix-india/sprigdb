@@ -447,18 +447,39 @@ pub(crate) const CHARGE_CHUNK: usize = 256 << 10;
 pub(crate) const ENTRY_OVERHEAD: usize = 160;
 
 /// A commit holds its write set's bytes this many more times while it
-/// replicates: the log payload, and a frame for each of two replicas
-/// (SE901).
-pub(crate) const COMMIT_COPIES: usize = 3;
+/// replicates and applies: the log payload, the Raft log's entry and
+/// raft-engine's encoded and compressed batch (whose buffer it reserves
+/// at about three times the entries), a frame for each of two replicas,
+/// the overlay and the apply's write batch. Measured on a 400,000-row
+/// one-table `UPDATE` (92 MB written) and a 2,000,000-write `DELETE`:
+/// the leader's resident set rose by about 10 times the bytes written
+/// plus [`COMMIT_ENTRY_OVERHEAD`] a write within half a second of the
+/// commit (SE901 counted three copies).
+pub(crate) const COMMIT_COPIES: usize = 10;
+
+/// What a commit holds per write beside its bytes: the overlay's entry,
+/// the unapplied key list, the payload's and write batch's framing.
+pub(crate) const COMMIT_ENTRY_OVERHEAD: usize = 192;
 
 /// The memory a write set of `bytes` in `entries` writes holds at its
 /// commit: the buffer (bytes and [`ENTRY_OVERHEAD`] a write) and the
-/// commit's copies ([`COMMIT_COPIES`]).
+/// commit's copies ([`COMMIT_COPIES`], [`COMMIT_ENTRY_OVERHEAD`]).
 pub(crate) fn write_set_cost(bytes: usize, entries: usize) -> usize {
     bytes
-        .saturating_mul(1 + COMMIT_COPIES)
         .saturating_add(entries.saturating_mul(ENTRY_OVERHEAD))
+        .saturating_add(commit_copies_cost(bytes, entries))
 }
+
+/// What a commit of `bytes` in `entries` writes takes beside the buffer.
+pub(crate) fn commit_copies_cost(bytes: usize, entries: usize) -> usize {
+    bytes
+        .saturating_mul(COMMIT_COPIES)
+        .saturating_add(entries.saturating_mul(COMMIT_ENTRY_OVERHEAD))
+}
+
+/// A commit whose copies take less than this goes without looking at the
+/// node: small commits are covered by the governor's reserve.
+pub(crate) const COMMIT_ROOM_MIN: usize = 32 << 20;
 
 /// What one record lock holds in memory: its entry in the lock table's
 /// map (key, holders and waiters), in the ordered set of exclusive keys,
@@ -784,6 +805,40 @@ impl Txn {
                 ),
             ))),
         }
+    }
+
+    /// Before a large commit (its copies [`COMMIT_ROOM_MIN`] or more), waits
+    /// until the node has them free ([`sprig_common::memgov::Governor::wait_free`]):
+    /// they are charged already, but the caches that made room may not have
+    /// given the memory back yet, and a commit's copies are taken within half
+    /// a second. Refused retryably (39003) after the governor's write wait.
+    fn room_for_commit(&self) -> Result<()> {
+        let copies = commit_copies_cost(self.writes.bytes(), self.writes.len());
+        if copies < COMMIT_ROOM_MIN {
+            return Ok(());
+        }
+        let Some(gov) = self.shared().txn_pool().and_then(|p| p.governor()).cloned() else {
+            return Ok(());
+        };
+        let path = self.path.clone();
+        let wait = || gov.wait_free(copies as u64, || path.shared().prune(&*path));
+        let multi = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let got = if multi {
+            tokio::task::block_in_place(wait)
+        } else {
+            wait()
+        };
+        got.map_err(|waited| {
+            SprigError::new(
+                sprig_common::SprigCode::MemoryLimit,
+                format!(
+                    "the node is short of memory for this transaction's commit ({} MiB of copies): it waited {} ms and was rolled back; retry it, or commit smaller transactions",
+                    copies >> 20,
+                    waited.as_millis()
+                ),
+            )
+        })
     }
 
     /// Gives back what the write set no longer holds (after a rollback).
@@ -2394,6 +2449,9 @@ impl Txn {
                 std::mem::take(&mut self.dep),
             ));
         }
+        // A large commit takes its copies at once: wait for the room
+        // (a refusal rolls back: the transaction drops).
+        self.room_for_commit()?;
         let writes = std::mem::take(&mut self.writes).into_writes();
         let notes = std::mem::take(&mut self.notes);
         let path = self.path.clone();

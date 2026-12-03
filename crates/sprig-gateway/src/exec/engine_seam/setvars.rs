@@ -13,6 +13,7 @@
 //! | `SET sql_select_limit = DEFAULT` | as is |
 //! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout \| lock_wait_timeout = n \| DEFAULT` | the gateway's own (backend connections keep theirs); `lock_wait_timeout` is how long engine DDL waits for the tables' users (SE1180) |
 //! | `SET group_concat_max_len = n`, `max_execution_time = n` (3306), `max_statement_time = x` (3307) | as is |
+//! | `SET default_week_format = 0..7 \| DEFAULT`, `div_precision_increment = 0..30 \| DEFAULT` (SE1377) | as is |
 //! | `SET max_recursive_iterations = n \| DEFAULT` (3307; 3306's `cte_max_recursion_depth` arrives under this name) | as is (`WITH RECURSIVE`'s limit) |
 //! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
 //! | `SET NAMES cs [COLLATE c]` (a character set the engine knows) | `character_set_client`, `_connection`, `_results`, `collation_connection` (without `COLLATE`: the session's `character_set_collations` entry, else the default) |
@@ -31,8 +32,9 @@
 //! quoted switch value, a value the servers would refuse
 //! or adjust with a warning (their exact errors and warnings stay theirs),
 //! `GLOBAL`, user variables, `SET NAMES DEFAULT`. So do the isolation and
-//! read-only variables inside a transaction, and with `@@` and no scope
-//! (MySQL then sets the next transaction only).
+//! read-only variables with `@@` and no scope (MySQL then sets the next
+//! transaction only). Inside a transaction the session's values change
+//! for the next ones (SE1382).
 //!
 //! The value goes into the session's variables (`PassSession::sv_init`),
 //! where the engine path reads it. The OK reports each variable in session
@@ -651,6 +653,25 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
             value: v.to_string(),
         });
     }
+    // Values the expression engine reads (`WEEK()`'s mode, division's
+    // extra digits), in their ranges; `DEFAULT` the servers' default
+    // (SE1377: Rails sets `default_week_format` with its connection's list).
+    for (var, max, default) in [
+        ("default_week_format", 7, "0"),
+        ("div_precision_increment", 30, "4"),
+    ] {
+        if name == var {
+            let value = if word(value, sql).as_deref() == Some("default") {
+                default.to_owned()
+            } else {
+                number().filter(|v| *v <= max)?.to_string()
+            };
+            return Some(Assign::Var {
+                names: vec![var],
+                value,
+            });
+        }
+    }
     // `WITH RECURSIVE`'s limit. The MySQL port's `cte_max_recursion_depth`
     // arrives here under MariaDB's name (the compatibility pass renames
     // it), so MariaDB's name is kept on both ports.
@@ -1239,10 +1260,11 @@ impl PassSession {
             let e = bad_value(var, value);
             return self.fail(out, &e).await.map(Some);
         }
+        // The session's isolation level and access mode may change inside a
+        // transaction: both servers keep them for the next transactions, and
+        // the open one keeps what it began with (SE1382; SQLAlchemy sets the
+        // level on a connection whose transaction is open).
         let open = self.eng.txn.is_open();
-        if open && assigns.iter().any(Assign::transactional) {
-            return Ok(None);
-        }
         if let Some(on) = assigns.iter().filter_map(Assign::autocommit).next_back() {
             if let Some(ph) = self.eng.txn.xa_phase() {
                 // Inside an XA branch turning autocommit on (from off) would

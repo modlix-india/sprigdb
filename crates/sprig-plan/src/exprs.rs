@@ -10,7 +10,14 @@ use sprig_exec::{BinOp, ColumnRef, Expr, ExprType, Kind};
 
 /// Functions whose value differs from call to call: an expression using
 /// one is never treated as a constant.
-const VOLATILE: &[&str] = &["RAND", "UUID", "UUID_SHORT", "SYSDATE", "RANDOM_BYTES"];
+const VOLATILE: &[&str] = &[
+    "RAND",
+    "UUID",
+    "UUID_SHORT",
+    "SYSDATE",
+    "RANDOM_BYTES",
+    "SLEEP",
+];
 
 /// Most expression nodes a derived table's computed columns may be copied
 /// into the query around it as: the columns named there times the largest

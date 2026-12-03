@@ -1540,64 +1540,7 @@ fn add_table(
     for (i, c) in def.cols.iter().enumerate() {
         let mut v = HashMap::new();
         base(&mut v);
-        v.insert("COLUMN_NAME", s(c.name.clone()));
-        v.insert("ORDINAL_POSITION", V::U(i as u64 + 1));
-        v.insert("IS_NULLABLE", s(if c.not_null { "NO" } else { "YES" }));
-        v.insert("DATA_TYPE", s(c.ty.base.clone()));
-        let (cl, ol) = lengths(c);
-        v.insert("CHARACTER_MAXIMUM_LENGTH", cl);
-        v.insert("CHARACTER_OCTET_LENGTH", ol);
-        let (p, sc, dp) = numeric(c);
-        v.insert("NUMERIC_PRECISION", p);
-        v.insert("NUMERIC_SCALE", sc);
-        v.insert("DATETIME_PRECISION", dp);
-        if let Some((cs, co)) = &c.ty.cs {
-            v.insert("CHARACTER_SET_NAME", s(cs.clone()));
-            v.insert("COLLATION_NAME", s(co.clone()));
-        }
-        v.insert("COLUMN_KEY", s(key_of(def, &c.name)));
-        let default = is_default(c);
-        let extra = extra_of(c);
-        let ty = c.ty.print();
-        v.insert("_sprig_my_type", s(mysql_type(&ty)));
-        v.insert(
-            "_sprig_my_default",
-            match &default {
-                V::S(d) => mysql_default(d).map_or(V::N, s),
-                _ => V::N,
-            },
-        );
-        v.insert(
-            "_sprig_my_extra",
-            s(mysql_extra(
-                match &default {
-                    V::S(d) => Some(d.as_str()),
-                    _ => None,
-                },
-                &extra,
-            )),
-        );
-        v.insert("EXTRA", s(extra));
-        v.insert("COLUMN_TYPE", s(ty));
-        v.insert("COLUMN_DEFAULT", default);
-        v.insert("PRIVILEGES", s("select,insert,update,references"));
-        v.insert("COLUMN_COMMENT", s(c.comment.clone().unwrap_or_default()));
-        v.insert(
-            "IS_GENERATED",
-            s(if c.generated.is_some() {
-                "ALWAYS"
-            } else {
-                "NEVER"
-            }),
-        );
-        v.insert(
-            "GENERATION_EXPRESSION",
-            c.generated
-                .as_ref()
-                .map_or(V::N, |(g, _)| s(define::expr::print(g))),
-        );
-        v.insert("IS_SYSTEM_TIME_PERIOD_START", s("NO"));
-        v.insert("IS_SYSTEM_TIME_PERIOD_END", s("NO"));
+        column_values(&mut v, def, c, i, None);
         put("COLUMNS", v);
     }
     for k in &def.keys {
@@ -2225,8 +2168,196 @@ fn add_sequence(db: &mut MemDb, schema: &str, name: &str) {
     }
 }
 
-/// A view's rows: `TABLES` (type `VIEW`) and `VIEWS`.
-fn add_view(db: &mut MemDb, schema: &str, v: &super::view::ViewDef, mysql: bool) {
+/// A column's `information_schema.COLUMNS` values (but the table's own
+/// three). `view`: the row is a view's column named so (SE1375): no key,
+/// no `EXTRA`, never generated, and `0` as the default of an
+/// `AUTO_INCREMENT` column, as both servers show it.
+fn column_values(
+    v: &mut HashMap<&str, V>,
+    def: &Def,
+    c: &define::Col,
+    i: usize,
+    view: Option<&str>,
+) {
+    v.insert(
+        "COLUMN_NAME",
+        s(view.map_or_else(|| c.name.clone(), str::to_owned)),
+    );
+    v.insert("ORDINAL_POSITION", V::U(i as u64 + 1));
+    v.insert("IS_NULLABLE", s(if c.not_null { "NO" } else { "YES" }));
+    v.insert("DATA_TYPE", s(c.ty.base.clone()));
+    let (cl, ol) = lengths(c);
+    v.insert("CHARACTER_MAXIMUM_LENGTH", cl);
+    v.insert("CHARACTER_OCTET_LENGTH", ol);
+    let (p, sc, dp) = numeric(c);
+    v.insert("NUMERIC_PRECISION", p);
+    v.insert("NUMERIC_SCALE", sc);
+    v.insert("DATETIME_PRECISION", dp);
+    if let Some((cs, co)) = &c.ty.cs {
+        v.insert("CHARACTER_SET_NAME", s(cs.clone()));
+        v.insert("COLLATION_NAME", s(co.clone()));
+    }
+    v.insert(
+        "COLUMN_KEY",
+        s(if view.is_some() {
+            ""
+        } else {
+            key_of(def, &c.name)
+        }),
+    );
+    let default = if view.is_some() && c.auto_inc {
+        s("0")
+    } else {
+        is_default(c)
+    };
+    let extra = if view.is_some() {
+        String::new()
+    } else {
+        extra_of(c)
+    };
+    let ty = c.ty.print();
+    v.insert("_sprig_my_type", s(mysql_type(&ty)));
+    v.insert(
+        "_sprig_my_default",
+        match &default {
+            V::S(d) => mysql_default(d).map_or(V::N, s),
+            _ => V::N,
+        },
+    );
+    v.insert(
+        "_sprig_my_extra",
+        s(mysql_extra(
+            match &default {
+                V::S(d) => Some(d.as_str()),
+                _ => None,
+            },
+            &extra,
+        )),
+    );
+    v.insert("EXTRA", s(extra));
+    v.insert("COLUMN_TYPE", s(ty));
+    v.insert("COLUMN_DEFAULT", default);
+    v.insert("PRIVILEGES", s("select,insert,update,references"));
+    v.insert("COLUMN_COMMENT", s(c.comment.clone().unwrap_or_default()));
+    v.insert(
+        "IS_GENERATED",
+        s(if c.generated.is_some() && view.is_none() {
+            "ALWAYS"
+        } else {
+            "NEVER"
+        }),
+    );
+    v.insert(
+        "GENERATION_EXPRESSION",
+        c.generated
+            .as_ref()
+            .filter(|_| view.is_none())
+            .map_or(V::N, |(g, _)| s(define::expr::print(g))),
+    );
+    v.insert("IS_SYSTEM_TIME_PERIOD_START", s("NO"));
+    v.insert("IS_SYSTEM_TIME_PERIOD_END", s("NO"));
+}
+
+/// A view's columns as `SHOW COLUMNS` and `COLUMNS` show them (SE1375),
+/// as a definition of the view's name: each a column of the one table its
+/// select reads (`SELECT t.a AS x, ... FROM t [WHERE ..]`, or `*`), with that
+/// column's type, nullability, character set and default; no keys, no
+/// `AUTO_INCREMENT` (such a column's default shows as `0`, as on both
+/// servers), not generated. `None` when a column is computed or the select
+/// reads more than one table or groups.
+pub(crate) fn view_def(
+    v: &super::view::ViewDef,
+    table: &dyn Fn(&str) -> Option<Def>,
+) -> Option<Def> {
+    use sqlparser::ast::{Expr, SelectItem, SetExpr, TableFactor};
+    let SetExpr::Select(sel) = &*v.query.body else {
+        return None;
+    };
+    let [twj] = sel.from.as_slice() else {
+        return None;
+    };
+    let grouped =
+        !matches!(&sel.group_by, sqlparser::ast::GroupByExpr::Expressions(g, _) if g.is_empty());
+    if !twj.joins.is_empty() || grouped || sel.having.is_some() {
+        return None;
+    }
+    let TableFactor::Table { name, .. } = &twj.relation else {
+        return None;
+    };
+    let base = table(&name.0.last()?.as_ident()?.value)?;
+    let mut picked: Vec<define::Col> = Vec::new();
+    for item in &sel.projection {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                picked.extend(base.cols.iter().filter(|c| !c.invisible).cloned());
+            }
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                let col = match e {
+                    Expr::Identifier(i) => &i.value,
+                    Expr::CompoundIdentifier(p) => &p.last()?.value,
+                    _ => return None,
+                };
+                picked.push(
+                    base.cols
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(col))?
+                        .clone(),
+                );
+            }
+            SelectItem::ExprWithAliases { .. } => return None,
+        }
+    }
+    if picked.len() != v.columns.len() {
+        return None;
+    }
+    for (c, n) in picked.iter_mut().zip(&v.columns) {
+        c.name.clone_from(n);
+        if c.auto_inc {
+            c.auto_inc = false;
+            c.default = Some(Default::Lit("0".into()));
+        }
+        c.on_update = None;
+        c.generated = None;
+        c.check = None;
+        c.invisible = false;
+    }
+    Some(Def {
+        name: v.name.clone(),
+        cols: picked,
+        keys: Vec::new(),
+        fks: Vec::new(),
+        checks: Vec::new(),
+        cs: base.cs.clone(),
+        auto_increment: None,
+        comment: None,
+        row_format: None,
+        key_block_size: None,
+        stats_persistent: None,
+        partition: None,
+    })
+}
+
+/// A view's rows: `TABLES` (type `VIEW`), `VIEWS`, and its `COLUMNS` where
+/// [`view_def`] knows them.
+fn add_view(
+    db: &mut MemDb,
+    schema: &str,
+    v: &super::view::ViewDef,
+    mysql: bool,
+    table: &dyn Fn(&str) -> Option<Def>,
+) {
+    if let Some(def) = view_def(v, table) {
+        for (i, c) in def.cols.iter().enumerate() {
+            let mut r = HashMap::new();
+            r.insert("TABLE_CATALOG", s("def"));
+            r.insert("TABLE_SCHEMA", s(schema));
+            r.insert("TABLE_NAME", s(v.name.clone()));
+            column_values(&mut r, &def, c, i, Some(&c.name));
+            if let Err(e) = db.insert("COLUMNS", row_of("COLUMNS", &r)) {
+                tracing::warn!(table = "COLUMNS", error = %e.message, "information_schema: a row doesn't fit its table");
+            }
+        }
+    }
     let mut put = |t: &str, vals: HashMap<&str, V>| {
         if let Err(e) = db.insert(t, row_of(t, &vals)) {
             tracing::warn!(table = t, error = %e.message, "information_schema: a row doesn't fit its table");
@@ -2649,7 +2780,13 @@ fn simplify(sql: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         let rest = &sql[i..];
-        if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("CONVERT('") {
+        // Bytes, not `str` slices: a name before the literal may hold a
+        // character of more than one byte (SE1379: `'Unitéble2'` panicked).
+        if rest
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"CONVERT('"))
+        {
             // The string literal, then ` USING cs)`, then ` COLLATE c`.
             let mut j = i + 9;
             while j < b.len() {
@@ -2673,7 +2810,7 @@ fn simplify(sql: &str) -> String {
             {
                 let mut k = j + 1 + 7 + close + 1;
                 let tail = &sql[k..];
-                if tail.len() > 9 && tail[..9].eq_ignore_ascii_case(" COLLATE ") {
+                if tail.len() > 9 && tail.as_bytes()[..9].eq_ignore_ascii_case(b" COLLATE ") {
                     let name_len = tail[9..]
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .unwrap_or(tail.len() - 9);
@@ -3246,8 +3383,17 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
             .filter_map(|(_, v)| v.as_ref().as_ref().ok())
             .collect();
         views.sort_by(|a, b| a.name.cmp(&b.name));
+        let table_def = |n: &str| -> Option<Def> {
+            let o = src
+                .eng
+                .by_name
+                .iter()
+                .find(|((d, t), _)| *d == dbid && t.eq_ignore_ascii_case(n))
+                .map(|(_, o)| o)?;
+            define::parse_stored(src.eng.texts.get(o)?).ok()
+        };
         for v in views {
-            add_view(&mut db, &schema, v, mysql);
+            add_view(&mut db, &schema, v, mysql, &table_def);
         }
         let (cs, coll) = src
             .eng
@@ -3477,6 +3623,23 @@ mod tests {
 
     use super::{Answer, Source, innodb_lengths};
     use crate::engine::catalog::EngineCatalog;
+
+    /// SE1379: names of more than one byte before or inside the text the
+    /// simplifier rewrites (a session's connection panicked on them).
+    #[test]
+    fn simplifying_non_ascii_text() {
+        for sql in [
+            "SELECT * FROM t WHERE `TABLE_NAME` = 'Unitéble2'",
+            "SELECT 1 FROM t WHERE (`a`) IN ('méil') AND b = CONVERT('é' USING utf8mb4)",
+            "SELECT CONVERT('x' USING utf8mb4) COLLATE utf8mb4_bin, 'ñ'",
+        ] {
+            let out = super::simplify(sql);
+            assert!(
+                out.contains('é') || out.contains('ñ') || out.contains('x'),
+                "{out}"
+            );
+        }
+    }
 
     /// The engine's answer, if it gives one.
     fn answer(sql: &str, src: &Source<'_>, mysql: bool) -> Option<Answer> {

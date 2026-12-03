@@ -1398,6 +1398,29 @@ pub fn mysql_create_table(text: &str) -> String {
             prev.pop();
         }
     }
+    // MySQL lists foreign keys in the order of their names, case blind
+    // (SE1374); MariaDB's text has them in byte order.
+    let fk: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("  CONSTRAINT `") && lines[i].contains("` FOREIGN KEY ("))
+        .collect();
+    if fk.len() > 1 && fk.windows(2).all(|w| w[1] == w[0] + 1) {
+        let commas: Vec<bool> = fk.iter().map(|&i| lines[i].ends_with(',')).collect();
+        let mut block: Vec<String> = fk
+            .iter()
+            .map(|&i| lines[i].trim_end_matches(',').to_owned())
+            .collect();
+        let name = |l: &str| {
+            l["  CONSTRAINT `".len()..]
+                .split('`')
+                .next()
+                .unwrap_or("")
+                .to_lowercase()
+        };
+        block.sort_by_key(|l| name(l));
+        for ((&i, l), c) in fk.iter().zip(block).zip(commas) {
+            lines[i] = if c { format!("{l},") } else { l };
+        }
+    }
     // MySQL leaves out the table's collation when it is its character
     // set's default, except for `utf8mb4`.
     if let Some(last) = lines.last_mut()

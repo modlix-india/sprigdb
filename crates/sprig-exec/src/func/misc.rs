@@ -677,6 +677,38 @@ pub struct SessionInfo {
     /// The vector indexes the planner's vector path searches; `None`
     /// where none are served.
     pub vectors: Option<std::sync::Arc<dyn super::vecsearch::VectorIndexes>>,
+    /// What waits for `SLEEP(n)`; `None` where `SLEEP` isn't served.
+    pub sleeper: Option<std::sync::Arc<dyn Sleeper>>,
+}
+
+/// `SLEEP(n)` inside a query (SE1371): the session's wait, which the
+/// gateway makes interruptible (`KILL QUERY`, the statement's time limit)
+/// and keeps off the runtime's worker threads.
+pub trait Sleeper: Send + Sync + std::fmt::Debug {
+    /// Waits `d`; `true` when the wait was cut short (`SLEEP` then gives 1,
+    /// as both servers do), `false` after the whole wait (0).
+    fn sleep(&self, d: std::time::Duration) -> bool;
+}
+
+/// `SLEEP(n)`: 0 after waiting `n` seconds, 1 when the wait was
+/// interrupted. A `NULL` or negative `n` waits nothing (SE1371).
+pub(crate) fn sleep(a: Node) -> Node {
+    let ty = ExprType::int(21, false);
+    Node::new(ty, "sleep", move |ctx, row| {
+        let v = a.eval(ctx, row)?;
+        let secs = crate::conv::to_f64(ctx, &v).unwrap_or(0.0);
+        let secs = if secs.is_finite() {
+            secs.clamp(0.0, 1e9)
+        } else {
+            0.0
+        };
+        let Some(s) = ctx.session.info.sleeper.clone() else {
+            return Err(SqlError::unsupported("SLEEP here"));
+        };
+        Ok(Value::Int(i64::from(
+            s.sleep(std::time::Duration::from_secs_f64(secs)),
+        )))
+    })
 }
 
 /// The session's own values: `DATABASE()`, `USER()`, ... (none takes an
@@ -694,6 +726,9 @@ pub(crate) fn session_value(name: &str, env: Env<'_>) -> Result<Node> {
         "LAST_INSERT_ID" => (ExprType::int(21, true), "last_insert_id()"),
         "ROW_COUNT" => (ExprType::int(21, false), "row_count()"),
         "FOUND_ROWS" => (ExprType::int(21, true), "found_rows()"),
+        // MariaDB's `SESSION_USER()` is the account, as `CURRENT_USER()`
+        // (`app@%`); MySQL's is `USER()` (`app@<client host>`) (SE1360).
+        "SESSION_USER" if env.maria() => (s(384), "current_user()"),
         "USER" | "SESSION_USER" | "SYSTEM_USER" => {
             (s(if env.maria() { 384 } else { 288 }), "user()")
         }

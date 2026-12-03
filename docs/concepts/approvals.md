@@ -38,14 +38,14 @@ SHOW SPRIG RECOMMENDATIONS FOR TABLE orders;
 | `index.drop` | Drop or retire an index | `auto_index.mode` | table |
 | `vector.ann` | Build an approximate-nearest-neighbour (HNSW) graph for a vector index | `vector.auto_ann` | table |
 | `graph.partition` | Partition a graph | `graph.auto_partition` | table |
-| `shard.split` | Split a shard | `sharding.mode` | database |
-| `shard.merge` | Merge shards | `sharding.mode` | database |
-| `shard.move` | Move a shard to another cluster in the DC | `sharding.mode` | database |
+| `shard.split` | Split a shard (earlier MariaDB layout) | none now | database |
+| `shard.merge` | Merge shards (earlier MariaDB layout) | none now | database |
+| `shard.move` | Move a shard to another cluster in the DC (earlier MariaDB layout) | none now | database |
 | `advisor.design` | Choose table groups and distribution keys | `advisor.mode` | database |
 | `advisor.rekey` | Re-key a table group | `advisor.mode` | database |
 | `advisor.reference` | Mark a table as a reference table (today it stays unsharded) | `advisor.mode` | database |
 | `advisor.lookup` | Create a global lookup index | `advisor.mode` | database |
-| `balancer.move` | Move a tenant to another cluster | `balancer.mode` | tenant |
+| `balancer.move` | Move a tenant to another cluster (earlier MariaDB layout) | `balancer.mode` | dc |
 | `dc.move` | Move a tenant to another data centre (planned for N3) | none yet | tenant |
 | `standby.create` | Create a standby in another data centre (planned for N3) | `failover.standby_mode` | tenant |
 | `standby.drop` | Drop a standby (planned for N3) | `failover.standby_mode` | tenant |

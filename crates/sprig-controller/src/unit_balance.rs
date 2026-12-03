@@ -4,7 +4,7 @@
 //! ```text
 //! nodes    := node records; usable = active, placing units, gateway ready
 //! units    := unit descriptors (voters, learners, home, pending and last move)
-//! actions  := sprig_balancer::nodes::plan(nodes, units)   (home moves first,
+//! actions  := nodes::plan(nodes, units)   (home moves first,
 //!             then replica moves within balancer.max_concurrent_moves_per_dc)
 //! balancer.mode auto:            a home move rewrites the descriptor's home
 //!                                (the new home's node asks for the
@@ -19,13 +19,17 @@
 //! interface, so a controller failover loses nothing (the next leader plans
 //! again from them). A DC with no node placing units per tenant plans
 //! nothing.
+//!
+//! [`nodes`] is the planner, pure over what the loop read; [`placement`]
+//! places a new tenant's unit (the tenants loop calls it). Both came from
+//! the balancer crate, with its four `balancer.*` keys the loop reads (now in
+//! [`crate::settings`]), when that crate went in P3 slice 15.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
 use serde::Serialize;
-use sprig_balancer::nodes::{self, Action, Node, Rules, Unit};
 use sprig_catalog::units::{self, NODE_ACTIVE};
 use sprig_common::Result;
 use sprig_common::ids::DcId;
@@ -33,6 +37,11 @@ use sprig_meta::MetaStore;
 use sprig_settings::{LiveSettings, SettingCtx};
 
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler};
+
+pub mod nodes;
+pub mod placement;
+
+use nodes::{Action, Node, Rules, Unit};
 
 /// A unit never goes back to a node it left within this long.
 pub const NO_RETURN: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -72,20 +81,20 @@ pub struct Knobs {
 /// Reads the balancer's settings (defaults without `live`).
 #[must_use]
 pub fn knobs(live: Option<&(LiveSettings, DcId)>) -> Knobs {
-    use sprig_balancer::settings as s;
+    use crate::settings as s;
     let (mode, interval, pending, cooldown_h) = match live {
         Some((l, dc)) => {
             let ctx = SettingCtx::process(dc);
             (
-                l.get(&s::MODE, &ctx).into_owned(),
-                l.get(&s::INTERVAL_SECONDS, &ctx),
+                l.get(&s::BALANCER_MODE, &ctx).into_owned(),
+                l.get(&s::BALANCER_INTERVAL_SECONDS, &ctx),
                 l.get(&s::MAX_CONCURRENT_MOVES_PER_DC, &ctx),
                 l.get(&s::SHARD_COOLDOWN_HOURS, &ctx),
             )
         }
         None => (
-            s::MODE.default.clone().into_owned(),
-            s::INTERVAL_SECONDS.default,
+            s::BALANCER_MODE.default.clone().into_owned(),
+            s::BALANCER_INTERVAL_SECONDS.default,
             s::MAX_CONCURRENT_MOVES_PER_DC.default,
             s::SHARD_COOLDOWN_HOURS.default,
         ),

@@ -1931,6 +1931,22 @@ impl Node {
         self.inner.store.entries(group, from, to)
     }
 
+    /// [`Node::log_entries`], stopping once the entries read hold more
+    /// than `max_bytes` (at least one is read): for readers that size
+    /// their reads by bytes (the backup archive, observers' catch-up).
+    ///
+    /// # Errors
+    /// The log store failed to read.
+    pub fn log_entries_capped(
+        &self,
+        group: GroupId,
+        from: u64,
+        to: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<Entry>, RaftError> {
+        self.inner.store.entries_capped(group, from, to, max_bytes)
+    }
+
     /// The lowest index of `group` in this node's log store. Doesn't take
     /// the group's lock.
     #[must_use]

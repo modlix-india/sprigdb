@@ -979,16 +979,11 @@ fn compile_expr(def: &TableDef, text: &str) -> std::result::Result<CExpr, String
     match c.compile(&e) {
         Ok(x) => Ok(x),
         // What the single-table compiler doesn't have, the expression
-        // engine may.
-        Err(_) => exec_expr(def, &e).map_err(|why| format!("the expression {text} ({why})")),
+        // engine may: at the statement's time (SE1370: a default of
+        // `EXTRACT(YEAR FROM CURRENT_TIMESTAMP(6))` stored 1970).
+        Err(_) => exec_expr_with(def, &e, false, true, None)
+            .map_err(|why| format!("the expression {text} ({why})")),
     }
-}
-
-/// `e`, an expression of `def`'s own columns, compiled by the expression
-/// engine for both ports. Columns whose stored values it would misread
-/// (`ENUM`, `SET`, `BIT`, `JSON`) are refused.
-fn exec_expr(def: &TableDef, e: &sqlparser::ast::Expr) -> std::result::Result<CExpr, String> {
-    exec_expr_in(def, e, false)
 }
 
 /// `e`, a value that reads no column (`NOW() + INTERVAL 7 DAY`,
@@ -1056,14 +1051,6 @@ impl sprig_plan::catalog::Catalog for WithSequences<'_> {
             )),
         }
     }
-}
-
-fn exec_expr_in(
-    def: &TableDef,
-    e: &sqlparser::ast::Expr,
-    value: bool,
-) -> std::result::Result<CExpr, String> {
-    exec_expr_with(def, e, value, value, None)
 }
 
 /// 1305 for a function only MariaDB has, named as the statement writes it
@@ -2603,9 +2590,9 @@ mod tests {
         assert_eq!(t.columns[0].collation, Some(Collation::Utf8mb4GeneralCi));
         assert!(t.columns[0].mb3);
         // A collation the engine doesn't have, another engine, a foreign key.
-        let c = "CREATE TABLE `t` (\n  `a` varchar(10) COLLATE utf8mb4_swedish_ci NOT NULL,\n  PRIMARY KEY (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let c = "CREATE TABLE `t` (\n  `a` varchar(10) COLLATE utf8mb4_vietnamese_ci NOT NULL,\n  PRIMARY KEY (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
         let e = parse(ObjectId(1), 1, DbId(1), c).unwrap_err();
-        assert!(e.contains("utf8mb4_swedish_ci"), "{e}");
+        assert!(e.contains("utf8mb4_vietnamese_ci"), "{e}");
         let m = "CREATE TABLE `t` (\n  `a` int(11) NOT NULL,\n  PRIMARY KEY (`a`)\n) ENGINE=MyISAM";
         assert!(parse(ObjectId(1), 1, DbId(1), m).is_err());
         let f = "CREATE TABLE `t` (\n  `a` int(11) NOT NULL,\n  `b` int(11) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `b` (`b`),\n  CONSTRAINT `fk` FOREIGN KEY (`b`) REFERENCES `p` (`id`)\n) ENGINE=InnoDB";
@@ -2801,7 +2788,7 @@ mod tests {
         );
         assert!(
             check_create(
-                "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9) COLLATE utf8mb4_swedish_ci)"
+                "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9) COLLATE utf8mb4_vietnamese_ci)"
             )
             .is_err()
         );

@@ -269,7 +269,7 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         }
         "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURDATE"
         | "CURRENT_DATE" | "CURTIME" | "CURRENT_TIME" | "UTC_TIMESTAMP" | "UTC_DATE"
-        | "UTC_TIME" => {
+        | "UTC_TIME" | "SYSDATE" => {
             arity(name, &nodes, 0, 1)?;
             datetime::current(name, &nodes, env)
         }
@@ -634,6 +634,10 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         "RAND" => {
             arity(name, &nodes, 0, 1)?;
             Ok(numeric::rand(nodes.into_iter().next()))
+        }
+        "SLEEP" => {
+            let [a] = take(name, nodes)?;
+            Ok(misc::sleep(a))
         }
         "ROW" => Err(crate::expr::row::operand_columns(1)),
         "CONVERT_USING" => {

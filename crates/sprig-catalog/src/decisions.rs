@@ -20,8 +20,7 @@
 //! - [`CatalogDecisionLog`] writes to the tenant's catalog records through
 //!   a [`RecordStore`], buffering up to [`BUFFER_LIMIT`] decisions per
 //!   process while they are unreachable;
-//! - [`MemDecisionLog`] keeps them in memory (tests and the fleet
-//!   simulator).
+//! - [`MemDecisionLog`] keeps them in memory (tests).
 //!
 //! **Times** travel as microseconds since the epoch, as in the other
 //! catalog modules.
@@ -31,10 +30,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use sprig_catalog::records::{Pk, RecordStore, RecordTx, RowTable, next_ids};
-use sprig_catalog::{Migration, Module};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
+
+use crate::records::{Pk, RecordStore, RecordTx, RowTable, next_ids};
+use crate::{Migration, Module};
 
 /// The module name in the catalog's format records.
 pub const MODULE: &str = "decisions";
@@ -51,7 +51,7 @@ pub const COUNTER: &str = "decision";
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static DECISIONS_MIGRATIONS: &[Migration] = &[];
 
-/// The module, for [`Migrator::new`](sprig_catalog::Migrator::new) and
+/// The module, for [`Migrator::new`](crate::Migrator::new) and
 /// the catalog's `BootstrapHooks.modules`.
 pub const DECISIONS_MODULE: Module = Module {
     name: MODULE,
@@ -345,9 +345,9 @@ impl DecisionStore {
         keep: impl Fn(&DecisionRow) -> bool + Send,
     ) -> Result<Vec<DecisionRow>> {
         let lo = BY_TIME.key(&Pk::new().raw(&at_key(since_us)));
-        let hi = sprig_catalog::records::prefix_end(&BY_TIME.prefix());
+        let hi = crate::records::prefix_end(&BY_TIME.prefix());
         let base = BY_TIME.prefix().len();
-        let entries = sprig_catalog::records::scan_all(rec, &lo, &hi).await?;
+        let entries = crate::records::scan_all(rec, &lo, &hi).await?;
         let mut out = Vec::new();
         for (k, _) in entries.iter().rev() {
             if out.len() >= limit as usize {

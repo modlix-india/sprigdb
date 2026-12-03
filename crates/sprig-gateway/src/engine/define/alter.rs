@@ -781,7 +781,7 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     }
                 }
                 for f in raw.fks {
-                    add_fk(d, f)?;
+                    add_fk(d, f, cx.mysql)?;
                 }
                 for (n, e) in raw.checks {
                     add_check(d, n, e)?;

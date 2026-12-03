@@ -12,8 +12,6 @@ publish.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 mysql_async.workspace = true
-# The fleet simulator drives the real planner and scheduler.
-sprig-balancer.workspace = true
 sprig-binlog.workspace = true
 sprig-catalog.workspace = true
 sprig-common.workspace = true

@@ -5648,26 +5648,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sprig-balancer"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "futures",
- "metrics",
- "mysql_async",
- "proptest",
- "serde",
- "serde_json",
- "sprig-catalog",
- "sprig-common",
- "sprig-meta",
- "sprig-settings",
- "sprig-shard",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "sprig-binlog"
 version = "0.0.1"
 dependencies = [
@@ -5783,7 +5763,6 @@ dependencies = [
  "sprig-ai",
  "sprig-approvals",
  "sprig-auth",
- "sprig-balancer",
  "sprig-binlog",
  "sprig-catalog",
  "sprig-cluster",
@@ -5986,7 +5965,6 @@ dependencies = [
  "sprig-approvals",
  "sprig-auth",
  "sprig-backup",
- "sprig-balancer",
  "sprig-binlog",
  "sprig-catalog",
  "sprig-cluster",
@@ -6649,7 +6627,6 @@ dependencies = [
  "mysql_async",
  "serde",
  "serde_json",
- "sprig-balancer",
  "sprig-binlog",
  "sprig-catalog",
  "sprig-common",
@@ -6791,7 +6768,6 @@ dependencies = [
  "sprig-advisor",
  "sprig-approvals",
  "sprig-auth",
- "sprig-balancer",
  "sprig-cluster",
  "sprig-common",
  "sprig-controller",

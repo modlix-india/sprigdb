@@ -46,6 +46,9 @@
 //! - [`records`]: catalog rows as records in the storage engine (the auth
 //!   tables today), versioned changes on them ([`AuthCatalog`]), and their
 //!   in-memory and remote stores;
+//! - [`decisions`]: each tenant's decision log on its catalog records, the
+//!   interface every component writes through, retention and the reads
+//!   behind `sprigctl explain decision`;
 //! - [`ddl`]: the single-shard DDL write path: prepare with
 //!   unversioned marks and an intent row, the physical statement through a
 //!   [`DdlExecutor`](ddl::DdlExecutor), one versioned change to publish;
@@ -60,6 +63,7 @@ pub mod bootstrap;
 pub mod cache;
 pub mod cluster_version;
 pub mod ddl;
+pub mod decisions;
 pub mod infoschema;
 pub mod migrate;
 pub mod node_ca;

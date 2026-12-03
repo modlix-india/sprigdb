@@ -1217,6 +1217,9 @@ impl Engine {
                             Datum::Null
                         }
                         None if c.nullable => Datum::Null,
+                        // A `NOT NULL` ENUM's implicit default is its first
+                        // member, in strict mode too (both servers; SE1380).
+                        None if matches!(c.ty, ColType::Enum { .. }) => c.implicit_default(),
                         None => {
                             let m = format!("Field '{}' doesn't have a default value", c.name);
                             if env.strict {

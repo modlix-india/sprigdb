@@ -182,7 +182,7 @@ impl Cx<'_> {
         let planned = planned?;
         let uses = rec.map(|r| r.uses).unwrap_or_default();
         if uses.is_empty() && unique {
-            return self.derived_rel(subquery, columns, alias.to_owned(), true, inner);
+            return self.derived_rel(subquery, columns, alias.to_owned(), true, inner, None);
         }
         let maria = self.session.persona.is_maria();
         crate::recursive::check_column_list(maria, columns.len(), planned.types.len())?;

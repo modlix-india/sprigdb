@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-477 metrics in 57 groups.
+474 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -154,9 +154,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_balancer_blocked_total` | counter | `guardrail` | sprig-balancer | Balancer moves held back by a guardrail; `guardrail` names it, such as a cooldown or a concurrency limit. Unit: count. |
-| `sprig_balancer_moves_reverted_total` | counter | `after_recovery` | sprig-balancer | Balancer moves that undid an earlier move (thrashing); `after_recovery` is `true` when the reversal followed a cluster's recovery. Unit: count. |
-| `sprig_balancer_moves_total` | counter | `outcome`, `reason` | sprig-balancer | Moves the balancer decided; `reason` is why (such as relieving a hot cluster or spreading load), `outcome` what became of it. Unit: count. |
 | `sprig_balancer_plan_duration_seconds` | histogram | - | sprig-controller | Time of one balancer planning pass in the data centre. Unit: seconds. |
 | `sprig_balancer_unit_moves_total` | counter | `kind`, `outcome` | sprig-controller | Engine unit moves the balancer planned; `kind` is `replica` (a copy moves to another node) or `leader` (a voter becomes the unit's home), `outcome` is `scheduled` (written into the unit's descriptor), `recommended` (logged only, `balancer.mode` not auto) or `failed`. Unit: count. |
 | `sprig_balancer_units` | gauge | `node`, `role` | sprig-controller | Engine units per node as the balancer counts them (a pending move counted as done); `node` is the Raft id, `role` is `voter` (copies held) or `home` (units it should lead). Unit: count. |
