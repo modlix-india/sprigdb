@@ -238,8 +238,15 @@ pub(crate) fn client_text(
             string_value(b, lex.no_backslash_escapes)
         };
         // A binary client's string past ASCII, not introduced: its bytes.
+        // So is a UTF-8 client's string whose bytes aren't UTF-8, as
+        // PyMySQL and mysqlclient send a byte value (`'7\xE7\x9F'`, no
+        // `_binary`): both servers keep its bytes in a BLOB and refuse it
+        // (1366) for a text column, as they do `_binary X'..'` (SE1387).
         let bytes = || {
-            if !binary || b.is_ascii() || !matches!(t.kind, TokenKind::String) {
+            if !(binary || utf8) || b.is_ascii() || !matches!(t.kind, TokenKind::String) {
+                return None;
+            }
+            if utf8 && std::str::from_utf8(b).is_ok() {
                 return None;
             }
             let next = tokens[i + 1..].iter().find(|t| !t.kind.is_trivia());
@@ -508,6 +515,19 @@ mod tests {
             )
             .as_deref(),
             Some(&b"SELECT _binary X'FF00', _latin1 X'FC', '\xc3\xbc'"[..])
+        );
+        // A UTF-8 client's string that isn't UTF-8 (a driver's byte
+        // value): its bytes; a UTF-8 one stays as written (SE1387).
+        assert_eq!(
+            client_text(
+                b"INSERT INTO t VALUES (1, '7\xe7\x9f', '\xc3\xbc', 'a\\0\x80')",
+                &Client::Utf8,
+                lex
+            )
+            .as_deref(),
+            Some(
+                &b"INSERT INTO t VALUES (1, _binary X'37E79F', '\xc3\xbc', _binary X'610080')"[..]
+            )
         );
         // `N'..'` keeps its bytes as utf8mb3 (SE1023).
         assert_eq!(

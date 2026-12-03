@@ -68,6 +68,16 @@ fn extract_in_a_default() {
 }
 
 #[test]
+fn comments_keep_utf8mb3_characters() {
+    let s = shown(
+        "CREATE TABLE t1 (i int COMMENT 'a\u{2601}\u{1F40D}', KEY k (i) COMMENT 'k\u{1F40D}') COMMENT='t\u{1F40D}\u{1F070}x'",
+    );
+    assert!(s.contains("COMMENT 'a\u{2601}?'"), "{s}");
+    assert!(s.contains("KEY `k` (`i`) COMMENT 'k?'"), "{s}");
+    assert!(s.contains("COMMENT='t??x'"), "{s}");
+}
+
+#[test]
 fn definition_errors_are_the_servers() {
     assert_eq!(
         shown("create table z1 (a int, a int)"),
@@ -129,6 +139,17 @@ fn alter_phases_follow_the_server() {
     assert_eq!(e.message, "Can't DROP COLUMN `c`; check that it exists");
     let d3 = alter(&d, "create unique index i2 on z1 (b desc)", &cx()).unwrap();
     assert!(render(&d3).contains("UNIQUE KEY `i2` (`b` DESC),\n  KEY `k` (`a`)"));
+    // A table option, a comma, then another clause (SE1388).
+    let d4 = alter(
+        &d,
+        "alter table z1 comment 'x', add c int, engine=InnoDB, modify b int comment 'm'",
+        &cx(),
+    )
+    .unwrap();
+    let s = render(&d4);
+    assert!(s.contains("`c` int(11) DEFAULT NULL"), "{s}");
+    assert!(s.contains("`b` int(11) DEFAULT NULL COMMENT 'm'"), "{s}");
+    assert!(s.ends_with("COMMENT='x'"), "{s}");
 }
 
 /// Compares the engine's output with what the oracle printed, for a corpus

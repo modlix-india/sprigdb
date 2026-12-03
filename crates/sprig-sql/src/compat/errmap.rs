@@ -268,9 +268,16 @@ pub fn reworded(e: &WireError) -> Option<WireError> {
             // MySQL counts from 1 (MySQL Connector/J's suite checks it).
             let named = mysql_column_names(m);
             let text = named.as_deref().unwrap_or(m);
-            let msg = match text.strip_suffix(" at row 0") {
-                Some(head) => format!("{head} at row 1"),
-                None => named?,
+            let first_row = text
+                .strip_suffix(" at row 0")
+                .map(|h| format!("{h} at row 1"));
+            let msg = match (first_row, named) {
+                (Some(msg), _) | (None, Some(msg)) => msg,
+                // Already in MySQL's words (the engine words it per port):
+                // only 1366's SQLSTATE differs. MySQL Connector/J reads a
+                // `22` state as a data truncation and rewords the message.
+                (None, None) if e.code == 1366 && e.sqlstate != *b"HY000" => m.to_owned(),
+                (None, None) => return None,
             };
             let state = if e.code == 1366 {
                 *b"HY000"
@@ -693,5 +700,27 @@ mod tests {
             reworded(&e).unwrap().message,
             "Incorrect integer value: 'x' for column 'n' at row 1"
         );
+    }
+
+    #[test]
+    fn mysql_worded_1366_takes_mysqls_state() {
+        let e = WireError::new(
+            1366,
+            *b"22007",
+            "Incorrect integer value: 'eight' for column 'n' at row 2".to_owned(),
+        );
+        let m = reworded(&e).unwrap();
+        assert_eq!(m.sqlstate, *b"HY000");
+        assert_eq!(m.message, e.message);
+        // Already MySQL's in full: nothing to do.
+        let e = WireError::new(1366, *b"HY000", e.message);
+        assert!(reworded(&e).is_none());
+        // 1292 keeps 22007 on both servers.
+        let e = WireError::new(
+            1292,
+            *b"22007",
+            "Incorrect date value: 'x' for column 'd' at row 1".to_owned(),
+        );
+        assert!(reworded(&e).is_none());
     }
 }

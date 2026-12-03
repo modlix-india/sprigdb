@@ -330,6 +330,17 @@ fn subqueries_derived_tables_and_unions() {
         "SELECT d.id, (SELECT COUNT(*) FROM emp e WHERE e.dept = d.id), (SELECT MAX(e.sal) FROM emp e WHERE e.dept = d.id) FROM dept d ORDER BY d.id",
     );
     assert_eq!(rows, ["10|2|200.00", "20|2|300.00", "40|0|NULL"]);
+    // A subquery inside a subquery that reads the outermost query (two
+    // levels out): per outer row, not once with the wrong row's values
+    // (SE1389).
+    let (rows, _, _) = run(
+        "SELECT d.id, (SELECT COUNT(*) FROM emp e WHERE e.id IN (SELECT e2.id FROM emp e2 WHERE e2.dept = d.id)) FROM dept d ORDER BY d.id",
+    );
+    assert_eq!(rows, ["10|2", "20|2", "40|0"]);
+    let (rows, _, _) = run(
+        "SELECT d.id FROM dept d WHERE (SELECT MAX(e.sal) FROM emp e WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.id = e.id AND e2.dept = d.id)) > 150 ORDER BY d.id",
+    );
+    assert_eq!(rows, ["10", "20"]);
     let (rows, _, _) = run("SELECT name FROM emp WHERE sal = (SELECT MAX(sal) FROM emp)");
     assert_eq!(rows, ["ann"]);
     let (rows, _, _) = run(

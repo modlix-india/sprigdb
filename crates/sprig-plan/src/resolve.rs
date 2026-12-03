@@ -656,6 +656,18 @@ pub(crate) fn scope_id(s: &Scope<'_>) -> *const () {
     std::ptr::from_ref(s).cast()
 }
 
+/// A name answered by a block two or more levels out, with no dependent
+/// path recording it: refused (1235). An outer slot reads the block just
+/// around the subquery, so it would read the wrong row (the middle
+/// block's); the subquery around it then takes the dependent path, which
+/// binds the name to its value (SE1389).
+fn two_levels_out(seen: &[*const ()]) -> Result<()> {
+    if seen.len() > 1 {
+        return Err(unsupported("a subquery that reads a query two levels out"));
+    }
+    Ok(())
+}
+
 /// Shifts an expression of an enclosing block into a subquery's slots.
 fn to_outer(e: &Expr) -> Expr {
     exprs::remap(e, &|s| s + OUTER_BASE)
@@ -1140,6 +1152,7 @@ impl Cx<'_> {
                         if let Some(r) = self.recorded(&[name], &e, &seen)? {
                             return Ok(r);
                         }
+                        two_levels_out(&seen)?;
                         self.outer_refs += 1;
                         return Ok(to_outer(&e));
                     }
@@ -1180,6 +1193,7 @@ impl Cx<'_> {
                 if let Some(r) = self.recorded(&parts, &e, &seen)? {
                     return Ok(r);
                 }
+                two_levels_out(&seen)?;
                 self.outer_refs += 1;
                 return Ok(to_outer(&e));
             }

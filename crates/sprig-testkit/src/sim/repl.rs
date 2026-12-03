@@ -522,7 +522,19 @@ impl ReplCluster {
             }
             for id in 1..=self.cfg.nodes {
                 let Some(e) = self.engine(id) else { continue };
-                let s = self.sum(&e, tenant);
+                // A replica that led before the heal may still believe it
+                // leads: its reads fail retryably (39110) until it hears of
+                // the new term. `sum` blocks the simulation while it waits,
+                // so wait here, in simulated time, for it to step down; a
+                // wrong sum fails at once.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                let s = loop {
+                    let s = self.sum(&e, tenant);
+                    if s.is_some() || tokio::time::Instant::now() > deadline {
+                        break s;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
                 if s != Some(want) {
                     return Err(format!(
                         "repl: n{id} ends with tenant {tenant}'s accounts summing to {s:?}, not {want}"

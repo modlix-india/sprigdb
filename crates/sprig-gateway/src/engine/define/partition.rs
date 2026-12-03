@@ -385,7 +385,7 @@ fn part_options(p: &mut P<'_>) -> Result<Option<String>, Fail> {
             p.ident()?;
         } else if p.eat("COMMENT") {
             p.eat_op("=");
-            comment = Some(p.string()?);
+            comment = Some(p.comment()?);
         } else if p.is("DATA") || p.is("INDEX") {
             p.i += 1;
             p.want("DIRECTORY")?;

@@ -10,6 +10,10 @@
 //! - MySQL's operator precedence where `sqlparser`'s differs (SE1176):
 //!   `||` is `OR`, at `OR`'s precedence; `^` binds tighter than `*`; the
 //!   unary `-`, `+` and `~` bind tighter than every binary operator;
+//! - `XOR` between `AND` and `OR` (sqlparser puts it above `=`), and the
+//!   `BINARY x` cast as tight as a unary operator (sqlparser reads a whole
+//!   expression after it, so `h LIKE BINARY 'a%' AND ...` lost the `AND`;
+//!   SE1389);
 //! - `PIPES_AS_CONCAT`'s `||`: the gateway's engine text spells it `|/`
 //!   (`sprig_sql::lex::versioned::engine_text_with`), which this dialect
 //!   reads as `CONCAT(a, b)` between `^` and the unary operators, as both
@@ -30,6 +34,8 @@ const CARET: u8 = 42;
 const CONCAT: u8 = 43;
 /// The operand of a unary `-`, `+` or `~`: above every binary operator.
 const UNARY: u8 = 44;
+/// `XOR`: below `AND` (10), above `OR` (5).
+const XOR: u8 = 7;
 
 /// `CONCAT(left, right)`: what `PIPES_AS_CONCAT`'s `||` means.
 fn concat(left: Expr, right: Expr) -> Expr {
@@ -353,6 +359,16 @@ impl Dialect for SprigMySql {
             parser.advance_token();
             return Some(interval(parser));
         }
+        // `BINARY x`: a cast of the operand alone.
+        if parser.peek_keyword(Keyword::BINARY) {
+            parser.advance_token();
+            return Some(parser.parse_subexpr(UNARY).map(|e| Expr::Cast {
+                kind: ast::CastKind::Cast,
+                expr: Box::new(e),
+                data_type: ast::DataType::Binary(None),
+                format: None,
+            }));
+        }
         // MariaDB's `NEXT VALUE FOR s` and `PREVIOUS VALUE FOR s`: calls of
         // `NEXTVAL(s)` and `LASTVAL(s)`.
         if let Some(f) = value_for(parser) {
@@ -436,6 +452,7 @@ impl Dialect for SprigMySql {
             Token::StringConcat => Some(Ok(self.prec_value(sqlparser::dialect::Precedence::Or))),
             Token::PGSquareRoot => Some(Ok(CONCAT)),
             Token::Caret => Some(Ok(CARET)),
+            Token::Word(ref w) if w.keyword == Keyword::XOR => Some(Ok(XOR)),
             _ => M.get_next_precedence(parser),
         }
     }
@@ -644,6 +661,24 @@ mod tests {
         assert_eq!(one("SELECT -1 |/ 2"), "SELECT concat(-1, 2)");
         assert_eq!(one("SELECT 2 ^ 3 |/ 4"), "SELECT 2 ^ concat(3, 4)");
         assert_eq!(one("SELECT 1 |/ 2 |/ 3"), "SELECT concat(concat(1, 2), 3)");
+        // `XOR` below `=` and `AND`, above `OR` (SE1389): `(a > 1) XOR (b < 3)`,
+        // `((a AND b) XOR c) OR d`.
+        let t = tree("SELECT a > 1 XOR b < 3");
+        assert!(t.contains("op: Xor, right: BinaryOp"), "{t}");
+        let t = tree("SELECT a AND b XOR c OR d");
+        assert!(
+            t.starts_with("BinaryOp { left: BinaryOp { left: BinaryOp { left: Identifier"),
+            "{t}"
+        );
+        assert!(t.find("op: And") < t.find("op: Xor") && t.find("op: Xor") < t.find("op: Or"));
+        // `BINARY x` casts `x` alone.
+        let t = tree("SELECT h LIKE BINARY 'a%' AND h LIKE BINARY '%b'");
+        assert!(t.starts_with("BinaryOp { left: Like"), "{t}");
+        assert!(t.contains("op: And"), "{t}");
+        assert_eq!(
+            one("SELECT BINARY 'a' = 'A'"),
+            "SELECT CAST('a' AS BINARY) = 'A'"
+        );
     }
 
     #[test]

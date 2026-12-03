@@ -368,6 +368,17 @@ impl P<'_> {
             _ => Err(Fail::Syntax(self.i)),
         }
     }
+    /// A `COMMENT` string as both servers keep it: in utf8mb3, so each
+    /// character past U+FFFF reads `?` (MySQL also warns 1300; SE1388).
+    pub(crate) fn comment(&mut self) -> Result<String, Fail> {
+        let s = self.string()?;
+        if s.chars().all(|c| u32::from(c) <= 0xFFFF) {
+            return Ok(s);
+        }
+        Ok(s.chars()
+            .map(|c| if u32::from(c) > 0xFFFF { '?' } else { c })
+            .collect())
+    }
     /// An unsigned integer literal.
     pub(crate) fn number(&mut self) -> Result<u64, Fail> {
         match self.peek().map(|t| &t.t) {
@@ -797,7 +808,7 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
         if p.eat("USING") || p.eat("TYPE") {
             k.using = Some(index_type(p)?);
         } else if p.eat("COMMENT") {
-            k.comment = Some(p.string()?);
+            k.comment = Some(p.comment()?);
         } else if p.eat("KEY_BLOCK_SIZE") {
             p.eat_op("=");
             p.number()?;
@@ -990,7 +1001,7 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
             p.eat("KEY");
             c.unique = true;
         } else if p.eat("COMMENT") {
-            c.col.comment = Some(p.string()?);
+            c.col.comment = Some(p.comment()?);
         } else if p.eat("INVISIBLE") {
             c.col.invisible = true;
         } else if p.eat("VISIBLE") {
@@ -1208,7 +1219,8 @@ fn default_value(p: &mut P<'_>, cs: &str) -> Result<Default, Fail> {
 /// Table options, as many as there are.
 pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
     loop {
-        p.eat_op(",");
+        let at = p.i;
+        let comma = p.eat_op(",");
         if p.eat("ENGINE") || p.eat("TYPE") {
             p.eat_op("=");
             o.engine = Some(name_or_string(p)?);
@@ -1228,7 +1240,7 @@ pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
             o.auto_increment = Some(p.number()?);
         } else if p.eat("COMMENT") {
             p.eat_op("=");
-            o.comment = Some(p.string()?);
+            o.comment = Some(p.comment()?);
         } else if p.eat("ROW_FORMAT") {
             p.eat_op("=");
             let v = name_or_string(p)?.to_ascii_uppercase();
@@ -1269,6 +1281,11 @@ pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
         } else if let Some(e) = unknown_option(p) {
             return Err(e);
         } else {
+            // A comma before what isn't a table option is the caller's
+            // (`ALTER TABLE t COMMENT 'x', ADD COLUMN j INT`; SE1388).
+            if comma && p.peek().is_some() {
+                p.i = at;
+            }
             return Ok(());
         }
     }
