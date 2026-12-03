@@ -374,6 +374,7 @@ impl Convert<'_> {
         if computed || !self.validate.is_empty() || !self.d1.generated_cols.is_empty() {
             let a = Args {
                 params: &[],
+                param_bytes: &[],
                 env: self.sess.env,
                 now: std::sync::OnceLock::from(self.now),
                 conds: crate::engine::expr::Conds::default(),
@@ -909,6 +910,7 @@ impl Engine {
                 Some(ColDefault::Expr(d)) if d.constant => {
                     let a = Args {
                         params: &[],
+                        param_bytes: &[],
                         env,
                         now: std::sync::OnceLock::from(now),
                         conds: crate::engine::expr::Conds::default(),

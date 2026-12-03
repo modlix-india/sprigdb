@@ -593,6 +593,7 @@ pub(crate) fn named_1020(e: SprigError, table: &str) -> SprigError {
 /// (`assign::check_source`); `None` when it is a string or unknown here.
 fn source_type(def: &TableDef, e: &CExpr) -> Option<String> {
     match e {
+        CExpr::Binary(x, _) => source_type(def, x),
         CExpr::Col(j) => assign::type_name(def.columns.get(*j)?.ty),
         CExpr::Lit(d) => Some(
             match d {
@@ -688,6 +689,7 @@ impl Engine {
         tx.set_env(env);
         let a = Args {
             params,
+            param_bytes: &[],
             env,
             now: std::sync::OnceLock::new(),
             conds: crate::engine::expr::Conds::default(),
@@ -725,6 +727,7 @@ impl Engine {
         };
         let a = Args {
             params,
+            param_bytes: &[],
             env: tx.env(),
             now: std::sync::OnceLock::new(),
             conds: crate::engine::expr::Conds::default(),
@@ -757,6 +760,24 @@ impl Engine {
         found_rows: bool,
         tx: &mut Tx,
     ) -> Result<Outcome> {
+        self.run_part_with(tenant, plan, params, &[], found_rows, tx)
+            .await
+    }
+
+    /// [`Engine::run_part`] with how each parameter reads when a number
+    /// column stores it as a byte string ([`Args::param_bytes`], SE1312).
+    ///
+    /// # Errors
+    /// As for [`Engine::run_part`].
+    pub(crate) async fn run_part_with(
+        &self,
+        tenant: u64,
+        plan: &Plan,
+        params: &[Datum],
+        param_bytes: &[expr::BytesAs],
+        found_rows: bool,
+        tx: &mut Tx,
+    ) -> Result<Outcome> {
         let sp = if let Some(sp) = tx.held(&plan.table) {
             sp
         } else {
@@ -766,6 +787,7 @@ impl Engine {
         };
         let a = Args {
             params,
+            param_bytes,
             env: tx.env(),
             now: std::sync::OnceLock::new(),
             conds: crate::engine::expr::Conds::default(),
@@ -1018,7 +1040,8 @@ impl Engine {
                 continue;
             }
             let v = typed_read(def, e, &def.columns[*ci], expr::eval(e, &new, a)?);
-            new[*ci] = assign::store(&mut cx, &def.columns[*ci], v)?;
+            let how = expr::stored_bytes(e, def, a);
+            new[*ci] = assign::store_as(&mut cx, &def.columns[*ci], v, how)?;
         }
         // Generated columns follow the columns they read.
         for &ci in &def.generated_cols {
@@ -1123,12 +1146,15 @@ impl Engine {
             // What the statement gives each column: a value, or nothing
             // (the column isn't listed, or its value is `DEFAULT`).
             let mut vals: Vec<Option<Datum>> = vec![None; def.columns.len()];
+            // How each value reads as a byte string in a number column.
+            let mut hows = vec![expr::BytesAs::Number; def.columns.len()];
             for (pos, e) in exprs.iter().enumerate() {
                 if let Some(e) = e {
                     vals[cols[pos]] = Some(
                         expr::eval(e, &[], a)
                             .map_err(|err| expr::qualify_function(err, &plan.db_name))?,
                     );
+                    hows[cols[pos]] = expr::stored_bytes(e, def, a);
                 }
             }
             let mut row = Vec::with_capacity(def.columns.len());
@@ -1182,7 +1208,7 @@ impl Engine {
                         });
                         null_default(c, a.env.mysql)
                     }
-                    Some(v) => assign::store(&mut cx, c, v)?,
+                    Some(v) => assign::store_as(&mut cx, c, v, hows[ci])?,
                     None => match &c.default {
                         Some(ColDefault::Value(d)) => d.clone(),
                         Some(ColDefault::Now) => now_value(c, a)?,
@@ -1272,7 +1298,8 @@ impl Engine {
                                     continue;
                                 }
                                 let v = expr::eval(e, &both, a)?;
-                                new[*ci] = assign::store(&mut cx, &def.columns[*ci], v)?;
+                                let how = expr::stored_bytes(e, def, a);
+                                new[*ci] = assign::store_as(&mut cx, &def.columns[*ci], v, how)?;
                                 both[*ci] = new[*ci].clone();
                             }
                             // Generated columns follow the columns they read.

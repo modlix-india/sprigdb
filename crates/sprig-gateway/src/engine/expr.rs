@@ -117,16 +117,75 @@ pub(crate) enum BytesAs {
     Text,
     /// `X'..'`: text on MariaDB, the bytes' number on MySQL.
     QuotedHex,
+    /// A function's result typed as a hexadecimal literal
+    /// (`COALESCE(0x31)`): the bytes' number on MariaDB, text on MySQL,
+    /// where a function's byte string result is a binary string when a
+    /// column stores it (SE1312).
+    MariaNumber,
 }
 
 impl BytesAs {
     /// Whether the side reads as text under `env`'s persona.
-    fn text(self, env: &Env) -> bool {
+    pub(crate) fn text(self, env: &Env) -> bool {
         match self {
             Self::Number => false,
             Self::Text => true,
             Self::QuotedHex => !env.mysql,
+            Self::MariaNumber => env.mysql,
         }
+    }
+}
+
+/// What a `SELECT` item is, for how a number column stores its byte string
+/// result (SE1312): see [`ItemKind::bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemKind {
+    /// A column (of a table, a derived table or a common table
+    /// expression), or an item of a union: a binary string on both
+    /// servers.
+    Column,
+    /// A literal or a scalar subquery: a hexadecimal literal's bytes'
+    /// number, as the planner types it.
+    Literal,
+    /// Anything else, a function's result.
+    Function,
+}
+
+impl ItemKind {
+    /// How the item reads, `hex` being the planner's type for it.
+    pub(crate) fn bytes(self, hex: bool) -> BytesAs {
+        match (self, hex) {
+            (Self::Literal, true) => BytesAs::Number,
+            (Self::Function, true) => BytesAs::MariaNumber,
+            _ => BytesAs::Text,
+        }
+    }
+
+    /// The kinds of `q`'s result columns, by position; empty (every column
+    /// a [`ItemKind::Column`]) for a union, or a list with `*`.
+    pub(crate) fn of_query(q: &sqlparser::ast::Query) -> Vec<Self> {
+        use sqlparser::ast::{Expr as E, SelectItem as S, SetExpr};
+        let select = match &*q.body {
+            SetExpr::Select(s) => s,
+            SetExpr::Query(q) => return Self::of_query(q),
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let (S::UnnamedExpr(e) | S::ExprWithAlias { expr: e, .. }) = item else {
+                return Vec::new();
+            };
+            let mut e = e;
+            while let E::Nested(x) = e {
+                e = x;
+            }
+            out.push(match e {
+                E::Value(_) | E::Subquery(_) => Self::Literal,
+                E::Identifier(_) | E::CompoundIdentifier(_) => Self::Column,
+                _ => Self::Function,
+            });
+        }
+        out
     }
 }
 
@@ -148,11 +207,62 @@ fn bytes_side<'d>(d: &'d Datum, how: BytesAs, other: &Datum, env: &Env) -> Cow<'
     }
 }
 
+/// Whether column `c` stores a byte string as a number (SE1312): an
+/// integer, `DECIMAL`, `FLOAT`, `DOUBLE` or `YEAR` column.
+pub(crate) fn reads_numbers(c: &Column) -> bool {
+    c.vector.is_none()
+        && matches!(
+            c.ty,
+            ColType::Int { .. }
+                | ColType::Decimal { .. }
+                | ColType::Float
+                | ColType::Double
+                | ColType::Year
+        )
+}
+
+/// How the value of `e`, assigned to a column of `def`'s table, reads when
+/// a number column stores it as a byte string (SE1312): a byte string
+/// column's value (`VALUES(c)` of `ON DUPLICATE KEY UPDATE` too) and what
+/// the expression engine works out are text unless typed as a hexadecimal
+/// literal, and on MySQL text always (a function's result); a parameter,
+/// as [`Args::param_bytes`] says; a literal, as [`CExpr::Binary`] marks it
+/// (else a hexadecimal or bit literal's number).
+pub(crate) fn stored_bytes(e: &CExpr, def: &TableDef, a: &Args<'_>) -> BytesAs {
+    match e {
+        CExpr::Binary(_, how) => *how,
+        CExpr::Col(i) => {
+            let n = def.columns.len();
+            let c = def
+                .columns
+                .get(*i)
+                .or_else(|| i.checked_sub(n).and_then(|j| def.columns.get(j)));
+            match c.map(|c| c.ty) {
+                Some(ColType::Binary { .. } | ColType::VarBinary { .. } | ColType::Blob { .. }) => {
+                    BytesAs::Text
+                }
+                _ => BytesAs::Number,
+            }
+        }
+        CExpr::Exec(x) => {
+            let c = if a.env.mysql { &x.mysql.1 } else { &x.maria.1 };
+            ItemKind::Function.bytes(c.ty().hex)
+        }
+        CExpr::Param(n) => a.param_bytes.get(*n).copied().unwrap_or_default(),
+        _ => BytesAs::Number,
+    }
+}
+
 /// What a statement's expressions are evaluated with.
 #[derive(Debug)]
 pub(crate) struct Args<'a> {
     /// The bound parameters.
     pub params: &'a [Datum],
+    /// How each parameter reads when a number column stores it as a byte
+    /// string (SE1312); a parameter past the end, as a hexadecimal
+    /// literal does. A client's parameters arrive as text; byte strings
+    /// come from a write's own `SELECT` (`multiwrite`).
+    pub param_bytes: &'a [BytesAs],
     /// The session's rules.
     pub env: Env,
     /// The statement's time: seconds since the epoch (UTC) and
@@ -214,6 +324,7 @@ impl<'a> Args<'a> {
     pub(crate) fn of(params: &'a [Datum]) -> Self {
         Self {
             params,
+            param_bytes: &[],
             env: Env::STRICT,
             now: std::sync::OnceLock::new(),
             conds: Conds::default(),
@@ -273,6 +384,11 @@ pub(crate) enum CExpr {
     /// own columns this compiler doesn't have (`CASE`, `COLLATE`,
     /// functions), in a generated column, a `DEFAULT` or a `CHECK`.
     Exec(Arc<ExecExpr>),
+    /// A byte string a number column reads as `.1` says when it stores
+    /// the value (SE1312): `_binary '..'` or MariaDB's `X'..'` assigned to
+    /// an integer, `DECIMAL`, `FLOAT`, `DOUBLE` or `YEAR` column. The value
+    /// is `.0`'s.
+    Binary(Box<CExpr>, BytesAs),
     /// The statement's date or time, cut to `fsp` fractional digits.
     Now {
         /// What of it.
@@ -317,7 +433,9 @@ pub(crate) fn reads_row_or_clock(e: &CExpr) -> bool {
         | CExpr::Or(a, b)
         | CExpr::Xor(a, b)
         | CExpr::Arith(_, a, b) => reads_row_or_clock(a) || reads_row_or_clock(b),
-        CExpr::Not(a) | CExpr::IsNull(a, _) | CExpr::Neg(a) => reads_row_or_clock(a),
+        CExpr::Not(a) | CExpr::IsNull(a, _) | CExpr::Neg(a) | CExpr::Binary(a, _) => {
+            reads_row_or_clock(a)
+        }
         CExpr::In(a, list, _, _) => reads_row_or_clock(a) || list.iter().any(reads_row_or_clock),
         CExpr::Between(a, b, c, _, _) => {
             reads_row_or_clock(a) || reads_row_or_clock(b) || reads_row_or_clock(c)
@@ -547,6 +665,20 @@ impl Compiler<'_> {
             .then_some(BytesAs::Text),
             _ => None,
         }
+    }
+
+    /// `x`, compiled from `e`, as a value assigned to `col`: a byte string
+    /// literal that a number column reads as text (`_binary '..'`, and
+    /// MariaDB's `X'..'`) marked so (SE1312).
+    pub(crate) fn assigned(&self, e: &Expr, x: CExpr, col: &Column) -> CExpr {
+        if reads_numbers(col)
+            && matches!(x, CExpr::Lit(Datum::Bytes(_)))
+            && let Some(how) = self.bytes_as(e, &x)
+            && how != BytesAs::Number
+        {
+            return CExpr::Binary(Box::new(x), how);
+        }
+        x
     }
 
     /// Whether `c` is never a string: a number or another non-string
@@ -2047,6 +2179,7 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
             arith(*op, &x, &y)?
         }
         CExpr::Now { kind, utc, fsp } => now_datum(*kind, *utc, *fsp, a)?,
+        CExpr::Binary(x, _) => eval(x, row, a)?,
         CExpr::Neg(x) => match eval(x, row, a)? {
             Datum::Null => Datum::Null,
             Datum::Int(v) => {
@@ -2447,5 +2580,49 @@ mod tests {
         let big = d(&"9".repeat(40));
         let e = arith(Arith::Mul, &big, &big).unwrap_err();
         assert_eq!(e.protocol().mysql_errno, 1690);
+    }
+
+    #[test]
+    fn select_items_store_byte_strings_by_kind() {
+        use ItemKind::{Column, Function, Literal};
+        let kinds = |sql: &str| {
+            let stmt = sqlparser::parser::Parser::parse_sql(&sprig_plan::dialect::SprigMySql, sql)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let sqlparser::ast::Statement::Query(q) = stmt else {
+                panic!("{sql}");
+            };
+            ItemKind::of_query(&q)
+        };
+        assert_eq!(
+            kinds("SELECT 0x31, (X'31'), (SELECT 0x31), vb, s.vb, COALESCE(0x31) AS c FROM s"),
+            [Literal, Literal, Literal, Column, Column, Function]
+        );
+        assert_eq!(kinds("(SELECT 1, 0x31)"), [Literal, Literal]);
+        assert!(kinds("SELECT 1, 0x31 UNION ALL SELECT 2, 0x32").is_empty());
+        assert!(kinds("SELECT *, 0x31 FROM s").is_empty());
+        let mysql = Env {
+            mysql: true,
+            ..Env::STRICT
+        };
+        let maria = Env {
+            mysql: false,
+            ..Env::STRICT
+        };
+        for (kind, hex, on_mysql, on_maria) in [
+            (Literal, true, false, false),
+            (Literal, false, true, true),
+            (Function, true, true, false),
+            (Function, false, true, true),
+            (Column, true, true, true),
+        ] {
+            let how = kind.bytes(hex);
+            assert_eq!(
+                (how.text(&mysql), how.text(&maria)),
+                (on_mysql, on_maria),
+                "{kind:?} {hex}"
+            );
+        }
     }
 }

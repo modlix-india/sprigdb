@@ -7,7 +7,17 @@
 //! ```
 //! Integers are little-endian. Kind 0 is a raft-rs message: the sender's
 //! applied index (`u64`), then the message (protobuf). Kind 1 is a quiesce
-//! notice (`term u64 | index u64`).
+//! notice (`term u64 | index u64`). Kind 2 is a snapshot chunk (`id u64 |
+//! offset u64 | total u64 | bytes`). Kind 3 is a snapshot offer (`id u64 |
+//! total u64 | index u64 | term u64 | epoch u64 | hash u64 | start u8`) and
+//! kind 4 its answer (`id u64 | total u64 | index u64 | term u64 | epoch u64
+//! | offset u64`): a leader asks a follower how much of a snapshot file it
+//! holds, so a broken transfer resumes there (SE1308). A node of a build
+//! before kinds 3 and 4 drops a frame that holds one (the frame doesn't
+//! decode), so offers and answers always travel in frames of their own, and
+//! a leader whose offer goes unanswered sends the whole file as before.
+//! Bodies longer than these fields are read up to them (later builds may
+//! add fields at the end).
 //!
 //! The applied index lets a replica that was removed (and left a
 //! tombstone) tell a leader that re-added it, having applied past the
@@ -48,6 +58,57 @@ pub(crate) enum Item {
         total: u64,
         data: Vec<u8>,
     },
+    /// A leader is about to send (`start`), or has sent (not `start`), the
+    /// file of snapshot `snap` of `group`, whose bytes hash to `hash`
+    /// ([`crate::snapfile::Fingerprint`]): how much of it does the
+    /// follower hold? `start` also lets the follower drop its other
+    /// unfinished files of the group and begin this one.
+    SnapOffer {
+        group: GroupId,
+        snap: SnapId,
+        hash: u64,
+        start: bool,
+    },
+    /// A follower holds the first `offset` bytes of snapshot `snap`'s file
+    /// of `group` (0: none of it). Sent in answer to a [`Item::SnapOffer`],
+    /// and when a chunk arrives past what it holds (chunks went missing:
+    /// the leader goes back to `offset`).
+    SnapHave {
+        group: GroupId,
+        snap: SnapId,
+        offset: u64,
+    },
+}
+
+/// Which snapshot file a resumable transfer carries: the sending node's
+/// file `id` (a counter of its incarnation `epoch`, random per start),
+/// `total` bytes long, of the snapshot at `index` and `term`. Two transfers
+/// with the same identity carry the same bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SnapId {
+    pub(crate) id: u64,
+    pub(crate) total: u64,
+    pub(crate) index: u64,
+    pub(crate) term: u64,
+    pub(crate) epoch: u64,
+}
+
+impl SnapId {
+    fn put(&self, b: &mut Vec<u8>) {
+        for v in [self.id, self.total, self.index, self.term, self.epoch] {
+            put_u64(b, v);
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            id: r.u64()?,
+            total: r.u64()?,
+            index: r.u64()?,
+            term: r.u64()?,
+            epoch: r.u64()?,
+        })
+    }
 }
 
 /// A decoded frame.
@@ -112,6 +173,30 @@ impl Frame {
                     put_u64(&mut b, *total);
                     b.extend_from_slice(data);
                 }
+                Item::SnapOffer {
+                    group,
+                    snap,
+                    hash,
+                    start,
+                } => {
+                    b.push(3);
+                    put_u64(&mut b, *group);
+                    b.extend_from_slice(&49u32.to_le_bytes());
+                    snap.put(&mut b);
+                    put_u64(&mut b, *hash);
+                    b.push(u8::from(*start));
+                }
+                Item::SnapHave {
+                    group,
+                    snap,
+                    offset,
+                } => {
+                    b.push(4);
+                    put_u64(&mut b, *group);
+                    b.extend_from_slice(&48u32.to_le_bytes());
+                    snap.put(&mut b);
+                    put_u64(&mut b, *offset);
+                }
             }
         }
         b
@@ -165,6 +250,23 @@ impl Frame {
                         offset,
                         total,
                         data: body.get(24..)?.to_vec(),
+                    });
+                }
+                3 => {
+                    let mut br = Reader { b: body, at: 0 };
+                    f.items.push(Item::SnapOffer {
+                        group,
+                        snap: SnapId::read(&mut br)?,
+                        hash: br.u64()?,
+                        start: br.u8()? != 0,
+                    });
+                }
+                4 => {
+                    let mut br = Reader { b: body, at: 0 };
+                    f.items.push(Item::SnapHave {
+                        group,
+                        snap: SnapId::read(&mut br)?,
+                        offset: br.u64()?,
                     });
                 }
                 _ => return None,
@@ -293,6 +395,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // every item kind, one after another
     fn frames_round_trip() {
         let mut msg = Message::default();
         msg.set_msg_type(MessageType::MsgAppend);
@@ -334,7 +437,7 @@ mod tests {
                 assert_eq!((*g, *applied), (42, 77));
                 assert_eq!(dm, &msg);
             }
-            Item::Quiesce { .. } | Item::SnapChunk { .. } => panic!("wrong item"),
+            _ => panic!("wrong item"),
         }
         assert!(matches!(
             got.items[1],
@@ -372,6 +475,70 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // Offers and answers round-trip; a longer body (a later build's
+        // extra field) still reads.
+        let snap = SnapId {
+            id: 5,
+            total: 9 << 20,
+            index: 77,
+            term: 3,
+            epoch: 0xfeed,
+        };
+        let resume = Frame {
+            from: 1,
+            to: 2,
+            items: vec![
+                Item::SnapOffer {
+                    group: 44,
+                    snap,
+                    hash: 0xabcd,
+                    start: true,
+                },
+                Item::SnapHave {
+                    group: 44,
+                    snap,
+                    offset: 3 << 20,
+                },
+            ],
+            ..Frame::default()
+        };
+        let enc = resume.encode();
+        match &Frame::decode(&enc).expect("decodes").items[..] {
+            [
+                Item::SnapOffer {
+                    group: 44,
+                    snap: s1,
+                    hash: 0xabcd,
+                    start: true,
+                },
+                Item::SnapHave {
+                    group: 44,
+                    snap: s2,
+                    offset,
+                },
+            ] => {
+                assert_eq!((*s1, *s2, *offset), (snap, snap, 3 << 20));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut longer_have = Frame {
+            from: 1,
+            to: 2,
+            ..Frame::default()
+        }
+        .encode();
+        let at = longer_have.len() - 4;
+        longer_have[at..].copy_from_slice(&1u32.to_le_bytes());
+        longer_have.push(4);
+        put_u64(&mut longer_have, 44);
+        longer_have.extend_from_slice(&56u32.to_le_bytes());
+        snap.put(&mut longer_have);
+        put_u64(&mut longer_have, 7);
+        put_u64(&mut longer_have, 0xdead);
+        assert!(matches!(
+            &Frame::decode(&longer_have).expect("decodes").items[..],
+            [Item::SnapHave { offset: 7, .. }]
+        ));
         // Truncated or padded frames are refused.
         assert!(Frame::decode(&b[..b.len() - 1]).is_none());
         let mut longer = b.clone();

@@ -73,6 +73,9 @@ pub(crate) struct MultiWrite {
     /// When the rows may be written a batch at a time as the `SELECT`
     /// finds them (SE1230); `None`: they are collected first.
     pub stream: Option<StreamRule>,
+    /// What each of the `SELECT`'s items is, for how a number column
+    /// stores a byte string value (SE1312).
+    pub kinds: Vec<super::expr::ItemKind>,
 }
 
 /// What lets a [`MultiWrite`] write its rows as its `SELECT` finds them
@@ -1005,11 +1008,16 @@ fn plans(
             .collect(),
     );
     let stream = stream_rule(cx, &p, &fs, &chosen, &sets, &targets, &g, opts);
+    let kinds = match &stmt {
+        Statement::Query(q) => super::expr::ItemKind::of_query(q),
+        _ => Vec::new(),
+    };
     Ok(Some(MultiWrite {
         select: g,
         targets,
         update: p.update,
         stream,
+        kinds,
     }))
 }
 
@@ -1291,6 +1299,11 @@ struct Writer<'a> {
     changed: u64,
     conds: Vec<super::assign::Condition>,
     params: Vec<Datum>,
+    /// Per target, how each of its parameters reads when a number column
+    /// stores it as a byte string: a value the `SELECT` typed as a
+    /// hexadecimal or bit literal as its bytes' number, any other byte
+    /// string as text (SE1312). Empty until the `SELECT` is planned.
+    param_bytes: Vec<Vec<super::expr::BytesAs>>,
     /// The runtime the streamed batches' writes run on.
     runtime: tokio::runtime::Handle,
     /// The plan let the rows come a batch at a time ([`RowStream::streams`]).
@@ -1323,9 +1336,10 @@ impl Writer<'_> {
                 self.params.clear();
                 self.params.extend(t.values.iter().map(|&i| row[i].clone()));
                 self.params.extend(key.iter().cloned());
+                let bytes = self.param_bytes.get(n).map_or(&[][..], Vec::as_slice);
                 let o = self
                     .engine
-                    .run_part(self.tenant, &t.plan, &self.params, false, tx)
+                    .run_part_with(self.tenant, &t.plan, &self.params, bytes, false, tx)
                     .await?;
                 self.matched += 1;
                 self.changed += o.affected;
@@ -1362,8 +1376,31 @@ impl Writer<'_> {
     }
 }
 
+impl Writer<'_> {
+    /// Notes how the `SELECT`'s columns read as byte strings
+    /// ([`Writer::param_bytes`]).
+    fn typed(&mut self, columns: &[sprig_plan::Column]) {
+        use super::expr::ItemKind;
+        let w = self.w;
+        let how = |i: usize| {
+            let kind = w.kinds.get(i).copied().unwrap_or(ItemKind::Column);
+            kind.bytes(columns.get(i).is_some_and(|c| c.ty.hex))
+        };
+        self.param_bytes = w
+            .targets
+            .iter()
+            .map(|t| t.values.iter().map(|&i| how(i)).collect())
+            .collect();
+    }
+}
+
 impl RowStream for Writer<'_> {
-    fn streams(&mut self, explain: &[sprig_plan::ExplainRow]) -> bool {
+    fn streams(
+        &mut self,
+        explain: &[sprig_plan::ExplainRow],
+        columns: &[sprig_plan::Column],
+    ) -> bool {
+        self.typed(columns);
         self.streaming = self.w.stream.as_ref().is_some_and(|r| r.allows(explain));
         self.streaming
     }
@@ -1422,6 +1459,7 @@ impl Engine {
             changed: 0,
             conds: Vec::new(),
             params: Vec::new(),
+            param_bytes: Vec::new(),
             runtime: tokio::runtime::Handle::current(),
             streaming: false,
         };
@@ -1433,6 +1471,9 @@ impl Engine {
         let Some(tx) = txn.open_tx() else {
             return Err(SprigError::internal("engine: no open transaction"));
         };
+        if !wr.streaming {
+            wr.typed(&rows.columns);
+        }
         if !wr.streaming
             && let Err(e) = wr.write(tx, &rows.rows).await
         {

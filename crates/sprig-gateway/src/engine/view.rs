@@ -1066,6 +1066,15 @@ impl<'a> Printer<'a> {
                 if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("null") {
                     return ("NULL".into(), P_TOP);
                 }
+                // A reserved word that calls a function without parentheses
+                // is that call (SE1260), as the servers' view text shows it.
+                if i.quote_style.is_none()
+                    && ["CURRENT_USER", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP"]
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(&i.value))
+                {
+                    return (format!("{}()", i.value.to_ascii_lowercase()), P_TOP);
+                }
                 let in_scope = self.scopes.iter().any(|s| {
                     s.iter()
                         .any(|f| f.cols.iter().any(|c| c.eq_ignore_ascii_case(&i.value)))

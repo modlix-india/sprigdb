@@ -2071,7 +2071,7 @@ fn normalize_default(def: &mut Def, i: usize, cx: &Ctx) -> Result<(), Fail> {
                     ),
                 ));
             }
-            let lit = literal_default(def, i, e).ok_or_else(invalid)?;
+            let lit = literal_default(def, i, e, cx.mysql).ok_or_else(invalid)?;
             def.cols[i].default = Some(Default::Lit(lit));
         }
         _ => {}
@@ -2092,8 +2092,10 @@ fn normalize_default(def: &mut Def, i: usize, cx: &Ctx) -> Result<(), Fail> {
 
 /// A constant `DEFAULT` printed in the column's form, through the
 /// engine's own conversion of the value into the column; `None` when the
-/// column can't hold it.
-fn literal_default(def: &Def, i: usize, e: &E) -> Option<String> {
+/// column can't hold it. `mysql`: the MySQL port, where `X'31'` is the
+/// number 49 in a number column; MariaDB reads it as the text `'1'`
+/// (SE1312).
+fn literal_default(def: &Def, i: usize, e: &E, mysql: bool) -> Option<String> {
     use super::row::Datum;
     let c = &def.cols[i];
     let d = match e {
@@ -2169,7 +2171,11 @@ fn literal_default(def: &Def, i: usize, e: &E) -> Option<String> {
         return Some(expr::print(e));
     };
     let col = td.columns.get(1)?;
-    let v = super::assign::constant(col, d)?;
+    let v = if matches!(e, E::Hex(_)) && !mysql {
+        super::assign::constant_as(col, d, super::expr::BytesAs::Text)?
+    } else {
+        super::assign::constant(col, d)?
+    };
     Some(print_value(c, col, &v))
 }
 

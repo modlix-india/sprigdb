@@ -357,6 +357,54 @@ async fn a_long_answer_streams_to_the_client() {
     must(&mut c, &format!("DROP DATABASE {DB}")).await;
 }
 
+/// Reserved words that call a function without parentheses
+/// (`CURRENT_USER`, `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`) in a view and a
+/// table's query, as MySQL and MariaDB take them (SE1260: 1054 "Unknown
+/// column").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn functions_without_parentheses_in_views_and_queries() {
+    const DB: &str = "nonly_niladic";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut c, &format!("CREATE TABLE {DB}.t (a INT PRIMARY KEY)")).await;
+    must(&mut c, &format!("INSERT INTO {DB}.t VALUES (1)")).await;
+    must(
+        &mut c,
+        &format!(
+            "CREATE VIEW {DB}.v AS SELECT CURRENT_USER AS cu, UTC_DATE AS d, UTC_TIME AS tm, \
+             UTC_TIMESTAMP AS ts, CURRENT_USER() AS cu2"
+        ),
+    )
+    .await;
+    let row: Option<(String, String, String, String, String)> = c
+        .query_first(format!(
+            "SELECT cu, CAST(d AS CHAR), CAST(tm AS CHAR), CAST(ts AS CHAR), cu2 FROM {DB}.v"
+        ))
+        .await
+        .unwrap();
+    let (cu, d, tm, ts, cu2) = row.unwrap();
+    println!("view: {cu} {d} {tm} {ts} {cu2}");
+    assert_eq!(cu, cu2);
+    assert!(ts.starts_with(&d), "{d} {ts}");
+    assert_eq!(tm.len(), 8, "{tm}");
+    let n: Option<u64> = c
+        .query_first(format!(
+            "SELECT COUNT(*) FROM {DB}.t WHERE UTC_DATE = UTC_DATE() AND CURRENT_USER = CURRENT_USER()"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(n, Some(1));
+    // A quoted name is a column, as before.
+    let e = c
+        .query_drop(format!("SELECT `UTC_DATE` FROM {DB}.t"))
+        .await
+        .expect_err("a quoted name is a column");
+    assert!(e.to_string().contains("1054"), "{e}");
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
 // ---- 2. Row-level security: definer routines' definers ---------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4794,4 +4842,332 @@ $$"
         .query_drop(format!("DROP TRIGGER IF EXISTS {DB}.work"))
         .await;
     let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
+}
+
+/// SE1312 (p1-hexstore): a byte string stored in a number column. Both
+/// servers store a binary string (`_binary '..'`, `UNHEX(..)`, a
+/// `VARBINARY` or `BLOB` column) as its text's number ('1' is 1) and a
+/// hexadecimal or bit literal (`0x31`, `b'110001'`) as its bytes' number
+/// (49); MySQL 8.4 reads `X'31'` as `0x31`, MariaDB 11.8 as `_binary X'31'`
+/// (it stores 1). The gateway stored the bytes' number for every byte
+/// string on both ports. Answers from mysql:8.4.13 and mariadb:11.8.10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn byte_strings_stored_in_number_columns() {
+    const DB: &str = "nonly_hexstore";
+    let mut setup = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = setup
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut setup, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut setup,
+        &format!(
+            "CREATE TABLE {DB}.t (id INT PRIMARY KEY, i INT, d DECIMAL(10,2), f DOUBLE, \
+             y YEAR, u BIGINT UNSIGNED)"
+        ),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("CREATE TABLE {DB}.src (id INT PRIMARY KEY, vb VARBINARY(20), bl BLOB)"),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!(
+            "INSERT INTO {DB}.src VALUES (1, '1', '1'), (2, '1A', '1A'), (3, 'A', 'A'), \
+             (4, X'0007', X'0007')"
+        ),
+    )
+    .await;
+    for port in BOTH_PORTS {
+        let my = port == "SPRIG_LIVE_GW1_MYSQL";
+        let mut c = connect(port).await;
+        must(&mut c, &format!("USE {DB}")).await;
+        must(&mut c, "SET SESSION sql_mode = ''").await;
+        // (statement, column read, MySQL's value and warnings, MariaDB's)
+        let cases: Vec<(&str, &str, (&str, &[u16]), (&str, &[u16]))> = vec![
+            (
+                "INSERT INTO t (id, i) VALUES (1, X'31')",
+                "i",
+                ("49", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, 0x31)",
+                "i",
+                ("49", &[]),
+                ("49", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, b'110001')",
+                "i",
+                ("49", &[]),
+                ("49", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, _binary '1')",
+                "i",
+                ("1", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, _binary X'31')",
+                "i",
+                ("1", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, UNHEX('31'))",
+                "i",
+                ("1", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, X'41')",
+                "i",
+                ("65", &[]),
+                ("0", &[1366]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, X'3141')",
+                "i",
+                ("12609", &[]),
+                ("1", &[1265]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, _binary ' 10 ')",
+                "i",
+                ("10", &[1265]),
+                ("10", &[1265]),
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, X'')",
+                "i",
+                ("0", &[]),
+                ("0", &[1366]),
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, X'31'",
+                "i",
+                ("49", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, vb FROM src WHERE id = 1",
+                "i",
+                ("1", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, bl FROM src WHERE id = 3",
+                "i",
+                ("0", &[1366]),
+                ("0", &[1366]),
+            ),
+            (
+                "REPLACE INTO t (id, i) VALUES (1, X'31')",
+                "i",
+                ("49", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, y) VALUES (1, X'31')",
+                "y",
+                ("2049", &[]),
+                ("2001", &[]),
+            ),
+            (
+                "INSERT INTO t (id, d) VALUES (1, X'312E35')",
+                "d",
+                ("3223093.00", &[]),
+                ("1.50", &[]),
+            ),
+            (
+                "INSERT INTO t (id, u) VALUES (1, X'31')",
+                "u",
+                ("49", &[]),
+                ("1", &[]),
+            ),
+            (
+                "INSERT INTO t (id, f) VALUES (1, 0xFFFFFFFFFFFFFFFF)",
+                "f",
+                ("9.223372036854776e18", &[1264]),
+                ("1.8446744073709552e19", &[]),
+            ),
+            (
+                "INSERT INTO t (id, d) VALUES (1, 0x010000000000000000)",
+                "d",
+                ("99999999.99", &[1264]),
+                ("99999999.99", &[1264]),
+            ),
+        ];
+        // Each as written, then as an UPDATE, an upsert and a multi-table
+        // UPDATE of an existing row where it has a single value.
+        for (q, col, mysql, maria) in &cases {
+            let (want, codes) = if my { mysql } else { maria };
+            must(&mut c, "DELETE FROM t").await;
+            must(&mut c, q).await;
+            let w: Vec<(String, u16, String)> = c.query("SHOW WARNINGS").await.unwrap();
+            let got_codes: Vec<u16> = w.iter().map(|r| r.1).collect();
+            let got = one(&mut c, &format!("SELECT {col} FROM t")).await;
+            assert_eq!(
+                (got.as_str(), got_codes.as_slice()),
+                (*want, *codes),
+                "{port}: {q}"
+            );
+            let Some(v) = q
+                .strip_prefix(&format!("INSERT INTO t (id, {col}) VALUES (1, "))
+                .and_then(|v| v.strip_suffix(')'))
+            else {
+                continue;
+            };
+            for w in [
+                format!("UPDATE t SET {col} = {v}"),
+                format!(
+                    "INSERT INTO t (id, {col}) VALUES (1, NULL) ON DUPLICATE KEY UPDATE {col} = {v}"
+                ),
+                format!("UPDATE t, src SET t.{col} = {v} WHERE src.id = 1"),
+            ] {
+                must(&mut c, "DELETE FROM t").await;
+                must(&mut c, "INSERT INTO t (id) VALUES (1)").await;
+                must(&mut c, &w).await;
+                let got = one(&mut c, &format!("SELECT {col} FROM t")).await;
+                assert_eq!(got, *want, "{port}: {w}");
+            }
+        }
+        // A byte string column's value: text on both ports, through the
+        // one-table path and a subquery.
+        for (q, want) in [
+            ("UPDATE t, src SET t.i = src.vb WHERE src.id = 2", "1"),
+            ("UPDATE t SET i = (SELECT bl FROM src WHERE id = 1)", "1"),
+            ("UPDATE t SET i = (SELECT 0x31)", "49"),
+            ("UPDATE t SET i = CONCAT(X'31')", "1"),
+        ] {
+            must(&mut c, "DELETE FROM t").await;
+            must(&mut c, "INSERT INTO t (id) VALUES (1)").await;
+            must(&mut c, q).await;
+            assert_eq!(one(&mut c, "SELECT i FROM t").await, want, "{port}: {q}");
+        }
+        // A function's result: a binary string on MySQL, a hexadecimal
+        // literal on MariaDB when its arguments all are; a union's column:
+        // a binary string on both.
+        for (q, at, mysql, maria) in [
+            (
+                "INSERT INTO t (id, i) VALUES (1, COALESCE(0x31))",
+                1,
+                "1",
+                "49",
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, IF(1, 0x31, 0x32))",
+                1,
+                "1",
+                "49",
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, COALESCE(0x31)",
+                1,
+                "1",
+                "49",
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, (SELECT COALESCE(0x31))",
+                1,
+                "1",
+                "49",
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, (SELECT 0x31)",
+                1,
+                "49",
+                "49",
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT 1, 0x31 UNION ALL SELECT 2, 0x32",
+                2,
+                "2",
+                "2",
+            ),
+            (
+                "INSERT INTO t (id, i) SELECT id, 0x31 FROM (SELECT 1 AS id) d",
+                1,
+                "49",
+                "49",
+            ),
+        ] {
+            must(&mut c, "DELETE FROM t").await;
+            must(&mut c, q).await;
+            let got = one(&mut c, &format!("SELECT i FROM t WHERE id = {at}")).await;
+            assert_eq!(got, if my { mysql } else { maria }, "{port}: {q}");
+        }
+        for q in [
+            "UPDATE t SET i = COALESCE(0x31)",
+            "UPDATE t, src SET t.i = COALESCE(0x31) WHERE src.id = 1",
+            "UPDATE t SET i = (SELECT COALESCE(0x31))",
+        ] {
+            must(&mut c, "DELETE FROM t").await;
+            must(&mut c, "INSERT INTO t (id) VALUES (1)").await;
+            must(&mut c, q).await;
+            let want = if my { "1" } else { "49" };
+            assert_eq!(one(&mut c, "SELECT i FROM t").await, want, "{port}: {q}");
+        }
+        // The binary string's bytes in the message.
+        must(&mut c, "DELETE FROM t").await;
+        must(&mut c, "INSERT INTO t (id, i) VALUES (1, _binary X'0007')").await;
+        let w: Vec<(String, u16, String)> = c.query("SHOW WARNINGS").await.unwrap();
+        let col = if my {
+            "'i'".to_owned()
+        } else {
+            format!("`{DB}`.`t`.`i`")
+        };
+        assert_eq!(
+            w.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+            [format!(
+                "Incorrect integer value: '\\x00\\x07' for column {col} at row 1"
+            )],
+            "{port}: _binary X'0007'"
+        );
+        // A `DEFAULT X'31'` on a number column (the table made on this port).
+        let dt = if my { "d_my" } else { "d_ma" };
+        must(
+            &mut c,
+            &format!("CREATE TABLE {dt} (id INT PRIMARY KEY, v INT DEFAULT X'31')"),
+        )
+        .await;
+        must(&mut c, &format!("INSERT INTO {dt} (id) VALUES (1)")).await;
+        assert_eq!(
+            one(&mut c, &format!("SELECT v FROM {dt}")).await,
+            if my { "49" } else { "1" },
+            "{port}: DEFAULT X'31'"
+        );
+        // Strict mode: the warning is the statement's error.
+        must(&mut c, "SET SESSION sql_mode = 'STRICT_TRANS_TABLES'").await;
+        must(&mut c, "DELETE FROM t").await;
+        let r = c
+            .query_drop("INSERT INTO t (id, i) VALUES (1, X'41')")
+            .await;
+        if my {
+            assert!(r.is_ok(), "{port}: strict X'41': {r:?}");
+            assert_eq!(
+                one(&mut c, "SELECT i FROM t").await,
+                "65",
+                "{port}: strict X'41'"
+            );
+        } else {
+            let e = r.expect_err("3307: strict X'41' must fail");
+            assert!(e.to_string().contains("1366"), "{port}: strict X'41': {e}");
+        }
+        let r = c
+            .query_drop("INSERT INTO t (id, i) VALUES (2, _binary 'A')")
+            .await;
+        let e = r.expect_err("strict _binary 'A' must fail");
+        assert!(
+            e.to_string().contains("1366"),
+            "{port}: strict _binary 'A': {e}"
+        );
+        drop(c.disconnect().await);
+    }
+    let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
 }

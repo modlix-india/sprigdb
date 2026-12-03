@@ -715,6 +715,16 @@ fn literal_fsp(s: &str) -> u8 {
     })
 }
 
+/// Reserved words that call a function without parentheses and that the
+/// parser reads as names (it reads `CURRENT_DATE`, `CURRENT_TIME`,
+/// `CURRENT_TIMESTAMP`, `LOCALTIME` and `LOCALTIMESTAMP` as calls itself).
+/// Unquoted, they are never a column.
+fn niladic(word: &str) -> bool {
+    ["CURRENT_USER", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP"]
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(word))
+}
+
 fn ident_text(parts: &[ast::Ident]) -> String {
     parts
         .iter()
@@ -774,6 +784,32 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
         .collect()
+}
+
+/// Whether `q` selects one literal (or a scalar subquery of one), not a
+/// function's result.
+fn hex_item(q: &ast::Query) -> bool {
+    let select = match &*q.body {
+        ast::SetExpr::Select(s) => s,
+        ast::SetExpr::Query(q) => return hex_item(q),
+        _ => return false,
+    };
+    let [item] = select.projection.as_slice() else {
+        return false;
+    };
+    let (ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. }) = item
+    else {
+        return false;
+    };
+    let mut e = e;
+    while let ast::Expr::Nested(x) = e {
+        e = x;
+    }
+    match e {
+        ast::Expr::Value(_) => true,
+        ast::Expr::Subquery(q) => hex_item(q),
+        _ => false,
+    }
 }
 
 /// A value as a literal expression of the same family.
@@ -1275,6 +1311,21 @@ impl Cx<'_> {
                 "SPRIG_USER_VAR".into(),
                 vec![Expr::Keyword(user_var(e).unwrap_or_default())],
             ),
+            // A reserved word that is a function without its parentheses
+            // (`CURRENT_USER`, `UTC_DATE`, ...): the parser leaves it a name.
+            A::Identifier(i) if i.quote_style.is_none() && niladic(&i.value) => self.function(
+                &ast::Function {
+                    name: ast::ObjectName::from(i.clone()),
+                    uses_odbc_syntax: false,
+                    parameters: ast::FunctionArguments::None,
+                    args: ast::FunctionArguments::None,
+                    within_group: Vec::new(),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                },
+                x,
+            )?,
             A::Identifier(i) => self.name_expr(std::slice::from_ref(i), x, top)?,
             A::CompoundIdentifier(parts) => self.name_expr(parts, x, top)?,
             A::Nested(inner) => self.expr_in(inner, x, top)?,
@@ -2895,7 +2946,17 @@ impl Cx<'_> {
         }
         match rows.as_slice() {
             [] => Ok(Expr::Null),
-            [row] => Ok(literal(&row[0], &types[0])),
+            // A hexadecimal literal's value stays one: `(SELECT 0x31) + 0`
+            // is 49 on both servers, and a number column stores 49. On
+            // MySQL a function's result is a binary string here
+            // (`(SELECT COALESCE(0x31))` stores 1); on MariaDB it keeps
+            // its type (SE1312).
+            [row] => Ok(match &row[0] {
+                Value::Bytes(b) if types[0].hex && (self.maria() || hex_item(q)) => {
+                    Expr::Hex(b.to_vec())
+                }
+                v => literal(v, &types[0]),
+            }),
             _ => Err(SqlError::new(
                 1242,
                 "21000",

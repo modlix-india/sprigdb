@@ -584,7 +584,12 @@ impl Seed {
 pub(crate) trait RowStream {
     /// Once planned: whether the rows go to [`RowStream::take`] a batch at
     /// a time (`false`: they are collected, as for any `SELECT`).
-    fn streams(&mut self, explain: &[sprig_plan::ExplainRow]) -> bool;
+    /// `columns`: the `SELECT`'s result columns as the planner typed them.
+    fn streams(
+        &mut self,
+        explain: &[sprig_plan::ExplainRow],
+        columns: &[sprig_plan::Column],
+    ) -> bool;
     /// One batch of rows, written in `tx` (the statement's transaction,
     /// lent back by the plan's storage) before the next row is read.
     ///
@@ -930,7 +935,7 @@ impl Engine {
                 && off_worker
                 && !g.explain
                 && g.analyze.is_none()
-                && s.streams(&plan.explain)
+                && s.streams(&plan.explain, &plan.columns)
             {
                 done = true;
                 let mut batch = Vec::with_capacity(STREAM_BATCH);

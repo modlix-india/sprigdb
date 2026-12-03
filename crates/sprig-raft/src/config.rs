@@ -110,6 +110,27 @@ pub struct RaftConfig {
     /// [`crate::Node::set_whole_snapshot_peers`] changes it while the node
     /// runs.
     pub whole_snapshot_peers: Vec<NodeId>,
+    /// A snapshot transfer that breaks (a dropped connection, lost chunks)
+    /// goes on from the bytes the follower already holds of the same file,
+    /// instead of starting over: the leader offers the file before its
+    /// chunks and the follower answers with what it holds (SE1308). A
+    /// follower of an older build doesn't answer; it gets the whole file,
+    /// as before. Off: every transfer starts from the first byte.
+    pub snapshot_resume: bool,
+    /// An unfinished snapshot file a follower received is dropped once it
+    /// has taken no chunk or offer for this long (its leader gave up on the
+    /// transfer). Unfinished files also go when a newer file of their group
+    /// starts, and when the node opens.
+    pub snapshot_partial_ttl: Duration,
+    /// The bytes per snapshot chunk (1 MiB). Smaller only in tests and the
+    /// simulator, so small snapshots still take many chunks.
+    pub snapshot_chunk_bytes: usize,
+    /// With [`RaftConfig::snapshot_off_driver`]: the driver itself builds,
+    /// sends (a few chunks per turn), receives and restores the snapshot
+    /// files, instead of threads of their own. For the simulator, which
+    /// steps every task itself: chunked transfers then run there
+    /// deterministically. Off in production.
+    pub snapshot_files_on_driver: bool,
     /// The most bytes of messages one frame to a peer carries: a turn's
     /// messages to a peer that come to more go in several frames, in
     /// order (a follower catching up after a large snapshot gets up to
@@ -211,6 +232,10 @@ impl Default for RaftConfig {
             snapshot_bytes_per_second: 0,
             restore_off_driver: true,
             whole_snapshot_peers: Vec::new(),
+            snapshot_resume: true,
+            snapshot_partial_ttl: Duration::from_secs(600),
+            snapshot_chunk_bytes: 1 << 20,
+            snapshot_files_on_driver: false,
             max_frame_bytes: 64 << 20,
             max_apply_bytes: 64 << 20,
             recovery_cap: None,

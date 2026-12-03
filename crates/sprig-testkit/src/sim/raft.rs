@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use sprig_common::time::Clock;
 use sprig_engine::log::Durability;
-use sprig_raft::toy::{self, KvMachine};
+use sprig_raft::toy::{self, FileKvMachine, KvMachine};
 use sprig_raft::{
     ConfChangeSingle, ConfChangeType, ConfChangeV2, GroupId, MemLogStore, Node as RaftNode, NodeId,
     NodeOptions, Observer, RaftConfig, RaftError, Transport,
@@ -67,6 +67,12 @@ pub struct RaftSimConfig {
     pub max_rate_ppm: i64,
     /// The durability class of writes.
     pub durability: Durability,
+    /// Snapshots travel as files in small chunks (64 bytes, a few per
+    /// driver turn), as the engine's do in chunks of 1 MiB: the plan's
+    /// faults break transfers midway, and they resume from what the
+    /// follower holds (SE1308). The driver builds, sends and receives the
+    /// files itself, so runs stay deterministic.
+    pub file_snapshots: bool,
     /// Driver settings.
     pub raft: RaftConfig,
 }
@@ -87,6 +93,7 @@ impl Default for RaftSimConfig {
             slow_disks: true,
             max_rate_ppm: 20_000,
             durability: Durability::Strict,
+            file_snapshots: false,
             raft: RaftConfig {
                 // Small, so snapshots to lagging replicas happen often.
                 compact_after: 40,
@@ -165,6 +172,10 @@ struct Records {
     /// Snapshots refused by replicas created again after their removal
     /// (SE1104).
     stale_snapshots_refused: u64,
+    /// Snapshot transfers that went on from what their follower held, and
+    /// the bytes not sent again (SE1308).
+    snapshots_resumed: u64,
+    snapshot_bytes_resumed: u64,
 }
 
 struct Checker {
@@ -219,6 +230,20 @@ impl Observer for NodeObserver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .stale_snapshots_refused += 1;
+    }
+
+    fn on_snapshot_resumed(&self, group: GroupId, to: NodeId, offset: u64, total: u64) {
+        self.checker.world.record(format!(
+            "raft g{group} n{} resumed a snapshot transfer to n{to} at {offset} of {total} bytes",
+            self.id
+        ));
+        let mut r = self
+            .checker
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        r.snapshots_resumed += 1;
+        r.snapshot_bytes_resumed += offset;
     }
 
     fn on_lease_end(&self, group: GroupId, term: u64, at: Instant) {
@@ -317,6 +342,13 @@ pub struct RunStats {
     /// Snapshots refused because they predate the receiving replica's
     /// removal (SE1104).
     pub stale_snapshots_refused: u64,
+    /// Snapshot transfers that went on from what their follower held
+    /// instead of starting over (SE1308).
+    pub snapshots_resumed: u64,
+    /// The bytes those transfers didn't send again.
+    pub snapshot_bytes_resumed: u64,
+    /// Snapshot bytes sent in chunks by the nodes running at the end.
+    pub snapshot_bytes_sent: u64,
 }
 
 /// A simulated cluster.
@@ -418,16 +450,26 @@ impl RaftCluster {
                     checker,
                     clock: Arc::clone(&m.clock),
                 });
+                let mut config = cfg.raft.clone();
+                let machines: Arc<dyn sprig_raft::StateMachineFactory> = if cfg.file_snapshots {
+                    config.snapshot_off_driver = true;
+                    config.snapshot_files_on_driver = true;
+                    config.restore_off_driver = false;
+                    config.snapshot_chunk_bytes = 64;
+                    Arc::new(FileKvMachine::factory())
+                } else {
+                    Arc::new(KvMachine::factory())
+                };
                 let node = match RaftNode::open(NodeOptions {
                     id: m.id,
-                    config: cfg.raft.clone(),
+                    config,
                     store: Arc::clone(&m.disk) as Arc<dyn sprig_raft::LogStore>,
                     transport: Arc::new(SimTransport {
                         net: ctx.world.net().clone(),
                         from: ctx.node.clone(),
                     }),
                     clock: Arc::clone(&m.clock) as Arc<dyn Clock>,
-                    machines: Arc::new(KvMachine::factory()),
+                    machines,
                     observer: Some(observer),
                     seed: ctx.world.seed() ^ ctx.incarnation.wrapping_mul(0x9e37),
                 }) {
@@ -833,6 +875,21 @@ impl RaftCluster {
         self.check_state()?;
         self.check_linearizable()?;
         self.check_leases()?;
+        // A snapshot file put together from several connections hashed to
+        // what its sender offered (SE1308).
+        let mut sent = 0;
+        for id in 1..=self.cfg.nodes {
+            if let Some(n) = self.node(id) {
+                let st = n.stats();
+                sent += st.snapshot_bytes_sent;
+                if st.snapshot_files_damaged > 0 {
+                    return Err(SimError::from(format!(
+                        "n{id}: {} snapshot files didn't hash to their sender's",
+                        st.snapshot_files_damaged
+                    )));
+                }
+            }
+        }
         let h = lock(&self.history);
         let r = lock(&self.checker.records);
         let reads = h
@@ -850,6 +907,9 @@ impl RaftCluster {
             leaders: r.leaders.len() as u64,
             membership_changes: *lock(&self.changes),
             stale_snapshots_refused: r.stale_snapshots_refused,
+            snapshots_resumed: r.snapshots_resumed,
+            snapshot_bytes_resumed: r.snapshot_bytes_resumed,
+            snapshot_bytes_sent: sent,
         })
     }
 

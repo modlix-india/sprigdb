@@ -940,3 +940,21 @@ fn hex_literals_are_points_on_binary_keys() {
         }
     }
 }
+
+/// A scalar subquery of a hexadecimal literal is computed once and keeps
+/// the literal's type: its bytes' number beside a number on both servers
+/// (MySQL's `X'..'` is one too; MariaDB's is a binary string), as a
+/// number column stores it. A function's result over one: a binary string
+/// on MySQL, a hexadecimal literal on MariaDB (SE1312).
+#[test]
+fn a_scalar_subquery_of_a_hex_literal_stays_one() {
+    for (persona, want) in [(Persona::MySql, "49|49|1"), (Persona::MariaDb, "49|1|49")] {
+        let (rows, _, _) = run_bin(
+            persona,
+            "SELECT (SELECT 0x31) + 0, (SELECT X'31') + 0, (SELECT COALESCE(0x31)) + 0",
+        );
+        assert_eq!(rows, [want], "{persona:?}");
+        let (rows, _, _) = run_bin(persona, "SELECT n FROM bk WHERE n = (SELECT 0x31)");
+        assert_eq!(rows, ["49"], "{persona:?}");
+    }
+}

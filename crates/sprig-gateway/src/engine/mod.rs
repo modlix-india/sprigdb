@@ -580,6 +580,7 @@ impl Engine {
         let mut counts = vec![0u64; rule.spec.parts.len()];
         let a = expr::Args {
             params: &[],
+            param_bytes: &[],
             env: assign::Env::STRICT,
             now: std::sync::OnceLock::new(),
             conds: expr::Conds::default(),

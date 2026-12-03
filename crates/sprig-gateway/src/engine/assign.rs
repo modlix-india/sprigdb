@@ -33,7 +33,7 @@ use sprig_common::{Result, SprigError};
 use sprig_engine::keys::collation::{Charset, Collation};
 use sprig_engine::row::{Date, DateTime, Decimal, Time, Timestamp};
 
-use super::expr;
+use super::expr::{self, BytesAs};
 use super::row::Datum;
 use super::table::{ColType, Column};
 use super::temporal::{self, Read, ReadTime};
@@ -218,14 +218,28 @@ impl Store<'_> {
         format!("Data truncated for column '{}' at row {}", c.name, self.row)
     }
 
-    /// 1366 for text that is no value of the column's type.
-    fn incorrect(&mut self, what: &str, text: &[u8], c: &Column) -> Result<()> {
+    /// 1366 for text that is no value of the column's type; `binary`: the
+    /// text is a binary string's, quoted as the servers quote one.
+    fn incorrect(&mut self, what: &str, text: &[u8], c: &Column, binary: bool) -> Result<()> {
+        let quoted = if binary {
+            binary_quoted(text, self.env.mysql)
+        } else {
+            String::from_utf8_lossy(text).into_owned()
+        };
+        // MySQL names the column alone (`'v'`), MariaDB with its database
+        // and table.
+        let column = if self.env.mysql {
+            format!("'{}'", c.name)
+        } else {
+            format!(
+                "`{}`.`{}`.`{}`",
+                String::from_utf8_lossy(self.db),
+                self.table,
+                c.name
+            )
+        };
         let m = format!(
-            "Incorrect {what} value: '{}' for column `{}`.`{}`.`{}` at row {}",
-            String::from_utf8_lossy(text),
-            String::from_utf8_lossy(self.db),
-            self.table,
-            c.name,
+            "Incorrect {what} value: '{quoted}' for column {column} at row {}",
             self.row
         );
         self.warn(1366, *b"22007", m)
@@ -244,6 +258,20 @@ pub(crate) fn constant(c: &Column, d: Datum) -> Option<Datum> {
         conds: &mut conds,
     };
     store(&mut cx, c, d).ok()
+}
+
+/// [`constant`] for a value whose byte string reads as `how` says
+/// ([`store_as`]): MariaDB's `DEFAULT X'31'` on a number column is 1.
+pub(crate) fn constant_as(c: &Column, d: Datum, how: BytesAs) -> Option<Datum> {
+    let mut conds = Vec::new();
+    let mut cx = Store {
+        env: Env::STRICT,
+        db: b"",
+        table: "",
+        row: 1,
+        conds: &mut conds,
+    };
+    store_as(&mut cx, c, d, how).ok()
 }
 
 /// The value column `c` stores for `d`.
@@ -267,14 +295,14 @@ pub(crate) fn store(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         return vector(cx, c, d, n);
     }
     match c.ty {
-        ColType::Int { .. } => integer(cx, c, &d),
-        ColType::Decimal { precision, scale } => decimal(cx, c, &d, precision, scale),
-        ColType::Float | ColType::Double => float(cx, c, &d),
+        ColType::Int { .. } => integer(cx, c, &d, false),
+        ColType::Decimal { precision, scale } => decimal(cx, c, &d, precision, scale, false),
+        ColType::Float | ColType::Double => float(cx, c, &d, false),
         ColType::Date => date(cx, c, &d),
         ColType::DateTime { fsp } => datetime(cx, c, &d, fsp).map(Datum::DateTime),
         ColType::Timestamp { fsp } => timestamp(cx, c, &d, fsp),
         ColType::Time { fsp } => time(cx, c, &d, fsp),
-        ColType::Year => year(cx, c, &d),
+        ColType::Year => year(cx, c, &d, false),
         ColType::Binary { .. } | ColType::VarBinary { .. } | ColType::Blob { .. } => {
             binary(cx, c, d)
         }
@@ -285,6 +313,63 @@ pub(crate) fn store(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         ColType::Char { .. } | ColType::VarChar { .. } | ColType::Text { .. } => string(cx, c, d),
         ColType::Fbt(f) => fixed(cx, c, f, &d),
     }
+}
+
+/// The value column `c` stores for `d`, where `how` says what `d` is when
+/// it is a byte string and `c` holds numbers (SE1312).
+///
+/// Both servers store a binary string (`_binary '..'`, a byte string
+/// column, what a function such as `UNHEX` gives) in an integer,
+/// `DECIMAL`, `FLOAT`, `DOUBLE` or `YEAR` column as the number its text
+/// spells (`'1'` is 1, `'1A'` is 1 with 1265, `'A'` is 0 with 1366), and a
+/// hexadecimal or bit literal (`0x31`, `b'110001'`) as its bytes'
+/// big-endian number (49). MySQL 8.4 reads `X'31'` as `0x31`; MariaDB 11.8
+/// as the binary string `_binary X'31'`. Every other column type takes
+/// the bytes as they are whatever they came from (`BIT`, strings, dates,
+/// `ENUM`, `SET`): [`store`].
+///
+/// # Errors
+/// As for [`store`].
+pub(crate) fn store_as(cx: &mut Store<'_>, c: &Column, d: Datum, how: BytesAs) -> Result<Datum> {
+    if let Datum::Bytes(b) = &d
+        && how.text(&cx.env)
+        && c.vector.is_none()
+    {
+        let t = Datum::Str(b.clone());
+        match c.ty {
+            ColType::Int { .. } => return integer(cx, c, &t, true),
+            ColType::Decimal { precision, scale } => {
+                return decimal(cx, c, &t, precision, scale, true);
+            }
+            ColType::Float | ColType::Double => return float(cx, c, &t, true),
+            ColType::Year => return year(cx, c, &t, true),
+            _ => {}
+        }
+    }
+    store(cx, c, d)
+}
+
+/// A binary string as the servers quote it in a message: printable ASCII
+/// as it is, every other byte as `\xHH`. MySQL keeps the first 128
+/// characters of that; MariaDB, past 128, the first 125 and `...`.
+pub(crate) fn binary_quoted(b: &[u8], mysql: bool) -> String {
+    use std::fmt::Write as _;
+    if !mysql {
+        return escaped_bytes(b);
+    }
+    let mut s = String::with_capacity(b.len() + 8);
+    for &x in b {
+        if (0x20..0x7f).contains(&x) {
+            s.push(char::from(x));
+        } else {
+            let _ = write!(s, "\\x{x:02X}");
+        }
+        if s.len() >= 128 {
+            s.truncate(128);
+            break;
+        }
+    }
+    s
 }
 
 /// A `UUID`, `INET4` or `INET6` column: text of the type, or a binary
@@ -850,7 +935,20 @@ pub(crate) fn bytes_number(b: &[u8]) -> Option<u64> {
     Some(b.iter().fold(0u64, |v, x| v << 8 | u64::from(*x)))
 }
 
-fn integer(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
+/// A hexadecimal or bit literal as a `DECIMAL`, `FLOAT` or `DOUBLE` column
+/// reads it (SE1312): its bytes' number, and whether that is out of range.
+/// Past eight significant bytes both servers take the largest `BIGINT`
+/// (9223372036854775807) with 1264; MySQL does so past that `BIGINT` too
+/// (`0xFFFFFFFFFFFFFFFF`), where MariaDB keeps the unsigned number.
+fn hex_value(b: &[u8], mysql: bool) -> (u64, bool) {
+    const MAX: u64 = i64::MAX as u64;
+    match bytes_number(b) {
+        Some(v) if !(mysql && v > MAX) => (v, false),
+        _ => (MAX, true),
+    }
+}
+
+fn integer(cx: &mut Store<'_>, c: &Column, d: &Datum, binary: bool) -> Result<Datum> {
     let Some((lo, hi)) = int_range(c.ty) else {
         return Err(SprigError::internal("engine: not an integer column"));
     };
@@ -872,12 +970,20 @@ fn integer(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
         Datum::Str(s) | Datum::Json(s) => {
             let p = num_prefix(s);
             if !p.any {
-                cx.incorrect("integer", s, c)?;
+                cx.incorrect("integer", s, c, binary)?;
                 return Ok(int_datum(c.ty, 0));
             }
             let v = p.rounded();
             match p.rest {
                 Rest::Empty => {}
+                // A binary string's trailing white space is other text on
+                // both servers; a binary string out of range is only that
+                // (1264, below).
+                Rest::Space | Rest::Text if binary => {
+                    if (lo..=hi).contains(&v) {
+                        cx.truncated(c)?;
+                    }
+                }
                 // MariaDB notes trailing white space; MySQL says nothing.
                 Rest::Space => {
                     if !cx.env.mysql && (lo..=hi).contains(&v) {
@@ -953,18 +1059,37 @@ fn double_integer(f: f64, unsigned: bool, mysql: bool) -> (i128, bool) {
     (v, over)
 }
 
-fn decimal(cx: &mut Store<'_>, c: &Column, d: &Datum, precision: u8, scale: u8) -> Result<Datum> {
+fn decimal(
+    cx: &mut Store<'_>,
+    c: &Column,
+    d: &Datum,
+    precision: u8,
+    scale: u8,
+    binary: bool,
+) -> Result<Datum> {
     let zero = || Datum::Decimal(Decimal::zero().with_scale(scale).unwrap_or_default());
+    // A hexadecimal literal beyond what the column reads: 1264 (once).
+    let mut beyond = false;
     let num = match d {
+        Datum::Bytes(b) => {
+            let (v, out) = hex_value(b, cx.env.mysql);
+            beyond = out;
+            match number_digits(&Datum::UInt(v)) {
+                Some(p) => p,
+                None => return Err(SprigError::internal("engine: a number without digits")),
+            }
+        }
         Datum::Str(s) | Datum::Json(s) => {
             let p = num_prefix(s);
             if !p.any {
-                cx.incorrect("decimal", s, c)?;
+                cx.incorrect("decimal", s, c, binary)?;
                 return Ok(zero());
             }
             match p.rest {
                 Rest::Empty => {}
-                // MariaDB notes trailing white space; MySQL says nothing.
+                // MariaDB notes trailing white space (a binary string's is
+                // other text, 1265); MySQL says nothing.
+                Rest::Space if binary && !cx.env.mysql => cx.truncated(c)?,
                 Rest::Space => {
                     if !cx.env.mysql {
                         let m = cx.truncated_text(c);
@@ -976,7 +1101,7 @@ fn decimal(cx: &mut Store<'_>, c: &Column, d: &Datum, precision: u8, scale: u8) 
                 // it otherwise.
                 Rest::Text if cx.env.mysql => {
                     if cx.env.strict {
-                        cx.incorrect("decimal", s, c)?;
+                        cx.incorrect("decimal", s, c, binary)?;
                     }
                     let m = cx.truncated_text(c);
                     cx.note(1265, m);
@@ -1002,6 +1127,9 @@ fn decimal(cx: &mut Store<'_>, c: &Column, d: &Datum, precision: u8, scale: u8) 
     }
     let (int, frac, dropped) = num.to_scale(scale);
     let room = usize::from(precision - scale);
+    if beyond && int.len() <= room {
+        cx.out_of_range(c)?;
+    }
     if int.len() > room {
         cx.out_of_range(c)?;
         let nines = vec![9u8; usize::from(precision)];
@@ -1028,13 +1156,16 @@ fn round_decimals(v: f64, d: u8) -> f64 {
     whole + ((v - whole) * scale).round_ties_even() / scale
 }
 
-fn float(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
+fn float(cx: &mut Store<'_>, c: &Column, d: &Datum, binary: bool) -> Result<Datum> {
     let mut v: f64 = match d {
         Datum::Str(s) | Datum::Json(s) => {
             let p = num_prefix(s);
             if p.any {
                 match p.rest {
                     Rest::Empty => {}
+                    // A binary string's trailing white space: other text on
+                    // MariaDB (1265), nothing on MySQL.
+                    Rest::Space if binary && !cx.env.mysql => cx.truncated(c)?,
                     Rest::Space => {
                         if !cx.env.mysql {
                             let m = cx.truncated_text(c);
@@ -1049,7 +1180,7 @@ fn float(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
                 if cx.env.mysql {
                     cx.truncated(c)?;
                 } else {
-                    cx.incorrect("double", s, c)?;
+                    cx.incorrect("double", s, c, binary)?;
                 }
                 0.0
             }
@@ -1058,6 +1189,16 @@ fn float(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
             return Err(super::not_on_engine(
                 "a date or time value for a FLOAT or DOUBLE column",
             ));
+        }
+        Datum::Bytes(b) => {
+            let (v, out) = hex_value(b, cx.env.mysql);
+            if out {
+                cx.out_of_range(c)?;
+            }
+            // Below 2^64: the nearest double, as both servers round it.
+            #[allow(clippy::cast_precision_loss)]
+            let f = v as f64;
+            f
         }
         other => expr::as_f64(other),
     };
@@ -1351,16 +1492,33 @@ pub(crate) fn year_number(d: &Datum) -> Option<(i128, Rest)> {
     })
 }
 
-fn year(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
+fn year(cx: &mut Store<'_>, c: &Column, d: &Datum, binary: bool) -> Result<Datum> {
+    // A hexadecimal literal past eight bytes: out of range on both servers.
+    if let Datum::Bytes(b) = d
+        && bytes_number(b).is_none()
+    {
+        cx.out_of_range(c)?;
+        return Ok(Datum::Year(0));
+    }
     let Some((n, rest)) = year_number(d) else {
         if let Datum::Str(s) | Datum::Json(s) = d {
-            cx.incorrect("integer", s, c)?;
+            cx.incorrect("integer", s, c, binary)?;
             return Ok(Datum::Year(0));
         }
         return Err(super::not_on_engine("a time value for a YEAR column"));
     };
+    let year = temporal::year_from_int(n);
+    // A binary text that is also out of range raises only 1264 on both
+    // servers (`BINARY(24)` '-5' with its zero padding: 0000, 1264).
+    if binary && year.is_none() {
+        cx.out_of_range(c)?;
+        return Ok(Datum::Year(0));
+    }
     match rest {
         Rest::Empty => {}
+        // A binary string's trailing white space is other text on both
+        // servers.
+        Rest::Space if binary => cx.truncated(c)?,
         Rest::Space => {
             if !cx.env.mysql {
                 let m = cx.truncated_text(c);
@@ -1369,7 +1527,7 @@ fn year(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
         }
         Rest::Text => cx.truncated(c)?,
     }
-    if let Some(y) = temporal::year_from_int(n) {
+    if let Some(y) = year {
         Ok(Datum::Year(y))
     } else {
         cx.out_of_range(c)?;
@@ -1928,6 +2086,176 @@ mod tests {
         for b in 0..=255u8 {
             assert_eq!(latin1_byte(latin1_char(b)), Some(b));
         }
+    }
+
+    /// SE1312: what each server stores for a byte string in a number
+    /// column (mysql:8.4.13 and mariadb:11.8.10, black-box; the full
+    /// table is in decisions/storage-engine.md).
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of measured cases
+    fn byte_strings_in_number_columns_as_each_server_stores_them() {
+        use BytesAs::{Number, QuotedHex, Text};
+        const T: &str = "CREATE TABLE `t` (\n  `id` int(11) NOT NULL,\n  `i` int(11) DEFAULT NULL,\n  `u` bigint(20) unsigned DEFAULT NULL,\n  `d` decimal(30,0) DEFAULT NULL,\n  `f` double DEFAULT NULL,\n  `y` year(4) DEFAULT NULL,\n  `b` bit(8) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let def = super::super::table::parse(
+            sprig_common::ids::ObjectId(1),
+            1,
+            sprig_common::ids::DbId(1),
+            T,
+        )
+        .unwrap();
+        let col = |n: &str| def.columns[def.column(n).unwrap()].clone();
+        // (column, bytes, how, mysql, strict) -> (stored, conditions "code message")
+        let run = |c: &str, b: &[u8], how: BytesAs, mysql: bool, strict: bool| {
+            let mut conds = Vec::new();
+            let mut cx = Store {
+                env: Env {
+                    strict,
+                    mysql,
+                    ..Env::STRICT
+                },
+                db: b"hs",
+                table: "t",
+                row: 1,
+                conds: &mut conds,
+            };
+            let r = store_as(
+                &mut cx,
+                &col(c),
+                Datum::Bytes(Bytes::copy_from_slice(b)),
+                how,
+            );
+            let conds: Vec<String> = conds
+                .iter()
+                .map(|c| format!("{} {}", c.code, c.message))
+                .collect();
+            (r, conds)
+        };
+        let int = |c: &str, b: &[u8], how: BytesAs, mysql: bool| {
+            let (r, w) = run(c, b, how, mysql, false);
+            (
+                r.unwrap(),
+                w.iter().map(|w| w[..4].to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        // `0x31` on both; `X'31'` on MySQL: the bytes' number.
+        assert_eq!(int("i", b"1", Number, false), (Datum::Int(49), vec![]));
+        assert_eq!(int("i", b"1", QuotedHex, true), (Datum::Int(49), vec![]));
+        // MariaDB's `X'31'`, and `_binary '1'`, a column, `UNHEX` on both:
+        // the text's number.
+        assert_eq!(int("i", b"1", QuotedHex, false), (Datum::Int(1), vec![]));
+        assert_eq!(int("i", b"12", Text, true), (Datum::Int(12), vec![]));
+        assert_eq!(int("i", b"-5", Text, false), (Datum::Int(-5), vec![]));
+        assert_eq!(int("i", b"1.5", Text, false), (Datum::Int(2), vec![]));
+        assert_eq!(
+            int("i", b"1A", Text, false),
+            (Datum::Int(1), vec!["1265".into()])
+        );
+        assert_eq!(
+            int("i", b"A", Text, true),
+            (Datum::Int(0), vec!["1366".into()])
+        );
+        assert_eq!(
+            int("i", b"", QuotedHex, false),
+            (Datum::Int(0), vec!["1366".into()])
+        );
+        assert_eq!(int("i", b"", QuotedHex, true), (Datum::Int(0), vec![]));
+        assert_eq!(int("y", b"1", Text, true), (Datum::Year(2001), vec![]));
+        assert_eq!(int("y", b"1", Number, true), (Datum::Year(2049), vec![]));
+        // A `BINARY(n)` '-5' with its zero padding: out of range, and only
+        // that (1264), on both servers.
+        for mysql in [true, false] {
+            assert_eq!(
+                int("y", b"-5\0\0\0", Text, mysql),
+                (Datum::Year(0), vec!["1264".into()])
+            );
+        }
+        assert_eq!(
+            int("y", b"1\0\0\0", Text, false),
+            (Datum::Year(2001), vec!["1265".into()])
+        );
+        // BIT takes the bytes whatever they came from.
+        assert_eq!(int("b", b"1", Text, false), int("b", b"1", Number, false));
+        // A binary string's bytes in the message: `\xHH`.
+        let (_, w) = run("i", &[0, 7], Text, false, false);
+        assert_eq!(
+            w,
+            vec![
+                "1366 Incorrect integer value: '\\x00\\x07' for column `hs`.`t`.`i` at row 1"
+                    .to_owned()
+            ]
+        );
+        let (_, w) = run("i", &[0, 7], Text, true, false);
+        assert_eq!(
+            w,
+            vec!["1366 Incorrect integer value: '\\x00\\x07' for column 'i' at row 1".to_owned()]
+        );
+        // Strict mode: the warning is the statement's error.
+        let (r, _) = run("i", b"A", Text, false, true);
+        assert!(r.is_err());
+        // Hexadecimal literals past a BIGINT in DECIMAL and DOUBLE columns.
+        let ones = [0xFFu8; 8];
+        let nine = [1u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        let big = Datum::Decimal(Decimal::parse("9223372036854775807").unwrap());
+        assert_eq!(
+            int("d", &ones, Number, true),
+            (big.clone(), vec!["1264".into()])
+        );
+        assert_eq!(
+            int("d", &ones, Number, false),
+            (
+                Datum::Decimal(Decimal::parse("18446744073709551615").unwrap()),
+                vec![]
+            )
+        );
+        assert_eq!(int("d", &nine, Number, false), (big, vec!["1264".into()]));
+        assert_eq!(
+            int("f", &ones, Number, true),
+            (Datum::Double(9.223_372_036_854_776e18), vec!["1264".into()])
+        );
+        assert_eq!(
+            int("f", &ones, Number, false),
+            (Datum::Double(1.844_674_407_370_955_2e19), vec![])
+        );
+        assert_eq!(
+            int("f", &nine, Number, false),
+            (Datum::Double(9.223_372_036_854_776e18), vec!["1264".into()])
+        );
+        assert_eq!(
+            int("y", &nine, Number, false),
+            (Datum::Year(0), vec!["1264".into()])
+        );
+        assert_eq!(
+            int("u", &nine, Number, true),
+            (Datum::UInt(u64::MAX), vec!["1264".into()])
+        );
+        // A binary string's trailing white space is other text: 1265 into
+        // INT and YEAR on both servers, into DECIMAL and DOUBLE on MariaDB
+        // only (a warning, so strict mode's error).
+        for mysql in [true, false] {
+            assert_eq!(
+                int("i", b" 10 ", Text, mysql),
+                (Datum::Int(10), vec!["1265".into()])
+            );
+            assert!(run("i", b" 10 ", Text, mysql, true).0.is_err());
+            assert!(run("y", b" 10 ", Text, mysql, true).0.is_err());
+            assert_eq!(run("d", b" 10 ", Text, mysql, true).0.is_err(), !mysql);
+            assert_eq!(run("f", b" 10 ", Text, mysql, true).0.is_err(), !mysql);
+            // Out of range as well: only that (1264).
+            assert_eq!(
+                int("i", b"99999999999\0\0", Text, mysql),
+                (Datum::Int(2_147_483_647), vec!["1264".into()])
+            );
+        }
+    }
+
+    #[test]
+    fn binary_strings_are_quoted_as_each_server_quotes_them() {
+        assert_eq!(binary_quoted(b"1A", true), "1A");
+        assert_eq!(binary_quoted(&[0xFF, b'x'], false), "\\xFFx");
+        let long = [0xFFu8; 200];
+        assert_eq!(binary_quoted(&long, true).len(), 128);
+        let m = binary_quoted(&long, false);
+        assert!(m.ends_with("...") && m.len() == 128);
     }
 
     #[test]

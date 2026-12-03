@@ -268,7 +268,8 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             Ok(numeric::real(name, nodes, env))
         }
         "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURDATE"
-        | "CURRENT_DATE" | "CURTIME" | "CURRENT_TIME" | "UTC_TIMESTAMP" => {
+        | "CURRENT_DATE" | "CURTIME" | "CURRENT_TIME" | "UTC_TIMESTAMP" | "UTC_DATE"
+        | "UTC_TIME" => {
             arity(name, &nodes, 0, 1)?;
             datetime::current(name, &nodes, env)
         }

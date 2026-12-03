@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-475 metrics in 57 groups.
+477 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -497,8 +497,10 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_rereplications_total` | counter | `result` | sprig-gateway | Units whose copy on a dead or removed node this node (their leader) replaced on another node; `result` is `ok` or `failed` (retried). Unit: count. |
 | `sprig_node_sessions_moved_total` | counter | - | sprig-gateway | Sessions marked to close at their next safe point because another node now leads their tenant's unit (39502 ER_SPRIG_SESSION_MOVED; clients reconnect). Unit: count. |
 | `sprig_node_snapshot_bytes_received_total` | counter | - | sprig-gateway | Unit snapshot bytes this node received in chunks (a new or lagging copy of a unit it holds). Unit: bytes. |
+| `sprig_node_snapshot_bytes_resumed_total` | counter | - | sprig-gateway | Unit snapshot bytes this node did not send again because a broken transfer (a dropped connection, lost chunks) went on from what the receiving copy already held, instead of starting over (SE1308). Unit: bytes. |
 | `sprig_node_snapshot_bytes_sent_total` | counter | - | sprig-gateway | Unit snapshot bytes this node sent in chunks to new or lagging copies of the units it leads, paced by replication.snapshot_mb_per_second. Unit: bytes. |
 | `sprig_node_snapshot_restore_failures_total` | counter | - | sprig-gateway | Unit snapshots this node received but could not restore: each was refused (the copy keeps its log and its leader sends the snapshot again). Unit: count. |
+| `sprig_node_snapshot_transfers_resumed_total` | counter | - | sprig-gateway | Times a unit snapshot transfer this node sent went on from the bytes the receiving copy already held instead of starting over: after a dropped connection, lost chunks, or the same snapshot sent again (SE1308). Each is logged. Unit: count. |
 | `sprig_node_snapshots_built_total` | counter | - | sprig-gateway | Unit snapshots this node built into files off its Raft driver thread, for copies that needed one. Unit: count. |
 | `sprig_node_stale_replicas_dropped_total` | counter | - | sprig-gateway | Copies this node dropped because their unit's descriptor no longer lists it (its units were re-replicated while it was dead or removed). Unit: count. |
 | `sprig_node_stale_snapshots_refused_total` | counter | - | sprig-gateway | Unit snapshots this node refused because they were taken before its copy was removed from the unit: a copy added back (a move back, a re-replication) refuses one still on its way from before, whose membership is one it has left, and its leader sends a newer one (SE1104). Rare; each is logged. Unit: count. |

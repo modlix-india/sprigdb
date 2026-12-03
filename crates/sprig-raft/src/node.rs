@@ -69,6 +69,12 @@ pub trait Observer: Send + Sync {
     fn on_stale_snapshot_refused(&self, group: GroupId, index: u64, removed_at: u64) {
         let _ = (group, index, removed_at);
     }
+    /// A snapshot transfer of `group` to `to` went on from the `offset`
+    /// bytes `to` already held of its file (`total` bytes), instead of
+    /// starting over (SE1308).
+    fn on_snapshot_resumed(&self, group: GroupId, to: NodeId, offset: u64, total: u64) {
+        let _ = (group, to, offset, total);
+    }
 }
 
 struct NoObserver;
@@ -224,6 +230,23 @@ pub struct NodeStats {
     /// because they were taken at or below the removal: their membership
     /// predates it (SE1104). The leader sends a newer one.
     pub stale_snapshots_refused: u64,
+    /// Snapshot transfers this node sent that went on from bytes the
+    /// follower already held, instead of starting over: after a broken
+    /// connection, lost chunks, or a transfer sent again (SE1308). Each
+    /// time a transfer goes on that way counts.
+    pub snapshot_transfers_resumed: u64,
+    /// The bytes those transfers didn't send again (what the follower held
+    /// each time).
+    pub snapshot_bytes_resumed: u64,
+    /// Snapshot offers no follower answered in time: the whole file went
+    /// (a follower of an older build, or one too busy to answer).
+    pub snapshot_offers_unanswered: u64,
+    /// Unfinished snapshot files this node received and dropped after
+    /// [`RaftConfig::snapshot_partial_ttl`] unused.
+    pub snapshot_partials_expired: u64,
+    /// Snapshot files this node received in full whose bytes didn't hash to
+    /// what their sender offered: dropped, and sent again.
+    pub snapshot_files_damaged: u64,
 }
 
 #[derive(Default)]
@@ -255,6 +278,9 @@ struct Counters {
     persist_holds: AtomicU64,
     apply_barrier_waits: AtomicU64,
     stale_snapshots_refused: AtomicU64,
+    snapshot_transfers_resumed: AtomicU64,
+    snapshot_bytes_resumed: AtomicU64,
+    snapshot_offers_unanswered: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -686,6 +712,10 @@ struct Inner {
     host: Mutex<Option<tokio::runtime::Handle>>,
     /// [`RaftConfig::whole_snapshot_peers`], as changed since.
     whole_peers: Mutex<BTreeSet<NodeId>>,
+    /// With [`RaftConfig::snapshot_files_on_driver`]: snapshot builds asked
+    /// for this turn, run at its end.
+    #[allow(clippy::type_complexity)]
+    driver_builds: Mutex<Vec<(GroupId, Arc<Cell>, Arc<dyn SnapshotExporter>, u64)>>,
     /// Groups whose departed replica's state is being dropped here
     /// ([`Node::drop_state_when_durable`]): no new replica of them starts
     /// until that is done. Taken before `groups`, never after.
@@ -777,6 +807,10 @@ fn is_conf(e: &Entry) -> bool {
         EntryType::EntryConfChange | EntryType::EntryConfChangeV2
     )
 }
+
+/// Snapshot chunks the driver sends per turn with
+/// [`RaftConfig::snapshot_files_on_driver`] (the simulator).
+const DRIVER_CHUNKS_PER_TURN: usize = 4;
 
 /// Snapshots built off the driver at once, at most, per node.
 const MAX_SNAPSHOT_BUILDS: usize = 2;
@@ -887,6 +921,7 @@ impl Node {
             turn_stall_ms: AtomicU64::new(0),
             host: Mutex::new(None),
             whole_peers: Mutex::new(whole),
+            driver_builds: Mutex::new(Vec::new()),
             dropping: Mutex::new(BTreeSet::new()),
             watch: crate::turnwatch::TurnWatch::new(),
             apply_deadline: Mutex::new(now),
@@ -2203,6 +2238,11 @@ impl Node {
             persist_holds: ld(&c.persist_holds),
             apply_barrier_waits: ld(&c.apply_barrier_waits),
             stale_snapshots_refused: ld(&c.stale_snapshots_refused),
+            snapshot_transfers_resumed: ld(&c.snapshot_transfers_resumed),
+            snapshot_bytes_resumed: ld(&c.snapshot_bytes_resumed),
+            snapshot_offers_unanswered: ld(&c.snapshot_offers_unanswered),
+            snapshot_partials_expired: self.inner.snaps.expired.load(Ordering::Relaxed),
+            snapshot_files_damaged: self.inner.snaps.damaged.load(Ordering::Relaxed),
         }
     }
 
@@ -3294,6 +3334,14 @@ impl Node {
         for p in lock(&self.inner.peers).values_mut() {
             p.acks.clear();
         }
+        if live {
+            self.inner
+                .snaps
+                .expire(now, self.inner.cfg.snapshot_partial_ttl);
+        }
+        if self.files_on_driver() {
+            self.snapshots_on_driver();
+        }
         Ok(())
     }
 
@@ -3404,23 +3452,63 @@ impl Node {
                     total,
                     data,
                 } => {
+                    let c = crate::snapfile::Chunk {
+                        from: frame.from,
+                        group,
+                        id,
+                        offset,
+                        total,
+                        data,
+                        offer: None,
+                    };
                     // Written by the receive thread, not here (SE1136); on
                     // the driver where snapshots are (the simulator).
-                    let n = if self.inner.cfg.snapshot_off_driver && self.start_receiver() {
-                        self.inner.snaps.queue_chunk(crate::snapfile::Chunk {
-                            from: frame.from,
-                            group,
-                            id,
-                            offset,
-                            total,
-                            data,
-                        })
+                    let n = if self.chunks_threaded() {
+                        self.inner.snaps.queue_chunk(c)
                     } else {
-                        self.inner
-                            .snaps
-                            .receive(frame.from, group, id, offset, total, &data)
+                        let (n, answer) = self.inner.snaps.receive(&c, self.inner.clock.now());
+                        if let Some(a) = answer {
+                            self.send_items(frame.from, vec![a]);
+                        }
+                        n
                     };
                     bump(&self.inner.counters.snapshot_bytes_received, n as u64);
+                }
+                Item::SnapOffer {
+                    group,
+                    snap,
+                    hash,
+                    start,
+                } => {
+                    // Answered once the chunks before it are written: in
+                    // order with them (SE1308).
+                    let c = crate::snapfile::Chunk {
+                        from: frame.from,
+                        group,
+                        id: snap.id,
+                        offset: 0,
+                        total: snap.total,
+                        data: Vec::new(),
+                        offer: Some((snap, hash, start)),
+                    };
+                    if self.chunks_threaded() {
+                        self.inner.snaps.queue_chunk(c);
+                    } else {
+                        let a = self.inner.snaps.offer(
+                            frame.from,
+                            group,
+                            (snap, hash, start),
+                            self.inner.clock.now(),
+                        );
+                        self.send_items(frame.from, vec![a]);
+                    }
+                }
+                Item::SnapHave {
+                    group,
+                    snap,
+                    offset,
+                } => {
+                    self.inner.snaps.answer(frame.from, group, snap, offset);
                 }
                 Item::Raft(gid, sender_applied, m) => {
                     // A frame speaks for its sender only.
@@ -3440,7 +3528,7 @@ impl Node {
                             .inner
                             .snaps
                             .wait_written(gid, id, Duration::from_secs(5))
-                            && self.inner.snaps.has(gid, id, len))
+                            && self.inner.snaps.has(gid, id, len, Some(m.from)))
                     {
                         tracing::debug!(
                             group = gid,
@@ -4075,7 +4163,7 @@ impl Node {
         let mut rd = g.raw.ready();
         let mut snapshot_index = None;
         if !rd.snapshot().is_empty() {
-            let snap = rd.snapshot().clone();
+            let mut snap = rd.snapshot().clone();
             let meta = snap.get_metadata().clone();
             let restored = match crate::snapfile::parse_token(&snap.data) {
                 // Restored off the driver before its message was stepped.
@@ -4087,17 +4175,33 @@ impl Node {
                 None => lock(&cell.m).sm.restore(meta.index, &snap.data),
             };
             g.prerestored = None;
-            if let Err(e) = restored {
-                bump(&self.inner.counters.snapshot_restore_failures, 1);
-                tracing::error!(
-                    group = gid,
-                    index = meta.index,
-                    error = %e,
-                    "raft: snapshot restore failed; the replica keeps its log and waits for the snapshot again"
-                );
-                drop(rd);
-                self.refuse_snapshot(&mut g);
-                return None;
+            // A state machine that doesn't keep its own state across a
+            // restart is rebuilt from the install's record: it holds the
+            // state, not the file's token.
+            let restored = restored.and_then(|()| {
+                if !g.durable && crate::snapfile::parse_token(&snap.data).is_some() {
+                    Ok(Some(lock(&cell.m).sm.snapshot()?))
+                } else {
+                    Ok(None)
+                }
+            });
+            let state = match restored {
+                Ok(state) => state,
+                Err(e) => {
+                    bump(&self.inner.counters.snapshot_restore_failures, 1);
+                    tracing::error!(
+                        group = gid,
+                        index = meta.index,
+                        error = %e,
+                        "raft: snapshot restore failed; the replica keeps its log and waits for the snapshot again"
+                    );
+                    drop(rd);
+                    self.refuse_snapshot(&mut g);
+                    return None;
+                }
+            };
+            if let Some(state) = state {
+                snap.data = state.into();
             }
             g.raw.mut_store().install(&snap);
             // Entries deferred from an earlier turn are below the snapshot.
@@ -4417,7 +4521,7 @@ impl Node {
             .observer
             .on_stale_snapshot_refused(g.id, index, g.removed_at);
         if let Some((id, len)) = crate::snapfile::parse_token(&m.get_snapshot().data)
-            && let Some(file) = self.inner.snaps.take(g.id, id, len)
+            && let Some(file) = self.inner.snaps.take(g.id, id, len, Some(m.from))
         {
             crate::snapfile::retire(vec![file]);
         }
@@ -4462,7 +4566,7 @@ impl Node {
         let Some(imp) = g.importer.clone() else {
             return false;
         };
-        let Some(mut inc) = self.inner.snaps.take(g.id, id, len) else {
+        let Some(mut inc) = self.inner.snaps.take(g.id, id, len, Some(m.from)) else {
             return false;
         };
         // A path of its own: the leader may send the same snapshot again
@@ -4567,7 +4671,7 @@ impl Node {
         }
         // A copy the leader sent again meanwhile isn't needed any more.
         if let Some((_, len)) = crate::snapfile::parse_token(&r.msg.get_snapshot().data)
-            && let Some(again) = self.inner.snaps.take(gid, r.id, len)
+            && let Some(again) = self.inner.snaps.take(gid, r.id, len, Some(r.msg.from))
         {
             crate::snapfile::retire(vec![again]);
         }
@@ -4588,7 +4692,7 @@ impl Node {
         id: u64,
         len: u64,
     ) -> Result<(), RaftError> {
-        let Some(inc) = self.inner.snaps.take(gid, id, len) else {
+        let Some(inc) = self.inner.snaps.take(gid, id, len, None) else {
             return Err(RaftError::Storage(
                 "the snapshot's file is not here (any more)".into(),
             ));
@@ -4633,6 +4737,11 @@ impl Node {
         let node = self.clone();
         let cell = Arc::clone(cell);
         let id = self.inner.next_snapshot.fetch_add(1, Ordering::Relaxed);
+        if self.files_on_driver() {
+            // Built at the end of the turn, on the driver (the simulator).
+            lock(&self.inner.driver_builds).push((gid, cell, ex, id));
+            return;
+        }
         let spawned = std::thread::Builder::new()
             .name(format!("sprig-raft-snap-{gid}"))
             .spawn(move || node.build_snapshot(gid, &cell, ex.as_ref(), id));
@@ -4667,7 +4776,7 @@ impl Node {
             g.building_at = None;
             lock(&self.inner.snaps.building).remove(&gid);
         };
-        let (meta, len) = match built {
+        let (meta, len, hash) = match built {
             Ok(x) => x,
             Err(e) => {
                 crate::snapfile::remove(&path);
@@ -4684,7 +4793,7 @@ impl Node {
                 return;
             }
         };
-        let file = Arc::new(crate::snapfile::SnapFile { path, len });
+        let file = Arc::new(crate::snapfile::SnapFile { path, len, hash });
         let same = self.cell(gid).is_some_and(|c| Arc::ptr_eq(&c, cell));
         if !same || self.is_closed() {
             done_building(&mut lock(&cell.g));
@@ -4738,12 +4847,12 @@ impl Node {
         cell: &Arc<Cell>,
         ex: &dyn crate::sm::SnapshotExporter,
         path: &std::path::Path,
-    ) -> Result<(SnapshotMetadata, u64), RaftError> {
+    ) -> Result<(SnapshotMetadata, u64, u64), RaftError> {
         let io = |e: std::io::Error| RaftError::Storage(format!("a snapshot file: {e}"));
         let f = std::fs::File::create(path).map_err(io)?;
         let mut w = std::io::BufWriter::with_capacity(
             crate::snapfile::CHUNK,
-            crate::snapfile::SyncedFile::new(f),
+            crate::snapfile::SyncedFile::hashed(f),
         );
         let mut guard = Some(self.lock_both(cell));
         let mut meta = None;
@@ -4765,9 +4874,10 @@ impl Node {
         r?;
         std::io::Write::flush(&mut w).map_err(io)?;
         let len = w.get_ref().get_ref().metadata().map_err(io)?.len();
+        let hash = w.get_ref().fingerprint().unwrap_or(0);
         let meta =
             meta.ok_or_else(|| RaftError::Storage("the export never fixed its point".into()))?;
-        Ok((meta, len))
+        Ok((meta, len, hash))
     }
 
     /// Queues the file of snapshot message `m` (a token) for the sender
@@ -4804,6 +4914,10 @@ impl Node {
             q.1.insert((to, gid));
         }
         self.inner.snaps.cv.notify_all();
+        if self.files_on_driver() {
+            // Sent by the driver, a few chunks a turn.
+            return;
+        }
         let mut s = lock(&self.inner.snaps.sender);
         if s.is_none() {
             let node = self.clone();
@@ -4864,8 +4978,11 @@ impl Node {
         let node = self.clone();
         match std::thread::Builder::new()
             .name(format!("sprig-raft-snap-recv-{}", self.inner.id))
-            .spawn(move || node.inner.snaps.receive_loop())
-        {
+            .spawn(move || {
+                let now = || node.inner.clock.now();
+                let reply = |to, it| node.send_items(to, vec![it]);
+                node.inner.snaps.receive_loop(&now, &reply);
+            }) {
             Ok(h) => {
                 *r = Some(h);
                 true
@@ -4898,21 +5015,374 @@ impl Node {
                         .0;
                 }
             };
-            let started = Instant::now();
-            let sent = self.send_transfer(&t, &mut pace);
-            tracing::info!(
-                group = t.group,
-                to = t.to,
-                bytes = t.file.len,
-                ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                complete = sent,
-                "raft: snapshot sent in chunks"
-            );
-            let mut q = lock(&self.inner.snaps.queue);
-            if !q.0.iter().any(|x| x.to == t.to && x.group == t.group) {
-                q.1.remove(&(t.to, t.group));
+            let mut s = self.new_sending(t);
+            let sent = loop {
+                match self.step_transfer(&mut s, usize::MAX, &mut pace) {
+                    crate::snapfile::Stepped::Done(sent) => break sent,
+                    crate::snapfile::Stepped::Waiting => {
+                        // Until an answer comes (or a moment passes: the
+                        // wait has a deadline, and the node may close).
+                        let a = lock(&self.inner.snaps.answers);
+                        if !a.contains_key(&(s.t.to, s.t.group, s.t.id)) {
+                            let _ = self
+                                .inner
+                                .snaps
+                                .answers_cv
+                                .wait_timeout(a, Duration::from_millis(20));
+                        }
+                    }
+                    crate::snapfile::Stepped::Budget => {}
+                }
+            };
+            self.end_sending(&s, sent);
+        }
+    }
+
+    /// Whether the driver itself builds, sends and receives snapshot files
+    /// ([`RaftConfig::snapshot_files_on_driver`]).
+    fn files_on_driver(&self) -> bool {
+        self.inner.cfg.snapshot_off_driver && self.inner.cfg.snapshot_files_on_driver
+    }
+
+    /// Whether received chunks (and offers) go to the receive thread.
+    fn chunks_threaded(&self) -> bool {
+        self.inner.cfg.snapshot_off_driver
+            && !self.inner.cfg.snapshot_files_on_driver
+            && self.start_receiver()
+    }
+
+    /// With [`RaftConfig::snapshot_files_on_driver`], at the end of a turn:
+    /// the snapshots asked for are built, and the transfer being sent
+    /// takes a few more chunks (or waits for its follower's answer).
+    fn snapshots_on_driver(&self) {
+        let builds = std::mem::take(&mut *lock(&self.inner.driver_builds));
+        for (gid, cell, ex, id) in builds {
+            self.build_snapshot(gid, &cell, ex.as_ref(), id);
+        }
+        let mut cur = lock(&self.inner.snaps.on_driver);
+        let chunk = self.inner.cfg.snapshot_chunk_bytes.max(1) as u64;
+        let mut budget = DRIVER_CHUNKS_PER_TURN;
+        while budget > 0 {
+            if cur.is_none() {
+                let Some(t) = lock(&self.inner.snaps.queue).0.pop_front() else {
+                    return;
+                };
+                *cur = Some((self.new_sending(t), crate::snapfile::Pace::new()));
+            }
+            let Some((s, pace)) = cur.as_mut() else {
+                return;
+            };
+            let before = s.sent;
+            let stepped = self.step_transfer(s, budget, pace);
+            let used = usize::try_from((s.sent - before).div_ceil(chunk)).unwrap_or(budget);
+            budget = budget.saturating_sub(used.max(1));
+            let crate::snapfile::Stepped::Done(sent) = stepped else {
+                return;
+            };
+            self.end_sending(s, sent);
+            *cur = None;
+        }
+    }
+
+    /// A transfer about to be sent.
+    fn new_sending(&self, t: crate::snapfile::Transfer) -> crate::snapfile::Sending {
+        let peer_epoch = lock(&self.inner.peers)
+            .get(&t.to)
+            .map_or(0, |p| p.epoch_seen);
+        crate::snapfile::Sending::new(t, peer_epoch, self.inner.clock.now())
+    }
+
+    /// A transfer ended: logged, and its follower no longer counts as being
+    /// sent to unless another transfer to it waits.
+    fn end_sending(&self, s: &crate::snapfile::Sending, sent: bool) {
+        let t = &s.t;
+        tracing::info!(
+            group = t.group,
+            to = t.to,
+            bytes = t.file.len,
+            sent_bytes = s.sent,
+            resumed = s.resumes,
+            saved_bytes = s.saved,
+            ms = u64::try_from(
+                self.inner
+                    .clock
+                    .now()
+                    .saturating_duration_since(s.started)
+                    .as_millis()
+            )
+            .unwrap_or(u64::MAX),
+            complete = sent,
+            "raft: snapshot sent in chunks"
+        );
+        lock(&self.inner.snaps.answers).remove(&(t.to, t.group, t.id));
+        let mut q = lock(&self.inner.snaps.queue);
+        if !q.0.iter().any(|x| x.to == t.to && x.group == t.group) {
+            q.1.remove(&(t.to, t.group));
+        }
+    }
+
+    /// Whether this replica still leads `group` in the term of the
+    /// snapshot message `m`.
+    fn leads_for(&self, group: GroupId, m: &Message) -> bool {
+        self.cell(group).is_some_and(|c| {
+            let g = lock(&c.g);
+            g.raw.raft.state == StateRole::Leader && g.raw.raft.term == m.term
+        })
+    }
+
+    /// Moves transfer `s` on: its offer, then chunks (at most `budget`),
+    /// then the check that every byte arrived and its message. Waits for
+    /// nothing itself: [`crate::snapfile::Stepped::Waiting`] says it waits
+    /// for its follower's answer (SE1308).
+    #[allow(clippy::too_many_lines)]
+    fn step_transfer(
+        &self,
+        s: &mut crate::snapfile::Sending,
+        budget: usize,
+        pace: &mut crate::snapfile::Pace,
+    ) -> crate::snapfile::Stepped {
+        use crate::snapfile::{Phase, Stepped};
+        use std::io::{Read as _, Seek as _};
+        let (to, group, len) = (s.t.to, s.t.group, s.t.file.len);
+        if self.is_closed() || self.cell(group).is_none() {
+            return Stepped::Done(false);
+        }
+        // A newer message for the same follower waits: this one stops.
+        if lock(&self.inner.snaps.queue)
+            .0
+            .iter()
+            .any(|x| x.to == to && x.group == group)
+        {
+            return Stepped::Done(false);
+        }
+        if s.phase == Phase::New {
+            if lock(&self.inner.whole_peers).contains(&to) {
+                return Stepped::Done(self.send_whole(&s.t, pace));
+            }
+            match std::fs::File::open(&s.t.file.path) {
+                Ok(f) => s.file = Some(f),
+                Err(_) => return Stepped::Done(false),
+            }
+            let now = self.inner.clock.now();
+            if self.inner.cfg.snapshot_resume && self.inner.snaps.wants_offer(to, now) {
+                self.offer_file(s, true);
+                s.phase = Phase::Offered(now);
+            } else {
+                s.phase = Phase::Chunks;
             }
         }
+        let snap = s.snap(self.inner.epoch);
+        let now = self.inner.clock.now();
+        // The follower's answers, oldest first: where its file stands.
+        let mut at = None;
+        for (who, offset) in self.inner.snaps.take_answers(to, group, s.t.id) {
+            if who == snap && offset <= len {
+                at = Some(offset);
+            }
+        }
+        // A restarted follower holds nothing: offer the file again.
+        let epoch_now = lock(&self.inner.peers).get(&to).map_or(0, |p| p.epoch_seen);
+        if s.peer_epoch == 0 {
+            s.peer_epoch = epoch_now;
+        } else if epoch_now != 0 && epoch_now != s.peer_epoch {
+            s.peer_epoch = epoch_now;
+            if s.resumable {
+                if !self.again(s, 0) {
+                    return Stepped::Done(false);
+                }
+                return Stepped::Waiting;
+            }
+        }
+        match s.phase {
+            Phase::New => {}
+            Phase::Offered(asked) => match at {
+                Some(offset) => {
+                    self.inner.snaps.offer_answered(to, true, now);
+                    s.resumable = true;
+                    s.phase = Phase::Chunks;
+                    if offset > 0 {
+                        self.resumed(s, offset);
+                    }
+                    s.off = offset;
+                }
+                None if now.saturating_duration_since(asked) < crate::snapfile::OFFER_WAIT => {
+                    return Stepped::Waiting;
+                }
+                None => {
+                    // No answer: a follower of an older build (it drops
+                    // the offer), or one too busy. The whole file goes.
+                    bump(&self.inner.counters.snapshot_offers_unanswered, 1);
+                    self.inner.snaps.offer_answered(to, false, now);
+                    tracing::info!(
+                        group,
+                        to,
+                        bytes = len,
+                        "raft: a snapshot offer went unanswered; the whole file goes"
+                    );
+                    s.phase = Phase::Chunks;
+                    s.off = 0;
+                }
+            },
+            Phase::Chunks => {
+                if let Some(offset) = at {
+                    // It answers (its answer to the offer came late, or it
+                    // lost chunks): it keeps what it gets.
+                    if !s.resumable {
+                        s.resumable = true;
+                        self.inner.snaps.offer_answered(to, true, now);
+                    }
+                    if offset != s.off && !self.again(s, offset) {
+                        return Stepped::Done(false);
+                    }
+                }
+            }
+            Phase::Confirming(asked) => match at {
+                Some(offset) if offset == len => {
+                    self.send_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
+                    return Stepped::Done(true);
+                }
+                Some(offset) => {
+                    if !self.again(s, offset) {
+                        return Stepped::Done(false);
+                    }
+                    if offset == 0 {
+                        return Stepped::Waiting;
+                    }
+                }
+                None if now.saturating_duration_since(asked) < crate::snapfile::CONFIRM_WAIT => {
+                    return Stepped::Waiting;
+                }
+                None => {
+                    // No word: the message goes; if the file isn't whole
+                    // there, the follower drops it and the leader sends
+                    // again after its retry window.
+                    self.send_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
+                    return Stepped::Done(true);
+                }
+            },
+        }
+        if matches!(s.phase, Phase::Offered(_)) {
+            return Stepped::Waiting;
+        }
+        let chunk = self.inner.cfg.snapshot_chunk_bytes.max(1);
+        let mut buf = vec![0u8; chunk.min(usize::try_from(len).unwrap_or(chunk)).max(1)];
+        let Some(f) = s.file.as_mut() else {
+            return Stepped::Done(false);
+        };
+        if f.seek(std::io::SeekFrom::Start(s.off)).is_err() {
+            return Stepped::Done(false);
+        }
+        let mut left = budget;
+        while s.off < len {
+            if left == 0 {
+                return Stepped::Budget;
+            }
+            left -= 1;
+            let n = usize::try_from((len - s.off).min(buf.len() as u64)).unwrap_or(0);
+            if f.read_exact(&mut buf[..n]).is_err() {
+                return Stepped::Done(false);
+            }
+            pace.wait(n, self.inner.snapshot_rate.load(Ordering::Relaxed));
+            self.send_items(
+                to,
+                vec![Item::SnapChunk {
+                    group,
+                    id: s.t.id,
+                    offset: s.off,
+                    total: len,
+                    data: buf[..n].to_vec(),
+                }],
+            );
+            bump(&self.inner.counters.snapshot_bytes_sent, n as u64);
+            s.off += n as u64;
+            s.sent += n as u64;
+            // A follower that lost chunks says where it stands: go back.
+            if lock(&self.inner.snaps.answers).contains_key(&(to, group, s.t.id)) {
+                return Stepped::Budget;
+            }
+            if self.is_closed() {
+                return Stepped::Done(false);
+            }
+            if left > 0
+                && lock(&self.inner.snaps.queue)
+                    .0
+                    .iter()
+                    .any(|x| x.to == to && x.group == group)
+            {
+                return Stepped::Done(false);
+            }
+        }
+        if s.resumable {
+            // Every byte went: does the follower hold them all?
+            self.offer_file(s, false);
+            s.phase = Phase::Confirming(self.inner.clock.now());
+            return Stepped::Waiting;
+        }
+        self.send_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
+        Stepped::Done(true)
+    }
+
+    /// Sends transfer `s`'s offer (`start`: begin or resume the file; not:
+    /// ask what arrived).
+    fn offer_file(&self, s: &crate::snapfile::Sending, start: bool) {
+        self.send_items(
+            s.t.to,
+            vec![Item::SnapOffer {
+                group: s.t.group,
+                snap: s.snap(self.inner.epoch),
+                hash: s.t.file.hash,
+                start,
+            }],
+        );
+    }
+
+    /// Transfer `s` goes on from `offset`, where its follower stands: back
+    /// after lost chunks, ahead past what it holds, or (0) from the start,
+    /// offered again so the follower begins the file anew. False when it
+    /// went on that way too often or this replica no longer leads.
+    fn again(&self, s: &mut crate::snapfile::Sending, offset: u64) -> bool {
+        s.resumes += 1;
+        if s.resumes > crate::snapfile::MAX_RESUMES {
+            tracing::info!(
+                group = s.t.group,
+                to = s.t.to,
+                "raft: a snapshot transfer went back too often; its leader sends it again later"
+            );
+            return false;
+        }
+        if offset == 0 {
+            if !self.leads_for(s.t.group, &s.t.msg) {
+                return false;
+            }
+            self.offer_file(s, true);
+            s.phase = crate::snapfile::Phase::Offered(self.inner.clock.now());
+            s.off = 0;
+            return true;
+        }
+        if offset < s.off {
+            self.resumed(s, offset);
+        }
+        s.off = offset;
+        s.phase = crate::snapfile::Phase::Chunks;
+        true
+    }
+
+    /// Counts and logs a transfer going on from the `offset` bytes its
+    /// follower holds.
+    fn resumed(&self, s: &mut crate::snapfile::Sending, offset: u64) {
+        s.saved += offset;
+        bump(&self.inner.counters.snapshot_transfers_resumed, 1);
+        bump(&self.inner.counters.snapshot_bytes_resumed, offset);
+        self.inner
+            .observer
+            .on_snapshot_resumed(s.t.group, s.t.to, offset, s.t.file.len);
+        tracing::info!(
+            group = s.t.group,
+            to = s.t.to,
+            offset,
+            bytes = s.t.file.len,
+            "raft: a snapshot transfer goes on from the bytes its follower holds"
+        );
     }
 
     /// The peers that get snapshots whole, inside their message (nodes of
@@ -4955,60 +5425,6 @@ impl Node {
         msg.mut_snapshot().data = data.into();
         self.send_items(t.to, vec![Item::Raft(t.group, t.applied, msg)]);
         bump(&self.inner.counters.snapshot_bytes_sent, len as u64);
-        true
-    }
-
-    /// Sends `t`'s file in chunks, then its message. False when it stopped
-    /// early (the node closed, the group left, a newer transfer to the same
-    /// follower waits, or the file can't be read).
-    fn send_transfer(
-        &self,
-        t: &crate::snapfile::Transfer,
-        pace: &mut crate::snapfile::Pace,
-    ) -> bool {
-        use std::io::Read as _;
-        if lock(&self.inner.whole_peers).contains(&t.to) {
-            return self.send_whole(t, pace);
-        }
-        let Ok(mut f) = std::fs::File::open(&t.file.path) else {
-            return false;
-        };
-        let len = t.file.len;
-        let mut buf = vec![0u8; crate::snapfile::CHUNK];
-        let mut off = 0u64;
-        loop {
-            if self.is_closed() || self.cell(t.group).is_none() {
-                return false;
-            }
-            if lock(&self.inner.snaps.queue)
-                .0
-                .iter()
-                .any(|x| x.to == t.to && x.group == t.group)
-            {
-                return false;
-            }
-            let n = usize::try_from((len - off).min(crate::snapfile::CHUNK as u64)).unwrap_or(0);
-            if f.read_exact(&mut buf[..n]).is_err() {
-                return false;
-            }
-            pace.wait(n, self.inner.snapshot_rate.load(Ordering::Relaxed));
-            self.send_items(
-                t.to,
-                vec![Item::SnapChunk {
-                    group: t.group,
-                    id: t.id,
-                    offset: off,
-                    total: len,
-                    data: buf[..n].to_vec(),
-                }],
-            );
-            bump(&self.inner.counters.snapshot_bytes_sent, n as u64);
-            off += n as u64;
-            if off >= len {
-                break;
-            }
-        }
-        self.send_items(t.to, vec![Item::Raft(t.group, t.applied, t.msg.clone())]);
         true
     }
 
@@ -5394,6 +5810,7 @@ fn item_bytes(it: &Item) -> usize {
         }
         Item::Quiesce { .. } => 32,
         Item::SnapChunk { data, .. } => 64 + data.len(),
+        Item::SnapOffer { .. } | Item::SnapHave { .. } => 80,
     }
 }
 

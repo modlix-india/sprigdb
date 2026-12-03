@@ -24,9 +24,12 @@ fn add(t: &mut RunStats, s: &RunStats) {
     t.leaders += s.leaders;
     t.membership_changes += s.membership_changes;
     t.stale_snapshots_refused += s.stale_snapshots_refused;
+    t.snapshots_resumed += s.snapshots_resumed;
+    t.snapshot_bytes_resumed += s.snapshot_bytes_resumed;
+    t.snapshot_bytes_sent += s.snapshot_bytes_sent;
 }
 
-fn suite(name: &str, cfg: RaftSimConfig) {
+fn suite(name: &str, cfg: RaftSimConfig) -> RunStats {
     let totals = Arc::new(Mutex::new((0u64, RunStats::default())));
     let plan_cfg = cfg.clone();
     let t = Arc::clone(&totals);
@@ -53,11 +56,34 @@ fn suite(name: &str, cfg: RaftSimConfig) {
         );
     let t = totals.lock().unwrap();
     eprintln!("sim {name}: {} runs, totals {:?}", t.0, t.1);
+    t.1
 }
 
 #[test]
 fn raft_gates() {
     suite("raft_gates", RaftSimConfig::default());
+}
+
+/// Snapshots travel as files in chunks of 64 bytes, a few per driver turn
+/// (as the engine's do in chunks of 1 MiB), so the plan's lossy links,
+/// partitions, pauses and crashes break transfers midway: each resumes
+/// from the bytes its follower holds instead of starting over (SE1308),
+/// the follower checks the file's hash before it restores it, and the
+/// gates hold. Some seed must resume a transfer.
+#[test]
+fn raft_gates_with_chunked_snapshots() {
+    let t = suite(
+        "raft_files",
+        RaftSimConfig {
+            file_snapshots: true,
+            ..RaftSimConfig::default()
+        },
+    );
+    assert!(
+        t.snapshot_bytes_sent > 0,
+        "no snapshot went in chunks: {t:?}"
+    );
+    assert!(t.snapshots_resumed > 0, "no transfer resumed: {t:?}");
 }
 
 /// Many groups, mostly idle: quiescence and store liveness under faults.

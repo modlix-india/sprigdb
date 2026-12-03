@@ -97,6 +97,9 @@ fn snapshots() {
         .absolute(s.leadership_requests_declined);
     metrics::counter!("sprig_node_stale_snapshots_refused_total")
         .absolute(s.stale_snapshots_refused);
+    metrics::counter!("sprig_node_snapshot_transfers_resumed_total")
+        .absolute(s.snapshot_transfers_resumed);
+    metrics::counter!("sprig_node_snapshot_bytes_resumed_total").absolute(s.snapshot_bytes_resumed);
 }
 
 /// The nodes a leader here sends snapshots whole, inside their message:

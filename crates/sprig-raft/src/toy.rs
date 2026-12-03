@@ -3,12 +3,13 @@
 //! checker can see both the current value and the whole history.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use raft::prelude::Entry;
 
 use crate::GroupId;
 use crate::error::RaftError;
-use crate::sm::StateMachine;
+use crate::sm::{SnapshotExporter, StateMachine};
 
 const PUT: u8 = b'P';
 const GET: u8 = b'G';
@@ -176,5 +177,68 @@ impl StateMachine for KvMachine {
         m.applied = index;
         *self = m;
         Ok(())
+    }
+}
+
+/// [`KvMachine`] whose snapshots are written as files by an exporter
+/// ([`StateMachine::exporter`]), as the engine's are: with
+/// [`crate::RaftConfig::snapshot_off_driver`] they travel in chunks, so the
+/// simulator can break and resume their transfers (SE1308).
+#[derive(Debug, Clone, Default)]
+pub struct FileKvMachine {
+    state: Arc<Mutex<KvMachine>>,
+}
+
+impl FileKvMachine {
+    /// A factory for nodes: an empty machine per group.
+    pub fn factory() -> impl Fn(GroupId) -> Box<dyn StateMachine> + Send + Sync {
+        |_| Box::new(FileKvMachine::default())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, KvMachine> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct KvExporter(Arc<Mutex<KvMachine>>);
+
+impl SnapshotExporter for KvExporter {
+    fn export(
+        &self,
+        fixed: &mut dyn FnMut(),
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), RaftError> {
+        // Read while the caller still holds the group: the bytes are the
+        // state at the point `fixed` is called for.
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .encode();
+        fixed();
+        out.write_all(&bytes)
+            .map_err(|e| RaftError::Storage(format!("a toy snapshot file: {e}")))
+    }
+}
+
+impl StateMachine for FileKvMachine {
+    fn apply(&mut self, entries: &[Entry]) -> Result<(), RaftError> {
+        self.state().apply(entries)
+    }
+
+    fn query(&self, q: &[u8]) -> Vec<u8> {
+        self.state().query(q)
+    }
+
+    fn snapshot(&self) -> Result<Vec<u8>, RaftError> {
+        self.state().snapshot()
+    }
+
+    fn restore(&mut self, index: u64, data: &[u8]) -> Result<(), RaftError> {
+        self.state().restore(index, data)
+    }
+
+    fn exporter(&self) -> Option<Arc<dyn SnapshotExporter>> {
+        Some(Arc::new(KvExporter(Arc::clone(&self.state))))
     }
 }

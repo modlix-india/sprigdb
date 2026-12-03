@@ -98,6 +98,7 @@ fn fill_generated(def: &TableDef, sp: &Space, raw: &Bytes, row: &mut [Datum]) ->
     };
     let args = super::expr::Args {
         params: &[],
+        param_bytes: &[],
         env,
         now: std::sync::OnceLock::new(),
         conds: super::expr::Conds::default(),

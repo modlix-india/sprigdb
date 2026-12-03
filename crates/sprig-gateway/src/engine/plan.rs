@@ -533,7 +533,7 @@ fn constant(e: &CExpr) -> bool {
     match e {
         CExpr::Param(_) | CExpr::Lit(_) | CExpr::Now { .. } => true,
         CExpr::Exec(x) => x.session_clock,
-        CExpr::Neg(a) => constant(a),
+        CExpr::Neg(a) | CExpr::Binary(a, _) => constant(a),
         CExpr::Arith(_, a, b) => constant(a) && constant(b),
         _ => false,
     }
@@ -724,6 +724,7 @@ pub(crate) fn bind(cx: &BindCtx<'_>, stmt: &Statement) -> Result<Option<Plan>> {
                 let v = c.compile(&a.value)?;
                 assignable(&def, ci, &v)?;
                 c.hint(&v, def.columns[ci].ty);
+                let v = c.assigned(&a.value, v, &def.columns[ci]);
                 sets.push((ci, v));
             }
             let filter = u.selection.as_ref().map(|w| c.compile(w)).transpose()?;
@@ -1244,6 +1245,7 @@ fn dup_key_sets(
         };
         let mut x = x;
         super::expr::now_into_mut(&mut x, &def.columns[ci])?;
+        let x = c.assigned(&e, x, &def.columns[ci]);
         out.push((ci, x));
     }
     Ok((out, c.params, uses))
@@ -1461,6 +1463,35 @@ pub(crate) fn bind_insert_rows(
     bind_insert(cx, ins, Some((rows, width)))
 }
 
+/// `INSERT ... SELECT`: marks the byte strings of the query's columns
+/// with how a number column stores them (`how`, by position, SE1312): a
+/// byte string column, `_binary '..'`, MariaDB's `X'..'`, a union's or a
+/// derived table's column and (on MySQL) a function's result as their
+/// text's number.
+pub(crate) fn mark_binary_text(p: &mut Plan, how: impl Fn(usize) -> super::expr::BytesAs) {
+    let def = Arc::clone(&p.table);
+    let Op::Insert { cols, rows, .. } = &mut p.op else {
+        return;
+    };
+    for row in rows {
+        for (pos, x) in row.iter_mut().enumerate() {
+            let numbers = cols
+                .get(pos)
+                .and_then(|ci| def.columns.get(*ci))
+                .is_some_and(super::expr::reads_numbers);
+            if let Some(v @ CExpr::Lit(super::row::Datum::Bytes(_))) = x
+                && numbers
+            {
+                let how = how(pos);
+                if how != super::expr::BytesAs::Number {
+                    let lit = std::mem::replace(v, CExpr::Lit(super::row::Datum::Null));
+                    *v = CExpr::Binary(Box::new(lit), how);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // the forms, the columns, the rows
 fn bind_insert(
     cx: &BindCtx<'_>,
@@ -1593,8 +1624,10 @@ fn bind_insert(
                 return Err(not_on_engine("a column reference in VALUES"));
             }
             let mut x = x;
-            super::expr::now_into_mut(&mut x, &def.columns[cols[row.len()]])?;
-            c.hint(&x, def.columns[cols[row.len()]].ty);
+            let col = &def.columns[cols[row.len()]];
+            super::expr::now_into_mut(&mut x, col)?;
+            c.hint(&x, col.ty);
+            let x = c.assigned(e, x, col);
             row.push(Some(x));
         }
         rows.push(row);

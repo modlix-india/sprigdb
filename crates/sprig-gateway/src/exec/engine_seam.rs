@@ -742,6 +742,20 @@ impl PassSession {
                 None => return Err(not_on_engine("INSERT ... SELECT")),
             }
         }
+        // A byte string that is no hexadecimal or bit literal goes into a
+        // number column as its text's number (SE1312).
+        let kinds = ins
+            .source
+            .as_deref()
+            .map(crate::engine::expr::ItemKind::of_query)
+            .unwrap_or_default();
+        plan::mark_binary_text(&mut p, |pos| {
+            let kind = kinds
+                .get(pos)
+                .copied()
+                .unwrap_or(crate::engine::expr::ItemKind::Column);
+            kind.bytes(rows.columns.get(pos).is_some_and(|c| c.ty.hex))
+        });
         // A `UUID`, `INET4` or `INET6` column checks the query's column
         // types first (4078): a strict session's statement fails before
         // any row. (Outside strict mode the rows' own conversions warn.)

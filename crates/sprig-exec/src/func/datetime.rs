@@ -25,7 +25,8 @@ fn int_type(len: u32, env: Env<'_>) -> ExprType {
     .nullable()
 }
 
-/// `NOW([fsp])`, `CURDATE()`, `CURTIME([fsp])`, `UTC_TIMESTAMP([fsp])`.
+/// `NOW([fsp])`, `CURDATE()`, `CURTIME([fsp])`, `UTC_TIMESTAMP([fsp])`,
+/// `UTC_DATE()`, `UTC_TIME([fsp])`.
 pub(crate) fn current(name: &str, args: &[Node], env: Env<'_>) -> Result<Node> {
     let fsp = match args.first() {
         None => 0,
@@ -40,11 +41,17 @@ pub(crate) fn current(name: &str, args: &[Node], env: Env<'_>) -> Result<Node> {
             }
         },
     };
+    let utc_time = name == "UTC_TIME";
     Ok(match name {
         "CURDATE" | "CURRENT_DATE" => Node::new(ExprType::date(), "curdate", |ctx, _| {
             Ok(Value::Date(temporal::now(ctx).date))
         }),
-        "CURTIME" | "CURRENT_TIME" => Node::new(
+        "UTC_DATE" => Node::new(ExprType::date(), "utc_date", |ctx, _| {
+            Ok(Value::Date(
+                temporal::datetime_from_unix(ctx.session.now_seconds, ctx.session.now_micros).date,
+            ))
+        }),
+        "CURTIME" | "CURRENT_TIME" | "UTC_TIME" => Node::new(
             ExprType {
                 // (MySQL's length leaves out the time type's sign and
                 // third hour digit.)
@@ -55,14 +62,23 @@ pub(crate) fn current(name: &str, args: &[Node], env: Env<'_>) -> Result<Node> {
                 },
                 ..ExprType::time(fsp)
             },
-            "curtime",
+            if name == "UTC_TIME" {
+                "utc_time"
+            } else {
+                "curtime"
+            },
             move |ctx, _| {
+                let at = if utc_time {
+                    temporal::datetime_from_unix(ctx.session.now_seconds, ctx.session.now_micros)
+                } else {
+                    temporal::now(ctx)
+                };
                 let t = Tm {
                     year: 0,
                     month: 0,
                     day: 0,
                     has_date: false,
-                    ..Tm::from_datetime(temporal::now(ctx))
+                    ..Tm::from_datetime(at)
                 };
                 Ok(temporal::tm_value(ctx, cut(t, fsp), Kind::Time, fsp))
             },

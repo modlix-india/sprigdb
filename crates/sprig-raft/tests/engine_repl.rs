@@ -1382,6 +1382,110 @@ fn a_unit_of_several_gb_goes_in_chunks() {
     copy_to_a_new_replica("gb", mb, rate);
 }
 
+/// Snapshot transfers that start over after a break (SE997's behaviour).
+fn no_resume(_id: u64) -> RaftConfig {
+    RaftConfig {
+        snapshot_resume: false,
+        ..fast()
+    }
+}
+
+/// What [`cut_during_a_copy`] saw: how long the copy took, the snapshot
+/// bytes the leader sent, how many times it went on from what node 4 held
+/// and the bytes it didn't send again.
+#[derive(Debug)]
+struct CutCopy {
+    took: Duration,
+    sent: u64,
+    resumed: u64,
+    saved: u64,
+}
+
+/// Copies a unit of `mb` MB to a new node 4 at 16 MB/s, cutting the link
+/// from the leader to node 4 for a second once node 4 holds a quarter of
+/// the file, as a broken connection would (the chunks sent meanwhile are
+/// lost); checks the copy ends equal to the leader's.
+fn cut_during_a_copy(name: &str, config: fn(u64) -> RaftConfig, mb: u64) -> CutCopy {
+    let mut c = Cluster::with_config(name, config);
+    let (ua, ub) = (
+        Engine::unit_of_tenant(TENANT + 40),
+        Engine::unit_of_tenant(TENANT + 41),
+    );
+    let l = lead_both(&c, ua, ub);
+    fill(&c, ua, TENANT + 40, mb);
+    let last = c.replicas[&l].node.node().committed(ua.0);
+    for id in VOTERS {
+        until("the log trimmed", || {
+            let r = &c.replicas[&id];
+            let _ = r.engine.checkpoint();
+            r.node
+                .node()
+                .log_first_index(ua.0)
+                .is_none_or(|f| f > last.saturating_sub(2))
+                .then_some(())
+        });
+    }
+    c.start(4);
+    for id in VOTERS {
+        c.replicas[&id].node.node().set_snapshot_rate(16 << 20);
+    }
+    let before = c.replicas[&l].node.node().stats();
+    let started = Instant::now();
+    add_learner(&c, ua, 4);
+    let quarter = (mb << 20) / 4;
+    until("a quarter of the snapshot at node 4", || {
+        (c.replicas[&4].node.node().stats().snapshot_bytes_received >= quarter).then_some(())
+    });
+    c.net.set_cut(l, 4, true);
+    std::thread::sleep(Duration::from_secs(1));
+    c.net.set_cut(l, 4, false);
+    let want = c.replicas[&l].engine.unit_checksum(ua).unwrap();
+    loop {
+        if c.replicas[&4].engine.unit_checksum(ua).unwrap() == want {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the new replica never caught up"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let took = started.elapsed();
+    let after = c.replicas[&l].node.node().stats();
+    let r = CutCopy {
+        took,
+        sent: after.snapshot_bytes_sent - before.snapshot_bytes_sent,
+        resumed: after.snapshot_transfers_resumed - before.snapshot_transfers_resumed,
+        saved: after.snapshot_bytes_resumed - before.snapshot_bytes_resumed,
+    };
+    eprintln!("{name}: {mb} MB unit, link cut for 1 s at a quarter: {r:?}");
+    assert_eq!(
+        c.replicas[&4].node.node().stats().snapshot_files_damaged,
+        0,
+        "the file put together hashed to the leader's"
+    );
+    r
+}
+
+/// A snapshot transfer whose connection breaks midway goes on from the
+/// bytes the follower holds (SE1308), where before it started over: fewer
+/// bytes sent, and sooner done.
+#[test]
+fn a_snapshot_transfer_cut_midway_resumes() {
+    let over = cut_during_a_copy("cut-restart", no_resume, 48);
+    let resumed = cut_during_a_copy("cut-resume", |_| fast(), 48);
+    assert_eq!(over.resumed, 0, "{over:?}");
+    assert!(resumed.resumed >= 1, "{resumed:?}");
+    assert!(resumed.saved >= 12 << 20, "{resumed:?}");
+    assert!(
+        resumed.sent < over.sent && resumed.took < over.took,
+        "resumed {resumed:?} vs started over {over:?}"
+    );
+    // The whole file once, plus at most what went during the cut and a
+    // little more.
+    assert!(resumed.sent < (48 << 20) + (40 << 20), "{resumed:?}");
+}
+
 /// Node 4's settings with snapshots restored on its driver thread.
 fn restore_on_driver(_id: u64) -> RaftConfig {
     RaftConfig {

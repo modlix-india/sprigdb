@@ -1,0 +1,100 @@
+# == SE1312: a byte string in a number context, as a number column stores it: a hex literal is its bytes' number, a binary string (_binary, UNHEX, CONCAT, binary columns) its text's number
+# Not here (sprig-exec answers differ, SE1315 Not covered): X'..' + 0 on MariaDB (executor 49, server 1), b'..' (not parsed), COALESCE(0x31) / COALESCE(X'31') on MySQL (executor 49, server 1)
+Q (0x31 + 0)
+M V 49
+M T LONG 4 0 UN 63
+Y V 49
+Y T LONGLONG 4 0 UN 63
+Q (_binary'1' + 0)
+M V 1
+M T DOUBLE 23 31 N 63
+Y V 1
+Y T DOUBLE 23 31 N 63
+Q (_binary X'31' + 0)
+M V 1
+M T DOUBLE 23 31 N 63
+Y V 1
+Y T DOUBLE 23 31 N 63
+Q (UNHEX('31') + 0)
+M V 1
+M T DOUBLE 17 0 - 63
+Y V 1
+Y T DOUBLE 23 31 - 63
+Q (0x312E35 + 0)
+M V 3223093
+M T LONG 9 0 UN 63
+Y V 3223093
+Y T LONGLONG 9 0 UN 63
+K M t
+K Y l
+Q (X'' + 0)
+M V 0
+M T DOUBLE 17 0 N 63
+M W W 1292 Truncated incorrect DOUBLE value: ''
+Y V 0
+Y T LONGLONG 2 0 UN 63
+K M w t
+Q (`bn` + 0)
+M V 0	0	0	0	0	1	12	0	0	0	0	0	NULL	0	0	0	0	0	0	12	1	0	0	0
+M T DOUBLE 23 31 - 63
+M W W 1292 Truncated incorrect DOUBLE value: ''
+M W W 1292 Truncated incorrect DOUBLE value: 'a'
+M W W 1292 Truncated incorrect DOUBLE value: 'A'
+M W W 1292 Truncated incorrect DOUBLE value: 'abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+M W W 1292 Truncated incorrect DOUBLE value: '12abc'
+M W W 1292 Truncated incorrect DOUBLE value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DOUBLE value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+M W W 1292 Truncated incorrect DOUBLE value: '~'
+M W W 1292 Truncated incorrect DOUBLE value: 'z'
+M W W 1292 Truncated incorrect DOUBLE value: ''
+M W W 1292 Truncated incorrect DOUBLE value: 'z'
+M W W 1292 Truncated incorrect DOUBLE value: '~'
+M W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+M W W 1292 Truncated incorrect DOUBLE value: '\\x00\\x01'
+M W W 1292 Truncated incorrect DOUBLE value: '\\xC3\\xA9'
+M W W 1292 Truncated incorrect DOUBLE value: '12abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+M W W 1292 Truncated incorrect DOUBLE value: 'abc'
+M W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y V 0	0	0	0	0	1	12	0	0	0	0	0	NULL	0	0	0	0	0	0	12	1	0	0	0
+Y T DOUBLE 23 31 - 63
+Y W W 1292 Truncated incorrect DOUBLE value: 'a'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: 'z'
+Y W W 1292 Truncated incorrect DOUBLE value: '~'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ab%'
+Y W W 1292 Truncated incorrect DOUBLE value: '12abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'ABC '
+Y W W 1292 Truncated incorrect DOUBLE value: 'abc'
+Y W W 1292 Truncated incorrect DOUBLE value: 'A'
+K M x
+Q (IF(1, 0x31, 0) + 0)
+M V 1
+M T DOUBLE 23 31 N 63
+Y V 49
+Y T DOUBLE 23 31 N 63
+Q (CONCAT(0x31) + 0)
+M V 1
+M T DOUBLE 23 31 - 63
+Y V 1
+Y T DOUBLE 23 31 - 63
+Q (0xFFFFFFFFFFFFFFFF + 0)
+M V 18446744073709551615
+M T LONGLONG 21 0 UN 63
+Y V 18446744073709551615
+Y T LONGLONG 21 0 UN 63
+Q (0x010000000000000000 + 0)
+M V 0
+M T LONGLONG 21 0 UN 63
+Y V 0
+Y T LONGLONG 21 0 UN 63
+Y W W 1292 Truncated incorrect BINARY value: 'x'010000000000000000''
+K Y w
