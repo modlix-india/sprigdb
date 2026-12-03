@@ -10,8 +10,8 @@ use crate::exprs;
 use crate::plan::Cx;
 use crate::resolve::{
     AGG_BASE, AggSpec, Apply, Block, Clause, Deferred, Derived, ExprCx, Item, OUTER_BASE, Rel,
-    RelCol, RelKind, Scope, SemiJoin, SimpleInner, StarCol, WinSpec, derived_cols, object_name,
-    table_col, unknown_column, unsupported,
+    RelCol, RelKind, Scope, SemiJoin, SimpleInner, StarCol, SubRel, WinSpec, derived_cols,
+    object_name, table_col, unknown_column, unsupported,
 };
 
 /// The `FROM` clause as it is built up.
@@ -98,16 +98,18 @@ fn names_in(select: &ast::Select, order_by: Option<&ast::OrderBy>) -> usize {
 
 impl Cx<'_> {
     fn add_rel(&mut self, from: &mut From, mut rel: Rel) -> Result<usize> {
-        if from
-            .rels
-            .iter()
-            .any(|r| !r.hidden && r.alias.eq_ignore_ascii_case(&rel.alias))
-        {
-            return Err(SqlError::new(
-                1066,
-                "42000",
-                format!("Not unique table/alias: '{}'", rel.alias),
-            ));
+        for name in rel.names() {
+            if from
+                .rels
+                .iter()
+                .any(|r| !r.hidden && r.names().iter().any(|n| n.eq_ignore_ascii_case(name)))
+            {
+                return Err(SqlError::new(
+                    1066,
+                    "42000",
+                    format!("Not unique table/alias: '{name}'"),
+                ));
+            }
         }
         rel.base = from.next_slot;
         let base = rel.base;
@@ -185,6 +187,7 @@ impl Cx<'_> {
                                 outer_dep: None,
                                 pending: Vec::new(),
                                 hidden: false,
+                                subs: Vec::new(),
                                 derived_id: shape.id,
                             });
                         }
@@ -264,6 +267,7 @@ impl Cx<'_> {
                     outer_dep: None,
                     pending: Vec::new(),
                     hidden: false,
+                    subs: Vec::new(),
                     derived_id: None,
                 })
             }
@@ -283,6 +287,12 @@ impl Cx<'_> {
                 let columns: Vec<String> =
                     alias.columns.iter().map(|c| c.name.value.clone()).collect();
                 self.derived_rel(subquery, &columns, alias.name.value.clone(), merge, inner)
+            }
+            ast::TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } if alias.as_ref().is_none_or(|a| a.name.value == RIGHT_MARK) => {
+                self.nested_rel(table_with_joins)
             }
             other => Err(unsupported(&format!("{other} in FROM"))),
         }
@@ -346,6 +356,7 @@ impl Cx<'_> {
                     outer_dep: None,
                     pending: Vec::new(),
                     hidden: false,
+                    subs: Vec::new(),
                     derived_id: Some(id),
                 });
             }
@@ -366,6 +377,7 @@ impl Cx<'_> {
                 outer_dep: None,
                 pending: Vec::new(),
                 hidden: false,
+                subs: Vec::new(),
                 derived_id: Some(id),
             });
         };
@@ -430,6 +442,7 @@ impl Cx<'_> {
                 outer_dep: None,
                 pending,
                 hidden: false,
+                subs: Vec::new(),
                 derived_id: None,
             });
         }
@@ -451,6 +464,7 @@ impl Cx<'_> {
             outer_dep: None,
             pending: Vec::new(),
             hidden: false,
+            subs: Vec::new(),
             derived_id: Some(id),
         })
     }
@@ -481,6 +495,14 @@ impl Cx<'_> {
         let maria = self.session.persona.is_maria();
         let mut from = From::default();
         for twj in tables {
+            let rewritten;
+            let twj = match right_chain(twj) {
+                Some(t) => {
+                    rewritten = t;
+                    &rewritten
+                }
+                None => twj,
+            };
             // A RIGHT JOIN turns the first relation into an inner side
             // after the fact: it is then kept as written.
             let any_right = twj.joins.iter().any(|j| {
@@ -498,6 +520,15 @@ impl Cx<'_> {
                     outer,
                 };
                 self.json_table_rel(&twj.relation, &scope)?
+            } else if crate::lateral::is_lateral(&twj.relation) {
+                // `FROM a, LATERAL (...) d`: it reads the items before it.
+                let scope = Scope {
+                    rels: &from.rels,
+                    star: &from.star,
+                    visible: 0..from.rels.len(),
+                    outer,
+                };
+                self.lateral_rel(&twj.relation, &scope, false)?
             } else {
                 self.relation(&twj.relation, !any_right, false)?
             };
@@ -530,6 +561,21 @@ impl Cx<'_> {
                         outer,
                     };
                     self.json_table_rel(&join.relation, &scope)?
+                } else if crate::lateral::is_lateral(&join.relation) {
+                    // The right side of a RIGHT JOIN sees nothing of its
+                    // join's left side (MySQL: 1054 for such a name).
+                    let star: Vec<StarCol> = if right {
+                        from.star.clone()
+                    } else {
+                        from.star.iter().chain(&chain).copied().collect()
+                    };
+                    let scope = Scope {
+                        rels: &from.rels,
+                        star: &star,
+                        visible: 0..if right { chain_start } else { from.rels.len() },
+                        outer,
+                    };
+                    self.lateral_rel(&join.relation, &scope, left)?
                 } else {
                     self.relation(&join.relation, true, left)?
                 };
@@ -543,13 +589,22 @@ impl Cx<'_> {
                 let right_cols = cols_of(&from, r);
                 let mut conds = Vec::new();
                 match constraint {
+                    ast::JoinConstraint::None if swapped(&join.relation) => {
+                        chain.splice(0..0, right_cols);
+                    }
                     ast::JoinConstraint::None => chain.extend(right_cols),
                     ast::JoinConstraint::On(e) if !left && !right && has_subquery(e) => {
                         chain.extend(right_cols);
                         from.deferred_on.push(e.clone());
                     }
                     ast::JoinConstraint::On(e) => {
-                        chain.extend(right_cols);
+                        if swapped(&join.relation) {
+                            // Written as the left side of a RIGHT JOIN:
+                            // `*` shows it first.
+                            chain.splice(0..0, right_cols);
+                        } else {
+                            chain.extend(right_cols);
+                        }
                         let scope = Scope {
                             rels: &from.rels,
                             star: &chain,
@@ -775,7 +830,7 @@ impl Cx<'_> {
                     items: block.items.iter().map(|i| i.expr.clone()).collect(),
                     filters: block.filters.clone(),
                 }),
-                RelKind::Derived(_) | RelKind::JsonTable(_) => None,
+                RelKind::Derived(_) | RelKind::JsonTable(_) | RelKind::Lateral(_) => None,
             })
             .flatten();
         let types = block
@@ -943,9 +998,9 @@ impl Cx<'_> {
                     };
                     let parts = object_name(name)?;
                     let table = parts.last().cloned().unwrap_or_default();
-                    let rel = rels
+                    let (rel, range) = rels
                         .iter()
-                        .find(|r| !r.hidden && r.alias.eq_ignore_ascii_case(&table))
+                        .find_map(|r| r.named(None, &table).map(|range| (r, range)))
                         .ok_or_else(|| {
                             // MariaDB names the database too.
                             let shown = match (maria, parts.len(), self.catalog.default_schema()) {
@@ -956,7 +1011,7 @@ impl Cx<'_> {
                             SqlError::new(1051, "42S02", format!("Unknown table '{shown}'"))
                         })?;
                     for (ci, c) in rel.cols.iter().enumerate() {
-                        if invisible(rel, ci) {
+                        if !range.contains(&ci) || invisible(rel, ci) {
                             continue;
                         }
                         items.push(Item {
@@ -1191,6 +1246,214 @@ fn invisible(rel: &Rel, col: usize) -> bool {
     } else {
         false
     }
+}
+
+/// The alias that marks a join in parentheses made from the left side of
+/// a `RIGHT JOIN` (no written alias can hold this character).
+const RIGHT_MARK: &str = "\u{1}right";
+
+/// Whether a joined item is the left side of a `RIGHT JOIN`, turned round.
+fn swapped(tf: &ast::TableFactor) -> bool {
+    matches!(tf, ast::TableFactor::NestedJoin { alias: Some(a), .. } if a.name.value == RIGHT_MARK)
+}
+
+/// `a JOIN b ON x RIGHT JOIN c ON y ...`: a `RIGHT JOIN` whose left side
+/// is more than one item is that side, in parentheses, left-joined to its
+/// right side: `c LEFT JOIN (a JOIN b ON x) ON y ...` (the same rows;
+/// `*` still shows the columns as written). Applied until no such `RIGHT
+/// JOIN` is left. `None`: nothing to turn round.
+fn right_chain(twj: &ast::TableWithJoins) -> Option<ast::TableWithJoins> {
+    use ast::JoinOperator as J;
+    let is_right = |j: &ast::Join| matches!(j.join_operator, J::Right(_) | J::RightOuter(_));
+    let mut cur: Option<ast::TableWithJoins> = None;
+    loop {
+        let t = cur.as_ref().unwrap_or(twj);
+        // The first RIGHT JOIN with more than one item on its left (one
+        // right after the first item is read as it is).
+        let Some(k) = t
+            .joins
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, j)| is_right(j))
+            .map(|(k, _)| k)
+        else {
+            return cur;
+        };
+        let constraint = match &t.joins[k].join_operator {
+            J::Right(c) | J::RightOuter(c) => c.clone(),
+            _ => return cur,
+        };
+        let left = ast::TableWithJoins {
+            relation: t.relation.clone(),
+            joins: t.joins[..k].to_vec(),
+        };
+        let mut joins = vec![ast::Join {
+            relation: ast::TableFactor::NestedJoin {
+                table_with_joins: Box::new(left),
+                alias: Some(ast::TableAlias {
+                    explicit: false,
+                    name: ast::Ident::new(RIGHT_MARK),
+                    columns: Vec::new(),
+                    at: None,
+                }),
+            },
+            global: false,
+            join_operator: J::LeftOuter(constraint),
+        }];
+        joins.extend(t.joins[k + 1..].iter().cloned());
+        cur = Some(ast::TableWithJoins {
+            relation: t.joins[k].relation.clone(),
+            joins,
+        });
+    }
+}
+
+/// Whether a join in parentheses joins with `USING` or `NATURAL`
+/// anywhere inside.
+fn using_inside(twj: &ast::TableWithJoins) -> bool {
+    use ast::JoinOperator as J;
+    let nested = |tf: &ast::TableFactor| match tf {
+        ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => using_inside(table_with_joins),
+        _ => false,
+    };
+    nested(&twj.relation)
+        || twj.joins.iter().any(|j| {
+            nested(&j.relation)
+                || matches!(
+                    &j.join_operator,
+                    J::Join(c)
+                        | J::Inner(c)
+                        | J::Left(c)
+                        | J::LeftOuter(c)
+                        | J::Right(c)
+                        | J::RightOuter(c)
+                        if matches!(c, ast::JoinConstraint::Using(_) | ast::JoinConstraint::Natural)
+                )
+        })
+}
+
+/// The names of the items of a join in parentheses, as written.
+fn member_names(tf: &ast::TableFactor, out: &mut Vec<String>) -> Result<()> {
+    match tf {
+        ast::TableFactor::Table { name, alias, .. } => {
+            let parts = object_name(name)?;
+            out.push(match alias {
+                Some(a) => a.name.value.clone(),
+                None => parts.last().cloned().unwrap_or_default(),
+            });
+        }
+        ast::TableFactor::Derived { alias: Some(a), .. }
+        | ast::TableFactor::JsonTable { alias: Some(a), .. } => out.push(a.name.value.clone()),
+        ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            member_names(&table_with_joins.relation, out)?;
+            for j in &table_with_joins.joins {
+                member_names(&j.relation, out)?;
+            }
+        }
+        other => return Err(unsupported(&format!("{other} in a join in parentheses"))),
+    }
+    Ok(())
+}
+
+impl Cx<'_> {
+    /// A join in parentheses that is not a plain list of inner joins (the
+    /// inner side of an outer join, say): one item, the join's rows held
+    /// as a derived table's, whose members' names still reach their
+    /// columns ([`Rel::subs`]).
+    fn nested_rel(&mut self, twj: &ast::TableWithJoins) -> Result<Rel> {
+        // `USING` / `NATURAL` merge columns that `*` then shows once: the
+        // members' own columns would not be the join's.
+        if using_inside(twj) {
+            return Err(unsupported("USING or NATURAL inside a join in parentheses"));
+        }
+        let mut names = Vec::new();
+        member_names(&twj.relation, &mut names)?;
+        for j in &twj.joins {
+            member_names(&j.relation, &mut names)?;
+        }
+        let list: Vec<String> = names
+            .iter()
+            .map(|n| format!("`{}`.*", n.replace('`', "``")))
+            .collect();
+        let shell = format!("SELECT {} FROM dual", list.join(", "));
+        let mut select = parse_select(&shell)?;
+        select.from = vec![twj.clone()];
+        let id = self.next_id();
+        let block = self.select_block(&select, None, None, None, false, id)?;
+        let mut subs = Vec::with_capacity(names.len());
+        let mut at = 0usize;
+        for n in &names {
+            let Some((rel, range)) = block
+                .rels
+                .iter()
+                .find_map(|r| r.named(None, n).map(|range| (r, range)))
+            else {
+                return Err(unsupported("this join in parentheses"));
+            };
+            let width = range.clone().filter(|&ci| !invisible(rel, ci)).count();
+            let qualified = if rel.subs.is_empty() {
+                rel.qualified.clone()
+            } else {
+                rel.subs
+                    .iter()
+                    .find(|m| m.alias.eq_ignore_ascii_case(n))
+                    .and_then(|m| m.qualified.clone())
+            };
+            subs.push(SubRel {
+                alias: n.clone(),
+                qualified,
+                cols: at..at + width,
+            });
+            at += width;
+        }
+        if at != block.items.len() {
+            return Err(unsupported("this join in parentheses"));
+        }
+        let item_names: Vec<String> = block.items.iter().map(|i| i.name.clone()).collect();
+        let types = block
+            .items
+            .iter()
+            .map(|i| self.type_of(&i.expr))
+            .collect::<Result<Vec<_>>>()?;
+        let cols = derived_cols(0, &item_names, &types);
+        Ok(Rel {
+            alias: format!("<nested{id}>"),
+            shown: format!("<derived{id}>"),
+            qualified: None,
+            width: cols.len(),
+            kind: RelKind::Derived(Derived::lazy(block, types)),
+            cols,
+            base: 0,
+            outer_on: None,
+            outer_dep: None,
+            pending: Vec::new(),
+            hidden: false,
+            subs,
+            derived_id: Some(id),
+        })
+    }
+}
+
+/// A `SELECT` parsed from text: the shell a nested join is planned in.
+fn parse_select(sql: &str) -> Result<ast::Select> {
+    use sqlparser::dialect::MySqlDialect;
+    use sqlparser::parser::Parser;
+    Parser::parse_sql(&MySqlDialect {}, sql)
+        .ok()
+        .and_then(|mut v| v.pop())
+        .and_then(|s| match s {
+            ast::Statement::Query(q) => match *q.body {
+                ast::SetExpr::Select(sel) => Some(*sel),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| unsupported("this join in parentheses"))
 }
 
 /// Whether `op` is an inner join (`JOIN`, `INNER JOIN`, `CROSS JOIN`).

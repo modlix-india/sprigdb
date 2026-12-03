@@ -203,7 +203,7 @@ impl PassSession {
         let (groups, tables) = writes_of(p.fingerprint(), &resolver);
         let sample = if p.wants_sample() && self.wl_capture_allowed(ts, cat.as_deref()) {
             let current = self.current_logical();
-            let vars = self.bs.as_ref().map(|b| &b.vars().vars);
+            let vars = self.sv().map(|b| &b.vars);
             let var = |k: &str| vars.and_then(|v| v.get(k)).cloned();
             Some(SampleInput {
                 text: logical,

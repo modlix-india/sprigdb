@@ -139,8 +139,7 @@ From SQL, `EXPLAIN` shows a statement's plan, and `SHOW SPRIG SETTINGS` shows th
 
 | Symptom | Page |
 |---|---|
-| A table split or merge fails or takes long | [Sharding and moves](sharding-and-moves.md#splits-and-merges-on-the-storage-engine) |
-| Moves between MariaDB clusters of the earlier layout | [Sharding and moves](sharding-and-moves.md#a-move-is-stuck-or-slow-mariadb-layout) |
+| A table split or merge fails or takes long | [Shard split and merge problems](sharding-and-moves.md#splits-and-merges-on-the-storage-engine) |
 
 ### Failover
 
@@ -149,10 +148,7 @@ From SQL, `EXPLAIN` shows a statement's plan, and `SHOW SPRIG SETTINGS` shows th
 | A tenant's statements hang: its data has no leader | [Failover problems](failover.md#a-unit-has-no-leader) |
 | Units short of copies after a node was lost | [Failover problems](failover.md#a-unit-is-short-of-copies) |
 | Clients keep getting 39502 `ER_SPRIG_SESSION_MOVED` | [Failover problems](failover.md#sessions-keep-moving) |
-| A MariaDB writer died and nothing took over | [Failover problems](failover.md#failover-didnt-happen) |
-| A MariaDB failover happened that you didn't expect | [Failover problems](failover.md#failover-happened-unexpectedly) |
-| `ER_SPRIG_DC_FENCED` (39501), `ER_SPRIG_RECOVERY_FENCED` (39530), `ER_SPRIG_ADMISSION_BACKOFF` (39531) | [Failover problems](failover.md#fencing-errors) |
-| A former MariaDB writer was kept out of its cluster | [Failover problems](failover.md#replica-rebuilds) |
+| `ER_SPRIG_DC_FENCED` (39501) | [Failover problems](failover.md#fencing-errors) |
 
 ### Errors in general
 

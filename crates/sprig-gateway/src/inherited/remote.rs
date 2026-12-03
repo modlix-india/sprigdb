@@ -23,13 +23,10 @@
 //!                or an override of one: this DC's members re-apply their
 //!                vhost (or drop the binding), then every other DC's do
 //!                ("mq_rollout", the database and binding in the call)
-//! broadcast      the fan-out delivers to a member homed in another DC
-//!                through a gateway of that DC ("broadcast", the record in
-//!                the call), so its instance and index stay in its home
 //! a DC that can't be reached: logged and counted; its gateways' orphan
 //!   sweep (orphan_sinks) drops what a dropped definition left there, a
-//!   member's next publish applies a new definition, an override reaches
-//!   it at its next use, and a broadcast goes to the retry list
+//!   member's next publish applies a new definition, and an override
+//!   reaches it at its next use
 //! ```
 //!
 //! Gateways of another DC are found in that DC's tier: through the one
@@ -91,23 +88,6 @@ impl MemberOp {
 struct OverridePayload {
     by: u64,
     version: u64,
-}
-
-/// `payload` of a broadcast: the logged record.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BroadcastPayload {
-    /// The broadcast id (16 bytes).
-    pub bid: Vec<u8>,
-    /// Who published it.
-    pub publisher: u64,
-    /// The record's key.
-    pub key: Option<Vec<u8>>,
-    /// Its value.
-    pub value: Option<Vec<u8>>,
-    /// Its headers, JSON text.
-    pub headers: Option<String>,
-    /// `WITH INSTANCE`: only a member whose instance exists.
-    pub with_instance: bool,
 }
 
 /// `payload` of an AMQP vhost re-apply: the vhost's database, and the
@@ -260,44 +240,6 @@ async fn fan_out(svc: &TenantServices, req: &InheritedMembersRequest) -> u64 {
     n
 }
 
-/// Delivers a broadcast of `def` to member `member`, homed in `dc`,
-/// through a gateway there. `true` when delivered, `false` when skipped
-/// (`WITH INSTANCE` and no instance).
-///
-/// # Errors
-/// 39788 when no gateway of `dc` answers (the fan-out retries it); the
-/// member's errors there.
-pub async fn broadcast_in(
-    svc: &TenantServices,
-    dc: &DcId,
-    def: DefKey,
-    member: TenantId,
-    payload: &BroadcastPayload,
-) -> Result<bool> {
-    let req = InheritedMembersRequest {
-        op: "broadcast".to_owned(),
-        tenant_id: def.tenant.0,
-        object_id: def.object,
-        catalog_version: svc.cache.cached(def.tenant).map_or(0, |c| c.version),
-        target_tenant_id: member.0,
-        subtree: false,
-        payload: serde_json::to_vec(payload).map_err(|e| SprigError::internal(e.to_string()))?,
-    };
-    match call_dc(svc, dc, &req).await {
-        Ok(Some(r)) => Ok(r.instances > 0),
-        Ok(None) => Err(SprigError::new(
-            SprigCode::ForwardFailed,
-            format!(
-                "ER_SPRIG_FORWARD_FAILED: no ready gateway in {dc} to deliver a broadcast to tenant {member}"
-            ),
-        )),
-        Err(e) => {
-            failed("broadcast");
-            Err(e)
-        }
-    }
-}
-
 /// The declarer's definition `object` of kind `kind`, from its own rows.
 fn definition(chain: &sprig_inherit::msg::Chain, key: DefKey) -> Option<Arc<Definition>> {
     chain
@@ -400,17 +342,6 @@ pub async fn serve(
                 },
             )
             .await?
-        }
-        "broadcast" => {
-            let p: BroadcastPayload = serde_json::from_slice(&req.payload)
-                .map_err(|e| bad(format!("broadcast payload: {e}")))?;
-            let cat = super::catalog(svc, key.tenant).await?;
-            let Some(d) = super::state_of(&cat).def_by_id(key.object).cloned() else {
-                return Err(super::target_err(format!("definition {key} is gone")));
-            };
-            usize::from(
-                super::broadcast::deliver_here(svc, &d, TenantId(req.target_tenant_id), &p).await?,
-            )
         }
         other => return Err(bad(format!("unknown member op {other:?}"))),
     };

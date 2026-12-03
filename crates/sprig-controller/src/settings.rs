@@ -1,12 +1,11 @@
 //! The settings the controller runtime and the job scheduler read,
 //! declared next to the code, and a typed snapshot of them.
 //!
-//! The three slot keys belong to the mover, automatic indexing and
-//! recovery; the copy key is
-//! `sprig-mover`'s, and the recovery key is declared here until the
-//! recovery loops exist, and moves to that crate then. The build key,
-//! `auto_index.max_builds_per_cluster`, is `sprig-advisor`'s
-//! ([`MAX_BUILDS_PER_CLUSTER`]), registered there once.
+//! The one slot key left is automatic indexing's build key,
+//! `auto_index.max_builds_per_cluster`, `sprig-advisor`'s
+//! ([`MAX_BUILDS_PER_CLUSTER`]), registered there once. (The mover's copy
+//! key went with sprig-mover in P3 slice 13, the recovery key in slice
+//! 5d.)
 //!
 //! Until the etcd mirror of settings lands, the role
 //! runs on [`ControlSettings::default`]; the runtime reads the snapshot
@@ -74,10 +73,6 @@ key! {
     REQUEST_TIMEOUT_MS: u64 = "meta.request_timeout_ms", 2000, PROCESS, 100, 60_000, 23,
     "Timeout per etcd request"
 }
-/// `mover.max_copies_per_cluster`: the `copy` slot pool,
-/// declared once by `sprig-mover` (a second declaration fails the
-/// registry when both crates are linked, as the balancer does).
-pub use sprig_mover::settings::MAX_COPIES_PER_CLUSTER;
 key! {
     /// `tenant.max_depth`: the deepest tenant tree (root at depth 0).
     TENANT_MAX_DEPTH: u32 = "tenant.max_depth", 64, Scopes(0b10_0000), 1, 4096, 23,
@@ -115,8 +110,6 @@ pub struct ControlSettings {
     pub global_leader_lease: Duration,
     /// Timeout per etcd request.
     pub request_timeout: Duration,
-    /// `copy` slots per cluster.
-    pub max_copies_per_cluster: u32,
     /// `build` slots per cluster.
     pub max_builds_per_cluster: u32,
 }
@@ -131,8 +124,6 @@ impl Default for ControlSettings {
             leader_lease: Duration::from_secs(LEADER_LEASE_SECONDS.default),
             global_leader_lease: Duration::from_secs(GLOBAL_LEADER_LEASE_SECONDS.default),
             request_timeout: Duration::from_millis(REQUEST_TIMEOUT_MS.default),
-            max_copies_per_cluster: u32::try_from(MAX_COPIES_PER_CLUSTER.default)
-                .unwrap_or(u32::MAX),
             max_builds_per_cluster: MAX_BUILDS_PER_CLUSTER.default,
         }
     }
@@ -152,8 +143,6 @@ impl ControlSettings {
                 settings.get(&GLOBAL_LEADER_LEASE_SECONDS, &ctx),
             ),
             request_timeout: Duration::from_millis(settings.get(&REQUEST_TIMEOUT_MS, &ctx)),
-            max_copies_per_cluster: u32::try_from(settings.get(&MAX_COPIES_PER_CLUSTER, &ctx))
-                .unwrap_or(u32::MAX),
             max_builds_per_cluster: settings.get(&MAX_BUILDS_PER_CLUSTER, &ctx),
         }
     }
@@ -173,7 +162,6 @@ mod tests {
             "control.job_max_attempts",
             "control.tenant_jobs_per_hour",
             "control.leader_lease_seconds",
-            "mover.max_copies_per_cluster",
         ] {
             assert!(reg.get(k).is_some(), "{k}");
         }

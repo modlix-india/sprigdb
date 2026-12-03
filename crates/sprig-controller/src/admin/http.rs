@@ -87,13 +87,8 @@ fn routes(app: Arc<App>) -> Router {
             "/admin/v1/tenants/{name}",
             get(get_tenant).delete(delete_tenant).post(tenant_method),
         )
-        .route("/admin/v1/tenants/{name}/move", get(tenant_move))
         .route("/admin/v1/tenants/{name}/residency", get(tenant_residency))
-        .route("/admin/v1/tenants/{name}/failovers", get(tenant_failovers))
-        .route("/admin/v1/failovers", get(list_failovers))
         .route("/admin/v1/dcs:latency", get(latency_matrix))
-        .route("/admin/v1/failovers:all", post(failover_all))
-        .route("/admin/v1/tenants/{name}/traffic", get(tenant_traffic))
         .route("/admin/v1/traffic/reports", post(traffic_report))
         .route("/admin/v1/tenants/{name}/settings", get(tenant_settings))
         .route("/admin/v1/tenants/{name}/users", post(create_user))
@@ -443,7 +438,7 @@ async fn job_method(
     }
 }
 
-/// `{name}:move`, `{name}:pin` and `{name}:unpin` (moves between DCs).
+/// `{name}:residency`, `:suspend` and `:resume`.
 async fn tenant_method(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -454,27 +449,6 @@ async fn tenant_method(
         return error_response(&e);
     }
     match name.rsplit_once(':') {
-        Some((t, "move")) => {
-            let r = async {
-                let req: crate::migrate::MoveTenantRequest = parse_required(&body)?;
-                app.svc.move_tenant(t, req).await
-            };
-            respond(r.await)
-        }
-        Some((t, "failover")) => {
-            let r = async {
-                let req: crate::failover::manual::FailoverRequest = parse_required(&body)?;
-                app.svc.failover_tenant(t, req).await
-            };
-            respond(r.await)
-        }
-        Some((t, "standby")) => {
-            let r = async {
-                let req: crate::failover::manual::StandbyRequest = parse_required(&body)?;
-                app.svc.add_standby(t, req).await
-            };
-            respond(r.await)
-        }
         Some((t, "residency")) => {
             let r = async {
                 let req: crate::residency::ResidencyRequest = parse_required(&body)?;
@@ -482,8 +456,6 @@ async fn tenant_method(
             };
             respond(r.await)
         }
-        Some((t, "pin")) => respond(app.svc.pin_tenant_dc(t, true).await),
-        Some((t, "unpin")) => respond(app.svc.pin_tenant_dc(t, false).await),
         // Tenant suspension (crate::users::suspend).
         Some((t, "suspend")) => {
             let r = async {
@@ -494,7 +466,7 @@ async fn tenant_method(
         }
         Some((t, "resume")) => respond(app.svc.resume_tenant(t).await),
         _ => error_response(&invalid(format!(
-            "POST /admin/v1/tenants/{name}: expected {{name}}:move, :failover, :standby, :residency, :pin, :unpin, :suspend or :resume"
+            "POST /admin/v1/tenants/{name}: expected {{name}}:residency, :suspend or :resume"
         ))),
     }
 }
@@ -635,63 +607,10 @@ async fn tenant_residency(
     respond(r.await)
 }
 
-async fn tenant_failovers(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.tenant_failovers(&name).await
-    };
-    respond(r.await)
-}
-
-async fn list_failovers(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.failovers().await
-    };
-    respond(r.await)
-}
-
-async fn failover_all(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.failover_all(parse_required(&body)?).await
-    };
-    respond(r.await)
-}
-
-async fn tenant_move(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.tenant_move(&name).await
-    };
-    respond(r.await)
-}
-
-async fn tenant_traffic(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.tenant_traffic(&name).await
-    };
-    respond(r.await)
-}
-
 /// Gateways' traffic counts. No bearer token: counts only, on
 /// the controller's private Admin port (gateways hold no admin token).
 async fn traffic_report(State(app): State<Arc<App>>, body: Bytes) -> Response {
-    let r = parse_required::<crate::traffic::TrafficBatch>(&body)
-        .and_then(|b| app.svc.traffic_report(&b));
+    let r = parse_required::<serde_json::Value>(&body).map(|b| app.svc.traffic_report(&b));
     respond(r)
 }
 

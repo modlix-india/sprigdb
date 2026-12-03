@@ -1,29 +1,16 @@
-//! One docs page, rebuilt from its chunks: `GET /v1/docs/pages/{page}`.
-//! From the local pack when this gateway has one ([`local_page`]); else
-//! on a cluster:
-//!
-//! ```text
-//! rows  := SELECT chunk_id, title, heading_path, audience, text, seq
-//!          FROM __sprig_docs.chunks WHERE version = ? AND page = ?
-//! order := by seq when any row has one (pack format 2);
-//!          else by heading path, title section first, sibling sections
-//!          alphabetically, a long section's pieces by their chunk ids
-//!          (`ordered: false`: the sections may be out of order)
-//! page  := sprig_docs::chunk::rebuild(rows in order)
-//! ```
-//!
-//! A cluster whose table predates `seq` (a controller of an older
-//! release hasn't added it yet) is read without it, as unordered.
+//! One docs page, rebuilt from its chunks: `GET /v1/docs/pages/{page}`,
+//! from the local pack ([`local_page`]); without one, 39989. [`order`]
+//! puts rows of a page in page order: by seq when any row has one (pack
+//! format 2), else by heading path, title section first, sibling sections
+//! alphabetically, a long section's pieces by their chunk ids.
 
-use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Value};
 use serde::Serialize;
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_docs::chunk::{PATH_SEP, rebuild};
 use sprig_docs::index::DocsIndex;
 use sprig_docs::pack::{chunk_id, hex};
-use sprig_docs::table::{self, MAX_PAGE};
+use sprig_docs::table::MAX_PAGE;
 
 use super::DocsService;
 
@@ -124,32 +111,6 @@ pub fn order(version: &str, page: &str, mut rows: Vec<Row>) -> (Vec<Row>, bool) 
     (keyed.into_iter().map(|(_, _, r)| r).collect(), false)
 }
 
-fn db(what: &str, e: mysql_async::Error) -> SprigError {
-    SprigError::new(SprigCode::BackendUnavailable, format!("docs page: {what}")).with_source(e)
-}
-
-type Fetched = (Vec<u8>, String, String, String, String, u16);
-
-async fn fetch(conn: &mut Conn, version: &str, page: &str) -> Result<Vec<Fetched>> {
-    let sql = |seq: &str| {
-        format!(
-            "SELECT chunk_id, title, heading_path, CAST(audience AS CHAR), text, {seq} FROM {} \
-             WHERE version = ? AND page = ?",
-            table::qualified(table::CHUNKS)
-        )
-    };
-    let params = || vec![Value::from(version), Value::from(page)];
-    match conn.exec(sql("seq"), params()).await {
-        Ok(rows) => Ok(rows),
-        // 1054: the table has no seq yet.
-        Err(mysql_async::Error::Server(s)) if s.code == 1054 => conn
-            .exec(sql("0"), params())
-            .await
-            .map_err(|e| db("reading chunks", e)),
-        Err(e) => Err(db("reading chunks", e)),
-    }
-}
-
 /// Page `page` (normalized) of the local pack.
 ///
 /// # Errors
@@ -205,8 +166,8 @@ impl DocsService {
     ///
     /// # Errors
     /// A bad path, or no such page (39792); 39989
-    /// when docs are unavailable; the backend's.
-    pub async fn page(
+    /// when docs are unavailable.
+    pub fn page(
         &self,
         tenant: Option<TenantId>,
         path: &str,
@@ -216,46 +177,8 @@ impl DocsService {
         if let Some(ix) = self.local_for(version) {
             return local_page(&ix, page);
         }
-        let mut t = self.target(tenant, version).await?;
-        let rows = fetch(&mut t.conn, &t.version, &page).await?;
-        let Some(first) = rows.first() else {
-            return Err(invalid(format!(
-                "release {} has no docs page {page}",
-                t.version
-            )));
-        };
-        let title = first.1.clone();
-        let audience = first
-            .3
-            .split(',')
-            .filter(|a| !a.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let (rows, ordered) = order(
-            &t.version,
-            &page,
-            rows.into_iter()
-                .map(|(id, _, hp, _, text, seq)| (id, hp, text, seq))
-                .collect(),
-        );
-        let markdown = rebuild(rows.iter().map(|r| (r.1.as_str(), r.2.as_str())));
-        Ok(PageReply {
-            version: t.version,
-            page,
-            title,
-            audience,
-            ordered,
-            markdown,
-            chunks: rows
-                .into_iter()
-                .map(|(id, heading_path, text, seq)| PageChunk {
-                    chunk_id: hex(&id),
-                    heading_path,
-                    text,
-                    seq,
-                })
-                .collect(),
-        })
+        let _ = tenant;
+        Err(self.unloaded(version))
     }
 }
 

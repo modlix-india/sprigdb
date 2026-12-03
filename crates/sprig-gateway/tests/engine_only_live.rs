@@ -3618,76 +3618,228 @@ async fn prepared_stream_publishes_on_both_ports() {
     assert_eq!(got, expect, "each prepared publish read back once");
 }
 
-/// SE1175: on a replicated node, a new stream's first produce to each
-/// partition is acknowledged on its first try. The partition's group had no
-/// replica started yet: its first write started it here, where Metadata
-/// already named this node the leader, and the produce answered
-/// `NOT_LEADER_OR_FOLLOWER` once; a client that doesn't retry
-/// (kafka-python's default `retries=0`) failed. The check is sharpest on a
-/// fresh tenant (`stack.sh tenant <new>`), whose partition group no write
-/// has started yet.
+/// SE1175, SE1243: on a replicated node, a new stream's first produce to
+/// each partition is acknowledged on its first try. The partition's group
+/// had no replica started yet: its first write started it on the gateway
+/// Metadata named the leader, and the produce answered
+/// `NOT_LEADER_OR_FOLLOWER` at once while that replica elected itself; a
+/// client that doesn't retry (kafka-python's default `retries=0`) failed.
+/// As kafka-python does, Metadata is read first and each partition's batch
+/// goes to the broker it names, once. Afterwards Metadata names the same
+/// leaders (SE1244: the first writes didn't move them). The check is
+/// sharpest on a fresh tenant (`stack.sh tenant <new>`), whose partition
+/// groups no write has started yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "live: needs a stack (tools/live/stack.sh up 1) with a Kafka listener; tools/live/README.md"]
+#[ignore = "live: needs a stack (tools/live/stack.sh up 1 or up 3) with Kafka listeners; tools/live/README.md"]
 async fn a_new_streams_first_produce_is_acknowledged_at_once() {
-    use sprig_proto_kafka::messages::*;
-    use sprig_proto_kafka::records::{Record, RecordBatch};
     const DB: &str = "nonly_fp";
+    let topic = format!("{DB}.fp");
     let mut conn = connect_gw(1, 30).await;
     let _ = conn
-        .query_drop(format!("DROP STREAM {DB}.fp IMMEDIATE"))
+        .query_drop(format!("DROP STREAM {topic} IMMEDIATE"))
         .await;
     let _ = conn
         .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
         .await;
     must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
-    must(&mut conn, &format!("CREATE STREAM {DB}.fp PARTITIONS 3")).await;
-    let mut prod = kafka_conn(&var("SPRIG_LIVE_GW1_KAFKA")).await;
+    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+    let mut boot = kafka_conn(&var("SPRIG_LIVE_GW1_KAFKA")).await;
+    let named = partition_leaders(&mut boot, &topic, 3).await;
+    println!("FP named leaders {named:?}");
     let mut codes = Vec::new();
-    for part in 0..3 {
-        let batch = RecordBatch {
-            last_offset_delta: 0,
-            producer_id: -1,
-            producer_epoch: -1,
-            base_sequence: -1,
-            records: vec![Record {
-                offset_delta: 0,
-                value: Some(format!("v{part}").into_bytes()),
-                ..Record::default()
-            }],
-            ..RecordBatch::default()
-        }
-        .to_bytes()
-        .unwrap();
-        let req = ProduceRequest {
-            acks: -1,
-            timeout_ms: 10_000,
-            topic_data: vec![produce_request::TopicProduceData {
-                name: format!("{DB}.fp"),
-                partition_data: vec![produce_request::PartitionProduceData {
-                    index: part,
-                    records: Some(batch),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        // Version 7, as kafka-python 2.0 sends it.
-        let r: ProduceResponse = prod.call(7, &req).await.unwrap();
-        codes.push(r.responses[0].partition_responses[0].error_code);
+    for (part, (_, addr)) in (0..3).zip(&named) {
+        let mut prod = kafka_conn(addr).await;
+        let t = std::time::Instant::now();
+        codes.push(first_produce(&mut prod, &topic, part).await);
+        println!(
+            "FP part={part} to={addr} code={:?} took={:?}",
+            codes.last(),
+            t.elapsed()
+        );
     }
+    let after = partition_leaders(&mut boot, &topic, 3).await;
     let rows: Vec<String> = conn
         .query(format!(
-            "SELECT CAST(value AS CHAR) FROM {DB}.fp ORDER BY partition_no"
+            "SELECT CAST(value AS CHAR) FROM {topic} ORDER BY partition_no"
         ))
         .await
         .unwrap();
     let _ = conn
-        .query_drop(format!("DROP STREAM {DB}.fp IMMEDIATE"))
+        .query_drop(format!("DROP STREAM {topic} IMMEDIATE"))
         .await;
     let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
     assert_eq!(codes, [0, 0, 0], "each first produce acknowledged");
     assert_eq!(rows, ["v0", "v1", "v2"]);
+    assert_eq!(
+        after.iter().map(|l| l.0).collect::<Vec<_>>(),
+        named.iter().map(|l| l.0).collect::<Vec<_>>(),
+        "Metadata names the same leaders after the first writes"
+    );
+}
+
+/// SE1244: on three gateways, the first produce to a new partition sent to
+/// a gateway Metadata doesn't name is refused at once
+/// (`NOT_LEADER_OR_FOLLOWER`, no wait) and doesn't take the partition's
+/// leadership: Metadata still names the same gateway, whose first produce
+/// is then acknowledged on its first try. Before, the other gateway started
+/// the partition's group, won its election, and the named gateway took the
+/// leadership back about a second later, refusing the writes sent in
+/// between. Passes trivially on one gateway (every partition is named
+/// there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs a 3-gateway stack (tools/live/stack.sh up 3) with Kafka listeners; tools/live/README.md"]
+async fn a_first_produce_elsewhere_leaves_the_partition_to_its_named_leader() {
+    const DB: &str = "nonly_fe";
+    let topic = format!("{DB}.fe");
+    let mut conn = connect_gw(1, 30).await;
+    let _ = conn
+        .query_drop(format!("DROP STREAM {topic} IMMEDIATE"))
+        .await;
+    let _ = conn
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut conn, &format!("CREATE DATABASE {DB}")).await;
+    must(&mut conn, &format!("CREATE STREAM {topic} PARTITIONS 3")).await;
+    let gateways: Vec<String> = (1..=3)
+        .filter_map(|n| std::env::var(format!("SPRIG_LIVE_GW{n}_KAFKA")).ok())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let mut boot = kafka_conn(&gateways[0]).await;
+    let named = partition_leaders(&mut boot, &topic, 3).await;
+    println!("FE named leaders {named:?}");
+    let mut seen = Vec::new();
+    for (part, (leader, addr)) in (0..3).zip(&named) {
+        // Another gateway than the one named, when there is one.
+        let port = addr.rsplit_once(':').map(|(_, p)| p.to_owned());
+        let Some(other) = gateways
+            .iter()
+            .find(|g| g.rsplit_once(':').map(|(_, p)| p.to_owned()) != port)
+        else {
+            continue;
+        };
+        let mut wrong = kafka_conn(other).await;
+        let t = std::time::Instant::now();
+        let refused = first_produce(&mut wrong, &topic, part).await;
+        let took = t.elapsed();
+        // For 1.5 s, Metadata keeps naming the same leader (before, the
+        // other gateway won the election its write started within
+        // milliseconds, and the named one took it back about a second
+        // later).
+        let mut named_after = Vec::new();
+        for _ in 0..15 {
+            let now = partition_leaders(&mut boot, &topic, 3).await;
+            named_after.push(now[usize::try_from(part).unwrap()].0);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        named_after.dedup();
+        let mut right = kafka_conn(addr).await;
+        let code = first_produce(&mut right, &topic, part).await;
+        println!(
+            "FE part={part} named={leader} wrong={other} refused={refused} took={took:?} \
+             named_after={named_after:?} code_at_named={code}"
+        );
+        seen.push((
+            refused,
+            took < std::time::Duration::from_secs(1),
+            named_after == [*leader],
+            code,
+        ));
+    }
+    let _ = conn
+        .query_drop(format!("DROP STREAM {topic} IMMEDIATE"))
+        .await;
+    let _ = conn.query_drop(format!("DROP DATABASE {DB}")).await;
+    for s in &seen {
+        assert_eq!(
+            *s,
+            (6, true, true, 0),
+            "(refused, at once, still named, acknowledged)"
+        );
+    }
+}
+
+/// Each partition's leader as Metadata at `c` names it: (broker id,
+/// `host:port`); waits up to 10 s for every partition to have one.
+async fn partition_leaders(
+    c: &mut sprig_proto_kafka::client::Client<tokio::net::TcpStream>,
+    topic: &str,
+    partitions: usize,
+) -> Vec<(i32, String)> {
+    use sprig_proto_kafka::messages::{MetadataRequest, MetadataResponse, metadata_request};
+    let req = MetadataRequest {
+        topics: Some(vec![metadata_request::MetadataRequestTopic {
+            name: Some(topic.to_owned()),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    let t = std::time::Instant::now();
+    loop {
+        let m: MetadataResponse = c.call(12, &req).await.unwrap();
+        let brokers: std::collections::HashMap<i32, String> = m
+            .brokers
+            .iter()
+            .map(|b| (b.node_id, format!("{}:{}", b.host, b.port)))
+            .collect();
+        let mut out = vec![None; partitions];
+        for p in m.topics.iter().flat_map(|t| &t.partitions) {
+            if let (Some(slot), Some(a)) = (
+                out.get_mut(usize::try_from(p.partition_index).unwrap_or(usize::MAX)),
+                brokers.get(&p.leader_id),
+            ) {
+                *slot = Some((p.leader_id, a.clone()));
+            }
+        }
+        if out.iter().all(Option::is_some) {
+            return out.into_iter().flatten().collect();
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "Metadata names no leader for some partition of {topic}: {out:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// One produce of value `v<part>` to `part` (version 7, as kafka-python
+/// 2.0 sends it, `acks=-1`), sent once: its error code.
+async fn first_produce(
+    c: &mut sprig_proto_kafka::client::Client<tokio::net::TcpStream>,
+    topic: &str,
+    part: i32,
+) -> i16 {
+    use sprig_proto_kafka::messages::*;
+    use sprig_proto_kafka::records::{Record, RecordBatch};
+    let batch = RecordBatch {
+        last_offset_delta: 0,
+        producer_id: -1,
+        producer_epoch: -1,
+        base_sequence: -1,
+        records: vec![Record {
+            offset_delta: 0,
+            value: Some(format!("v{part}").into_bytes()),
+            ..Record::default()
+        }],
+        ..RecordBatch::default()
+    }
+    .to_bytes()
+    .unwrap();
+    let req = ProduceRequest {
+        acks: -1,
+        timeout_ms: 10_000,
+        topic_data: vec![produce_request::TopicProduceData {
+            name: topic.to_owned(),
+            partition_data: vec![produce_request::PartitionProduceData {
+                index: part,
+                records: Some(batch),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let r: ProduceResponse = c.call(7, &req).await.unwrap();
+    r.responses[0].partition_responses[0].error_code
 }
 
 /// The error number of a failed statement (0 when it ran).

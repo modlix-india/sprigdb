@@ -365,7 +365,7 @@ INSERT INTO user_events (tenant, key, value)
 - The target can also be named by the header `x-sprig-tenant` (Kafka, AMQP, `sprig.mq_publish`), the AMQP routing-key prefix `@acme:mail.welcome`, and `{tenant: 'acme'}` in logic's `db.publish`.
 - Every record or message in an instance carries `x-sprig-tenant` (the instance's tenant) and `x-sprig-origin-tenant` (the publisher), set by the server over anything the client sent.
 - Publishing needs `INSERT` on the name. A sibling, a non-member, an unknown name and a tenant outside the publisher's subtree all give 39896, so the error doesn't reveal whether a tenant exists.
-- **Inside a transaction**, a publish into another tenant's instance is written to an outbox in the publisher's own shard and forwarded after commit, exactly once. A rolled-back transaction publishes nothing. `DROP DATABASE` waits up to `inherit.outbox_drain_seconds` (30) for its outbox to empty, then fails with the retryable `ER_SPRIG_INHERIT_OUTBOX_PENDING` (39245).
+- **Inside a transaction**, a publish into another tenant's instance is a write of the transaction itself, in the member's queue outbox, routed after commit, exactly once. A rolled-back transaction publishes nothing.
 - **Residency.** A record an ancestor publishes is the ancestor's data until it lands. With the platform setting `residency.cross_tenant_messaging_strict = on`, a transactional publish into a member whose residency policy doesn't allow the publisher's data centre fails with `ER_SPRIG_INHERIT_RESIDENCY` (39243).
 
 ### Broadcast
@@ -482,7 +482,6 @@ Every record read by fan-in carries `x-sprig-tenant`. Order is kept per member i
 | `inherit.max_instances_per_tenant` | 1000 | Instances per member |
 | `inherit.drop_grace_hours` | 168 | How long a dropped definition's instances drain |
 | `inherit.fan_in_sql_max_tenants` | 100 | Members one fan-in `SELECT` may read |
-| `inherit.outbox_drain_seconds` | 30 | How long `DROP DATABASE` waits for its cross-tenant outbox |
 | `inherit.broadcast_*`, `inherit.broadcasts_per_hour` | | Broadcast limits, rate, replay and retention, above |
 
 Set them with `SPRIG SET` at the scopes each allows; see [Settings](../sql/settings.md) and the [settings reference](../reference/settings.md).

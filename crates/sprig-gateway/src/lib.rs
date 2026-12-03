@@ -558,11 +558,11 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     // SQL's SPRIG APPROVE|IGNORE|SNOOZE RECOMMENDATION.
     tenant::rec_sql::install(Arc::clone(&core.admin));
     // Docs search (REST and the sprig_docs database).
-    if let Some(t) = &tenants {
-        docs::install(Arc::new(docs::DocsService::new(
-            Arc::clone(t),
-            Some((live.clone(), dc.clone())),
-        )?));
+    if tenants.is_some() {
+        docs::install(Arc::new(docs::DocsService::new(Some((
+            live.clone(),
+            dc.clone(),
+        )))));
     }
     // The AI assistants: providers from the global tier, their keys
     // opened with the master key file.

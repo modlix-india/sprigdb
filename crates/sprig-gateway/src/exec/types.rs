@@ -23,7 +23,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use sprig_catalog::ddl::{database_key, object_key};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::VersionKind;
 use sprig_catalog::{CatalogLocator, Namespace, TenantCatalog};
@@ -390,9 +389,8 @@ impl Runner for GwRunner<'_, '_, '_> {
     async fn snapshot_isolation(&mut self) -> Result<bool> {
         // The session's own value when it (or its persona) set one; else
         // the server's.
-        let known = self.sess.bs.as_ref().and_then(|b| {
-            b.vars()
-                .vars
+        let known = self.sess.sv().and_then(|b| {
+            b.vars
                 .get("innodb_snapshot_isolation")
                 .map(|v| v.eq_ignore_ascii_case("ON") || v == "1")
         });
@@ -527,13 +525,13 @@ impl Runner for GwRunner<'_, '_, '_> {
         let tenant = ts.tenant;
         if !self.migrated {
             let ep = svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run.
+            // A catalog of engine records only needs no MariaDB run; no
+            // tenant has a MariaDB catalog (SE445).
             if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                let mut conn = ep.pool.get_conn_bounded().await.map_err(|e| {
-                    SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable")
-                        .with_source(e)
-                })?;
-                sprig_types::store::migrate(&mut conn, ep.store.schema()).await?;
+                return Err(SprigError::new(
+                    SprigCode::CatalogUnavailable,
+                    "catalog unavailable: the tenant's catalog isn't engine records",
+                ));
             }
             self.migrated = true;
         }

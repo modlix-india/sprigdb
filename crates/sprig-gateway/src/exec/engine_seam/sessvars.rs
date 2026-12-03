@@ -1285,8 +1285,7 @@ impl PassSession {
         let handshake = cx.proto.collation;
         // The engine keeps the session's lock wait itself.
         let lock_wait = self.eng.lock_wait;
-        let bs = self.bs(cx);
-        let v = bs.vars();
+        let v = &*self.sv_init(cx);
         let mut vars = v.vars.clone();
         if let Some(n) = lock_wait {
             vars.insert("innodb_lock_wait_timeout".to_owned(), n.to_string());
@@ -1317,7 +1316,7 @@ impl PassSession {
     /// User variable `name`'s value as text; `None` when it is `NULL` or
     /// unset.
     pub(super) fn user_var_text(&mut self, cx: &ExecCtx<'_>, name: &str) -> Option<Vec<u8>> {
-        match self.bs(cx).vars().user_vars.get(name)? {
+        match self.sv_init(cx).user_vars.get(name)? {
             VarValue::Null => None,
             VarValue::Integer(s) | VarValue::Decimal(s) => Some(s.clone().into_bytes()),
             VarValue::Text(b) | VarValue::Binary(b) | VarValue::Collated(b, _) => Some(b.clone()),
@@ -1337,8 +1336,7 @@ impl PassSession {
         }
         let persona = self.persona;
         let seeded = self
-            .bs(cx)
-            .vars()
+            .sv_init(cx)
             .user_vars
             .iter()
             .filter_map(|(k, v)| Some((k.clone(), var_value(v, persona)?)))
@@ -1363,9 +1361,9 @@ impl PassSession {
             })
             .collect();
         drop((changed, vars));
-        let bs = self.bs(cx);
+        let bs = self.sv_init(cx);
         for (n, v) in kept {
-            bs.vars_mut().user_vars.insert(n, v);
+            bs.user_vars.insert(n, v);
         }
     }
 
@@ -1399,8 +1397,7 @@ impl PassSession {
     ) -> Result<Value> {
         let lex = self.reading_lex();
         let default_conn = self
-            .bs(cx)
-            .vars()
+            .sv_init(cx)
             .vars
             .get("collation_connection")
             .is_none_or(|c| {
@@ -1496,7 +1493,7 @@ impl PassSession {
             }
         }
         for (name, v) in kept {
-            self.bs(cx).vars_mut().user_vars.insert(name, v);
+            self.sv_init(cx).user_vars.insert(name, v);
         }
         let sv = self.engine_vars(cx);
         let mut status = self.engine_status(&sv);
@@ -1683,6 +1680,15 @@ mod tests {
             Some("SELECT * FROM t WHERE id = 5".into())
         );
         assert_eq!(rw("SELECT @y"), Some("SELECT NULL AS `@y`".into()));
+        // The item's text is its name, an `IS NULL` at its end too
+        // (SE1290).
+        assert_eq!(
+            rw("SELECT @@sql_mode IS NULL, @x IS NOT TRUE, @x b"),
+            Some(
+                "SELECT SPRIG_SYSVAR('STRICT') IS NULL AS `@@sql_mode IS NULL`, 5 IS NOT TRUE AS `@x IS NOT TRUE`, 5 b"
+                    .into()
+            )
+        );
     }
 
     #[test]

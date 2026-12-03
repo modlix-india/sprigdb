@@ -1239,7 +1239,33 @@ fn mysql_column_line(line: &str) -> String {
     if let Some(b) = body.strip_suffix(" INVISIBLE") {
         rest = format!("{b} /*!80023 INVISIBLE */{comma}");
     }
-    format!("{head}{}", expression_default(&mysql_now(&rest)))
+    format!(
+        "{head}{}",
+        quoted_number_default(&expression_default(&mysql_now(&rest)))
+    )
+}
+
+/// A number default as MySQL 8.4 prints it, quoted: `DEFAULT '5'`,
+/// `DEFAULT '-3'`, `DEFAULT '1.50'` (MariaDB prints it bare; SE1285). A bit
+/// value (`b'1'`), `NULL`, a string and an expression stay as they are.
+fn quoted_number_default(rest: &str) -> String {
+    let Some(at) = rest.find(" DEFAULT ") else {
+        return rest.to_owned();
+    };
+    let start = at + " DEFAULT ".len();
+    let tail = &rest[start..];
+    let len = tail.find([' ', ',']).unwrap_or(tail.len());
+    let word = &tail[..len];
+    let digits = word.strip_prefix('-').unwrap_or(word);
+    let number = !digits.is_empty()
+        && digits.as_bytes()[0].is_ascii_digit()
+        && digits
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-'));
+    if !number {
+        return rest.to_owned();
+    }
+    format!("{}'{word}'{}", &rest[..start], &tail[len..])
 }
 
 /// A column's `DEFAULT name(...)` as MySQL 8.4 prints an expression

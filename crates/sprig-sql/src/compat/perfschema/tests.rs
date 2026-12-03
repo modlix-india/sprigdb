@@ -514,6 +514,7 @@ fn mariadb_port_reads_empty_tables() {
         rewrite_mariadb_empty(
             b"SELECT * FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime'",
             &o,
+            None,
         )
         .unwrap()
         .unwrap(),
@@ -528,6 +529,7 @@ fn mariadb_port_reads_empty_tables() {
         rewrite_mariadb_empty(
             b"SELECT g.VARIABLE_VALUE, performance_schema.session_status.VARIABLE_NAME FROM performance_schema.session_status, performance_schema.global_status g",
             &o,
+            None,
         )
         .unwrap()
         .unwrap(),
@@ -535,10 +537,50 @@ fn mariadb_port_reads_empty_tables() {
     .unwrap();
     assert!(q.contains("`session_status`.VARIABLE_NAME"), "{q}");
     assert!(q.contains("LIMIT 0) g"), "{q}");
-    let e = rewrite_mariadb_empty(b"SELECT * FROM performance_schema.nope", &o)
+    let e = rewrite_mariadb_empty(b"SELECT * FROM performance_schema.nope", &o, None)
         .unwrap()
         .unwrap_err();
     assert_eq!(e.code, 1146);
-    assert!(rewrite_mariadb_empty(b"SELECT 'performance_schema'", &o).is_none());
-    assert!(rewrite_mariadb_empty(b"SELECT 1", &o).is_none());
+    assert!(rewrite_mariadb_empty(b"SELECT 'performance_schema'", &o, None).is_none());
+    assert!(rewrite_mariadb_empty(b"SELECT 1", &o, None).is_none());
+    // MariaDB's tables, not MySQL 8.4's (SE1288): `global_variables` is
+    // MySQL's only, `setup_timers` and `users` are there.
+    let e = rewrite_mariadb_empty(
+        b"SELECT * FROM performance_schema.global_variables",
+        &o,
+        None,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (
+            1146,
+            "Table 'performance_schema.global_variables' doesn't exist"
+        )
+    );
+    let q = rewrite_mariadb_empty(b"SELECT * FROM performance_schema.setup_timers", &o, None)
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(q).unwrap().contains("AS `TIMER_NAME`"));
+    let q = rewrite_mariadb_empty(
+        b"SHOW TABLES FROM performance_schema LIKE 'user%'",
+        &o,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let q = String::from_utf8(q).unwrap();
+    assert!(
+        q.contains("AS `Tables_in_performance_schema (user%)`")
+            && q.contains("'user_variables_by_thread'")
+            && q.contains("'users'")
+            && !q.contains("'global_variables'"),
+        "{q}"
+    );
+    let q = rewrite_mariadb_empty(b"SHOW FULL TABLES", &o, Some("performance_schema"))
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(q).unwrap().contains("`Table_type`"));
+    assert!(rewrite_mariadb_empty(b"SHOW TABLES", &o, Some("t")).is_none());
 }

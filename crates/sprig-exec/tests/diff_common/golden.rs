@@ -327,6 +327,48 @@ pub fn differences(
     Ok(out)
 }
 
+/// Whether `now` and the recorded facets differ only in the value's kept
+/// reason, for an expression of the platform's math library whose value
+/// is within that library's tolerance of the server's (SE1284): the files
+/// are blessed on one platform and replayed on others, and libm answers
+/// the last digit of `TAN(1000)` one way on macOS and another on Linux
+/// (Linux's glibc as the servers': no reason recorded there; a kept
+/// `math-library`, or `negative-zero` where a column held one, on
+/// macOS). Every other facet, and every other expression, compares
+/// exactly.
+fn libm_only(
+    case: &Case,
+    i: usize,
+    cols: &[Col],
+    rows: &[Vec<sprig_engine::row::Value>],
+    now: &[String],
+    recorded: &[String],
+) -> bool {
+    let facets = |v: &[String]| -> Vec<String> {
+        v.iter().filter(|f| !f.starts_with("v=")).cloned().collect()
+    };
+    if facets(now) != facets(recorded) {
+        return false;
+    }
+    let Some(theirs) = &case.observed[i] else {
+        return false;
+    };
+    let persona = persona_of(i);
+    let Ok(e) = parse(&case.sql, cols, persona.flavor()) else {
+        return false;
+    };
+    if !super::uses_math_library(&e) {
+        return false;
+    }
+    let with_table = uses_columns(&e);
+    let mut session = super::session_for(persona);
+    session.fold_constants = with_table;
+    let empty: Vec<Vec<sprig_engine::row::Value>> = vec![Vec::new()];
+    let input = if with_table { rows } else { &empty[..] };
+    let mine = evaluate(&e, &session, input);
+    super::math_close(&mine.outcome, &theirs.outcome)
+}
+
 /// What a replay of a set of cases found.
 #[derive(Default)]
 pub struct Replay {
@@ -365,7 +407,9 @@ pub fn replay(cases: &mut [Case], bless: bool, mark_open: bool) -> Replay {
                 Ok(now) => {
                     if bless {
                         case.known[i] = now.clone();
-                    } else if now != case.known[i] {
+                    } else if now != case.known[i]
+                        && !libm_only(case, i, &cols, &rows, &now, &case.known[i])
+                    {
                         r.failures.push(format!(
                             "{label}: {}\n    differs on [{}], recorded [{}]",
                             case.sql,

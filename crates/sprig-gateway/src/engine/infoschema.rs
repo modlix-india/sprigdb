@@ -2787,6 +2787,7 @@ pub(crate) fn filter_answer(answer: Answer, filter: &str) -> Option<Answer> {
         defs: answer.defs,
         rows,
         no_index: answer.no_index,
+        conds: Vec::new(),
     })
 }
 
@@ -3419,6 +3420,7 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
         defs,
         rows: out,
         no_index: true,
+        conds: Vec::new(),
     })
 }
 
@@ -3775,6 +3777,7 @@ mod tests {
                 encode_text_row([Some(&b"b"[..]), Some(&b"MUL"[..]), None]),
             ],
             no_index: true,
+            conds: Vec::new(),
         };
         let out = super::filter_answer(answer, "WHERE `Key` <> '' AND `default` IS NULL").unwrap();
         let names: Vec<String> = out

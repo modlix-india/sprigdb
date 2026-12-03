@@ -15,7 +15,7 @@ This page covers rolling upgrades of storage-engine nodes, the order of the othe
 
 - Read the release notes for any change to a stored format (tenant catalogs or etcd records). It decides how you can roll back.
 - Take a backup of each tenant (`sprigctl tenant backup`) and an etcd snapshot. See [Backups and moves](backups-and-moves.md).
-- Check that nothing is mid-flight that you'd rather not restart: `sprigctl job list` for mover jobs, `sprigctl txn list` for in-doubt distributed transactions.
+- Check that nothing is mid-flight that you'd rather not restart: `sprigctl shard list <tenant>` for table splits and merges.
 - Run at least two controllers and two gateways per data centre. With one of each, a restart is a short outage (see below).
 
 Check versions with `sprigdb --version` and `sprigctl --version`. `sprigctl dc show <dc>` shows the build of the current DC leader.

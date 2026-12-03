@@ -81,8 +81,6 @@
 //! Names pass through unchanged: the schema a client names
 //! is the physical schema.
 
-pub mod charset;
-pub mod classify;
 pub mod cluster;
 pub mod conn;
 pub mod health;
@@ -92,7 +90,6 @@ pub mod pool;
 pub mod relay_calls;
 mod session;
 pub mod settings;
-pub mod state;
 mod txn;
 pub mod writer;
 
@@ -101,6 +98,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+// Session state and statement classes, used by the engine too: in
+// `crate::session` (their old paths stay until slice 10 removes this module).
+pub use crate::session::{charset, classify, vars as state};
 pub use classify::{Effect, StmtClass, StmtInfo};
 pub use cluster::{ClusterSource, ClusterView, NodeKey, NodeRef, RegistryClusters, StaticClusters};
 pub use conn::{BackendConn, BackendStmt, PreparedBudget, Warning};

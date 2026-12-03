@@ -175,11 +175,13 @@ impl Gate for GatewayGate {
 
     fn named_leader(&self, unit: u64) -> bool {
         // As Metadata reads it (`cluster.rs`): this node leads the unit, or
-        // no replica has started it and its first write starts it here.
-        matches!(
-            crate::node_engine::unit_leader(unit),
-            crate::node_engine::UnitLeader::Here | crate::node_engine::UnitLeader::Any
-        )
+        // its first write starts it here, or this node's replica is in the
+        // election that start began (SE1243).
+        crate::node_engine::named_leader(unit)
+    }
+
+    fn named_elsewhere(&self, unit: u64) -> bool {
+        crate::node_engine::first_write_elsewhere(unit)
     }
 
     async fn fan_in(&self, p: &Principal) -> Vec<sprig_streams::seg::kafka::FanInTopic> {

@@ -26,10 +26,16 @@
 //!   })
 //! ```
 
+// The session's statement classes, character sets and client-visible
+// variables (moved from `backend`, slice 9: the engine's sessions keep
+// them without a backend session).
+pub mod charset;
+pub mod classify;
 mod disconnect;
 pub mod redact;
 mod table;
 mod task;
+pub mod vars;
 
 use std::fmt;
 use std::net::SocketAddr;

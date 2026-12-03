@@ -8,8 +8,8 @@
 //! - **The model** is the `mq` module of the tenant's catalog snapshot;
 //!   declares are versioned catalog changes, and this gateway reads its
 //!   own change at once.
-//! - **Messages** live in the vhost database's first shard schema, on the
-//!   tenant's cluster, written through the cluster's `sprig_ctl` pool.
+//! - **Messages** live on the storage engine (`sprig_queues::enginestore`),
+//!   for every tenant.
 //! - **Privileges** (step 18): `RabbitMQ`'s configure, write and read map to
 //!   grants on the database or on the object's name (`CREATE`/`DROP`/
 //!   `ALTER`; `INSERT`; `SELECT`, and `DELETE` for queues), or a rule in
@@ -29,7 +29,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sprig_auth::authz::{Action, SessionGrants, Target};
 use sprig_catalog::ddl::{database_key, object_key};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::VersionKind;
 use sprig_catalog::{CatalogLocator, Freshness, TenantCatalog};
@@ -41,7 +40,6 @@ use sprig_proto_amqp::error::{MqCode, MqError};
 use sprig_proto_amqp::mem::Perm;
 use sprig_queues::catalog::{MqState, MqStore};
 use sprig_queues::engine::{Acquired, Leases, MqCatalog, TopoChange, VhostRef};
-use sprig_queues::maria::MariaStore;
 use sprig_queues::settings::{self as qs, QueueSettings};
 use sprig_queues::store::MsgStore;
 use sprig_queues::token::TokenKey;
@@ -64,9 +62,6 @@ pub struct GatewayMq {
     svc: Arc<TenantServices>,
     migrated: Mutex<HashSet<u64>>,
     keys: Mutex<HashMap<u64, Arc<TokenKey>>>,
-    stores: tokio::sync::Mutex<HashMap<(u64, u32), Arc<dyn MsgStore>>>,
-    /// The same stores as MariaDB stores (their confirm mode).
-    maria: Mutex<HashMap<(u64, u32), Arc<MariaStore>>>,
     /// When each tenant's catalog was last refreshed for routing.
     refreshed: Mutex<HashMap<u64, std::time::Instant>>,
     grants: Mutex<HashMap<GrantKey, Arc<dyn SessionGrants>>>,
@@ -187,8 +182,6 @@ impl GatewayMq {
             svc,
             migrated: Mutex::new(HashSet::new()),
             keys: Mutex::new(HashMap::new()),
-            stores: tokio::sync::Mutex::new(HashMap::new()),
-            maria: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
             qsettings: Mutex::new(HashMap::new()),
@@ -221,16 +214,16 @@ impl GatewayMq {
             .writer(TenantId(tenant))
             .await
             .map_err(unavailable)?;
-        // A catalog of engine records only needs no MariaDB run.
+        // A catalog of engine records only needs no MariaDB run; no tenant
+        // has a MariaDB catalog (SE445).
         let schema = ep.store.schema().to_owned();
         if !sprig_catalog::migrate::records_catalog(&schema)
             .await
             .map_err(unavailable)?
         {
-            let mut conn = ep.pool.get_conn_bounded().await.map_err(unavailable)?;
-            sprig_queues::catalog::migrate(&mut conn, &schema)
-                .await
-                .map_err(unavailable)?;
+            return Err(unavailable(
+                "the tenant's catalog isn't engine records (no MariaDB catalog)",
+            ));
         }
         // Made on first use: on the unit's leader (connections stay on a
         // node after the tenant's leadership moves).
@@ -460,117 +453,23 @@ impl MqCatalog for GatewayMq {
         Ok(Self::state(&cat).topology(v.db_id, cat.version))
     }
 
-    #[allow(clippy::too_many_lines)] // the MariaDB store's setup, step by step
     async fn store(&self, v: &VhostRef) -> Result<Arc<dyn MsgStore>, MqError> {
-        if self.on_engine(v).await {
-            let q = engine_queues().ok_or_else(|| {
-                MqError::new(
-                    MqCode::OwnerMoved,
-                    "this vhost's messages are stored on the SprigDB engine, which failed to \
-                     start on this node; see the node's log",
-                )
-            })?;
-            return Ok(q.store(v.tenant, v.db_id) as Arc<dyn MsgStore>);
+        if !self.on_engine(v).await {
+            // Every tenant's messages are on the engine (no tenant has a
+            // MariaDB cluster, SE445): only a non-tenant login gets here.
+            return Err(MqError::not_found(format!(
+                "vhost '{}': queue messages are stored on the engine, for tenant users",
+                v.name
+            )));
         }
-        {
-            let mut stores = self.stores.lock().await;
-            match stores.get(&(v.tenant, v.db_id)) {
-                Some(s) if !s.stale() => {
-                    // The setting may have changed since the store opened.
-                    if let Some(m) = lock(&self.maria).get(&(v.tenant, v.db_id)) {
-                        m.set_confirm_replica(self.settings(v).confirm_replica);
-                    }
-                    return Ok(Arc::clone(s));
-                }
-                Some(_) => {
-                    // A shard move fenced the schema: open it again where
-                    // the tenant's map points once the move is done.
-                    tracing::info!(tenant = v.tenant, vhost = %v.name, "queue store moved; opening it again");
-                    stores.remove(&(v.tenant, v.db_id));
-                }
-                None => {}
-            }
-        }
-        self.wait_out_hold(TenantId(v.tenant)).await;
-        let mut stores = self.stores.lock().await;
-        if let Some(s) = stores.get(&(v.tenant, v.db_id))
-            && !s.stale()
-        {
-            return Ok(Arc::clone(s));
-        }
-        let tenant = TenantId(v.tenant);
-        let cat = self.catalog(v.tenant, Freshness::Latest).await?;
-        let row = cat
-            .databases
-            .get(DbId(v.db_id))
-            .ok_or_else(|| MqError::not_found(format!("vhost '{}'", v.name)))?;
-        let schema = sprig_catalog::ddl::shard_schemas(tenant, row)
-            .first()
-            .map(ToString::to_string)
-            .ok_or_else(|| MqError::not_found(format!("database '{}' has no shard", row.name)))?;
-        let cluster = self
-            .svc
-            .locator
-            .cluster(tenant)
-            .await
-            .map_err(unavailable)?;
-        let pool = self
-            .svc
-            .locator
-            .ctl_pool(&cluster)
-            .await
-            .map_err(unavailable)?;
-        // `queue.confirm_mode = replica`: pools on the cluster's replicas
-        // (none for one node or Galera, whose commit is the confirm).
-        let replicas = match self.svc.locator.ctl_replica_opts(&cluster).await {
-            Ok(opts) => opts
-                .into_iter()
-                .map(|o| {
-                    mysql_async::Pool::new(
-                        mysql_async::OptsBuilder::from_opts(o).pool_opts(
-                            mysql_async::PoolOpts::new()
-                                .with_constraints(
-                                    mysql_async::PoolConstraints::new(0, 4).unwrap_or_default(),
-                                )
-                                .with_inactive_connection_ttl(Duration::from_secs(60)),
-                        ),
-                    )
-                })
-                .collect(),
-            Err(e) => {
-                tracing::debug!(%cluster, error = %e, "no replica pools for queue confirms");
-                Vec::new()
-            }
-        };
-        // A message a transaction acked (deleted) through its session can
-        // be a held branch's row: for a tenant on Sprig 2PC's relay path the
-        // store's connections go through the relay writer, chosen again at
-        // each use, so the relay fence covers them too.
-        let route: sprig_queues::maria::PoolRoute = {
-            let svc = Arc::clone(&self.svc);
-            let cluster = cluster.clone();
-            Arc::new(move || {
-                let svc = Arc::clone(&svc);
-                let cluster = cluster.clone();
-                Box::pin(async move {
-                    svc.locator
-                        .tenant_ctl_pool(tenant, &cluster)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-            })
-        };
-        let s = Arc::new(
-            MariaStore::new(pool, schema)
-                .with_replicas(replicas)
-                .with_route(route),
-        );
-        s.set_confirm_replica(self.settings(v).confirm_replica);
-        s.ensure().await.map_err(unavailable)?;
-        lock(&self.maria).insert((v.tenant, v.db_id), Arc::clone(&s));
-        let s: Arc<dyn MsgStore> = s;
-        stores.insert((v.tenant, v.db_id), Arc::clone(&s));
-        Ok(s)
+        let q = engine_queues().ok_or_else(|| {
+            MqError::new(
+                MqCode::OwnerMoved,
+                "this vhost's messages are stored on the SprigDB engine, which failed to \
+                 start on this node; see the node's log",
+            )
+        })?;
+        Ok(q.store(v.tenant, v.db_id) as Arc<dyn MsgStore>)
     }
 
     fn token_key(&self, tenant: u64) -> Option<Arc<TokenKey>> {
@@ -616,43 +515,9 @@ impl MqCatalog for GatewayMq {
         }
         settings_or_strict(lock(&self.qsettings).get(&(v.tenant, v.db_id)), v)
     }
-
-    /// The vhost's store handle (and its replica pools) goes; the next use
-    /// opens it again. The tenant's token key, grants and feed
-    /// subscription stay: they are per tenant and small.
-    async fn closed(&self, v: &VhostRef) {
-        self.stores.lock().await.remove(&(v.tenant, v.db_id));
-        lock(&self.maria).remove(&(v.tenant, v.db_id));
-    }
 }
 
 impl GatewayMq {
-    /// Waits while a mover's cutover holds the tenant's map,
-    /// at most 10 s: a store opened on the cluster about to be fenced
-    /// would write where the move no longer copies.
-    async fn wait_out_hold(&self, tenant: TenantId) {
-        let started = std::time::Instant::now();
-        let mut changes = self.svc.locator.placement_changes_for(tenant);
-        while started.elapsed() < Duration::from_secs(10) {
-            let held = self
-                .svc
-                .locator
-                .placement_followed(tenant)
-                .await
-                .and_then(|p| p.hold)
-                .is_some_and(|h| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                    now < h.until_ms
-                });
-            if !held {
-                return;
-            }
-            let _ = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
-        }
-    }
-
     fn has_rule(p: &Principal, cat: &TenantCatalog, v: &VhostRef) -> bool {
         let Some(user) = p.user_id else { return false };
         Self::state(cat)

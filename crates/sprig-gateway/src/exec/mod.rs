@@ -210,6 +210,7 @@ impl Executor for PassThrough {
             persona: login.persona,
             settings: self.settings.clone(),
             bs: None,
+            vars: None,
             stmts: Stmts::default(),
             tenant,
             subst: Vec::new(),
@@ -237,6 +238,13 @@ pub struct PassSession {
     persona: Persona,
     settings: ExecSettingsSource,
     bs: Option<BackendSession>,
+    /// A tenant session's client-visible session state (variables, the
+    /// current schema, user variables), made at its first use with the
+    /// login's persona and collation; the second field is that collation,
+    /// for `COM_RESET_CONNECTION`. A tenant session never opens a
+    /// backend session for it (SE1213); an accounts-file session keeps
+    /// its state in its backend session.
+    vars: Option<(crate::session::vars::SessionVars, u16)>,
     stmts: Stmts,
     /// A catalog login's tenant state; `None` for accounts-file logins,
     /// whose names pass through unchanged.
@@ -375,6 +383,62 @@ fn wants_cursor(flags: u8) -> bool {
 }
 
 impl PassSession {
+    /// The session's client-visible state, if made yet: a tenant
+    /// session's own, an accounts-file session's backend session's.
+    fn sv(&self) -> Option<&crate::session::vars::SessionVars> {
+        if self.tenant.is_some() {
+            return self.vars.as_ref().map(|(v, _)| v);
+        }
+        self.bs.as_ref().map(BackendSession::vars)
+    }
+
+    /// [`Self::sv`], to change it.
+    fn sv_mut(&mut self) -> Option<&mut crate::session::vars::SessionVars> {
+        if self.tenant.is_some() {
+            return self.vars.as_mut().map(|(v, _)| v);
+        }
+        self.bs.as_mut().map(BackendSession::vars_mut)
+    }
+
+    /// [`Self::sv_mut`], made first when the session has none: the login's
+    /// state, in the schema of the current logical database (none for an
+    /// engine database, which has no MariaDB schema), as a backend session
+    /// starts.
+    fn sv_init(&mut self, cx: &ExecCtx<'_>) -> &mut crate::session::vars::SessionVars {
+        if self.tenant.is_none() {
+            return self.bs(cx).vars_mut();
+        }
+        if self.vars.is_none() {
+            let ts = self.tenant.as_deref();
+            let engine_current = ts.is_some_and(|ts| {
+                ts.current
+                    .as_deref()
+                    .or(cx.db)
+                    .is_some_and(|d| self.engine_database_named(d))
+            });
+            let schema = match ts {
+                Some(_) if engine_current => None,
+                Some(ts) => ts.schema_of(ts.current.as_deref().or(cx.db)),
+                None => None,
+            };
+            let collation = cx.proto.collation;
+            self.vars = Some((
+                crate::session::vars::SessionVars::login(self.persona, collation, schema),
+                collation,
+            ));
+        }
+        let persona = self.persona;
+        &mut self
+            .vars
+            .get_or_insert_with(|| {
+                (
+                    crate::session::vars::SessionVars::login(persona, 45, None),
+                    45,
+                )
+            })
+            .0
+    }
+
     /// The backend session, opened with the client's capabilities. A
     /// tenant session opens it in the schema of its current logical
     /// database.
@@ -429,20 +493,16 @@ impl PassSession {
     /// makes itself.
     fn status(&self) -> StatusFlags {
         let mut s = StatusFlags::empty();
-        if let Some(bs) = &self.bs {
-            let autocommit_off = bs
-                .vars()
-                .vars
+        let autocommit_off = self.sv().is_some_and(|v| {
+            v.vars
                 .get("autocommit")
-                .is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0");
-            if !autocommit_off {
-                s |= StatusFlags::AUTOCOMMIT;
-            }
-            if bs.pins().in_transaction() {
-                s |= StatusFlags::IN_TRANS;
-            }
-        } else {
+                .is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
+        });
+        if !autocommit_off {
             s |= StatusFlags::AUTOCOMMIT;
+        }
+        if self.bs.as_ref().is_some_and(|b| b.pins().in_transaction()) {
+            s |= StatusFlags::IN_TRANS;
         }
         // A transaction on the storage engine, which the session holds.
         s |= self.engine_txn_flags();
@@ -1165,7 +1225,7 @@ impl SessionExec for PassSession {
     fn idle_timeout(&self) -> Option<Duration> {
         // The client's own value (a gateway-owned variable):
         // backend connections keep the gateway's.
-        let v = self.bs.as_ref()?.vars().gateway_vars.get("wait_timeout")?;
+        let v = self.sv()?.gateway_vars.get("wait_timeout")?;
         let secs: u64 = v.trim().parse().ok()?;
         (secs > 0).then(|| Duration::from_secs(secs))
     }
@@ -1233,15 +1293,6 @@ impl SessionExec for PassSession {
             Err(e) => return Err(self.map_error(e)),
         };
         self.mq_after_request(u64::from(cx.session.id.0), txn_word, r.is_ok());
-        // Cross-tenant publishes of the transaction go
-        // out once it has ended.
-        // The request's own final status says whether a transaction is
-        // open; worked out again only when it sent none.
-        let in_transaction = match r.as_ref().ok().and_then(|s| s.status) {
-            Some(s) => s.contains(StatusFlags::IN_TRANS) || !s.contains(StatusFlags::AUTOCOMMIT),
-            None => self.offsets_in_transaction(),
-        };
-        crate::inherited::outbox::after_request(u64::from(cx.session.id.0), in_transaction);
         // Tenant sessions: no error the gateway returns carries a physical
         // name (the relay maps the ones it sends itself).
         r.map_err(|e| self.map_error(e))
@@ -1305,6 +1356,12 @@ impl SessionExec for PassSession {
         self.engine_end();
         if let Some(wl) = self.wl.as_mut() {
             wl.reset();
+        }
+        // A tenant session's own state starts from the login's again,
+        // in the same schema, as a backend session's does.
+        if let Some((v, collation)) = self.vars.as_mut() {
+            let schema = v.schema.clone();
+            *v = crate::session::vars::SessionVars::login(self.persona, *collation, schema);
         }
         match self.bs.as_mut() {
             Some(bs) => bs.reset().await,
@@ -1533,10 +1590,9 @@ impl PassSession {
     /// The variables the persona answers: its version
     /// string, `version_comment`, and on 3306 `gtid_mode`.
     fn persona_vars(&self) -> sprig_sql::compat::vars::PersonaVars {
-        let vars = self.bs.as_ref().map(BackendSession::vars);
-        // Before the session's first backend statement there are no
-        // session variables yet: 3306 answers MySQL's default `sql_mode`
-        // (a client's first `SELECT @@sql_mode` read the backend value).
+        let vars = self.sv();
+        // Before the session's state is made there are no session variables
+        // yet: 3306 answers MySQL's default `sql_mode`.
         let login_mode = (vars.is_none() && self.persona == Persona::MySql84)
             .then(|| sprig_sql::compat::sqlmode::MYSQL84_DEFAULT.render());
         sprig_sql::compat::vars::PersonaVars::new(
@@ -1608,8 +1664,8 @@ impl PassSession {
             "wsrep_sync_wait",
         ];
         let mut rows = Vec::new();
-        if let Some(bs) = &self.bs {
-            for (k, v) in &bs.vars().gateway_vars {
+        if let Some(sv) = self.sv() {
+            for (k, v) in &sv.gateway_vars {
                 if let Some(name) = OWNED.iter().find(|n| n.eq_ignore_ascii_case(k)) {
                     rows.push((*name, v.clone()));
                 }
@@ -1630,8 +1686,13 @@ impl PassSession {
                 return None;
             }
             let (lex, _) = self.lex_opts();
-            return sprig_sql::compat::perfschema::rewrite_mariadb_empty(sql, &lex)
-                .map(|r| r.map_err(|e| SprigError::standard(e.code, e.sqlstate, e.message)));
+            let current = self.current_logical();
+            return sprig_sql::compat::perfschema::rewrite_mariadb_empty(
+                sql,
+                &lex,
+                current.as_deref(),
+            )
+            .map(|r| r.map_err(|e| SprigError::standard(e.code, e.sqlstate, e.message)));
         }
         let current = self.current_logical();
         if !sprig_sql::compat::perfschema::wanted(sql, current.as_deref()) {
@@ -1756,9 +1817,8 @@ impl PassSession {
             None => sql,
         };
         let sql = match self
-            .bs
-            .as_ref()
-            .and_then(|b| split::rewrite_gateway_vars(&sql, &b.vars().gateway_vars))
+            .sv()
+            .and_then(|b| split::rewrite_gateway_vars(&sql, &b.gateway_vars))
         {
             Some((s, r)) => {
                 renames.extend(r);
@@ -1779,9 +1839,8 @@ impl PassSession {
     /// bound values are written in.
     fn client_charset(&self) -> literal::Client {
         literal::Client::of(
-            self.bs
-                .as_ref()
-                .and_then(|b| b.vars().vars.get("character_set_client").cloned())
+            self.sv()
+                .and_then(|b| b.vars.get("character_set_client").cloned())
                 .as_deref(),
         )
     }
@@ -1803,9 +1862,8 @@ impl PassSession {
             && match self.client_charset() {
                 literal::Client::Latin1 | literal::Client::Utf8 => true,
                 literal::Client::Binary => self
-                    .bs
-                    .as_ref()
-                    .and_then(|b| b.vars().vars.get("character_set_connection"))
+                    .sv()
+                    .and_then(|b| b.vars.get("character_set_connection"))
                     .is_some_and(|c| c.eq_ignore_ascii_case("binary")),
                 literal::Client::Other(_) => false,
             }

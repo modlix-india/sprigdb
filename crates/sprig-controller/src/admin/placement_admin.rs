@@ -7,10 +7,10 @@
 //! DELETE /admin/v1/tenants/{name}/pin
 //! ```
 //!
-//! A pin names the cluster the tenant is on, or the target of a mover job
-//! already moving it there. (The operator's mover routes, whose moves took
-//! a pin with them, went in P3 slice 5d; pins go with sprig-mover and the
-//! balancer in slices 13 and 15.)
+//! A pin names the cluster the tenant is on. (The operator's mover routes,
+//! whose moves took a pin with them, went in P3 slice 5d, and pinning to a
+//! move's target with sprig-mover in slice 13; pins go with the balancer
+//! in slice 15.)
 
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -21,7 +21,6 @@ use sprig_balancer::decisions::{CatalogDecisionLog, DecisionLog, Mode, NewDecisi
 use sprig_balancer::pins::{PinStore, TenantPin};
 use sprig_common::Result;
 use sprig_common::ids::{ClusterId, JobId, TenantId};
-use sprig_mover::{JobFilter, JobStore, MetaMover, Mover};
 use sprig_shard::{Placement, TenantMaps};
 
 use super::{AdminService, invalid};
@@ -122,18 +121,9 @@ impl AdminService {
             Some(c) => ClusterId::new(c).map_err(|e| invalid(e.to_string()))?,
         };
         if cluster != current {
-            let jobs = MetaMover::new(JobStore::new(self.stores.dc.clone(), self.clock.clone()))
-                .list(&JobFilter {
-                    tenant: Some(tenant),
-                    active_only: true,
-                })
-                .await?;
-            if !jobs.iter().any(|j| j.target.as_ref() == Some(&cluster)) {
-                return Err(invalid(format!(
-                    "tenant {name} is on {current}, not {cluster}: move it first with \
-                     `sprigctl shard move {name} --to {cluster} --pin`"
-                )));
-            }
+            return Err(invalid(format!(
+                "tenant {name} is on {current}, not {cluster}"
+            )));
         }
         let by = req.by.unwrap_or_else(|| "operator".to_owned());
         let pin = TenantPin {

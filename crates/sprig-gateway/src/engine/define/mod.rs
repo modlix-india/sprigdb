@@ -1042,11 +1042,31 @@ pub(crate) fn column(p: &mut P<'_>, table_cs: &str) -> Result<RawCol, Fail> {
             return Err(refuse("system-versioned columns"));
         } else if p.eat("SRID") {
             p.number()?;
+        } else if let Some(e) = unknown_option(p) {
+            return Err(e);
         } else {
             break;
         }
     }
     Ok(c)
+}
+
+/// MariaDB reads `name = value` after a column or the table's definition
+/// as an option of the storage engine, and refuses a name InnoDB doesn't
+/// have: 1911 (SE1287). MySQL's grammar has no such form (a syntax error,
+/// left to the caller).
+fn unknown_option(p: &P<'_>) -> Option<Fail> {
+    if p.mysql {
+        return None;
+    }
+    let Some(T::Word(w)) = p.peek().map(|t| &t.t) else {
+        return None;
+    };
+    let value =
+        p.t.get(p.i + 2)
+            .is_some_and(|t| matches!(t.t, T::Word(_) | T::Quoted(_) | T::Str(_) | T::Num(_)));
+    (p.t.get(p.i + 1).is_some_and(|t| t.op("=")) && value)
+        .then(|| err(1911, "HY000", format!("Unknown option '{w}'")))
 }
 
 fn gen_kind(p: &mut P<'_>, c: &mut RawCol) {
@@ -1245,6 +1265,8 @@ pub(crate) fn table_options(p: &mut P<'_>, o: &mut Opts) -> Result<(), Fail> {
             || p.is("SEQUENCE")
         {
             return Err(refuse("this table option"));
+        } else if let Some(e) = unknown_option(p) {
+            return Err(e);
         } else {
             return Ok(());
         }

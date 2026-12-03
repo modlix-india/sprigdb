@@ -1983,6 +1983,7 @@ impl PassSession {
                 defs,
                 rows: vec![row],
                 no_index: false,
+                conds: Vec::new(),
             }));
         }
         // `SHOW TRIGGERS`: `LIKE` matches the table's name.
@@ -2046,6 +2047,7 @@ impl PassSession {
             defs,
             rows,
             no_index: !mysql,
+            conds: Vec::new(),
         };
         match info.filter.clone() {
             Some(range) => {

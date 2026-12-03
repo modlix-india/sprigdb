@@ -1197,10 +1197,10 @@ impl PassSession {
         text: &Bytes,
         lex_opts: &LexOptions,
     ) -> Result<Option<Bytes>> {
-        if let Some(bs) = self.bs.as_mut()
-            && bs.vars().rls_views.is_some()
+        if let Some(bs) = self.sv_mut()
+            && bs.rls_views.is_some()
         {
-            bs.vars_mut().rls_views = None;
+            bs.rls_views = None;
         }
         // Stored policies and deployed checks from older builds (once per
         // tenant and auth version).
@@ -1325,12 +1325,11 @@ impl PassSession {
         // every statement sent, internal exempt sessions included (their
         // context's bypass lets the view show every row).
         let swap = crate::tenant::rls::view_swap(ts, &cat, &rls);
-        let _ = self.bs(cx);
-        if let Some(bs) = self.bs.as_mut() {
-            bs.vars_mut()
-                .user_vars
+        {
+            let bs = self.sv_init(cx);
+            bs.user_vars
                 .insert(CONTEXT_VAR.to_owned(), VarValue::Text(context.into_bytes()));
-            bs.vars_mut().rls_views.clone_from(&swap);
+            bs.rls_views.clone_from(&swap);
         }
         if rls.is_empty() {
             return Ok(None);
@@ -1544,8 +1543,8 @@ impl PassSession {
             }
             // MariaDB's policy views let these tables' rows through for this
             // statement only (the context's "m"; the triggers never read it).
-            if let Some(bs) = self.bs.as_mut()
-                && let Some(VarValue::Text(t)) = bs.vars().user_vars.get(CONTEXT_VAR).cloned()
+            if let Some(bs) = self.sv_mut()
+                && let Some(VarValue::Text(t)) = bs.user_vars.get(CONTEXT_VAR).cloned()
             {
                 let mut v: serde_json::Value =
                     serde_json::from_slice(&t).unwrap_or(serde_json::Value::Null);
@@ -1554,7 +1553,7 @@ impl PassSession {
                         sprig_sql::rls::triggers::MERGED_LAYERS_KEY.to_owned(),
                         serde_json::Value::from(merged.iter().map(|x| x.0).collect::<Vec<_>>()),
                     );
-                    bs.vars_mut().user_vars.insert(
+                    bs.user_vars.insert(
                         CONTEXT_VAR.to_owned(),
                         VarValue::Text(v.to_string().into_bytes()),
                     );
@@ -1589,8 +1588,8 @@ impl PassSession {
                 .tenant
                 .as_deref()
                 .and_then(|ts| crate::tenant::rls::view_swap(ts, &cat, &rls));
-            if let Some(bs) = self.bs.as_mut() {
-                bs.vars_mut().rls_views = now;
+            if let Some(bs) = self.sv_mut() {
+                bs.rls_views = now;
             }
         }
         if needs_checks {
@@ -1615,8 +1614,8 @@ impl PassSession {
                 .tenant
                 .as_deref()
                 .and_then(|ts| crate::tenant::rls::view_swap(ts, &cat, &rls));
-            if let Some(bs) = self.bs.as_mut() {
-                bs.vars_mut().rls_views = now;
+            if let Some(bs) = self.sv_mut() {
+                bs.rls_views = now;
             }
         }
         if needs_checks && !stale.is_empty() {

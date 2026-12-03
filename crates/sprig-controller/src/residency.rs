@@ -25,11 +25,7 @@
 //!
 //! | Path | Check |
 //! |---|---|
-//! | DC move, start (`migrate`) | target in the set (39550) |
-//! | DC move, commit (`sprig_shard::home::commit`) | target in the set, same transaction as the home change |
-//! | Automatic DC failover (`failover::decision`) | standbys outside the set skipped |
-//! | Promotion, commit point (`failover::promote`) | target in the set, same transaction |
-//! | Manual failover, standbys (`failover::manual`) | target / standby DC in the set (39505) |
+//! | A home change (`sprig_shard::home::commit`) | target in the set, same transaction as the home change |
 //! | Placement (the MariaDB cluster balancer, removed in P3 slice 5b) | the set in each tenant's view: no cluster with a DC outside it |
 //! | New tenants (`tenants`) | a child's home must be in its parent's set (39507) |
 //! | Logins (gateway) | outside the set: handed to an allowed DC, or 39302 |
@@ -60,8 +56,7 @@ use sprig_shard::home::{self, HomeEntry};
 
 pub use policy::{Policy, resolve};
 
-use crate::failover::promote::DcTiers;
-use crate::migrate::{DcMoves, MoveTenantRequest};
+use crate::failover::role::DcTiers;
 use crate::runtime::{LoopCx, LoopTier, MetaEvent, Outcome, Reconciler, WatchSpec};
 
 /// How often a tenant that isn't compliant is looked at again.
@@ -559,7 +554,6 @@ pub struct Residency {
     global: Arc<dyn MetaStore>,
     tiers: DcTiers,
     clock: Arc<dyn Clock>,
-    moves: Option<Arc<DcMoves>>,
     states: Mutex<HashMap<TenantId, &'static str>>,
     /// The last snapshot read, when, and [`Residency::seen`] as it was
     /// before the read began.
@@ -588,22 +582,19 @@ struct Snapshot {
 
 impl Residency {
     /// Residency for the controllers of `dc`: `global` is the global
-    /// tier, `tiers` reaches each DC's tier (for maps and clusters),
-    /// `moves` starts DC moves (the loop only).
+    /// tier, `tiers` reaches each DC's tier (for maps and clusters).
     #[must_use]
     pub fn new(
         dc: DcId,
         global: Arc<dyn MetaStore>,
         tiers: DcTiers,
         clock: Arc<dyn Clock>,
-        moves: Option<Arc<DcMoves>>,
     ) -> Self {
         Self {
             dc,
             global,
             tiers,
             clock,
-            moves,
             states: Mutex::new(HashMap::new()),
             cache: Mutex::new(None),
             seen: AtomicU64::new(0),
@@ -613,19 +604,13 @@ impl Residency {
     /// Residency over one etcd holding every tier (tests, single-etcd
     /// mode).
     #[must_use]
-    pub fn single_etcd(
-        dc: DcId,
-        store: &Arc<dyn MetaStore>,
-        clock: Arc<dyn Clock>,
-        moves: Option<Arc<DcMoves>>,
-    ) -> Self {
+    pub fn single_etcd(dc: DcId, store: &Arc<dyn MetaStore>, clock: Arc<dyn Clock>) -> Self {
         let s = Arc::clone(store);
         Self::new(
             dc,
             TierView::over(store, Tier::Global),
             Arc::new(move |d: &DcId| TierView::over(&s, Tier::Dc(d.clone()))),
             clock,
-            moves,
         )
     }
 
@@ -1001,27 +986,14 @@ impl Residency {
                         pending.retain(|l| *l != step.to_string());
                     }
                 }
+                // DC moves went in P3 slice 13 (K3): the home stays and
+                // the tenant is reported violated until an operator acts
+                // (engine homes move between DCs in N3).
                 Step::MoveHome { to, .. } => {
-                    if f.state != "active" || f.migration_to.is_some() {
-                        continue;
-                    }
-                    let Some(moves) = &self.moves else { continue };
-                    let req = MoveTenantRequest {
-                        to: to.to_string(),
-                        ..MoveTenantRequest::default()
-                    };
-                    match moves.start_caused(tenant, &f.name, &req, "residency").await {
-                        Ok(_) => {
-                            metrics::counter!("sprig_controller_residency_violations_total", "point" => "home")
-                                .increment(1);
-                            tracing::info!(%tenant, %to, "residency: moving the home");
-                        }
-                        Err(x) => {
-                            tracing::warn!(%tenant, %to, error = %x, "residency: move not started");
-                            pending.push(format!("the move to {to} didn't start: {}", x.message));
-                            failed = true;
-                        }
-                    }
+                    pending.push(format!(
+                        "the home must move to {to}, and DC moves are not available"
+                    ));
+                    failed = true;
                 }
                 Step::PauseFeed { dc, name } => {
                     let subs = sprig_feed::subs::Subscriptions::new((self.tiers)(dc));

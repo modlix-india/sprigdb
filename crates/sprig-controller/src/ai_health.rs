@@ -282,7 +282,6 @@ pub struct ControllerHealth {
     global: Arc<dyn MetaStore>,
     sizes: ShardSizes,
     live: Option<(LiveSettings, DcId)>,
-    clock: Arc<dyn sprig_common::time::Clock>,
 }
 
 impl std::fmt::Debug for ControllerHealth {
@@ -305,7 +304,8 @@ pub struct HealthSources {
     pub sizes: ShardSizes,
     /// The live settings.
     pub live: Option<(LiveSettings, DcId)>,
-    /// The clock.
+    /// The clock (unused since the mover's jobs went; kept for the
+    /// constructor's callers).
     pub clock: Arc<dyn sprig_common::time::Clock>,
 }
 
@@ -319,7 +319,6 @@ impl ControllerHealth {
             global: s.global,
             sizes: s.sizes,
             live: s.live,
-            clock: s.clock,
         }
     }
 
@@ -341,12 +340,6 @@ impl ControllerHealth {
             opts.at = Some(page.revision);
             opts.after = page.kvs.last().map(|kv| kv.key.clone());
         }
-    }
-
-    fn dc_failover(v: &Value) -> Option<crate::failover::record::FailoverRecord> {
-        serde_json::from_value(v.clone())
-            .ok()
-            .or_else(|| serde_json::from_value(v.get("body")?.clone()).ok())
     }
 }
 
@@ -381,29 +374,6 @@ impl HealthEnv for ControllerHealth {
                 b.finished_at,
             ));
         }
-        let jobs =
-            sprig_mover::record::JobStore::new(Arc::clone(&self.dc_store), Arc::clone(&self.clock))
-                .all()
-                .await?;
-        let waiting: Vec<u64> = jobs
-            .iter()
-            .filter(|(j, _)| j.state == sprig_mover::api::JobState::Planned)
-            .map(|(j, _)| j.created_ms)
-            .collect();
-        out.push(Sample::new(
-            "sprig_mover_jobs_waiting",
-            &[],
-            waiting.len() as f64,
-        ));
-        let oldest = waiting
-            .iter()
-            .min()
-            .map_or(0, |c| now_ms.saturating_sub(*c));
-        out.push(Sample::new(
-            "sprig_mover_oldest_waiting_seconds",
-            &[],
-            oldest as f64 / 1000.0,
-        ));
         Ok(out)
     }
 
@@ -423,91 +393,11 @@ impl HealthEnv for ControllerHealth {
         }
     }
 
-    async fn events(&self, since_ms: u64) -> Result<Vec<Event>> {
-        let mut out = Vec::new();
-        for (_, v) in Self::list_values(&*self.global, "failovers/").await? {
-            let Some(r) = Self::dc_failover(&v) else {
-                continue;
-            };
-            let Some(at) = rfc3339_ms(&r.lease_lost_at) else {
-                continue;
-            };
-            if at < since_ms
-                || r.dc_id != self.dc && !r.tenants.iter().any(|t| t.to.as_ref() == Some(&self.dc))
-            {
-                continue;
-            }
-            let state = serde_json::to_value(r.state)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let promoted = r.tenants.iter().filter(|t| t.outcome == "promoted").count();
-            let mut facts = vec![
-                (Some(at), format!("DC {} lost its lease", r.dc_id)),
-                (
-                    None,
-                    format!(
-                        "{} observer votes; the failover ended {state}; {promoted} of {} tenants promoted elsewhere",
-                        r.votes.len(),
-                        r.tenants.len()
-                    ),
-                ),
-            ];
-            if let Some(m) = r.tenants.iter().filter_map(|t| t.lag_ms).max() {
-                facts.push((None, format!("the largest standby lag was {m} ms")));
-            }
-            if r.reason.is_some() {
-                facts.push((
-                    None,
-                    "the record holds a reason (sprigctl dc failover show)".to_owned(),
-                ));
-            }
-            out.push(Event {
-                id: format!("df-{}", writeup::safe_id(&r.failover_id)),
-                kind: "dc_failover".to_owned(),
-                at_ms: at,
-                cluster: None,
-                facts,
-            });
-        }
-        let jobs =
-            sprig_mover::record::JobStore::new(Arc::clone(&self.dc_store), Arc::clone(&self.clock))
-                .all()
-                .await?;
-        for (j, _) in jobs {
-            if j.state != sprig_mover::api::JobState::RolledBack
-                || j.error.is_none()
-                || j.updated_ms < since_ms
-            {
-                continue;
-            }
-            out.push(Event {
-                id: format!("mv-{}", j.job_id.0.simple()),
-                kind: "move_failed".to_owned(),
-                at_ms: j.updated_ms,
-                cluster: None,
-                facts: vec![
-                    (
-                        Some(j.created_ms),
-                        format!(
-                            "a {} job for tenant t{} was created{}",
-                            j.kind.as_str(),
-                            j.tenant_id.0,
-                            j.decision_id
-                                .map(|d| format!(" (the tenant's decision {d})"))
-                                .unwrap_or_default()
-                        ),
-                    ),
-                    (
-                        Some(j.updated_ms),
-                        "it failed and was rolled back; the source stayed authoritative (the error is in sprigctl job show)"
-                            .to_owned(),
-                    ),
-                ],
-            });
-        }
-        out.sort_by_key(|e| e.at_ms);
-        Ok(out)
+    async fn events(&self, _since_ms: u64) -> Result<Vec<Event>> {
+        // The controller has no events of its own: DC failover records and
+        // mover jobs went with the tenant DC failover and sprig-mover in P3
+        // slice 13.
+        Ok(Vec::new())
     }
 
     async fn entries(&self, since_ms: u64) -> Result<Vec<Entry>> {
@@ -527,30 +417,6 @@ impl HealthEnv for ControllerHealth {
                     .map(|(_, f)| f.as_str())
                     .collect::<Vec<_>>()
                     .join("; "),
-            });
-        }
-        let jobs =
-            sprig_mover::record::JobStore::new(Arc::clone(&self.dc_store), Arc::clone(&self.clock))
-                .all()
-                .await?;
-        for (j, _) in jobs {
-            if j.updated_ms < since_ms || j.state == sprig_mover::api::JobState::RolledBack {
-                continue;
-            }
-            out.push(Entry {
-                id: format!("mv-{}", j.job_id.0.simple()),
-                at_ms: Some(j.updated_ms),
-                kind: format!("move.{}", j.kind.as_str()),
-                subject: format!("tenant t{}", j.tenant_id.0),
-                summary: format!(
-                    "a {} job, {} (created {}){}",
-                    j.kind.as_str(),
-                    j.state.as_str(),
-                    time_text(j.created_ms),
-                    j.decision_id
-                        .map(|d| format!("; the tenant's decision {d} says why"))
-                        .unwrap_or_default()
-                ),
             });
         }
         Ok(out)

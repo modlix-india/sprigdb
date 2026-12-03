@@ -234,7 +234,12 @@ impl Cluster for GatewayCluster {
                     partition: u32::try_from(partition).unwrap_or(0),
                 })
             });
-        match self.lead_of_unit(unit).await {
+        // While a new partition group's first election runs, the partition
+        // stays named for the node standing in it (SE1244).
+        match self
+            .lead_from(crate::node_engine::partition_leader(unit))
+            .await
+        {
             Lead::Here => Some(self.node_id()),
             Lead::Broker(b) => Some(b),
             Lead::Any | Lead::Unknown => None,
@@ -252,7 +257,12 @@ impl GatewayCluster {
     /// Where engine unit `unit` is led (a tenant's, or a partition
     /// group's).
     async fn lead_of_unit(&self, unit: u64) -> Lead {
-        match crate::node_engine::unit_leader(unit) {
+        self.lead_from(crate::node_engine::unit_leader(unit)).await
+    }
+
+    /// [`Lead`] for a unit's leader as this node knows it.
+    async fn lead_from(&self, leader: crate::node_engine::UnitLeader) -> Lead {
+        match leader {
             crate::node_engine::UnitLeader::Any => Lead::Any,
             crate::node_engine::UnitLeader::Here => Lead::Here,
             crate::node_engine::UnitLeader::Unknown => Lead::Unknown,

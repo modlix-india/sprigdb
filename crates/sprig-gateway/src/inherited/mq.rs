@@ -34,14 +34,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
-use mysql_async::prelude::Queryable;
 use serde_json::{Value, json};
 use sprig_catalog::CatalogLocator;
-use sprig_catalog::ddl::{database_key, shard_schemas};
-use sprig_catalog::pool_wait::Bounded as _;
+use sprig_catalog::ddl::database_key;
 use sprig_catalog::version::VersionKind;
 use sprig_common::ids::TenantId;
-use sprig_common::names::quote;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_inherit::msg::model::{QUEUE_OVERRIDABLE, db_key};
 use sprig_inherit::msg::store::MsgStore;
@@ -69,10 +66,6 @@ use crate::tenant::TenantServices;
 pub const TENANT_HEADER: &str = "x-sprig-tenant";
 /// The header naming the publishing tenant (stamped by the server).
 pub const ORIGIN_HEADER: &str = "x-sprig-origin-tenant";
-
-fn cat_err(e: mysql_async::Error) -> SprigError {
-    SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable").with_source(e)
-}
 
 /// The exchange, queue and binding definitions of database `db` reaching
 /// the chain's member (active ones).
@@ -257,14 +250,11 @@ pub async fn ensure_vhost(
         sprig_queues::catalog::MQ_MODULE,
     ])?;
     if !migrator.skips(ep.store.schema()).await? {
-        let mut c = ep.pool.get_conn_bounded().await.map_err(cat_err)?;
-        migrator
-            .run(
-                &mut c,
-                ep.store.schema(),
-                &sprig_catalog::migrate::MigrateOpts::existing(),
-            )
-            .await?;
+        // No tenant has a MariaDB catalog (SE445).
+        return Err(SprigError::new(
+            SprigCode::CatalogUnavailable,
+            format!("catalog unavailable: tenant {t}'s catalog isn't engine records"),
+        ));
     }
     let cat = super::ensure_database(svc, t, &db_name).await?;
     let prepared_ms = started.elapsed().as_millis();
@@ -273,13 +263,6 @@ pub async fn ensure_vhost(
         .database(&database_key(&db_name, lc))
         .cloned()
         .ok_or_else(|| super::unavailable(format!("tenant {t}'s database {db_name}")))?;
-    // The queue store's shard tables and the forwarder's subscription,
-    // which the queue owner's first load would otherwise make after the
-    // catalog change, while the instances are claimed and recorded.
-    let store_warm = defs
-        .iter()
-        .any(|d| d.kind == DefKind::Queue)
-        .then(|| tokio::spawn(warm_store(Arc::clone(svc), t, Arc::clone(&row))));
     let mstore = MsgStore::new(Arc::clone(&svc.writers), t);
     let st = super::state_of(&cat);
     let mq = cat
@@ -509,9 +492,6 @@ pub async fn ensure_vhost(
             super::sinks::ensure_for_queue(svc, chain, d, t).await;
         }
     }
-    if let Some(h) = store_warm {
-        let _ = h.await;
-    }
     if settled {
         applied_map()
             .lock()
@@ -520,11 +500,7 @@ pub async fn ensure_vhost(
     }
     // inherit.broadcast_replay, for instances made just now.
     for d in fresh {
-        if crate::amqp::queues::messages_on_engine(t.0) {
-            tokio::spawn(crate::exec::inherited_bcast::replay(Arc::clone(svc), d, t));
-        } else {
-            tokio::spawn(super::broadcast::replay(Arc::clone(svc), d, t));
-        }
+        tokio::spawn(crate::exec::inherited_bcast::replay(Arc::clone(svc), d, t));
     }
     Ok(true)
 }
@@ -575,35 +551,6 @@ pub async fn rollout_here(
         }
     });
     Ok(n)
-}
-
-/// Makes the queue store's tables in the shard schema of database `row`
-/// of tenant `t` and registers the tenant's forwarder subscription
-/// (both idempotent; the queue owner's first load does them again and
-/// finds them done). Failures are left to that load.
-async fn warm_store(
-    svc: Arc<TenantServices>,
-    t: TenantId,
-    row: Arc<sprig_catalog::store::DatabaseRow>,
-) {
-    // Messages on the engine: no shard tables and no feed to subscribe.
-    if crate::amqp::queues::messages_on_engine(t.0) {
-        return;
-    }
-    let Some(schema) = shard_schemas(t, &row).first().map(ToString::to_string) else {
-        return;
-    };
-    let tables = async {
-        let cluster = svc.locator.cluster(t).await?;
-        let pool = svc.locator.ctl_pool(&cluster).await?;
-        sprig_queues::maria::MariaStore::new(pool, schema)
-            .ensure()
-            .await
-            .map_err(|e| super::unavailable(e.to_string()))
-    };
-    if let Err(e) = tables.await {
-        tracing::debug!(tenant = %t, error = %e, "queue store tables not made ahead; the owner makes them");
-    }
 }
 
 /// Removes a member's instance of exchange or queue definition `def` now
@@ -972,77 +919,9 @@ pub async fn deliver_outbox(
     exchange: &str,
     rows: &[OutboxRow],
 ) -> Result<()> {
-    let t = tchain.member();
-    if crate::amqp::queues::messages_on_engine(t.0) {
-        return deliver_engine_outbox(svc, tchain, db, exchange, rows).await;
-    }
-    Box::pin(ensure_vhost(svc, tchain, db, Cause::Publish)).await?;
-    let engine = svc
-        .mq
-        .get()
-        .cloned()
-        .ok_or_else(|| super::unavailable("the queue engine isn't running on this gateway"))?;
-    let name = super::tenant_name(svc, t).await?;
-    let v = engine
-        .sql_vhost(Arc::new(internal_principal(t, &name)), db, 0)
-        .await
-        .map_err(|e| sql_mq(&e))?;
-    v.ensure_store().await.map_err(|e| sql_mq(&e))?;
-    let cat = catalog(svc, t).await?;
-    let lc = super::lctn(svc, &cat);
-    let row = cat
-        .database(&database_key(db, lc))
-        .ok_or_else(|| super::unavailable(format!("tenant {t}'s database {db}")))?;
-    let schema = shard_schemas(t, row)
-        .first()
-        .map(ToString::to_string)
-        .ok_or_else(|| SprigError::internal("a database without a shard"))?;
-    let values: Vec<String> = rows
-        .iter()
-        .map(|(id, key, body, h)| {
-            let h: Value = h
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
-            let fmt = h.get("fmt").and_then(Value::as_u64).unwrap_or(0);
-            let props = h
-                .get("props")
-                .and_then(Value::as_str)
-                .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok())
-                .unwrap_or_default();
-            let key = key.clone().unwrap_or_default();
-            let dest =
-                json!({"Exchange": {"name": exchange, "key": String::from_utf8_lossy(&key)}})
-                    .to_string();
-            format!(
-                "({}, 'publish', {}, {}, {fmt}, {}, {}, {}, {}, NULL)",
-                sprig_queues::sql::hex_literal(id),
-                sprig_queues::sql::hex_literal(dest.as_bytes()),
-                sprig_queues::sql::hex_literal(id),
-                sprig_queues::sql::hex_literal(exchange.as_bytes()),
-                sprig_queues::sql::hex_literal(&key),
-                sprig_queues::sql::hex_literal(&props),
-                sprig_queues::sql::hex_literal(body.as_deref().unwrap_or_default()),
-            )
-        })
-        .collect();
-    let cluster = svc.locator.cluster(t).await?;
-    let pool = svc.locator.ctl_pool(&cluster).await?;
-    let mut c = pool
-        .get_conn_bounded()
-        .await
-        .map_err(sprig_streams::maria::map_err)?;
-    c.query_drop(format!(
-        "INSERT IGNORE INTO {}.`__sprig_qo` (out_id, kind, dest, msg_id, fmt, exchange, \
-         routing_key, props, body, deaths) VALUES {}",
-        quote(&schema),
-        values.join(", ")
-    ))
-    .await
-    .map_err(sprig_streams::maria::map_err)?;
-    v.committed();
-    engine.wake_forwarder(t.0, row.db_id.0);
-    Ok(())
+    // Every member's messages are on the engine (no tenant has a MariaDB
+    // cluster, SE445).
+    deliver_engine_outbox(svc, tchain, db, exchange, rows).await
 }
 
 /// Member `tchain.member()`'s vhost of database `db` with its instances
@@ -1445,34 +1324,16 @@ impl InheritVhost {
             }
             let r = async {
                 let def = def.ok_or_else(|| target_err(format!("no definition {db}.{name}")))?;
-                if crate::amqp::queues::messages_on_engine(me.0) {
-                    // The broadcast log on the engine.
-                    return crate::exec::inherited_bcast::publish_message(
-                        &svc,
-                        &def,
-                        me,
-                        &origin,
-                        super::broadcast::Form::default(),
-                        &m,
-                        &key,
-                        None,
-                    )
-                    .await
-                    .map(|_| ());
-                }
-                let rec = sprig_streams::publish::Publish {
-                    key: Some(key.into_bytes()),
-                    value: Some(m.body.to_vec()),
-                    headers: Some(xo_headers(&m)),
-                    partition: None,
-                    ts_ms: None,
-                };
-                super::broadcast::publish_now(
+                // The broadcast log on the engine.
+                crate::exec::inherited_bcast::publish_message(
                     &svc,
                     &def,
                     me,
+                    &origin,
                     super::broadcast::Form::default(),
-                    &rec,
+                    &m,
+                    &key,
+                    None,
                 )
                 .await
                 .map(|_| ())

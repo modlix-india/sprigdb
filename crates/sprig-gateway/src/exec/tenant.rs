@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use sprig_catalog::ddl::{DdlRequest, DdlStatement, MariaExecutor};
+use sprig_catalog::ddl::{DdlRequest, DdlStatement};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::packets::{OkPacket, SessionChange};
@@ -56,7 +56,7 @@ use crate::pipeline::{
 };
 use crate::tenant::BACKEND_VERSION;
 use crate::tenant::autoindex;
-use crate::tenant::ddl::GatewayDdl;
+use crate::tenant::ddl::EngineOnlyDdl;
 use crate::tenant::names::{Accounts, TenantSessions};
 use crate::tenant::password;
 use crate::tenant::pins_sql;
@@ -377,9 +377,8 @@ impl PassSession {
     /// statement (`PIPES_AS_CONCAT`, `REAL_AS_FLOAT`; on their own or
     /// through `ANSI`, `DB2`, ...: the value lists the members; SE1176).
     pub(super) fn engine_modes(&self) -> sprig_sql::lex::versioned::EngineModes {
-        self.bs
-            .as_ref()
-            .and_then(|b| b.vars().vars.get("sql_mode"))
+        self.sv()
+            .and_then(|b| b.vars.get("sql_mode"))
             .map(|m| sprig_sql::lex::versioned::EngineModes::of(m))
             .unwrap_or_default()
     }
@@ -391,7 +390,7 @@ impl PassSession {
         // Asked several times per statement: worked out again only when the
         // session's `sql_mode` or the persona's version changed.
         let version = self.settings.persona_version_number(self.persona);
-        let mode = self.bs.as_ref().and_then(|b| b.vars().vars.get("sql_mode"));
+        let mode = self.sv().and_then(|b| b.vars.get("sql_mode"));
         let mut memo = self
             .lex_memo
             .lock()
@@ -414,9 +413,8 @@ impl PassSession {
     /// The session's `sql_mode` has MariaDB's `ORACLE` (where `SQLERRM` is
     /// the caught error text).
     pub(super) fn oracle_mode(&self) -> bool {
-        self.bs
-            .as_ref()
-            .and_then(|b| b.vars().vars.get("sql_mode"))
+        self.sv()
+            .and_then(|b| b.vars.get("sql_mode"))
             .is_some_and(|m| {
                 m.split(',')
                     .any(|i| i.trim().eq_ignore_ascii_case("ORACLE"))
@@ -427,12 +425,12 @@ impl PassSession {
     /// tracked schema, mapped (a system schema keeps its name).
     pub(super) fn current_logical(&self) -> Option<String> {
         let ts = self.tenant.as_deref()?;
-        let Some(bs) = &self.bs else {
+        let Some(sv) = self.sv() else {
             return ts.current.clone();
         };
         // No schema on MariaDB: the current database, if any, is an
         // engine database (`use_engine_database`).
-        let Some(schema) = bs.vars().schema.as_deref() else {
+        let Some(schema) = sv.schema.as_deref() else {
             return ts.current.clone().filter(|c| self.engine_database_named(c));
         };
         if let Some(db) = ts.map().logical(schema) {
@@ -961,54 +959,13 @@ impl PassSession {
             if sandbox {
                 return self.fail(out, &must_reset()).await;
             }
-            let stmt = match parsed {
-                Ok(s) => s,
-                Err(e) => return self.fail(out, &e.into()).await,
-            };
-            // Pins and the sharding advisor's designs are rows of a MariaDB
-            // cluster's catalog tables; an engine-only tenant has none (its
-            // tables split as engine shards): 39960 (SE765).
-            if self.engine_only() {
-                return self.fail(out, &pins_sql::not_on_engine()).await;
+            if let Err(e) = parsed {
+                return self.fail(out, &e.into()).await;
             }
-            let current = self.current_logical();
-            let Some(ts) = self.tenant.as_deref_mut() else {
-                return Err(SprigError::internal("no tenant"));
-            };
-            let cat = match ts.refresh().await {
-                Ok(c) => c,
-                Err(e) => return self.fail(out, &e).await,
-            };
-            // Boxed: the statement's catalog transaction would grow every
-            // statement's future.
-            let r = Box::pin(pins_sql::execute(
-                ts,
-                &cat,
-                current.as_deref(),
-                &stmt,
-                charset,
-            ))
-            .await;
-            let s = status(self.status());
-            return match r {
-                Ok(pins_sql::PinAnswer::Ok { affected }) => {
-                    let mut ok = OkPacket::new(s);
-                    ok.affected_rows = affected;
-                    out.ok(ok).await?;
-                    Ok(Step {
-                        errored: false,
-                        status: Some(s),
-                    })
-                }
-                Ok(pins_sql::PinAnswer::Rows(ans)) => {
-                    send_local(out, &ans, format, s).await?;
-                    Ok(Step {
-                        errored: false,
-                        status: Some(s),
-                    })
-                }
-                Err(e) => self.fail(out, &e).await,
-            };
+            // Pins and the sharding advisor's designs were rows of a MariaDB
+            // cluster's catalog tables; a tenant has none (its tables split
+            // as engine shards): 39960 (SE765).
+            return self.fail(out, &pins_sql::not_on_engine()).await;
         }
 
         // SHOW SPRIG RECOMMENDATIONS, SPRIG APPROVE|IGNORE|
@@ -1342,9 +1299,8 @@ impl PassSession {
                     return self.fail(out, &e).await;
                 }
                 Some(sprig_sql::compat::setvar::SetRewrite::Rewritten { sql, sql_mode }) => {
-                    self.tenant_bs(cx);
-                    if let (Some(m), Some(bs)) = (sql_mode, self.bs.as_mut()) {
-                        bs.vars_mut().expect_sql_mode(m.render(), m.backend());
+                    if let Some(m) = sql_mode {
+                        self.sv_init(cx).expect_sql_mode(m.render(), m.backend());
                     }
                     set_rewritten = Bytes::from(sql);
                     &set_rewritten
@@ -1603,8 +1559,6 @@ impl PassSession {
                     .vis(ts.visibility(self.persona))
                     .sessions(&sessions)
                     .visible(&visible)
-                    // Account columns mapped inside MariaDB.
-                    .stored_names(crate::tenant::stored_names::ready(&ts.principal.backend.cluster))
                     .oracle(self.oracle_mode())
                     .prepares_replanned(replanned);
                 plan(text, &pctx)
@@ -2006,33 +1960,21 @@ impl PassSession {
         let current = self.current_logical();
         // Another account named as `DEFINER`, for
         // a `SET_ANY_DEFINER` holder, defines the code.
-        let named_definer = match self.named_definer(original, self.lex_opts().0) {
-            Ok(d) => d,
-            Err(e) => return Ok(Route::Done(self.fail(out, &e).await?)),
-        };
+        if let Err(e) = self.named_definer(original, self.lex_opts().0) {
+            return Ok(Route::Done(self.fail(out, &e).await?));
+        }
         let Some(ts) = self.tenant.as_deref() else {
             return Err(SprigError::internal("no tenant"));
         };
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
         let user = ts.principal.user_id;
-        let definer_account = named_definer.map(|u| {
-            (
-                sprig_auth::authz::backend::account(tenant, u),
-                "%".to_owned(),
-            )
-        });
         let lctn = ts.lower_case_table_names();
         let ddl_wait = ts.ddl_wait();
         let map = ts.map();
-        let ctl = match svc.locator.ctl_pool(&self.target.cluster).await {
-            Ok(p) => p,
-            Err(e) => return Ok(Route::Done(self.fail(out, &e).await?)),
-        };
         let (lex, _) = self.lex_opts();
-        // The committed rows of a dropped
-        // database's cross-tenant outbox are forwarded first (39245 when
-        // they can't be within inherit.outbox_drain_seconds).
+        // A database whose FOR EACH TENANT definitions are active isn't
+        // dropped (39895).
         if let DdlStatement::DropDatabase { name, .. } = &stmt
             && let Err(e) = Box::pin(crate::inherited::outbox::before_drop_database(
                 &svc, tenant, name, lctn,
@@ -2050,8 +1992,6 @@ impl PassSession {
                 .and_then(|ts| super::dropdb::DbDrop::before(ts, name, lctn)),
             _ => None,
         };
-        let ctl_pool = ctl.clone();
-        let ctl = MariaExecutor::new(ctl);
         let req = DdlRequest {
             tenant,
             statement: stmt.clone(),
@@ -2100,20 +2040,10 @@ impl PassSession {
         } else {
             req
         };
-        self.tenant_bs(cx);
-        // Gaps row 53: `VERSION()` in a body gives this persona's version.
-        let version = self.settings.persona_version(self.persona);
-        let Some(bs) = self.bs.as_mut() else {
-            return Err(SprigError::internal("no backend session"));
-        };
-        // The backends' OK rows and `Records:` line.
-        let backend_rows = Arc::new(crate::tenant::ddl::BackendRows::default());
+        // The engine's hook takes every change of an engine database's
+        // objects; nothing of the statement runs on MariaDB.
         let result = {
-            let exec = GatewayDdl::new(bs, ctl)
-                .checked_by(ctl_pool)
-                .reporting_version(version)
-                .counting(Arc::clone(&backend_rows))
-                .defined_by(definer_account);
+            let exec = EngineOnlyDdl::new();
             match &engine_hook {
                 Some(h) => svc.ddl.execute(&req, &h.over(&exec)).await,
                 None => svc.ddl.execute(&req, &exec).await,
@@ -2223,8 +2153,8 @@ impl PassSession {
                     && current.as_deref() == Some(name.as_str())
                     && outcome.version.is_some()
                 {
-                    if let Some(bs) = self.bs.as_mut() {
-                        bs.vars_mut().schema = None;
+                    if let Some(v) = self.sv_mut() {
+                        v.schema = None;
                     }
                     if let Some(ts) = self.tenant.as_deref_mut() {
                         ts.current = None;
@@ -2236,20 +2166,6 @@ impl PassSession {
                     engine_notes.len() + outcome.notes.len() + usize::from(definer_note.is_some()),
                 )
                 .unwrap_or(u16::MAX);
-                // An `ALTER TABLE`, `CREATE INDEX` or
-                // `DROP INDEX` reports what the backend did, with its
-                // `Records: R  Duplicates: D  Warnings: W` line, as MariaDB
-                // and MySQL do.
-                if let (affected, Some(info)) = backend_rows.get()
-                    && matches!(stmt, DdlStatement::AlterObject { .. })
-                {
-                    ok.affected_rows = ok.affected_rows.max(affected);
-                    // The line counts the gateway's own warnings too.
-                    ok.info = Bytes::from(sprig_sql::compat::engine::info_with_warnings(
-                        &info,
-                        engine_notes.len(),
-                    ));
-                }
                 // The rows of an engine table that the servers report as
                 // copied (its MariaDB copy has none).
                 if let Some(rows) = engine_report.rows {
@@ -2777,8 +2693,8 @@ impl PassSession {
                 name,
             ));
         }
-        if let Some(bs) = self.bs.as_mut() {
-            bs.vars_mut().schema = None;
+        if let Some(v) = self.sv_mut() {
+            v.schema = None;
         }
         if let Some(ts) = self.tenant.as_deref_mut() {
             ts.current = Some(name.to_owned());
@@ -3059,8 +2975,6 @@ impl PassSession {
             .vis(ts.visibility(self.persona))
             .sessions(&sessions)
             .visible(&visible)
-            // Account columns mapped inside MariaDB.
-            .stored_names(crate::tenant::stored_names::ready(&ts.principal.backend.cluster))
             .oracle(self.oracle_mode());
         let p = plan(&sql, &pctx)?;
         // An empty text: the servers' 1065 (PHP's mysqlnd tests check it).

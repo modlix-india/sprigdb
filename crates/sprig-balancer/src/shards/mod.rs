@@ -1,6 +1,6 @@
 //! Automatic split, merge and move: when a group's shards
-//! split or merge, where the split points go, and which proposals become
-//! mover jobs now.
+//! split or merge and where the split points go. (Which proposals became
+//! mover jobs went with sprig-mover in P3 slice 13.)
 //!
 //! | Part | Module |
 //! |---|---|
@@ -9,7 +9,6 @@
 //! | `choose_split` with hot-key isolation | [`split`] |
 //! | Triggers, sustain windows, cooldowns | [`triggers`] |
 //! | Merge rules | [`triggers`] |
-//! | Scheduler: priorities, limits, lock sets, exclusion | [`schedule`] |
 //!
 //! The controller's sharding loop (`sprig-controller::sharding`) gathers
 //! the inputs, runs these, submits jobs to the mover and records each
@@ -22,14 +21,12 @@
     clippy::too_many_lines
 )]
 
-pub mod schedule;
 pub mod settings;
 pub mod sketch;
 pub mod split;
 pub mod stats;
 pub mod triggers;
 
-pub use schedule::{Admission, Backoff, RunningJob, admit, build_spec, decision, next_shard_id};
 pub use settings::{ShardingMode, ShardingSettings};
 pub use sketch::{HashRange, SketchCollector, WriteSketch, WriteSketches};
 pub use split::{Bucket, HashHistogram, NoSplit, SplitPlan, Weight, choose_split};

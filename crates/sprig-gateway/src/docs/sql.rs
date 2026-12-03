@@ -14,18 +14,16 @@
 //! name layer sees it:
 //!
 //! - **Reads** (`SELECT`, `WITH`, a parenthesised `SELECT`, `EXPLAIN` of
-//!   one) run on the docs-reader account, which can read `__sprig_docs`
-//!   and nothing else, with `sprig_docs.chunks` replaced by the current
-//!   release's rows: `(SELECT * FROM __sprig_docs.chunks WHERE version =
-//!   '<v>') AS chunks`. Full-text `MATCH` and `VEC_DISTANCE_COSINE` work on
-//!   it as on a table. `sprig_docs.embed('<text>')` is the text's embedding
-//!   by the bundled model (a string literal only), as `VEC_FromText(...)`.
+//!   one) run over the local docs pack (`crate::docs::memsql`).
+//!   Full-text `MATCH` and `VEC_DISTANCE_COSINE` work on it as on a table.
+//!   `sprig_docs.embed('<text>')` is the text's embedding by the bundled
+//!   model (a string literal only).
 //! - **Descriptions** (`DESCRIBE`, `SHOW COLUMNS | INDEX | CREATE TABLE`)
 //!   of `sprig_docs.chunks` describe the table.
 //! - **Anything else** (`INSERT`, `UPDATE`, `DELETE`, DDL, `USE
 //!   sprig_docs`, ...) is refused: writes with 1044, as MySQL refuses
 //!   writes to `information_schema`. A statement can't mix `sprig_docs`
-//!   with a tenant's tables: the reader account sees no other schema.
+//!   with a tenant's tables.
 //!
 //! `sprig_docs` is a reserved database name, so no tenant database can
 //! take it on any protocol.
@@ -33,7 +31,7 @@
 use sprig_common::{SprigCode, SprigError};
 use sprig_sql::lex::{LexOptions, Token, TokenKind, ident_value, lex, string_value};
 
-use sprig_docs::table::{self, VIRTUAL_DATABASE};
+use sprig_docs::table::VIRTUAL_DATABASE;
 
 /// Whether `text` might name `sprig_docs` (a byte search, before lexing).
 #[must_use]
@@ -281,52 +279,6 @@ pub fn analyze(text: &[u8], opts: &LexOptions) -> Option<Result<Analysis, Refusa
     Some(Ok(Analysis { kind, edits }))
 }
 
-/// The statement to run: `text` with `analysis`'s edits, reading
-/// `version`, with `embeds` (one per [`Edit::Embed`], in order) in place
-/// of the `sprig_docs.embed` calls. Reads are bounded to 30 seconds.
-#[must_use]
-pub fn render(text: &[u8], analysis: &Analysis, version: &str, embeds: &[Vec<f32>]) -> String {
-    let lit = sprig_cluster::sql::literal(version);
-    let mut out = String::with_capacity(text.len() + 128);
-    if analysis.kind == Kind::Read {
-        out.push_str("SET STATEMENT max_statement_time = 30 FOR ");
-    }
-    let mut at = 0;
-    let mut embeds = embeds.iter();
-    for e in &analysis.edits {
-        let range = match e {
-            Edit::Chunks { range, .. } | Edit::Qualifier(range) | Edit::Embed(range, _) => range,
-        };
-        out.push_str(&String::from_utf8_lossy(&text[at..range.start]));
-        match (e, analysis.kind) {
-            (Edit::Chunks { .. }, Kind::Describe) => out.push_str(&table::qualified(table::CHUNKS)),
-            (Edit::Chunks { aliased, .. }, Kind::Read) => {
-                out.push_str("(SELECT * FROM ");
-                out.push_str(&table::qualified(table::CHUNKS));
-                out.push_str(" WHERE version = ");
-                out.push_str(&lit);
-                out.push(')');
-                if !aliased {
-                    out.push_str(" AS `chunks`");
-                }
-            }
-            (Edit::Qualifier(_), _) => out.push_str("`chunks`"),
-            (Edit::Embed(..), _) => {
-                let v = embeds
-                    .next()
-                    .map(|v| table::vector_text(v))
-                    .unwrap_or_default();
-                out.push_str("VEC_FromText('");
-                out.push_str(&v);
-                out.push_str("')");
-            }
-        }
-        at = range.end;
-    }
-    out.push_str(&String::from_utf8_lossy(&text[at..]));
-    out
-}
-
 /// The texts of a statement's `sprig_docs.embed` calls, in order.
 #[must_use]
 pub fn embed_texts(analysis: &Analysis) -> Vec<&str> {
@@ -340,34 +292,6 @@ pub fn embed_texts(analysis: &Analysis) -> Vec<&str> {
         .collect()
 }
 
-/// A backend error of the docs-reader account as the client should see
-/// it: system names in their logical form, the reader account's refusals
-/// of other schemas explained.
-#[must_use]
-pub fn client_error(
-    code: u16,
-    state: [u8; 5],
-    message: &str,
-    user: &str,
-    host: &str,
-) -> SprigError {
-    if matches!(code, 1142 | 1143 | 1044 | 1045 | 1227) {
-        return SprigError::standard(
-            1142,
-            *b"42000",
-            format!(
-                "a statement on {VIRTUAL_DATABASE} can only read {VIRTUAL_DATABASE}.chunks \
-                 (user '{user}'@'{host}')"
-            ),
-        );
-    }
-    let m = message
-        .replace(&format!("`{}`.", table::SCHEMA), "")
-        .replace(table::SCHEMA, VIRTUAL_DATABASE)
-        .replace(sprig_provision::docs_account::DOCS_USER, user);
-    SprigError::standard(code, state, m)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,10 +300,18 @@ mod tests {
         analyze(sql.as_bytes(), &LexOptions::mysql84())
     }
 
-    fn run(sql: &str) -> String {
-        let an = a(sql).expect("docs").expect("ok");
-        let n = embed_texts(&an).len();
-        render(sql.as_bytes(), &an, "0.9.0", &vec![vec![0.5, -1.0]; n])
+    fn run(sql: &str) -> Analysis {
+        a(sql).expect("docs").expect("ok")
+    }
+
+    fn chunks(an: &Analysis) -> Vec<bool> {
+        an.edits
+            .iter()
+            .filter_map(|e| match e {
+                Edit::Chunks { aliased, .. } => Some(*aliased),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -393,24 +325,29 @@ mod tests {
     }
 
     #[test]
-    fn reads_become_the_current_release() {
-        assert_eq!(
-            run(
-                "SELECT page FROM sprig_docs.chunks WHERE MATCH(text) AGAINST ('replica lag') LIMIT 5"
-            ),
-            "SET STATEMENT max_statement_time = 30 FOR SELECT page FROM (SELECT * FROM \
-             `__sprig_docs`.`chunks` WHERE version = '0.9.0') AS `chunks` WHERE MATCH(text) \
-             AGAINST ('replica lag') LIMIT 5"
+    fn reads_name_the_chunks() {
+        let an = run(
+            "SELECT page FROM sprig_docs.chunks WHERE MATCH(text) AGAINST ('replica lag') LIMIT 5",
         );
+        assert_eq!(an.kind, Kind::Read);
+        assert_eq!(chunks(&an), vec![false]);
         // An alias is kept; quoted and mixed-case names are found.
-        let s = run("select c.page from `SPRIG_DOCS`.`Chunks` AS c");
-        assert!(s.ends_with("version = '0.9.0') AS c"), "{s}");
-        let s = run("SELECT x.page FROM sprig_docs.chunks x JOIN sprig_docs.chunks y USING (page)");
-        assert!(s.contains("'0.9.0') x JOIN"), "{s}");
-        assert!(s.contains("'0.9.0') y USING"), "{s}");
+        assert_eq!(
+            chunks(&run("select c.page from `SPRIG_DOCS`.`Chunks` AS c")),
+            vec![true]
+        );
+        assert_eq!(
+            chunks(&run(
+                "SELECT x.page FROM sprig_docs.chunks x JOIN sprig_docs.chunks y USING (page)"
+            )),
+            vec![true, true]
+        );
         // A qualified column.
-        let s = run("SELECT sprig_docs.chunks.page FROM sprig_docs.chunks");
-        assert!(s.contains("SELECT `chunks`.page FROM ("), "{s}");
+        let an = run("SELECT sprig_docs.chunks.page FROM sprig_docs.chunks");
+        assert!(
+            an.edits.iter().any(|e| matches!(e, Edit::Qualifier(_))),
+            "{an:?}"
+        );
         // WITH and parentheses.
         assert!(matches!(
             a("WITH x AS (SELECT * FROM sprig_docs.chunks) SELECT * FROM x"),
@@ -429,13 +366,10 @@ mod tests {
     }
 
     #[test]
-    fn embed_becomes_a_vector() {
-        let s = run("SELECT page FROM sprig_docs.chunks ORDER BY \
+    fn embed_calls_are_found() {
+        let an = run("SELECT page FROM sprig_docs.chunks ORDER BY \
              VEC_DISTANCE_COSINE(embedding, sprig_docs.embed('why is it slow')) LIMIT 5");
-        assert!(
-            s.contains("VEC_DISTANCE_COSINE(embedding, VEC_FromText('[0.5,-1.0]')) LIMIT 5"),
-            "{s}"
-        );
+        assert_eq!(embed_texts(&an), vec!["why is it slow"]);
         let an = a("SELECT sprig_docs.embed('it''s')").unwrap().unwrap();
         assert_eq!(embed_texts(&an), vec!["it's"]);
         for bad in [
@@ -493,31 +427,13 @@ mod tests {
             "SHOW CREATE TABLE sprig_docs.chunks",
             "EXPLAIN sprig_docs.chunks",
         ] {
-            let s = run(d);
-            assert!(s.contains("`__sprig_docs`.`chunks`"), "{s}");
-            assert!(!s.starts_with("SET STATEMENT"), "{s}");
+            let an = run(d);
+            assert_eq!(an.kind, Kind::Describe, "{d}");
+            assert_eq!(chunks(&an).len(), 1, "{d}");
         }
-        let s = run("EXPLAIN SELECT * FROM sprig_docs.chunks");
-        assert!(s.contains("WHERE version = '0.9.0')"), "{s}");
-    }
-
-    #[test]
-    fn backend_errors_are_shown_logically() {
-        let e = client_error(
-            1142,
-            *b"42000",
-            "SELECT command denied to user 'sprig_docs_r'",
-            "app",
-            "%",
+        assert_eq!(
+            run("EXPLAIN SELECT * FROM sprig_docs.chunks").kind,
+            Kind::Read
         );
-        assert!(e.message.contains("can only read sprig_docs.chunks"), "{e}");
-        let e = client_error(
-            1054,
-            *b"42S22",
-            "Unknown column 'x' in '`__sprig_docs`.`chunks`'",
-            "app",
-            "%",
-        );
-        assert!(!e.message.contains("__sprig"), "{e}");
     }
 }

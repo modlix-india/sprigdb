@@ -202,17 +202,6 @@ number!(
     "How long broadcasts stay in the broadcast log"
 );
 
-number!(
-    OUTBOX_DRAIN_SECONDS,
-    "inherit.outbox_drain_seconds",
-    30,
-    Scopes::DATA,
-    0,
-    3600,
-    42,
-    "How long DROP DATABASE waits for its cross-tenant outbox to be forwarded (39245 after)"
-);
-
 text!(
     STREAM_DESCENDANT_PUBLISH,
     "stream.descendant_publish",

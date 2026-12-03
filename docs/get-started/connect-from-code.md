@@ -266,7 +266,7 @@ SET @sprig_dc = 'fra1';
 
 MongoDB clients name it at the end of `appName` (`appName=orders~fra1`), and Redis clients at the end of the client name (`CLIENT SETNAME orders~fra1`).
 
-SprigDB counts each tenant's traffic by the client's data centre (`sprigctl tenant traffic`). It never affects access, or which copy serves a read. Moving a tenant's data toward its traffic isn't built on the storage engine yet: a tenant's data stays in the data centre where it was created. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#naming-the-clients-dc).
+SprigDB counts each tenant's traffic by the client's data centre. It never affects access, or which copy serves a read. Moving a tenant's data toward its traffic is planned for N3: a tenant's data stays in the data centre where it was created. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#naming-the-clients-dc).
 
 ## Errors to handle
 

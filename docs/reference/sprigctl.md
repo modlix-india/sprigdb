@@ -25,7 +25,6 @@ Commands:
   index            Automatic indexes and the decisions behind them
   explain          Explain a decision
   shard            Shards
-  job              Mover jobs
   gateway          Gateways of the DC
   unit             Storage engine units held by the gateway at --endpoint
   node             Storage engine nodes: states, drains, removal, versions, rolling upgrades
@@ -476,10 +475,6 @@ Commands:
   backup-check  Rebuild the tenant as of a moment in a scratch engine and print its checksum
   issuer        The tenant's token issuers: OIDC providers whose JWTs log in, and their claim mappings
   token-login   Let an account log in with an issuer's tokens: its token method, needed on every protocol
-  move          Move a tenant to another data center, online
-  traffic       A tenant's traffic by client data center, and the move it suggests
-  failover      Fail a tenant over to its standby in another data center
-  standby       Record a standby of a tenant: a cluster in another data center that replicates its home cluster
   residency     Show or set a tenant's data residency
   help          Print this message or the help of the given subcommand(s)
 
@@ -1031,109 +1026,6 @@ Options:
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl tenant move`
-
-```text
-Move a tenant to another data center, online
-
-Usage: sprigctl tenant move [OPTIONS] <name>
-
-Arguments:
-  <name>  The tenant
-
-Options:
-      --endpoint <endpoint>          Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --to <to>                      The target data center, such as fra1
-      --max-pause-ms <max-pause-ms>  Write-pause budget (default: migration.write_pause_target_ms)
-      --token-file <token-file>      A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>            For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --cluster <cluster>            The target cluster (default: the target DC's first active cluster)
-      --client-cert <client-cert>    For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --wait                         Return once the move committed or rolled back
-      --client-key <client-key>      The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --status                       Show the move in progress, or the last one
-      --dc <dc>                      Data center to act in
-  -o, --output <output>              Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                      Show what would change
-      --yes                          Don't ask for confirmation
-  -h, --help                         Print help
-```
-
-#### `sprigctl tenant traffic`
-
-```text
-A tenant's traffic by client data center, and the move it suggests
-
-Usage: sprigctl tenant traffic [OPTIONS] <name>
-
-Arguments:
-  <name>  The tenant
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl tenant failover`
-
-```text
-Fail a tenant over to its standby in another data center
-
-Usage: sprigctl tenant failover [OPTIONS] [name]
-
-Arguments:
-  [name]  The tenant
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --to <to>                    The new home, a data center holding the tenant's standby
-      --all-from <all-from>        Every tenant homed in this data center
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --accept-data-loss           Accept losing what the standby hadn't applied
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --old-home-fenced            Vouch that the old home is fenced although it holds its DC lease (audited)
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --errant                     Show the tenant's failovers and their diverged-transaction reports
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl tenant standby`
-
-```text
-Record a standby of a tenant: a cluster in another data center that replicates its home cluster
-
-Usage: sprigctl tenant standby [OPTIONS] --dc <dc> --cluster <cluster> <name>
-
-Arguments:
-  <name>  The tenant
-
-Options:
-      --dc <dc>                    The standby data center
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --cluster <cluster>          Its cluster, such as ams1-c1
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
   -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
       --dry-run                    Show what would change
       --yes                        Don't ask for confirmation
@@ -1910,7 +1802,6 @@ Commands:
   split  Split a table out of its tenant's unit into shard units, or split one of its shards (run against the tenant's home gateway with --endpoint)
   merge  Merge two neighbouring shards of a table (against the tenant's home gateway)
   list   A tenant's split and merge jobs and its tables' shard maps (against a gateway holding its units)
-  move   Move a tenant whole (<tenant>) to another cluster, online
   help   Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1986,151 +1877,6 @@ Usage: sprigctl shard list [OPTIONS] <tenant>
 
 Arguments:
   <tenant>  The tenant's id
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl shard move`
-
-```text
-Move a tenant whole (<tenant>) to another cluster, online
-
-Usage: sprigctl shard move [OPTIONS] --to <to> <tenant>
-
-Arguments:
-  <tenant>  The tenant
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --to <to>                    The target cluster, such as dc-a-c2
-      --manual                     Wait in ready for `sprigctl job cutover`
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --verify <verify>            full (default), off, or sample:<pct>
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --wait                       Return once the cutover committed or the job ended
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --pin                        Then pin the tenant to the target
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-### `sprigctl job`
-
-```text
-Mover jobs
-
-Usage: sprigctl job [OPTIONS] <COMMAND>
-
-Commands:
-  list     List mover jobs, newest first
-  show     Show a job
-  cancel   Cancel a job before its cutover commits
-  cutover  Let a --manual move cut over
-  help     Print this message or the help of the given subcommand(s)
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl job list`
-
-```text
-List mover jobs, newest first
-
-Usage: sprigctl job list [OPTIONS]
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --tenant <tenant>            Only this tenant's
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl job show`
-
-```text
-Show a job
-
-Usage: sprigctl job show [OPTIONS] <id>
-
-Arguments:
-  <id>  The job id
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl job cancel`
-
-```text
-Cancel a job before its cutover commits
-
-Usage: sprigctl job cancel [OPTIONS] <id>
-
-Arguments:
-  <id>  The job id
-
-Options:
-      --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
-      --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
-      --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
-      --dc <dc>                    Data center to act in
-  -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]
-      --dry-run                    Show what would change
-      --yes                        Don't ask for confirmation
-  -h, --help                       Print help
-```
-
-#### `sprigctl job cutover`
-
-```text
-Let a --manual move cut over
-
-Usage: sprigctl job cutover [OPTIONS] <id>
-
-Arguments:
-  <id>  The job id
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
@@ -2253,7 +1999,7 @@ Options:
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --new-addr <new-addr>        The new node's Raft address, host:port
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --timeout <timeout>          Seconds to wait per unit [default: 120]
+      --timeout <timeout>          Seconds the whole replacement may take on the gateway [default: 600]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --dc <dc>                    Data center to act in
   -o, --output <output>            Output format [default: table] [possible values: table, json, yaml]

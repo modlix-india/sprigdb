@@ -1,13 +1,10 @@
-//! Hybrid docs search. From the local pack when this gateway has one
-//! ([`local_search`], [`DocsIndex::hybrid`]: the same lists and fusion in
-//! memory, the vector list an exact scan); else on a cluster:
+//! Hybrid docs search, from the local pack ([`local_search`],
+//! [`DocsIndex::hybrid`]); without one, 39989:
 //!
 //! ```text
 //! q_vec := embed(query)                        -- none: keyword only
-//! bm25  := MATCH(text, heading_path, terms) AGAINST (query) top 40,
-//!          on the version, audience-filtered
-//! vec   := VEC_DISTANCE_COSINE(embedding, q_vec) top 40 through the VECTOR index
-//!          (200 read, then filtered by version and audience)
+//! bm25  := BM25 over text, heading path and terms, top 40, audience-filtered
+//! vec   := cosine distance to q_vec, top 40 (an exact scan), audience-filtered
 //! hits  := hybrid_hits(bm25, vec): the bm25 hits carrying the query's
 //!          identifiers first (at most 2), then
 //!          RRF(bm25 weighted keyword_weight(query), vec), k = 60;
@@ -22,21 +19,15 @@
 //! those identifiers leads the hits outright
 //! ([`sprig_docs::search::hybrid_hits`]).
 
-use std::collections::HashMap;
 use std::time::Instant;
 
-use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Value};
 use serde::Serialize;
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_docs::chunk::query_terms;
 use sprig_docs::index::DocsIndex;
 use sprig_docs::pack::hex;
-use sprig_docs::search::{
-    CANDIDATES, MAX_PER_PAGE, RRF_K, cap_per_page, hybrid_hits, names_identifier, rrf_weighted,
-};
-use sprig_docs::table::{self, AUDIENCES};
+use sprig_docs::search::{MAX_PER_PAGE, RRF_K, cap_per_page, hybrid_hits, rrf_weighted};
+use sprig_docs::table::AUDIENCES;
 
 use super::DocsService;
 
@@ -97,14 +88,6 @@ fn invalid(m: impl Into<String>) -> SprigError {
     SprigError::new(SprigCode::AdminRequestInvalid, m)
 }
 
-fn db(what: &str, e: mysql_async::Error) -> SprigError {
-    SprigError::new(
-        SprigCode::BackendUnavailable,
-        format!("docs search: {what}"),
-    )
-    .with_source(e)
-}
-
 /// Checks a request: a query, a known audience, a limit in range.
 ///
 /// # Errors
@@ -141,122 +124,6 @@ pub fn validate(
         None => default_limit.clamp(1, MAX_LIMIT),
     };
     Ok((q.to_owned(), audience, limit))
-}
-
-/// The full-text list: chunk ids, best first.
-async fn keyword_ids(
-    conn: &mut Conn,
-    version: &str,
-    query: &str,
-    audience: Option<&str>,
-) -> Result<Vec<Vec<u8>>> {
-    let filter = if audience.is_some() {
-        " AND FIND_IN_SET(?, audience)"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT chunk_id, MATCH(text, heading_path, terms) AGAINST (? IN NATURAL LANGUAGE MODE) AS s \
-         FROM {} WHERE version = ? \
-         AND MATCH(text, heading_path, terms) AGAINST (? IN NATURAL LANGUAGE MODE){filter} \
-         ORDER BY s DESC, chunk_id LIMIT {CANDIDATES}",
-        table::qualified(table::CHUNKS)
-    );
-    let mut params: Vec<Value> = vec![query.into(), version.into(), query.into()];
-    if let Some(a) = audience {
-        params.push(a.into());
-    }
-    let rows: Vec<(Vec<u8>, f64)> = conn
-        .exec(sql, params)
-        .await
-        .map_err(|e| db("full-text", e))?;
-    Ok(rows.into_iter().map(|(id, _)| id).collect())
-}
-
-/// Nearest neighbours read from the vector index before the version and
-/// audience filters apply: every kept release and audience shares the
-/// index, so it is read past [`CANDIDATES`].
-const VECTOR_OVERSAMPLE: usize = 5;
-
-/// The vector list: chunk ids, nearest first. The `VECTOR` index answers
-/// the inner `ORDER BY ... LIMIT` (a few milliseconds); an exact scan of
-/// a few thousand rows took a few hundred.
-async fn vector_ids(
-    conn: &mut Conn,
-    version: &str,
-    q: &[f32],
-    audience: Option<&str>,
-) -> Result<Vec<Vec<u8>>> {
-    let filter = if audience.is_some() {
-        " AND FIND_IN_SET(?, audience)"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT chunk_id FROM (SELECT chunk_id, version, audience, \
-         VEC_DISTANCE_COSINE(embedding, VEC_FromText(?)) AS d FROM {} \
-         ORDER BY VEC_DISTANCE_COSINE(embedding, VEC_FromText(?)) LIMIT {}) AS near \
-         WHERE version = ?{filter} ORDER BY d, chunk_id LIMIT {CANDIDATES}",
-        table::qualified(table::CHUNKS),
-        CANDIDATES * VECTOR_OVERSAMPLE
-    );
-    let v = table::vector_text(q);
-    let mut params: Vec<Value> = vec![v.clone().into(), v.into(), version.into()];
-    if let Some(a) = audience {
-        params.push(a.into());
-    }
-    conn.exec(sql, params).await.map_err(|e| db("vector", e))
-}
-
-struct Meta {
-    page: String,
-    title: String,
-    heading_path: String,
-    audience: String,
-    text: String,
-    terms: String,
-}
-
-/// A hit's row: chunk id, page, title, heading path, audience, text and
-/// terms.
-type MetaRow = (Vec<u8>, String, String, String, String, String, String);
-
-async fn metadata(
-    conn: &mut Conn,
-    version: &str,
-    ids: &[Vec<u8>],
-) -> Result<HashMap<Vec<u8>, Meta>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let marks = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "SELECT chunk_id, page, title, heading_path, CAST(audience AS CHAR), text, terms FROM {} \
-         WHERE version = ? AND chunk_id IN ({marks})",
-        table::qualified(table::CHUNKS)
-    );
-    let mut params: Vec<Value> = vec![version.into()];
-    params.extend(ids.iter().map(|i| Value::Bytes(i.clone())));
-    let rows: Vec<MetaRow> = conn
-        .exec(sql, params)
-        .await
-        .map_err(|e| db("reading hits", e))?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, page, title, heading_path, audience, text, terms)| {
-            (
-                id,
-                Meta {
-                    page,
-                    title,
-                    heading_path,
-                    audience,
-                    text,
-                    terms,
-                },
-            )
-        })
-        .collect())
 }
 
 /// One fused hit: the chunk id, its score, and its ranks (from 1) in the
@@ -417,64 +284,15 @@ impl DocsService {
                 limit,
             ));
         }
-        let mut t = self.target(tenant, req.version.as_deref()).await?;
-        let keyword = keyword_ids(&mut t.conn, &t.version, &query, audience.as_deref()).await?;
-        let vector = match &q_vec {
-            Some(q) => vector_ids(&mut t.conn, &t.version, q, audience.as_deref()).await?,
-            None => Vec::new(),
-        };
-        let mut all: Vec<Vec<u8>> = keyword.clone();
-        for v in &vector {
-            if !all.contains(v) {
-                all.push(v.clone());
-            }
-        }
-        let meta = metadata(&mut t.conn, &t.version, &all).await?;
-        let query_ids = query_terms(&query);
-        let fused = fuse_docs(
-            &keyword,
-            &vector,
-            &query_ids,
-            |id| {
-                meta.get(id)
-                    .is_some_and(|m| names_identifier(m.terms.split(' '), &query_ids))
-            },
-            |id| meta.get(id).map_or("", |m| m.page.as_str()),
-            limit,
-        );
-        let hits = fused
-            .into_iter()
-            .filter_map(|(id, score, bm25_rank, vector_rank)| {
-                let m = meta.get(&id)?;
-                Some(Hit {
-                    chunk_id: hex(&id),
-                    page: m.page.clone(),
-                    title: m.title.clone(),
-                    heading_path: m.heading_path.clone(),
-                    audience: m
-                        .audience
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                    text: m.text.clone(),
-                    score,
-                    bm25_rank,
-                    vector_rank,
-                })
-            })
-            .collect();
-        Ok(SearchReply {
-            version: t.version,
-            mode: if q_vec.is_some() { "hybrid" } else { "keyword" },
-            hits,
-        })
+        let _ = tenant;
+        Err(self.unloaded(req.version.as_deref()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn requests_are_checked() {

@@ -63,9 +63,8 @@ impl PassSession {
     /// them with its OK.
     pub(super) fn engine_substitution(&mut self, text: &[u8]) -> EngineStep {
         let default = self
-            .bs
-            .as_ref()
-            .and_then(|b| b.vars().vars.get("default_storage_engine").cloned())
+            .sv()
+            .and_then(|b| b.vars.get("default_storage_engine").cloned())
             .filter(|e| !e.eq_ignore_ascii_case("innodb"));
         if !engine::may_apply(text, default.is_some()) {
             return EngineStep::Run;

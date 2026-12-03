@@ -84,6 +84,19 @@ fn definition_errors_are_the_servers() {
         "ERROR 4161: Unknown data type: 'intt'"
     );
     assert!(shown("create table z1 (a int,)").starts_with("ERROR 1064: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ')' at line 1"));
+    // MariaDB: an option InnoDB doesn't have is 1911 (SE1287).
+    assert_eq!(
+        shown("create table z1 (a int) foo=1"),
+        "ERROR 1911: Unknown option 'foo'"
+    );
+    assert_eq!(
+        shown("create table z1 (a int) engine=InnoDB bogus_option='x'"),
+        "ERROR 1911: Unknown option 'bogus_option'"
+    );
+    assert_eq!(
+        shown("create table z1 (a int bogus_col_opt=1)"),
+        "ERROR 1911: Unknown option 'bogus_col_opt'"
+    );
 }
 
 #[test]

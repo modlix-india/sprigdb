@@ -67,6 +67,7 @@ mod explain;
 mod exprs;
 mod jsontable;
 mod keyval;
+mod lateral;
 pub mod mem;
 mod plan;
 mod pushdown;

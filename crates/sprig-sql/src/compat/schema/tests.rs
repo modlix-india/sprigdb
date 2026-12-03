@@ -507,3 +507,12 @@ fn partitioning_reads_as_mysql_prints_it() {
             .ends_with("\n/*!50100 PARTITION BY HASH (year(`d`))\nPARTITIONS 4 */")
     );
 }
+
+/// MySQL 8.4 quotes a number default (SE1285): `DEFAULT '5'`, as
+/// mysql:8.4.13 prints it; bit values, strings, NULL and expressions stay.
+#[test]
+fn number_defaults_are_quoted_as_mysql_prints_them() {
+    let maria = "CREATE TABLE `d` (\n  `i` int(11) DEFAULT 5,\n  `d` decimal(5,2) DEFAULT 1.50,\n  `s` varchar(5) DEFAULT 'x',\n  `f` float DEFAULT 2,\n  `b` bit(1) DEFAULT b'1',\n  `j` int(11) DEFAULT NULL,\n  `k` bigint(20) NOT NULL DEFAULT -3,\n  `y` year(4) DEFAULT 2020,\n  `dbl` double DEFAULT 1000\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+    let want = "CREATE TABLE `d` (\n  `i` int DEFAULT '5',\n  `d` decimal(5,2) DEFAULT '1.50',\n  `s` varchar(5) DEFAULT 'x',\n  `f` float DEFAULT '2',\n  `b` bit(1) DEFAULT b'1',\n  `j` int DEFAULT NULL,\n  `k` bigint NOT NULL DEFAULT '-3',\n  `y` year DEFAULT '2020',\n  `dbl` double DEFAULT '1000'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+    assert_eq!(mysql_create_table(maria), want);
+}

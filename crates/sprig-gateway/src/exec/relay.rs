@@ -729,6 +729,7 @@ pub(crate) async fn relay_local(
     defs: &[Bytes],
     rows: Vec<Bytes>,
     status: StatusFlags,
+    warnings: u16,
     mut names: Option<&mut NamesOut<'_>>,
 ) -> Result<Relayed> {
     let client_caps = out.wire().caps;
@@ -755,11 +756,7 @@ pub(crate) async fn relay_local(
         }
     }
     let status = r.status(status);
-    out.end_rows(EndOfRows {
-        status,
-        warnings: 0,
-    })
-    .await?;
+    out.end_rows(EndOfRows { status, warnings }).await?;
     Ok(Relayed {
         errored: false,
         cursor_opened: false,

@@ -93,9 +93,8 @@ impl PassSession {
             return Ok(None);
         }
         let only_full_group_by = self
-            .bs
-            .as_ref()
-            .and_then(|b| b.vars().client_sql_mode.as_deref())
+            .sv()
+            .and_then(|b| b.client_sql_mode.as_deref())
             .is_none_or(|m| {
                 sprig_sql::compat::sqlmode::parse_mysql(m)
                     .is_ok_and(sprig_sql::compat::sqlmode::Mode::only_full_group_by)

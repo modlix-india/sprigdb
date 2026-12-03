@@ -18,7 +18,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use sprig_auth::authz::{Action, Target};
 use sprig_catalog::ddl::{database_key, object_key};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::VersionKind;
 use sprig_catalog::{CatalogLocator, TenantCatalog};
@@ -108,18 +107,27 @@ pub(crate) fn setting_of(
 }
 
 /// The environment `TEST CONNECTION` and `TEST SINK` run in on a gateway:
-/// a sink task's, over the tenant services (catalog and `sprig_ctl` pools,
-/// the DC and global tiers, the sink key file, the tenant's residency and
-/// live settings).
+/// a sink task's, over the tenant services (catalog records, the DC and
+/// global tiers, the sink key file, the tenant's residency and live
+/// settings).
 struct GwSinkEnv {
     svc: Arc<crate::tenant::TenantServices>,
+}
+
+/// 39070 for a tenant's MariaDB catalog or shard pool: no tenant has one
+/// (SE445). The answer an engine tenant's never-connecting pool gave, at
+/// once, as the worker's sinks give it (SE924).
+fn no_mariadb(tenant: TenantId) -> SprigError {
+    SprigError::new(
+        SprigCode::CatalogUnavailable,
+        format!("catalog unavailable: tenant {tenant}'s catalog is engine records only"),
+    )
 }
 
 #[async_trait]
 impl sprig_sinks::job::SinkEnv for GwSinkEnv {
     async fn catalog(&self, tenant: TenantId) -> Result<(mysql_async::Pool, String)> {
-        let ep = self.svc.locator.writer(tenant).await?;
-        Ok((ep.pool, ep.store.schema().to_owned()))
+        Err(no_mariadb(tenant))
     }
 
     fn records(&self) -> Arc<dyn sprig_catalog::records::RecordStore> {
@@ -129,8 +137,7 @@ impl sprig_sinks::job::SinkEnv for GwSinkEnv {
     }
 
     async fn shard_pool(&self, tenant: TenantId) -> Result<mysql_async::Pool> {
-        let cluster = self.svc.locator.cluster(tenant).await?;
-        self.svc.locator.ctl_pool(&cluster).await
+        Err(no_mariadb(tenant))
     }
 
     fn dc(&self) -> Arc<dyn sprig_meta::MetaStore> {
@@ -460,13 +467,13 @@ impl Host for GwHost<'_> {
         };
         if !self.migrated {
             let ep = svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run.
+            // A catalog of engine records only needs no MariaDB run; no
+            // tenant has a MariaDB catalog (SE445).
             if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                let mut conn = ep.pool.get_conn_bounded().await.map_err(|e| {
-                    SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable")
-                        .with_source(e)
-                })?;
-                sprig_sinks::store::migrate(&mut conn, ep.store.schema()).await?;
+                return Err(SprigError::new(
+                    SprigCode::CatalogUnavailable,
+                    "catalog unavailable: the tenant's catalog isn't engine records",
+                ));
             }
             self.migrated = true;
         }

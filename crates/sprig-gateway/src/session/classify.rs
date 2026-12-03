@@ -460,9 +460,9 @@ fn classify_set(toks: &[Tok], info: &mut StmtInfo) {
 
 fn note_session_var(name: &str, info: &mut StmtInfo) {
     let lower = name.to_ascii_lowercase();
-    if super::state::gateway_var(&lower) {
+    if super::vars::gateway_var(&lower) {
         push_unique(&mut info.sets_gateway_vars, &lower);
-    } else if super::state::var_kind(&lower).is_none() {
+    } else if super::vars::var_kind(&lower).is_none() {
         info.effects.push(Effect::Untracked(format!("SET {lower}")));
     }
 }

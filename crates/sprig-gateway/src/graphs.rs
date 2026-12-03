@@ -29,8 +29,6 @@ use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, ObjectId, TenantId, UserId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_graph::catalog::{GraphCatalog, GraphDef, GraphState, MODULE};
-use sprig_meta::{Tier, TierView};
-use sprig_shard::ShardMapCache;
 
 use crate::tenant::TenantServices;
 
@@ -769,32 +767,4 @@ fn inheritable_source(cat: &TenantCatalog, table: &str, o: u64) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// The shard map cache of `tenant`'s home DC, one per DC for the process
-/// (the graph store's partitioned graphs and retrieval's chunk tables read
-/// their groups' maps here).
-///
-/// # Errors
-/// `Internal` when the cache can't start.
-pub(crate) fn map_cache(svc: &TenantServices, tenant: TenantId) -> Result<ShardMapCache> {
-    static CACHES: std::sync::OnceLock<Mutex<HashMap<sprig_common::ids::DcId, ShardMapCache>>> =
-        std::sync::OnceLock::new();
-    let home = svc.locator.home_of(tenant);
-    let mut c = CACHES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(x) = c.get(&home) {
-        return Ok(x.clone());
-    }
-    let dc = svc.locator.dc_store();
-    let store = if home == svc.dc {
-        dc
-    } else {
-        TierView::over(&dc, Tier::Dc(home.clone()))
-    };
-    let cache = ShardMapCache::spawn(store)?;
-    c.insert(home, cache.clone());
-    Ok(cache)
 }

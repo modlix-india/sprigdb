@@ -885,9 +885,8 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         let var = |k: &str| {
             self.gw
                 .sess
-                .bs
-                .as_ref()
-                .and_then(|b| b.vars().vars.get(k).and_then(|v| v.parse::<u64>().ok()))
+                .sv()
+                .and_then(|b| b.vars.get(k).and_then(|v| v.parse::<u64>().ok()))
                 .unwrap_or(1)
                 .clamp(1, 65_535)
         };
@@ -928,11 +927,9 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         let wait = self
             .gw
             .sess
-            .bs
-            .as_ref()
+            .sv()
             .and_then(|b| {
-                b.vars()
-                    .vars
+                b.vars
                     .get("innodb_lock_wait_timeout")
                     .and_then(|v| v.parse::<u64>().ok())
             })

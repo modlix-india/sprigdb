@@ -12,8 +12,10 @@
 //!
 //! A job this gateway's own engine abandons (the client hung up or ran
 //! `KILL QUERY` during the statement, or its outcome was unknown) is
-//! resolved by the engine's janitor within seconds, through
-//! [`CtlExecutors`]; and by the next DDL that waits for it.
+//! resolved by the next DDL that waits for it, and by the controller's
+//! reconciler. The engine's janitor gets no executor here
+//! ([`CtlExecutors`]): it reached a tenant's MariaDB cluster, which no
+//! tenant has.
 //!
 //! [`MIN_AGE`] covers a live gateway whose lease lapsed for a moment
 //! (its key comes back when it registers again): a job that young is
@@ -24,12 +26,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sprig_catalog::MariaBackend;
-use sprig_catalog::ddl::{DdlEngine, DdlExecutor, JobExecutors, MariaExecutor};
-use sprig_common::Result;
+use sprig_catalog::ddl::{DdlEngine, DdlExecutor, JobExecutors};
 use sprig_common::ids::{DcId, TenantId};
+use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::MetaStore;
-
-use super::locator::GatewayLocator;
 
 /// A job younger than this is never treated as abandoned by another
 /// process: several registration leases (`gateway.lease_ttl_seconds`, 10).
@@ -41,22 +41,20 @@ pub fn label(dc: &DcId) -> String {
     sprig_catalog::ddl::gateway_label(dc)
 }
 
-/// `engine` as this gateway's: its jobs name the gateway's process, another
-/// gateway's abandoned jobs are found through `dc_store`, and its own are
-/// resolved by its janitor through `locator`.
+/// `engine` as this gateway's: its jobs name the gateway's process, and
+/// another gateway's abandoned jobs are found through `dc_store`.
 #[must_use]
 pub fn owned(
     engine: DdlEngine<MariaBackend>,
     dc: &DcId,
     dc_store: &Arc<dyn MetaStore>,
-    locator: &Arc<GatewayLocator>,
 ) -> DdlEngine<MariaBackend> {
     engine
         .with_owner(
             &label(dc),
             Some(Arc::new(GatewayOwners::new(Arc::clone(dc_store)))),
         )
-        .with_janitor(Arc::new(CtlExecutors::new(Arc::clone(locator))))
+        .with_janitor(Arc::new(CtlExecutors))
 }
 
 /// [`OwnerCheck`](sprig_catalog::ddl::OwnerCheck) over the gateways'
@@ -64,32 +62,19 @@ pub fn owned(
 /// (`sprig_catalog::ddl::ProcessOwners`).
 pub use sprig_catalog::ddl::ProcessOwners as GatewayOwners;
 
-/// The DDL engine's janitor reaches a tenant's cluster as `sprig_ctl`, as
-/// the reconciler does ([`JobExecutors`]).
-pub struct CtlExecutors {
-    locator: Arc<GatewayLocator>,
-}
-
-impl CtlExecutors {
-    /// Executors on the clusters `locator` finds.
-    #[must_use]
-    pub fn new(locator: Arc<GatewayLocator>) -> Self {
-        Self { locator }
-    }
-}
-
-impl std::fmt::Debug for CtlExecutors {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CtlExecutors").finish_non_exhaustive()
-    }
-}
+/// The DDL engine's janitor's executors ([`JobExecutors`]): none, as no
+/// tenant has a MariaDB cluster (before, a pool to the `engine-only`
+/// placeholder, which never connected).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CtlExecutors;
 
 #[async_trait::async_trait]
 impl JobExecutors for CtlExecutors {
     async fn executor(&self, tenant: TenantId) -> Result<Arc<dyn DdlExecutor>> {
-        let cluster = self.locator.cluster(tenant).await?;
-        let pool = self.locator.ctl_pool(&cluster).await?;
-        Ok(Arc::new(MariaExecutor::new(pool)))
+        Err(SprigError::new(
+            SprigCode::NotOnEngine,
+            format!("tenant {tenant} has no MariaDB cluster for the DDL janitor"),
+        ))
     }
 }
 

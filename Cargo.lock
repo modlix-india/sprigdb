@@ -5661,7 +5661,6 @@ dependencies = [
  "sprig-catalog",
  "sprig-common",
  "sprig-meta",
- "sprig-mover",
  "sprig-settings",
  "sprig-shard",
  "tokio",
@@ -5795,7 +5794,6 @@ dependencies = [
  "sprig-inherit",
  "sprig-logic",
  "sprig-meta",
- "sprig-mover",
  "sprig-proto-mysql",
  "sprig-provision",
  "sprig-queues",
@@ -5943,10 +5941,8 @@ dependencies = [
  "serde_json",
  "sprig-binlog",
  "sprig-catalog",
- "sprig-cluster",
  "sprig-common",
  "sprig-meta",
- "sprig-mover",
  "sprig-shard",
  "tokio",
  "tracing",
@@ -6207,33 +6203,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sprig-mover"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "futures",
- "metrics",
- "mysql_async",
- "serde",
- "serde_json",
- "sprig-binlog",
- "sprig-catalog",
- "sprig-cluster",
- "sprig-common",
- "sprig-feed",
- "sprig-meta",
- "sprig-provision",
- "sprig-settings",
- "sprig-shard",
- "sprig-testkit",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "twox-hash",
- "uuid",
-]
-
-[[package]]
 name = "sprig-plan"
 version = "0.0.1"
 dependencies = [
@@ -6396,14 +6365,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sprig-catalog",
- "sprig-cluster",
  "sprig-common",
  "sprig-engine",
  "sprig-meta",
- "sprig-mover",
  "sprig-proto-amqp",
  "sprig-settings",
- "sprig-shard",
  "subtle",
  "tokio",
  "tokio-rustls",
@@ -6691,7 +6657,6 @@ dependencies = [
  "sprig-feed",
  "sprig-logic",
  "sprig-meta",
- "sprig-mover",
  "sprig-raft",
  "sprig-shard",
  "sprig-streams",
@@ -6834,7 +6799,6 @@ dependencies = [
  "sprig-logic",
  "sprig-logic-compile",
  "sprig-meta",
- "sprig-mover",
  "sprig-provision",
  "sprig-settings",
  "sprig-sinks",

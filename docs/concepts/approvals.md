@@ -46,17 +46,17 @@ SHOW SPRIG RECOMMENDATIONS FOR TABLE orders;
 | `advisor.reference` | Mark a table as a reference table (today it stays unsharded) | `advisor.mode` | database |
 | `advisor.lookup` | Create a global lookup index | `advisor.mode` | database |
 | `balancer.move` | Move a tenant to another cluster | `balancer.mode` | tenant |
-| `dc.move` | Move a tenant to another data centre | `migration.mode` | tenant |
-| `standby.create` | Create a standby in another data centre | `failover.standby_mode` | tenant |
-| `standby.drop` | Drop a standby | `failover.standby_mode` | tenant |
-| `failover.cluster` | Fail a cluster's writer over | `failover.mode` | dc |
-| `failover.dc` | Fail tenants over to another data centre | `failover.mode` | dc |
+| `dc.move` | Move a tenant to another data centre (planned for N3) | none yet | tenant |
+| `standby.create` | Create a standby in another data centre (planned for N3) | `failover.standby_mode` | tenant |
+| `standby.drop` | Drop a standby (planned for N3) | `failover.standby_mode` | tenant |
+| `failover.cluster` | Fail a cluster's writer over (earlier MariaDB layout) | `failover.mode` | dc |
+| `failover.dc` | Fail tenants over to another data centre (planned for N3) | `failover.mode` | dc |
 
 A kind's **family** is the part before the dot (`index`, `shard`, `advisor`, …). Filters and settings that take a list of kinds accept families too.
 
-On the storage engine, automatic indexing is the loop that raises recommendations today: `auto_index.mode` takes `auto` or `recommend`, and with `recommend` each accepted index waits in the inbox as an `index.create` item. The unit balancer logs its moves as decisions only when `balancer.mode` is anything but `auto`. The other kinds in the table belong to SprigDB's earlier MariaDB-based layout (shards on MariaDB clusters, the sharding advisor, moves between clusters and data centres, standbys and cluster failover) and aren't raised for tenants on the engine.
+On the storage engine, automatic indexing is the loop that raises recommendations today: `auto_index.mode` takes `auto` or `recommend`, and with `recommend` each accepted index waits in the inbox as an `index.create` item. The unit balancer logs its moves as decisions only when `balancer.mode` is anything but `auto`. The other kinds in the table aren't raised today: the shard, advisor, `balancer.move` and `failover.cluster` kinds belonged to SprigDB's earlier MariaDB-based layout, and moves between data centres, standbys and data-centre failover are planned for N3.
 
-The mode settings of the advisor, sharding, the balancer, migration, standbys and failover are operator-only. Tenant users set `auto_index.mode`, `vector.auto_ann` and `graph.auto_partition`, at the tenant, a database or a table. Each setting's default is in the [settings reference](../reference/settings.md); `auto_index.mode`, `balancer.mode`, `migration.mode` and `failover.mode` default to `auto`.
+The mode settings of the advisor, sharding, the balancer, standbys and failover are operator-only. Tenant users set `auto_index.mode`, `vector.auto_ann` and `graph.auto_partition`, at the tenant, a database or a table. Each setting's default is in the [settings reference](../reference/settings.md); `auto_index.mode`, `balancer.mode` and `failover.mode` default to `auto`.
 
 ## Levels and who approves
 

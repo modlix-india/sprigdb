@@ -103,13 +103,13 @@ fn assigns_by_priority_within_cluster_slots() {
     paused().block_on(async {
         let (_s, stores, clock) = mem("dc-a");
         let l = lead(&stores, &clock).await;
-        let _w = worker(&stores, &clock, "w1", "z1", &[(JobClass::Copy, 8)]).await;
+        let _w = worker(&stores, &clock, "w1", "z1", &[(JobClass::Build, 8)]).await;
         let low = submit(
             &l,
             &*clock,
             job(
-                "copy",
-                JobClass::Copy,
+                "build",
+                JobClass::Build,
                 Some(1),
                 &["dc-a-c1"],
                 0,
@@ -122,8 +122,8 @@ fn assigns_by_priority_within_cluster_slots() {
             &l,
             &*clock,
             job(
-                "copy",
-                JobClass::Copy,
+                "build",
+                JobClass::Build,
                 Some(2),
                 &["dc-a-c1"],
                 5,
@@ -136,8 +136,8 @@ fn assigns_by_priority_within_cluster_slots() {
             &l,
             &*clock,
             job(
-                "copy",
-                JobClass::Copy,
+                "build",
+                JobClass::Build,
                 Some(3),
                 &["dc-a-c1", "dc-a-c2"],
                 1,
@@ -150,8 +150,8 @@ fn assigns_by_priority_within_cluster_slots() {
             &l,
             &*clock,
             job(
-                "copy",
-                JobClass::Copy,
+                "build",
+                JobClass::Build,
                 Some(4),
                 &["dc-a-c3"],
                 0,
@@ -160,9 +160,13 @@ fn assigns_by_priority_within_cluster_slots() {
         )
         .await
         .unwrap();
-        let (cx, _stop) = cx_for(&stores, &clock, Some(l.clone()), ControlSettings::default());
+        let settings = ControlSettings {
+            max_builds_per_cluster: 2,
+            ..ControlSettings::default()
+        };
+        let (cx, _stop) = cx_for(&stores, &clock, Some(l.clone()), settings);
 
-        // mover.max_copies_per_cluster = 2: the two highest on c1 go first.
+        // Two build slots per cluster: the two highest on c1 go first.
         let r = dispatch_pass(&cx).await.unwrap();
         let assigned: Vec<JobId> = r.assigned.iter().map(|(j, _)| *j).collect();
         assert_eq!(assigned, vec![high, mid, elsewhere]);

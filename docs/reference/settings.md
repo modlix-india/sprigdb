@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-709 settings in 62 groups.
+659 settings in 61 groups.
 
 ## `advisor`
 
@@ -410,18 +410,10 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `failover.clock_drift_margin_ms` | int | `500` | global (operator only) | 0 to 60000 | live | Wait after lease expiry |
 | `failover.dc_lease_seconds` | int | `10` | dc, global (operator only) | 2 to 600 | live | DC lease TTL |
-| `failover.decision_timeout_seconds` | int | `120` | global (operator only) | 1 to 3600 | live | Then manual_only |
 | `failover.fence_lead_ms` | int | `3000` | dc, global (operator only) | 100 to 600000 | live | Fence this long before a lease could expire |
-| `failover.max_parallel_promotions` | int | `16` | global (operator only) | 1 to 1024 | live | Concurrent tenant promotions |
-| `failover.min_sites` | int | `3` | global (operator only) | 2 to 64 | live | Sites needed for automatic DC failover |
 | `failover.mode` | text | `auto` | tenant, cluster, dc, global (operator only) | auto, approve, manual | live | auto, approve (held for approval; global scope only) or manual (the dry run) |
-| `failover.observer_probe_interval_ms` | int | `1000` | global (operator only) | 10 to 60000 | live | Gap between probes |
-| `failover.observer_probes` | int | `3` | global (operator only) | 1 to 20 | live | Probes per observer |
-| `failover.rpo_seconds` | int | `5` | tenant, dc, global (operator only) | 0 to 86400 | live | Most data loss accepted automatically |
 | `failover.self_fence` | bool | `true` | dc, global (operator only) | - | live | False also disables automatic DC failover |
-| `failover.standby_dcs` | int | `1` | tenant, dc, global (operator only) | 0 to 8 | live | Standby DCs per tenant; 0 disables DC failover |
 | `failover.standby_mode` | text | `on` | tenant, dc, global (operator only) | on, approve, recommend, off | live | Automatic standby creation and removal: on, approve, recommend or off |
 | `failover.watchdog_ms` | int | `1000` | dc, global (operator only) | 50 to 60000 | live | Stall that triggers a direct fence |
 
@@ -490,7 +482,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `inherit.max_instances_per_tenant` | int | `1000` | tenant, global | 1 to 1000000 | live | Inherited instances one member may hold |
 | `inherit.merge` | text | `auto` | object, database, tenant, global | auto, read_through, materialized, federated | live | auto, read_through, materialized or federated (federated isn't offered in this release) |
 | `inherit.orphan_sink_sweep_seconds` | int | `600` | dc, global | 0 to 86400 | live | How often each gateway looks for members' inherited sinks that no FOR EACH TENANT definition reaches any more (0: never); one found in two passes in a row is dropped |
-| `inherit.outbox_drain_seconds` | int | `30` | object, database, tenant, global | 0 to 3600 | live | How long DROP DATABASE waits for its cross-tenant outbox to be forwarded (39245 after) |
 | `inherit.override` | text | `field` | object, database, tenant, global | field, record | live | field or record: what an update to an inherited record overrides |
 | `inherit.parent_delete` | text | `keep` | object, database, tenant, global | keep, follow | live | keep or follow: a child's override when the parent deletes the record |
 | `inherit.read_through_max_depth` | int | `4` | object, database, tenant, global | 1 to 64 | live | Read-through levels before a share must be materialized |
@@ -630,18 +621,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `migration.auto_size_limit_gb` | int | `200` | tenant, dc, global (operator only) | 0 to 1000000 | live | Larger tenants and shards need approval to move |
-| `migration.cooldown_hours` | float | `6` | tenant, dc, global (operator only) | 0 to 8760 | live | Wait after a move; doubles per move back |
-| `migration.evaluate_seconds` | int | `60` | dc, global (operator only) | 1 to 86400 | live | Decision period |
-| `migration.max_concurrent_per_dc` | int | `2` | dc, global (operator only) | 0 to 1000 | live | Moves at once per DC |
 | `migration.max_cooldown_days` | int | `7` | tenant, dc, global (operator only) | 0 to 3650 | live | Cooldown cap |
-| `migration.min_improvement_ms` | int | `5` | tenant, dc, global (operator only) | 0 to 60000 | live | Absolute gain a move needs |
-| `migration.min_improvement_pct` | int | `30` | tenant, dc, global (operator only) | 0 to 100 | live | Relative gain a move needs |
-| `migration.min_signal_requests` | int | `1000` | dc, global (operator only) | 0 to 1000000000 | live | Weighted requests with DC ids needed before traffic counts |
-| `migration.mode` | text | `auto` | tenant, dc, global (operator only) | auto, approve, recommend, off | live | auto, approve (held for approval), recommend (dry run) or off |
-| `migration.sustain_minutes` | float | `15` | tenant, dc, global (operator only) | 0 to 10080 | live | How long the candidate must hold |
-| `migration.window_minutes` | int | `30` | dc, global (operator only) | 1 to 1440 | live | Traffic window of the migration decision |
-| `migration.write_pause_target_ms` | int | `5000` | tenant, dc, global (operator only) | 200 to 60000 | live | Tenant-wide write-pause budget of a move between DCs |
-| `migration.write_weight` | int | `3` | dc, global (operator only) | 1 to 100 | live | A write counts as this many reads |
 
 ## `mongo`
 
@@ -660,36 +640,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `mongo.test_commands` | bool | `false` | dc, global (operator only) | - | live | Accept the failCommand fail point (driver test suites only) |
 | `mongo.txn_lifetime_seconds` | int | `60` | dc, global | 1 to 86400 | live | Transaction lifetime limit |
 | `mongo.write_conflict_retries` | int | `5` | dc, global | 0 to 100 | live | Internal retries outside transactions |
-
-## `mover`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `mover.apply_batch_ms` | int | `50` | cluster, dc, global (operator only) | 0 to 60000 | live | Longest batch accumulation |
-| `mover.apply_batch_rows` | int | `2000` | cluster, dc, global (operator only) | 1 to 1000000 | live | Rows per target transaction |
-| `mover.copy_chunk_rows` | int | `5000` | cluster, dc, global (operator only) | 1 to 1000000 | live | Rows per chunk |
-| `mover.copy_max_mb_per_sec` | int | `64` | cluster, dc, global (operator only) | 1 to 100000 | live | Copy bandwidth cap per job |
-| `mover.copy_max_rows_per_sec` | int | `50000` | cluster, dc, global (operator only) | 1 to 100000000 | live | Copy rate cap per job |
-| `mover.cutover_max_hold_ms` | int | `2000` | tenant, cluster, dc, global (operator only) | 200 to 60000 | live | Longest write hold per cutover |
-| `mover.cutover_retry_seconds` | int | `30` | cluster, dc, global (operator only) | 0 to 86400 | live | Backoff after an aborted cutover, doubling |
-| `mover.flip_reserve_ms` | int | `200` | cluster, dc, global (operator only) | 0 to 60000 | live | Budget kept for commit and release |
-| `mover.hold_grace_ms` | int | `500` | cluster, dc, global (operator only) | 0 to 60000 | live | Added to a hold's until |
-| `mover.job_lease_seconds` | int | `10` | cluster, dc, global (operator only) | 2 to 3600 | live | Worker lease |
-| `mover.max_copies_per_cluster` | int | `2` | cluster, dc, global (operator only) | 1 to 64 | live | Concurrent copies reading or writing one cluster |
-| `mover.max_cutover_attempts` | int | `5` | cluster, dc, global (operator only) | 1 to 1000 | live | Then pause and alert |
-| `mover.max_pause_minutes` | int | `60` | cluster, dc, global (operator only) | 1 to 100000 | live | Longest tolerated unreachable target |
-| `mover.ready_max_lag_ms` | int | `1000` | cluster, dc, global (operator only) | 1 to 600000 | live | Lag needed before cutover |
-| `mover.ready_sustain_seconds` | int | `60` | cluster, dc, global (operator only) | 0 to 86400 | live | How long that lag must hold |
-| `mover.server_id_base` | int | `4000000000` | dc, global (operator only) | 1000000 to 4199999000 | live | First binlog client server id of the mover's jobs (a job adds an offset from its id) |
-| `mover.source_retain_hours` | int | `24` | cluster, dc, global (operator only) | 0 to 8760 | live | Fenced source kept before drop |
-| `mover.throttle_apply_lag_ms` | int | `5000` | cluster, dc, global (operator only) | 1 to 86400000 | live | Stop copying when catch-up lags this much |
-| `mover.throttle_flow_control_pct` | int | `5` | cluster, dc, global (operator only) | 0 to 100 | live | Galera flow control threshold |
-| `mover.throttle_replica_lag_ms` | int | `2000` | cluster, dc, global (operator only) | 1 to 86400000 | live | Replica lag threshold |
-| `mover.throttle_threads_running` | int | `64` | cluster, dc, global (operator only) | 1 to 100000 | live | Source busy threshold |
-| `mover.tick_interval_ms` | int | `250` | cluster, dc, global (operator only) | 10 to 60000 | live | Lag tick period |
-| `mover.txn_grace_ms` | int | `300` | cluster, dc, global (operator only) | 0 to 60000 | live | Grace for open transactions at hold |
-| `mover.verify_max_repairs` | int | `3` | cluster, dc, global (operator only) | 0 to 1000 | live | Repairs before failing |
-| `mover.verify_mode` | text | `full` | tenant, cluster, dc, global (operator only) | full, sample, off | live | full, sample or off |
 
 ## `names`
 
@@ -712,8 +662,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `placement.clear_win_margin` | float | `0.05` | dc, global (operator only) | 0 to 10 | live | Score lead that makes a clear winner |
-| `placement.dc_relief_spare_pct` | int | `15` | dc, global (operator only) | 0 to 100 | live | Spare share below which a home DC sheds tenants |
-| `placement.least_busy_margin` | float | `0.15` | dc, global (operator only) | 0 to 1 | live | Score gain a relief move needs |
 | `placement.least_busy_weights` | text | `storage=0.4,cpu=0.4,connections=0.2` | dc, global (operator only) | - | live | Spare-capacity weights when no cluster clearly wins (also across DCs) |
 | `placement.max_schema_creates_per_minute` | int | `300` | cluster, dc, global (operator only) | 1 to 1000000 | live | New shard schemas created on one cluster per minute |
 | `placement.max_shard_schemas_per_cluster` | int | `15000` | cluster, dc, global (operator only) | 1 to 10000000 | live | Shard schemas per cluster, a backstop to the table cap |
@@ -757,10 +705,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `recovery.admission_connects_per_second` | int | `200` | dc, global (operator only) | 1 to 1000000 | live | New connections per gateway at the first step |
 | `recovery.stability_minutes` | int | `60` | cluster, dc, global (operator only) | 0 to 10080 | live | Healthy time before a recovered cluster receives shards by rebalancing |
-| `recovery.step_minutes` | int | `5` | dc, global (operator only) | 0 to 1440 | live | Time per step |
-| `recovery.traffic_steps_pct` | text | `10,25,50,100` | dc, global (operator only) | - | live | Traffic share per step |
 
 ## `redis`
 

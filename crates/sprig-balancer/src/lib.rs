@@ -23,7 +23,8 @@
 //! The planner is pure and deterministic over a [`model::FleetView`]; the
 //! controller builds the view from etcd, probes, storage scans and gateway
 //! load reports, and the [`schedule::Scheduler`] turns plans into decisions
-//! and mover jobs through a [`schedule::MoveExecutor`].
+//! and jobs through a [`schedule::MoveExecutor`] (the mover's executor and
+//! the shard jobs' scheduling went with sprig-mover in P3 slice 13).
 
 pub mod constraints;
 pub mod decisions;
@@ -31,7 +32,6 @@ pub mod explain;
 pub mod judge;
 pub mod load;
 pub mod model;
-pub mod mover;
 pub mod nodes;
 pub mod pins;
 pub mod plan;

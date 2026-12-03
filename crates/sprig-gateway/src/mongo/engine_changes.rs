@@ -846,17 +846,20 @@ impl Run {
 }
 
 /// MongoDB's `updateDescription` from the before- and after-images:
-/// changed and added fields (documents compared field by field, arrays by
-/// position), removed fields, arrays cut shorter (`truncatedArrays`, their
-/// remaining positions compared), and, with `showExpandedEvents`,
-/// `disambiguatedPaths` for each path with a numeric component (array
-/// positions as integers, field names as strings).
+/// changed and added fields (documents compared field by field), removed
+/// fields, and, with `showExpandedEvents`, `disambiguatedPaths` for each
+/// path with a numeric component (array positions as integers, field
+/// names as strings). Arrays as an operator update reports them (SE1292,
+/// observed on mongo:7.0.48): one of the same length compared position by
+/// position (`$set: {"a.0": x}`), one that grew at its end by its new
+/// positions (`$push`), and any other change (`$pop`, `$pull`, `$set` of
+/// a shorter array) as the whole new array in `updatedFields`;
+/// `truncatedArrays` stays empty.
 #[must_use]
 pub fn describe(old: &Document, new: &Document, expanded: bool) -> Document {
     struct Acc {
         upd: Document,
         rem: Vec<Bson>,
-        trunc: Vec<Bson>,
         amb: Document,
     }
     fn note(acc: &mut Acc, comps: &[Bson]) {
@@ -887,13 +890,14 @@ pub fn describe(old: &Document, new: &Document, expanded: bool) -> Document {
         match (a, b) {
             _ if eq(a, b) => {}
             (Bson::Document(x), Bson::Document(y)) => doc_(acc, comps, x, y),
+            (Bson::Array(x), Bson::Array(y))
+                if y.len() < x.len()
+                    || (y.len() > x.len() && !x.iter().zip(y).all(|(a, b)| eq(a, b))) =>
+            {
+                acc.upd.insert(join(comps), b.clone());
+                note(acc, comps);
+            }
             (Bson::Array(x), Bson::Array(y)) => {
-                if y.len() < x.len() {
-                    acc.trunc.push(Bson::Document(doc! {
-                        "field": join(comps),
-                        "newSize": i32::try_from(y.len()).unwrap_or(i32::MAX),
-                    }));
-                }
                 for (i, v) in y.iter().enumerate() {
                     comps.push(Bson::Int32(i32::try_from(i).unwrap_or(i32::MAX)));
                     match x.get(i) {
@@ -936,14 +940,13 @@ pub fn describe(old: &Document, new: &Document, expanded: bool) -> Document {
     let mut acc = Acc {
         upd: Document::new(),
         rem: Vec::new(),
-        trunc: Vec::new(),
         amb: Document::new(),
     };
     doc_(&mut acc, &mut Vec::new(), old, new);
     let mut d = doc! {
         "updatedFields": acc.upd,
         "removedFields": acc.rem,
-        "truncatedArrays": acc.trunc,
+        "truncatedArrays": Vec::<Bson>::new(),
     };
     if expanded {
         d.insert("disambiguatedPaths", acc.amb);
@@ -998,12 +1001,46 @@ mod tests {
         assert_eq!(
             d,
             doc! {
-                "updatedFields": {"a.1": 2, "x": [1]},
+                "updatedFields": {"a.1": 2, "arr": ["foo", {"a": "bar"}], "x": [1]},
                 "removedFields": ["gone"],
-                "truncatedArrays": [{"field": "arr", "newSize": 2}],
+                "truncatedArrays": [],
                 "disambiguatedPaths": {"a.1": ["a", "1"]},
             }
         );
+        // As mongo:7.0.48 reports `$pop`, `$pull`, `$push` and `$set` of
+        // one position (SE1292).
+        let old = doc! {"_id": 1, "t": [1, 2, 3], "u": [1, 2], "o": {"a": [1, 2]}};
+        let cases = [
+            (
+                doc! {"_id": 1, "t": [1, 2], "u": [1, 2], "o": {"a": [1, 2]}},
+                doc! {"t": [1, 2]},
+            ),
+            (
+                doc! {"_id": 1, "t": [2, 3], "u": [1, 2], "o": {"a": [1, 2]}},
+                doc! {"t": [2, 3]},
+            ),
+            (
+                doc! {"_id": 1, "t": [1, 2, 3], "u": [1, 2, 9], "o": {"a": [1, 2]}},
+                doc! {"u.2": 9},
+            ),
+            (
+                doc! {"_id": 1, "t": [1, 2, 3], "u": [7, 2], "o": {"a": [1, 2]}},
+                doc! {"u.0": 7},
+            ),
+            (
+                doc! {"_id": 1, "t": [1, 2, 3], "u": [1, 2], "o": {"a": [1]}},
+                doc! {"o.a": [1]},
+            ),
+            (
+                doc! {"_id": 1, "t": [], "u": [1, 2], "o": {"a": [1, 2]}},
+                doc! {"t": []},
+            ),
+        ];
+        for (new, want) in cases {
+            let d = describe(&old, &new, false);
+            assert_eq!(d.get_document("updatedFields").unwrap(), &want, "{new}");
+            assert!(d.get_array("truncatedArrays").unwrap().is_empty());
+        }
         let d = describe(&doc! {"a": [{"1": 1}]}, &doc! {"a": [{"1": 2}]}, true);
         assert_eq!(
             d.get_document("disambiguatedPaths").unwrap(),

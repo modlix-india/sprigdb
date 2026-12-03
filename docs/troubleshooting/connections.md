@@ -262,7 +262,7 @@ Over HTTP it is a 429 with a `Retry-After` header.
 | Error | Cause | What to do |
 |---|---|---|
 | `ER_SPRIG_GATEWAY_DRAINING` (39000) | The gateway is shutting down or draining | Reconnect; the load balancer should send you elsewhere |
-| `ER_SPRIG_ADMISSION_BACKOFF` (39531) | The data centre is returning from an outage and admits new connections in steps | Retry after the delay in the message (1 to 5 seconds); see [Failover problems](failover.md#fencing-errors) |
+| `ER_SPRIG_ADMISSION_BACKOFF` (39531) | The data centre is returning from an outage and admits new connections in steps (only after a data-centre failover, planned for N3) | Retry after the delay in the message (1 to 5 seconds) |
 | `ER_SPRIG_AUTH_UNAVAILABLE` (39301) | The tenant's credentials can't be loaded, or password hashing is saturated | Retry; if it lasts, check that the tenant's data has a leader (`sprigctl node list`, `sprig_node_units_leaderless`) |
 | `ER_SPRIG_REMOTE_ACCESS_DENIED` (39302) | The tenant's residency doesn't allow logins in this data centre | Connect to a gateway in an allowed data centre |
 | `ER_SPRIG_CATALOG_UNAVAILABLE` (39070) | The tenant's catalog can't be reached | Retry; if it lasts, check that the tenant's data has a leader (`sprigctl node list`, `sprig_node_units_leaderless`) |

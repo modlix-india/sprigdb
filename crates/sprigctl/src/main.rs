@@ -17,10 +17,8 @@
 //! - `sprigctl settings list|describe|get|set|reset|bounds|lock|unlock`
 //!   (alias `config`): see where a value comes from and change it at any of the six
 //!   scopes (see [`settings`]);
-//! - `sprigctl tenant move <tenant> --to <dc>` and `sprigctl tenant
-//!   traffic <tenant>`: see [`dcmove`];
-//! - `sprigctl shard move <tenant> --to <cluster>` and `sprigctl job
-//!   list|show|cancel|cutover`: see [`mover`];
+//! - `sprigctl shard split|merge|list`: the engine's shard units, see
+//!   [`shard`];
 //! - `sprigctl index list|events`: automatic indexes and the loop's
 //!   decisions, see [`index`];
 //!   `sprigctl explain decision|placement`: see [`placement`].
@@ -52,9 +50,7 @@ mod catalog;
 mod check;
 mod client;
 mod cluster;
-mod dcmove;
 mod export;
-mod failover;
 mod gateway;
 mod graph;
 mod index;
@@ -66,7 +62,7 @@ mod issuer;
 mod search;
 // Approvals and recommendations.
 mod logic;
-mod mover;
+mod shard;
 // Named operators, login and tokens.
 mod operator;
 mod placement;
@@ -204,15 +200,8 @@ fn tenant_group() -> Command {
     // Backups and point-in-time restore (crate::backup).
     g = backup::add_cmds(g);
     g = issuer::add_cmds(g);
-    // Moves between DCs and traffic (crate::dcmove).
-    g = g
-        .subcommand(dcmove::move_command())
-        .subcommand(dcmove::traffic_command())
-        // Manual failover and standbys (crate::failover).
-        .subcommand(failover::failover_command())
-        .subcommand(failover::standby_command())
-        // Residency (crate::residency).
-        .subcommand(residency::residency_command());
+    // Residency (crate::residency).
+    g = g.subcommand(residency::residency_command());
     for &sub in TENANT_LATER {
         g = g.subcommand(
             Command::new(sub).arg(
@@ -485,8 +474,7 @@ fn cli() -> Command {
         .subcommand(recommendations::group())
         .subcommand(index::group())
         .subcommand(placement::explain_group())
-        .subcommand(mover::shard_group())
-        .subcommand(mover::job_group())
+        .subcommand(shard::shard_group())
         .subcommand(gateway::group())
         .subcommand(unit::group())
         .subcommand(node::group())
@@ -647,9 +635,7 @@ fn main() -> ExitCode {
             "ai" => ai::run(&client, sub, matches.get_flag("dry-run"), output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
-            "shard" | "job" => mover::run(&client, group, sub, output(&matches))
-                .await
-                .map(|()| ExitCode::SUCCESS),
+            "shard" => shard::run(&client, sub).await.map(|()| ExitCode::SUCCESS),
             _ => run_cluster(&client, &matches, sub).await,
         }
     });
@@ -1034,14 +1020,6 @@ async fn run_tenant(
         }
         "token-login" => {
             issuer::run_token_login(c, sub, m.get_flag("dry-run"), out).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        "failover" | "standby" => {
-            failover::run(c, cmd, sub, m.get_flag("dry-run"), out).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        "move" | "traffic" => {
-            dcmove::run(c, cmd, sub, m.get_flag("dry-run"), out).await?;
             Ok(ExitCode::SUCCESS)
         }
         "residency" => {

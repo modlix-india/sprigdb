@@ -1,5 +1,6 @@
-//! The controller's internal failover services: `Permits.Renew`,
-//! `Peer.Ping` and `Observer.ObserveDc`.
+//! The controller's internal services: `Permits.Renew` and `Peer.Ping`.
+//! (`Observer.ObserveDc`, the observers' half of the tenant DC failover
+//! decision, went with it in P3 slice 13.)
 //!
 //! **Transport.** These are meant to be `sprig.internal.v1` gRPC on port
 //! 7400 over mTLS. Until that port exists they are JSON over HTTP/1.1 on the controller's `[controller]
@@ -9,7 +10,6 @@
 //! |---|---|
 //! | `POST /internal/v1/permits/renew` | `PermitRequest` -> `Permit` |
 //! | `GET /internal/v1/peer/ping` | -> `PeerPing` |
-//! | `POST /internal/v1/observer/observe` | `ObserveRequest` -> `Verdict` |
 
 use std::sync::Arc;
 
@@ -19,39 +19,17 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
-use serde::{Deserialize, Serialize};
-use sprig_common::ids::DcId;
+use serde::Serialize;
 use sprig_meta::dclease::DcLease;
 use sprig_meta::permit::{Permit, PermitRequest};
 use tokio_util_shim::CancelOnDrop;
 
-use super::observe::{DcProbe, PeerPing, observe};
-use super::record::{StandbyLag, Verdict};
-use super::settings::FailoverSettings;
-
-/// `Observer.ObserveDc`'s request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObserveRequest {
-    /// The DC to observe.
-    pub dc_id: DcId,
-    /// The failover it is for.
-    pub failover_id: String,
-}
+use super::observe::PeerPing;
 
 /// What the routes answer from.
 pub struct Internal {
     /// This controller's view of its DC's lease.
     pub lease: Arc<DcLease>,
-    /// Probes another DC.
-    pub probe: Arc<dyn DcProbe>,
-    /// The observation settings.
-    pub settings: FailoverSettings,
-    /// Standby lags this DC holds (the `standby` loop's reports).
-    pub lags: Arc<dyn Fn() -> Vec<StandbyLag> + Send + Sync>,
-    /// The admission rate a returning DC's gateways get (0: no limit).
-    pub admit_per_second: Arc<dyn Fn() -> u32 + Send + Sync>,
-    /// Writers this controller fenced itself.
-    pub fenced_writers: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
 impl std::fmt::Debug for Internal {
@@ -66,11 +44,7 @@ impl Internal {
     /// `Permits.Renew`.
     #[must_use]
     pub fn renew(&self, _req: &PermitRequest) -> Permit {
-        let mut p = self.lease.permit();
-        if !p.fenced {
-            p.admit_per_second = (self.admit_per_second)();
-        }
-        p
+        self.lease.permit()
     }
 
     /// `Peer.Ping`.
@@ -82,23 +56,8 @@ impl Internal {
             dc_state: self.lease.dc_state(),
             dc_epoch: p.dc_epoch,
             permits_valid: !p.fenced,
-            fenced_writers: (self.fenced_writers)(),
+            fenced_writers: Vec::new(),
         }
-    }
-
-    /// `Observer.ObserveDc`.
-    pub async fn observe(&self, req: &ObserveRequest) -> Verdict {
-        let lags = (self.lags)();
-        observe(
-            self.lease.dc(),
-            self.lease.lease_valid(),
-            &req.dc_id,
-            &*self.probe,
-            self.settings.observer_probes,
-            self.settings.observer_probe_interval,
-            lags,
-        )
-        .await
     }
 }
 
@@ -141,19 +100,11 @@ async fn ping(State(s): State<Arc<Internal>>) -> Response {
     json(&s.ping())
 }
 
-async fn observe_dc(State(s): State<Arc<Internal>>, body: Bytes) -> Response {
-    match serde_json::from_slice::<ObserveRequest>(&body) {
-        Ok(r) => json(&s.observe(&r).await),
-        Err(e) => bad(&e.to_string()),
-    }
-}
-
 /// The routes.
 pub fn router(state: Arc<Internal>) -> Router {
     Router::new()
         .route("/internal/v1/permits/renew", post(renew))
         .route("/internal/v1/peer/ping", get(ping))
-        .route("/internal/v1/observer/observe", post(observe_dc))
         .with_state(state)
 }
 

@@ -360,6 +360,7 @@ impl PassSession {
                 defs,
                 rows: vec![row],
                 no_index: false,
+                conds: Vec::new(),
             }));
         }
         if info.kind != ShowKind::Events {
@@ -430,6 +431,7 @@ impl PassSession {
             defs,
             rows,
             no_index: true,
+            conds: Vec::new(),
         };
         match info.filter.clone() {
             Some(range) => {

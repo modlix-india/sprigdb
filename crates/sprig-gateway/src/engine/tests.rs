@@ -2463,3 +2463,67 @@ async fn an_insert_takes_the_rows_a_query_gave() {
         .map(|e| e.protocol().mysql_errno);
     assert_eq!(e1136, Some(1136));
 }
+
+#[tokio::test]
+async fn the_ok_packet_reports_an_explicit_auto_increment_value() {
+    // SE1283, as both servers answer (cursor.lastrowid): with no value
+    // generated, the last value written into the AUTO_INCREMENT column;
+    // a generated one wins; a row INSERT IGNORE skips reports nothing.
+    let (e, f, _d) = sysbench(2).await;
+    let o = run(&e, &f, "INSERT INTO sbtest1 (id, k) VALUES (42, 1)", &[])
+        .await
+        .unwrap();
+    assert_eq!((o.last_insert_id, o.reported_id), (0, 42));
+    let o = run(&e, &f, "INSERT INTO sbtest1 (id) VALUES (50), (45)", &[])
+        .await
+        .unwrap();
+    assert_eq!((o.last_insert_id, o.reported_id), (0, 45));
+    let o = run(&e, &f, "INSERT INTO sbtest1 (id) VALUES (60), (NULL)", &[])
+        .await
+        .unwrap();
+    assert_eq!(o.last_insert_id, 61);
+    let o = run(&e, &f, "INSERT IGNORE INTO sbtest1 (id) VALUES (42)", &[])
+        .await
+        .unwrap();
+    assert_eq!((o.last_insert_id, o.reported_id), (0, 0));
+    let o = run(&e, &f, "REPLACE INTO sbtest1 (id, k) VALUES (42, 2)", &[])
+        .await
+        .unwrap();
+    assert_eq!((o.last_insert_id, o.reported_id), (0, 42));
+    let o = run(
+        &e,
+        &f,
+        "INSERT INTO sbtest1 (id) VALUES (42) ON DUPLICATE KEY UPDATE k = 3",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!((o.last_insert_id, o.reported_id), (0, 42));
+}
+
+#[tokio::test]
+async fn values_of_no_columns_insert_the_defaults() {
+    // SE1281: `VALUES ()` without a column list is a row of defaults; the
+    // first row decides, so a later row with values is 1136 (as both
+    // servers answer), and a column list with `()` is 1136 too.
+    let (e, f, _d) = sysbench(2).await;
+    let o = run(&e, &f, "INSERT INTO sbtest1 VALUES (), ()", &[])
+        .await
+        .unwrap();
+    assert_eq!((o.affected, o.last_insert_id), (2, 3));
+    let o = run(&e, &f, "INSERT INTO sbtest1 () VALUES ()", &[])
+        .await
+        .unwrap();
+    assert_eq!((o.affected, o.last_insert_id), (1, 5));
+    let o = run(&e, &f, "SELECT k, c, pad FROM sbtest1 WHERE id = 5", &[])
+        .await
+        .unwrap();
+    assert_eq!(o.rows, vec![vec![Datum::Int(0), s(""), s("")]]);
+    for sql in [
+        "INSERT INTO sbtest1 VALUES (), (9, 1, 'c', 'p')",
+        "INSERT INTO sbtest1 VALUES (9, 1, 'c', 'p'), ()",
+        "INSERT INTO sbtest1 (k) VALUES ()",
+    ] {
+        assert_eq!(code(run(&e, &f, sql, &[]).await), 1136, "{sql}");
+    }
+}

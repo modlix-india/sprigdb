@@ -200,22 +200,14 @@ sprigctl tenant import /backups/acme --into acme --verify-only --gateway gw.fra1
 
 See [Backups and moves](../operate/backups-and-moves.md).
 
-Placement, moves and failover:
+Placement:
 
 ```sh
-sprigctl tenant pin acme --reason "contract requires fra1"   # the balancer and DC moves leave it alone
+sprigctl tenant pin acme --reason "contract requires fra1"   # the balancer leaves it alone
 sprigctl tenant unpin acme
-sprigctl tenant traffic acme                                 # traffic by client DC, and the move it suggests
-sprigctl --dry-run tenant move acme --to ams1
-sprigctl tenant move acme --to ams1 [--cluster ams1-c1] [--max-pause-ms 3000] --wait
-sprigctl tenant move acme --status
-sprigctl tenant standby acme --dc ams1 --cluster ams1-c1     # record a replica-cluster standby
-sprigctl tenant failover acme --to ams1 [--accept-data-loss] [--old-home-fenced]
-sprigctl tenant failover --all-from fra1 --to ams1
-sprigctl tenant failover acme --errant                        # failovers and diverged transactions
 ```
 
-Run `tenant move` against a controller of the tenant's home DC, and `tenant failover` against one of the new home. See [Data centres](../operate/data-centres.md) and [Failover](../operate/failover.md).
+(`tenant move`, `tenant traffic`, `tenant failover` and `tenant standby` went with the DC moves and the tenant DC failover.) See [Data centres](../operate/data-centres.md) and [Failover](../operate/failover.md).
 
 Residency:
 
@@ -287,8 +279,6 @@ sprigctl --endpoint https://node1.example.com:8443 shard list 42
 ```
 
 `split`, `merge` and `list` take the tenant's numeric id and run against the gateway that leads the tenant's unit; see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table).
-
-`sprigctl shard move <tenant> --to <cluster>` and the `job` commands (`list`, `show`, `cutover`, `cancel`) move tenants between MariaDB clusters of the earlier layout; see [Backups and moves](../operate/backups-and-moves.md).
 
 ### node, unit and ca
 

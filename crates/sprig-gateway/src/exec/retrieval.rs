@@ -71,19 +71,16 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use mysql_async::prelude::Queryable as _;
 use serde_json::json;
 use sprig_ai::embedding::{self, failed};
-use sprig_ai::retrieval::store::{NewIndex, RetrievalIndex, Store};
+use sprig_ai::retrieval::store::{NewIndex, RetrievalIndex};
 use sprig_ai::retrieval::{self as rx, FilterColumn, KeyColumn, metrics};
 use sprig_auth::authz::{Action, Target};
-use sprig_catalog::CatalogLocator as _;
 use sprig_catalog::TenantCatalog;
 use sprig_catalog::ddl::{database_key, object_key};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::store::{Namespace, ObjectKind, ObjectState};
-use sprig_common::ids::{DbId, GroupId, ObjectId, TenantId};
-use sprig_common::names::{SchemaName, quote};
+use sprig_common::ids::{DbId, ObjectId, TenantId};
+use sprig_common::names::quote;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::packets::OkPacket;
@@ -148,6 +145,15 @@ fn no_index(db: &str, name: &str) -> SprigError {
         1146,
         *b"42S02",
         format!("Retrieval index '{db}.{name}' doesn't exist"),
+    )
+}
+
+/// 39960: retrieval indexes are engine records, on engine databases (no
+/// tenant has a MariaDB cluster, SE445).
+fn not_engine(db: &str) -> SprigError {
+    SprigError::new(
+        SprigCode::NotOnEngine,
+        format!("retrieval indexes need database {db} on the storage engine"),
     )
 }
 
@@ -536,15 +542,6 @@ impl PassSession {
         Ok((ts.refresh().await?, lctn))
     }
 
-    async fn rx_store(&self) -> Result<(mysql_async::Conn, Store)> {
-        let (svc, tenant, _) = self.rx_services()?;
-        let ep = svc.locator.writer(tenant).await?;
-        let conn = ep.pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable").with_source(e)
-        })?;
-        Ok((conn, Store::new(ep.store.schema())))
-    }
-
     /// Whether the session's user holds `a` on table `object` of `db`.
     fn rx_allowed(
         &self,
@@ -827,23 +824,8 @@ impl PassSession {
             return Box::pin(self.rx_create_engine(cx, wire, &db, &c.table, new, c.if_not_exists))
                 .await;
         }
-        let (mut conn, store) = self.rx_store().await?;
-        let id = store.insert(&mut conn, &new).await?;
-        let Some(id) = id else {
-            if c.if_not_exists {
-                return Ok(());
-            }
-            return Err(SprigError::standard(
-                1061,
-                *b"42000",
-                format!(
-                    "Duplicate key name '{}': {db} has a retrieval index of that name",
-                    c.name
-                ),
-            ));
-        };
-        tracing::info!(%tenant, %db, table = %c.table, index = id, name = %c.name, "retrieval index created");
-        Ok(())
+        let _ = tenant;
+        Err(not_engine(&db))
     }
 
     /// The index `[db.]name` names, with its database's name and id.
@@ -865,9 +847,8 @@ impl PassSession {
                 .filter(|ix| !sprig_ai::retrieval::rec::dropping(ix));
             return Ok((ix, db, cat, lctn));
         }
-        let (mut conn, store) = self.rx_store().await?;
-        let ix = store.by_name(&mut conn, db_id, name).await?;
-        Ok((ix, db, cat, lctn))
+        // Retrieval indexes are engine records: another database has none.
+        Ok((None, db, cat, lctn))
     }
 
     fn rx_table_name(cat: &TenantCatalog, ix: &RetrievalIndex) -> String {
@@ -895,14 +876,7 @@ impl PassSession {
         if !self.rx_allowed(&cat, lctn, &db, DbId(ix.db_id), ix.object_id, Action::Index) {
             return Err(self.rx_denied("INDEX", &db, &table));
         }
-        if engine::engine_db(&cat, DbId(ix.db_id)) {
-            return Box::pin(self.rx_drop_engine(cx, wire, &db, &ix)).await;
-        }
-        let (mut conn, store) = self.rx_store().await?;
-        store.delete(&mut conn, ix.id).await?;
-        let (_, tenant, _) = self.rx_services()?;
-        tracing::info!(%tenant, %db, index = ix.id, %name, "retrieval index dropped");
-        Ok(())
+        Box::pin(self.rx_drop_engine(cx, wire, &db, &ix)).await
     }
 
     fn rx_shape<'a>(
@@ -971,7 +945,8 @@ impl PassSession {
             ));
         };
         let db_id = d.db_id;
-        let all = if engine::engine_db(&cat, db_id) {
+        // Retrieval indexes are engine records: another database has none.
+        let all: Vec<RetrievalIndex> = if engine::engine_db(&cat, db_id) {
             let mut tx = self.rx_records().await?;
             sprig_ai::retrieval::rec::of_db(tx.as_mut(), db_id.0)
                 .await?
@@ -979,8 +954,7 @@ impl PassSession {
                 .filter(|ix| !sprig_ai::retrieval::rec::dropping(ix))
                 .collect()
         } else {
-            let (mut conn, store) = self.rx_store().await?;
-            store.of_db(&mut conn, db_id.0).await?
+            Vec::new()
         };
         let (lex, _) = self.lex_opts();
         let nbe = lex.no_backslash_escapes;
@@ -1000,11 +974,7 @@ impl PassSession {
                 l(&ix.model.alias),
                 l(ix.state.as_str()),
                 ix.rows_indexed,
-                if engine::engine_db(&cat, db_id) {
-                    1
-                } else {
-                    ix.shards().len()
-                },
+                1,
                 ix.last_error.as_deref().map_or_else(|| "CAST(NULL AS CHAR)".to_owned(), l)
             ));
         }
@@ -1138,7 +1108,7 @@ impl PassSession {
             .filter(|o| o.state == ObjectState::Active && o.db_id.0 == ix.db_id)
             .map(|o| o.name.clone())
             .ok_or_else(|| no_index(&db, &call.index))?;
-        let (svc, tenant, _) = self.rx_services()?;
+        let (svc, _, _) = self.rx_services()?;
         let (lex, _) = self.lex_opts();
         let nbe = lex.no_backslash_escapes;
         // The filter, for the chunk tables and for the table.
@@ -1239,262 +1209,9 @@ impl PassSession {
             };
             return Box::pin(self.rx_search_engine(cx, wire, call, ix, db, table, s)).await;
         }
-        // The index's shards and their clusters: a data group's are those
-        // its map holds now (a split's, merge's or move's new shards from
-        // their cutover, with the chunk tables the move carried); a
-        // database's default group's as the index records them.
-        let maps = crate::graphs::map_cache(&svc, tenant).ok();
-        let mut shards = Vec::new();
-        let mut groups: HashSet<u32> = HashSet::new();
-        for schema in ix.shards() {
-            let Ok(SchemaName::Shard {
-                tenant: t,
-                db,
-                group,
-                ..
-            }) = schema.parse::<SchemaName>()
-            else {
-                continue;
-            };
-            match maps
-                .as_ref()
-                .and_then(|m| m.get(tenant, GroupId(group.0)).ok())
-            {
-                Some(m) => {
-                    if groups.insert(group.0) {
-                        for r in &m.ranges {
-                            shards.push((
-                                SchemaName::shard(t, db, group, r.shard).to_string(),
-                                r.cluster.clone(),
-                            ));
-                        }
-                    }
-                }
-                None => shards.push((schema, svc.locator.cluster(tenant).await?)),
-            }
-        }
-        let keys = ix.key_columns.clone();
-        let nk = keys.len();
-        let kcols: Vec<String> = keys
-            .iter()
-            .map(|k| quote(&rx::key_column(&k.name)))
-            .collect();
-        let q_lit = string_literal(&call.query, false);
-        let v_lit = q_vec.as_ref().map(|v| {
-            let parts: Vec<String> = v.iter().map(ToString::to_string).collect();
-            format!("'[{}]'", parts.join(","))
-        });
-        let candidates_setting = svc.settings.get(
-            &rx::CANDIDATES,
-            &cat.setting_ctx(&svc.dc),
-            Some(&cat.settings),
-        );
-        let mut per_list = usize::try_from(candidates_setting).unwrap_or(40).max(1);
-        // A caller bound by row-level security on the table (see the
-        // module docs): its lists' depth.
-        let bound =
-            crate::pipeline::SessionExec::row_policy_binds(self, ix.object_id) != Some(false);
-        let depth = per_list * shards.len().max(1);
-        let m_lit = string_literal(&match_words(&call.query), false);
-        // Its keyword matches, fetched once, and the shards with too many.
-        let mut bound_kw: Option<(Vec<(f64, Candidate)>, usize)> = None;
-        let limit = usize::try_from(call.limit).unwrap_or(10);
-        let query_ids = sprig_docs::chunk::query_terms(&call.query);
-        let and_filter = shard_filter
-            .as_deref()
-            .map_or_else(String::new, |f| format!(" AND ({f})"));
-        let where_filter = shard_filter
-            .as_deref()
-            .map_or_else(String::new, |f| format!(" WHERE ({f})"));
-        loop {
-            // The two lists, per shard, merged.
-            let mut kw: Vec<(f64, Candidate)> = Vec::new();
-            let mut vecs: Vec<(f64, Candidate)> = Vec::new();
-            let mut full = false;
-            // Bound: the nearest last distance of a full vector list, and
-            // the shards with more keyword matches than it ranks.
-            let mut vec_edge: Option<f64> = None;
-            let mut over = 0usize;
-            let fetch_kw = !bound || bound_kw.is_none();
-            for (schema, cluster) in &shards {
-                let pool = svc.locator.ctl_pool(cluster).await?;
-                let mut c = pool.get_conn_bounded().await.map_err(|e| {
-                    SprigError::new(SprigCode::BackendUnavailable, format!("retrieval: {e}"))
-                })?;
-                let t = format!("{}.{}", quote(schema), quote(&rx::table_name(ix.id)));
-                let head = format!("{}, chunk_no, title, text", kcols.join(", "));
-                let mut queries = Vec::new();
-                if fetch_kw && bound {
-                    queries.push((
-                        true,
-                        format!(
-                            "SELECT {head}, 0 AS s FROM {t} WHERE MATCH(text, title) AGAINST \
-                             ({m_lit} IN BOOLEAN MODE){and_filter} ORDER BY {}, chunk_no LIMIT {}",
-                            kcols.join(", "),
-                            MAX_CANDIDATES + 1
-                        ),
-                    ));
-                } else if fetch_kw {
-                    queries.push((
-                        true,
-                        format!(
-                            "SELECT {head}, MATCH(text, title) AGAINST ({q_lit} IN NATURAL LANGUAGE MODE) AS s \
-                             FROM {t} WHERE MATCH(text, title) AGAINST ({q_lit} IN NATURAL LANGUAGE MODE){and_filter} \
-                             ORDER BY s DESC LIMIT {per_list}"
-                        ),
-                    ));
-                }
-                if let Some(v) = &v_lit {
-                    queries.push((
-                        false,
-                        format!(
-                            "SELECT {head}, VEC_DISTANCE_COSINE(embedding, VEC_FromText({v})) AS d \
-                             FROM {t}{where_filter} ORDER BY d LIMIT {per_list}"
-                        ),
-                    ));
-                }
-                for (keyword, q) in queries {
-                    let rows: Vec<mysql_async::Row> = match c.query(q).await {
-                        Ok(r) => r,
-                        // A shard whose chunk table isn't made yet.
-                        Err(mysql_async::Error::Server(s)) if s.code == 1146 => break,
-                        Err(e) => {
-                            return Err(SprigError::new(
-                                SprigCode::BackendUnavailable,
-                                format!("retrieval search on {schema}: {e}"),
-                            ));
-                        }
-                    };
-                    if keyword && bound {
-                        if rows.len() > MAX_CANDIDATES {
-                            over += 1;
-                            continue;
-                        }
-                    } else if rows.len() >= per_list {
-                        full = true;
-                    }
-                    let last = rows.len();
-                    for (n, r) in rows.into_iter().enumerate() {
-                        let b = |i: usize| match r.as_ref(i) {
-                            Some(mysql_async::Value::Bytes(b)) => Some(b.clone()),
-                            _ => None,
-                        };
-                        let text_of =
-                            |i: usize| b(i).map(|x| String::from_utf8_lossy(&x).into_owned());
-                        let cand = Candidate {
-                            key: (0..nk).map(|i| keys[i].text(b(i).as_deref())).collect(),
-                            chunk_no: text_of(nk).and_then(|s| s.parse().ok()).unwrap_or(0),
-                            title: text_of(nk + 1),
-                            text: text_of(nk + 2).unwrap_or_default(),
-                        };
-                        let score: f64 =
-                            text_of(nk + 3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                        if keyword {
-                            kw.push((score, cand));
-                        } else {
-                            if bound && n + 1 == last && last >= per_list {
-                                vec_edge = Some(vec_edge.map_or(score, |e: f64| e.min(score)));
-                            }
-                            vecs.push((score, cand));
-                        }
-                    }
-                }
-            }
-            if bound {
-                match &bound_kw {
-                    Some((k, o)) => {
-                        kw.clone_from(k);
-                        over = *o;
-                    }
-                    None => bound_kw = Some((kw.clone(), over)),
-                }
-                if over > 0 {
-                    kw.clear();
-                }
-            }
-            kw.sort_by(|a, b| b.0.total_cmp(&a.0));
-            vecs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // The rows the caller may see, through the session.
-            let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-            let mut seen: HashSet<Vec<Option<String>>> = HashSet::new();
-            for (_, c) in kw.iter().chain(&vecs) {
-                if seen.insert(c.key.clone()) {
-                    rows.push(c.key.clone());
-                }
-            }
-            let visible = self
-                .rx_visible(
-                    cx,
-                    wire,
-                    &ix,
-                    &db,
-                    &table,
-                    &rows,
-                    table_filter.as_deref(),
-                    nbe,
-                )
-                .await?;
-            if bound {
-                let kw = rank_visible(
-                    &call.query,
-                    kw.into_iter()
-                        .map(|(_, c)| c)
-                        .filter(|c| visible.contains(&c.key))
-                        .collect(),
-                    depth,
-                );
-                let mut vecs: Vec<Candidate> = vecs
-                    .into_iter()
-                    .filter(|(d, _)| vec_edge.is_none_or(|e| *d <= e))
-                    .map(|(_, c)| c)
-                    .filter(|c| visible.contains(&c.key))
-                    .collect();
-                if vecs.len() < depth && vec_edge.is_some() && per_list < MAX_CANDIDATES {
-                    per_list = (per_list * 4).min(MAX_CANDIDATES);
-                    continue;
-                }
-                vecs.truncate(depth);
-                return Ok((
-                    Found {
-                        index: ix,
-                        db,
-                        table,
-                        hits: fuse(&kw, &vecs, &query_ids, limit),
-                        shards: shards.len(),
-                        keyword_skipped: over,
-                        vector_skipped: None,
-                    },
-                    if q_vec.is_some() { "hybrid" } else { "keyword" },
-                ));
-            }
-            let kw: Vec<Candidate> = kw
-                .into_iter()
-                .map(|(_, c)| c)
-                .filter(|c| visible.contains(&c.key))
-                .collect();
-            let vecs: Vec<Candidate> = vecs
-                .into_iter()
-                .map(|(_, c)| c)
-                .filter(|c| visible.contains(&c.key))
-                .collect();
-            let hits = fuse(&kw, &vecs, &query_ids, limit);
-            let hidden = rows.len() > visible.len();
-            if hits.len() >= limit || !full || !hidden || per_list >= MAX_CANDIDATES {
-                return Ok((
-                    Found {
-                        index: ix,
-                        db,
-                        table,
-                        hits,
-                        shards: shards.len(),
-                        keyword_skipped: 0,
-                        vector_skipped: None,
-                    },
-                    if q_vec.is_some() { "hybrid" } else { "keyword" },
-                ));
-            }
-            per_list = (per_list * 4).min(MAX_CANDIDATES);
-        }
+        // An index whose database isn't the engine's: none can exist (no
+        // tenant has a MariaDB cluster, SE445).
+        Err(not_engine(&db))
     }
 }
 

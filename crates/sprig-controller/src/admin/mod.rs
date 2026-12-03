@@ -22,7 +22,7 @@
 //! | `Users.ListIssuers`, `PutIssuer` | `GET`, `POST /admin/v1/tenants/{name}/issuers` (`crate::users::issuers`) |
 //! | `Users.SetTokenLogin` | `POST /admin/v1/tenants/{name}/users:setTokenLogin` |
 //! | `Tenants.ExportAccounts`, `ImportAccounts` | `GET`, `POST /admin/v1/tenants/{name}/accounts` |
-//! | `Tenants.MoveTenant`, `PinTenant`, `UnpinTenant`, traffic | `/admin/v1/tenants/{name}:move\|:pin\|:unpin`, `.../move`, `.../traffic`, `/admin/v1/traffic/reports` ([`dcmove`]) |
+//! | `Tenants.SetResidency`, `GetResidency`, traffic reports | `/admin/v1/tenants/{name}:residency`, `.../residency`, `/admin/v1/traffic/reports` ([`residency_admin`]) |
 //! | `Jobs.ListJobs`, `GetJob`, `CancelJob` | `/admin/v1/jobs[/{job_id}[:cancel]]` ([`jobs`]) |
 //! | `Settings.*` | `/admin/v1/settings[/{key}]`, `/admin/v1/tenants/{name}/settings` ([`crate::settings_admin`]) |
 //!
@@ -42,16 +42,17 @@
 //! `[controller] admin_addr` (default `127.0.0.1:7480`), authenticated by
 //! an optional bearer token (`[controller] admin_token_file`).
 
-pub mod dcmove;
-pub mod failover;
 pub mod http;
 pub mod jobs;
 pub mod node_admin;
 pub mod placement_admin;
+pub mod residency_admin;
 // The internal CA (`sprigctl ca`).
 pub mod ca_admin;
 // Graph views (`sprigctl graph`).
 pub mod graph_admin;
+// DC drains and the latency matrix.
+pub mod dc_admin;
 pub mod logic_admin;
 // sprigctl search.
 mod search_admin;
@@ -93,8 +94,6 @@ pub struct AdminService {
     users: Option<Arc<dyn UserAdmin>>,
     settings: Option<Arc<dyn SettingsAdmin>>,
     decisions: Option<Arc<crate::decisions::Decisions>>,
-    moves: Option<Arc<crate::migrate::DcMoves>>,
-    failover: Option<Arc<crate::failover::role::FailoverRole>>,
     graphs: Option<Arc<crate::graph_views::GraphViews>>,
     /// Tenants' logic catalogs (`sprigctl logic`).
     logic: Option<Arc<dyn sprig_catalog::RecordStore>>,
@@ -132,8 +131,6 @@ impl AdminService {
             users: None,
             settings: None,
             decisions: None,
-            moves: None,
-            failover: None,
             residency: None,
             graphs: None,
             logic: None,

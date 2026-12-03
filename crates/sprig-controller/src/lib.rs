@@ -74,8 +74,6 @@ pub mod catalog_reconciler;
 pub mod catalogs;
 pub mod contracts;
 pub mod dc;
-// Automatic moves between DCs.
-pub mod dc_migrate;
 // The decision logs and the DC's load record.
 pub mod decisions;
 pub mod dispatch;
@@ -88,7 +86,6 @@ pub mod least_busy;
 pub mod live;
 pub mod logic_loop;
 // One sequencer job per stream.
-pub mod migrate;
 // Named platform and DC operators.
 pub mod operators;
 pub mod registration;
@@ -99,13 +96,10 @@ pub mod settings_admin;
 // `sprigctl graph list|show`.
 pub mod graph_views;
 pub mod node_health;
-// Job standbys kept current by the mover.
-pub mod standby;
 // Sink tasks.
 pub mod sinks_loop;
 pub mod tenant_scopes;
 pub mod tenants;
-pub mod traffic;
 pub mod tree;
 pub mod tree_settings;
 pub mod unit_balance;
@@ -393,12 +387,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             .with_locator(Arc::new(locator))
             .with_records(Arc::clone(&auth_records)),
         );
-        a.register(
-            sprig_approvals::Kind::DcMove,
-            Arc::new(approvals::DcMoveProgress::new(Directory::new(Arc::clone(
-                &stores.global,
-            )))),
-        );
         // The administration agent's advice: approving it acknowledges it.
         a.register(
             sprig_approvals::Kind::AiIncidentAdvice,
@@ -429,17 +417,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     // Cleanup drops a deleted tenant's databases itself.
     tenants.set_database_dropper(Arc::clone(&reconciler) as Arc<dyn tenants::DeletedDatabases>);
     let tree_loop = TreeSettings::new(tree, dc.clone(), Some(settings.live.clone()))?;
-    // Moves between DCs and traffic windows.
-    let moves = Arc::new(
-        migrate::DcMoves::new(
-            dc.clone(),
-            Arc::clone(&stores.dc),
-            Arc::clone(&stores.global),
-            Arc::clone(&clock),
-            Some(settings.live.clone()),
-        )
-        .with_tenant_scopes(Arc::clone(&tenant_scopes)),
-    );
     // The administration agent: this process's error counts, and the
     // DC leader's intake of every process's.
     let _intake = {
@@ -512,12 +489,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             Arc::clone(&clock),
             Arc::clone(&decisions),
         )))
-        .with_loop(Loop::new(migrate::MigrationLoop::new(Arc::clone(&moves))))
-        // Tenants follow their traffic.
-        .with_loop(Loop::new(
-            dc_migrate::MigrationDecider::new(Arc::clone(&moves))
-                .with_approvals(Arc::clone(&approvals)),
-        ))
         // Trigger jobs on streams and queues.
         .with_loop(Loop::new(logic_loop::LogicLoop))
         // Engine nodes gone past replication.dead_node_minutes.
@@ -569,26 +540,8 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         // The same for DC failover items in the global tier.
         .with_loop(Loop::new(approvals::GlobalApprovalsLoop::new(Arc::clone(&approvals))))
         .global_candidate(cfg.controller.global_candidate);
-    // Job standbys, in single-etcd mode (the loop
-    // writes the standby DC's tier through the one etcd).
-    let rt = if single_etcd(&cfg.meta) {
-        rt.with_loop(Loop::new(
-            standby::StandbyLoop::new(
-                dc.clone(),
-                Arc::clone(&stores.dc),
-                Arc::clone(&stores.global),
-                Arc::clone(&clock),
-                Some(settings.live.clone()),
-            )
-            .with_tenant_scopes(Arc::clone(&tenant_scopes))
-            .with_move_intents(Arc::clone(&moves.decisions))
-            .with_approvals(Arc::clone(&approvals)),
-        ))
-    } else {
-        rt
-    };
-    // The DC lease, permits, observations, the return of
-    // a lost DC and the global failover decision (failover::role).
+    // The DC lease, permits and the DC's published controllers
+    // (failover::role).
     let failover = failover::role::FailoverRole::new(
         dc.clone(),
         cfg.node.id(),
@@ -605,7 +558,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         Arc::clone(&stores.global),
         failover.dc_tiers(),
         Arc::clone(&clock),
-        Some(Arc::clone(&moves)),
     ));
     let rt = rt.with_loop(Loop::new(residency::ResidencyLoop(Arc::clone(&residency))));
     // The latency matrix and the DC
@@ -702,12 +654,10 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
             .with_users(users)
             .with_settings(Arc::clone(&settings_admin) as Arc<dyn settings_admin::SettingsAdmin>)
             .with_decisions(decisions)
-            .with_moves(moves)
             .with_graphs(Arc::new(graph_views::GraphViews::new(Arc::clone(
                 &auth_records,
             ))))
             .with_logic(Arc::clone(&auth_records))
-            .with_failover(Arc::clone(&failover))
             .with_residency(residency)
             .with_search_catalog(versioner.clone())
             .with_contracts(contracts),

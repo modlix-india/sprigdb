@@ -360,15 +360,6 @@ sprigctl cluster retire fra1-c2
 
 After `retire` you can shut the servers down. Nothing in SprigDB refers to them any more.
 
-## Recover a node
-
-Two commands deal with a former writer that diverged after a failover. See [Failover](failover.md#a-former-writer-that-diverged).
-
-```sh
-sprigctl cluster extract fra1-c1 n1          # save its diverged transactions, sealed
-sprigctl cluster rebuild fra1-c1 n1          # rebuild it from a replica's backup
-```
-
 ## Not supported yet
 
 - Automatic tuning of MariaDB server variables (caches and memory budgets). There are no settings for it yet; size the server variables yourself, as in [Sizing](sizing.md#mariadb).

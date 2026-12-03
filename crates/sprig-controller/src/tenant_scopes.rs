@@ -5,7 +5,7 @@
 //! scopes (global, dc, cluster), so a value stored in a tenant's catalog
 //! (`ALTER TENANT ... SET`, `sprigctl settings set --scope tenant:<t>`) was
 //! never seen by their loops and jobs: a tenant's own
-//! `failover.standby_dcs`, `migration.write_pause_target_ms` or
+//! `failover.mode` or
 //! `mover.cutover_max_hold_ms` didn't apply.
 //!
 //! [`TenantScopes`] keeps, per tenant a loop or job asks about, the
@@ -294,8 +294,7 @@ mod tests {
     use sprig_common::ids::DcId;
 
     use super::*;
-    use crate::failover::settings::STANDBY_DCS;
-    use crate::migrate::WRITE_PAUSE_TARGET_MS;
+    use crate::failover::settings::MODE;
 
     fn row(scope: SettingScope, key: &str, value: serde_json::Value) -> SettingRow {
         SettingRow {
@@ -318,47 +317,44 @@ mod tests {
         etcd.set_value(
             sprig_settings::Level::Dc,
             &pctx,
-            STANDBY_DCS.key,
-            &sprig_settings::Value::Int(1),
+            MODE.key,
+            &sprig_settings::Value::Str("approve".into()),
         )
         .unwrap();
         let t = TenantId(7);
         // No rows: the dc value.
-        assert_eq!(get(&etcd, None, &STANDBY_DCS, &pctx), 1);
-        let rows = build_rows(
+        assert_eq!(get(&etcd, None, &MODE, &pctx), "approve");
+        let ancestry = row(
+            SettingScope::Tenant,
+            "sprig.ancestry",
+            json!([{"id": 2, "name": "p"}]),
+        );
+        let version = row(SettingScope::Tenant, "sprig.catalog_version", json!(3));
+        let own = build_rows(
             reg,
             t,
             3,
             vec![
-                row(SettingScope::Tenant, STANDBY_DCS.key, json!(0)),
-                row(
-                    SettingScope::Ancestor(TenantId(2)),
-                    WRITE_PAUSE_TARGET_MS.key,
-                    json!(800),
-                ),
-                row(
-                    SettingScope::Tenant,
-                    "sprig.ancestry",
-                    json!([{"id": 2, "name": "p"}]),
-                ),
-                row(SettingScope::Tenant, "sprig.catalog_version", json!(3)),
+                row(SettingScope::Tenant, MODE.key, json!("manual")),
+                ancestry.clone(),
+                version.clone(),
             ],
         );
-        assert_eq!(rows.ancestry(), &[TenantId(2)]);
+        assert_eq!(own.ancestry(), &[TenantId(2)]);
         // The tenant's own value wins over the dc's.
-        assert_eq!(get(&etcd, Some(&rows), &STANDBY_DCS, &pctx), 0);
+        assert_eq!(get(&etcd, Some(&own), &MODE, &pctx), "manual");
         // An ancestor's value applies where the tenant has none.
-        assert_eq!(get(&etcd, Some(&rows), &WRITE_PAUSE_TARGET_MS, &pctx), 800);
-        // A key nobody sets: the default.
-        assert_eq!(
-            get(
-                &etcd,
-                Some(&rows),
-                &crate::failover::settings::RPO_SECONDS,
-                &pctx
-            ),
-            5
+        let inherited = build_rows(
+            reg,
+            t,
+            3,
+            vec![
+                row(SettingScope::Ancestor(TenantId(2)), MODE.key, json!("auto")),
+                ancestry,
+                version,
+            ],
         );
+        assert_eq!(get(&etcd, Some(&inherited), &MODE, &pctx), "auto");
     }
 
     #[test]

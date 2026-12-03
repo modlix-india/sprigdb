@@ -240,11 +240,6 @@ pub const MARKED: &[(&str, Mark, &str)] = &[
         "schema changes wait for shard jobs only on table groups, which went with the MariaDB shards; the engine mover's locks aren't waited for yet",
     ),
     (
-        "failover.quarantine_days",
-        Mark::Unbuilt,
-        "diverged-transaction extracts are kept until an operator removes them",
-    ),
-    (
         "inherit.instance_precreate",
         Mark::Unbuilt,
         "instances are created on first use; the background precreate job isn't built",

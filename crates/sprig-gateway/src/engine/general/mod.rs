@@ -652,6 +652,8 @@ pub(crate) fn sql_error(e: SqlError) -> SprigError {
                 .and_then(|m| m.strip_suffix('\''))
                 .unwrap_or(&e.message),
         ),
+        // A MySQL-only function on the MariaDB port: MariaDB's own 1305.
+        1305 if e.is_mysql_only_function() => SprigError::standard(1305, *b"42000", e.message),
         1305 => not_on_engine(&format!("a function it doesn't have ({})", e.message)),
         _ => {
             let mut state = *b"HY000";

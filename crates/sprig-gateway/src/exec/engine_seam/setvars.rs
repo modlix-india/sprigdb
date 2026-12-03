@@ -1274,7 +1274,7 @@ impl PassSession {
         // the backend's and noted the client's view: keep that view, which
         // the backend text can't give back (`ONLY_FULL_GROUP_BY`).
         let pending = if on_mysql {
-            self.bs(cx).vars_mut().pending_sql_mode.take()
+            self.sv_init(cx).pending_sql_mode.take()
         } else {
             None
         };
@@ -1345,20 +1345,18 @@ impl PassSession {
         }
         let mut changes = Vec::new();
         {
-            let bs = self.bs(cx);
+            let bs = self.sv_init(cx);
             if let Some((client, backend)) = &new_sql_mode {
-                bs.vars_mut()
-                    .vars
-                    .insert("sql_mode".to_owned(), backend.clone());
+                bs.vars.insert("sql_mode".to_owned(), backend.clone());
                 if on_mysql {
-                    bs.vars_mut().client_sql_mode.clone_from(client);
+                    bs.client_sql_mode.clone_from(client);
                 }
             }
             for a in &assigns {
                 match a {
                     Assign::Var { names, value } => {
                         for n in names {
-                            bs.vars_mut().vars.insert((*n).to_owned(), value.clone());
+                            bs.vars.insert((*n).to_owned(), value.clone());
                         }
                         changes.push(SessionChange::SystemVariable {
                             name: Bytes::from_static(names[0].as_bytes()),
@@ -1369,10 +1367,7 @@ impl PassSession {
                         let coll = collation.clone().unwrap_or_else(|| {
                             names_collation(
                                 charset,
-                                bs.vars()
-                                    .vars
-                                    .get("character_set_collations")
-                                    .map(String::as_str),
+                                bs.vars.get("character_set_collations").map(String::as_str),
                             )
                         });
                         for (n, v) in [
@@ -1381,7 +1376,7 @@ impl PassSession {
                             ("character_set_results", (*charset).to_owned()),
                             ("collation_connection", coll),
                         ] {
-                            bs.vars_mut().vars.insert(n.to_owned(), v.clone());
+                            bs.vars.insert(n.to_owned(), v.clone());
                             changes.push(SessionChange::SystemVariable {
                                 name: Bytes::from_static(n.as_bytes()),
                                 value: Bytes::from(v),
@@ -1399,10 +1394,7 @@ impl PassSession {
                                 "collation_connection",
                                 names_collation(
                                     charset,
-                                    bs.vars()
-                                        .vars
-                                        .get("character_set_collations")
-                                        .map(String::as_str),
+                                    bs.vars.get("character_set_collations").map(String::as_str),
                                 ),
                             )),
                             "collation_connection" => {
@@ -1417,7 +1409,7 @@ impl PassSession {
                             _ => {}
                         }
                         for (n, v) in set {
-                            bs.vars_mut().vars.insert(n.to_owned(), v.clone());
+                            bs.vars.insert(n.to_owned(), v.clone());
                             changes.push(SessionChange::SystemVariable {
                                 name: Bytes::from_static(n.as_bytes()),
                                 value: Bytes::from(v),
@@ -1430,10 +1422,7 @@ impl PassSession {
                         // `@@character_set_database` answers) and collation.
                         let coll = names_collation(
                             "utf8mb4",
-                            bs.vars()
-                                .vars
-                                .get("character_set_collations")
-                                .map(String::as_str),
+                            bs.vars.get("character_set_collations").map(String::as_str),
                         );
                         for (n, v) in [
                             ("character_set_client", (*charset).to_owned()),
@@ -1441,7 +1430,7 @@ impl PassSession {
                             ("character_set_connection", "utf8mb4".to_owned()),
                             ("collation_connection", coll),
                         ] {
-                            bs.vars_mut().vars.insert(n.to_owned(), v.clone());
+                            bs.vars.insert(n.to_owned(), v.clone());
                             changes.push(SessionChange::SystemVariable {
                                 name: Bytes::from_static(n.as_bytes()),
                                 value: Bytes::from(v),
@@ -1466,18 +1455,17 @@ impl PassSession {
                         } else {
                             value.clone()
                         };
-                        bs.vars_mut().gateway_vars.insert((*name).to_owned(), value);
+                        bs.gateway_vars.insert((*name).to_owned(), value);
                     }
                     Assign::GatewayDefault(name) => {
-                        bs.vars_mut().gateway_vars.remove(*name);
+                        bs.gateway_vars.remove(*name);
                     }
                     Assign::PersonaVar { name, value, .. } => {
-                        bs.vars_mut().vars.insert((*name).to_owned(), value.clone());
+                        bs.vars.insert((*name).to_owned(), value.clone());
                     }
                     Assign::Engine(_) => {
                         let v = engine.unwrap_or("InnoDB");
-                        bs.vars_mut()
-                            .vars
+                        bs.vars
                             .insert("default_storage_engine".to_owned(), v.to_owned());
                         changes.push(SessionChange::SystemVariable {
                             name: Bytes::from_static(b"default_storage_engine"),
@@ -1507,7 +1495,7 @@ impl PassSession {
                 Assign::Names { .. } | Assign::Charset { .. } | Assign::CharacterSet(_)
             )
         }) {
-            self.bs(cx).vars_mut().login_charset = None;
+            self.sv_init(cx).login_charset = None;
         }
         for a in &assigns {
             if let Assign::LockWait(n) = a {
@@ -1520,9 +1508,9 @@ impl PassSession {
         }
         // User variables of the list (SE1173), now the rest is kept.
         if !users.is_empty() {
-            let bs = self.bs(cx);
+            let bs = self.sv_init(cx);
             for (n, v) in users {
-                bs.vars_mut().user_vars.insert(n, v);
+                bs.user_vars.insert(n, v);
             }
         }
         // The engine path reads the variables again.

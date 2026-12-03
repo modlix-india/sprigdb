@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-518 metrics in 58 groups.
+495 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -176,7 +176,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_binlog_events_total` | counter | `type` | sprig-binlog | Binlog events decoded by SprigDB's binlog readers (moves, change feed); `type` is the event type. Unit: count. |
-| `sprig_binlog_reconnects_total` | counter | - | sprig-mover | Times a move's binlog stream or apply failed and the mover reopened it from the last position. Unit: count. |
 
 ## `sprig_bolt_*`
 
@@ -212,30 +211,21 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_controller_catalog_acquire_timeouts_total` | counter | - | sprig-controller | Times a controller waited too long for a connection to a tenant catalog and gave up with `ER_SPRIG_CATALOG_UNAVAILABLE`. Unit: count. |
-| `sprig_controller_dc_failovers_total` | counter | `result` | sprig-controller | Data-centre failovers run by the global leader; `result` is `started` or `done`. Unit: count. |
 | `sprig_controller_dc_lease_remaining_seconds` | gauge | - | sprig-controller | Time left on this data centre's lease in the global tier; 0 means the lease is lost and the data centre fences itself. Unit: seconds. |
 | `sprig_controller_dc_rtt_seconds` | gauge | `to_dc` | sprig-controller | Measured round-trip time from this data centre to another; `to_dc` is the other data centre. Unit: seconds. |
 | `sprig_controller_dc_spare_ratio` | gauge | `dc`, `resource` | sprig-controller | Spare capacity of a data centre for new tenants; `dc` is the data centre, `resource` is `storage`, `cpu` or `connections`. Unit: ratio. |
-| `sprig_controller_diverged_transactions_total` | counter | `level` | sprig-controller | Transactions found on a former writer that the new writer never received, reported after a failover; `level` is `cluster` or `dc`. Unit: count. |
 | `sprig_controller_jobs` | gauge | `kind`, `state` | sprig-controller | Background jobs known to the controller; `kind` is the job kind, `state` its state. Unit: count. |
 | `sprig_controller_leader_changes_total` | counter | `tier` | sprig-controller | Times this controller became leader; `tier` is the data-centre or global tier. Unit: count. |
 | `sprig_controller_least_busy_placements_total` | counter | `reason` | sprig-controller | New tenants placed in the least-busy data centre; `reason` is `new`, `tie` or `relief`. Unit: count. |
 | `sprig_controller_loop_blocked` | gauge | `loop` | sprig-controller | Work items a controller loop can't process yet because they wait on something else; `loop` names the loop. Unit: count. |
-| `sprig_controller_migration_blocked` | gauge | `reason` | sprig-controller | Whether automatic moves of tenants between data centres are held back; `reason` is `size` (`migration.auto_size_limit_gb`) or `concurrency`. Unit: 0 or 1. |
-| `sprig_controller_migration_phase_seconds` | histogram | `phase` | sprig-controller | Duration of tenant moves between data centres; `phase` is the phase, `total` for the whole move. Unit: seconds. |
-| `sprig_controller_migration_write_pause_seconds` | histogram | - | sprig-controller | Write pause of each tenant move between data centres (target `migration.write_pause_target_ms`). Unit: seconds. |
-| `sprig_controller_migrations_total` | counter | `cause`, `result` | sprig-controller | Tenant moves between data centres started; `cause` is what triggered it (operator, traffic, residency), `result` is `started` or `auto_started`. Unit: count. |
 | `sprig_controller_nodes_declared_dead_total` | counter | - | sprig-controller | Engine nodes the controller declared dead: their gateway was not ready for replication.dead_node_minutes, so each unit with a copy there gets a new copy on another node. Unit: count. |
 | `sprig_controller_queue_depth` | gauge | `loop` | sprig-controller | Work items queued for a controller loop; `loop` names the loop. Unit: count. |
 | `sprig_controller_reconcile_duration_seconds` | histogram | `loop` | sprig-controller | Time of one reconcile step of a controller loop; `loop` names the loop. Unit: seconds. |
 | `sprig_controller_residency_changes_total` | counter | - | sprig-controller | Residency policies applied to tenants. Unit: count. |
-| `sprig_controller_residency_remote_traffic_total` | counter | - | sprig-controller | Times a tenant's best data centre for its traffic lay outside its residency, so it wasn't moved there. Unit: count. |
 | `sprig_controller_residency_tenants` | gauge | `state` | sprig-controller | Tenants with a residency policy by compliance; `state` is `compliant`, `converging` or `violated`. Unit: count. |
 | `sprig_controller_residency_violations_total` | counter | `point` | sprig-controller | Residency violations the controller acted on; `point` is what was out of place, such as `home` or `standby`. Unit: count. |
-| `sprig_controller_standbys_total` | counter | `result` | sprig-controller | Standby copies of tenants in other data centres; `result` is `created` or `dropped`. Unit: count. |
 | `sprig_controller_tenant_jobs_per_hour_max` | gauge | - | sprig-controller | The highest number of jobs any one tenant started in the last hour (limit `control.tenant_jobs_per_hour`). Unit: count. |
 | `sprig_controller_traffic_reports_total` | counter | - | sprig-controller | Per-tenant traffic reports received from gateways for data-centre placement. Unit: count. |
-| `sprig_controller_traffic_tenants` | gauge | - | sprig-controller | Tenants with traffic data held for data-centre placement. Unit: count. |
 
 ## `sprig_ddl_*`
 
@@ -243,7 +233,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_ddl_abandoned_jobs_resolved_total` | counter | `action`, `by`, `owner` | sprig-catalog | Schema-change jobs finished or undone after the process running them stopped; `by` is who resolved it, `owner` is `this_engine` or `gone`, `action` what was done. Unit: count. |
 | `sprig_ddl_jobs_total` | counter | `kind`, `outcome` | sprig-catalog | Schema-change jobs across shards; `kind` is the job kind, `outcome` how it ended (such as `ok` or `rolled_back`). Unit: count. |
-| `sprig_ddl_mover_waits_total` | counter | `outcome` | sprig-gateway | Schema changes that had to wait for a split, merge or move on their table; `outcome` is `waited` or `timeout` (`ER_SPRIG_SHARD_BUSY`). Unit: count. |
 | `sprig_ddl_shard_skew_total` | counter | - | sprig-catalog | Shards whose definition of a table differed from the first shard's after a schema change. Unit: count. |
 | `sprig_ddl_shard_steps_total` | counter | `method`, `outcome` | sprig-catalog | Per-shard steps of schema changes; `method` is the algorithm used (such as instant or inplace), `outcome` `ok` or `error`. Unit: count. |
 
@@ -378,14 +367,13 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_inherit_adopted_tables_total` | counter | - | sprig-gateway | Tables created in a child tenant because its parent shares them. Unit: count. |
 | `sprig_inherit_adopted_types_total` | counter | - | sprig-gateway | Types written into a child tenant with the type trees it inherits. Unit: count. |
 | `sprig_inherit_blocked_instances` | gauge | - | sprig-gateway | Inherited trigger and sink instances blocked because a member revoked a privilege they need. Unit: count. |
-| `sprig_inherit_broadcast_deliveries_total` | counter | `result` | sprig-gateway | Deliveries of broadcasts into member tenants' instances; `result` is `delivered` or `failed`. Unit: count. |
+| `sprig_inherit_broadcast_deliveries_total` | counter | - | sprig-gateway | Deliveries of broadcasts into member tenants' instances; `result` is `delivered` or `failed`. Unit: count. |
 | `sprig_inherit_broadcast_lag_entries` | gauge | `def` | sprig-gateway | The most broadcast log entries any member of a stream, queue or exchange definition has yet to take, after the definition's last fan-out pass; `def` is the definition. Unit: entries. |
-| `sprig_inherit_broadcast_lag_seconds` | histogram | - | sprig-gateway | Time from a broadcast's commit until its last member was reached. Unit: seconds. |
 | `sprig_inherit_broadcast_member_lag_entries` | gauge | `def`, `member` | sprig-gateway | Broadcast log entries one member has yet to take, after the definition's last fan-out pass; `def` is the definition, `member` the member tenant's id (bounded by `inherit.broadcast_max_members`). Unit: entries. |
 | `sprig_inherit_broadcast_member_oldest_pending_seconds` | gauge | `def`, `member` | sprig-gateway | How long the oldest broadcast one member has yet to take has waited since its commit, after the definition's last fan-out pass; `def` is the definition, `member` the member tenant's id. Unit: seconds. |
 | `sprig_inherit_broadcast_oldest_pending_seconds` | gauge | `def` | sprig-gateway | The longest any member of a definition has waited for a broadcast, after the definition's last fan-out pass; `def` is the definition. Unit: seconds. |
 | `sprig_inherit_broadcast_producer_epochs_total` | counter | - | sprig-gateway | Times a broadcast's stream deliveries to a member started a new idempotent producer epoch because the partition kept no state of the old one (expired, or the instance was made again). Unit: count. |
-| `sprig_inherit_broadcasts_total` | counter | `form` | sprig-gateway | Broadcasts published to the members of an inherited definition; `form` is the broadcast's form. Unit: count. |
+| `sprig_inherit_broadcasts_total` | counter | - | sprig-gateway | Broadcasts published to the members of an inherited definition; `form` is the broadcast's form. Unit: count. |
 | `sprig_inherit_copy_exact_reads_total` | counter | `outcome` | sprig-gateway | Materialised copies of inherited tables on engine databases that a statement considered, by outcome: `current` (the copy had applied every commit the statement could see), `waited` (it caught up within inherit.copy_wait_ms) or `read_through` (it was behind, or in a transaction, so the statement read the levels above instead). Unit: count. |
 | `sprig_inherit_copy_kept_serving_total` | counter | - | sprig-inherit | Materialised copies of inherited tables that kept serving after the child tenant added columns of its own. Unit: count. |
 | `sprig_inherit_copy_seeds_total` | counter | - | sprig-gateway, sprig-inherit | Materialised copies of shared data seeded in child tenants by the copy worker. Unit: count. |
@@ -490,22 +478,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_mongo_retryable_unrecorded_total` | counter | `command` | sprig-gateway | MongoDB retryable writes refused because their retry record couldn't be stored; `command` is the command. Unit: count. |
 | `sprig_mongo_transactions_total` | counter | `outcome` | sprig-gateway | MongoDB multi-document transactions; `outcome` is `committed`, `aborted` or `expired` (past `mongo.txn_lifetime_seconds`). Unit: count. |
 | `sprig_mongo_write_conflict_retries_total` | counter | `command` | sprig-gateway | MongoDB writes retried by the gateway after a write conflict (up to `mongo.write_conflict_retries`); `command` is the command. Unit: count. |
-
-## `sprig_mover_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_mover_apply_rows_total` | counter | - | sprig-mover | Row changes moves applied from the source's binlog to their targets. Unit: count. |
-| `sprig_mover_catchup_lag_seconds` | gauge | - | sprig-mover | How far behind its source the running move is, as of its last apply. A move cuts over only below `mover.ready_max_lag_ms`. Unit: seconds. |
-| `sprig_mover_chunk_retries_total` | counter | `reason` | sprig-mover | Copy chunks a move copied again; `reason` is why, such as `ddl` (the table changed). Unit: count. |
-| `sprig_mover_copy_restarts_total` | counter | - | sprig-mover | Moves whose copy restarted from a new start position, for example after the source diverged. Unit: count. |
-| `sprig_mover_copy_rows_total` | counter | - | sprig-mover | Rows moves copied from source to target. Unit: count. |
-| `sprig_mover_cutover_hold_seconds` | histogram | - | sprig-mover | How long each move cutover held writes on the shard (limit `mover.cutover_max_hold_ms`). Unit: seconds. |
-| `sprig_mover_cutovers_total` | counter | `outcome` | sprig-mover | Move cutover attempts; `outcome` is `committed` or `aborted`. Unit: count. |
-| `sprig_mover_errors_total` | counter | `code` | sprig-mover | Errors moves met; `code` is the SprigDB error name, or `backend` for MariaDB errors. Unit: count. |
-| `sprig_mover_throttled_milliseconds_total` | counter | `reason` | sprig-mover | Time moves paused their copy to protect live traffic; `reason` is the guardrail, such as threads running or replica lag. Unit: milliseconds. |
-| `sprig_mover_verify_mismatches_total` | counter | - | sprig-mover | Ranges a move's verification found different between source and target, then repaired. Unit: count. |
-| `sprig_mover_xa_drained_total` | counter | `outcome` | sprig-mover | Prepared XA branches a move finished on the source before its fence; `outcome` is `commit` or `rollback`. Unit: count. |
 
 ## `sprig_mysql_*`
 

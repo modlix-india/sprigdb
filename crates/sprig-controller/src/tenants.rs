@@ -40,10 +40,11 @@
 //! **Deletion** (`delete_tenant`): only a leaf that is
 //! `active` or `failed`; the entry becomes `deleting` and the parent's
 //! child count drops in one transaction. Cleanup ([`cleanup`]'s steps)
-//! then ends the tenant's mover jobs, runs the hooks' `dropping`, drops
+//! then runs the hooks' `dropping`, drops
 //! the databases the catalog still lists through the DDL path, deletes
-//! the catalog records, its finished job records and its keys in the DC
-//! tier, and finally the entry and its name.
+//! the catalog records and its keys in the DC tier, and finally the entry
+//! and its name. (Ending its mover jobs went with sprig-mover in P3 slice
+//! 13.)
 //!
 //! Ids are never reused: they come from the directory's counter, in
 //! `tenant.id_min..=tenant.id_max` (global keys; by default every id); a
@@ -222,19 +223,10 @@ pub const DELETED_DATABASES_GRACE: Duration = Duration::from_secs(20 * 60);
 pub enum Cleanup {
     /// Finished: nothing of the tenant is left (or it was already gone).
     Done,
-    /// Waiting for this many mover jobs of the tenant to end (cancelled,
-    /// or told to drop their retained copies now).
-    WaitingForJobs(usize),
     /// Waiting for this many databases of the tenant to be dropped:
     /// the loop looks again soon, dropping them again.
     WaitingForDatabases(u64),
 }
-
-/// How soon the tenant loop looks again at a deletion waiting for its
-/// mover jobs. Short: a worker finishes a job within seconds of its
-/// retention being ended, and a blocked key would wait 30 s (longer than
-/// `deploy/compose/gateway-dev.sh down` used to wait).
-pub const CLEANUP_JOBS_RECHECK: Duration = Duration::from_secs(2);
 
 /// How soon the tenant loop drops a deleted tenant's remaining databases
 /// again (before, a blocked key waited 30 s and the databases
@@ -1012,9 +1004,6 @@ where
         let view = Self::view(&marked, None, Vec::new(), None);
         match self.cleanup(id, guard).await {
             Ok(Cleanup::Done) => {}
-            Ok(Cleanup::WaitingForJobs(n)) => {
-                tracing::info!(tenant = %id, jobs = n, "tenant cleanup waits for its mover jobs to end; the loop finishes it");
-            }
             Ok(Cleanup::WaitingForDatabases(n)) => {
                 tracing::info!(tenant = %id, databases = n, "tenant cleanup waits for its databases to be dropped; the loop finishes it");
             }
@@ -1026,10 +1015,7 @@ where
     }
 
     /// Cleans up a `deleting` tenant; see the module docs and
-    /// [`cleanup`]'s steps. [`Cleanup::WaitingForJobs`] while the tenant's
-    /// mover jobs are still ending (a worker finishes them within seconds
-    /// once their retention is ended; the loop looks again after
-    /// [`CLEANUP_JOBS_RECHECK`], not the 30 s of a blocked key).
+    /// [`cleanup`]'s steps.
     ///
     /// # Errors
     /// 39072 while the catalog lists live databases; 39504 when `guard`
@@ -1041,13 +1027,6 @@ where
         };
         if e.body().state != TenantState::Deleting {
             return Ok(Cleanup::Done);
-        }
-        // 1. Mover jobs end first: their copies and retained sources are
-        //    dropped by the jobs themselves.
-        let jobs = sprig_mover::JobStore::new(Arc::clone(&self.dc_store), Arc::clone(&self.clock));
-        let settled = cleanup::settle_jobs(&jobs, id).await?;
-        if !settled.open.is_empty() {
-            return Ok(Cleanup::WaitingForJobs(settled.open.len()));
         }
         // Steps 2 and 3 ran already when the unit is gone (a pass that got
         // past step 4 and then failed at step 5).
@@ -1062,19 +1041,11 @@ where
             // 3. The catalog records.
             cleanup::delete_catalog_records(id).await?;
         }
-        // 4. Finished job records, then the tenant's keys in the DC tier
-        //    (the catalog's shard map among them).
-        for (rec, rev) in &settled.finished {
-            if !jobs.remove_finished(rec, *rev, guard).await? {
-                return Err(SprigError::new(
-                    SprigCode::NotLeader,
-                    "a job record changed, or this controller no longer leads the DC",
-                ));
-            }
-        }
+        // 4. The tenant's keys in the DC tier (the catalog's shard map
+        //    among them).
         let n = cleanup::purge_meta(&*self.dc_store, id, guard).await?;
         tracing::info!(event = "tenant.cleanup", tenant = %id, keys = n,
-            jobs = settled.finished.len(), "deleted tenant's records removed");
+            "deleted tenant's records removed");
         // 5. The entry and its name.
         //    Read again: dropping the databases above allocated catalog
         //    versions in this very entry, so `e` is stale by now (removing
@@ -1331,10 +1302,6 @@ where
             }
             TenantState::Deleting => match self.service.cleanup(*key, &guard).await {
                 Ok(Cleanup::Done) => Ok(Outcome::Done),
-                Ok(Cleanup::WaitingForJobs(n)) => {
-                    tracing::info!(tenant = %key, jobs = n, "tenant cleanup waits for its mover jobs to end");
-                    Ok(Outcome::RequeueAfter(CLEANUP_JOBS_RECHECK))
-                }
                 Ok(Cleanup::WaitingForDatabases(_)) => {
                     Ok(Outcome::RequeueAfter(CLEANUP_DATABASES_RECHECK))
                 }

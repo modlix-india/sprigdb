@@ -937,24 +937,41 @@ pub fn kept_reason(
             }
         }
     }
-    if math {
-        if let (Outcome::Rows(a), Outcome::Rows(b)) = (&mine.outcome, theirs) {
-            let close = |x: &[u8], y: &[u8]| {
-                if x == y {
-                    return true;
-                }
-                let parse = |v: &[u8]| std::str::from_utf8(v).ok()?.parse::<f64>().ok();
-                match (parse(x), parse(y)) {
-                    (Some(p), Some(q)) => (p - q).abs() <= 1e-14 * p.abs().max(q.abs()),
-                    _ => false,
-                }
-            };
-            if a.len() == b.len() && a.iter().zip(b).all(|(x, y)| close(x, y)) {
-                return Some("math-library");
-            }
-        }
+    if math && math_close(&mine.outcome, theirs) {
+        return Some("math-library");
     }
     None
+}
+
+/// Whether `e` calls a function of the platform's math library.
+pub fn uses_math_library(e: &Expr) -> bool {
+    let mut math = false;
+    walk(e, &mut |x| {
+        if let Expr::Func(name, _) = x {
+            math |= MATH_LIBRARY.contains(&name.as_str());
+        }
+    });
+    math
+}
+
+/// Whether two answers are the same rows, each value equal or both
+/// numbers within a relative 1e-14 (the last digit or two of a double):
+/// what two math libraries may differ by.
+pub fn math_close(mine: &Outcome, theirs: &Outcome) -> bool {
+    let (Outcome::Rows(a), Outcome::Rows(b)) = (mine, theirs) else {
+        return mine == theirs;
+    };
+    let close = |x: &[u8], y: &[u8]| {
+        if x == y {
+            return true;
+        }
+        let parse = |v: &[u8]| std::str::from_utf8(v).ok()?.parse::<f64>().ok();
+        match (parse(x), parse(y)) {
+            (Some(p), Some(q)) => (p - q).abs() <= 1e-14 * p.abs().max(q.abs()),
+            _ => false,
+        }
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| close(x, y))
 }
 
 pub fn show_outcome(o: &Outcome) -> String {

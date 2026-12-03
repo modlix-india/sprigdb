@@ -512,6 +512,7 @@ impl Planner<'_> {
             outer_dep: None,
             pending: Vec::new(),
             hidden: false,
+            subs: Vec::new(),
             derived_id: None,
         };
         let rels = [rel];
@@ -1888,6 +1889,7 @@ impl<'a> Cx<'a> {
                 outer_dep: None,
                 pending: Vec::new(),
                 hidden: true,
+                subs: Vec::new(),
                 derived_id: None,
             });
         }
@@ -2080,6 +2082,12 @@ impl<'a> Cx<'a> {
             if let RelKind::JsonTable(jt) = &rel.kind {
                 deps |= mask(&jt.doc) & !(1 << i);
             }
+            // So does a lateral derived table, after the items it reads.
+            if let RelKind::Lateral(l) = &rel.kind {
+                for k in &l.keys {
+                    deps |= mask(k) & !(1 << i);
+                }
+            }
             let needed: BTreeSet<usize> = used
                 .iter()
                 .filter(|s| **s >= rel.base && **s < rel.base + rel.width)
@@ -2102,7 +2110,7 @@ impl<'a> Cx<'a> {
                         self.storage.table_rows(t) as f64,
                     )
                 }
-                RelKind::JsonTable(_) => (
+                RelKind::JsonTable(_) | RelKind::Lateral(_) => (
                     vec![Path {
                         key: KeyId::Primary,
                         ranges: Vec::new(),
@@ -2487,6 +2495,9 @@ impl<'a> Cx<'a> {
                         row.rows = Some(d.est_rows.get().max(1.0) as u64);
                         Box::new(DerivedSource::new(d.clone()))
                     }
+                    RelKind::Lateral(_) => {
+                        return Err(unsupported("a LATERAL derived table read first"));
+                    }
                     RelKind::JsonTable(jt) => {
                         row.access = Some("ALL".into());
                         row.rows = Some(2);
@@ -2651,18 +2662,33 @@ impl<'a> Cx<'a> {
                     )?)
                 }
                 (Method::Lateral, Some(outer)) => {
-                    let RelKind::JsonTable(jt) = &rel.kind else {
-                        return Err(unsupported("a lateral join of this item"));
-                    };
                     row.access = Some("ALL".into());
                     row.rows = Some(2);
-                    row.extra
-                        .push("Table function: json_table; Using temporary".into());
-                    let inner = Box::new(crate::jsontable::JsonTableInner {
-                        table: jt.clone(),
-                        doc: self.compile_at(&jt.doc, &prefix_map)?,
-                        rows: Vec::new().into_iter(),
-                    });
+                    let inner: Box<dyn InnerSource> = match &rel.kind {
+                        RelKind::JsonTable(jt) => {
+                            row.extra
+                                .push("Table function: json_table; Using temporary".into());
+                            Box::new(crate::jsontable::JsonTableInner {
+                                table: jt.clone(),
+                                doc: self.compile_at(&jt.doc, &prefix_map)?,
+                                rows: Vec::new().into_iter(),
+                            })
+                        }
+                        RelKind::Lateral(l) => {
+                            row.extra.push("Rematerialize".into());
+                            Box::new(crate::lateral::LateralInner {
+                                rel: l.clone(),
+                                keys: l
+                                    .keys
+                                    .iter()
+                                    .map(|k| self.compile_at(k, &prefix_map))
+                                    .collect::<Result<_>>()?,
+                                last: None,
+                                pos: 0,
+                            })
+                        }
+                        _ => return Err(unsupported("a lateral join of this item")),
+                    };
                     let on = match &on_cond {
                         Some(c) => Some(self.compile_at(c, &joined_map)?),
                         None => None,
@@ -2917,7 +2943,7 @@ impl<'a> Cx<'a> {
             }
             if checked.iter().any(|c| !c.is_empty()) && self.options.only_full_group_by {
                 let order_exprs: Vec<Expr> = order.iter().map(|(e, _)| e.clone()).collect();
-                self.check_dependent(rels, &groups, &checked, &items, &order_exprs)?;
+                self.check_dependent(rels, &filters, &groups, &checked, &items, &order_exprs)?;
             }
             let loose_base = aggs.len();
             for e in &loose {
@@ -3671,12 +3697,18 @@ impl<'a> Cx<'a> {
     fn check_dependent(
         &self,
         rels: &[Rel],
+        filters: &[Expr],
         groups: &[Expr],
         loose: &[Vec<Expr>; 3],
         items: &[Expr],
         order: &[Expr],
     ) -> Result<()> {
         let maria = self.session.persona == Persona::MariaDb;
+        let determined = if maria {
+            BTreeSet::new()
+        } else {
+            determined_slots(rels, filters, groups)
+        };
         for (part, cols) in loose.iter().enumerate() {
             if part == 2 && maria {
                 continue;
@@ -3686,25 +3718,7 @@ impl<'a> Cx<'a> {
                 let owner = rels
                     .iter()
                     .find(|r| c.slot >= r.base && c.slot < r.base + r.width);
-                let decided = !maria
-                    && owner.is_some_and(|rel| {
-                        let RelKind::Table(table) = &rel.kind else {
-                            return false;
-                        };
-                        let grouped = |col: usize| {
-                            groups
-                                .iter()
-                                .any(|g| matches!(g, Expr::Column(gc) if gc.slot == rel.base + col))
-                        };
-                        table.keys().any(|(id, def)| {
-                            (id == KeyId::Primary || table.is_strict_unique(id))
-                                && def
-                                    .parts
-                                    .iter()
-                                    .all(|p| p.prefix.is_none() && grouped(p.column))
-                        })
-                    });
-                if decided {
+                if determined.contains(&c.slot) {
                     continue;
                 }
                 return Err(only_full_group_by_error(
@@ -3738,6 +3752,10 @@ impl<'a> Cx<'a> {
                 let fan = info.out_rows.max(1.0);
                 return Ok((Method::Lateral, prefix_rows * fan * 0.3, fan));
             }
+        }
+        if let RelKind::Lateral(_) = &rel.kind {
+            let fan = info.out_rows.max(1.0);
+            return Ok((Method::Lateral, prefix_rows * fan * 2.0, fan));
         }
         let me = 1u64 << r;
         let conds: Vec<&Expr> = match &rel.outer_on {
@@ -4077,6 +4095,87 @@ fn side_effects(e: &Expr) -> bool {
 /// The error `ONLY_FULL_GROUP_BY` gives for loose column `c` read in part
 /// `part` of the query (0 the select list, 1 `HAVING`, 2 `ORDER BY`), as
 /// each server words it.
+/// The slots the `GROUP BY` columns decide, as MySQL works functional
+/// dependence out (SE1280): the grouped columns; a column equal to a
+/// decided one or to a constant in `WHERE` or an inner join's `ON` (both
+/// ways); the inner side of a left join's column its `ON` makes equal to a
+/// decided column of the other side or to a constant (that way only: the
+/// inner side may be all `NULL`s); and every column of a table one of
+/// whose primary or `NOT NULL` unique keys is decided. Repeated until
+/// nothing more is decided.
+fn determined_slots(rels: &[Rel], filters: &[Expr], groups: &[Expr]) -> BTreeSet<usize> {
+    let mut done: BTreeSet<usize> = groups
+        .iter()
+        .filter_map(|g| match g {
+            Expr::Column(c) => Some(c.slot),
+            _ => None,
+        })
+        .collect();
+    let owner = |slot: usize| {
+        rels.iter()
+            .position(|r| slot >= r.base && slot < r.base + r.width)
+    };
+    // Each equality: its two sides, and the item whose `ON` it is in.
+    let mut eqs: Vec<(&Expr, &Expr, Option<usize>)> = Vec::new();
+    for f in filters {
+        if let Expr::Binary(BinOp::Eq, a, b) = f {
+            eqs.push((a, b, None));
+        }
+    }
+    for (i, r) in rels.iter().enumerate() {
+        for f in r.outer_on.iter().flatten() {
+            if let Expr::Binary(BinOp::Eq, a, b) = f {
+                eqs.push((a, b, Some(i)));
+            }
+        }
+    }
+    loop {
+        let before = done.len();
+        for (a, b, inner) in &eqs {
+            for (x, y) in [(a, b), (b, a)] {
+                let Expr::Column(cy) = y else { continue };
+                if done.contains(&cy.slot) {
+                    continue;
+                }
+                let x_decided = match x {
+                    Expr::Column(cx) => done.contains(&cx.slot),
+                    other => exprs::is_const(other),
+                };
+                // In a left join's `ON`, only the inner side's columns
+                // follow.
+                let allowed = match inner {
+                    None => true,
+                    Some(i) => owner(cy.slot) == Some(*i),
+                };
+                if x_decided && allowed {
+                    done.insert(cy.slot);
+                }
+            }
+        }
+        for r in rels {
+            let RelKind::Table(table) = &r.kind else {
+                continue;
+            };
+            if (r.base..r.base + r.width).all(|s| done.contains(&s)) {
+                continue;
+            }
+            let keyed = table.keys().any(|(id, def)| {
+                (id == KeyId::Primary || table.is_strict_unique(id))
+                    && def
+                        .parts
+                        .iter()
+                        .all(|p| p.prefix.is_none() && done.contains(&(r.base + p.column)))
+            });
+            if keyed {
+                done.extend(r.base..r.base + r.width);
+            }
+        }
+        if done.len() == before {
+            return done;
+        }
+    }
+}
+
 fn only_full_group_by_error(
     maria: bool,
     part: usize,

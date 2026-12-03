@@ -81,8 +81,8 @@ fn operator() -> Option<String> {
     std::env::var("USER").ok().filter(|u| !u.is_empty())
 }
 
-/// Pins `tenant` to `cluster` (also used by `shard move --pin`).
-pub(crate) async fn pin(
+/// Pins `tenant` to `cluster`.
+async fn pin(
     c: &AdminClient,
     tenant: &str,
     cluster: Option<String>,
@@ -97,21 +97,6 @@ pub(crate) async fn pin(
         c.post(&format!("/admin/v1/tenants/{}/pin", escape(tenant)), &req)
             .await?,
     )
-}
-
-/// The DC pin (`POST /admin/v1/tenants/{name}:pin|:unpin`): a
-/// tenant pinned to a cluster is pinned to its DC too. Best effort: a
-/// controller without DC moves says so and the cluster pin still holds.
-async fn dc_pin(c: &AdminClient, name: &str, op: &str) {
-    let r: Result<serde_json::Value, _> = c
-        .post(
-            &format!("/admin/v1/tenants/{}:{op}", escape(name)),
-            &serde_json::json!({}),
-        )
-        .await;
-    if let Err(e) = r {
-        eprintln!("note: the DC {op} didn't apply: {e}");
-    }
 }
 
 /// Runs `tenant pin` or `tenant unpin`.
@@ -131,12 +116,10 @@ pub(crate) async fn run_pin(
         )
         .await?;
         print(out, &p, |p| format!("tenant {name} {}\n", p.describe()));
-        dc_pin(c, &name, "pin").await;
     } else {
         let r: UnpinResponse = c
             .delete(&format!("/admin/v1/tenants/{}/pin", escape(&name)))
             .await?;
-        dc_pin(c, &name, "unpin").await;
         print(out, &r, |r| match &r.was {
             Some(p) => format!("tenant {} unpinned from {}\n", r.tenant, p.cluster),
             None => format!("tenant {} was not pinned\n", r.tenant),

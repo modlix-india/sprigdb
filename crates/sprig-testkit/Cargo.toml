@@ -18,8 +18,6 @@ sprig-binlog.workspace = true
 sprig-catalog.workspace = true
 sprig-common.workspace = true
 sprig-meta.workspace = true
-# The mover's simulation.
-sprig-mover.workspace = true
 # The feed handoff in the mover's simulation.
 sprig-feed.workspace = true
 # The after-commit trigger runner under the mover simulation.

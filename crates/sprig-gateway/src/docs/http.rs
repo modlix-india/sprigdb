@@ -150,9 +150,7 @@ async fn page_inner(
     let caller = core.caller(info, auth, tenant, host).await?;
     let svc =
         super::service().ok_or_else(|| super::unavailable("this gateway has no tenant logins"))?;
-    let reply = svc
-        .page(caller.principal.tenant, &page, version.as_deref())
-        .await?;
+    let reply = svc.page(caller.principal.tenant, &page, version.as_deref())?;
     Ok(json(
         200,
         &serde_json::to_value(&reply).map_err(|e| SprigError::internal(e.to_string()))?,

@@ -325,6 +325,7 @@ pub(super) fn answer(
         defs,
         rows: encoded,
         no_index: false,
+        conds: Vec::new(),
     };
     match filter {
         Filter::Where(cond) => infoschema::filter_answer(a, cond),

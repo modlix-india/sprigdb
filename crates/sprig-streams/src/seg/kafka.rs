@@ -121,6 +121,16 @@ pub trait Gate: Send + Sync + 'static {
         let _ = unit;
         false
     }
+    /// Before a produce proposes to engine unit `unit`, which this node
+    /// doesn't lead: whether Metadata names another node its leader and
+    /// this node holds no replica of it yet. The produce is then refused at
+    /// once (`NOT_LEADER_OR_FOLLOWER`) rather than starting the unit's
+    /// first election here and taking the leadership from the named node
+    /// (SE1244). No by default.
+    fn named_elsewhere(&self, unit: u64) -> bool {
+        let _ = unit;
+        false
+    }
 }
 
 /// How long a produce waits for a unit Metadata names this node as the
@@ -184,6 +194,17 @@ fn data_err(e: &SprigError) -> TopicError {
         return terr(err::LEADER_NOT_AVAILABLE, e.to_string());
     }
     terr(err::UNKNOWN_SERVER_ERROR, e.to_string())
+}
+
+/// A produce to a partition whose unit no replica here started, named for
+/// another node (SE1244).
+fn named_elsewhere(unit: u64) -> SprigError {
+    SprigError::new(
+        SprigCode::ShardMoved,
+        format!(
+            "this node doesn't lead the partition's unit {unit}; Metadata names its leader; retry there"
+        ),
+    )
 }
 
 /// A refused append: on a replica that doesn't lead the tenant's unit,
@@ -1642,11 +1663,21 @@ impl StreamData for RoutedData {
         }
         let count = Head::parse(batch).map_or(0, |h| usize::try_from(h.count).unwrap_or(0));
         let k = key(p.tenant_id, t.stream_id, partition);
-        let pending = match self.eng.propose(k, batch) {
-            Err(e) if e.code() == Some(SprigCode::ShardMoved) => {
-                self.propose_once_led(k, batch, e).await
+        let unit = self.eng.log().unit_of_part(k);
+        // A unit led here proposes at once; one named for another node that
+        // no replica here started yet is refused without starting it
+        // (SE1244).
+        let pending = if self.eng.engine.leader_epoch(sprig_engine::UnitId(unit)) == 0
+            && self.gate.named_elsewhere(unit)
+        {
+            Err(named_elsewhere(unit))
+        } else {
+            match self.eng.propose(k, batch) {
+                Err(e) if e.code() == Some(SprigCode::ShardMoved) => {
+                    self.propose_once_led(k, batch, e).await
+                }
+                r => r,
             }
-            r => r,
         }
         .map_err(|e| append_err(&e))?;
         Ok(ticket_of(pending, partition, count))

@@ -23,8 +23,8 @@
 //!   yet (a new deployment) every active one counts; none -> 39525
 //! ```
 //!
-//! The decision loop ([`crate::dc_migrate`]) uses the same scores for ties
-//! and relief moves.
+//! (The DC move decision loop that used the same scores for ties and
+//! relief moves went in P3 slice 13.)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -35,7 +35,6 @@ use sprig_balancer::settings::LeastBusyWeights;
 use sprig_common::ids::DcId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Consistency, ListOpts, MetaStore, Op, Record, Tier, Txn, Versioned};
-use sprig_settings::{Apply, HardBounds, Scopes, Setting};
 
 /// A record older than this scores as fully busy.
 pub const STALE_MS: u64 = 5 * 60 * 1000;
@@ -43,32 +42,6 @@ pub const STALE_MS: u64 = 5 * 60 * 1000;
 pub const REFRESH_MS: u64 = 2 * 60 * 1000;
 /// A value moving this much is written at once.
 pub const PUBLISH_STEP: f64 = 0.02;
-
-/// `placement.dc_relief_spare_pct`.
-pub static DC_RELIEF_SPARE_PCT: Setting<u64> = Setting {
-    key: "placement.dc_relief_spare_pct",
-    default: 15,
-    scopes: Scopes::PROCESS,
-    hard: HardBounds::range(0, 100),
-    apply: Apply::Live,
-    operator_only: true,
-    owner: 24,
-    doc: "Spare share below which a home DC sheds tenants",
-};
-sprig_settings::register!(DC_RELIEF_SPARE_PCT);
-
-/// `placement.least_busy_margin`.
-pub static LEAST_BUSY_MARGIN: Setting<f64> = Setting {
-    key: "placement.least_busy_margin",
-    default: 0.15,
-    scopes: Scopes::PROCESS,
-    hard: HardBounds::range(0, 1),
-    apply: Apply::Live,
-    operator_only: true,
-    owner: 24,
-    doc: "Score gain a relief move needs",
-};
-sprig_settings::register!(LEAST_BUSY_MARGIN);
 
 /// `dc-load/<dc_id>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

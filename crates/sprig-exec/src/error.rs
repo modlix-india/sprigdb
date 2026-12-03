@@ -53,6 +53,23 @@ impl SqlError {
         Self::new(1305, "42000", format!("FUNCTION {name} does not exist"))
     }
 
+    /// Whether this is 1305 for one of [`MYSQL_ONLY_FUNCTIONS`]: MariaDB
+    /// truly has no such function (not a function the executor lacks).
+    #[must_use]
+    pub fn is_mysql_only_function(&self) -> bool {
+        self.code == 1305
+            && self
+                .message
+                .strip_prefix("FUNCTION ")
+                .and_then(|m| m.strip_suffix(" does not exist"))
+                .map(|n| n.rsplit('.').next().unwrap_or(n))
+                .is_some_and(|n| {
+                    MYSQL_ONLY_FUNCTIONS
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(n))
+                })
+    }
+
     /// 1235: a construct this executor doesn't evaluate yet.
     #[must_use]
     pub fn unsupported(what: &str) -> Self {
@@ -112,3 +129,8 @@ pub struct Warning {
     /// The message text.
     pub message: String,
 }
+
+/// Built-in functions MySQL 8.4 has and MariaDB 11.8 doesn't: on the
+/// MariaDB persona a call is 1305, `FUNCTION [db.]name does not exist`, as
+/// MariaDB answers (SE1286).
+pub const MYSQL_ONLY_FUNCTIONS: &[&str] = &["ANY_VALUE", "UUID_TO_BIN", "BIN_TO_UUID", "IS_UUID"];

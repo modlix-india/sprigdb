@@ -355,8 +355,6 @@ impl AuthzServices {
         let Some(auth) = TenantAuth::of(cat) else {
             return Ok(());
         };
-        // The name pairs stored code looks up.
-        super::stored_names::sync_logged(svc, cat, cluster).await;
         let hosts = login_hosts(svc, cat, cluster).await?;
         let Some(engine) = engine_for(svc, cat) else {
             return Ok(());

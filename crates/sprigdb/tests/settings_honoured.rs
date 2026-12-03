@@ -152,6 +152,10 @@ const KNOWN_TENANT_GAPS: &[(&str, &str)] = &[
         "not a gap: the sink.* option merge reads the tenant's rows",
     ),
     (
+        "sink.retry_max_ms",
+        "not a gap: the sink.* option merge reads the tenant's rows",
+    ),
+    (
         "sink.s3.file_max_age_seconds",
         "not a gap: the sink.* option merge reads the tenant's rows",
     ),

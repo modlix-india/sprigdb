@@ -868,23 +868,114 @@ pub fn unit_leader(unit: u64) -> UnitLeader {
     };
     let me = raft.node.node().id();
     match raft.node.node().status(unit) {
-        // Placed per tenant: a unit this node holds no replica of yet is
-        // led where its descriptor says, or by no one known.
-        None if raft.placed => match preferred(&raft.voters, unit) {
-            Some(p) if p == me => UnitLeader::Here,
-            Some(p) => UnitLeader::Node(p),
-            None => match raft.node.node().start_voters(unit) {
-                Some(_) => UnitLeader::Any,
-                None => UnitLeader::Unknown,
-            },
-        },
-        None => match preferred_leader(&raft.voters, unit) {
-            Some(p) if p == me => UnitLeader::Here,
-            Some(p) => UnitLeader::Node(p),
-            None => UnitLeader::Any,
-        },
+        None => unstarted_leader(raft, unit, me),
         Some(st) if st.is_leader => UnitLeader::Here,
         Some(st) => st.leader.map_or(UnitLeader::Unknown, UnitLeader::Node),
+    }
+}
+
+/// Who leads `unit` for a node that holds no replica of it yet: where its
+/// first write should start it.
+fn unstarted_leader(raft: &Raft, unit: u64, me: u64) -> UnitLeader {
+    let named = if raft.placed {
+        // Placed per tenant: led where its descriptor says, or by no one
+        // known.
+        match preferred(&raft.voters, unit) {
+            Some(p) => Some(p),
+            None => {
+                return match raft.node.node().start_voters(unit) {
+                    Some(_) => UnitLeader::Any,
+                    None => UnitLeader::Unknown,
+                };
+            }
+        }
+    } else {
+        preferred_leader(&raft.voters, unit)
+    };
+    match named {
+        Some(p) if p == me => UnitLeader::Here,
+        Some(p) => UnitLeader::Node(p),
+        None => UnitLeader::Any,
+    }
+}
+
+/// Whether Metadata names this node as `unit`'s leader, so a produce
+/// refused only because the leadership is still being taken here waits for
+/// it (SE1175, SE1243): this node leads the unit; or no replica here knows
+/// a leader yet (none started, or its election is running) and the unit is
+/// named for this node, or for whichever node starts it. A replica that
+/// knows another leader is not named.
+#[must_use]
+pub fn named_leader(unit: u64) -> bool {
+    let Some(raft) = RAFT.get() else {
+        return !replicated_from_env();
+    };
+    let node = raft.node.node();
+    let st = node.status(unit).map(|s| (s.is_leader, s.leader));
+    named_rule(st, || unstarted_leader(raft, unit, node.id()))
+}
+
+/// [`named_leader`] over this replica's state (`None`: no replica here;
+/// else whether it leads and the leader it knows) and the leader a unit no
+/// replica started is named for.
+fn named_rule(status: Option<(bool, Option<u64>)>, named: impl FnOnce() -> UnitLeader) -> bool {
+    match status {
+        Some((true, _)) => true,
+        Some((false, Some(_))) => false,
+        // SE1243: a replica whose (first) election is running knows no
+        // leader yet; the node Metadata named for it is the one standing.
+        None | Some((false, None)) => matches!(named(), UnitLeader::Here | UnitLeader::Any),
+    }
+}
+
+/// `unit`'s leader as Kafka Metadata names it: [`unit_leader`], except
+/// that while this node's replica knows no leader (an election is
+/// running) the partition stays named for the node it was named for
+/// before the unit started, when that is a single node (SE1244). Without
+/// this a client asking during a new partition group's first election
+/// would be sent to a hashed broker.
+#[must_use]
+pub fn partition_leader(unit: u64) -> UnitLeader {
+    let l = unit_leader(unit);
+    if l != UnitLeader::Unknown {
+        return l;
+    }
+    let Some(raft) = RAFT.get() else {
+        return l;
+    };
+    let node = raft.node.node();
+    match node.status(unit) {
+        Some(st) if !st.is_leader && st.leader.is_none() => {
+            match unstarted_leader(raft, unit, node.id()) {
+                n @ (UnitLeader::Here | UnitLeader::Node(_)) => n,
+                UnitLeader::Any | UnitLeader::Unknown => l,
+            }
+        }
+        _ => l,
+    }
+}
+
+/// Before a produce on this node proposes to `unit`, which it doesn't lead:
+/// whether the unit is named for another node that may lead units now, and
+/// this node holds no replica of it yet (SE1244). The produce is then
+/// refused at once instead of starting the unit's first election here,
+/// which this node would win (it alone asks) only for the named node's
+/// preferred-leader check to take the leadership back about a second
+/// later, failing the writes sent in between. A SQL publish already goes
+/// to the named node (`stream_peer`); a named node that is draining, lost
+/// or out of clock bounds isn't deferred to.
+#[must_use]
+pub fn first_write_elsewhere(unit: u64) -> bool {
+    let Some(raft) = RAFT.get() else {
+        return false;
+    };
+    let node = raft.node.node();
+    if node.status(unit).is_some() {
+        return false;
+    }
+    match unstarted_leader(raft, unit, node.id()) {
+        UnitLeader::Node(p) => crate::ops::nodes::takes_leadership(p),
+        UnitLeader::Here | UnitLeader::Any | UnitLeader::Unknown => false,
     }
 }
 
@@ -2142,6 +2233,32 @@ mod tests {
         // counts as a catalog write.
         assert!(!writes_catalog(tenant, &[LogEntry::new(6, 8, Vec::new())]));
         assert!(writes_catalog(tenant, &[LogEntry::new(6, 9, vec![1, 9])]));
+    }
+
+    /// SE1243: a produce waits for a unit's leadership when Metadata names
+    /// this node: it leads the unit, or no replica here knows a leader yet
+    /// (none started, or its first election is running) and the unit is
+    /// named for this node or for whichever node starts it. The running
+    /// election is the case SE1175 missed on three nodes: the produce had
+    /// already started the replica, which knew no leader, so it was refused
+    /// at once.
+    #[test]
+    fn a_produce_waits_while_the_named_node_elects_itself() {
+        use UnitLeader::{Any, Here, Node, Unknown};
+        let named = |st: Option<(bool, Option<u64>)>, n: UnitLeader| named_rule(st, || n);
+        // No replica started yet: as Metadata names it (SE1175).
+        assert!(named(None, Here));
+        assert!(named(None, Any));
+        assert!(!named(None, Node(2)));
+        assert!(!named(None, Unknown));
+        // The replica this produce started, in its first election.
+        assert!(named(Some((false, None)), Here), "named here, electing");
+        assert!(named(Some((false, None)), Any));
+        assert!(!named(Some((false, None)), Node(2)), "named elsewhere");
+        assert!(!named(Some((false, None)), Unknown));
+        // Settled: whoever leads.
+        assert!(named(Some((true, Some(1))), Node(2)));
+        assert!(!named(Some((false, Some(2))), Here), "another node won");
     }
 
     #[test]

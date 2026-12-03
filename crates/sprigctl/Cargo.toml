@@ -34,8 +34,6 @@ sprig-controller.workspace = true
 # Recommendation ids and times.
 sprig-approvals.workspace = true
 sprig-meta.workspace = true
-# `sprigctl shard move` and `sprigctl job`.
-sprig-mover.workspace = true
 sprig-provision.workspace = true
 sprig-settings.workspace = true
 # `cluster extract-open`: the extract keys.

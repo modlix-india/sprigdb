@@ -211,7 +211,7 @@ impl PassSession {
         let cat = self.eng.temps.overlay(ts.catalog()?);
         let eng = catalog::of(&cat)?;
         let lctn = ts.lower_case_table_names();
-        let current = match self.bs.as_ref().and_then(|b| b.vars().schema.clone()) {
+        let current = match self.sv().and_then(|b| b.schema.clone()) {
             Some(s) => Some(s),
             None => ts.schema_of(self.current_logical().as_deref()),
         };
@@ -324,6 +324,7 @@ impl PassSession {
             ],
             rows,
             no_index: false,
+            conds: Vec::new(),
         }))
     }
 
@@ -390,7 +391,7 @@ impl PassSession {
         let cat = self.eng.temps.overlay(ts.catalog()?);
         let eng = catalog::of(&cat)?;
         let lctn = ts.lower_case_table_names();
-        let current = match self.bs.as_ref().and_then(|b| b.vars().schema.clone()) {
+        let current = match self.sv().and_then(|b| b.schema.clone()) {
             Some(s) => Some(s),
             None => ts.schema_of(self.current_logical().as_deref()),
         };
@@ -416,10 +417,12 @@ impl PassSession {
         };
         let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
         let mut rows = Vec::new();
+        let mut conds = Vec::new();
+        let names_map = ts.map();
         for (schema_name, db, t) in found {
             let shown = format!("{schema_name}.{t}");
-            let value = match eng.table(db, &t, lctn) {
-                Some(td) => match td.as_ref().as_ref() {
+            let value = if let Some(td) = eng.table(db, &t, lctn) {
+                match td.as_ref().as_ref() {
                     Ok(td) if !quick => match e.checksum(ts.tenant.0, td, mysql).await {
                         Ok(v) => Some(v.to_string()),
                         Err(x) => return Some(Err(x)),
@@ -430,10 +433,18 @@ impl PassSession {
                             "CHECKSUM TABLE of a table whose definition the engine can't read",
                         )));
                     }
-                },
-                // A view or a missing table (both servers also list error
-                // 1146 in the diagnostics; not kept here).
-                None => None,
+                }
+            } else {
+                // A view or a missing table: both servers also list error
+                // 1146 in the diagnostics (SE1289).
+                let logical = sprig_sql::names::NameMap::logical(&*names_map, &schema_name)
+                    .map_or_else(|| schema_name.clone(), |l| l.name.clone());
+                conds.push(crate::tenant::session::LocalWarning {
+                    level: "Error",
+                    code: 1146,
+                    message: format!("Table '{logical}.{t}' doesn't exist"),
+                });
+                None
             };
             rows.push(encode_text_row([
                 Some(shown.as_bytes()),
@@ -458,6 +469,7 @@ impl PassSession {
             ],
             rows,
             no_index: false,
+            conds,
         }))
     }
 
@@ -515,7 +527,7 @@ impl PassSession {
             Some(s) => s.clone(),
             // The session's current database: the backend session's schema,
             // or (an engine database has none on MariaDB) its own.
-            None => match self.bs.as_ref().and_then(|b| b.vars().schema.clone()) {
+            None => match self.sv().and_then(|b| b.schema.clone()) {
                 Some(s) => s,
                 None => ts.schema_of(self.current_logical().as_deref())?,
             },
@@ -1078,6 +1090,7 @@ impl PassSession {
                 return self.fail(out, &e).await;
             }
         };
+        let conds = std::mem::take(&mut answer.conds);
         if self.persona == sprig_proto_mysql::Persona::MySql84 {
             let results = self.engine_vars(cx).results;
             mysql_show_meta(&mut answer, results.cs, self.persona, cx.proto.caps);
@@ -1113,9 +1126,8 @@ impl PassSession {
             mysql_nowait: false,
         };
         let autocommit = self
-            .bs
-            .as_ref()
-            .and_then(|b| b.vars().vars.get("autocommit").cloned())
+            .sv()
+            .and_then(|b| b.vars.get("autocommit").cloned())
             .is_none_or(|v| !(v == "0" || v.eq_ignore_ascii_case("OFF")));
         let mut status = StatusFlags::empty();
         if autocommit {
@@ -1149,9 +1161,13 @@ impl PassSession {
             &answer.defs,
             answer.rows,
             status,
+            u16::try_from(conds.len()).unwrap_or(u16::MAX),
             Some(&mut names),
         )
         .await?;
+        if !conds.is_empty() {
+            self.diag_set(conds, 0);
+        }
         Ok(crate::exec::tenant::Step {
             errored: false,
             status: relayed.status,
@@ -1165,7 +1181,7 @@ impl PassSession {
     #[allow(clippy::redundant_closure_for_method_calls)] // the backend session's type is private
     fn view_charsets(&self) -> (String, String) {
         let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
-        let vars = self.bs.as_ref().map(|b| b.vars());
+        let vars = self.sv();
         let get = |k: &str| {
             vars.and_then(|v| v.vars.get(k))
                 .map(ToString::to_string)
@@ -1205,7 +1221,7 @@ impl PassSession {
     /// the MySQL port's own view of it, MariaDB's value on 3307.
     fn show_display(&self) -> Option<super::display_modes::Display> {
         let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
-        let vars = self.bs.as_ref()?.vars();
+        let vars = self.sv()?;
         let mode = if mysql {
             vars.client_sql_mode.as_deref()?
         } else {
@@ -1245,6 +1261,7 @@ fn open_tables_answer(persona: sprig_proto_mysql::Persona) -> Answer {
         ],
         rows: Vec::new(),
         no_index: false,
+        conds: Vec::new(),
     }
 }
 
@@ -1280,6 +1297,7 @@ impl PassSession {
                         defs: super::routine::events_defs(mysql),
                         rows: Vec::new(),
                         no_index: false,
+                        conds: Vec::new(),
                     }));
                 }
                 ShowKind::OpenTables => return Some(Ok(open_tables_answer(self.persona))),
@@ -1756,6 +1774,7 @@ mod tests {
                             &a.defs,
                             a.rows,
                             StatusFlags::AUTOCOMMIT,
+                            0,
                             None,
                         )
                         .await;

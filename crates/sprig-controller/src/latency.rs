@@ -17,7 +17,7 @@
 //! ```
 //!
 //! Readers ([`Matrix`]) ignore rows older than 30 minutes. The DC move
-//! recommendation weighs traffic by these RTTs ([`crate::traffic`]).
+//! recommendation weighed traffic by these RTTs (the DC moves, gone in P3 slice 13).
 //!
 //! **Transport.** `Peer.Ping` is `GET /internal/v1/peer/ping` on the
 //! controllers' internal address, found in `dc-observe/<d>`, over a pooled

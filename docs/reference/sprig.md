@@ -635,9 +635,8 @@ Commands:
   settings         See and change settings at every scope [alias: config]
   recommendations  Recommendations held for approval, and their policies
   index            Automatic indexes and the decisions behind them
-  explain          Explain a decision or a tenant's placement
+  explain          Explain a decision
   shard            Shards
-  job              Mover jobs
   gateway          Gateways of the DC
   unit             Storage engine units held by the gateway at --endpoint
   node             Storage engine nodes: states, drains, removal, versions, rolling upgrades
@@ -645,7 +644,6 @@ Commands:
   logic            Logic functions
   space            Spaces and shares
   inherit          Inherited tables, shares, tree-wide ids and the references that refuse deletes
-  txn              In-doubt distributed transactions
   catalog          Tenant catalogs' schema migrations
   ca               The internal CA: node certificates for the links between nodes
   ai               The AI assistants: providers, and the administration agent's incidents, health checks, write-ups and upgrade checks

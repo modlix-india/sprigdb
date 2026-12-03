@@ -393,7 +393,15 @@ pub(super) fn unaliased_items(text: &[u8], opts: LexOptions) -> Vec<std::ops::Ra
         }
     }
     // An item ending in an alias (`AS name`, or a name after an
-    // expression) keeps it.
+    // expression) keeps it. A last word that ends the expression itself
+    // is no alias (`x IS NULL`, `x IS NOT TRUE`, `x COLLATE c`, `x +
+    // INTERVAL 1 DAY`; SE1290).
+    let ends_expression = |b: usize| {
+        sig[b - 1].kind == TokenKind::Word
+            && (is_word(sig[b - 1], &[b"NULL", b"TRUE", b"FALSE", b"UNKNOWN"])
+                || is_word(sig[b - 2], &[b"IS", b"NOT", b"COLLATE"])
+                || b >= 3 && is_word(sig[b - 3], &[b"INTERVAL"]))
+    };
     let unaliased = |(a, b): (usize, usize)| {
         let n = b - a;
         !(n >= 2 && is_word(sig[b - 2], &[b"AS"])
@@ -401,7 +409,8 @@ pub(super) fn unaliased_items(text: &[u8], opts: LexOptions) -> Vec<std::ops::Ra
                 && matches!(sig[b - 1].kind, TokenKind::Word | TokenKind::QuotedIdent)
                 && !matches!(sig[b - 2].kind, TokenKind::Op)
                 && !punct(sig[b - 2], b".")
-                && !punct(sig[b - 2], b"("))
+                && !punct(sig[b - 2], b"(")
+                && !ends_expression(b))
     };
     items
         .into_iter()
@@ -584,7 +593,7 @@ impl PassSession {
             }
             let name = a[1..].trim_matches('`').to_ascii_lowercase();
             if let Some(crate::backend::state::VarValue::Collated(b, _)) =
-                self.bs(cx).vars().user_vars.get(&name)
+                self.sv_init(cx).user_vars.get(&name)
                 && let Ok(t) = std::str::from_utf8(b)
             {
                 *a = sprig_sql::names::rewrite::sql_string(t, nbe);

@@ -1122,6 +1122,7 @@ impl Engine {
             // Columns whose value is their DEFAULT expression: worked out
             // over the row once the others have theirs.
             let mut computed: Vec<usize> = Vec::new();
+            let mut explicit_id: Option<u64> = None;
             for (ci, v) in vals.into_iter().enumerate() {
                 let c = &def.columns[ci];
                 if c.generated.is_some() {
@@ -1193,6 +1194,14 @@ impl Engine {
                 };
                 if c.auto_inc {
                     self.seen_autoinc(sp, def, &stored)?;
+                    // A value given for the AUTO_INCREMENT column: the OK
+                    // packet reports the last one written when none was
+                    // generated (SE1283), `LAST_INSERT_ID()` stays.
+                    explicit_id = match &stored {
+                        Datum::Int(i) => u64::try_from(*i).ok(),
+                        Datum::UInt(u) => Some(*u),
+                        _ => None,
+                    };
                 }
                 row.push(stored);
             }
@@ -1279,6 +1288,9 @@ impl Engine {
                             }
                             dups += 1;
                             done = true;
+                            if let Some(id) = explicit_id {
+                                o.reported_id = id;
+                            }
                         }
                         OnDup::Error => {}
                     }
@@ -1294,6 +1306,9 @@ impl Engine {
                     .await?;
             }
             o.affected += 1;
+            if let Some(id) = explicit_id {
+                o.reported_id = id;
+            }
         }
         if rows.len() > 1 {
             o.info = Some(format!(

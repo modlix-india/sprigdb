@@ -1516,7 +1516,12 @@ fn bind_insert(
         Some((names, _)) => names,
         None => &ins.columns,
     };
-    let cols: Vec<usize> = if listed.is_empty() {
+    let cols: Vec<usize> = if listed.is_empty() && rows_in.first().is_some_and(|r| r.is_empty()) {
+        // `VALUES ()` without a column list: no column is given, every
+        // row is the defaults (the first row decides, as both servers do:
+        // a later row with values is 1136 at its number).
+        Vec::new()
+    } else if listed.is_empty() {
         // Without a column list, the visible columns in order.
         (0..def.columns.len())
             .filter(|&i| !def.columns[i].invisible)

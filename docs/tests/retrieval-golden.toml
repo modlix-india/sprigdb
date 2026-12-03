@@ -101,10 +101,10 @@ also = ["performance/read-routing.md"]
 
 [[question]]
 kind = "setting"
-q = "how long can a move hold writes during cutover, mover.cutover_max_hold_ms"
-contains = "mover.cutover_max_hold_ms"
+q = "how long is the data centre lease, failover.dc_lease_seconds"
+contains = "failover.dc_lease_seconds"
 page = "reference/settings.md"
-also = ["troubleshooting/sharding-and-moves.md", "operate/backups-and-moves.md"]
+also = ["operate/failover.md"]
 
 [[question]]
 kind = "setting"
@@ -324,9 +324,9 @@ also = ["get-started/connect-from-code.md", "connect/mysql-and-mariadb.md"]
 
 [[question]]
 kind = "troubleshooting"
-q = "writes pause for a moment at the end of a shard move"
+q = "writes fail for a moment while a table is split"
 page = "troubleshooting/sharding-and-moves.md"
-heading = "Write pauses at cutover"
+heading = "Splits and merges on the storage engine"
 
 [[question]]
 kind = "troubleshooting"

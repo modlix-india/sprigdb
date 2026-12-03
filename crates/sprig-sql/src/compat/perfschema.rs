@@ -54,6 +54,7 @@
 //! `sys`.
 
 mod catalog;
+mod catalog_maria;
 mod digests;
 
 pub use digests::{PsDigest, is_truncate_digests};
@@ -175,7 +176,7 @@ pub fn rewrite(
     let t: Vec<Token> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
     let nbe = opts.no_backslash_escapes;
     let current = s.current_db.and_then(|d| Schema::parse(d.as_bytes()));
-    if let Some(q) = show_tables(sql, &t, current, nbe) {
+    if let Some(q) = show_tables(sql, &t, current, nbe, catalog::OBJECTS) {
         return Some(Ok(q.into_bytes()));
     }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -280,18 +281,36 @@ pub fn rewrite(
 /// The MariaDB port of a tenant without MariaDB (SE1186): MariaDB runs
 /// with `performance_schema = OFF` (as the gateway reports), so each of its
 /// tables is there and empty. Each `performance_schema.<table>` becomes an
-/// empty derived table with its columns (MySQL 8.4's names and types, the
-/// catalog this module has; MariaDB's status and variable tables have the
-/// same two columns), a column qualified with the table its alias; a name
-/// the catalog doesn't have is 1146. `None` when nothing changes.
+/// empty derived table with its columns (MariaDB 11.8's tables, names and
+/// types: [`catalog_maria`]), a column qualified with the table its alias;
+/// a name MariaDB doesn't have is 1146. `SHOW [FULL] TABLES` of
+/// `performance_schema` (named, or current after `USE`) lists MariaDB's
+/// tables. `None` when nothing changes.
 #[must_use]
-pub fn rewrite_mariadb_empty(sql: &[u8], opts: &LexOptions) -> Option<Result<Vec<u8>, WireError>> {
+pub fn rewrite_mariadb_empty(
+    sql: &[u8],
+    opts: &LexOptions,
+    current_db: Option<&str>,
+) -> Option<Result<Vec<u8>, WireError>> {
+    let current = current_db
+        .and_then(|d| Schema::parse(d.as_bytes()))
+        .filter(|s| *s == Schema::Ps);
     let has = |w: &[u8]| sql.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w));
-    if !has(b"performance_schema") {
+    if !has(b"performance_schema") && current.is_none() {
         return None;
     }
     let tokens = lex::lex(sql, opts).ok()?;
     let t: Vec<Token> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    // MariaDB's own list of tables (SE1288), not MySQL 8.4's.
+    if let Some(q) = show_tables(
+        sql,
+        &t,
+        current,
+        opts.no_backslash_escapes,
+        catalog_maria::OBJECTS,
+    ) {
+        return Some(Ok(q.into_bytes()));
+    }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut j = 0;
     while j < t.len() {
@@ -322,7 +341,7 @@ pub fn rewrite_mariadb_empty(sql: &[u8], opts: &LexOptions) -> Option<Result<Vec
                 continue;
             }
             let lower = obj.to_ascii_lowercase();
-            let Some(cols) = catalog::OBJECTS
+            let Some(cols) = catalog_maria::OBJECTS
                 .iter()
                 .find(|(sc, n, _)| *sc == "performance_schema" && *n == lower)
                 .map(|(_, _, c)| *c)
@@ -356,7 +375,13 @@ pub fn rewrite_mariadb_empty(sql: &[u8], opts: &LexOptions) -> Option<Result<Vec
 /// `SHOW [FULL] TABLES [{FROM | IN} db] [LIKE 'p']` in `performance_schema`
 /// or `sys` (named, or current after `USE`): the catalog's
 /// names, as MySQL lists them (`sys`' objects are views but `sys_config`).
-fn show_tables(sql: &[u8], t: &[Token], current: Option<Schema>, nbe: bool) -> Option<String> {
+fn show_tables(
+    sql: &[u8],
+    t: &[Token],
+    current: Option<Schema>,
+    nbe: bool,
+    objects: &[(&str, &str, &str)],
+) -> Option<String> {
     let word = |k: usize, w: &[u8]| {
         t.get(k)
             .is_some_and(|x| x.kind == TokenKind::Word && x.bytes(sql).eq_ignore_ascii_case(w))
@@ -393,7 +418,7 @@ fn show_tables(sql: &[u8], t: &[Token], current: Option<Schema>, nbe: bool) -> O
         return None;
     }
     let col = format!("Tables_in_{}", schema.name());
-    let rows: Vec<String> = catalog::OBJECTS
+    let rows: Vec<String> = objects
         .iter()
         .filter(|(sc, _, _)| *sc == schema.name())
         .map(|(_, name, _)| {

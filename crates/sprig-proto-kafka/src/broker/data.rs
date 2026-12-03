@@ -584,6 +584,33 @@ enum Phase1 {
     Wait(i32, AppendTicket),
 }
 
+/// The second (since the Unix epoch) of the last refused produce logged
+/// at info, and how many were logged at debug only since.
+static REFUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REFUSED_QUIET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Logs a refused produce: at info at most once a second per process
+/// (with how many more were refused since the last such line), the rest
+/// at debug, so a client retrying in a loop doesn't flood the log (SE1243).
+fn log_refused(topic: &str, partition: i32, e: &TopicError) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = REFUSED_AT.load(Relaxed);
+    if now > last
+        && REFUSED_AT
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        let more = REFUSED_QUIET.swap(0, Relaxed);
+        tracing::info!(topic, partition, code = e.code, error = %e.message, more, "kafka produce refused");
+    } else {
+        REFUSED_QUIET.fetch_add(1, Relaxed);
+        tracing::debug!(topic, partition, code = e.code, error = %e.message, "kafka produce refused");
+    }
+}
+
 fn produce_error(index: i32, e: &TopicError) -> produce_response::PartitionProduceResponse {
     produce_response::PartitionProduceResponse {
         index,
@@ -653,7 +680,7 @@ impl DataService {
                 parts.push(match r {
                     Ok(ticket) => Phase1::Wait(pd.index, ticket),
                     Err(e) => {
-                        tracing::debug!(topic = %td.name, partition = pd.index, code = e.code, error = %e.message, "kafka produce refused");
+                        log_refused(&td.name, pd.index, &e);
                         Phase1::Done(produce_error(pd.index, &e))
                     }
                 });

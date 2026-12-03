@@ -2,13 +2,11 @@
 //!
 //! ```text
 //! cleanup(T), state deleting, every step idempotent (a crash resumes):
-//! 1. mover jobs of T in this DC: cancel those before their cutover; end the
-//!    retention of retaining ones now, flagged purge_tenant; wait (the loop
-//!    looks again every 2 s) until every one is done or rolled_back
+//! 1. (mover jobs, gone with sprig-mover in P3 slice 13)
 //! 2. hooks.dropping; drop the databases the catalog still lists through
 //!    the DDL path (waiting while they resist)
 //! 3. delete the catalog records
-//! 4. delete T's finished job records, then T's keys in the DC tier:
+//! 4. T's keys in the DC tier:
 //!    shardmaps/T/, pins/T, promotions/T, feed/{ownership,subs,checkpoints}/T/,
 //!    logic/schedules/T/, mover/shard-locks/T/, inherit-instances/T/,
 //!    inherit-xo/T/, doc-acks/T/  (each prefix ends in "/"), doc-publish/T,
@@ -21,63 +19,12 @@
 
 use sprig_catalog::store::DbState;
 use sprig_catalog::store::rec::{CoreReader, CoreRecords};
-use sprig_common::ids::{JobId, TenantId};
+use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_meta::{Cmp, Key, ListOpts, MetaStore, Op, Revision, Txn};
-use sprig_mover::{JobRecord, JobState, JobStore, MetaMover, Mover};
+use sprig_meta::{Cmp, Key, ListOpts, MetaStore, Op, Txn};
 
 /// Most deletes in one transaction.
 const DELETE_BATCH: usize = 64;
-
-/// What [`settle_jobs`] found.
-#[derive(Debug, Default)]
-pub(crate) struct Settled {
-    /// Jobs still running (cancelled or told to finish).
-    pub open: Vec<JobId>,
-    /// Finished jobs, with their records' revisions.
-    pub finished: Vec<(JobRecord, Revision)>,
-}
-
-/// Brings `tenant`'s mover jobs in `jobs`' tier to an end: a job before
-/// its cutover is cancelled (it rolls back, dropping its copies); a
-/// retaining one's retention ends now and its cleaning purges the tenant
-/// on the source ([`JobStore::end_retention_for_deletion`]); committed jobs
-/// past that finish on their own.
-///
-/// # Errors
-/// The store's errors.
-pub(crate) async fn settle_jobs(jobs: &JobStore, tenant: TenantId) -> Result<Settled> {
-    let mover = MetaMover::new(jobs.clone());
-    let mut out = Settled::default();
-    for (rec, rev) in jobs.all().await? {
-        if rec.tenant_id != tenant {
-            continue;
-        }
-        if rec.state.is_terminal() {
-            out.finished.push((rec, rev));
-            continue;
-        }
-        out.open.push(rec.job_id);
-        if rec.state == JobState::Retaining {
-            if jobs.end_retention_for_deletion(&rec, rev).await? {
-                tracing::info!(tenant = %tenant, job = %rec.job_id, "retention ended: the tenant is deleted");
-            }
-        } else if !rec.state.is_committed() && rec.cancel.is_none() {
-            match mover
-                .cancel(&rec.job_id, "the tenant is being deleted")
-                .await
-            {
-                Ok(()) => {
-                    tracing::info!(tenant = %tenant, job = %rec.job_id, "job cancelled: the tenant is deleted");
-                }
-                Err(e) => {
-                    tracing::warn!(tenant = %tenant, job = %rec.job_id, error = %e, "cancelling the deleted tenant's job failed; retried");
-                }
-            }
-        }
-    }
-    Ok(out)
-}
 
 /// The DC tier's key prefixes holding only `tenant`'s keys. Each ends in
 /// `/`, so tenant 3's never covers tenant 30's.

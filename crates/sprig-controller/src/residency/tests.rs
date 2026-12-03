@@ -303,7 +303,7 @@ async fn world() -> World {
 }
 
 fn residency(w: &World, here: &str) -> Residency {
-    Residency::single_etcd(dc(here), &w.mem, Arc::new(SystemClock), None)
+    Residency::single_etcd(dc(here), &w.mem, Arc::new(SystemClock))
 }
 
 #[tokio::test]
@@ -425,7 +425,8 @@ async fn the_loop_drops_the_standby_and_reports_what_is_left() {
     )
     .await
     .unwrap();
-    // Without a mover the home move can't start: violated, with why.
+    // DC moves are gone (P3 slice 13): the home can't move, so the tenant
+    // is violated, with why.
     let out = r.reconcile_tenant(w.acme).await.unwrap();
     assert_eq!(out, Outcome::RequeueAfter(RECHECK));
     let e = home::read_home(&*w.global, w.acme).await.unwrap().unwrap();
@@ -440,7 +441,7 @@ async fn the_loop_drops_the_standby_and_reports_what_is_left() {
         .unwrap();
     assert!(maps.kvs.is_empty(), "the standby map in sin2 is gone");
     let b = ResidencyBlock::of(&e.raw).unwrap();
-    assert_eq!(b.state, "converging");
+    assert_eq!(b.state, "violated");
     assert!(
         b.pending.iter().any(|p| p.contains("move the home")),
         "{b:?}"
@@ -495,11 +496,8 @@ fn a_child_is_created_only_inside_its_parents_set() {
 /// start) still stops the home change.
 #[tokio::test]
 async fn commit_points_refuse_a_disallowed_target() {
-    use crate::failover::promote::{Guard, NoHooks, Promoted, Promotion, promote};
     let w = world().await;
-    // The decision was taken (acme sin1 -> sin2, epoch 1); then an operator
-    // restricts acme to the EU.
-    let e = home::read_home(&*w.global, w.acme).await.unwrap().unwrap();
+    // An operator restricts acme to the EU.
     home::update_home(&*w.global, w.acme, |x| {
         x.raw.insert(
             "residency".into(),
@@ -509,20 +507,6 @@ async fn commit_points_refuse_a_disallowed_target() {
     })
     .await
     .unwrap();
-    let p = Promotion::single_etcd(
-        &w.mem,
-        Guard::Store(Arc::clone(&w.global)),
-        Arc::new(NoHooks),
-    );
-    let r = promote(&p, "f1", w.acme, &dc("sin1"), &dc("sin2"), e.epoch)
-        .await
-        .unwrap();
-    assert!(
-        matches!(&r, Promoted::Skipped(why) if why.contains("residency")),
-        "{r:?}"
-    );
-    let after = home::read_home(&*w.global, w.acme).await.unwrap().unwrap();
-    assert_eq!(after.home_dc, dc("sin1"), "never committed");
     // A DC move: the directory says migrating to sin2 (started before the
     // policy); its commit is rejected.
     home::update_home(&*w.global, w.acme, |x| {
@@ -549,81 +533,6 @@ async fn commit_points_refuse_a_disallowed_target() {
         matches!(&c, home::HomeCommit::Rejected(why) if why.contains("residency")),
         "{c:?}"
     );
-}
-
-/// The move's start refuses a target outside the residency (39550), and a
-/// standby or manual failover there (39505).
-#[tokio::test]
-async fn starts_refuse_a_disallowed_target() {
-    let w = world().await;
-    home::update_home(&*w.global, w.acme, |x| {
-        x.raw.insert(
-            "residency".into(),
-            json!({"policy": "jurisdiction = \"SG\"", "allowed_dcs": ["sin1", "sin2"]}),
-        );
-        Ok(true)
-    })
-    .await
-    .unwrap();
-    let sin1: Arc<dyn MetaStore> = TierView::over(&w.mem, Tier::Dc(dc("sin1")));
-    let moves = DcMoves::new(
-        dc("sin1"),
-        sin1,
-        Arc::clone(&w.global),
-        Arc::new(SystemClock),
-        None,
-    );
-    let e = moves
-        .start(
-            w.acme,
-            "acme",
-            &MoveTenantRequest {
-                to: "fra1".into(),
-                dry_run: true,
-                ..MoveTenantRequest::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Some(SprigCode::TenantMoveRefused));
-    assert!(e.message.contains("residency"), "{}", e.message);
-    let role = crate::failover::role::FailoverRole::new(
-        dc("sin1"),
-        "ctl-sin1".into(),
-        crate::runtime::Stores {
-            dc: Arc::clone(&w.mem),
-            global: Arc::clone(&w.global),
-        },
-        Arc::new(SystemClock),
-        None,
-        true,
-    );
-    let e = role
-        .add_standby(
-            "acme",
-            &crate::failover::manual::StandbyRequest {
-                dc: dc("fra1"),
-                cluster: ClusterId::new("fra1-c1").unwrap(),
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Some(SprigCode::FailoverRefused));
-    assert!(e.message.contains("residency"), "{}", e.message);
-    let e = role
-        .failover_tenant(
-            "acme",
-            &crate::failover::manual::FailoverRequest {
-                to: dc("fra1"),
-                accept_data_loss: true,
-                old_home_fenced: true,
-                dry_run: true,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Some(SprigCode::FailoverRefused));
-    assert!(e.message.contains("residency"), "{}", e.message);
 }
 
 /// The change feed: a subscription can't be registered in a DC tier the

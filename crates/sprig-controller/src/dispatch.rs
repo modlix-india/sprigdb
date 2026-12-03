@@ -124,7 +124,9 @@ impl fmt::Display for JobState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobClass {
-    /// Copies (`mover.max_copies_per_cluster`).
+    /// The mover's copies. No job has this class since sprig-mover went
+    /// (P3 slice 13); kept so stored jobs and workers' slot reports still
+    /// decode. No per-cluster limit.
     Copy,
     /// Index and search builds (`auto_index.max_builds_per_cluster`).
     Build,
@@ -862,9 +864,12 @@ impl Reconciler for Dispatch {
 fn slot_limit(cx: &LoopCx, class: JobClass) -> Option<u32> {
     let s = cx.settings();
     match class {
-        JobClass::Copy => Some(s.max_copies_per_cluster),
         JobClass::Build => Some(s.max_builds_per_cluster),
-        JobClass::Recovery | JobClass::Other | JobClass::Consumer | JobClass::Search => None,
+        JobClass::Copy
+        | JobClass::Recovery
+        | JobClass::Other
+        | JobClass::Consumer
+        | JobClass::Search => None,
     }
 }
 

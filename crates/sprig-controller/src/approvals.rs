@@ -373,52 +373,6 @@ impl ControllerApprovals {
     }
 }
 
-/// Reports DC moves (`dc.move`) done: the decider starts approved moves
-/// itself; the item is applied once the tenant's home is the target.
-#[derive(Debug)]
-pub struct DcMoveProgress {
-    directory: Directory,
-}
-
-impl DcMoveProgress {
-    /// Over the directory.
-    #[must_use]
-    pub fn new(directory: Directory) -> Self {
-        Self { directory }
-    }
-}
-
-#[async_trait::async_trait]
-impl Applier for DcMoveProgress {
-    fn pushes(&self) -> bool {
-        false
-    }
-    async fn revalidate(&self, _rec: &Recommendation) -> Result<Option<String>> {
-        Ok(None)
-    }
-    async fn apply(&self, _rec: &Recommendation) -> Result<()> {
-        Ok(())
-    }
-    async fn progress(&self, rec: &Recommendation) -> Result<Option<(bool, String)>> {
-        let (Some(t), Some(to)) = (
-            rec.subject.tenant,
-            rec.action
-                .machine
-                .get("to")
-                .and_then(serde_json::Value::as_str),
-        ) else {
-            return Ok(Some((false, "the item names no tenant or target".into())));
-        };
-        Ok(match self.directory.get(t).await? {
-            Some(e) if e.body().home_dc.as_str() == to => {
-                Some((true, format!("the tenant's home is now {to}")))
-            }
-            Some(_) => None,
-            None => Some((false, "the tenant is gone".into())),
-        })
-    }
-}
-
 static PROCESS: std::sync::OnceLock<Arc<ControllerApprovals>> = std::sync::OnceLock::new();
 
 /// Makes `a` the process's approvals, for loops built far from the role's

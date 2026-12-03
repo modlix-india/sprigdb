@@ -187,6 +187,7 @@ impl Cx<'_> {
             outer_dep: None,
             pending: Vec::new(),
             hidden: false,
+            subs: Vec::new(),
             derived_id: None,
         })
     }

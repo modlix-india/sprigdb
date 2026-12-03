@@ -44,7 +44,7 @@ impl PassSession {
                 }
                 None => reader::raise_session_token(t),
             };
-            self.bs(cx).vars_mut().user_vars.insert(
+            self.sv_init(cx).user_vars.insert(
                 reader::TOKEN_VAR.to_owned(),
                 VarValue::Integer(now.to_string()),
             );
@@ -55,7 +55,7 @@ impl PassSession {
                 Some(r) => r.token(),
                 None => reader::session_token(),
             };
-            self.bs(cx).vars_mut().user_vars.insert(
+            self.sv_init(cx).user_vars.insert(
                 reader::TOKEN_VAR.to_owned(),
                 VarValue::Integer(t.to_string()),
             );
@@ -128,7 +128,7 @@ impl PassSession {
         }
         let token = reader::session_token();
         let db = self.current_logical();
-        let vars = self.bs(cx).vars().vars.clone();
+        let vars = self.sv_init(cx).vars.clone();
         let sh = cx.session.ship.mysql.as_mut()?;
         match sh.run(sql, token, db.as_deref(), &vars, status, out).await {
             Ok(crate::ship::Shipped::Done) => {

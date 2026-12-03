@@ -7,7 +7,7 @@ sidebar:
 
 # Residency
 
-A residency policy keeps a tenant's data, and its credentials, inside a chosen set of data centres: those in one jurisdiction, one country, or a named list. SprigDB checks the policy at every point where the tenant's data could move to another data centre, so a home move, a standby, a shard move, a failover or a sink can't take it outside. Use it for customers bound by data-protection or sovereignty rules.
+A residency policy keeps a tenant's data, and its credentials, inside a chosen set of data centres: those in one jurisdiction, one country, or a named list. SprigDB checks the policy at every point where the tenant's data could go to another data centre, so a new tenant's home, a login, a change feed, a sink or inherited data can't take it outside. Use it for customers bound by data-protection or sovereignty rules.
 
 ## Data-centre tags
 
@@ -104,11 +104,7 @@ Each path that could put a tenant's data in another data centre checks the allow
 
 | Path | Check |
 |---|---|
-| Moving the tenant's home to another data centre | The target must be allowed, at the start and again at commit (`ER_SPRIG_TENANT_MOVE_REFUSED`, 39550) |
-| Placement and the balancer | No node or cluster in a data centre outside the set |
-| Standbys | No standby is created outside the set, and existing ones there are dropped |
-| Automatic data-centre failover | Standbys outside the set are never promoted |
-| Manual failover | The target must be allowed (`ER_SPRIG_FAILOVER_REFUSED`, 39505) |
+| A new tenant's home | Only data centres in the set are chosen |
 | New child tenants | The child's home must be in the parent's set (39507) |
 | Logins | Credentials stay in allowed data centres (below) |
 | Change feeds | A feed can't be read in a data centre outside the set (39507) |
@@ -130,27 +126,24 @@ With `residency.cross_tenant_messaging_strict = on` (global, operator only), a p
 A controller in each data centre runs a residency loop for the tenants homed there, every 10 seconds while a tenant isn't compliant, and again whenever the directory or a data centre's record changes:
 
 1. re-resolve the allowed set (data-centre tags may have changed);
-2. drop standbys outside the set;
-3. start a move of the tenant's home if it is outside the set, whatever `migration.mode` says;
-4. pause change-feed subscriptions read in data centres outside the set;
-5. move shards off clusters in data centres that left the set, through the balancer.
+2. drop standby records outside the set (left from the earlier MariaDB layout);
+3. pause change-feed subscriptions read in data centres outside the set.
 
-Steps 2, 3 and 5 move data between data centres or MariaDB clusters, which isn't built on SprigDB's storage engine yet: a tenant on the engine keeps its data in its home data centre, so choose the home with the residency in mind when you create the tenant.
+A tenant's home doesn't move: when a change puts the home outside the set, the tenant is reported `violated`, with "the home must move to `<dc>`, and DC moves are not available" in `pending`. Moving a home to another data centre is planned for N3; until then, choose the home with the residency in mind when you create the tenant.
 
 `sprigctl tenant residency <tenant>` shows the state:
 
 | State | Meaning |
 |---|---|
 | `compliant` | Everything is inside the allowed set |
-| `converging` | Moves are under way; `pending` lists them |
-| `violated` | Something is outside the set and can't be moved yet; `pending` says what |
+| `converging` | Corrections are under way; `pending` lists them |
+| `violated` | Something is outside the set and can't be moved; `pending` says what |
 
 | Metric | Meaning |
 |---|---|
 | `sprig_controller_residency_tenants{state}` | Tenants by state |
 | `sprig_controller_residency_changes_total` | Policy changes applied |
-| `sprig_controller_residency_violations_total{point}` | Corrections the residency loop made, by kind: `standby` dropped, `home` move started, `feed` paused |
-| `sprig_controller_residency_remote_traffic_total` | Times the best data centre for a tenant's traffic was outside its residency, so the tenant wasn't moved there |
+| `sprig_controller_residency_violations_total{point}` | Corrections the residency loop made, by kind: `standby` dropped, `feed` paused |
 
 ## Logins from other data centres
 
@@ -170,15 +163,9 @@ Every protocol's login follows residency. Most hand off; some can't, because the
 An API key or token is checked in the allowed data centre over the handoff, as a password is. Handoffs that can't be relayed are counted in `sprig_auth_handoffs_total` with outcome `not_relayable`. 
 A handoff carries whether the client presented a verified certificate, with its subject and issuer, so accounts with `REQUIRE X509`, `REQUIRE SUBJECT` or `REQUIRE ISSUER` are checked in the allowed data centre as on a direct login (see [Client certificates](tls.md#client-certificates)). A gateway of an earlier release hands off no subject or issuer, so `REQUIRE SUBJECT` and `REQUIRE ISSUER` accounts are refused through it until it is upgraded. After a login, statements go to the tenant's clusters in its home data centre as for any tenant.
 
-## What happens on failover
+## Failover
 
-Residency is part of every failover decision:
-
-- **Automatic data-centre failover** considers only standbys in allowed data centres. A tenant whose only up-to-date standby is outside the set is not failed over: it stays fenced in the lost data centre until that comes back, or an operator acts. The failover's decision records "`<dc>`: outside the tenant's residency".
-- **The promotion's commit point** re-reads the residency in force, so a policy changed during a failover is respected.
-- **Manual failover** to a data centre outside the set is refused with `ER_SPRIG_FAILOVER_REFUSED` (39505).
-
-Plan standbys accordingly: a tenant pinned to the EU needs its standby in another EU data centre to survive the loss of its home. See [Failover](../operate/failover.md).
+Failing a tenant over to another data centre is planned for N3; it will promote only copies in allowed data centres. Within a data centre, failover is Raft's and keeps the data where it is. See [Failover](../operate/failover.md).
 
 ## Settings and errors
 
@@ -189,10 +176,8 @@ Plan standbys accordingly: a tenant pinned to the EU needs its standby in anothe
 | Code | Name | Meaning |
 |---|---|---|
 | 39302 | `ER_SPRIG_REMOTE_ACCESS_DENIED` | A login at a gateway outside the allowed data centres, with remote access denied |
-| 39505 | `ER_SPRIG_FAILOVER_REFUSED` | A manual failover to a data centre outside the set |
 | 39506 | `ER_SPRIG_RESIDENCY_INVALID` | The policy doesn't parse |
 | 39507 | `ER_SPRIG_RESIDENCY_UNSATISFIABLE` | No data centre satisfies the policy and its ancestors', a step can't comply, or a feed is read outside the set |
-| 39550 | `ER_SPRIG_TENANT_MOVE_REFUSED` | A home move to a data centre outside the set |
 | 39214 | `ER_SPRIG_SINK_RESIDENCY` | A sink destination outside the policy |
 | 39243 | `ER_SPRIG_INHERIT_RESIDENCY` | Inherited data or a message would land outside the set |
 | 39889 | `ER_SPRIG_SHARE_RESIDENCY_CONFLICT` | A share conflicts with a residency policy |

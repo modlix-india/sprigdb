@@ -512,8 +512,7 @@ impl PassSession {
             .entry
             .as_ref()
             .map(|b| String::from_utf8_lossy(b).into_owned());
-        let bs = self.bs(cx);
-        let sv = bs.vars();
+        let sv = &*self.sv_init(cx);
         let get = |k: &str| sv.vars.get(k).cloned().unwrap_or_default();
         let (secs, _) = crate::engine::temporal::now();
         let now = crate::engine::temporal::from_timestamp(
@@ -1199,8 +1198,8 @@ impl PassSession {
     }
 
     fn sp_use(&mut self, db: Option<String>) {
-        if let Some(bs) = self.bs.as_mut() {
-            bs.vars_mut().schema = None;
+        if let Some(v) = self.sv_mut() {
+            v.schema = None;
         }
         if let Some(ts) = self.tenant.as_deref_mut()
             && ts.current != db
@@ -2358,6 +2357,7 @@ impl PassSession {
                 defs,
                 rows: vec![row],
                 no_index: false,
+                conds: Vec::new(),
             }));
         }
         // STATUS: every routine of the kind in the tenant's databases.
@@ -2495,6 +2495,7 @@ impl PassSession {
             defs,
             rows,
             no_index: !mysql,
+            conds: Vec::new(),
         };
         match info.filter.clone() {
             Some(range) => {

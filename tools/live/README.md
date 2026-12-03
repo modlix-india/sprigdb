@@ -64,8 +64,8 @@ on demand, the others.
 ## Tests that still need an environment of their own
 
 Most live tests were written for the stacks before the engine (MariaDB
-clusters on Compose, `deploy/compose/integration.sh`) or for one agent's
-private deployment, and read variables no suite above sets. They are
+clusters on Compose) or for one agent's private deployment, and read
+variables no suite above sets. They are
 ignored like the rest; run one by setting the variables its `#[ignore]`
 text names and
 
@@ -73,9 +73,11 @@ text names and
 cargo test -p <crate> --test <file> -- --ignored <test name>
 ```
 
-CI's MariaDB jobs (`integration`, `m03`, `studio-e2e`, on demand and
-weekly) run the ones `deploy/compose/integration.sh` serves, with
-`--run-ignored all` and the `ci-s1` profile of `.config/nextest.toml`.
+CI's MariaDB jobs `integration`, `three-dc`, `connectors`, `m03` and `m04`
+were removed with the MariaDB backend; `studio-e2e` still starts the
+Compose `single` profile until Studio's harness moves to this stack. The
+tests that check engine behaviour are being ported to suites here; the
+ones that need MariaDB go with its code.
 
 Some tests are not marked, on purpose: child processes that a kill test
 starts through the test harness (`*_child`), tools that run through the

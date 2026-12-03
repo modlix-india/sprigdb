@@ -53,8 +53,6 @@ sprig-queues = { path = "../sprig-queues" }
 # The sink index the sinks loop reads.
 sprig-sinks = { path = "../sprig-sinks" }
 sprig-meta.workspace = true
-# `mover.max_copies_per_cluster` is sprig-mover's key.
-sprig-mover.workspace = true
 # The tenant map a move starts from.
 sprig-shard.workspace = true
 sprig-provision.workspace = true

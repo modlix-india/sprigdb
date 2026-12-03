@@ -43,7 +43,6 @@ pub mod session;
 pub mod settings_sql;
 // Sinks whose owner lost access (39229).
 pub mod sink_owners;
-pub mod stored_names;
 #[cfg(test)]
 pub(crate) mod testcache;
 
@@ -320,7 +319,7 @@ impl TenantServices {
         // under the catalog lock.
         let ddl = DdlEngine::new(catalog.clone(), Arc::clone(&clock))
             .with_check(sprig_inherit::guard::SharedCheck::shared());
-        let ddl = ddl_owners::owned(ddl, &dc, &stores.dc, &locator);
+        let ddl = ddl_owners::owned(ddl, &dc, &stores.dc);
         // SPRIG SET auth.authorizer only names an engine every
         // live gateway knows.
         let writer = TenantSettingsWriter::new(
@@ -353,10 +352,6 @@ impl TenantServices {
             peers: std::sync::OnceLock::new(),
             _follow: follow,
         });
-        // Rows of cross-tenant outboxes a lost commit hook
-        // left behind.
-        crate::inherited::outbox::start_sweeper(&svc);
-        crate::inherited::broadcast::start_fan_out(&svc);
         crate::exec::start_inherited_broadcasts(&svc);
         crate::stream_peer::init(&svc);
         crate::stream_outbox::start();

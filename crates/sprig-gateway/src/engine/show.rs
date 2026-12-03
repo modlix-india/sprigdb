@@ -17,6 +17,9 @@ pub(crate) struct Answer {
     pub rows: Vec<Bytes>,
     /// The server marks the answer `SERVER_QUERY_NO_INDEX_USED`.
     pub no_index: bool,
+    /// Conditions the statement leaves in the diagnostics area (logical
+    /// names), counted in its end-of-rows packet.
+    pub conds: Vec<crate::tenant::session::LocalWarning>,
 }
 
 fn lenenc_str(b: &mut BytesMut, s: &[u8]) {
@@ -94,6 +97,7 @@ pub(crate) fn create_table(name: &str, text: &str) -> Answer {
             Some(text.as_bytes()),
         ])],
         no_index: false,
+        conds: Vec::new(),
     }
 }
 
@@ -135,6 +139,7 @@ pub(crate) fn create_view(name: &str, text: &str, cs: &str, coll: &str) -> Answe
             Some(coll.as_bytes()),
         ])],
         no_index: false,
+        conds: Vec::new(),
     }
 }
 
@@ -162,6 +167,7 @@ pub(crate) fn create_database(name: &str, text: &str) -> Answer {
             Some(text.as_bytes()),
         ])],
         no_index: false,
+        conds: Vec::new(),
     }
 }
 
@@ -419,6 +425,7 @@ pub(crate) fn columns(def: &Def, full: bool, like: Option<&dyn Fn(&str) -> bool>
         defs,
         rows,
         no_index: true,
+        conds: Vec::new(),
     }
 }
 
@@ -551,6 +558,7 @@ pub(crate) fn index(def: &Def, rows_estimate: u64) -> Answer {
         defs,
         rows: out,
         no_index: true,
+        conds: Vec::new(),
     }
 }
 
@@ -612,6 +620,7 @@ pub(crate) fn tables_typed(
         defs,
         rows,
         no_index: true,
+        conds: Vec::new(),
     }
 }
 

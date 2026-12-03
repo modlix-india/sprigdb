@@ -867,8 +867,7 @@ impl PassSession {
         let lock_wait = self.eng.lock_wait;
         let results_set = self.eng.results_set;
         let v = {
-            let bs = self.bs(cx);
-            let sv = bs.vars();
+            let sv = &*self.sv_init(cx);
             let get = |k: &str| sv.vars.get(k).map(String::as_str);
             let off =
                 |v: Option<&str>| v.is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0");

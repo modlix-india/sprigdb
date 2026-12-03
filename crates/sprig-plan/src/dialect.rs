@@ -213,6 +213,51 @@ fn value_for(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
     }))
 }
 
+/// `TRIM(BOTH | LEADING | TRAILING FROM s)` (no string to remove: spaces,
+/// as both servers read it) at the parser's place, as a call of `TRIM`,
+/// `LTRIM` or `RTRIM` covering the words as written (its column's name);
+/// `None` (nothing consumed) otherwise. The parser takes only the form
+/// with a string before `FROM`.
+fn trim_from(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let first = parser.peek_nth_token(0);
+    if !word(&first.token, "TRIM") || parser.peek_nth_token(1).token != Token::LParen {
+        return None;
+    }
+    let side = parser.peek_nth_token(2).token;
+    let func = if word(&side, "BOTH") {
+        "TRIM"
+    } else if word(&side, "LEADING") {
+        "LTRIM"
+    } else if word(&side, "TRAILING") {
+        "RTRIM"
+    } else {
+        return None;
+    };
+    if !word(&parser.peek_nth_token(3).token, "FROM") {
+        return None;
+    }
+    let start = first.span.start;
+    for _ in 0..4 {
+        parser.advance_token();
+    }
+    let arg = match parser.parse_expr() {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e)),
+    };
+    let close = parser.peek_token();
+    if let Err(e) = parser.expect_token(&Token::RParen) {
+        return Some(Err(e));
+    }
+    let mut f = call(func, vec![arg]);
+    if let Expr::Function(x) = &mut f
+        && let Some(ast::ObjectNamePart::Identifier(i)) = x.name.0.first_mut()
+    {
+        i.span = sqlparser::tokenizer::Span::new(start, close.span.end);
+    }
+    Some(Ok(f))
+}
+
 impl Dialect for SprigMySql {
     fn dialect(&self) -> std::any::TypeId {
         std::any::TypeId::of::<MySqlDialect>()
@@ -240,6 +285,9 @@ impl Dialect for SprigMySql {
         // MariaDB's `NEXT VALUE FOR s` and `PREVIOUS VALUE FOR s`: calls of
         // `NEXTVAL(s)` and `LASTVAL(s)`.
         if let Some(f) = value_for(parser) {
+            return Some(f);
+        }
+        if let Some(f) = trim_from(parser) {
             return Some(f);
         }
         None
@@ -432,6 +480,29 @@ mod tests {
         // A literal built without a span counts as `0x..`.
         let built = ast::Value::HexStringLiteral("31".into()).with_empty_span();
         assert!(!hex_quoted(&built));
+    }
+
+    /// `TRIM(BOTH | LEADING | TRAILING FROM s)`, which Hibernate writes
+    /// (SE1294): spaces trimmed, as `TRIM`, `LTRIM`, `RTRIM`.
+    #[test]
+    fn trim_from_without_a_string_parses() {
+        assert_eq!(
+            one("SELECT trim(BOTH from c.n) FROM t"),
+            "SELECT TRIM(c.n) FROM t"
+        );
+        assert_eq!(
+            one("SELECT TRIM(LEADING FROM ' x ')"),
+            "SELECT LTRIM(' x ')"
+        );
+        assert_eq!(
+            one("SELECT trim(trailing from concat(a, 'b')) FROM t"),
+            "SELECT RTRIM(concat(a, 'b')) FROM t"
+        );
+        // The form with a string is the parser's own.
+        assert_eq!(
+            one("SELECT TRIM(BOTH 'x' FROM 'xax')"),
+            "SELECT TRIM(BOTH 'x' FROM 'xax')"
+        );
     }
 
     #[test]

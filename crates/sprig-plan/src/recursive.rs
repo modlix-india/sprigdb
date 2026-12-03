@@ -639,6 +639,7 @@ impl<'a> Cx<'a> {
             outer_dep: None,
             pending: Vec::new(),
             hidden: false,
+            subs: Vec::new(),
             derived_id: Some(id),
         })
     }
@@ -784,6 +785,7 @@ impl<'a> Cx<'a> {
             outer_dep: None,
             pending: Vec::new(),
             hidden: false,
+            subs: Vec::new(),
             derived_id: first_id,
         })
     }

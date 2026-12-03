@@ -21,8 +21,6 @@ sprig-catalog.workspace = true
 sprig-common.workspace = true
 # Recommendations live in the DC tier (`/sprig/dc/<dc>/recommendations/`).
 sprig-meta.workspace = true
-# The `Mover`: the real executor of planned moves.
-sprig-mover.workspace = true
 sprig-settings.workspace = true
 # Shard maps and schema names.
 sprig-shard.workspace = true

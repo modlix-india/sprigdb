@@ -262,6 +262,9 @@ pub(crate) enum RelKind {
     /// `JSON_TABLE(...)`: rows made from a document, again for each row of
     /// the items it reads.
     JsonTable(Rc<crate::jsontable::JtRel>),
+    /// A `LATERAL` derived table that reads earlier items: its rows made
+    /// again for each row of the items it reads.
+    Lateral(Rc<crate::lateral::LateralRel>),
 }
 
 /// A column a `FROM` item shows under a name.
@@ -302,8 +305,54 @@ pub(crate) struct Rel {
     pub(crate) pending: Vec<Expr>,
     /// Whether `*` leaves the item out (a subquery turned into a join).
     pub(crate) hidden: bool,
+    /// A join in parentheses held as one item (see [`crate::nested`]):
+    /// each member's name, its database and table when it is a stored
+    /// table, and its columns among the item's.
+    pub(crate) subs: Vec<SubRel>,
     /// The query block number shown by `EXPLAIN` for a derived table.
     pub(crate) derived_id: Option<usize>,
+}
+
+/// A member of a join in parentheses held as one `FROM` item.
+#[derive(Debug, Clone)]
+pub(crate) struct SubRel {
+    pub(crate) alias: String,
+    pub(crate) qualified: Option<(String, String)>,
+    pub(crate) cols: std::ops::Range<usize>,
+}
+
+impl Rel {
+    /// The columns a qualified name `table.col` reaches in this item: all
+    /// of them when the item is named `table`, a member's when one is.
+    pub(crate) fn named(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Option<std::ops::Range<usize>> {
+        let db_ok = |q: &Option<(String, String)>| {
+            schema.is_none_or(|s| q.as_ref().is_some_and(|(db, _)| db.eq_ignore_ascii_case(s)))
+        };
+        if self.hidden {
+            return None;
+        }
+        if self.subs.is_empty() {
+            return (self.alias.eq_ignore_ascii_case(table) && db_ok(&self.qualified))
+                .then_some(0..self.cols.len());
+        }
+        self.subs
+            .iter()
+            .find(|m| m.alias.eq_ignore_ascii_case(table) && db_ok(&m.qualified))
+            .map(|m| m.cols.clone())
+    }
+
+    /// Every name the item answers to (a nested join's members' names).
+    pub(crate) fn names(&self) -> Vec<&str> {
+        if self.subs.is_empty() {
+            vec![self.alias.as_str()]
+        } else {
+            self.subs.iter().map(|m| m.alias.as_str()).collect()
+        }
+    }
 }
 
 /// A column an unqualified name can reach: `rel`'s column `col`.
@@ -505,18 +554,13 @@ impl Scope<'_> {
     }
 
     fn qualified(&self, schema: Option<&str>, table: &str, name: &str) -> Option<Expr> {
-        let rel = self.rels.iter().enumerate().find_map(|(i, r)| {
-            let hit = self.visible.contains(&i)
-                && !r.hidden
-                && r.alias.eq_ignore_ascii_case(table)
-                && schema.is_none_or(|s| {
-                    r.qualified
-                        .as_ref()
-                        .is_some_and(|(db, _)| db.eq_ignore_ascii_case(s))
-                });
-            hit.then_some(r)
+        let (rel, range) = self.rels.iter().enumerate().find_map(|(i, r)| {
+            if !self.visible.contains(&i) {
+                return None;
+            }
+            r.named(schema, table).map(|range| (r, range))
         })?;
-        rel.cols
+        rel.cols[range]
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(name))
             .map(|c| c.expr.clone())
@@ -606,7 +650,7 @@ fn truth_type(maria: bool, len: u32, nullable: bool) -> ExprType {
 }
 
 /// A scope's identity, for telling the blocks of a statement apart.
-fn scope_id(s: &Scope<'_>) -> *const () {
+pub(crate) fn scope_id(s: &Scope<'_>) -> *const () {
     std::ptr::from_ref(s).cast()
 }
 
@@ -1728,6 +1772,23 @@ impl Cx<'_> {
                 format!("FUNCTION {db}.{written} does not exist"),
             ));
         }
+        // MariaDB has no such function: its 1305, named in the current
+        // database (SE1286).
+        if self.maria()
+            && sprig_exec::error::MYSQL_ONLY_FUNCTIONS
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&name))
+        {
+            let written = object_name(&f.name)?.join(".");
+            return Err(SqlError::new(
+                1305,
+                "42000",
+                match self.catalog.default_schema() {
+                    Some(db) => format!("FUNCTION {db}.{written} does not exist"),
+                    None => format!("FUNCTION {written} does not exist"),
+                },
+            ));
+        }
         if let Some(e) = self.unit_call(&name, args, x)? {
             return Ok(e);
         }
@@ -1787,7 +1848,7 @@ impl Cx<'_> {
                 };
                 self.vector_of(&b.rels, c.slot, depth + 1)
             }
-            RelKind::JsonTable(_) => None,
+            RelKind::JsonTable(_) | RelKind::Lateral(_) => None,
         }
     }
 

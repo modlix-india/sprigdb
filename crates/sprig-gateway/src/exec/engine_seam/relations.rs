@@ -470,9 +470,6 @@ impl PassSession {
             .vis(ts.visibility(self.persona))
             .sessions(&sessions)
             .visible(&visible)
-            .stored_names(crate::tenant::stored_names::ready(
-                &ts.principal.backend.cluster,
-            ))
             .oracle(self.oracle_mode());
         let p = plan(text, &pctx).map_err(SprigError::from)?;
         let [sp] = p.statements.as_slice() else {

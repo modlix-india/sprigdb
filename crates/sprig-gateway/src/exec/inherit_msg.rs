@@ -1452,11 +1452,7 @@ impl PassSession {
                     .ok_or_else(|| {
                         target_err(format!("no definition {} {db}.{name}", kind.as_str()))
                     })?;
-                let rows = if crate::amqp::queues::messages_on_engine(def.declarer.0) {
-                    bcast::show(svc, &def).await?
-                } else {
-                    inherited::broadcast::show(svc, &def).await?
-                };
+                let rows = bcast::show(svc, &def).await?;
                 Ok(Reply::Rows(
                     vec![
                         "Broadcast",
@@ -1529,63 +1525,6 @@ impl PassSession {
                 ))
             }
         }
-    }
-}
-
-impl PassSession {
-    /// Writes `recs` for `dest` into this tenant's cross-tenant outbox,
-    /// through this session (in its transaction): in database `db` when the
-    /// tenant has it, else the session's current one. The commit hook
-    /// forwards them ([`inherited::outbox`]).
-    async fn xo_publish(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        svc: &Arc<TenantServices>,
-        cat: &Arc<TenantCatalog>,
-        db: &str,
-        dest: &inherited::outbox::Dest,
-        recs: Vec<Publish>,
-    ) -> Result<()> {
-        let me = cat.tenant;
-        let lctn = self
-            .tenant
-            .as_deref()
-            .is_some_and(TenantSession::lower_case_table_names);
-        let current = self.current_logical();
-        let row = cat
-            .database(&database_key(db, lctn))
-            .or_else(|| {
-                current
-                    .as_deref()
-                    .and_then(|c| cat.database(&database_key(c, lctn)))
-            })
-            .cloned()
-            .ok_or_else(|| {
-                SprigError::standard(
-                    1046,
-                    *b"3D000",
-                    format!(
-                        "No database selected: a publish into another tenant inside a \
-                         transaction goes through an outbox in one of this tenant's \
-                         databases ('{db}' or the current one)"
-                    ),
-                )
-            })?;
-        let schema = sprig_catalog::ddl::shard_schemas(me, &row)
-            .first()
-            .map(ToString::to_string)
-            .ok_or_else(|| SprigError::internal("a database without a shard"))?;
-        let cluster = svc.locator.cluster(me).await?;
-        inherited::outbox::ensure_table(svc, me, &schema, &cluster).await?;
-        let rows: Vec<([u8; 16], inherited::outbox::Dest, Publish)> = recs
-            .into_iter()
-            .map(|r| (inherited::outbox::new_id(), dest.clone(), r))
-            .collect();
-        let ids = rows.iter().map(|(i, _, _)| *i).collect();
-        let sql = inherited::outbox::insert_sql(&row.name, &rows);
-        self.run_checked(cx, &sql, true).await?;
-        inherited::outbox::note(u64::from(cx.session.id.0), svc, me, &schema, ids);
-        Ok(())
     }
 }
 
@@ -1929,40 +1868,24 @@ impl PassSession {
                     ts_ms: None,
                 };
                 let form = inherited::broadcast::Form::default();
-                if crate::amqp::queues::messages_on_engine(me.0) {
-                    // The broadcast log on the engine, in the session's
-                    // engine transaction when one is open.
-                    let tx = if self.offsets_in_transaction() {
-                        Some(self.eng.txn.open_tx().ok_or_else(engine_txn_needed)?)
-                    } else {
-                        None
-                    };
-                    bcast::publish_message(
-                        &svc,
-                        &def,
-                        me,
-                        &my_name,
-                        form,
-                        m,
-                        &String::from_utf8_lossy(rec.key.as_deref().unwrap_or_default()),
-                        tx.map(crate::engine::store::Tx::engine_txn),
-                    )
-                    .await?;
-                } else if self.offsets_in_transaction() {
-                    let bytes = rec.value.as_ref().map_or(0, Vec::len);
-                    inherited::broadcast::check_limits(&svc, &def, me, bytes, form).await?;
-                    let dest = inherited::outbox::Dest::Broadcast {
-                        def_tenant: def.declarer.0,
-                        def_object: def.object_id,
-                        publisher: me.0,
-                        form,
-                    };
-                    let current = self.current_logical().unwrap_or_else(|| db.clone());
-                    self.xo_publish(cx, &svc, &cat, &current, &dest, vec![rec])
-                        .await?;
+                // The broadcast log on the engine, in the session's engine
+                // transaction when one is open.
+                let tx = if self.offsets_in_transaction() {
+                    Some(self.eng.txn.open_tx().ok_or_else(engine_txn_needed)?)
                 } else {
-                    inherited::broadcast::publish_now(&svc, &def, me, form, &rec).await?;
-                }
+                    None
+                };
+                bcast::publish_message(
+                    &svc,
+                    &def,
+                    me,
+                    &my_name,
+                    form,
+                    m,
+                    &String::from_utf8_lossy(rec.key.as_deref().unwrap_or_default()),
+                    tx.map(crate::engine::store::Tx::engine_txn),
+                )
+                .await?;
                 Ok(Some(1))
             }
             Some((t, key)) if t != my_name && t != me.0.to_string() => {
@@ -1996,48 +1919,26 @@ impl PassSession {
                     .await
                     .map(Some);
                 }
-                if crate::amqp::queues::messages_on_engine(tid.0) {
-                    // Inside a transaction, on the engine: the member's
-                    // queue outbox row is a plain write of the session's
-                    // engine transaction (in the member's unit), so it
-                    // exists only if the transaction commits; the
-                    // member's forwarder routes it then.
-                    if self.eng.txn.open_tx().is_none() {
-                        return Err(engine_txn_needed());
-                    }
-                    let (v, store) =
-                        Box::pin(inherited::mq::engine_vhost(&svc, &tchain, &db)).await?;
-                    let row = inherited::mq::outbox_row(
-                        inherited::outbox::new_id(),
-                        &stamped.exchange,
-                        &stamped,
-                    );
-                    let tx = self.eng.txn.open_tx().ok_or_else(engine_txn_needed)?;
-                    inherited::mq::txn_put(tx.engine_txn(), store.txn_publish(&row))?;
-                    if let Some(q) = svc.mq.get() {
-                        let r = v.vhost();
-                        q.note_txn_publish(u64::from(cx.session.id.0), r.tenant, r.db_id);
-                    }
-                    return Ok(Some(1));
+                // Inside a transaction, on the engine: the member's
+                // queue outbox row is a plain write of the session's
+                // engine transaction (in the member's unit), so it
+                // exists only if the transaction commits; the
+                // member's forwarder routes it then.
+                if self.eng.txn.open_tx().is_none() {
+                    return Err(engine_txn_needed());
                 }
-                // Inside a transaction: through this tenant's cross-tenant
-                // outbox; forwarded into the member's queue outbox once
-                // the transaction commits.
-                let rec = Publish {
-                    key: Some(stamped.routing_key.clone().into_bytes()),
-                    value: Some(stamped.body.to_vec()),
-                    headers: Some(inherited::mq::xo_headers(&stamped)),
-                    partition: None,
-                    ts_ms: None,
-                };
-                let dest = inherited::outbox::Dest::Exchange {
-                    tenant: tid.0,
-                    db: db.clone(),
-                    exchange: stamped.exchange.clone(),
-                };
-                let current = self.current_logical().unwrap_or_else(|| db.clone());
-                self.xo_publish(cx, &svc, &cat, &current, &dest, vec![rec])
-                    .await?;
+                let (v, store) = Box::pin(inherited::mq::engine_vhost(&svc, &tchain, &db)).await?;
+                let row = inherited::mq::outbox_row(
+                    inherited::outbox::new_id(),
+                    &stamped.exchange,
+                    &stamped,
+                );
+                let tx = self.eng.txn.open_tx().ok_or_else(engine_txn_needed)?;
+                inherited::mq::txn_put(tx.engine_txn(), store.txn_publish(&row))?;
+                if let Some(q) = svc.mq.get() {
+                    let r = v.vhost();
+                    q.note_txn_publish(u64::from(cx.session.id.0), r.tenant, r.db_id);
+                }
                 Ok(Some(1))
             }
             Some((_, key)) if mine => {

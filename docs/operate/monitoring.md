@@ -50,7 +50,7 @@ A failing `peer` check doesn't change `/readyz` itself: the status stays 200 and
 `/metrics` exposes every metric SprigDB records, about 430 in 50 groups, all prefixed `sprig_`. [Metrics](../reference/metrics.md) lists each one with its type, labels and the component that records it.
 
 - Counters end in `_total`. Durations are in seconds.
-- The latency metrics that service-level objectives read are Prometheus histograms with buckets at 0.5, 1, 2, 5, 10, 25, 50, 100, 250 and 500 ms and 1, 2.5, 5, 10 and 30 s: `sprig_gateway_query_duration_seconds`, `sprig_gateway_overhead_seconds`, `sprig_gateway_admission_wait_seconds`, `sprig_backend_pool_wait_seconds` and `sprig_mover_cutover_hold_seconds`. Every other duration is a summary.
+- The latency metrics that service-level objectives read are Prometheus histograms with buckets at 0.5, 1, 2, 5, 10, 25, 50, 100, 250 and 500 ms and 1, 2.5, 5, 10 and 30 s: `sprig_gateway_query_duration_seconds`, `sprig_gateway_overhead_seconds`, `sprig_gateway_admission_wait_seconds` and `sprig_backend_pool_wait_seconds`. Every other duration is a summary.
 - Labels carry ids and kinds, never SQL text or values.
 
 ### Statements and their result
@@ -84,9 +84,7 @@ To keep the number of series bounded, a tenant gets its own `tenant` label value
 | Replication (MariaDB layout) | `sprig_backend_replica_lag_seconds`, `sprig_backend_node_up`, `sprig_backend_writer_changes_total` | Lag above 30 s, nodes down, unexpected writer changes |
 | Clusters (MariaDB layout) | `sprig_cluster_probe_failures_total` | Failing probes |
 | Fencing | `sprig_gateway_fenced`, `sprig_gateway_fenced_writes_total`, `sprig_gateway_permit_remaining_seconds` | A gateway fenced outside a failover |
-| Failover (MariaDB layout) | `sprig_controller_cluster_failovers_total`, `sprig_controller_failover_duration_seconds`, `sprig_controller_failover_loss_seconds` | Failovers, how long they took, the loss estimate |
 | Control plane | `sprig_controller_leader_changes_total`, `sprig_controller_loop_blocked`, `sprig_controller_jobs`, `sprig_meta_cache_staleness_seconds` | Leader churn, blocked loops, stuck jobs, metadata caches more than 2 s stale |
-| Data movement (MariaDB layout) | `sprig_mover_catchup_lag_seconds`, `sprig_mover_copy_rows_total`, `sprig_mover_apply_rows_total` | Moves that stop making progress |
 | Certificates | `sprig_gateway_cert_expiry_seconds` (`bundle`) | Under 14 days |
 | Audit | `sprig_audit_spool_bytes`, `sprig_audit_spool_max_bytes`, `sprig_audit_dropped_total` | A spool filling up |
 | Tracing | `sprig_telemetry_spans_dropped_total` | A collector that is down or too slow |
