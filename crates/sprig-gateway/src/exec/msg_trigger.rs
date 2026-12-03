@@ -127,6 +127,41 @@ pub(crate) fn statement(req: &RunRequest) -> Result<String> {
     Ok(format!("{MARK}{} */ {j}", nonce()))
 }
 
+/// The shards a trigger's compiled routines go on: `schema` on the
+/// session's `cluster`, and none for an engine database, whose code runs in
+/// the engine tier (a compile would read its columns, and create its
+/// routines, through a MariaDB `sprig_ctl` connection).
+fn compile_shards(
+    engine_db: bool,
+    schema: Option<String>,
+    cluster: &sprig_common::ids::ClusterId,
+) -> Vec<(String, sprig_common::ids::ClusterId)> {
+    match schema {
+        Some(s) if !engine_db => vec![(s, cluster.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// A trigger on engine database `db` takes the engine tier, as an engine
+/// database's functions do; `SPRIG_TIER = 'mariadb'` can't be met (39868).
+///
+/// # Errors
+/// 39868 for `SPRIG_TIER = 'mariadb'`.
+fn engine_tier(decl: &mut Declaration, db: &str) -> Result<()> {
+    use sprig_logic::declare::TierPref;
+    if decl.tier == TierPref::Mariadb {
+        return Err(SprigError::new(
+            SprigCode::LogicTierUnavailable,
+            format!(
+                "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where code runs \
+                 on the engine tier"
+            ),
+        ));
+    }
+    decl.tier = TierPref::Engine;
+    Ok(())
+}
+
 fn denied(ts: &crate::tenant::session::TenantSession, what: &str, db: &str, t: &str) -> SprigError {
     SprigError::standard(
         1142,
@@ -176,6 +211,15 @@ impl PassSession {
             .ok_or_else(|| {
                 SprigError::standard(1049, *b"42000", format!("Unknown database '{db}'"))
             })?;
+        // An engine database's trigger runs in the engine tier: its tables
+        // aren't in MariaDB, where a compiled version would run (SE79,
+        // SE1316).
+        let engine_db =
+            crate::engine::catalog::of(&cat).is_some_and(|e| e.dbs.contains(&row.db_id));
+        let mut decl = decl;
+        if engine_db {
+            engine_tier(&mut decl, &db)?;
+        }
         let user = ts
             .principal
             .user_id
@@ -259,15 +303,10 @@ impl PassSession {
             }
         };
         // The compiled tier's routines go on every shard of the trigger's
-        // database, through `sprig_ctl`, with the definer as `DEFINER`.
+        // database, through `sprig_ctl`, with the definer as `DEFINER`; an
+        // engine database has none (no compile: the engine tier).
         let streams = sprig_logic::service::StreamList::new();
-        let template = ts.schema_of(Some(&db));
-        let shard_list: Vec<(String, sprig_common::ids::ClusterId)> = {
-            match template {
-                Some(t) => vec![(t, self.target.cluster.clone())],
-                None => Vec::new(),
-            }
-        };
+        let shard_list = compile_shards(engine_db, ts.schema_of(Some(&db)), &self.target.cluster);
         let single_shard = shard_list.len() == 1;
         let mut shards = super::logic_bound::CtlShards {
             list: shard_list,
@@ -1070,5 +1109,56 @@ impl WithNote for RunReply {
     fn with_note(mut self, e: &SprigError) -> Self {
         self.message.clone_from(&e.message);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sprig_common::ids::ClusterId;
+    use sprig_logic::declare::TierPref;
+
+    fn queue_trigger(with: &str) -> Declaration {
+        sprig_logic::declare::parse(&format!(
+            "CREATE TRIGGER shop.work ON QUEUE shop.jobs LANGUAGE javascript {with} AS $$
+export default function (ctx) {{
+  db.exec('INSERT INTO shop.done (n) VALUES (?)', [JSON.parse(ctx.message.body).n]);
+}}
+$$"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_engine_database_compiles_on_no_shard() {
+        let c = ClusterId::new("c1").unwrap();
+        assert!(compile_shards(true, Some("t1_shop".into()), &c).is_empty());
+        assert!(compile_shards(true, None, &c).is_empty());
+        assert!(compile_shards(false, None, &c).is_empty());
+        assert_eq!(
+            compile_shards(false, Some("t1_shop".into()), &c),
+            vec![("t1_shop".to_owned(), c.clone())]
+        );
+    }
+
+    #[test]
+    fn an_engine_databases_trigger_takes_the_engine_tier() {
+        let mut d = queue_trigger("");
+        assert_eq!(d.tier, TierPref::Auto);
+        assert!(d.source.is_some());
+        engine_tier(&mut d, "shop").unwrap();
+        assert_eq!(d.tier, TierPref::Engine);
+        let mut d = queue_trigger("WITH (SPRIG_TIER = 'engine')");
+        engine_tier(&mut d, "shop").unwrap();
+        assert_eq!(d.tier, TierPref::Engine);
+        let mut d = queue_trigger("WITH (SPRIG_TIER = 'mariadb')");
+        assert_eq!(d.tier, TierPref::Mariadb);
+        let e = engine_tier(&mut d, "shop").unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::LogicTierUnavailable));
+        assert!(
+            e.message.contains("shop is stored on the engine"),
+            "{}",
+            e.message
+        );
     }
 }

@@ -789,28 +789,6 @@ impl ResultSink for IntMetaSink<'_> {
     }
 }
 
-/// The prepared statement's columns as MySQL types them (see
-/// [`IntMetaSink`]).
-pub(super) fn prepared_columns(
-    sql: &[u8],
-    lex: sprig_sql::lex::LexOptions,
-    cols: &mut Vec<ColumnDef>,
-) {
-    use sprig_sql::compat::intmeta;
-    // A prepared EXPLAIN gets MySQL's twelve columns too (PDO compares it
-    // with the emulated one).
-    if sprig_sql::compat::explain::is_explain_extended(cols.iter().map(|c| &c.name[..])) {
-        *cols = explain_columns(cols);
-        return;
-    }
-    if IntMetaSink::wanted(sql)
-        && intmeta::candidates(cols)
-        && let Some(plan) = intmeta::plan(sql, &lex)
-    {
-        intmeta::apply(&plan, cols);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{check_value, coll_value, expr_value};

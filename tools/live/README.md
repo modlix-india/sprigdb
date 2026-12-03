@@ -46,6 +46,7 @@ tools/live/run.sh redis-engine     # Docker only: a reference Redis 7.4.11
 tools/live/run.sh redis            # + the stack: the gateway's Redis port
 tools/live/run.sh mongo            # + the stack and a reference MongoDB 7.0.48 (8.0.34 won't start on Linux 6.19+), started as a one-member replica set (rs0) because change streams need one
 tools/live/run.sh elle             # three gateways, placement on: Elle list-append on both SQL ports (SE1106)
+tools/live/run.sh isolation        # three gateways, tenants isoa and isob: no physical name leaks, object settings on every gateway, grants and revokes across gateways
 tools/live/run.sh kafka            # + the stack and its Kafka port: sprig-proto-kafka's 8 live tests (SPRIG_LIVE_GATEWAYS=3: three gateways)
 ```
 
@@ -61,6 +62,19 @@ follows Metadata as Kafka clients do (the controller for topic DDL and
 groups, each partition's leader for produce and fetch, Metadata again on
 NOT_LEADER), so `SPRIG_LIVE_GATEWAYS=3 tools/live/run.sh kafka` runs all 8
 on three gateways too.
+
+Studio's end-to-end suite has its own harness on this stack:
+
+```sh
+tools/live/studio-e2e.sh up        # stack.sh up 1 with Studio's HTTP and AMQP ports, tenants acme and globex
+tools/live/studio-e2e.sh setup     # settings, child tenant, index recommendations, tokens, operators
+tools/live/studio-e2e.sh run --project chromium
+tools/live/studio-e2e.sh down
+```
+
+It needs a gateway built with Studio (`SPRIG_STUDIO_DIST=$PWD/studio/dist
+cargo build -p sprigdb -p sprigctl`), Node 22 with pnpm, the mysql client,
+jq and openssl.
 
 `run.sh` starts what the suite needs, sets its `SPRIG_TEST_*` variables,
 runs its ignored tests one at a time, and removes its containers (`--keep`
@@ -90,10 +104,9 @@ cargo test -p <crate> --test <file> -- --ignored <test name>
 ```
 
 CI's MariaDB jobs `integration`, `three-dc`, `connectors`, `m03` and `m04`
-were removed with the MariaDB backend; `studio-e2e` still starts the
-Compose `single` profile until Studio's harness moves to this stack. The
-tests that check engine behaviour are being ported to suites here; the
-ones that need MariaDB go with its code.
+were removed with the MariaDB backend, and `studio-e2e` runs on this stack
+(`studio-e2e.sh`). The tests that check engine behaviour are being ported
+to suites here; the ones that need MariaDB go with its code.
 
 Some tests are not marked, on purpose: child processes that a kill test
 starts through the test harness (`*_child`), tools that run through the

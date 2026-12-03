@@ -4,6 +4,8 @@
 //!
 //! - MongoDB `sprigCall` on a database stored on the engine runs the logic
 //!   function (it answered 39662).
+//! - SQL's `DROP DATABASE` drops the database's MongoDB collections: one
+//!   created again under the name starts empty.
 //! - Row-level security with a `SQL SECURITY DEFINER` routine reads the
 //!   routines' definers from the engine catalog, never from MariaDB (the
 //!   gateway dialled `sprig_ctl` and logged a warning per statement).
@@ -162,6 +164,68 @@ async fn mongo_sprig_call_runs_on_an_engine_database() {
     println!("sprigCall in a transaction: {e:?}");
     assert_eq!(mongo_code(&e), 263, "{e:?}");
     s.commit_transaction().await.unwrap();
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+}
+
+/// SQL's `DROP DATABASE` drops the database's MongoDB collections with
+/// their indexes: the document store keys them by the database's name, and
+/// a database created again under it held the old documents (SE1256).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MONGO, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn drop_database_drops_its_mongo_collections() {
+    use mongodb::bson::{Document, doc};
+    const DB: &str = "nonly_dropcoll";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    let client = mongodb::Client::with_uri_str(mongo_url()).await.unwrap();
+    let mdb = client.database(DB);
+    let people = mdb.collection::<Document>("people");
+    people
+        .insert_many([
+            doc! {"_id": 1, "name": "Asha"},
+            doc! {"_id": 2, "name": "Ben"},
+        ])
+        .await
+        .unwrap();
+    mdb.run_command(doc! {"createIndexes": "people", "indexes": [{"key": {"name": 1}, "name": "by_name", "unique": true}]})
+        .await
+        .unwrap();
+    assert_eq!(people.count_documents(doc! {}).await.unwrap(), 2);
+    must(&mut c, &format!("DROP DATABASE {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    // Nothing of the old database: no collection, no document, no index.
+    let names = mdb.list_collection_names().await.unwrap();
+    println!("collections after DROP and CREATE DATABASE: {names:?}");
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(people.count_documents(doc! {}).await.unwrap(), 0);
+    // The same _id and the formerly unique name insert again; the index
+    // came back only with the collection's own `_id_`.
+    people
+        .insert_many([
+            doc! {"_id": 1, "name": "Asha"},
+            doc! {"_id": 3, "name": "Asha"},
+        ])
+        .await
+        .expect("no old document or unique index left");
+    let idx = mdb
+        .run_command(doc! {"listIndexes": "people"})
+        .await
+        .unwrap();
+    let first = idx
+        .get_document("cursor")
+        .unwrap()
+        .get_array("firstBatch")
+        .unwrap()
+        .clone();
+    println!("indexes after: {first:?}");
+    assert_eq!(first.len(), 1, "only _id_: {first:?}");
+    // SQL reads the new collection only.
+    let n: Option<u64> = c
+        .query_first(format!("SELECT COUNT(*) FROM {DB}.people"))
+        .await
+        .unwrap();
+    assert_eq!(n, Some(2));
     must(&mut c, &format!("DROP DATABASE {DB}")).await;
 }
 
@@ -4451,4 +4515,155 @@ async fn hex_and_byte_strings_beside_numbers() {
         drop(c.disconnect().await);
     }
     let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
+}
+
+// ---- JavaScript triggers on queues ------------------------------------------------
+
+/// The messages of `SHOW WARNINGS`.
+async fn warning_messages(c: &mut Conn) -> Vec<String> {
+    let rows: Vec<(String, u32, String)> = c.query("SHOW WARNINGS").await.unwrap();
+    rows.into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// `CREATE TRIGGER ... ON QUEUE ... LANGUAGE javascript` on an engine
+/// database deploys in the engine tier: the deploy reached for a MariaDB
+/// `sprig_ctl` connection to compile the code there (the placeholder
+/// cluster). With a worker (`SPRIG_LIVE_WORKER=1`), the trigger then runs
+/// each message once, acknowledging it with its writes, and a message that
+/// always fails leaves the queue after its attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_AMQP, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD (SPRIG_LIVE_WORKER=1 for the runs); tools/live/README.md"]
+async fn javascript_queue_triggers_run_on_the_engine() {
+    use lapin::options::QueueDeclareOptions;
+    use lapin::types::FieldTable;
+    const DB: &str = "nonly_qjs";
+    let mut c = connect("SPRIG_LIVE_GW1_MYSQL").await;
+    let _ = c
+        .query_drop(format!("DROP TRIGGER IF EXISTS {DB}.work"))
+        .await;
+    let _ = c.query_drop(format!("DROP DATABASE IF EXISTS {DB}")).await;
+    must(&mut c, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut c,
+        &format!("CREATE TABLE {DB}.done (id BIGINT AUTO_INCREMENT PRIMARY KEY, n INT NOT NULL)"),
+    )
+    .await;
+    let conn = lapin::Connection::connect(
+        &format!(
+            "amqp://{}:{}@{}/{DB}",
+            user(),
+            password(),
+            var("SPRIG_LIVE_GW1_AMQP")
+        ),
+        lapin::ConnectionProperties::default(),
+    )
+    .await
+    .unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    ch.queue_declare(
+        "jobs".into(),
+        QueueDeclareOptions {
+            durable: true,
+            ..QueueDeclareOptions::default()
+        },
+        FieldTable::default(),
+    )
+    .await
+    .unwrap();
+    let create = format!(
+        r"CREATE TRIGGER {DB}.work ON QUEUE {DB}.jobs LANGUAGE javascript AS $$
+export default function (ctx) {{
+  const b = JSON.parse(ctx.message.body);
+  if (b.fail) throw new Error('job ' + b.n + ' always fails');
+  db.exec('INSERT INTO {DB}.done (n) VALUES (?)', [b.n]);
+}}
+$$"
+    );
+    let started = std::time::Instant::now();
+    must(&mut c, &create).await;
+    let notes = warning_messages(&mut c).await;
+    println!(
+        "CREATE TRIGGER ON QUEUE ({:?}): {notes:#?}",
+        started.elapsed()
+    );
+    assert!(
+        notes.iter().any(|m| m.ends_with(": tier engine")),
+        "an engine database's trigger is in the engine tier: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|m| m.contains("tier mariadb")),
+        "{notes:?}"
+    );
+    // SPRIG_TIER = 'mariadb' can't be met on the engine.
+    let e = c
+        .query_drop(format!(
+            r"CREATE OR REPLACE TRIGGER {DB}.work2 ON QUEUE {DB}.jobs LANGUAGE javascript
+WITH (SPRIG_TIER = 'mariadb') AS $$
+export default function (ctx) {{ db.exec('INSERT INTO {DB}.done (n) VALUES (?)', [0]); }}
+$$"
+        ))
+        .await
+        .expect_err("SPRIG_TIER = 'mariadb' on an engine database");
+    println!("SPRIG_TIER = 'mariadb': {e}");
+    assert!(e.to_string().contains("39868"), "{e}");
+    if std::env::var("SPRIG_LIVE_WORKER").as_deref() == Ok("1") {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        for i in 0..6 {
+            let body = if i == 4 {
+                format!(r#"{{"n": {i}, "fail": true}}"#)
+            } else {
+                format!(r#"{{"n": {i}}}"#)
+            };
+            must(
+                &mut c,
+                &format!("CALL sprig.mq_publish('', 'jobs', '{body}', NULL, 1, '{DB}')"),
+            )
+            .await;
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let (mut done, mut left) = (0u64, u64::MAX);
+        while std::time::Instant::now() < end {
+            done = c
+                .query_first(format!("SELECT COUNT(*) FROM {DB}.done"))
+                .await
+                .unwrap()
+                .unwrap_or(0);
+            let row: Option<(u64, u64)> = c
+                .query_first(format!("CALL sprig.mq_info('jobs', '{DB}')"))
+                .await
+                .ok()
+                .flatten()
+                .map(|(r, u, _): (u64, u64, u64)| (r, u));
+            left = row.map_or(u64::MAX, |(r, u)| r + u);
+            if done >= 5 && left == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        println!("runs: {done} rows written, {left} messages left");
+        assert_eq!((done, left), (5, 0), "5 messages ran, the failing one left");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let distinct: u64 = c
+            .query_first(format!("SELECT COUNT(DISTINCT n) FROM {DB}.done"))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        let rows: u64 = c
+            .query_first(format!("SELECT COUNT(*) FROM {DB}.done"))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(
+            (rows, distinct),
+            (5, 5),
+            "each message ran once, the failing one never"
+        );
+    } else {
+        println!("no worker (SPRIG_LIVE_WORKER != 1): the runs aren't checked");
+    }
+    drop(conn.close(200, "done".into()).await);
+    let _ = c
+        .query_drop(format!("DROP TRIGGER IF EXISTS {DB}.work"))
+        .await;
+    let _ = c.query_drop(format!("DROP DATABASE {DB}")).await;
 }

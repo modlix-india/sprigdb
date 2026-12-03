@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-495 metrics in 57 groups.
+475 metrics in 57 groups.
 
 ## `sprig_advisor_*`
 
@@ -134,22 +134,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_backend_connects_total` | counter | `cluster`, `outcome` | sprig-gateway | New connections the gateway opened to MariaDB; `cluster` is the cluster, `outcome` `ok` or `error`. Unit: count. |
 | `sprig_backend_failures_total` | counter | `cluster`, `kind` | sprig-gateway | Failures talking to MariaDB on live traffic; `cluster` is the cluster, `kind` the failure (such as lost or connect). Enough failures mark a node down. Unit: count. |
-| `sprig_backend_gtid_reads_total` | counter | `cluster` | sprig-gateway | Extra reads of `@@last_gtid` after commits whose reply didn't carry the GTID, needed for read-your-writes; `cluster` is the cluster. Unit: count. |
-| `sprig_backend_gtid_wait_seconds` | histogram | `cluster` | sprig-gateway | Time reads waited for a replica to catch up to the session's last write before running there; `cluster` is the cluster. Unit: seconds. |
-| `sprig_backend_gtid_wait_timeouts_total` | counter | `cluster` | sprig-gateway | Reads whose wait for a replica to catch up timed out or failed, so they ran on the writer instead; `cluster` is the cluster. Unit: count. |
 | `sprig_backend_node_behind` | gauge | `cluster`, `node` | sprig-gateway | Whether a replica or Galera node is too far behind to receive reads (`reads.max_replica_lag_ms`); `cluster` and `node` identify it. Unit: 0 or 1. |
 | `sprig_backend_node_up` | gauge | `cluster`, `node` | sprig-gateway | Whether the gateway considers a MariaDB node reachable; `cluster` and `node` identify it. Unit: 0 or 1. |
-| `sprig_backend_pins_total` | counter | `cluster`, `reason` | sprig-gateway | Times a session was pinned to one backend connection because it holds state that can't move; `cluster` is the cluster, `reason` is `transaction`, `temp_tables`, `table_locks`, `user_locks`, `cursor`, `handler`, `client_xa`, `untracked` or `session_mode`. Unit: count. |
 | `sprig_backend_pool_connections` | gauge | `cluster`, `state` | sprig-gateway | Pooled connections from this gateway to MariaDB; `cluster` is the cluster, `state` is `idle` or `leased`. Unit: count. |
-| `sprig_backend_pool_wait_seconds` | histogram | `cluster` | sprig-gateway | Time statements waited for a pooled backend connection; `cluster` is the cluster. Unit: seconds. |
 | `sprig_backend_prepared_evictions_total` | counter | `cluster` | sprig-gateway | Server-side prepared statements closed on MariaDB to stay within the per-connection budget (`backend.prepared_budget_pct`); `cluster` is the cluster. Unit: count. |
-| `sprig_backend_reads_total` | counter | `causal`, `cluster`, `target` | sprig-gateway | Reads routed by the gateway; `cluster` is the cluster, `target` is where the read ran (writer, replica or Galera node), `causal` whether it had to see earlier writes. Unit: count. |
 | `sprig_backend_replica_lag_seconds` | gauge | `cluster`, `node` | sprig-gateway | Replication lag of a replica or Galera node as the gateway measures it; `cluster` and `node` identify it. Unit: seconds. |
-| `sprig_backend_silent_aborts_total` | counter | `cluster` | sprig-gateway | Transactions Galera rolled back while answering OK to a statement; the gateway answers 1213 (deadlock) instead. `cluster` is the cluster. Unit: count. |
-| `sprig_backend_state_syncs_total` | counter | `cluster`, `kind` | sprig-gateway | Times session state (variables, database, character set) was captured or replayed on a backend connection; `cluster` is the cluster, `kind` the operation. Unit: count. |
-| `sprig_backend_wrapped_commit_failures_total` | counter | `cluster` | sprig-gateway | Autocommit writes on connections through a Sprig 2PC relay whose separate `COMMIT` failed, so the client got the commit's error instead of the write's answer; `cluster` is the backend cluster. Unit: count. |
 | `sprig_backend_writer_changes_total` | counter | `cluster` | sprig-gateway | Times the gateway saw a cluster's writer move to another node; `cluster` is the cluster. Unit: count. |
 
 ## `sprig_backup_*`
@@ -298,13 +288,10 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_connections_rejected_total` | counter | `listener`, `reason` | sprig-gateway | Client connections refused; `listener` is the listener (`any` for tenant limits), `reason` is `max_connections`, `tenant_limit`, `admission` or `accept_error`, among others. Unit: count. |
 | `sprig_gateway_dc_hints_total` | counter | `protocol`, `result` | sprig-gateway | Data-centre hints clients sent with statements; `protocol` is the front end, `result` whether the hint was used, unknown or ignored. Unit: count. |
 | `sprig_gateway_draining` | gauge | - | sprig-gateway | Whether this gateway is draining (shutting down or drained by an operator). Unit: 0 or 1. |
-| `sprig_gateway_fence_errors_total` | counter | `outcome` | sprig-gateway | Statements that met a mover's fence on a shard; `outcome` is `retried` (run again on the new map), `txn_lost` (the transaction got 1213) or `timeout`. Unit: count. |
 | `sprig_gateway_fenced` | gauge | - | sprig-gateway | Whether this gateway refuses writes because its data-centre permit lapsed. Unit: 0 or 1. |
 | `sprig_gateway_fenced_writes_total` | counter | - | sprig-gateway | Writes refused with `ER_SPRIG_DC_FENCED` because the gateway had no valid data-centre permit. Unit: count. |
 | `sprig_gateway_graph_offloaded_total` | counter | - | sprig-gateway | Graph operations run on a blocking thread so they don't hold the gateway's async workers. Unit: count. |
 | `sprig_gateway_graph_unslotted_total` | counter | - | sprig-gateway | Graph operations offloaded without a free offload slot. Unit: count. |
-| `sprig_gateway_hold_timeouts_total` | counter | - | sprig-gateway | Statements that waited for a move's cutover hold past its deadline and got 1205. Unit: count. |
-| `sprig_gateway_hold_waits_total` | counter | - | sprig-gateway | Statements that waited for a move's cutover hold to clear before running. Unit: count. |
 | `sprig_gateway_large_request_seconds` | histogram | - | sprig-gateway | Time large requests (over `gateway.large_statement_bytes`) ran on a blocking thread. Unit: seconds. |
 | `sprig_gateway_large_requests_total` | counter | - | sprig-gateway | Large requests (over `gateway.large_statement_bytes`) run on a blocking thread. Unit: count. |
 | `sprig_gateway_lease_lost_total` | counter | - | sprig-gateway | Times this gateway lost its registration lease in the control plane and re-registered. Unit: count. |
@@ -314,12 +301,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_gateway_offloaded_steps_total` | counter | - | sprig-common | Large synchronous steps (such as sorting or hashing) moved off the gateway's async workers. Unit: count. |
 | `sprig_gateway_overhead_seconds` | histogram | `protocol` | sprig-gateway | Time statements spent in the gateway itself, excluding time waiting on MariaDB; `protocol` is the front end. Unit: seconds. |
 | `sprig_gateway_permit_remaining_seconds` | gauge | - | sprig-gateway | Time left on this gateway's data-centre write permit; at 0 it refuses writes. Unit: seconds. |
-| `sprig_gateway_promotion_hold_seconds` | histogram | - | sprig-gateway | Time statements waited while their tenant was promoted to a new home data centre. Unit: seconds. |
-| `sprig_gateway_promotion_hold_timeouts_total` | counter | - | sprig-gateway | Statements that waited for a tenant's promotion past the limit and got 1205. Unit: count. |
-| `sprig_gateway_promotion_holds_total` | counter | - | sprig-gateway | Statements held while their tenant was promoted to a new home data centre. Unit: count. |
 | `sprig_gateway_query_duration_seconds` | histogram | `protocol`, `tenant` | sprig-gateway | End-to-end statement duration as the client sees it: admission, gateway and MariaDB; `protocol` is the front end, `tenant` the tenant id for busy tenants (empty otherwise). Unit: seconds. |
 | `sprig_gateway_recovery_fenced_writes_total` | counter | - | sprig-gateway | Writes refused with `ER_SPRIG_RECOVERY_FENCED` because the tenant's copy here is fenced after a failover. Unit: count. |
-| `sprig_gateway_remote_home_statements_total` | counter | `home_dc` | sprig-gateway | Statements this gateway served for tenants homed in another data centre; `home_dc` is that data centre. Unit: count. |
 | `sprig_gateway_runtime_stalls_total` | counter | - | sprig-gateway | Times the watchdog found the gateway's async runtime stuck for twice `failover.watchdog_ms`. Unit: count. |
 | `sprig_gateway_session_panics_total` | counter | `protocol` | sprig-gateway | Client session tasks that panicked; the gateway logs the panic and closes that connection. `protocol` is `mysql`, `mariadb`, `mongo`, `redis`, `http`, `bolt`, `kafka` or `amqp`. Should stay at 0. Unit: count. |
 | `sprig_gateway_shed_requests_total` | counter | - | sprig-gateway | Requests moved to a blocking thread after using 100 ms of an async worker. Unit: count. |
@@ -598,7 +581,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_rls_feed_events_filtered_total` | counter | `protocol` | sprig-gateway | Change events withheld from a reader by row-level security; `protocol` is where they were read, such as `kafka` or `trigger`. Unit: count. |
 | `sprig_rls_merged_reads_total` | counter | - | sprig-gateway | Statements that read a table with row-level security merged with a parent's shared rows (inheritance): the policy views let the shared layers through for that statement only. Unit: count. |
 | `sprig_rls_policies_recompiled_total` | counter | - | sprig-gateway | Row-level security policies written as MongoDB filters whose stored SQL was compiled again with this build's translator, because an earlier build had stored a different rendering; rewritten on the tenant's first statement on a gateway. Unit: policies. |
-| `sprig_rls_reprepares_total` | counter | - | sprig-gateway | Prepared statements prepared again because the row-level security policies they depend on changed. Unit: count. |
 | `sprig_rls_rewrites_total` | counter | `protocol` | sprig-gateway | Statements rewritten to apply row-level security policies; `protocol` is the front end. Unit: count. |
 | `sprig_rls_search_rechecks_total` | counter | `scoring` | sprig-gateway | Searches by a user that row-level security binds, answered from the hits that user may read; `scoring` is `matched` (ranked with statistics of those hits alone) or `plain` (no index statistics, when the search matched more than `search.max_window` rows). Unit: count. |
 
@@ -735,7 +717,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_txn_phase2_stragglers_total` | counter | - | sprig-txn | Prepared or held branches still unfinished when `COMMIT` answered (`txn.phase2_wait_ms` passed); they finish in the background. Unit: count. |
 | `sprig_txn_redo_replays_total` | counter | `result` | sprig-txn | Replays of held branches' recorded writes; `result` is `applied` or `hazard` (the replay wouldn't give the same result). Unit: count. |
 | `sprig_txn_rejected_writes_total` | counter | - | sprig-txn | Writes refused with `ER_SPRIG_CROSS_CLUSTER_WRITE_REJECTED` under `txn.non_xa_policy = reject`. Unit: count. |
-| `sprig_txn_relay_call_seconds` | histogram | `call` | sprig-gateway | Time a gateway's Sprig 2PC holder call to the relay writer's agent took; `call` is `prepare`, `finished` or `abandon`. Unit: seconds. |
 | `sprig_txn_resolutions_total` | counter | `outcome` | sprig-txn | In-doubt branches the resolver finished; `outcome` is `commit` or `rollback`. Unit: count. |
 | `sprig_txn_rollbacks_total` | counter | `reason` | sprig-txn | Distributed transactions rolled back; `reason` is `client`, `deadlock`, `lock_wait`, `prepare_failed`, `fence` or `resolver`. Unit: count. |
 | `sprig_txn_unknown_outcomes_total` | counter | - | sprig-txn | Distributed commits whose outcome is unknown because a connection was lost (`ER_SPRIG_COMMIT_OUTCOME_UNKNOWN`). Unit: count. |
@@ -782,7 +763,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_workload_flush_rows_total` | counter | - | sprig-workload | Workload rows (statistics, fingerprints, samples) flushed to tenant catalogs. Unit: count. |
 | `sprig_workload_memory_bytes` | gauge | - | sprig-workload | Memory the gateway's workload recorder uses (limit `workload.max_memory_mb`). Unit: bytes. |
 | `sprig_workload_other_total` | counter | - | sprig-workload | Executions counted under the catch-all `other` fingerprint because the per-tenant fingerprint limit was reached. Unit: count. |
-| `sprig_workload_probes_run_total` | counter | - | sprig-gateway | Rows-examined probes that completed on a backend connection. Unit: count. |
 | `sprig_workload_probes_total` | counter | - | sprig-workload | Rows-examined probes the workload recorder planned. Unit: count. |
 | `sprig_workload_rollup_duration_seconds` | histogram | - | sprig-controller | Duration of one tenant's workload rollup and retention run. Unit: seconds. |
 | `sprig_workload_rollup_merged_total` | counter | - | sprig-controller | Workload rows merged by the rollup. Unit: count. |

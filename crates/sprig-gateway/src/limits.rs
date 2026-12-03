@@ -1105,6 +1105,30 @@ fn remember(
     known.insert(t, (Instant::now(), Arc::clone(ts)));
 }
 
+/// Refuses a statement text whose operator chains nest deeper than
+/// [`sprig_sql::depth::MAX_CHAIN`] (1436), before anything parses it:
+/// every walker after the parser recurses once per link, and a statement
+/// deeper than a worker's stack would abort the gateway. The client's
+/// statements meet it at admission; a text the session builds itself (a
+/// `PREPARE` source from a variable, `EXECUTE IMMEDIATE`, a statement with
+/// a stored function written in) meets it where it is built (SE1304).
+///
+/// # Errors
+/// 1436 when the text is too deep.
+pub(crate) fn too_deep(sql: &[u8]) -> Result<()> {
+    match sprig_sql::depth::check(sql) {
+        Ok(()) => Ok(()),
+        Err(depth) => Err(SprigError::standard(
+            1436,
+            *b"HY000",
+            format!(
+                "Thread stack overrun: the statement's operators nest {depth} levels deep, more than {}; split long AND/OR chains (an IN list has no such limit)",
+                sprig_sql::depth::MAX_CHAIN
+            ),
+        )),
+    }
+}
+
 /// Whether a request skips admission: it ends a transaction or answers
 /// nothing that runs.
 fn free_pass(req: &Request) -> bool {
@@ -1191,17 +1215,8 @@ impl SessionExec for LimitedSession {
         // Every walker after the parser recurses once per operator of a
         // chain: a statement deeper than a worker's stack would abort the
         // gateway, so it is refused here, before anything parses it.
-        if let Request::Query { sql, .. } | Request::Prepare { sql } = &req
-            && let Err(depth) = sprig_sql::depth::check(sql)
-        {
-            return Err(sprig_common::SprigError::standard(
-                1436,
-                *b"HY000",
-                format!(
-                    "Thread stack overrun: the statement's operators nest {depth} levels deep, more than {}; split long AND/OR chains (an IN list has no such limit)",
-                    sprig_sql::depth::MAX_CHAIN
-                ),
-            ));
+        if let Request::Query { sql, .. } | Request::Prepare { sql } = &req {
+            too_deep(sql)?;
         }
         let _permit = if free_pass(&req) {
             None

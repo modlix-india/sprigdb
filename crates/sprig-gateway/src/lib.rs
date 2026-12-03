@@ -15,8 +15,7 @@
 //!   with connection ids, `SHOW PROCESSLIST` and `KILL`, the connection
 //!   task wrapper with panic isolation, and disconnect detection;
 //! - [`mysql`]: the MySQL 8.4 and MariaDB front ends: handshake and TLS
-//!   upgrade, the auth plugins over the `LoginService` (tenant catalogs, or
-//!   the accounts file with `[gateway] login_mode = "accounts_file"`),
+//!   upgrade, the auth plugins over the `LoginService` (tenant catalogs),
 //!   command dispatch,
 //!   compression and live listener hooks;
 //! - [`tenant`]: tenants: the catalog cache with the auth module, name
@@ -35,12 +34,10 @@
 //! Listeners without a front end in this build (HTTP, MongoDB, Redis, ...)
 //! are reported as not applied.
 //!
-//! - [`exec`]: the pass-through executor and the relay engine: statements
-//!   to the login's cluster,
-//!   prepared statements across pooled connections, multi-statements,
-//!   `LOCAL INFILE`; requests reach it through the workload hook. For a
-//!   catalog login it plans every statement with the name rewrite and
-//!   maps results, errors and session tracking back to logical names.
+//! - [`exec`]: the executor of tenant sessions: every statement planned
+//!   with the name rewrite and run on the storage engine, prepared
+//!   statements, multi-statements, `LOCAL INFILE`; requests reach it
+//!   through the workload hook.
 //!
 //! - [`amqp`]: the AMQP listeners on 5672 and 5671: `sprig-proto-amqp`'s
 //!   server, both AMQP versions told apart by the protocol header, over the
@@ -222,9 +219,6 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         () = ctx.shutdown.cancelled() => return Ok(()),
         () = live.ready() => {}
     }
-    // No start with a commit-resolve window the resolver
-    // could sweep under.
-    sprig_txn::settings::check_live(&live, &dc)?;
     ops::set_settings(&live);
     // Trace sampling, the OTLP endpoint and the audit spool
     // limit follow their settings.
@@ -341,8 +335,6 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         stop.clone(),
     );
 
-    // Sprig 2PC's holder calls to the relay writers' agents.
-    backend::relay_calls::init(ctx.config.tls.as_ref())?;
     // The peer service.
     let peer_tls = ctx
         .config
@@ -385,13 +377,10 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         // Tenants' `backup.*` keys come from their catalogs (SE760).
         backup::set_tenants(t);
     }
-    let mut executor = exec::PassThrough::new(
-        Arc::clone(&backends),
-        exec::ExecSettingsSource::Live {
-            live: live.clone(),
-            dc: dc.clone(),
-        },
-    );
+    let mut executor = exec::PassThrough::new(exec::ExecSettingsSource::Live {
+        live: live.clone(),
+        dc: dc.clone(),
+    });
     if let Some(t) = &tenants {
         executor = executor.with_tenants(Arc::clone(t));
     }
@@ -783,7 +772,6 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
             },
             Arc::new(
                 GatewayContext::with_sessions(clock.clone(), Arc::clone(&sessions))
-                    .with_backends(Arc::clone(&backends))
                     .with_peers(Arc::clone(&peers))
                     .with_limits(Arc::clone(&limiter)),
             ),
@@ -1022,9 +1010,8 @@ fn bind_overrides(
     Ok(binds)
 }
 
-/// The process's logins by `[gateway] login_mode`: tenant catalogs (the
-/// default) with the tenant services, or the accounts file with its
-/// watcher.
+/// The process's logins: tenant catalogs with the tenant services
+/// (`[gateway] login_mode = "catalog"`, the default).
 type Logins = (
     Arc<mysql::login::LoginService>,
     Option<Arc<tenant::TenantServices>>,
@@ -1049,27 +1036,13 @@ fn logins(
     let audit: Arc<dyn sprig_auth::audit::AuditSink> =
         Arc::new(sprig_auth::audit::LogAudit::new(ctx.config.node.id()));
     match cfg.effective_login_mode() {
-        LoginModeConfig::AccountsFile => {
-            let mut tasks = Vec::new();
-            let accounts: Arc<dyn sprig_auth::AccountStore> = if let Some(path) = &cfg.accounts_file
-            {
-                let file = sprig_auth::FileAccounts::open(path)?;
-                tasks.push(
-                    file.spawn_watcher(sprig_auth::accounts::POLL_INTERVAL, ctx.shutdown.clone()),
-                );
-                file
-            } else {
-                tracing::warn!("no [gateway] accounts_file: every MySQL login is refused (1045)");
-                Arc::new(sprig_auth::StaticAccounts::default())
-            };
-            tracing::info!(
-                "logins from the accounts file (login_mode = accounts_file): names pass through"
-            );
-            let svc = LoginService::new(LoginSource::File(accounts), fast_cache)
-                .with_clock(clock)
-                .with_audit(audit);
-            Ok((Arc::new(svc), None, tasks))
-        }
+        // The accounts file's logins went to MariaDB clusters with their
+        // names as they were (SE1214).
+        LoginModeConfig::AccountsFile => Err(SprigError::new(
+            sprig_common::SprigCode::ConfigInvalid,
+            "[gateway] login_mode = \"accounts_file\" (or an accounts_file without a \
+             login_mode) is no longer supported: tenants log in from their catalogs",
+        )),
         LoginModeConfig::Catalog => {
             let tenants = tenant::TenantServices::start(live, backends, sessions, clock.clone())?;
             // A replica's cached catalogs follow what replication applies.

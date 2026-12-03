@@ -1,13 +1,9 @@
 //! Per-session status counters.
 //!
-//! A client's backend connections are pooled: MariaDB's session counters
-//! (`Com_select`, `Questions`, ...) count every session that ever used the
-//! connection, and a session that moves between connections sees them jump.
-//! MySQL's `SHOW [SESSION] STATUS` counts the session's own statements, and
-//! drivers' suites check deltas of them (MySQL Connector/J's `testBug41532`,
-//! `testBug48172`, `testBug51666`). The gateway therefore counts each
-//! session's statements itself and the relay writes its numbers into those
-//! rows ([`super::relay::ConnStatus`]).
+//! MySQL's `SHOW [SESSION] STATUS` counts the session's own statements
+//! (`Com_select`, `Questions`, ...), and drivers' suites check deltas of
+//! them (MySQL Connector/J's `testBug41532`, `testBug48172`,
+//! `testBug51666`). The gateway counts each session's statements itself.
 //!
 //! `Uptime` is the gateway's, the same number `COM_STATISTICS` reports
 //! (otherwise PDO's server info and `SHOW STATUS` disagree), and
@@ -182,21 +178,6 @@ pub(crate) fn server_rows(
 impl super::PassSession {
     /// Counts a request in the session's status before it runs, as MySQL
     /// counts at dispatch.
-    /// [`Self::count_request`] for an execute of `stmt` that took the
-    /// point-read path (`exec::point`), which has no [`Request`].
-    ///
-    /// [`Request`]: crate::pipeline::Request
-    pub(super) fn count_execute(
-        &mut self,
-        stmt: crate::pipeline::StmtRef,
-        session: &crate::session::Session,
-    ) {
-        self.status.local_questions = session.local_questions;
-        self.status.local_selects = session.local_selects;
-        let s = self.stmts.get_mut(stmt).ok().map(|s| &s.sql);
-        self.status.command("Com_stmt_execute", s.map(|b| &b[..]));
-    }
-
     pub(super) fn count_request(
         &mut self,
         req: &crate::pipeline::Request,

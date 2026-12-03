@@ -1,96 +1,22 @@
-//! Backend connections: pools keyed by backend account and node,
-//! session-state tracking and replay, pins, writer selection, health checks
-//! and failure handling. Read routing is in [`crate::reads`].
+//! Backend connection pools: pools keyed by backend account and node,
+//! writer selection, health checks and the clusters' views. Read routing
+//! is in [`crate::reads`].
 //!
-//! # API for executors (the relay engine and the pass-through executor)
-//!
-//! One [`Backends`] per gateway (in `GatewayContext::backends`); one
-//! [`BackendSession`] per client session. A statement is: classify, run,
-//! stream, finish.
-//!
-//! ```text
-//! // At login (the target comes from sprig-auth's account):
-//! let mut bs: BackendSession = backends.session(account.backend.clone(), SessionOpts {
-//!     persona, found_rows, mariadb_caps, collation: handshake.collation, schema: handshake.db,
-//!     ..SessionOpts::default()
-//! });
-//!
-//! // Per statement (text protocol):
-//! let info = StmtInfo::classify(sql);           // or a parser's StmtInfo
-//! bs.query(&info, sql).await?;                  // routes, leases, syncs, waits; may retry
-//! while let Some(p) = bs.next().await? {        // raw backend packets, classified
-//!     relay(p);                                 // p.payload is the bytes as received
-//! }
-//! let outcome: StmtOutcome = bs.finish().await?; // tracking -> session, pins, captures, release
-//!
-//! // Prepared statements (binary protocol): the backend statement id is
-//! // per connection; `build` gets it and returns the COM_STMT_EXECUTE payload.
-//! bs.execute(&info, sql, &mut |stmt: &BackendStmt| build_execute(stmt)).await?;
-//! // ... next() / finish() as above.
-//!
-//! // Any other command (COM_FIELD_LIST, COM_STMT_FETCH, COM_STMT_RESET, ...):
-//! bs.command(&info, payload).await?;            // then next() / finish()
-//!
-//! // LOCAL INFILE (only when the client asked; PacketKind::LocalInfile):
-//! bs.send_infile_data(chunk).await?; bs.finish_infile().await?;
-//!
-//! // Session-level:
-//! bs.is_pinned(); bs.pins(); bs.thread_id(); bs.kill_query().await?;
-//! bs.captured();  // warnings, FOUND_ROWS(), ROW_COUNT() answered by the gateway
-//! bs.reset().await?;  // COM_RESET_CONNECTION / COM_CHANGE_USER
-//! bs.close().await;   // session end
-//! ```
-//!
-//! What [`BackendSession::query`] does:
-//!
-//! 1. **Route.** A pinned session uses its held connection. A plain read
-//!    ([`StmtClass::Read`]) of an unpinned session goes through
-//!    [`reads::choose`](crate::reads::choose): a replica whose position
-//!    covers the causal target, a replica with the wait-or-fail prefix, a
-//!    Galera node (with `wsrep_sync_wait = 1` off the writer), or the
-//!    writer. Everything else goes to the shard's writer
-//!    ([`WriterSelector`]).
-//! 2. **Lease** from the node's pool ([`BackendPools::acquire`]); a reader
-//!    that can't be reached is skipped, a writer is retried to the deadline
-//!    (39030); an exhausted pool fails with 39031. An idle connection the
-//!    server closed (`KILL CONNECTION`, a restart) is discarded unused, so
-//!    any statement, a write too, moves to another connection; a pinned
-//!    session's held one fails with 1213 or 39033 without sending.
-//! 3. **Sync** ([`state::sync_prefix`]): `USE`, `SET SESSION`, user
-//!    variables the statement reads, `LAST_INSERT_ID`, then the wait
-//!    prefix. Text statements send prefix and statement as one
-//!    multi-statement and the prefix's OK packets are consumed here; other
-//!    commands get the prefix as its own round trip. A wait timeout (1242)
-//!    reruns the statement on the writer; a failed sync discards the
-//!    connection and retries once.
-//! 4. **First packet.** The statement's first response packet is read
-//!    before `query` returns, so a plain read or a prepare whose node fails
-//!    before any packet is retried once elsewhere.
-//!
-//! [`BackendSession::next`] maps a lost connection to these errors: 39032
-//! during a commit or an autocommit write, 1213 inside a transaction
-//! (rolled back), 39033 when other pinned state is lost, 39034 once part of
-//! a result was returned, 39030 otherwise. [`BackendSession::finish`]
-//! applies session tracking (schema, allowed variables, the commit GTID for
-//! read-your-writes, unexplained changes pin `Untracked`), updates pins
-//! from the statement's effects and `SERVER_STATUS_IN_TRANS`, and either
-//! keeps the connection (pinned) or runs the captures (assigned user
-//! variables, `SHOW WARNINGS`, `FOUND_ROWS()`) and returns it to its digest
-//! bucket.
-//!
-//! Names pass through unchanged: the schema a client names
-//! is the physical schema.
+//! The sessions over them (`BackendSession`), the pass-through and its
+//! pins, transaction branches and relay calls are gone (SE1214): what is
+//! left serves the tenant layer's MariaDB pools, which go with this module
+//! in the next slice.
+
+// What is left only serves the tenant layer's MariaDB pools until slice 11
+// deletes the module: parts the sessions used are dead meanwhile.
+#![allow(dead_code)]
 
 pub mod cluster;
 pub mod conn;
 pub mod health;
 mod monitor;
-pub mod pins;
 pub mod pool;
-pub mod relay_calls;
-mod session;
 pub mod settings;
-mod txn;
 pub mod writer;
 
 use std::collections::HashMap;
@@ -98,16 +24,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-// Session state and statement classes, used by the engine too: in
-// `crate::session` (their old paths stay until slice 10 removes this module).
-pub use crate::session::{charset, classify, vars as state};
-pub use classify::{Effect, StmtClass, StmtInfo};
 pub use cluster::{ClusterSource, ClusterView, NodeKey, NodeRef, RegistryClusters, StaticClusters};
 pub use conn::{BackendConn, BackendStmt, PreparedBudget, Warning};
 pub use health::{NodeHealth, NodeRole, NodeStatus, NodeTable};
-pub use pins::{PinReason, Pins};
 pub use pool::{BackendLease, BackendPools, PoolKey, PoolStats, Release};
-pub use session::{BackendSession, Captured, RouteKind, SessionOpts, StmtOutcome};
 pub use settings::{BackendSettings, FixedSettings, LiveBackendSettings, PoolMode, SettingsSource};
 pub use writer::{TopologyWriters, WriterSelector};
 
@@ -248,13 +168,6 @@ impl Backends {
         {
             h.abort();
         }
-    }
-
-    /// A session's backend side for a login whose statements go to
-    /// `target` (one cluster per login).
-    #[must_use]
-    pub fn session(self: &Arc<Self>, target: BackendTarget, opts: SessionOpts) -> BackendSession {
-        BackendSession::new(Arc::clone(self), target, opts)
     }
 
     /// The pools.

@@ -22,6 +22,11 @@
 #                 SERIALIZABLE and REPEATABLE READ (snapshot isolation), then its MySQL
 #                 port at SERIALIZABLE. Needs Docker (builds sprigdb-elle:dev if missing)
 #                 and the stack's binaries (a release build in SPRIG_LIVE_BIN is faster).
+#   isolation     tenant isolation through the gateways (sprig-testkit: m03_leaks,
+#                 m03_settings, m05_isolation) on a three-gateway stack: no physical
+#                 name in any byte a tenant receives, an object-scope setting read on
+#                 every gateway within seconds and bounded, grants and revokes on both
+#                 personas reaching the other gateways. Needs the stack's binaries.
 #   kafka         the gateway's Kafka listener with sprig-proto-kafka's own client
 #                 (sprig-proto-kafka: live, all 8 tests) on a stack of
 #                 SPRIG_LIVE_GATEWAYS gateways (default 1; 3 needs
@@ -247,6 +252,29 @@ suite() {
                 SPRIG_TEST_ELLE_URL="mysql://elle.app:elle-pw-1@127.0.0.1:$("$STACK" port 1 "$port")" \
                 tests sprig-testkit elle_engine -- --nocapture
         done
+        ;;
+    isolation)
+        STACK_STARTED=1
+        # Three nodes replicate over plain TCP: a test stack only.
+        export SPRIGDB_ENGINE_INSECURE_CLUSTER=true
+        "$STACK" up 3
+        "$STACK" tenant isoa sprig-iso-a
+        "$STACK" tenant isob sprig-iso-b
+        local my1 ma1 ma2 ma3
+        my1=$("$STACK" port 1 mysql)
+        ma1=$("$STACK" port 1 mariadb)
+        ma2=$("$STACK" port 2 mariadb)
+        ma3=$("$STACK" port 3 mariadb)
+        export SPRIG_TEST_M03_A=mysql://isoa.app:sprig-iso-a@127.0.0.1:$ma1
+        export SPRIG_TEST_M03_B=mysql://isob.app:sprig-iso-b@127.0.0.1:$ma1
+        export SPRIG_TEST_M03_OBSERVERS=mysql://isoa.app:sprig-iso-a@127.0.0.1:$ma2,mysql://isoa.app:sprig-iso-a@127.0.0.1:$ma3
+        # An engine key with every scope (reads.* goes with the MariaDB read routing).
+        export SPRIG_TEST_M03_SETTING_KEY=amqp.max_message_bytes SPRIG_TEST_M03_SETTING_MAX=536870912
+        export SPRIG_TEST_M05_A=mysql://isoa.app:sprig-iso-a@127.0.0.1:$ma1
+        export SPRIG_TEST_M05_B=mysql://isob.app:sprig-iso-b@127.0.0.1:$ma1
+        export SPRIG_TEST_M05_MYSQL_PORT=$my1
+        export SPRIG_TEST_M05_SECOND=127.0.0.1:$ma2
+        tests sprig-testkit m03_leaks m03_settings m05_isolation -- --nocapture
         ;;
     kafka)
         need_cmd openssl

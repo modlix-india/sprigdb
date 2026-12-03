@@ -170,7 +170,7 @@ Processes, logs (`controller.log`, `worker.log`, `gateway.log`) and what `up` cr
 
 ### Turn on Studio and the other listeners
 
-`gateway-dev.sh` leaves the HTTP listener off. `deploy/compose/studio/e2e.sh setup` turns it on at 127.0.0.1:18080 (TLS off; browsers treat loopback as a secure context), turns on AMQP at 127.0.0.1:18682, and adds sample data and named operators for Studio's end-to-end tests. Then open <http://127.0.0.1:18080/studio> and sign in as `acme.app`. See [Studio](../tools/studio.md).
+`gateway-dev.sh` leaves the HTTP listener off. Studio's end-to-end tests run on the engine-only stack instead: `tools/live/studio-e2e.sh up` starts it with the HTTP listener at 127.0.0.1:18080 (TLS off; browsers treat loopback as a secure context) and AMQP at 127.0.0.1:18682, and `tools/live/studio-e2e.sh setup` adds the sample data and named operators. Then open <http://127.0.0.1:18080/studio> and sign in as `acme.app`. See [Studio](../tools/studio.md).
 
 To turn on other listeners yourself, set their settings at DC scope, binding before enabling:
 

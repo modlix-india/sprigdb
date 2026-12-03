@@ -18,7 +18,6 @@ use sprig_proto_mysql::StatusFlags;
 use sprig_proto_mysql::packets::OkPacket;
 
 use super::SessVars;
-use super::engine_in_other_txn;
 use crate::engine::exec::Outcome;
 use crate::engine::general::RunArgs;
 use crate::engine::meta::{self, Results};
@@ -42,9 +41,6 @@ impl PassSession {
         found_rows: bool,
         stop: Arc<crate::session::SessionHandle>,
     ) -> Result<Outcome> {
-        if self.backend_in_txn() {
-            return Err(engine_in_other_txn());
-        }
         let eng = engine::engine()?;
         if let Some(ph) = self.eng.txn.xa_phase()
             && ph != XaPhase::Active

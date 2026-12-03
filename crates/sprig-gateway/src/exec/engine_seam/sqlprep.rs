@@ -534,6 +534,10 @@ impl PassSession {
         if text.trim_ascii().is_empty() {
             return Err(near(self.persona, text, 0));
         }
+        // The client's own text met the chain limit at admission; this one
+        // comes from a variable or an expression, so it meets it here
+        // (SE1304: a 10,000-link text aborted the gateway at EXECUTE).
+        crate::limits::too_deep(text)?;
         if !matches!(read(text, opts, self.persona), Ok(None)) {
             return Err(SprigError::standard(
                 1295,
@@ -592,7 +596,7 @@ impl PassSession {
                 continue;
             }
             let name = a[1..].trim_matches('`').to_ascii_lowercase();
-            if let Some(crate::backend::state::VarValue::Collated(b, _)) =
+            if let Some(crate::session::vars::VarValue::Collated(b, _)) =
                 self.sv_init(cx).user_vars.get(&name)
                 && let Ok(t) = std::str::from_utf8(b)
             {
@@ -694,7 +698,7 @@ impl PassSession {
         if !(starts(b"PREPARE") || starts(b"EXECUTE") || starts(b"DEALLOCATE") || starts(b"DROP")) {
             return Ok(None);
         }
-        if self.backend_in_txn() || !all_engine(cat) {
+        if !all_engine(cat) {
             return Ok(None);
         }
         // The statement as the engine reads it (default-mode SQL); the text
@@ -772,6 +776,10 @@ impl PassSession {
         }
         self.sql_prep_params(cx, &mut args);
         let run = written(&text, &marks, &args);
+        // The arguments written in add to the text's depth.
+        if let Err(e) = crate::limits::too_deep(&run) {
+            return self.fail(out, &e).await.map(Some);
+        }
         let attrs = QueryAttrs::default();
         // The text runs in the database current when it was prepared, as on
         // both servers: after a `USE`, a name without a database still means

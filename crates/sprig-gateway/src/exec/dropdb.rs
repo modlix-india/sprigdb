@@ -10,7 +10,9 @@
 //! client still gets the drop's OK: the database is gone either way, and
 //! the jobs also end on their own checks (a trigger whose module or
 //! database is gone). Its key-value namespaces' keys on the engine are
-//! purged too (`engine::kvcat::database_dropped`).
+//! purged too (`engine::kvcat::database_dropped`), and its MongoDB
+//! collections are dropped from the document store, which keys them by the
+//! database's name (a database created again under it starts empty).
 
 use std::sync::Arc;
 
@@ -28,6 +30,8 @@ pub(super) struct DbDrop {
     tenant: TenantId,
     db: DbId,
     name: String,
+    /// The name as the database was created: the document store's key.
+    stored: String,
     lctn: bool,
     sinks: Option<SinksState>,
 }
@@ -44,11 +48,12 @@ impl DbDrop {
     /// The database `name` of the session's tenant, if it exists.
     pub(super) fn before(ts: &TenantSession, name: &str, lctn: bool) -> Option<Self> {
         let cat = ts.catalog()?;
-        let db = cat.database(&database_key(name, lctn))?.db_id;
+        let row = cat.database(&database_key(name, lctn))?;
         Some(Self {
             tenant: cat.tenant,
-            db,
+            db: row.db_id,
             name: name.to_owned(),
+            stored: row.name.clone(),
             lctn,
             sinks: cat
                 .ext
@@ -99,10 +104,44 @@ impl DbDrop {
             tracing::warn!(tenant = %self.tenant, db = %self.name, error = %e,
                 "DROP DATABASE: the database's key-value namespaces were not all purged; the next DROP DATABASE of the tenant finishes them");
         }
+        // Its MongoDB collections: the document store keys them by the
+        // database's name, so a database created again under the name
+        // would find them (SE1256).
+        if let Err(e) = self.drop_collections(svc).await {
+            tracing::warn!(tenant = %self.tenant, db = %self.name, error = %e,
+                "DROP DATABASE: the database's MongoDB collections were not all dropped");
+        }
         AfterDrop {
             version: sinks,
             warnings,
         }
+    }
+
+    /// Drops the database's collections in the node's document store (with
+    /// their indexes, as MongoDB's `dropDatabase` does: one change-log
+    /// event), then brings the catalog's collection objects to the store.
+    /// The session ran on the node that leads the tenant's unit, where the
+    /// store writes; a leadership that moved meanwhile refuses the writes.
+    async fn drop_collections(&self, svc: &Arc<TenantServices>) -> Result<()> {
+        let Some(store) = crate::mongo::engine::store() else {
+            return Ok(());
+        };
+        store
+            .command(
+                self.tenant.0,
+                "",
+                &self.stored,
+                "dropDatabase",
+                &bson::doc! {"dropDatabase": 1},
+            )
+            .await
+            .map_err(|e| {
+                sprig_common::SprigError::internal(format!(
+                    "the document store's dropDatabase: {e}"
+                ))
+            })?;
+        crate::mongo::collcat::touch(svc, &store, self.tenant.0);
+        Ok(())
     }
 
     async fn drop_sinks(&self, svc: &TenantServices) -> Result<Option<u64>> {

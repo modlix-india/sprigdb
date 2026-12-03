@@ -504,33 +504,6 @@ fn assigned<'a>(t: &'a [Tok], name: &str) -> Option<&'a [Tok]> {
     Some(&rest[..end])
 }
 
-/// When `text` is a `SET` that gives the session's `autocommit` a
-/// statement parameter (`SET autocommit = ?`): which parameter, counted
-/// from 0.
-pub(crate) fn autocommit_param(text: &[u8]) -> Option<usize> {
-    let first = text
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .map(u8::to_ascii_uppercase)?;
-    if first != b'S' {
-        return None;
-    }
-    let text = std::str::from_utf8(text).ok()?;
-    let toks = tokens(text)?;
-    if toks.first() != Some(&Tok::Word("SET".to_owned())) {
-        return None;
-    }
-    let value = assigned(&toks, "AUTOCOMMIT")?;
-    if value != [Tok::Punct('?')] {
-        return None;
-    }
-    // The parameters before it: every `?` left of the variable's name.
-    let at = toks
-        .iter()
-        .position(|x| matches!(x, Tok::Word(w) if w == "AUTOCOMMIT"))?;
-    Some(toks[..at].iter().filter(|t| **t == Tok::Punct('?')).count())
-}
-
 /// What a `SET` assigns of the variables the engine's transactions
 /// follow, if any.
 fn set_vars(t: &[Tok]) -> Option<Control> {

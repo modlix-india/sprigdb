@@ -6,9 +6,9 @@ use sprig_proto_mysql::StatusFlags;
 use sprig_proto_mysql::packets::OkPacket;
 
 use super::PassSession;
-use crate::backend::state::VarValue;
 use crate::pipeline::{ExecCtx, ExecSummary, Request, ResultSink};
 use crate::reader;
+use crate::session::vars::VarValue;
 
 impl PassSession {
     /// Answers `SET @sprig_read_token = '<n>'` and `SET sprig.read_from =

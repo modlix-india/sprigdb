@@ -701,6 +701,20 @@ impl<'a, 'b> ExprCx<'a, 'b> {
     }
 }
 
+/// The fractional-second digits a temporal literal's text gives (at most
+/// 6): those after a `.` that follows the last `:`.
+fn literal_fsp(s: &str) -> u8 {
+    let tail = s.trim();
+    let tail = tail.rfind(':').map_or(tail, |i| &tail[i..]);
+    tail.find('.').map_or(0, |i| {
+        let n = tail[i + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .count();
+        u8::try_from(n.min(6)).unwrap_or(6)
+    })
+}
+
 fn ident_text(parts: &[ast::Ident]) -> String {
     parts
         .iter()
@@ -1306,11 +1320,15 @@ impl Cx<'_> {
                     SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => s.clone(),
                     other => return Err(unsupported(&format!("the literal {other}"))),
                 };
+                // The literal's own fractional digits are its precision, as
+                // both servers type `TIME '12:13:14'` (0) and `TIME
+                // '12:13:14.5'` (1) (SE1359).
+                let fsp = literal_fsp(&s);
                 let target = match t.data_type {
                     ast::DataType::Date => CastTarget::Date,
-                    ast::DataType::Time(..) => CastTarget::Time(6),
+                    ast::DataType::Time(..) => CastTarget::Time(fsp),
                     ast::DataType::Timestamp(..) | ast::DataType::Datetime(_) => {
-                        CastTarget::DateTime(6)
+                        CastTarget::DateTime(fsp)
                     }
                     _ => return Err(unsupported("a typed literal")),
                 };
@@ -3125,4 +3143,18 @@ pub(crate) fn derived_cols(base: usize, names: &[String], types: &[ExprType]) ->
             }),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod literal_fsp_tests {
+    use super::literal_fsp;
+
+    /// `TIME '12:13:14'` has no fraction; `.5` one digit (SE1359).
+    #[test]
+    fn a_temporal_literals_precision_is_its_fraction() {
+        assert_eq!(literal_fsp("12:13:14"), 0);
+        assert_eq!(literal_fsp("12:13:14.5"), 1);
+        assert_eq!(literal_fsp("2000-01-01 10:00:00.123456789"), 6);
+        assert_eq!(literal_fsp("2000-01-01"), 0);
+    }
 }

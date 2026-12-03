@@ -11,6 +11,11 @@
 //! - `sql_deepest_allowed_chains_run`: of each statement shape, the longest
 //!   chain the text check lets through runs and one link more is refused
 //!   (1436); a long chain over a long computed column answers in time.
+//! - `sql_texts_the_session_builds_meet_the_chain_limit`: a `PREPARE`
+//!   source from a variable (also inside a procedure) and stored-function
+//!   bodies written into a statement, nested, are refused (1436) past the
+//!   limit; a long procedure and a long trigger that calls a procedure run
+//!   in one session and the next, repeatedly.
 //! - `zz_sql_operator_chain_ladder`: left-deep operator chains (`1 + 1 +
 //!   ...`, an `OR` chain and a column sum on an engine table, as an ordinary
 //!   and as a restricted user) from 1,000 to 200,000 links: each is answered
@@ -28,8 +33,8 @@
 //! ```
 //!
 //! Variables: `SPRIG_LIVE_TENANT`, `SPRIG_LIVE_USER`, `SPRIG_LIVE_PASSWORD`,
-//! `SPRIG_LIVE_GW1_MYSQL`, `_BOLT`, `_MONGO`. Uses the database `deepin`,
-//! dropped at the end, and the user `deepin_ro`.
+//! `SPRIG_LIVE_GW1_MYSQL`, `_BOLT`, `_MONGO`. Uses the databases `deepin`,
+//! `deepmax` and `deepsb`, dropped at the end, and the user `deepin_ro`.
 
 #![allow(
     clippy::unwrap_used,
@@ -534,4 +539,124 @@ async fn sql_deepest_allowed_chains_run() {
         alive().await,
         "the gateway answers after the deepest chains"
     );
+}
+
+/// The answer to `q`: its error must name 1436, and the gateway must still
+/// answer afterwards.
+async fn refused_1436(c: &mut Conn, what: &str, q: &str) {
+    let t = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(120), c.query_drop(q)).await;
+    println!(
+        "{what}: {:?} in {:?}",
+        r.as_ref().map(|r| r.as_ref().map_err(ToString::to_string)),
+        t.elapsed()
+    );
+    assert!(
+        matches!(&r, Ok(Err(e)) if e.to_string().contains("1436")),
+        "{what}: {r:?}"
+    );
+    assert!(alive().await, "the gateway answers after {what}");
+}
+
+/// Texts the session builds itself, which the admission check never sees,
+/// meet the same chain limit (SE1304, SE1305): a `PREPARE` source from a
+/// user variable, the same inside a procedure, and stored-function bodies
+/// written into a statement per row, nested. Each of these aborted the
+/// gateway at 10,000 links before. And SE1203's shape: a long procedure
+/// and a long trigger, stored, run and fired in one session and in the
+/// next, a trigger calling the procedure, again and again.
+#[tokio::test]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn sql_texts_the_session_builds_meet_the_chain_limit() {
+    let n = sprig_sql::depth::MAX_CHAIN - 10;
+    let chain = |head: &str| format!("{head}{}", "+1".repeat(n));
+    let mut s = sql().await;
+    for q in [
+        "DROP DATABASE IF EXISTS deepsb".to_owned(),
+        "CREATE DATABASE deepsb".to_owned(),
+        "CREATE TABLE deepsb.t (a INT PRIMARY KEY, b INT)".to_owned(),
+        "INSERT INTO deepsb.t VALUES (1,1),(2,2),(3,3)".to_owned(),
+        "CREATE TABLE deepsb.tt (a INT, b INT)".to_owned(),
+    ] {
+        s.query_drop(q).await.unwrap();
+    }
+    // Dynamic SQL from a variable: the longest allowed runs, a deep one is
+    // refused at PREPARE (and so never reaches EXECUTE).
+    s.query_drop(format!("SET @s = CONCAT('SELECT 1', REPEAT('+1', {n}))"))
+        .await
+        .unwrap();
+    s.query_drop("PREPARE s FROM @s").await.unwrap();
+    let v: Option<i64> = s.query_first("EXECUTE s").await.unwrap();
+    assert_eq!(v, Some(n as i64 + 1));
+    s.query_drop("SET @s = CONCAT('SELECT 1', REPEAT('+1', 10000))")
+        .await
+        .unwrap();
+    refused_1436(&mut s, "PREPARE of 10,000 links", "PREPARE s FROM @s").await;
+    // The same inside a procedure.
+    s.query_drop(
+        "CREATE PROCEDURE deepsb.pd() BEGIN SET @q = CONCAT('SELECT 1', REPEAT('+1', 10000)); \
+         PREPARE s2 FROM @q; EXECUTE s2; END",
+    )
+    .await
+    .unwrap();
+    refused_1436(
+        &mut s,
+        "a procedure preparing 10,000 links",
+        "CALL deepsb.pd()",
+    )
+    .await;
+    // A computing function written in per row: once runs, nested five
+    // times (five bodies in one text) is refused.
+    s.query_drop(format!(
+        "CREATE FUNCTION deepsb.g(x INT) RETURNS INT DETERMINISTIC RETURN {}",
+        chain("x")
+    ))
+    .await
+    .unwrap();
+    let v: Option<i64> = s
+        .query_first("SELECT deepsb.g(a) FROM deepsb.t WHERE a=1")
+        .await
+        .unwrap();
+    assert_eq!(v, Some(n as i64 + 1));
+    refused_1436(
+        &mut s,
+        "five nested calls of a long function",
+        "SELECT deepsb.g(deepsb.g(deepsb.g(deepsb.g(deepsb.g(a))))) FROM deepsb.t WHERE a=1",
+    )
+    .await;
+    // SE1203's shape, with the limit on: a long procedure and a long
+    // trigger in one session, the trigger calling the procedure, then a
+    // new session, then again and again.
+    for q in [
+        format!("CREATE PROCEDURE deepsb.p() SELECT {}", chain("1")),
+        "CALL deepsb.p()".to_owned(),
+        format!("CREATE PROCEDURE deepsb.ps() SET @v = {}", chain("1")),
+        format!(
+            "CREATE TRIGGER deepsb.tr BEFORE INSERT ON deepsb.tt FOR EACH ROW \
+             BEGIN SET NEW.b = {}; CALL deepsb.ps(); END",
+            chain("NEW.a")
+        ),
+        "INSERT INTO deepsb.tt VALUES (1, 0)".to_owned(),
+    ] {
+        let t = std::time::Instant::now();
+        s.query_drop(&q).await.unwrap();
+        println!("{}...: {:?}", &q[..40.min(q.len())], t.elapsed());
+    }
+    drop(s);
+    let mut s = sql().await;
+    for _ in 0..5 {
+        s.query_drop("CALL deepsb.p()").await.unwrap();
+        s.query_drop("INSERT INTO deepsb.tt VALUES (2, 0)")
+            .await
+            .unwrap();
+    }
+    let v: Option<(i64, i64)> = s
+        .query_first("SELECT COUNT(*), MAX(b) FROM deepsb.tt")
+        .await
+        .unwrap();
+    assert_eq!(v, Some((6, n as i64 + 2)));
+    let v: Option<i64> = s.query_first("SELECT @v").await.unwrap();
+    assert_eq!(v, Some(n as i64 + 1));
+    s.query_drop("DROP DATABASE deepsb").await.unwrap();
+    assert!(alive().await, "the gateway answers at the end");
 }

@@ -40,16 +40,15 @@ use sprig_proto_mysql::packets::{OkPacket, SessionChange};
 use sprig_proto_mysql::{ColumnDef, Persona, StatusFlags, Value};
 use sprig_sql::lex::{LexOptions, TokenKind};
 use sprig_sql::names::{
-    AccountInfo, Action, DdlKind, DdlName, DdlTarget, EditKind, Engine, LocalAnswer, NameError,
-    NameMap, OutputCtx, PlanCtx, Purpose, ResultMapper, RewriteCtx, ShowKind, StmtKind, StmtPlan,
+    AccountInfo, Action, DdlKind, DdlName, DdlTarget, Engine, LocalAnswer, NameError, NameMap,
+    OutputCtx, PlanCtx, Purpose, ResultMapper, RewriteCtx, ShowKind, StmtKind, StmtPlan,
     SystemSchema, create_like_sql, plan,
 };
 use sprig_sql::settings_stmt;
 
-use super::relay::{Infile, NamesOut, Relay, map_error, relay};
+use super::relay::map_error;
 use super::stmt::Stmt;
 use super::{PassSession, local_infile_disabled, multi_statements_off, split};
-use crate::backend::StmtInfo;
 use crate::exec::settings::LOCAL_INFILE;
 use crate::pipeline::{
     EndOfRows, ExecCtx, ExecSummary, PreparedMeta, ResultSink, RowFormat, RowValues,
@@ -315,15 +314,6 @@ fn noop_flush(text: &[u8], lex: LexOptions) -> bool {
     )
 }
 
-/// The column name MariaDB gives a literal: a string's value, or the
-/// literal itself (`NULL`).
-fn literal_name(lit: &str) -> String {
-    match lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')) {
-        Some(inner) => inner.replace("''", "'").replace("\\\\", "\\"),
-        None => lit.to_owned(),
-    }
-}
-
 /// DDL kinds: a statement of one without a target is refused (39051).
 fn is_ddl_kind(k: StmtKind) -> bool {
     matches!(
@@ -448,12 +438,6 @@ impl PassSession {
         SystemSchema::parse(schema).map(|s| s.as_str().to_owned())
     }
 
-    /// The backend session, opened (for a tenant session) in the schema of
-    /// its current logical database (see `PassSession::bs`).
-    fn tenant_bs(&mut self, cx: &ExecCtx<'_>) {
-        let _ = self.bs(cx);
-    }
-
     /// `sql.local_infile` for the session's tenant and current database.
     /// A tenant session without a catalog snapshot loads one; it never
     /// falls back to this gateway's own scopes (SE760).
@@ -532,7 +516,7 @@ impl PassSession {
                     // 3752 or 3751 naming the index (exec/mysql_ddl.rs).
                     match (wrapped.take_held(), r) {
                         (Some(e), Ok(step)) => {
-                            let e = Box::pin(self.fx_dml_error(cx, &piece, e)).await;
+                            let e = self.fx_dml_error(e);
                             out.error(&e).await.map(|()| Step {
                                 errored: true,
                                 ..step
@@ -567,7 +551,7 @@ impl PassSession {
                 Err(e) => {
                     summary.db = Some(self.current_logical());
                     let e = if dup_table.is_some() {
-                        Box::pin(self.fx_dml_error(cx, &piece, e)).await
+                        self.fx_dml_error(e)
                     } else {
                         e
                     };
@@ -1466,7 +1450,7 @@ impl PassSession {
             None => text,
         };
         // 3306: MySQL's ONLY_FULL_GROUP_BY and ORDER BY rules.
-        if let Some(e) = self.group_check(cx, text, &lex).await? {
+        if let Some(e) = self.group_check(text, lex) {
             return self.fail(out, &e).await;
         }
         let mysql_funcs;
@@ -1543,24 +1527,15 @@ impl PassSession {
                 rw.internal = ts.types.internal;
                 let dbs = crate::tenant::authz::DbVisibility::of(ts);
                 let visible = |d: &sprig_sql::names::LogicalDb| dbs.allows(d);
-                // SE775b: a tenant with no MariaDB, by its session's backend
-                // and by the placement known now, both, for this statement:
-                // its `PREPARE` texts are the engine's own (`sqlprep`),
-                // planned again under this tenant when they run, and never
-                // reach a backend as written. Anything else fails closed.
-                let engine_only = crate::tenant::locator::ENGINE_ONLY_CLUSTER;
-                let replanned = ts.principal.backend.cluster.as_str() == engine_only
-                    && ts
-                        .services()
-                        .locator
-                        .cached_cluster(ts.tenant)
-                        .is_some_and(|c| c.as_str() == engine_only);
+                // SE775b: `PREPARE` texts are the engine's own (`sqlprep`),
+                // planned again under this tenant when they run (every tenant
+                // is on the engine, SE1214).
                 let pctx = PlanCtx::new(rw, &ts.services().columns)
                     .vis(ts.visibility(self.persona))
                     .sessions(&sessions)
                     .visible(&visible)
                     .oracle(self.oracle_mode())
-                    .prepares_replanned(replanned);
+                    .prepares_replanned(true);
                 plan(text, &pctx)
             };
             match r {
@@ -1608,27 +1583,6 @@ impl PassSession {
             }
             Err(e) => return self.fail(out, &e.into()).await,
         };
-        self.subst = p
-            .rewritten
-            .edits
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EditKind::Database
-                        | EditKind::CurrentUser
-                        | EditKind::User
-                        | EditKind::QueryAttribute
-                )
-            })
-            .filter_map(|e| {
-                let to = text.get(e.range.clone())?;
-                Some(super::split::Renamed {
-                    from: Bytes::from(literal_name(&e.replacement)),
-                    to: Bytes::copy_from_slice(to),
-                })
-            })
-            .collect();
 
         // Several statements in one piece (a compound tail): forwarded as
         // one text when the gateway answers none of them.
@@ -1930,18 +1884,6 @@ impl PassSession {
             }
             Err(e) => return Ok(Route::Done(self.fail(out, &e.into()).await?)),
         };
-        // DDL inside a transaction on the session's own connection commits
-        // it first, as MySQL does: the DDL runs on another connection, so
-        // without the commit it would stay open (and its metadata locks
-        // could block the DDL); a failed commit is the statement's error.
-        let status = if self.bs.as_ref().is_some_and(|b| b.pins().in_transaction()) {
-            if let Err(e) = self.backend_rows(cx, "COMMIT").await {
-                return Ok(Route::Done(self.fail(out, &e).await?));
-            }
-            (status & StatusFlags::MORE_RESULTS_EXISTS) | self.status()
-        } else {
-            status
-        };
         // The physical text.
         let physical = match &sp.action {
             Action::Forward { sql, .. } => {
@@ -1949,7 +1891,7 @@ impl PassSession {
                 String::from_utf8_lossy(&definer_as_current_user(sql, lex)).into_owned()
             }
             Action::CreateLike { show_sql, head } => {
-                match self.create_like_text(cx, show_sql, head).await {
+                match self.create_like_text(show_sql, head).await {
                     Ok(t) => t,
                     Err(e) => return Ok(Route::Done(self.fail(out, &e).await?)),
                 }
@@ -2233,69 +2175,13 @@ impl PassSession {
 
     /// `CREATE TABLE new LIKE old`: `SHOW CREATE TABLE old` on the session,
     /// then the statement the name layer builds from it.
-    async fn create_like_text(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        show_sql: &[u8],
-        head: &str,
-    ) -> Result<String> {
+    async fn create_like_text(&mut self, show_sql: &[u8], head: &str) -> Result<String> {
         // The engine's table: its own definition.
         if let Some(text) = Box::pin(self.engine_show_create_text(show_sql)).await {
             return create_like_sql(head, &text?).ok_or_else(ddl_unsupported);
         }
-        self.tenant_bs(cx);
-        let Some(bs) = self.bs.as_mut() else {
-            return Err(SprigError::internal("no backend session"));
-        };
-        bs.query(&StmtInfo::read(), show_sql).await?;
-        let mut text: Option<String> = None;
-        let mut err = None;
-        let mut idx = 1usize;
-        let mut seen = 0usize;
-        let mut cols = 0usize;
-        while let Some(p) = bs.next().await? {
-            use sprig_proto_mysql::client::PacketKind;
-            match p.kind {
-                PacketKind::ColumnCount(n) => cols = usize::try_from(n).unwrap_or(2),
-                PacketKind::ColumnDef => {
-                    // Encoded with the serving connection's capabilities
-                    // (MariaDB's extended metadata adds a field).
-                    let caps = bs
-                        .backend_caps()
-                        .unwrap_or(sprig_proto_mysql::Caps::empty());
-                    let c = ColumnDef::decode(&p.payload, caps)?;
-                    if c.name.eq_ignore_ascii_case(b"Create Table") {
-                        idx = seen;
-                    }
-                    seen += 1;
-                }
-                PacketKind::Row => {
-                    let vals =
-                        sprig_proto_mysql::resultset::decode_text_row(&p.payload, cols.max(2))?;
-                    if let Some(Some(v)) = vals.get(idx) {
-                        text = Some(String::from_utf8_lossy(v).into_owned());
-                    }
-                }
-                PacketKind::Err(e) => {
-                    err = Some(SprigError::backend(e.code, e.sqlstate, e.message.clone()));
-                }
-                _ => {}
-            }
-        }
-        let _ = bs.finish().await;
-        if let Some(e) = err {
-            let map = self
-                .tenant
-                .as_deref()
-                .map(crate::tenant::session::TenantSession::map);
-            return Err(match &map {
-                Some(m) => map_error(e, &OutputCtx::new(&**m)),
-                None => e,
-            });
-        }
-        let text =
-            text.ok_or_else(|| SprigError::internal("SHOW CREATE TABLE returned no text"))?;
-        create_like_sql(head, &text).ok_or_else(ddl_unsupported)
+        // Only MariaDB had any other table.
+        Err(super::no_backend())
     }
 
     /// Sends `err` as the statement's ERR packet.
@@ -2355,7 +2241,7 @@ impl PassSession {
         // What the backend raised decides where the diagnostics area is.
         let mut diag_sink = super::engine_seam::diag::DiagSink::new(out);
         let text = sql.clone();
-        let step = Box::pin(self.forward_backend(
+        let step = Box::pin(self.forward_server(
             cx,
             sql,
             logical,
@@ -2386,30 +2272,27 @@ impl PassSession {
         step
     }
 
-    /// [`Self::forward`] past the engine: the backend runs `sql`.
+    /// [`Self::forward`] past the engine's statements: the server's `SHOW`
+    /// statements and the session tables answered from the session;
+    /// anything else only MariaDB could run (39960).
     #[allow(clippy::too_many_arguments)]
-    async fn forward_backend(
+    async fn forward_server(
         &mut self,
         cx: &mut ExecCtx<'_>,
         sql: Bytes,
         logical: Option<&[u8]>,
         more: bool,
         format: RowFormat,
-        mut mapper: ResultMapper,
+        mapper: ResultMapper,
         map: &dyn NameMap,
         out: &mut dyn ResultSink,
     ) -> Result<Step> {
-        let txn_flags = self.engine_txn_flags();
-        let (piece, mut renames) = self.session_rewrites(sql, cx.session.id.0);
-        renames.append(&mut self.subst);
-        let infile_name = split::local_infile_name(&piece);
-        let mut allowed = false;
-        if infile_name.is_some() {
-            allowed = cx.proto.has(sprig_proto_mysql::Caps::LOCAL_FILES)
-                && self.tenant_local_infile().await?;
-            if !allowed {
-                return Err(local_infile_disabled(self.persona));
-            }
+        let (piece, _) = self.session_rewrites(sql, cx.session.id.0);
+        if split::local_infile_name(&piece).is_some()
+            && !(cx.proto.has(sprig_proto_mysql::Caps::LOCAL_FILES)
+                && self.tenant_local_infile().await?)
+        {
+            return Err(local_infile_disabled(self.persona));
         }
         // A tenant without MariaDB: the server's `SHOW` statements and the
         // session tables answer from the session (SE641, SE642), read
@@ -2431,63 +2314,7 @@ impl PassSession {
                 .engine_show_answer(cx, answer, more, format, mapper, map, out)
                 .await;
         }
-        let info = StmtInfo::classify(&piece);
-        let conn_status = self.conn_status_for(&piece, cx.proto);
-        let backend_caps = self.backend_caps(cx);
-        let mysql = self.persona == Persona::MySql84;
-        self.backend_account_needed().await;
-        self.tenant_bs(cx);
-        let pending = logical.and_then(|l| self.wl_start(l));
-        self.wl_probe(pending.as_ref());
-        let Some(bs) = self.bs.as_mut() else {
-            return Err(SprigError::internal("no backend session"));
-        };
-        bs.query(&info, &piece).await?;
-        let r = Relay {
-            more,
-            format,
-            cursor: false,
-            fetch: false,
-            backend_caps: bs.backend_caps().unwrap_or(backend_caps),
-            infile: Infile {
-                name: infile_name.as_deref(),
-                allowed,
-            },
-            conn_status: conn_status.as_ref(),
-            renames: &renames,
-            mysql_nowait: mysql && split::has_keyword(&piece, "NOWAIT"),
-        };
-        let accounts = Accounts(self.tenant.as_deref().and_then(|t| t.auth()));
-        let aliases = self
-            .tenant
-            .as_deref()
-            .map(crate::tenant::session::TenantSession::aliases);
-        let mut names = NamesOut {
-            mapper: &mut mapper,
-            ctx: OutputCtx {
-                map,
-                accounts: Some(&accounts),
-                lex: LexOptions::mariadb(),
-            },
-            aliases: aliases.as_ref(),
-        };
-        let relayed = relay(bs, out, &r, Some(&mut names)).await?;
-        let outcome = self.finish_outcome(out.finished()).await?;
-        if let Some(l) = logical {
-            let ran = super::capture::Ran {
-                outcome: outcome.as_ref(),
-                errored: relayed.errored,
-                params: &[],
-            };
-            self.wl_finish(cx, pending, l, &ran);
-        }
-        Ok(Step {
-            errored: relayed.errored,
-            status: outcome
-                .map(|o| o.status)
-                .or(relayed.status)
-                .map(|s| s | txn_flags),
-        })
+        Err(super::no_backend())
     }
 
     /// A text `USE` of a system schema on 3306: `performance_schema` and
@@ -2585,7 +2412,7 @@ impl PassSession {
     /// `USE` at login and `COM_INIT_DB` for a tenant session: the logical
     /// name's schema (1049 for a name the tenant doesn't have, after one
     /// writer reload); a system schema by its own name.
-    pub(super) async fn tenant_init_db(&mut self, cx: &mut ExecCtx<'_>, name: &str) -> Result<()> {
+    pub(super) async fn tenant_init_db(&mut self, name: &str) -> Result<()> {
         let Some(ts) = self.tenant.as_deref_mut() else {
             return Err(SprigError::internal("no tenant"));
         };
@@ -2601,20 +2428,8 @@ impl PassSession {
         let Some(ts) = self.tenant.as_deref_mut() else {
             return Err(SprigError::internal("no tenant"));
         };
-        let schema = if let Some(s) = SystemSchema::parse(name) {
-            // On 3306 the gateway answers
-            // `performance_schema` and `sys`, so `USE` of either succeeds
-            // as on MySQL; the backend, where the tenant's account has no
-            // rights there, sits in `information_schema` meanwhile.
-            if self.persona == Persona::MySql84
-                && matches!(s, SystemSchema::PerformanceSchema | SystemSchema::Sys)
-            {
-                "information_schema".to_owned()
-            } else {
-                s.as_str().to_owned()
-            }
-        } else {
-            let lookup = |ts: &crate::tenant::session::TenantSession| {
+        if SystemSchema::parse(name).is_none() {
+            let known = |ts: &crate::tenant::session::TenantSession| {
                 let key = if ts.lower_case_table_names() {
                     name.to_lowercase()
                 } else {
@@ -2624,52 +2439,24 @@ impl PassSession {
                     .physical(&key, Purpose::Session)
                     .ok()
                     .and_then(|s| s.single())
+                    .is_some()
             };
-            if let Some(s) = lookup(ts) {
-                s.to_string()
-            } else {
+            if !known(ts) {
                 let again = ts.reload_after_miss().await?;
-                match lookup(ts).filter(|_| again) {
-                    Some(s) => s.to_string(),
-                    None => {
-                        return Err(scrub_typed(SprigError::from(NameError::UnknownDatabase(
-                            name.to_owned(),
-                        ))));
-                    }
+                if !(again && known(ts)) {
+                    return Err(scrub_typed(SprigError::from(NameError::UnknownDatabase(
+                        name.to_owned(),
+                    ))));
                 }
             }
-        };
-        if SystemSchema::parse(name).is_none() && self.engine_database_named(name) {
-            self.use_engine_database(name)?;
-            return Ok(());
+            if self.engine_database_named(name) {
+                self.use_engine_database(name)?;
+                return Ok(());
+            }
         }
-        self.init_physical(cx, &schema).await?;
-        if let Some(ts) = self.tenant.as_deref_mut() {
-            ts.current = Some(name.to_owned());
-        }
-        Ok(())
-    }
-
-    /// The session is about to send MariaDB a statement: its tenant's
-    /// backend accounts are made first if no session here needed them yet
-    /// (`AuthzServices::ensure_needed`); a failure is logged, and the
-    /// statement then fails on MariaDB as it would have.
-    async fn backend_account_needed(&self) {
-        let Some(ts) = self.tenant.as_deref() else {
-            return;
-        };
-        let Some(cat) = ts.catalog().cloned() else {
-            return;
-        };
-        let svc = Arc::clone(ts.services());
-        let cluster = ts.principal.backend.cluster.clone();
-        // No MariaDB cluster: no accounts to make (the statement is refused).
-        if cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER {
-            return;
-        }
-        if let Err(e) = svc.authz.ensure_needed(&svc, &cat, &cluster).await {
-            tracing::warn!(tenant = %ts.tenant, error = %e, "backend account not made before a statement for MariaDB");
-        }
+        // A system schema, or a database only MariaDB had: MariaDB's `USE`
+        // answered for it.
+        Err(super::no_backend())
     }
 
     /// The session's current database becomes engine database `name`
@@ -2920,7 +2707,7 @@ impl PassSession {
             None => sql,
         };
         // 3306: MySQL checks ONLY_FULL_GROUP_BY when it prepares.
-        if let Some(e) = self.group_check(cx, &sql, &lex).await? {
+        if let Some(e) = self.group_check(&sql, lex) {
             return Err(e);
         }
         let sql = match (self.persona == Persona::MySql84)
@@ -3022,8 +2809,8 @@ impl PassSession {
         if sp.info.ddl.is_none() && is_ddl_kind(sp.info.kind) && !sp.info.nested_ddl {
             return Err(ddl_unsupported());
         }
-        let (rewritten, mut mapper) = match &sp.action {
-            Action::Forward { sql, mapper } => (Bytes::from(sql.clone()), mapper.clone()),
+        let rewritten = match &sp.action {
+            Action::Forward { sql, .. } => Bytes::from(sql.clone()),
             Action::Local(ans) => {
                 let mut ans = ans.clone();
                 ans.set_text_charset(charset);
@@ -3042,31 +2829,8 @@ impl PassSession {
         {
             return Ok(summary);
         }
-        self.tenant_bs(cx);
-        self.backend_account_needed().await;
-        let mut summary = self.prepare(cx, rewritten).await?;
-        let accounts = Accounts(self.tenant.as_deref().and_then(|t| t.auth()));
-        let octx = OutputCtx::new(&*map).accounts(&accounts);
-        if let Some(meta) = summary.prepared.as_mut() {
-            mapper.column_defs(&mut meta.columns, &octx);
-            let mut params = meta.params.clone();
-            for c in &mut params {
-                sprig_sql::names::map_column_def(c, &octx);
-            }
-            meta.params = params;
-            if let Ok(s) = self.stmts.get_mut(meta.stmt) {
-                s.mapper = Some(mapper);
-                s.columns.clone_from(&meta.columns);
-                s.logical = Some(sql.clone());
-                s.recheck = recheck;
-                s.client = Some(client_text);
-            }
-            // 3306: MySQL's integer result types.
-            if self.persona == Persona::MySql84 {
-                super::compat_sink::prepared_columns(&sql, lex, &mut meta.columns);
-            }
-        }
-        Ok(summary)
+        // Anything else only MariaDB could prepare.
+        Err(super::no_backend())
     }
 
     /// A prepared statement kept as text, answered at execute time.
@@ -3145,12 +2909,5 @@ mod tests {
             d("CREATE VIEW v AS SELECT 'DEFINER=x'"),
             "CREATE VIEW v AS SELECT 'DEFINER=x'"
         );
-    }
-
-    #[test]
-    fn literals_name_columns_as_mariadb_does() {
-        assert_eq!(literal_name("'app@%'"), "app@%");
-        assert_eq!(literal_name("'it''s'"), "it's");
-        assert_eq!(literal_name("NULL"), "NULL");
     }
 }

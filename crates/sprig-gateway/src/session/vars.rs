@@ -338,8 +338,8 @@ pub struct SessionVars {
     pub pending_sql_mode: Option<(String, String)>,
     /// Row-level security's policy views: the protected tables this
     /// session's policies bind, whose views its statements read instead.
-    /// Not a variable: [`super::session::BackendSession`] applies it to
-    /// every statement it sends.
+    /// Not a variable: MariaDB's statements read through it (the MariaDB
+    /// row-level security views go in slice 11).
     pub rls_views: Option<std::sync::Arc<sprig_sql::rls::views::ViewSwap>>,
 }
 

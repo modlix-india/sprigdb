@@ -12,8 +12,7 @@
 //!    `gateway.handshake_timeout_ms`.
 //! 2. **Login**: [`sprig_proto_mysql::auth::authenticate`] with a
 //!    [`sprig_auth::MysqlLogin`] from the process's
-//!    [`login::LoginService`] (tenant catalogs, or the accounts file
-//!    with `login_mode = "accounts_file"`); the executor's session opens;
+//!    [`login::LoginService`] (tenant catalogs); the executor's session opens;
 //!    `CONNECT_WITH_DB` runs `USE`; then the OK packet, after which the
 //!    codec switches to zlib or zstd if agreed.
 //! 3. **Command phase** ([`dispatch`]): one command at a time,
@@ -616,15 +615,9 @@ async fn login_phase(
         None => None,
     };
 
-    // The packet limit tells the truth: no
-    // more than the login's cluster accepts, less the gateway's headroom.
-    let max_packet = match ctx.backends.as_ref() {
-        Some(b) => {
-            b.client_packet_limit(&principal.backend, negotiated.max_packet)
-                .await
-        }
-        None => negotiated.max_packet,
-    };
+    // `gateway.max_allowed_packet_bytes`: no MariaDB cluster lowers it
+    // (SE1214).
+    let max_packet = negotiated.max_packet;
     let proto = ProtoState {
         persona,
         caps,

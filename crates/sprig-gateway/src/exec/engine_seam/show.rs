@@ -1056,18 +1056,21 @@ pub(super) fn strip_probe(sql: &str) -> Option<Probe> {
 }
 
 /// The capabilities the engine's own `SHOW` and `information_schema`
-/// answers are read back with: a backend's, less MariaDB's extended
-/// metadata block, which the engine's column definitions never carry
-/// (`show::coldef`). Reading them as if they had one fails with 1835
-/// ("Malformed communication packet") on the MySQL port, which always
-/// asks a backend for that block, and on the MariaDB port for clients
-/// that negotiate it.
+/// answers are read back with: without MariaDB's extended metadata block,
+/// which the engine's column definitions never carry (`show::coldef`);
+/// reading them as if they had one fails with 1835 ("Malformed
+/// communication packet"). The MariaDB port keeps the client's bulk
+/// capability.
 fn answer_caps(
     persona: sprig_proto_mysql::Persona,
     client: sprig_proto_mysql::Caps,
 ) -> sprig_proto_mysql::Caps {
-    crate::exec::mariadb_caps(persona, client)
-        - sprig_proto_mysql::Caps::MARIADB_CLIENT_EXTENDED_METADATA
+    match persona {
+        sprig_proto_mysql::Persona::MariaDb => {
+            client & sprig_proto_mysql::Caps::MARIADB_CLIENT_STMT_BULK_OPERATIONS
+        }
+        sprig_proto_mysql::Persona::MySql84 => sprig_proto_mysql::Caps::empty(),
+    }
 }
 
 impl PassSession {
@@ -1110,20 +1113,10 @@ impl PassSession {
             },
             aliases: aliases.as_ref(),
         };
-        let renames = Vec::new();
         let r = crate::exec::relay::Relay {
             more,
             format,
-            cursor: false,
-            fetch: false,
             backend_caps: answer_caps(self.persona, cx.proto.caps),
-            infile: crate::exec::relay::Infile {
-                name: None,
-                allowed: false,
-            },
-            conn_status: None,
-            renames: &renames,
-            mysql_nowait: false,
         };
         let autocommit = self
             .sv()
@@ -1155,7 +1148,7 @@ impl PassSession {
                 }
                 None => out,
             };
-        let relayed = crate::exec::relay::relay_local(
+        let sent = crate::exec::relay::relay_local(
             out,
             &r,
             &answer.defs,
@@ -1170,7 +1163,7 @@ impl PassSession {
         }
         Ok(crate::exec::tenant::Step {
             errored: false,
-            status: relayed.status,
+            status: Some(sent),
         })
     }
 }
@@ -1406,16 +1399,8 @@ impl PassSession {
         facts: Option<&crate::engine::infoschema::SessionFacts>,
     ) -> Option<Result<Answer>> {
         let text = std::str::from_utf8(sql).ok()?;
-        // A tenant without MariaDB: the tables that name no schema too.
-        let engine_only = self.tenant.as_deref().is_some_and(|ts| {
-            ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER
-        });
-        // A tenant with MariaDB keeps its backend's answer for a query that
-        // reads one of them too.
+        // The tables that name no schema too.
         let extra = crate::engine::infoschema::reads_extra(text);
-        if extra && !engine_only {
-            return None;
-        }
         if !crate::engine::infoschema::reads_tables(text) && !extra {
             if text.to_ascii_lowercase().contains("information_schema") {
                 tracing::info!(
@@ -1444,13 +1429,13 @@ impl PassSession {
         } else {
             std::collections::HashMap::new()
         };
-        // A tenant without MariaDB that has no database yet: an empty
+        // A tenant that has no database yet: an empty
         // engine catalog answers (the system schemas, nothing of its own),
         // never a MariaDB it hasn't got (SE775; 39960 before, which the
         // Vectors API's index lookups returned instead of 39735).
         let eng = match catalog::of(&cat) {
             Some(e) => e,
-            None if engine_only && cat.databases.is_empty() => catalog::empty(),
+            None if cat.databases.is_empty() => catalog::empty(),
             None => return None,
         };
         // The MySQL port's `SHOW COLUMNS` and `SHOW INDEX` (queries over
@@ -1561,7 +1546,7 @@ impl PassSession {
             Vec::new()
         };
         let src = crate::engine::infoschema::Source {
-            session: facts.filter(|_| engine_only),
+            session: facts,
             temps: &temps,
             eng,
             tenant: ts.tenant.0,
@@ -1574,10 +1559,7 @@ impl PassSession {
         };
         let mysql = self.persona == sprig_proto_mysql::packets::Persona::MySql84;
         // No MariaDB to leave a query to: the planner's own error stands.
-        if ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER {
-            return crate::engine::infoschema::answer_or_error(text, &src, mysql);
-        }
-        crate::engine::infoschema::answer(text, &src, mysql).map(Ok)
+        crate::engine::infoschema::answer_or_error(text, &src, mysql)
     }
 }
 
@@ -1675,7 +1657,7 @@ mod tests {
 
     use super::answer_caps;
     use crate::engine::show;
-    use crate::exec::relay::{Infile, Relay, relay_local};
+    use crate::exec::relay::{Relay, relay_local};
     use crate::mysql::sink::WireSink;
     use crate::pipeline::RowFormat;
 
@@ -1710,7 +1692,8 @@ mod tests {
                 }
             }
         }
-        let old = crate::exec::mariadb_caps(Persona::MySql84, BASE);
+        // The capabilities a MySQL-port backend connection had.
+        let old = Caps::MARIADB_CLIENT_EXTENDED_METADATA;
         let a = show::tables("t61306000000_d1", &["a".into()], false, None);
         assert!(ColumnDef::decode(&a.defs[0], old).is_err());
     }
@@ -1751,20 +1734,10 @@ mod tests {
                     let mut framed = Framed::new(srv, PacketCodec::new(1 << 24));
                     let ncols = a.defs.len();
                     let nrows = a.rows.len();
-                    let renames = Vec::new();
                     let r = Relay {
                         more: false,
                         format: RowFormat::Text,
-                        cursor: false,
-                        fetch: false,
                         backend_caps: answer_caps(persona, client),
-                        infile: Infile {
-                            name: None,
-                            allowed: false,
-                        },
-                        conn_status: None,
-                        renames: &renames,
-                        mysql_nowait: false,
                     };
                     {
                         let mut sink = WireSink::new(&mut framed, persona, client);

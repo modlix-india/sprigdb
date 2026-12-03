@@ -3091,20 +3091,10 @@ fn outer_shape(stmt: &sqlparser::ast::Statement) -> OuterShape {
     out
 }
 
-pub(crate) fn answer(sql: &str, src: &Source<'_>, mysql: bool) -> Option<Answer> {
-    match try_answer(sql, src, mysql) {
-        Ok(a) => Some(a),
-        Err(why) => {
-            tracing::info!(why = %why, sql, "information_schema: left to the backend");
-            None
-        }
-    }
-}
-
-/// [`answer`] for a tenant with no MariaDB, which has no backend to leave
-/// the query to: a query the planner refuses with one of the servers'
-/// errors (an unknown column, say) gets that error, worded as the port's
-/// server words it. `None` as for [`answer`].
+/// The engine's answer to an `information_schema` query: a query the
+/// planner refuses with one of the servers' errors (an unknown column,
+/// say) gets that error, worded as the port's server words it. `None`
+/// when it isn't one of the tables answered here.
 pub(crate) fn answer_or_error(
     sql: &str,
     src: &Source<'_>,
@@ -3485,8 +3475,13 @@ mod tests {
 
     use sprig_common::ids::{DbId, ObjectId};
 
-    use super::{Source, answer, innodb_lengths};
+    use super::{Answer, Source, innodb_lengths};
     use crate::engine::catalog::EngineCatalog;
+
+    /// The engine's answer, if it gives one.
+    fn answer(sql: &str, src: &Source<'_>, mysql: bool) -> Option<Answer> {
+        super::try_answer(sql, src, mysql).ok()
+    }
 
     /// SE768: sizes in whole InnoDB pages from the store's estimate.
     #[test]

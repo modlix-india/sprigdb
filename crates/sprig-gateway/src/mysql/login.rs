@@ -2,13 +2,10 @@
 //! [`sprig_auth::MysqlLogin`] from the
 //! process's [`LoginService`], for the handshake and for `COM_CHANGE_USER`.
 //!
-//! The service's source is the configuration switch (`[gateway]
-//! login_mode`): `catalog` resolves the tenant from the login name (or
-//! SNI on a tenant endpoint) and reads the account from the tenant's
-//! cached catalog, with the login policy order and sandbox mode;
-//! `accounts_file` reads the accounts from a file, for raw clusters.
-//! Both run the same decoy for unknown accounts, the same fast cache and
-//! the same hashing slots.
+//! The service resolves the tenant from the login name (or SNI on a
+//! tenant endpoint) and reads the account from the tenant's cached
+//! catalog, with the login policy order and sandbox mode, a decoy for
+//! unknown accounts, the fast cache and the hashing slots.
 //!
 //! This module builds the [`LoginRequest`] from what the handshake learned:
 //! the login name as sent, the TLS SNI, whether the client presented a

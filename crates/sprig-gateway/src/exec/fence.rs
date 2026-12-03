@@ -10,10 +10,10 @@ use sprig_catalog::placement::MapRole;
 use sprig_common::Result;
 
 use super::PassSession;
-use crate::backend::classify::StmtClass;
 use crate::dc;
 use crate::failover::{self, GatewayFence};
-use crate::pipeline::Request;
+use crate::pipeline::{ExecCtx, ExecSummary, Request, ResultSink};
+use crate::session::classify::StmtClass;
 
 /// How long a write waits for a promotion to finish.
 pub(super) const PROMOTION_WAIT: Duration = Duration::from_secs(5);
@@ -25,6 +25,30 @@ fn is_commit(sql: &[u8]) -> bool {
 }
 
 impl PassSession {
+    /// Checks the DC's write gate, counts the request and runs it. The
+    /// outer error is a refusal before anything ran (the caller returns it
+    /// at once); the inner result is the request's.
+    pub(super) async fn run_gated(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        req: Request,
+        out: &mut dyn ResultSink,
+    ) -> Result<Result<ExecSummary>> {
+        // Writes of tenants homed here need the DC's permit, and so do
+        // their acknowledgements.
+        let gate = self.dc_write_gate(&req).await?;
+        self.count_traffic(cx, &req);
+        // The session's SHOW STATUS counters.
+        self.count_request(&req, cx.session);
+        Ok(match gate {
+            Some(f) => {
+                let mut gated = crate::failover::GatedSink::new(out, f);
+                Box::pin(self.run_request(cx, &req, &mut gated)).await
+            }
+            None => Box::pin(self.run_request(cx, &req, out)).await,
+        })
+    }
+
     /// Checks a request of a tenant session: `Ok(Some(fence))` when it is
     /// a write (or `COMMIT`) of a tenant homed in this DC, whose answer
     /// must then pass the fence too; `Ok(None)` for anything else.

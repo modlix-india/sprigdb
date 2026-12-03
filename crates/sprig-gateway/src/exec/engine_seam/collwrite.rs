@@ -28,7 +28,6 @@ use sprig_proto_mysql::StatusFlags;
 use sprig_proto_mysql::packets::OkPacket;
 
 use super::SessVars;
-use super::engine_in_other_txn;
 use crate::engine::collwrite::CollWrite;
 use crate::engine::exec::Outcome;
 use crate::engine::general::RunArgs;
@@ -124,9 +123,6 @@ impl PassSession {
         found_rows: bool,
         stop: Arc<crate::session::SessionHandle>,
     ) -> Result<Outcome> {
-        if self.backend_in_txn() {
-            return Err(engine_in_other_txn());
-        }
         let eng = engine::engine()?;
         // Row-level security: the document store checks each new document
         // against the session's policies on the collection (`WITH CHECK`).
@@ -304,9 +300,6 @@ impl PassSession {
         let Ok(eng) = engine::engine() else {
             return Some(t);
         };
-        if self.backend_in_txn() {
-            return Some(t);
-        }
         self.eng
             .txn
             .adopt_lent(crate::engine::store::Tx::lent(eng, t))

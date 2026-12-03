@@ -34,11 +34,9 @@
 //! read-only variables inside a transaction, and with `@@` and no scope
 //! (MySQL then sets the next transaction only).
 //!
-//! The value goes into the session's variables
-//! ([`crate::backend::BackendSession::vars_mut`]), where the engine path
-//! reads it and where state sync would replay it if a statement still
-//! reached MariaDB. The OK reports each variable in session tracking, as
-//! the relay reported MariaDB's.
+//! The value goes into the session's variables (`PassSession::sv_init`),
+//! where the engine path reads it. The OK reports each variable in session
+//! tracking, as MariaDB's did.
 
 use bytes::Bytes;
 use sprig_catalog::TenantCatalog;
@@ -1083,12 +1081,12 @@ pub(super) enum Literal {
     Answered(Step),
     /// The system variables' assignments with each value computed, and the
     /// user variables' values, kept together.
-    Set(Vec<Assign>, Vec<(String, crate::backend::state::VarValue)>),
+    Set(Vec<Assign>, Vec<(String, crate::session::vars::VarValue)>),
 }
 
 /// A computed value as the literal [`assignment`] reads.
-fn value_literal(v: &crate::backend::state::VarValue) -> String {
-    use crate::backend::state::VarValue;
+fn value_literal(v: &crate::session::vars::VarValue) -> String {
+    use crate::session::vars::VarValue;
     match v {
         VarValue::Null => "NULL".to_owned(),
         VarValue::Integer(s) | VarValue::Decimal(s) => s.clone(),
@@ -1220,7 +1218,7 @@ impl PassSession {
         more: bool,
         out: &mut dyn ResultSink,
     ) -> Result<Option<Step>> {
-        if self.backend_in_txn() || !all_engine(cat) {
+        if !all_engine(cat) {
             return Ok(None);
         }
         let lex = self.reading_lex();
@@ -1963,11 +1961,11 @@ mod tests {
             assert_eq!(items(s.as_bytes(), LexOptions::mariadb()), None, "{s}");
         }
         assert_eq!(
-            value_literal(&crate::backend::state::VarValue::Text(b"a'b".to_vec())),
+            value_literal(&crate::session::vars::VarValue::Text(b"a'b".to_vec())),
             "'a''b'"
         );
         assert_eq!(
-            value_literal(&crate::backend::state::VarValue::Integer("0".into())),
+            value_literal(&crate::session::vars::VarValue::Integer("0".into())),
             "0"
         );
     }

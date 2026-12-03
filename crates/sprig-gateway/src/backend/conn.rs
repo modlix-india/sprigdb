@@ -15,7 +15,7 @@ use sprig_proto_mysql::{Caps, ColumnDef};
 use zeroize::Zeroizing;
 
 use super::cluster::NodeKey;
-use super::state::{AppliedState, Baseline, VarValue, allowed_vars, persona, quote_ident};
+use crate::session::vars::{AppliedState, Baseline, VarValue, allowed_vars, persona, quote_ident};
 
 /// Everything needed to open one backend connection.
 #[derive(Clone)]
@@ -597,7 +597,7 @@ impl BackendConn {
         // Only names from the gateway's fixed list reach this text.
         let names: Vec<&String> = names
             .iter()
-            .filter(|n| super::state::settable_gateway_var(n))
+            .filter(|n| crate::session::vars::settable_gateway_var(n))
             .collect();
         let mut parts = Vec::with_capacity(3);
         if !names.is_empty() {

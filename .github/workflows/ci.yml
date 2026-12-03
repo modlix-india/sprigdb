@@ -176,13 +176,13 @@ jobs:
 
   # Studio end to end: the Playwright suite with
   # the runner's installed Google Chrome (no browser download) against a
-  # gateway built with Studio, on one MariaDB node. Harness:
-  # deploy/compose/studio/e2e.sh (setup: HTTP listener, operator login,
-  # advisor-sharded data, Admin API tokens; run: pnpm e2e).
+  # gateway built with Studio, on the engine-only stack (tools/live/stack.sh,
+  # one gateway). Harness: tools/live/studio-e2e.sh (up: the stack and
+  # tenants acme and globex; setup: Studio's settings, child tenant, index
+  # recommendations, Admin API tokens and operators; run: Playwright).
   studio-e2e:
     name: S1 Studio end to end
     needs: [studio]
-    # The MariaDB stack from before the engine: on demand and weekly only.
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -207,36 +207,34 @@ jobs:
           shared-key: debug
           cache-on-failure: true
           save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Start Compose (etcd + one node)
-        working-directory: deploy/compose
-        run: docker compose --profile single up -d --wait --wait-timeout 300
       - run: SPRIG_STUDIO_DIST=$PWD/studio/dist cargo build --locked -p sprigdb -p sprigctl
-      - name: Start the gateway (catalog mode) and prepare Studio's fixtures
-        # Only the single profile is up (Studio's fixtures use dc-a-c1), so
-        # up registers only dc-a-single.
-        env:
-          SPRIG_GATEWAY_SKIP_CLUSTERS: dc-a-repl,dc-a-galera
+      - name: Start the stack and prepare Studio's fixtures
         run: |
-          deploy/compose/gateway-dev.sh up
-          deploy/compose/studio/e2e.sh setup
+          tools/live/studio-e2e.sh up
+          tools/live/studio-e2e.sh setup
       - name: Playwright (installed Google Chrome)
         # Only the chromium project: it uses the runner's installed Chrome. The firefox
         # and webkit projects need Playwright's own browser builds, which CI doesn't download.
-        run: deploy/compose/studio/e2e.sh run --project chromium
+        # Left out (STUDIO_E2E_SKIP): the specs that need SprigDB's earlier MariaDB layout:
+        # operator mode opens on Clusters, whose Admin API route went with the MariaDB
+        # clusters (the sign-in describe is serial, so both of its tests), the sharding
+        # advisor's runs on a MariaDB cluster, and operator mode's clusters and moves.
+        # Studio drops or rewrites them (P3, SE1254); then this list goes.
+        run: tools/live/studio-e2e.sh run --project chromium --grep-invert "$STUDIO_E2E_SKIP"
+        env:
+          STUDIO_E2E_SKIP: "Operator sign-in|shards view: groups, keys, maps and advisor runs|operator mode: clusters, placement, moves"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: studio-e2e
           path: |
-            deploy/compose/.gateway-dev/screenshots
-            deploy/compose/.gateway-dev/playwright-results
-            deploy/compose/.gateway-dev/*.log
+            target/live-stack/screenshots
+            target/live-stack/playwright-results
+            target/live-stack/*.log
           if-no-files-found: ignore
       - name: Stop
         if: always()
-        run: |
-          deploy/compose/gateway-dev.sh down || true
-          docker compose --project-directory deploy/compose --profile single down -v --timeout 10
+        run: tools/live/studio-e2e.sh down || true
 
   deny:
     name: S0 cargo-deny

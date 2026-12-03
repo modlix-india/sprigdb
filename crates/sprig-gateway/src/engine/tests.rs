@@ -986,13 +986,6 @@ fn control_statements_are_read() {
         Some(Control::Xa(control::Xa::Rollback(xid("x", "y", 1))))
     );
     assert_eq!(p("XA RECOVER"), Some(Control::Xa(control::Xa::Recover)));
-    // A prepared `SET` that gives autocommit a parameter: which one.
-    let ap = |t: &str| control::autocommit_param(t.as_bytes());
-    assert_eq!(ap("SET autocommit = ?"), Some(0));
-    assert_eq!(ap("set @a = ?, @@session.autocommit := ?"), Some(1));
-    assert_eq!(ap("SET autocommit = 1"), None);
-    assert_eq!(ap("SET @autocommit = ?"), None);
-    assert_eq!(ap("SELECT ?"), None);
     // Forms this layer doesn't read: an option, a part longer than 64
     // bytes, a missing xid.
     assert_eq!(

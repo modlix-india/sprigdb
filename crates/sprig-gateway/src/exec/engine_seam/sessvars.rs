@@ -27,10 +27,10 @@ use sprig_sql::lex::{self, LexOptions, Token, TokenKind};
 
 use super::super::PassSession;
 use super::super::tenant::Step;
-use crate::backend::charset;
-use crate::backend::state::VarValue;
 use crate::engine::catalog;
 use crate::pipeline::{EndOfRows, ExecCtx, ResultSink, RowFormat, RowValues, Wire};
+use crate::session::charset;
+use crate::session::vars::VarValue;
 
 /// How a variable's value reads in a `SELECT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1374,7 +1374,7 @@ impl PassSession {
         cat: &TenantCatalog,
         sql: &[u8],
     ) -> Option<Bytes> {
-        if !sql.contains(&b'@') || self.backend_in_txn() || !all_engine(cat) {
+        if !sql.contains(&b'@') || !all_engine(cat) {
             return None;
         }
         let lex = self.reading_lex();
@@ -1473,7 +1473,7 @@ impl PassSession {
         more: bool,
         out: &mut dyn ResultSink,
     ) -> Result<Option<Step>> {
-        if self.backend_in_txn() || !all_engine(cat) {
+        if !all_engine(cat) {
             return Ok(None);
         }
         let lex = self.reading_lex();
@@ -1538,7 +1538,7 @@ impl PassSession {
         more: bool,
         out: &mut dyn ResultSink,
     ) -> Result<Option<Step>> {
-        if self.backend_in_txn() || !all_engine(cat) {
+        if !all_engine(cat) {
             return Ok(None);
         }
         let lex = self.reading_lex();

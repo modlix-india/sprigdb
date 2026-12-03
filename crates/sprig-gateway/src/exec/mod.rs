@@ -1,27 +1,11 @@
-//! The pass-through executor: every request of a session goes, as MySQL
-//! text or binary protocol, to the login's cluster through the session's
-//! [`BackendSession`], and the response streams back through the
-//! [relay engine](relay).
-//!
-//! | Request | Backend |
-//! |---|---|
-//! | `Query` | Split into statements ([`split`]); each is classified, routed (reads may go to a replica) and relayed; all but the last get `MORE_RESULTS_EXISTS`; an ERR stops the rest. More than one statement without multi-statements fails with 1064 |
-//! | `Prepare` | Prepared on the routed connection's statement cache; `PREPARE_OK`'s metadata from it |
-//! | `Execute` | The connection's own statement for the text (re-prepared lazily on another connection or node), types re-bound when it is fresh, long data folded in ([`stmt`]); a cursor pins the connection |
-//! | `Fetch` | `COM_STMT_FETCH` on the pinned connection; the last row unpins |
-//! | `LongData` | Buffered (39011 past `gateway.long_data_max_bytes`) |
-//! | `ResetStmt` | Buffers dropped; an open cursor is reset on its connection |
-//! | `CloseStmt` | Mapping dropped (backend statements stay cached per connection) |
-//! | `BulkExecute` | `COM_STMT_BULK_EXECUTE` with the id rewritten (3307) |
-//! | `FieldList` | `COM_FIELD_LIST`, definitions re-encoded |
+//! The executor of tenant sessions: every request of a catalog login runs
+//! through the name rewrite and the storage engine (see `exec::tenant` and
+//! `exec::engine_seam`); the session's client-visible state lives here
+//! ([`PassSession`]). MariaDB is gone (SE445): a statement only MariaDB
+//! could run answers 39960, and no backend session or connection opens.
 //!
 //! `LOAD DATA LOCAL INFILE` needs the client's `LOCAL_FILES` and
-//! `sql.local_infile = on`, else 3948 (MariaDB persona: 4166) before
-//! anything reaches the backend;
-//! the backend's request must name the statement's file, else 39010.
-//!
-//! The [`BackendSession`] opens at the first request, when the client's
-//! capabilities and collation are known (the pool key depends on them).
+//! `sql.local_infile = on`, else 3948 (MariaDB persona: 4166).
 
 // `ASK '<question>'`: an assistant's proposed query, never run.
 mod ask;
@@ -46,11 +30,8 @@ pub(crate) use inherit_msg::stream_peer_check;
 pub(crate) use inherit_msg::stream_peer_ensure_instance;
 pub(crate) use retrieval::KEY_JSON_HINT as RETRIEVE_KEY_JSON_HINT;
 pub(crate) use retrieval::sync::spawn as spawn_retrieval_sync;
-mod fence;
-// A mover's fence never reaches clients as 1146 or 1049.
 pub(crate) mod binary_text;
-mod fence_retry;
-mod follow;
+mod fence;
 pub mod relay;
 pub mod settings;
 pub mod split;
@@ -125,8 +106,6 @@ mod definer;
 pub(crate) mod status;
 // Search DDL, MATCH ... AGAINST, sprig_search().
 pub(crate) mod search;
-// Protocol engines' point reads (MongoDB `_id` finds).
-mod point;
 // The in-process SQL backend's hooks (engine databases).
 pub(crate) mod engine_seam;
 
@@ -134,47 +113,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use sprig_auth::BackendTarget;
 use sprig_common::{Result, SprigError};
-use sprig_proto_mysql::client::PacketKind;
-use sprig_proto_mysql::command::{
-    CURSOR_TYPE_FOR_UPDATE, CURSOR_TYPE_READ_ONLY, CURSOR_TYPE_SCROLLABLE, QueryAttrs, com,
-};
+use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::packets::OkPacket;
-use sprig_proto_mysql::{Caps, ColumnDef, Persona, StatusFlags};
+use sprig_proto_mysql::{Persona, StatusFlags};
 
-use self::relay::{Infile, NamesOut, Relay, Relayed, backend_error, protocol_error, relay};
 pub use self::settings::{ExecSettings, ExecSettingsSource};
-use self::stmt::{Stmt, Stmts, bulk_payload, execute_payload};
-use crate::backend::{BackendSession, BackendStmt, Backends, SessionOpts, StmtInfo, StmtOutcome};
+use self::stmt::Stmts;
 use crate::pipeline::{
-    Abandon, EndOfRows, ExecCtx, ExecSummary, Executor, LoginInfo, PreparedMeta, Request,
-    ResultSink, RowFormat, SessionExec, StmtRef,
+    Abandon, ExecCtx, ExecSummary, Executor, LoginInfo, Request, ResultSink, RowFormat,
+    SessionExec, StmtRef,
 };
 use crate::tenant::TenantServices;
 use crate::tenant::names::Accounts;
 use crate::tenant::session::TenantSession;
 
-/// How long `abandoned` waits for `KILL QUERY`, and for the killed
-/// statement's response before its connection is discarded.
-const KILL_TIMEOUT: Duration = Duration::from_secs(3);
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The pass-through executor: one per gateway.
+/// The executor: one per gateway.
 #[derive(Debug, Clone)]
 pub struct PassThrough {
-    backends: Arc<Backends>,
     settings: ExecSettingsSource,
     tenants: Option<Arc<TenantServices>>,
 }
 
 impl PassThrough {
-    /// An executor over `backends`, reading its settings from `settings`.
+    /// An executor reading its settings from `settings`.
     #[must_use]
-    pub fn new(backends: Arc<Backends>, settings: ExecSettingsSource) -> Self {
+    pub fn new(settings: ExecSettingsSource) -> Self {
         Self {
-            backends,
             settings,
             tenants: None,
         }
@@ -182,12 +149,19 @@ impl PassThrough {
 
     /// The same executor with tenant sessions: catalog logins get names
     /// virtualized, DDL through the catalog and settings in SQL (see
-    /// `exec::tenant`). Accounts-file logins keep the plain pass-through.
+    /// `exec::tenant`). Without them a session answers every request with
+    /// an error ([`no_tenant`]).
     #[must_use]
     pub fn with_tenants(mut self, tenants: Arc<TenantServices>) -> Self {
         self.tenants = Some(tenants);
         self
     }
+}
+
+/// A session with no tenant: only the accounts file's logins had none, and
+/// that login mode is gone with the MariaDB pass-through (SE1214).
+fn no_tenant() -> SprigError {
+    SprigError::internal("a session without a tenant")
 }
 
 impl Executor for PassThrough {
@@ -205,53 +179,42 @@ impl Executor for PassThrough {
             _ => None,
         };
         Box::new(PassSession {
-            backends: Arc::clone(&self.backends),
             target: login.backend.clone(),
             persona: login.persona,
             settings: self.settings.clone(),
-            bs: None,
             vars: None,
             stmts: Stmts::default(),
             tenant,
-            subst: Vec::new(),
             wl: None,
             wl_multi: false,
             wl_text: None,
             packet_limit: None,
-            placement_memo: follow::PlacementMemo::default(),
             traffic: None,
             status: status::SessionStatus::default(),
             globals_applied: false,
             column_change_running: false,
-            keep_idle: false,
             lex_memo: std::sync::Mutex::new(None),
             eng: engine_seam::EngineState::default(),
         })
     }
 }
 
-/// One session's side of the pass-through executor.
+/// One session's side of the executor.
 #[allow(clippy::struct_excessive_bools)] // independent flags of one session
 pub struct PassSession {
-    backends: Arc<Backends>,
+    /// The login's backend target: `engine-only` for every tenant (SE445).
     target: BackendTarget,
     persona: Persona,
     settings: ExecSettingsSource,
-    bs: Option<BackendSession>,
-    /// A tenant session's client-visible session state (variables, the
-    /// current schema, user variables), made at its first use with the
-    /// login's persona and collation; the second field is that collation,
-    /// for `COM_RESET_CONNECTION`. A tenant session never opens a
-    /// backend session for it (SE1213); an accounts-file session keeps
-    /// its state in its backend session.
+    /// The session's client-visible state (variables, the current schema,
+    /// user variables), made at its first use with the login's persona and
+    /// collation; the second field is that collation, for
+    /// `COM_RESET_CONNECTION` (SE1213).
     vars: Option<(crate::session::vars::SessionVars, u16)>,
     stmts: Stmts,
-    /// A catalog login's tenant state; `None` for accounts-file logins,
-    /// whose names pass through unchanged.
+    /// A catalog login's tenant state; `None` only when the executor has
+    /// no tenant services ([`no_tenant`]).
     tenant: Option<Box<TenantSession>>,
-    /// Columns the name rewrite's substitutions renamed (`DATABASE()`
-    /// became `'shop'`): the next forwarded statement gives them back.
-    subst: Vec<split::Renamed>,
     /// Workload capture, for tenant sessions.
     wl: Option<crate::workload::SessionCapture>,
     /// The current `COM_QUERY` holds several statements: none is probed.
@@ -266,8 +229,6 @@ pub struct PassSession {
     packet_limit: Option<u64>,
     /// The session's own status counters, for `SHOW STATUS`.
     status: status::SessionStatus,
-    /// Placement checks kept per map generation.
-    placement_memo: follow::PlacementMemo,
     /// The session's own traffic counter (`count_traffic`).
     traffic: Option<crate::dc::SessionTraffic>,
     /// The tenant's `compat.global.*` defaults were given to the session:
@@ -277,10 +238,6 @@ pub struct PassSession {
     /// recompiled afterwards runs now: its own column check is done
     /// (`logic_bound`).
     column_change_running: bool,
-    /// The front end returns a connection kept between statements when its
-    /// client goes quiet (`SessionExec::keep_idle`): the session's backend
-    /// connection then stays with it from one statement to the next.
-    keep_idle: bool,
     /// The lexer's options last worked out, with the `sql_mode` and version
     /// they came from (`lex_opts`, asked several times per statement).
     lex_memo: std::sync::Mutex<Option<tenant::LexMemo>>,
@@ -295,39 +252,6 @@ impl std::fmt::Debug for PassSession {
             .field("cluster", &self.target.cluster)
             .field("persona", &self.persona)
             .finish_non_exhaustive()
-    }
-}
-
-/// What an execute carries from its checks to the backend.
-#[allow(clippy::struct_excessive_bools)] // the statement's independent flags
-struct ExecTail {
-    mapper: Option<sprig_sql::names::ResultMapper>,
-    logical: Option<Bytes>,
-    values: Vec<sprig_proto_mysql::command::BoundParam>,
-    cursor: bool,
-    had_cursor: bool,
-    sql: Bytes,
-    info: StmtInfo,
-    renames: Vec<split::Renamed>,
-    nowait: bool,
-    conn_status: Option<relay::ConnStatus>,
-    flags: u8,
-    client_bound: bool,
-    backend_caps: Caps,
-}
-
-/// The MariaDB capabilities a backend connection takes from a 3307 client,
-/// so its packets need no rewriting for that client.
-const MARIADB_PASS_CAPS: Caps =
-    Caps::MARIADB_CLIENT_EXTENDED_METADATA.union(Caps::MARIADB_CLIENT_STMT_BULK_OPERATIONS);
-
-/// A 3306 session's backend connections ask for extended metadata too:
-/// it marks JSON values, which the relay turns into MySQL's type 245
-/// (the block itself never reaches a MySQL client).
-fn mariadb_caps(persona: Persona, client: Caps) -> Caps {
-    match persona {
-        Persona::MariaDb => client & MARIADB_PASS_CAPS,
-        Persona::MySql84 => Caps::MARIADB_CLIENT_EXTENDED_METADATA,
     }
 }
 
@@ -368,6 +292,15 @@ fn local_infile_disabled(persona: Persona) -> SprigError {
     }
 }
 
+/// What a statement only MariaDB could run answers: the 39960 a tenant
+/// with no MariaDB cluster got from its placeholder cluster (SE1214).
+pub(super) fn no_backend() -> SprigError {
+    SprigError::new(
+        sprig_common::SprigCode::NotOnEngine,
+        "this statement needs MariaDB, and the tenant has no MariaDB cluster",
+    )
+}
+
 /// 1421.
 fn no_open_cursor(stmt: StmtRef) -> SprigError {
     SprigError::standard(
@@ -377,37 +310,21 @@ fn no_open_cursor(stmt: StmtRef) -> SprigError {
     )
 }
 
-/// Whether `flags` (of `COM_STMT_EXECUTE`) ask for a cursor.
-fn wants_cursor(flags: u8) -> bool {
-    flags & (CURSOR_TYPE_READ_ONLY | CURSOR_TYPE_FOR_UPDATE | CURSOR_TYPE_SCROLLABLE) != 0
-}
-
 impl PassSession {
-    /// The session's client-visible state, if made yet: a tenant
-    /// session's own, an accounts-file session's backend session's.
+    /// The session's client-visible state, if made yet.
     fn sv(&self) -> Option<&crate::session::vars::SessionVars> {
-        if self.tenant.is_some() {
-            return self.vars.as_ref().map(|(v, _)| v);
-        }
-        self.bs.as_ref().map(BackendSession::vars)
+        self.vars.as_ref().map(|(v, _)| v)
     }
 
     /// [`Self::sv`], to change it.
     fn sv_mut(&mut self) -> Option<&mut crate::session::vars::SessionVars> {
-        if self.tenant.is_some() {
-            return self.vars.as_mut().map(|(v, _)| v);
-        }
-        self.bs.as_mut().map(BackendSession::vars_mut)
+        self.vars.as_mut().map(|(v, _)| v)
     }
 
     /// [`Self::sv_mut`], made first when the session has none: the login's
     /// state, in the schema of the current logical database (none for an
-    /// engine database, which has no MariaDB schema), as a backend session
-    /// starts.
+    /// engine database).
     fn sv_init(&mut self, cx: &ExecCtx<'_>) -> &mut crate::session::vars::SessionVars {
-        if self.tenant.is_none() {
-            return self.bs(cx).vars_mut();
-        }
         if self.vars.is_none() {
             let ts = self.tenant.as_deref();
             let engine_current = ts.is_some_and(|ts| {
@@ -439,56 +356,6 @@ impl PassSession {
             .0
     }
 
-    /// The backend session, opened with the client's capabilities. A
-    /// tenant session opens it in the schema of its current logical
-    /// database.
-    fn bs(&mut self, cx: &ExecCtx<'_>) -> &mut BackendSession {
-        // An engine database has no MariaDB schema: a statement that still
-        // goes to MariaDB runs there with no default database. Worked out
-        // only for a new session (this is asked several times per
-        // statement).
-        let engine_current = self.bs.is_none()
-            && self.tenant.as_deref().is_some_and(|ts| {
-                ts.current
-                    .as_deref()
-                    .or(cx.db)
-                    .is_some_and(|d| self.engine_database_named(d))
-            });
-        let backends = &self.backends;
-        let target = &self.target;
-        let persona = self.persona;
-        let ts = self.tenant.as_deref();
-        let keep = self.keep_idle;
-        self.bs.get_or_insert_with(|| {
-            let schema = match ts {
-                Some(_) if engine_current => None,
-                Some(ts) => ts.schema_of(ts.current.as_deref().or(cx.db)),
-                None => cx.db.map(str::to_owned),
-            };
-            let tenant = ts.map(|ts| ts.tenant);
-            let mut bs = backends.session(
-                target.clone(),
-                SessionOpts {
-                    persona,
-                    found_rows: cx.proto.has(Caps::FOUND_ROWS),
-                    mariadb_caps: mariadb_caps(persona, cx.proto.caps),
-                    collation: cx.proto.collation,
-                    schema,
-                    tenant,
-                    ..SessionOpts::default()
-                },
-            );
-            // The front end returns a kept connection when its client goes
-            // quiet (`SessionExec::keep_idle`).
-            bs.set_keep(keep);
-            bs
-        })
-    }
-
-    fn backend_caps(&self, cx: &ExecCtx<'_>) -> Caps {
-        mariadb_caps(self.persona, cx.proto.caps)
-    }
-
     /// The status flags the session has now, for answers the executor
     /// makes itself.
     fn status(&self) -> StatusFlags {
@@ -500,9 +367,6 @@ impl PassSession {
         });
         if !autocommit_off {
             s |= StatusFlags::AUTOCOMMIT;
-        }
-        if self.bs.as_ref().is_some_and(|b| b.pins().in_transaction()) {
-            s |= StatusFlags::IN_TRANS;
         }
         // A transaction on the storage engine, which the session holds.
         s |= self.engine_txn_flags();
@@ -516,165 +380,7 @@ impl PassSession {
         s
     }
 
-    /// Ends the statement in flight. A failure after the client's response
-    /// completed can't be reported any more (another packet would break
-    /// the protocol), so it is only logged.
-    async fn finish(&mut self, finished: bool) -> Result<Option<StatusFlags>> {
-        Ok(self.finish_outcome(finished).await?.map(|o| o.status))
-    }
-
-    /// [`PassSession::finish`] with the whole outcome (rows, rows
-    /// examined), for workload capture.
-    async fn finish_outcome(&mut self, finished: bool) -> Result<Option<StmtOutcome>> {
-        let Some(bs) = self.bs.as_mut() else {
-            return Ok(None);
-        };
-        match bs.finish().await {
-            Ok(o) => Ok(Some(o)),
-            Err(e) if finished => {
-                tracing::warn!(error = %e, "backend statement failed after its response was sent");
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    async fn query(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        sql: Bytes,
-        out: &mut dyn ResultSink,
-    ) -> Result<ExecSummary> {
-        let mut pieces = split::split(&sql);
-        if pieces.len() > 1 && !cx.proto.multi_statements {
-            let second = pieces[1].as_ptr() as usize - sql.as_ptr() as usize;
-            return Err(multi_statements_off(
-                &sql[second.min(sql.len())..],
-                self.persona,
-            ));
-        }
-        if pieces.is_empty() {
-            // Nothing but comments: the backend answers it (1065).
-            pieces.push(sql);
-        }
-        let backend_caps = self.backend_caps(cx);
-        let client_local = cx.proto.has(Caps::LOCAL_FILES);
-        let n = pieces.len();
-        let mut summary = ExecSummary::default();
-        let conn_id = cx.session.id.0;
-        let mysql = self.persona == Persona::MySql84;
-        for (i, piece) in pieces.into_iter().enumerate() {
-            let (piece, renames) = self.session_rewrites(piece, conn_id);
-            let infile_name = split::local_infile_name(&piece);
-            let mut allowed = false;
-            if infile_name.is_some() {
-                allowed = client_local && self.settings.current().local_infile;
-                if !allowed {
-                    return Err(local_infile_disabled(self.persona));
-                }
-            }
-            let info = StmtInfo::classify(&piece);
-            let conn_status = self.conn_status_for(&piece, cx.proto);
-            let bs = self.bs(cx);
-            bs.query(&info, &piece).await?;
-            let r = Relay {
-                more: i + 1 < n,
-                format: RowFormat::Text,
-                cursor: false,
-                fetch: false,
-                backend_caps: bs.backend_caps().unwrap_or(backend_caps),
-                infile: Infile {
-                    name: infile_name.as_deref(),
-                    allowed,
-                },
-                conn_status: conn_status.as_ref(),
-                renames: &renames,
-                mysql_nowait: mysql && split::has_keyword(&piece, "NOWAIT"),
-            };
-            let relayed = relay(bs, out, &r, None).await?;
-            let status = self.finish(out.finished()).await?;
-            summary.status = status.or(relayed.status);
-            if relayed.errored {
-                break;
-            }
-        }
-        Ok(summary)
-    }
-
-    async fn prepare(&mut self, cx: &mut ExecCtx<'_>, sql: Bytes) -> Result<ExecSummary> {
-        let (sql, renames) = self.session_rewrites(sql, cx.session.id.0);
-        let info = StmtInfo::classify(&sql);
-        let prepared = self.bs(cx).prepare(&info, &sql).await?;
-        let mut meta_params = prepared.param_defs.clone();
-        let mut meta_columns = prepared.columns.clone();
-        relay::rename_all(&mut meta_columns, &renames);
-        if self.persona == Persona::MySql84 {
-            for c in meta_columns.iter_mut().chain(meta_params.iter_mut()) {
-                sprig_sql::compat::meta::mysql_column(c);
-            }
-        }
-        let mut st = Stmt::new(sql, info, &prepared);
-        st.renames = renames;
-        st.nowait = self.persona == Persona::MySql84 && split::has_keyword(&st.sql, "NOWAIT");
-        st.session_status = split::is_session_status(&st.sql);
-        let stmt = self.stmts.insert(st);
-        metrics::gauge!("sprig_mysql_prepared_statements", "persona" => self.persona.as_str())
-            .increment(1.0);
-        Ok(ExecSummary {
-            status: None,
-            prepared: Some(PreparedMeta {
-                stmt,
-                params: meta_params,
-                columns: meta_columns,
-                warnings: 0,
-            }),
-            db: None,
-        })
-    }
-
-    /// Prepares statement `stmt`'s client text again:
-    /// its row-level security predicates were bound under another role
-    /// set or policy version. `false` (the client gets 1615) when the text
-    /// can't be prepared the same way: another default database now, or
-    /// other parameters or columns.
-    async fn reprepare(&mut self, cx: &mut ExecCtx<'_>, stmt: StmtRef) -> Result<bool> {
-        let current = self.current_logical();
-        let s = self.stmts.get_mut(stmt)?;
-        let (Some(logical), Some(rc)) = (s.client.clone(), s.recheck.as_ref()) else {
-            return Ok(false);
-        };
-        if rc.current() != current.as_deref() {
-            return Ok(false);
-        }
-        let (params, columns) = (s.params, s.columns.len());
-        let summary = self.tenant_prepare(cx, logical).await?;
-        let Some(meta) = summary.prepared else {
-            return Ok(false);
-        };
-        let Some(new) = self.stmts.remove(meta.stmt) else {
-            return Ok(false);
-        };
-        metrics::gauge!("sprig_mysql_prepared_statements", "persona" => self.persona.as_str())
-            .decrement(1.0);
-        if new.deferred.is_some() || new.params != params || new.columns.len() != columns {
-            return Ok(false);
-        }
-        let s = self.stmts.get_mut(stmt)?;
-        s.sql = new.sql;
-        s.info = new.info;
-        s.mapper = new.mapper;
-        s.recheck = new.recheck;
-        s.logical = new.logical;
-        s.dup_table = None;
-        s.com = None;
-        s.renames = new.renames;
-        s.nowait = new.nowait;
-        s.session_status = new.session_status;
-        metrics::counter!("sprig_rls_reprepares_total").increment(1);
-        Ok(true)
-    }
-
-    #[allow(clippy::too_many_lines)] // the execute path, deferred and relayed
+    #[allow(clippy::too_many_lines)] // the execute path, deferred and on the engine
     async fn execute(
         &mut self,
         cx: &mut ExecCtx<'_>,
@@ -684,7 +390,6 @@ impl PassSession {
         out: &mut dyn ResultSink,
     ) -> Result<ExecSummary> {
         let persona = self.persona;
-        let backend_caps = self.backend_caps(cx);
         // One statement per execute: probes allowed.
         self.wl_multi = false;
         self.wl_text = None;
@@ -708,7 +413,7 @@ impl PassSession {
             let search_text = s.deferred_params;
             let text = if s.graph_params {
                 // GRAPH_TABLE with `?`.
-                let values = s.params_for_backend(params, persona)?;
+                let values = s.bound_params(params, persona)?;
                 let sql_l: Vec<String> = values.iter().map(|p| literal::sql(p, &client)).collect();
                 let cy_l = values
                     .iter()
@@ -727,7 +432,7 @@ impl PassSession {
                     })?
             } else if s.deferred_params {
                 let values: Vec<String> = s
-                    .params_for_backend(params, persona)?
+                    .bound_params(params, persona)?
                     .iter()
                     .map(|p| literal::sql(p, &client))
                     .collect();
@@ -777,446 +482,33 @@ impl PassSession {
             }
             return Err(SprigError::internal("an engine statement without its plan"));
         }
-        // MariaDB's statement: its own function, so the engine's fast path
-        // above doesn't carry (and copy) the relay path's state.
-        Box::pin(self.execute_relay(cx, stmt, raw, params, out, backend_caps)).await
+        // Only MariaDB could have run it (no prepare makes one now).
+        Err(no_backend())
     }
 
-    /// [`Self::execute`] of a statement MariaDB runs.
-    #[allow(clippy::too_many_lines)] // the relay path, routed or not
-    async fn execute_relay(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        stmt: StmtRef,
-        raw: &sprig_proto_mysql::command::StmtExecute,
-        params: &sprig_proto_mysql::command::ExecuteParams,
-        out: &mut dyn ResultSink,
-        backend_caps: Caps,
-    ) -> Result<ExecSummary> {
-        let persona = self.persona;
-        // A statement MariaDB runs may change what the engine path keeps
-        // of the session's variables.
-        self.eng.stale();
-        // Inside a transaction on the engine, MariaDB's tables can't join.
-        if self.eng.txn.is_open() {
-            let sql = self.stmts.get_mut(stmt)?.sql.clone();
-            self.engine_other_side(&sql)?;
-            // A prepared `SET autocommit = ?` that turns autocommit on
-            // commits the engine transaction, as the text form does.
-            self.engine_autocommit_param(cx, &sql, params).await?;
-        }
-        let s = self.stmts.get_mut(stmt)?;
-        let mapper = s.mapper.clone();
-        let logical = s.logical.clone();
-        let recheck = s.recheck.clone();
-        let values = s.params_for_backend(params, persona)?;
-        if params.new_params_bound {
-            s.types = Some(values.iter().map(|p| p.param_type).collect());
-        }
-        let cursor = wants_cursor(raw.flags) && !s.columns.is_empty();
-        let had_cursor = s.cursor.take().is_some();
-        let (sql, info, renames, nowait) =
-            (s.sql.clone(), s.info.clone(), s.renames.clone(), s.nowait);
-        let conn_status = s.session_status.then(|| relay::ConnStatus::of(cx.proto));
-        let flags = raw.flags;
-        let client_bound = params.new_params_bound;
-        tracing::trace!(
-            stmt = stmt.0,
-            types = ?values.iter().map(|p| p.param_type).collect::<Vec<_>>(),
-            "execute parameters"
-        );
-        // Privileges are checked again at each execute, as on
-        // MySQL, when they changed since the prepare.
-        if let Some(rc) = &recheck
-            && let Some(ts) = self.tenant.as_deref_mut()
-        {
-            ts.refresh().await?;
-            match crate::tenant::authz::recheck(ts, persona, rc) {
-                // A text whose row-level
-                // security predicates changed is prepared again, under the
-                // same id, and the execute goes on.
-                Err(e) if e.protocol().mysql_errno == 1615 => {
-                    if !Box::pin(self.reprepare(cx, stmt)).await? {
-                        return Err(e);
-                    }
-                    return Box::pin(self.execute(cx, stmt, raw, params, out)).await;
-                }
-                r => r?,
-            }
-        }
-        let tail = ExecTail {
-            mapper,
-            logical,
-            values,
-            cursor,
-            had_cursor,
-            sql,
-            info,
-            renames,
-            nowait,
-            conn_status,
-            flags,
-            client_bound,
-            backend_caps,
-        };
-        self.exec_tail(cx, stmt, params, tail, out).await
+    /// `COM_STMT_FETCH`: no statement keeps a cursor (the engine sends a
+    /// cursor's rows at its execute), so 1421.
+    fn fetch(&mut self, stmt: StmtRef) -> Result<ExecSummary> {
+        self.stmts.get_mut(stmt)?;
+        Err(no_open_cursor(stmt))
     }
 
-    /// The execute on `self.bs` (the session's connection, or the one a
-    /// routed statement swapped in).
-    #[allow(clippy::too_many_lines)]
-    async fn exec_tail(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        stmt: StmtRef,
-        params: &sprig_proto_mysql::command::ExecuteParams,
-        tail: ExecTail,
-        out: &mut dyn ResultSink,
-    ) -> Result<ExecSummary> {
-        let ExecTail {
-            mut mapper,
-            logical,
-            values,
-            cursor,
-            had_cursor,
-            sql,
-            info,
-            renames,
-            nowait,
-            conn_status,
-            flags,
-            client_bound,
-            backend_caps,
-        } = tail;
-        let _ = self.bs(cx);
-        // Workload capture: fingerprinted from the logical
-        // text the client prepared; cursors are left out (their rows come
-        // with later fetches).
-        let pending = match &logical {
-            Some(l) if !cursor => self.wl_start_stmt(stmt, l),
-            _ => None,
-        };
-        self.wl_probe(pending.as_ref());
-        let Some(bs) = self.bs.as_mut() else {
-            return Err(SprigError::internal("no backend session"));
-        };
-        if had_cursor {
-            // Executing again closes the old cursor on the server.
-            bs.close_cursor();
-        }
-        if cursor {
-            // Pin before routing, so FETCH finds the same connection.
-            bs.open_cursor();
-        }
-        let mut backend_id = 0u32;
-        let mut build = |b: &BackendStmt| {
-            backend_id = b.id;
-            execute_payload(b, flags, &values, client_bound)
-        };
-        if let Err(e) = bs.execute(&info, &sql, &mut build).await {
-            if cursor {
-                bs.close_cursor();
-            }
-            if let Some(l) = &logical {
-                let ran = capture::Ran {
-                    errored: true,
-                    ..capture::Ran::default()
-                };
-                self.wl_finish(cx, pending, l, &ran);
-            }
-            return Err(e);
-        }
-        let r = Relay {
-            more: false,
-            format: RowFormat::Binary,
-            cursor,
-            fetch: false,
-            backend_caps: bs.backend_caps().unwrap_or(backend_caps),
-            infile: Infile::default(),
-            conn_status: conn_status.as_ref(),
-            renames: &renames,
-            mysql_nowait: nowait,
-        };
-        let map = self.tenant.as_deref().map(TenantSession::map);
-        let accounts = Accounts(self.tenant.as_deref().and_then(TenantSession::auth));
-        let aliases = self.tenant.as_deref().map(TenantSession::aliases_cached);
-        let mut names = match (&mut mapper, &map) {
-            (Some(m), Some(map)) => Some(NamesOut {
-                mapper: m,
-                ctx: sprig_sql::names::OutputCtx::new(&**map).accounts(&accounts),
-                aliases: aliases.as_deref(),
-            }),
-            _ => None,
-        };
-        let relayed = relay(bs, out, &r, names.as_mut()).await;
-        let outcome = self.finish_outcome(out.finished()).await;
-        if let Some(l) = &logical {
-            let rendered: Vec<_> = if pending
-                .as_ref()
-                .is_some_and(crate::workload::Pending::wants_sample)
-            {
-                let nbe = self.lex_opts().0.no_backslash_escapes;
-                params
-                    .params
-                    .iter()
-                    .filter(|p| p.name.is_empty())
-                    .map(|p| match &p.value {
-                        sprig_proto_mysql::command::ParamValue::Value(v) => {
-                            crate::workload::sample_value(v, nbe)
-                        }
-                        sprig_proto_mysql::command::ParamValue::LongData => {
-                            crate::workload::sample_value(&sprig_proto_mysql::Value::Null, nbe)
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let ran = capture::Ran {
-                outcome: outcome.as_ref().ok().and_then(Option::as_ref),
-                errored: relayed.as_ref().map_or(true, |r| r.errored),
-                params: &rendered,
-            };
-            self.wl_finish(cx, pending, l, &ran);
-        }
-        let status = outcome.map(|o| o.map(|o| o.status));
-        let opened = matches!(
-            relayed,
-            Ok(Relayed {
-                cursor_opened: true,
-                ..
-            })
-        );
-        if cursor && !opened {
-            if let Some(bs) = self.bs.as_mut() {
-                bs.close_cursor();
-            }
-        } else if opened && let Ok(s) = self.stmts.get_mut(stmt) {
-            s.cursor = Some(backend_id);
-        }
-        let relayed = relayed?;
-        Ok(ExecSummary {
-            status: status?.or(relayed.status),
-            prepared: None,
-            db: None,
-        })
+    /// `COM_STMT_RESET`: the statement's long data goes.
+    async fn reset_stmt(&mut self, stmt: StmtRef, out: &mut dyn ResultSink) -> Result<ExecSummary> {
+        self.stmts.get_mut(stmt)?.clear_long_data();
+        out.ok(OkPacket::new(self.status())).await?;
+        Ok(ExecSummary::default())
     }
 
-    async fn fetch(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        stmt: StmtRef,
-        rows: u32,
-        out: &mut dyn ResultSink,
-    ) -> Result<ExecSummary> {
-        let backend_caps = self.backend_caps(cx);
-        let s = self.stmts.get_mut(stmt)?;
-        let Some(id) = s.cursor else {
-            return Err(no_open_cursor(stmt));
-        };
-        let info = s.info.clone();
-        let mut p = BytesMut::with_capacity(9);
-        p.put_u8(com::STMT_FETCH);
-        p.put_u32_le(id);
-        p.put_u32_le(rows);
-        let bs = self.bs(cx);
-        bs.command(&info, p.freeze()).await?;
-        let r = Relay {
-            more: false,
-            format: RowFormat::Binary,
-            cursor: false,
-            fetch: true,
-            backend_caps: bs.backend_caps().unwrap_or(backend_caps),
-            infile: Infile::default(),
-            conn_status: None,
-            renames: &[],
-            mysql_nowait: false,
-        };
-        let relayed = relay(bs, out, &r, None).await;
-        let status = self.finish(out.finished()).await;
-        let closed = match &relayed {
-            Ok(r) => {
-                r.errored
-                    || r.status
-                        .is_some_and(|s| s.contains(StatusFlags::LAST_ROW_SENT))
-            }
-            Err(_) => true,
-        };
-        if closed {
-            self.close_cursor(stmt);
-        }
-        let relayed = relayed?;
-        Ok(ExecSummary {
-            status: status?.or(relayed.status),
-            prepared: None,
-            db: None,
-        })
-    }
-
-    /// Forgets `stmt`'s cursor and its pin.
-    fn close_cursor(&mut self, stmt: StmtRef) {
-        if let Ok(s) = self.stmts.get_mut(stmt)
-            && s.cursor.take().is_some()
-            && let Some(bs) = self.bs.as_mut()
-        {
-            bs.close_cursor();
-        }
-    }
-
-    async fn reset_stmt(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        stmt: StmtRef,
-        out: &mut dyn ResultSink,
-    ) -> Result<ExecSummary> {
-        let backend_caps = self.backend_caps(cx);
-        let s = self.stmts.get_mut(stmt)?;
-        s.clear_long_data();
-        let Some(id) = s.cursor else {
-            // Nothing on a backend: long data lives here.
-            out.ok(OkPacket::new(self.status())).await?;
-            return Ok(ExecSummary::default());
-        };
-        let info = s.info.clone();
-        let mut p = BytesMut::with_capacity(5);
-        p.put_u8(com::STMT_RESET);
-        p.put_u32_le(id);
-        let bs = self.bs(cx);
-        bs.command(&info, p.freeze()).await?;
-        let r = Relay {
-            more: false,
-            format: RowFormat::Binary,
-            cursor: false,
-            fetch: false,
-            backend_caps: bs.backend_caps().unwrap_or(backend_caps),
-            infile: Infile::default(),
-            conn_status: None,
-            renames: &[],
-            mysql_nowait: false,
-        };
-        let relayed = relay(bs, out, &r, None).await;
-        let status = self.finish(out.finished()).await;
-        self.close_cursor(stmt);
-        let relayed = relayed?;
-        Ok(ExecSummary {
-            status: status?.or(relayed.status),
-            prepared: None,
-            db: None,
-        })
-    }
-
-    async fn bulk(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        stmt: StmtRef,
-        raw: &sprig_proto_mysql::command::BulkExecute,
-        out: &mut dyn ResultSink,
-    ) -> Result<ExecSummary> {
-        let backend_caps = self.backend_caps(cx);
-        let s = self.stmts.get_mut(stmt)?;
-        // An engine database's statement has no backend statement, and its
-        // rows must never reach the database's MariaDB copy.
-        if s.engine.is_some() {
+    /// `COM_STMT_BULK_EXECUTE`: the engine has no bulk execute, and an
+    /// engine statement's rows never reach MariaDB.
+    fn bulk(&mut self, stmt: StmtRef) -> Result<ExecSummary> {
+        if self.stmts.get_mut(stmt)?.engine.is_some() {
             return Err(crate::engine::not_on_engine(
                 "a bulk execute (COM_STMT_BULK_EXECUTE)",
             ));
         }
-        let (sql, info, params, types) = (s.sql.clone(), s.info.clone(), s.params, s.types.clone());
-        let bs = self.bs(cx);
-        let mut build = |b: &BackendStmt| bulk_payload(b, raw, params, types.as_deref());
-        bs.execute(&info, &sql, &mut build).await?;
-        let r = Relay {
-            more: false,
-            format: RowFormat::Binary,
-            cursor: false,
-            fetch: false,
-            backend_caps: bs.backend_caps().unwrap_or(backend_caps),
-            infile: Infile::default(),
-            conn_status: None,
-            renames: &[],
-            mysql_nowait: false,
-        };
-        let relayed = relay(bs, out, &r, None).await?;
-        let status = self.finish(out.finished()).await?;
-        Ok(ExecSummary {
-            status: status.or(relayed.status),
-            prepared: None,
-            db: None,
-        })
-    }
-
-    async fn field_list(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        table: &[u8],
-        wildcard: &[u8],
-        out: &mut dyn ResultSink,
-    ) -> Result<ExecSummary> {
-        let backend_caps = self.backend_caps(cx);
-        let mut p = BytesMut::with_capacity(2 + table.len() + wildcard.len());
-        p.put_u8(com::FIELD_LIST);
-        p.put_slice(table);
-        p.put_u8(0);
-        p.put_slice(wildcard);
-        let map = self.tenant.as_deref().map(TenantSession::map);
-        let _ = self.bs(cx);
-        let Some(bs) = self.bs.as_mut() else {
-            return Err(SprigError::internal("no backend session"));
-        };
-        bs.command(&StmtInfo::read(), p.freeze()).await?;
-        // The definitions come encoded with the serving connection's
-        // capabilities.
-        let backend_caps = bs.backend_caps().unwrap_or(backend_caps);
-        let mut cols: Vec<ColumnDef> = Vec::new();
-        let mut done = false;
-        while let Some(pk) = bs.next().await? {
-            match pk.kind {
-                PacketKind::ColumnDef => {
-                    let mut c = ColumnDef::decode(&pk.payload, backend_caps)?;
-                    if let Some(map) = &map {
-                        // Tenant sessions see logical names.
-                        sprig_sql::names::map_column_def(
-                            &mut c,
-                            &sprig_sql::names::OutputCtx::new(&**map),
-                        );
-                    }
-                    cols.push(c);
-                }
-                PacketKind::End(t) => {
-                    let mut status = t.status();
-                    status.remove(StatusFlags::SESSION_STATE_CHANGED);
-                    out.column_list(
-                        &cols,
-                        EndOfRows {
-                            status,
-                            warnings: t.warnings(),
-                        },
-                    )
-                    .await?;
-                    done = true;
-                }
-                PacketKind::Err(e) => {
-                    let mut err = backend_error(&e);
-                    if let Some(map) = &map {
-                        err = relay::map_error(err, &sprig_sql::names::OutputCtx::new(&**map));
-                    }
-                    out.error(&err).await?;
-                    done = true;
-                }
-                _ => return Err(protocol_error("in a COM_FIELD_LIST response")),
-            }
-        }
-        let status = self.finish(out.finished()).await?;
-        if !done {
-            return Err(protocol_error(
-                "COM_FIELD_LIST response without a terminator",
-            ));
-        }
-        Ok(ExecSummary {
-            status,
-            prepared: None,
-            db: None,
-        })
+        Err(no_backend())
     }
 }
 
@@ -1286,9 +578,8 @@ impl SessionExec for PassSession {
             self.globals_applied = true;
             Box::pin(self.apply_tenant_globals(cx)).await;
         }
-        // Holds, promotions, the DC's write gate, and a mover's fence met on
-        // the way: `fence_retry`.
-        let r = match Box::pin(self.run_followed(cx, req, out)).await {
+        // The DC's write gate (`fence`).
+        let r = match Box::pin(self.run_gated(cx, req, out)).await {
             Ok(r) => r,
             Err(e) => return Err(self.map_error(e)),
         };
@@ -1298,48 +589,14 @@ impl SessionExec for PassSession {
         r.map_err(|e| self.map_error(e))
     }
 
-    async fn point_read(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        stmt: StmtRef,
-        params: &sprig_proto_mysql::command::ExecuteParams,
-    ) -> Result<crate::pipeline::PointRead> {
-        self.packet_limit = u64::try_from(cx.proto.max_packet).ok();
-        if let Some(reader) = cx.session.reader.clone() {
-            return Box::pin(sprig_engine::reads::scope(
-                reader.policy(None),
-                PassSession::point_read(self, cx, stmt, params),
-            ))
-            .await;
-        }
-        Box::pin(PassSession::point_read(self, cx, stmt, params)).await
-    }
-
-    fn holds_idle(&self) -> bool {
-        self.bs.as_ref().is_some_and(BackendSession::holds_kept)
-    }
-
-    fn keep_idle(&mut self, on: bool) {
-        self.keep_idle = on;
-        if let Some(bs) = self.bs.as_mut() {
-            bs.set_keep(on);
-        }
-    }
-
-    fn release_idle(&mut self) {
-        if let Some(bs) = self.bs.as_mut() {
-            bs.release_kept();
-        }
-    }
-
-    async fn init_db(&mut self, cx: &mut ExecCtx<'_>, schema: &str) -> Result<()> {
+    async fn init_db(&mut self, _cx: &mut ExecCtx<'_>, schema: &str) -> Result<()> {
         // The current database changes: the engine path reads it again.
         self.eng.stale();
-        if self.tenant.is_some() {
-            let r = self.tenant_init_db(cx, schema).await;
-            return r.map_err(|e| self.map_error(e));
+        if self.tenant.is_none() {
+            return Err(no_tenant());
         }
-        self.init_physical(cx, schema).await
+        let r = self.tenant_init_db(schema).await;
+        r.map_err(|e| self.map_error(e))
     }
 
     async fn reset(&mut self, _cx: &mut ExecCtx<'_>) -> Result<()> {
@@ -1357,16 +614,13 @@ impl SessionExec for PassSession {
         if let Some(wl) = self.wl.as_mut() {
             wl.reset();
         }
-        // A tenant session's own state starts from the login's again,
-        // in the same schema, as a backend session's does.
+        // The session's own state starts from the login's again, in the
+        // same schema.
         if let Some((v, collation)) = self.vars.as_mut() {
             let schema = v.schema.clone();
             *v = crate::session::vars::SessionVars::login(self.persona, *collation, schema);
         }
-        match self.bs.as_mut() {
-            Some(bs) => bs.reset().await,
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     async fn abandoned(&mut self, _cx: &mut ExecCtx<'_>, why: Abandon) {
@@ -1375,24 +629,6 @@ impl SessionExec for PassSession {
         match why {
             Abandon::Killed => self.engine_abandon_statement(),
             Abandon::ClientGone => self.engine_end(),
-        }
-        let Some(bs) = self.bs.as_mut() else {
-            return;
-        };
-        match why {
-            // KILL QUERY on the backend, then drain the killed statement so
-            // the connection and an open transaction survive (as on MySQL).
-            Abandon::Killed => bs.abandon(DRAIN_TIMEOUT).await,
-            // The session ends: stop the backend's work, drop the connection.
-            Abandon::ClientGone => {
-                if let Err(e) = tokio::time::timeout(KILL_TIMEOUT, bs.kill_query())
-                    .await
-                    .unwrap_or_else(|_| Err(SprigError::internal("KILL QUERY timed out")))
-                {
-                    tracing::debug!(error = %e, "KILL QUERY on the backend failed");
-                }
-                bs.close().await;
-            }
         }
     }
 
@@ -1549,7 +785,7 @@ impl SessionExec for PassSession {
     }
 
     fn attach_capture(&mut self, capture: crate::workload::SessionCapture) {
-        // Tenant sessions only: accounts-file logins have no catalog.
+        // Tenant sessions only.
         if self.tenant.is_some() {
             self.wl = Some(capture);
         }
@@ -1580,9 +816,6 @@ impl SessionExec for PassSession {
         metrics::gauge!("sprig_mysql_prepared_statements", "persona" => self.persona.as_str())
             .decrement(n);
         self.engine_end();
-        if let Some(bs) = self.bs.as_mut() {
-            bs.close().await;
-        }
     }
 }
 
@@ -1622,31 +855,6 @@ impl PassSession {
             &ctx,
             Some(&cat.settings),
         ))
-    }
-
-    /// The rows of `SHOW [SESSION] STATUS` (the client's TLS and
-    /// compression) or `SHOW VARIABLES` (the persona's version strings)
-    /// the relay rewrites; `None` for other statements.
-    fn conn_status_for(
-        &self,
-        piece: &[u8],
-        proto: &sprig_proto_mysql::state::ProtoState,
-    ) -> Option<relay::ConnStatus> {
-        if split::is_session_status(piece) {
-            Some(relay::ConnStatus::of(proto).with_rows(self.status_rows()))
-        } else if split::is_show_variables(piece) {
-            let mut rows = self.persona_vars().show_rows();
-            rows.extend(self.owned_var_rows());
-            let st = relay::ConnStatus::from_rows(rows);
-            // 3306: `collation_*` in MySQL's names.
-            Some(if self.persona == Persona::MySql84 {
-                st.with_mysql_collations()
-            } else {
-                st
-            })
-        } else {
-            None
-        }
     }
 
     /// The client's own values of gateway-owned variables (`SET
@@ -1709,9 +917,8 @@ impl PassSession {
         }
         let vars = self.persona_vars();
         let owned = self.owned_var_rows();
-        let status = relay::ConnStatus::of(cx.proto)
-            .with_rows(self.status_rows())
-            .into_rows();
+        let mut status = relay::conn_rows(cx.proto);
+        status.extend(self.status_rows());
         let digests = if sprig_sql::compat::perfschema::wants_digests(sql) {
             self.ps_digests()
         } else {
@@ -1902,21 +1109,14 @@ impl PassSession {
         match req {
             // Each kind's work boxed: this future stays small, and the
             // engine's prepared execute doesn't carry the text path's state.
+            _ if self.tenant.is_none() => Err(no_tenant()),
             Request::Query { sql, attrs } => {
-                if self.tenant.is_some() {
-                    let sql = self.client_text(sql);
-                    Box::pin(self.tenant_query(cx, sql, attrs, out)).await
-                } else {
-                    Box::pin(self.query(cx, sql.clone(), out)).await
-                }
+                let sql = self.client_text(sql);
+                Box::pin(self.tenant_query(cx, sql, attrs, out)).await
             }
             Request::Prepare { sql } => {
-                if self.tenant.is_some() {
-                    let sql = self.client_text(sql);
-                    Box::pin(self.tenant_prepare(cx, sql)).await
-                } else {
-                    Box::pin(self.prepare(cx, sql.clone())).await
-                }
+                let sql = self.client_text(sql);
+                Box::pin(self.tenant_prepare(cx, sql)).await
             }
             Request::Execute { stmt, raw, params } => {
                 let stmt = *stmt;
@@ -1958,13 +1158,7 @@ impl PassSession {
                         // MySQL's 3752 or 3751 naming the index.
                         let r = match (wrapped.take_held(), r) {
                             (Some(e), Ok(summary)) => {
-                                let sql = self
-                                    .stmts
-                                    .get_mut(stmt)
-                                    .ok()
-                                    .and_then(|s| s.logical.clone())
-                                    .unwrap_or_default();
-                                let e = Box::pin(self.fx_dml_error(cx, &sql, e)).await;
+                                let e = self.fx_dml_error(e);
                                 out.error(&e).await.map(|()| summary)
                             }
                             (_, r) => r,
@@ -1979,7 +1173,7 @@ impl PassSession {
                     (None, None) => self.execute(cx, stmt, raw, params, out).await,
                 }
             }
-            Request::Fetch { stmt, rows } => Box::pin(self.fetch(cx, *stmt, *rows, out)).await,
+            Request::Fetch { stmt, .. } => self.fetch(*stmt),
             Request::LongData { stmt, param, data } => {
                 let limit = match self.tenant.as_deref() {
                     // Followed live (a resolved-setting watch).
@@ -1993,18 +1187,16 @@ impl PassSession {
                 }
                 Ok(ExecSummary::default())
             }
-            Request::ResetStmt { stmt } => Box::pin(self.reset_stmt(cx, *stmt, out)).await,
+            Request::ResetStmt { stmt } => Box::pin(self.reset_stmt(*stmt, out)).await,
             Request::CloseStmt { stmt } => {
-                self.close_cursor(*stmt);
                 if self.stmts.remove(*stmt).is_some() {
                     metrics::gauge!("sprig_mysql_prepared_statements", "persona" => self.persona.as_str()).decrement(1.0);
                 }
                 Ok(ExecSummary::default())
             }
-            Request::BulkExecute { stmt, raw } => Box::pin(self.bulk(cx, *stmt, raw, out)).await,
-            Request::FieldList { table, wildcard } => {
-                Box::pin(self.field_list(cx, table, wildcard, out)).await
-            }
+            Request::BulkExecute { stmt, .. } => self.bulk(*stmt),
+            // `COM_FIELD_LIST` (deprecated): only MariaDB answered it.
+            Request::FieldList { .. } => Err(no_backend()),
         }
     }
 
@@ -2030,21 +1222,5 @@ impl PassSession {
     #[allow(clippy::cast_precision_loss)] // a gauge
     fn stmts_len(&self) -> f64 {
         self.stmts.len() as f64
-    }
-
-    /// `USE schema` with a physical (or system) schema name.
-    async fn init_physical(&mut self, cx: &mut ExecCtx<'_>, schema: &str) -> Result<()> {
-        let sql = format!("USE {}", crate::backend::state::quote_ident(schema));
-        let info = StmtInfo::classify(sql.as_bytes());
-        let bs = self.bs(cx);
-        bs.query(&info, sql.as_bytes()).await?;
-        let mut err = None;
-        while let Some(p) = bs.next().await? {
-            if let PacketKind::Err(e) = p.kind {
-                err = Some(backend_error(&e));
-            }
-        }
-        bs.finish().await?;
-        err.map_or(Ok(()), Err)
     }
 }

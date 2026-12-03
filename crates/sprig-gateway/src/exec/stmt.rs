@@ -1,70 +1,44 @@
-//! Prepared statements on pooled backend connections.
+//! A session's prepared statements.
 //!
 //! The front end maps the client's statement ids to [`StmtRef`]s; this
-//! module keeps what each [`StmtRef`] needs to run on whichever backend
-//! connection the session gets next: the SQL text (the backend connection's
-//! statement cache maps it to that connection's statement id, preparing it
-//! lazily), the parameter count, the parameter types last bound, long data
-//! buffered until the execute, and the open cursor.
+//! module keeps what each [`StmtRef`] needs: the SQL text, the parameter
+//! count, the column definitions, the engine's plan (or the text the
+//! gateway answers at each execute), and long data buffered until the
+//! execute.
 //!
-//! **Execute rewrite.** The client's `COM_STMT_EXECUTE` is re-encoded for
-//! the backend statement: its id, no query attributes (3306; MariaDB has
-//! none), long data folded in as the parameter's value, and the parameter
-//! types whenever the client sent them or the backend statement has never
-//! seen them (it was prepared afresh on this connection).
-//!
-//! **Long data** is buffered here, never forwarded on its own: the
-//! backend statement is only known once the execute has picked its
-//! connection, and a buffered value travels inside the execute packet.
-//! More than `gateway.long_data_max_bytes` for one statement fails the
-//! next execute with 39011.
+//! **Long data** is buffered here and folded into the execute's
+//! parameters. More than `gateway.long_data_max_bytes` for one statement
+//! fails the next execute with 39011.
 
 use std::collections::HashMap;
 
 use bytes::{Bytes, BytesMut};
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_proto_mysql::command::{
-    BULK_SEND_TYPES_TO_SERVER, BoundParam, BulkExecute, Command, ExecuteParams,
-    PARAMETER_COUNT_AVAILABLE, ParamInfo, ParamValue, StmtExecute,
-};
+use sprig_proto_mysql::command::{BoundParam, ExecuteParams, ParamValue};
 use sprig_proto_mysql::resultset::column_type;
-use sprig_proto_mysql::{Caps, ColumnDef, Persona, ProtoResult, Value};
+use sprig_proto_mysql::{ColumnDef, Persona, Value};
 
-use crate::backend::{BackendStmt, StmtInfo};
 use crate::pipeline::StmtRef;
+use crate::session::classify::StmtInfo;
 
 /// One prepared statement of a session.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)] // flags of one statement
 pub(crate) struct Stmt {
-    /// The SQL text, as prepared on every backend connection.
+    /// The SQL text.
     pub sql: Bytes,
     /// Routing and session-state facts of the text.
     pub info: StmtInfo,
-    /// Parameters, from the backend's `PREPARE_OK`.
+    /// Parameters, as `PREPARE_OK` reports them.
     pub params: u16,
-    /// Column definitions, from the backend's `PREPARE_OK`.
+    /// Column definitions, as `PREPARE_OK` reports them.
     pub columns: Vec<ColumnDef>,
-    /// Types last bound by an execute (for bulk executes without types).
-    pub types: Option<Vec<u16>>,
     /// Long data since the last execute, by parameter.
     pub long_data: HashMap<u16, BytesMut>,
     /// Bytes in `long_data`.
     pub long_data_bytes: usize,
     /// Long data went past the limit: the next execute fails with 39011.
     pub long_data_over: bool,
-    /// The backend statement id of the open cursor (on the pinned
-    /// connection), if a cursor is open.
-    pub cursor: Option<u32>,
-    /// Column names to give back (the text's `CONNECTION_ID()` calls).
-    pub renames: Vec<super::split::Renamed>,
-    /// The text has `NOWAIT` (see `Relay::mysql_nowait`).
-    pub nowait: bool,
-    /// The text is `SHOW [SESSION] STATUS` (see `Relay::conn_status`).
-    pub session_status: bool,
-    /// Tenant sessions: the result mapper of the planned statement (its
-    /// column definitions are already mapped in `columns`).
-    pub mapper: Option<sprig_sql::names::ResultMapper>,
     /// Tenant sessions: a statement the gateway answers itself (DDL,
     /// settings, a local answer), kept as the client's text and planned
     /// again at each execute. Never prepared on a backend.
@@ -108,34 +82,6 @@ pub(crate) struct Stmt {
 }
 
 impl Stmt {
-    pub(crate) fn new(sql: Bytes, info: StmtInfo, prepared: &BackendStmt) -> Self {
-        Self {
-            sql,
-            info,
-            params: prepared.params,
-            columns: prepared.columns.clone(),
-            types: None,
-            long_data: HashMap::new(),
-            long_data_bytes: 0,
-            long_data_over: false,
-            cursor: None,
-            renames: Vec::new(),
-            nowait: false,
-            session_status: false,
-            mapper: None,
-            deferred: None,
-            logical: None,
-            recheck: None,
-            client: None,
-            deferred_params: false,
-            graph_params: false,
-            fp: None,
-            dup_table: None,
-            com: None,
-            engine: None,
-        }
-    }
-
     /// A statement the gateway answers itself (see [`Stmt::deferred`]):
     /// no parameters, `columns` as `PREPARE_OK` reports them.
     pub(crate) fn deferred(sql: Bytes, columns: Vec<ColumnDef>) -> Self {
@@ -143,15 +89,9 @@ impl Stmt {
             info: StmtInfo::write(),
             params: 0,
             columns,
-            types: None,
             long_data: HashMap::new(),
             long_data_bytes: 0,
             long_data_over: false,
-            cursor: None,
-            renames: Vec::new(),
-            nowait: false,
-            session_status: false,
-            mapper: None,
             deferred: Some(sql.clone()),
             logical: None,
             recheck: None,
@@ -203,7 +143,7 @@ impl Stmt {
 
     /// The parameters to send: the statement's own (query attributes
     /// dropped), with long data folded in. Fails with 39011 past the limit.
-    pub(crate) fn params_for_backend(
+    pub(crate) fn bound_params(
         &mut self,
         decoded: &ExecuteParams,
         persona: Persona,
@@ -266,55 +206,6 @@ fn is_lenenc_type(t: u8) -> bool {
             | column_type::BIT
             | column_type::GEOMETRY
     )
-}
-
-/// Builds the `COM_STMT_EXECUTE` payload for backend statement `b`.
-/// `client_bound` is the client's `new_params_bind_flag`.
-pub(crate) fn execute_payload(
-    b: &BackendStmt,
-    flags: u8,
-    params: &[BoundParam],
-    client_bound: bool,
-) -> ProtoResult<Bytes> {
-    let ex = StmtExecute {
-        stmt_id: b.id,
-        flags: flags & !PARAMETER_COUNT_AVAILABLE,
-        iterations: 1,
-        raw_params: Bytes::new(),
-        params: Some(ExecuteParams {
-            new_params_bound: client_bound || !b.types_sent,
-            params: params.to_vec(),
-        }),
-    };
-    // MariaDB has no query attributes: encode without them.
-    Command::StmtExecute(ex).encode(Caps::empty())
-}
-
-/// Builds the `COM_STMT_BULK_EXECUTE` payload for backend statement `b`.
-/// A bulk execute without types on a backend statement that has never
-/// seen them gets the types last bound (decoded and re-encoded).
-pub(crate) fn bulk_payload(
-    b: &BackendStmt,
-    raw: &BulkExecute,
-    params: u16,
-    types: Option<&[u16]>,
-) -> ProtoResult<Bytes> {
-    let mut bulk = BulkExecute {
-        stmt_id: b.id,
-        flags: raw.flags,
-        raw: raw.raw.clone(),
-        rows: None,
-    };
-    if raw.flags & BULK_SEND_TYPES_TO_SERVER == 0 && !b.types_sent {
-        let info = ParamInfo {
-            count: params,
-            types,
-            long_data: &[],
-        };
-        bulk.rows = Some(raw.decode_rows(&info)?);
-        bulk.flags |= BULK_SEND_TYPES_TO_SERVER;
-    }
-    Command::StmtBulkExecute(bulk).encode(Caps::empty())
 }
 
 /// The session's statements, by [`StmtRef`].
@@ -397,17 +288,7 @@ fn unknown_stmt(r: StmtRef) -> SprigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::StmtInfo;
-
-    fn backend(types_sent: bool) -> BackendStmt {
-        BackendStmt {
-            id: 77,
-            params: 2,
-            columns: Vec::new(),
-            param_defs: Vec::new(),
-            types_sent,
-        }
-    }
+    use crate::session::classify::StmtInfo;
 
     fn param(t: u8, v: ParamValue) -> BoundParam {
         BoundParam {
@@ -419,10 +300,11 @@ mod tests {
 
     #[test]
     fn long_data_folds_into_the_execute_and_respects_the_limit() {
-        let mut s = Stmt::new(
+        let mut s = Stmt::engine(
             Bytes::from_static(b"INSERT INTO t VALUES (?, ?)"),
             StmtInfo::write(),
-            &backend(false),
+            2,
+            Vec::new(),
         );
         s.add_long_data(1, b"hello ", 100);
         s.add_long_data(1, b"world", 100);
@@ -433,7 +315,7 @@ mod tests {
                 param(column_type::BLOB, ParamValue::LongData),
             ],
         };
-        let out = s.params_for_backend(&decoded, Persona::MariaDb).unwrap();
+        let out = s.bound_params(&decoded, Persona::MariaDb).unwrap();
         assert_eq!(
             out[1].value,
             ParamValue::Value(Value::Bytes(Bytes::from_static(b"hello world")))
@@ -442,26 +324,9 @@ mod tests {
 
         s.add_long_data(0, &[0u8; 60], 100);
         s.add_long_data(0, &[0u8; 60], 100);
-        let e = s
-            .params_for_backend(&decoded, Persona::MariaDb)
-            .unwrap_err();
+        let e = s.bound_params(&decoded, Persona::MariaDb).unwrap_err();
         assert_eq!(e.code(), Some(SprigCode::LongDataLimit));
         // The next execute starts clean.
-        assert!(s.params_for_backend(&decoded, Persona::MariaDb).is_ok());
-    }
-
-    #[test]
-    fn execute_payload_rebinds_types_for_a_fresh_backend_statement() {
-        let params = vec![
-            param(column_type::LONGLONG, ParamValue::Value(Value::Int(1))),
-            param(column_type::VAR_STRING, ParamValue::Value(Value::Null)),
-        ];
-        let fresh = execute_payload(&backend(false), 0, &params, false).unwrap();
-        let seen = execute_payload(&backend(true), 0, &params, false).unwrap();
-        // code, id, flags, iterations, bitmap (1 byte), bind flag.
-        assert_eq!(&fresh[1..5], &77u32.to_le_bytes());
-        assert_eq!(fresh[11], 1, "types re-sent to a fresh statement");
-        assert_eq!(seen[11], 0);
-        assert_eq!(fresh.len(), seen.len() + 4);
+        assert!(s.bound_params(&decoded, Persona::MariaDb).is_ok());
     }
 }

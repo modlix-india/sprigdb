@@ -31,7 +31,6 @@ use sprig_logic::engine::kirun::Host;
 use sprig_logic::engine::outbound::HttpOutbound;
 use sprig_logic::invoke::{self, EngineVersion, Marker, OutTy};
 use sprig_logic::service::{self, Target};
-use sprig_proto_mysql::client::PacketKind;
 use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::packets::OkPacket;
 use sprig_proto_mysql::resultset::{ColumnFlags, column_type as ct};
@@ -41,7 +40,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::PassSession;
 use super::tenant::{Step, scrub_typed};
-use crate::backend::{BackendSession, StmtInfo};
 use crate::pipeline::{EndOfRows, ExecCtx, ResultSink, RowFormat, RowValues, Wire};
 use crate::tenant::session::LocalWarning;
 
@@ -84,52 +82,6 @@ impl Session for Ctl {
             Ctl::Shared(c) => c.rows(sql).await,
             Ctl::None => Ok(Vec::new()),
         }
-    }
-}
-
-/// The session's backend connection as a [`Session`].
-struct Bs<'a>(&'a mut BackendSession);
-
-impl Bs<'_> {
-    async fn run(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        let bs = &mut *self.0;
-        bs.query(&StmtInfo::write(), sql.as_bytes()).await?;
-        let mut rows = Vec::new();
-        let mut cols = 0usize;
-        let mut err = None;
-        while let Some(p) = bs.next().await? {
-            match p.kind {
-                PacketKind::ColumnCount(n) => cols = usize::try_from(n).unwrap_or(0),
-                PacketKind::Row => {
-                    let vals = sprig_proto_mysql::resultset::decode_text_row(&p.payload, cols)?;
-                    rows.push(
-                        vals.into_iter()
-                            .map(|v| v.map(|b| String::from_utf8_lossy(b).into_owned()))
-                            .collect(),
-                    );
-                }
-                PacketKind::Err(e) => {
-                    err = Some(SprigError::backend(e.code, e.sqlstate, e.message.clone()));
-                }
-                _ => {}
-            }
-        }
-        let _ = bs.finish().await;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(rows),
-        }
-    }
-}
-
-#[async_trait]
-impl Session for Bs<'_> {
-    async fn exec(&mut self, sql: &str) -> Result<()> {
-        self.run(sql).await.map(|_| ())
-    }
-
-    async fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        self.run(sql).await
     }
 }
 
@@ -342,25 +294,16 @@ impl PassSession {
         let mut ctl = shared.clone();
         // The columns are read as the deploying user sees them; an
         // automatic rollback reads them as `sprig_ctl`.
-        let mut ctl_cols = if engine_db {
+        let ctl_cols = if engine_db {
             Some(Ctl::None)
         } else {
             auto.map(|_| shared.clone())
         };
-        let mut user_session = if ctl_cols.is_some() {
-            None
-        } else {
-            let _ = self.bs(cx);
-            let Some(bs) = self.bs.as_mut() else {
-                return Err(SprigError::internal("no backend session"));
-            };
-            Some(Bs(bs))
+        // Else the user's own session read them, which only MariaDB had.
+        let Some(mut ctl_cols) = ctl_cols else {
+            return Err(super::no_backend());
         };
-        let session: &mut dyn Session = match (ctl_cols.as_mut(), user_session.as_mut()) {
-            (Some(c), _) => c,
-            (None, Some(u)) => u,
-            (None, None) => return Err(SprigError::internal("no backend session")),
-        };
+        let session: &mut dyn Session = &mut ctl_cols;
         // The wall budget a compiled version's wrapper sets for each call:
         // `logic.function_budget_ms` for the database, as the engine tier
         // reads it per call (a later change reaches compiled code when it

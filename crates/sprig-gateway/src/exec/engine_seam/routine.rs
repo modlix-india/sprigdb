@@ -2198,6 +2198,13 @@ impl PassSession {
         )
         .and_then(|v| String::from_utf8(v).ok())
         .unwrap_or(sql);
+        // A function's body written in for its call adds its chains to the
+        // statement's, and each nested call adds another: the text that
+        // runs meets the client's chain limit (SE1305: five nested calls
+        // of a 1,990-link function aborted the gateway).
+        if let Err(e) = crate::limits::too_deep(sql.as_bytes()) {
+            return self.fail(out, &e).await;
+        }
         let _ = STACK.try_with(|s| s.borrow_mut().push(" rewrite".into()));
         let attrs = QueryAttrs::default();
         let r = Box::pin(self.tenant_text(cx, &Bytes::from(sql), &attrs, more, format, out)).await;
@@ -2504,5 +2511,36 @@ impl PassSession {
             }
             None => Some(Ok(answer)),
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::inline;
+    use crate::engine::routine::parse::parse_create;
+
+    /// A computing function called per row has its body written in for the
+    /// call (`inline`), and the call inside its argument is written in on
+    /// the next pass: each nesting level adds a whole body to the text that
+    /// runs, past the limit the client's own text met (SE1305).
+    #[test]
+    fn written_in_function_bodies_count_toward_the_chain_limit() {
+        let n = sprig_sql::depth::MAX_CHAIN - 10;
+        let g = parse_create(&format!(
+            "CREATE FUNCTION g(x INT) RETURNS INT DETERMINISTIC RETURN x{}",
+            "+1".repeat(n)
+        ))
+        .unwrap();
+        let client = "SELECT g(g(a)) FROM t";
+        assert!(crate::limits::too_deep(client.as_bytes()).is_ok());
+        // The first pass writes the outer body in; the inner call stays a
+        // call.
+        let once = format!("SELECT {} FROM t", inline(&g, &["g(a)".into()]).unwrap());
+        assert!(crate::limits::too_deep(once.as_bytes()).is_ok());
+        // The second writes the inner body in: twice the chain, refused.
+        let inner = inline(&g, &["a".into()]).unwrap();
+        let twice = format!("SELECT {} FROM t", inline(&g, &[inner]).unwrap());
+        let e = crate::limits::too_deep(twice.as_bytes()).unwrap_err();
+        assert_eq!(e.protocol().mysql_errno, 1436);
     }
 }

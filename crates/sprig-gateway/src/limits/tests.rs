@@ -436,3 +436,20 @@ async fn a_session_follows_a_changed_limit_within_the_recheck() {
         .unwrap();
     assert_eq!(gate.tenant_limit.load(Ordering::Relaxed), 2);
 }
+
+/// The chain limit as a helper (SE1304): the admission check and the texts
+/// the session builds itself (a `PREPARE` source from a variable, a
+/// statement with a stored function's body written in) refuse alike.
+#[test]
+fn texts_deeper_than_the_chain_limit_are_refused_with_1436() {
+    let max = sprig_sql::depth::MAX_CHAIN;
+    let ok = format!("SELECT 1{}", "+1".repeat(max - 5));
+    assert!(too_deep(ok.as_bytes()).is_ok());
+    let deep = format!("SELECT 1{}", "+1".repeat(10_000));
+    let e = too_deep(deep.as_bytes()).unwrap_err();
+    assert_eq!(e.protocol().mysql_errno, 1436);
+    assert!(e.message.contains(&max.to_string()), "{}", e.message);
+    // The client's text that prepares such a text is short: it passes
+    // admission, which is why the source is checked where it is read.
+    assert!(too_deep(b"PREPARE s FROM @s").is_ok());
+}

@@ -5,9 +5,9 @@ use sprig_common::{Result, SprigCode};
 use sprig_proto_mysql::packets::OkPacket;
 
 use super::PassSession;
-use crate::backend::classify::StmtClass;
 use crate::dc::{self, DcHint};
 use crate::pipeline::{ExecCtx, ExecSummary, Request, ResultSink};
+use crate::session::classify::StmtClass;
 use crate::tenant::session::LocalWarning;
 
 impl PassSession {

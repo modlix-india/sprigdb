@@ -30,8 +30,7 @@ use sprig_common::{Result, SprigError};
 use sprig_proto_mysql::command::{ExecuteParams, ParamValue, StmtExecute};
 use sprig_proto_mysql::{Caps, StatusFlags};
 
-use super::{EnginePrepared, SessVars, diag, engine_in_other_txn};
-use crate::backend::{StmtInfo, StmtOutcome};
+use super::{EnginePrepared, SessVars, diag};
 use crate::engine::general::results::{self, Layout};
 use crate::engine::general::{General, Rows, RunArgs};
 use crate::engine::meta;
@@ -40,11 +39,13 @@ use crate::engine::session::{Start, XaPhase};
 use crate::engine::{self, catalog, expr, not_on_engine};
 use crate::exec::PassSession;
 use crate::exec::capture::Ran;
+use crate::exec::capture::StmtOutcome;
 use crate::exec::stmt::Stmt;
 use crate::exec::tenant::Step;
 use crate::pipeline::{
     EndOfRows, ExecCtx, ExecSummary, PreparedMeta, ResultSink, RowFormat, RowValues, StmtRef,
 };
+use crate::session::classify::StmtInfo;
 
 /// 1615: the statement is prepared again from the client's text.
 fn needs_reprepare() -> SprigError {
@@ -317,11 +318,6 @@ impl PassSession {
         sv: &SessVars,
         stop: std::sync::Arc<crate::session::SessionHandle>,
     ) -> Result<Rows> {
-        // MariaDB holds the session's transaction: an engine statement
-        // can't join it.
-        if self.backend_in_txn() {
-            return Err(engine_in_other_txn());
-        }
         let e = engine::engine()?;
         // An XA branch takes statements only while it is active; one that
         // reads no table (`SELECT 1`) runs, as on both servers.
@@ -435,22 +431,13 @@ impl PassSession {
     }
 
     /// The outcome workload capture records.
-    fn general_outcome(&self, rows: &Rows, status: StatusFlags) -> Option<StmtOutcome> {
-        Some(StmtOutcome {
+    fn general_outcome(rows: &Rows, status: StatusFlags) -> StmtOutcome {
+        StmtOutcome {
             status,
-            warnings: rows.warnings,
             affected_rows: 0,
-            last_insert_id: 0,
-            error: None,
-            node: crate::backend::cluster::NodeKey {
-                cluster: self.target.cluster.clone(),
-                node: sprig_common::ids::NodeId::new("engine").ok()?,
-            },
-            route: crate::backend::RouteKind::Writer,
-            pinned: false,
             rows: rows.rows.len() as u64,
             examined: Some(rows.examined),
-        })
+        }
     }
 
     /// The text-protocol path of a general `SELECT`: checked, run,
@@ -491,9 +478,9 @@ impl PassSession {
                 self.general_answer(&g, &rows, format, status, &sv, out)
                     .await?;
                 if let Some(l) = logical {
-                    let oc = self.general_outcome(&rows, status);
+                    let oc = Self::general_outcome(&rows, status);
                     let ran = Ran {
-                        outcome: oc.as_ref(),
+                        outcome: Some(&oc),
                         errored: false,
                         params: &[],
                     };
@@ -710,9 +697,6 @@ impl PassSession {
                 });
             }
             s.clear_long_data();
-            if params.new_params_bound {
-                s.types = Some(params.params.iter().map(|p| p.param_type).collect());
-            }
         }
         let sv = self.engine_vars(cx);
         let pending = match &logical {
@@ -742,9 +726,9 @@ impl PassSession {
                 self.general_answer(&g, &rows, RowFormat::Binary, answered, &sv, out)
                     .await?;
                 if let Some(l) = &logical {
-                    let oc = self.general_outcome(&rows, status);
+                    let oc = Self::general_outcome(&rows, status);
                     let ran = Ran {
-                        outcome: oc.as_ref(),
+                        outcome: Some(&oc),
                         errored: false,
                         params: &[],
                     };

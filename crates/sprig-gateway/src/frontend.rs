@@ -93,9 +93,6 @@ pub struct GatewayContext {
     pub clock: Arc<dyn Clock>,
     /// Every open session: connection ids, `SHOW PROCESSLIST`, `KILL`.
     pub sessions: Arc<SessionTable>,
-    /// Backend pools, routing and read-your-writes; `None`
-    /// in contexts built without them (tests of the listener layer).
-    pub backends: Option<Arc<crate::backend::Backends>>,
     /// The other gateways of the DC, through the peer service:
     /// cross-gateway `KILL`. `None` without registration.
     pub peers: Option<Arc<crate::peer::Peers>>,
@@ -118,7 +115,6 @@ impl GatewayContext {
         Self {
             clock,
             sessions,
-            backends: None,
             peers: None,
             limits: None,
         }
@@ -135,13 +131,6 @@ impl GatewayContext {
     #[must_use]
     pub fn with_peers(mut self, peers: Arc<crate::peer::Peers>) -> Self {
         self.peers = Some(peers);
-        self
-    }
-
-    /// The same context with the gateway's backends.
-    #[must_use]
-    pub fn with_backends(mut self, backends: Arc<crate::backend::Backends>) -> Self {
-        self.backends = Some(backends);
         self
     }
 }

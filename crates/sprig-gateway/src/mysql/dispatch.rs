@@ -883,14 +883,8 @@ impl CommandLoop {
         self.db = None;
         self.session.set_db(None);
         self.session.set_principal(principal.clone());
-        // Another login may go to another cluster: its packet limit.
-        if let Some(b) = self.ctx.backends.as_ref() {
-            let limit = b
-                .client_packet_limit(&principal.backend, self.settings.max_allowed_packet)
-                .await;
-            self.proto.max_packet = limit;
-            self.framed.codec_mut().max_packet = limit;
-        }
+        self.proto.max_packet = self.settings.max_allowed_packet;
+        self.framed.codec_mut().max_packet = self.settings.max_allowed_packet;
         self.exec = self.shared.cfg.executor.open(&LoginInfo {
             backend: principal.backend.clone(),
             principal,

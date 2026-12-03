@@ -9,15 +9,28 @@ use sprig_workload::samples::SampleContext;
 use sprig_workload::window::SampleValue;
 
 use super::PassSession;
-use crate::backend::StmtOutcome;
 use crate::pipeline::ExecCtx;
 use crate::tenant::session::TenantSession;
 use crate::workload::{CatalogResolver, Done, Pending, SampleInput, writes_of};
 
+/// What a statement the engine ran answered, as workload capture records
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StmtOutcome {
+    /// Status flags of the final packet.
+    pub status: StatusFlags,
+    /// Affected rows of the final OK.
+    pub affected_rows: u64,
+    /// Rows of the last resultset.
+    pub rows: u64,
+    /// Rows examined.
+    pub examined: Option<u64>,
+}
+
 /// How a captured statement ended, as the executor saw it.
 #[derive(Debug, Default)]
 pub(super) struct Ran<'a> {
-    /// The backend's outcome, when the statement finished there.
+    /// The engine's outcome, when the statement finished there.
     pub outcome: Option<&'a StmtOutcome>,
     /// An error went to the client (or the executor failed).
     pub errored: bool,
@@ -50,52 +63,13 @@ pub(crate) struct FpKey {
 }
 
 impl PassSession {
-    /// [`PassSession::wl_start`] for prepared statement `stmt`: its
-    /// fingerprint is made once and kept with the statement while what it
-    /// was made under stays the same (a logic function's statements, which
-    /// carry their caller, are fingerprinted each time).
-    pub(super) fn wl_start_stmt(
-        &mut self,
-        stmt: crate::pipeline::StmtRef,
-        logical: &[u8],
-    ) -> Option<Pending> {
-        if crate::workload::task_caller().is_some() {
-            return self.wl_start(logical);
-        }
-        let key = {
-            let wl = self.wl.as_ref()?;
-            let ts = self.tenant.as_deref()?;
-            FpKey {
-                version: ts.catalog().map_or(0, |c| c.version),
-                db: self.current_logical(),
-                lex: self.lex_opts().0,
-                max_text: wl.workload().max_text_bytes(),
-            }
-        };
-        let cached = self
-            .stmts
-            .get_mut(stmt)
-            .ok()
-            .and_then(|s| s.fp.as_ref())
-            .filter(|(k, _)| *k == key)
-            .map(|(_, fp)| fp.clone());
-        if let Some(fp) = cached {
-            let tenant = self.tenant.as_deref()?.tenant;
-            let multi = self.wl_multi;
-            return Some(self.wl.as_mut()?.start(tenant, fp, multi));
-        }
-        let p = self.wl_start(logical)?;
-        if let Ok(s) = self.stmts.get_mut(stmt) {
-            s.fp = Some((key, p.fingerprint().clone()));
-        }
-        Some(p)
-    }
-
-    /// [`PassSession::wl_start_stmt`] for a caller that already knows the
-    /// session's current database and lexer options (the engine's prepared
-    /// path keeps them from one execute to the next): nothing is worked
-    /// out again, and nothing is allocated, while the statement's kept
-    /// fingerprint still fits.
+    /// [`PassSession::wl_start`] for prepared statement `stmt`, for a
+    /// caller that already knows the session's current database and lexer
+    /// options (the engine's prepared path keeps them from one execute to
+    /// the next): the fingerprint is made once and kept with the statement
+    /// while what it was made under stays the same (a logic function's
+    /// statements, which carry their caller, are fingerprinted each time),
+    /// and nothing is allocated while it still fits.
     pub(super) fn wl_start_stmt_known(
         &mut self,
         stmt: crate::pipeline::StmtRef,
@@ -172,16 +146,6 @@ impl PassSession {
         Some(self.wl.as_mut()?.start(tenant, fp, multi))
     }
 
-    /// Asks the backend session to probe the next statement when `p` says
-    /// so.
-    pub(super) fn wl_probe(&mut self, p: Option<&Pending>) {
-        if p.is_some_and(Pending::probe)
-            && let Some(bs) = self.bs.as_mut()
-        {
-            bs.probe_next_statement();
-        }
-    }
-
     /// Records a statement started with [`PassSession::wl_start`].
     pub(super) fn wl_finish(
         &mut self,
@@ -223,7 +187,7 @@ impl PassSession {
         let tenant = ts.tenant;
         let o = ran.outcome;
         let done = Done {
-            error: ran.errored || o.is_some_and(|o| o.error.is_some()),
+            error: ran.errored,
             rows_returned: o.map_or(0, |o| o.rows),
             rows_affected: o.map_or(0, |o| o.affected_rows),
             examined: o.and_then(|o| o.examined),

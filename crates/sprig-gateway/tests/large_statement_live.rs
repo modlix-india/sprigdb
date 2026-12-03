@@ -3,8 +3,7 @@
 //! gateway while other sessions keep running small statements; their
 //! latency is measured before and during the large ones.
 //!
-//! Needs a gateway on a cluster whose `max_allowed_packet` is at least
-//! 64 MiB (a private one: never the shared development clusters) and a
+//! Needs a gateway whose `max_allowed_packet` is at least 64 MiB and a
 //! login whose default database may be written:
 //!
 //! ```sh
@@ -16,10 +15,7 @@
 //! the sizes; `SPRIG_TEST_LARGE_EXTRA` (2) more sessions each run a 16 MiB
 //! `SELECT` three times meanwhile, so a gateway with few worker threads
 //! has all of them busy; `SPRIG_TEST_LARGE_STALL_MS` (1000) is the most a
-//! small statement may take while they run. With
-//! `SPRIG_TEST_LARGE_DIRECT` (a `mysql://` URL of the same table straight
-//! on the cluster) as many sessions run the small statement on MariaDB
-//! directly, which tells a gateway stall from a server one.
+//! small statement may take while they run.
 
 #![allow(
     clippy::unwrap_used,
@@ -154,12 +150,6 @@ async fn large_statements_dont_stall_other_sessions() {
     let loops: Vec<_> = (0..8)
         .map(|_| small_rt.spawn(small_loop(url.clone(), Arc::clone(&stop), t0)))
         .collect();
-    let direct_url = std::env::var("SPRIG_TEST_LARGE_DIRECT").ok();
-    let direct: Vec<_> = direct_url
-        .iter()
-        .flat_map(|u| (0..8).map(move |_| u.clone()))
-        .map(|u| small_rt.spawn(small_loop(u, Arc::clone(&stop), t0)))
-        .collect();
 
     // Quiet phase.
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -252,10 +242,6 @@ async fn large_statements_dont_stall_other_sessions() {
     for l in loops {
         all.extend(l.await.expect("small loop"));
     }
-    let mut on_server = Vec::new();
-    for l in direct {
-        on_server.extend(l.await.expect("direct loop"));
-    }
     small_rt.shutdown_background();
     big.query_drop("DELETE FROM big").await.unwrap();
     big.disconnect().await.ok();
@@ -292,30 +278,6 @@ async fn large_statements_dont_stall_other_sessions() {
             "slow small statement at +{:.2} s: {:.0} ms",
             at.as_secs_f64(),
             d.as_secs_f64() * 1e3
-        );
-    }
-    if !on_server.is_empty() {
-        let mut slow: Vec<_> = on_server
-            .iter()
-            .filter(|(at, _)| *at >= quiet_end)
-            .collect();
-        slow.sort_by_key(|x| std::cmp::Reverse(x.1));
-        for (at, d) in slow.iter().take(3) {
-            println!(
-                "slow direct statement at +{:.2} s: {:.0} ms",
-                at.as_secs_f64(),
-                d.as_secs_f64() * 1e3
-            );
-        }
-        show(
-            "the same statement straight on MariaDB during the large ones",
-            &stats(
-                on_server
-                    .iter()
-                    .filter(|(at, _)| *at >= quiet_end && *at < busy_end)
-                    .map(|x| x.1)
-                    .collect(),
-            ),
         );
     }
     show("small statements before (8 sessions)", &quiet);

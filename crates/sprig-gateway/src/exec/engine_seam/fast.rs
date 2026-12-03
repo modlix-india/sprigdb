@@ -173,10 +173,9 @@ impl PassSession {
             return Ok(None);
         }
         // What the long way does before the engine: the previous
-        // statement's gateway warnings are gone, and so are its renames.
+        // statement's gateway warnings are gone.
         ts.warnings = None;
         self.eng.diag.bypass(false);
-        self.subst.clear();
         let r = Box::pin(self.engine_text(cx, text, Some(text), more, format, out)).await?;
         if r.is_none() {
             self.eng.fast_shapes.forget(&shape);

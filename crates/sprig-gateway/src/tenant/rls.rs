@@ -1953,58 +1953,9 @@ pub fn definer_note(tenant: u64, account: &str) {
         .insert(account.to_owned());
 }
 
-/// The accounts defining `tenant`'s wrapped definer routines, looked up
-/// on `cluster` once per catalog version `version`.
-///
-/// # Errors
-/// The cluster's.
-pub async fn definers_of(
-    svc: &super::TenantServices,
-    tenant: u64,
-    version: u64,
-    cluster: &sprig_common::ids::ClusterId,
-) -> Result<std::collections::BTreeSet<String>> {
-    use mysql_async::prelude::Queryable;
-    if let Some((v, set)) = definers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&tenant)
-        && *v == version
-    {
-        return Ok(set.clone());
-    }
-    let pool = svc.locator.ctl_pool(cluster).await?;
-    let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            format!("sprig_ctl on {cluster}: {e}"),
-        )
-    })?;
-    let like = format!("t{tenant}\\_d%");
-    let found: Vec<String> = conn
-        .exec(
-            "SELECT DISTINCT SUBSTRING_INDEX(DEFINER, '@', 1) FROM information_schema.ROUTINES \
-             WHERE ROUTINE_SCHEMA LIKE ? AND SECURITY_TYPE = 'DEFINER' \
-             AND ROUTINE_DEFINITION LIKE '%sprig:rls-definer(%'",
-            (like.as_str(),),
-        )
-        .await
-        .map_err(|e| SprigError::new(SprigCode::BackendUnavailable, format!("{cluster}: {e}")))?;
-    drop(conn);
-    let mut g = definers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let e = g
-        .entry(tenant)
-        .or_insert((0, std::collections::BTreeSet::new()));
-    e.0 = version;
-    e.1.extend(found);
-    Ok(e.1.clone())
-}
-
 /// The accounts defining `SQL SECURITY DEFINER` routines of a tenant
 /// without MariaDB, read from the engine catalog in `cat` (cached per
-/// catalog version, as [`definers_of`] caches MariaDB's answer). Those
+/// catalog version). Those
 /// routines aren't wrapped: the engine runs them under their definer's
 /// account, so its policies apply; the accounts are listed so the session's
 /// context carries the same `"d"` entries as on MariaDB. A definer that is

@@ -46,7 +46,7 @@ use super::expr;
 use super::row::Datum;
 use super::table::{ColType, Column, TableDef};
 use super::temporal;
-use crate::backend::charset;
+use crate::session::charset;
 
 /// The results' collation as reported, and its character set's maximum
 /// bytes per character.

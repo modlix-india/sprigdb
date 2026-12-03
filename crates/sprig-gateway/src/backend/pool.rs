@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 
 use super::cluster::NodeKey;
 use super::conn::BackendConn;
-use super::state::Baseline;
+use crate::session::vars::Baseline;
 
 /// The key of one pool.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

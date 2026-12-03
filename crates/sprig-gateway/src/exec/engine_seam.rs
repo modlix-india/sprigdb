@@ -59,9 +59,9 @@ use sqlparser::parser::Parser;
 
 use super::PassSession;
 use super::capture::Ran;
+use super::capture::StmtOutcome;
 use super::stmt::Stmt;
 use super::tenant::Step;
-use crate::backend::{StmtInfo, StmtOutcome};
 use crate::engine::control::{self, Control, Level, Scope, Xa};
 use crate::engine::meta::{self, Results};
 use crate::engine::plan::{self, BindCtx, CatalogNames, Op, Plan};
@@ -71,6 +71,7 @@ use crate::engine::{self, catalog, expr, locking, not_on_engine};
 use crate::pipeline::{
     EndOfRows, ExecCtx, ExecSummary, PreparedMeta, ResultSink, RowFormat, RowValues, StmtRef, Wire,
 };
+use crate::session::classify::StmtInfo;
 
 // The diagnostics area of statements answered in the gateway.
 pub(super) mod diag;
@@ -538,15 +539,6 @@ fn other_side_in_engine_txn() -> SprigError {
     )
 }
 
-/// 39960 for an engine statement inside a MariaDB transaction.
-fn engine_in_other_txn() -> SprigError {
-    not_on_engine(
-        "a statement on an engine database inside a transaction that began on a \
-         MariaDB-backed database (one transaction can't span both; COMMIT or ROLLBACK \
-         first, or make the engine database current before BEGIN)",
-    )
-}
-
 /// `INSERT ... SELECT`: the query's rows with each `ENUM` or `SET` value
 /// of a plain select-list column turned into its member text where it goes
 /// into a column that isn't a number (MariaDB and MySQL convert by text
@@ -802,22 +794,18 @@ impl PassSession {
         Some((cat, current))
     }
 
-    /// Whether the session's tenant has no MariaDB cluster (an engine-only
-    /// tenant).
+    /// Whether the session is a tenant's: every tenant is on the engine
+    /// alone (SE445; a MariaDB cluster a backends file still names serves
+    /// nothing since SE1214).
     pub(super) fn engine_only(&self) -> bool {
-        self.tenant.as_deref().is_some_and(|ts| {
-            ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER
-        })
+        self.tenant.is_some()
     }
 
-    /// Whether the session's tenant has no database at all and no MariaDB
-    /// cluster: every statement it can run is the engine's (one that
-    /// reads no table, transaction control).
+    /// Whether the session's tenant has no database at all: every
+    /// statement it can run is the engine's (one that reads no table,
+    /// transaction control).
     fn no_database_no_maria(&self, cat: &TenantCatalog) -> bool {
-        cat.databases.is_empty()
-            && self.tenant.as_deref().is_some_and(|ts| {
-                ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER
-            })
+        cat.databases.is_empty() && self.tenant.is_some()
     }
 
     /// The session's catalog snapshot when its tenant has engine databases
@@ -826,12 +814,6 @@ impl PassSession {
         let cat = self.tenant.as_deref()?.catalog()?;
         catalog::of(cat)?;
         Some(self.eng.temps.overlay(cat))
-    }
-
-    /// Whether MariaDB holds a transaction of this session (its own
-    /// connection's).
-    fn backend_in_txn(&self) -> bool {
-        self.bs.as_ref().is_some_and(|b| b.pins().in_transaction())
     }
 
     /// The session's variables as the engine path needs them, read again
@@ -1746,11 +1728,6 @@ impl PassSession {
         found_rows: bool,
         sv: &SessVars,
     ) -> Result<engine::exec::Outcome> {
-        // MariaDB holds the session's transaction: an engine statement
-        // can't join it.
-        if self.backend_in_txn() {
-            return Err(engine_in_other_txn());
-        }
         let e = engine::engine()?;
         // An XA branch takes statements only while it is active.
         if let Some(ph) = self.eng.txn.xa_phase()
@@ -1813,42 +1790,6 @@ impl PassSession {
         r
     }
 
-    /// A prepared `SET autocommit = ?` that MariaDB is about to run, inside
-    /// a transaction on the engine: turning autocommit on (from off)
-    /// commits that transaction first, as the text form does.
-    ///
-    /// # Errors
-    /// The commit's; 1399 inside an XA branch.
-    pub(super) async fn engine_autocommit_param(
-        &mut self,
-        cx: &ExecCtx<'_>,
-        sql: &[u8],
-        params: &ExecuteParams,
-    ) -> Result<()> {
-        let Some(i) = control::autocommit_param(sql) else {
-            return Ok(());
-        };
-        if !self.engine_vars(cx).autocommit_off {
-            return Ok(());
-        }
-        let value = params.params.iter().filter(|p| p.name.is_empty()).nth(i);
-        let off = match value.map(|p| &p.value) {
-            Some(ParamValue::Value(v)) => match expr::param_datum(v) {
-                Ok(Datum::Int(0) | Datum::UInt(0)) => true,
-                Ok(Datum::Str(s)) => {
-                    let s = String::from_utf8_lossy(&s).trim().to_ascii_uppercase();
-                    matches!(s.as_str(), "0" | "OFF" | "FALSE")
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        if off {
-            return Ok(());
-        }
-        self.engine_implicit_commit().await
-    }
-
     /// Commits the session's engine transaction before a statement that
     /// commits implicitly (DDL, `BEGIN`, `SET autocommit = 1`, `LOCK
     /// TABLES`).
@@ -1886,31 +1827,6 @@ impl PassSession {
         } else {
             session::xa_rmfail(ph.name())
         }
-    }
-
-    /// A statement MariaDB prepared is about to run: refused inside a
-    /// transaction on the engine when it reads or writes tables (one
-    /// transaction can't span both sides).
-    ///
-    /// # Errors
-    /// `ER_SPRIG_NOT_ON_ENGINE`.
-    pub(super) fn engine_other_side(&self, sql: &[u8]) -> Result<()> {
-        if !self.eng.txn.is_open() {
-            return Ok(());
-        }
-        let parsed = std::str::from_utf8(sql)
-            .ok()
-            .and_then(|t| Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t).ok())
-            .filter(|v| v.len() == 1)
-            .and_then(|mut v| v.pop());
-        let tables = match parsed {
-            Some(stmt) => opaque(&stmt) || (row_kind(&stmt) && names_user_table(&stmt)),
-            None => row_statement(sql),
-        };
-        if tables {
-            return Err(other_side_in_engine_txn());
-        }
-        Ok(())
     }
 
     /// Whether DDL on `target` commits the session's open engine
@@ -1979,16 +1895,14 @@ impl PassSession {
         out: &mut dyn ResultSink,
     ) -> Result<Option<Step>> {
         let open = self.eng.txn.is_open();
-        let backend_txn = self.backend_in_txn();
         let commit = matches!(ctl, Control::Commit { .. });
         let mut rollback_notes = Vec::new();
         // Outside any transaction, the current database's side answers; a
         // tenant whose every database is the engine's, with or without a
         // current database.
         let here = open
-            || (!backend_txn
-                && (current.is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)))
-                    || sessvars::all_engine(cat)));
+            || current.is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)))
+            || sessvars::all_engine(cat);
         macro_rules! fail {
             ($e:expr) => {
                 return self.fail(out, &$e).await.map(Some)
@@ -2026,10 +1940,9 @@ impl PassSession {
                 if let Err(e) = self.engine_implicit_commit().await {
                     fail!(e);
                 }
-                let here = !backend_txn
-                    && (current
-                        .is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)))
-                        || sessvars::all_engine(cat));
+                let here = current
+                    .is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)))
+                    || sessvars::all_engine(cat);
                 if !here {
                     return Ok(None);
                 }
@@ -2160,9 +2073,8 @@ impl PassSession {
             }
             Control::Xa(x) => {
                 let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
-                let on_engine = !backend_txn
-                    && current
-                        .is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)));
+                let on_engine =
+                    current.is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)));
                 // With no branch and no transaction here, the statement is
                 // the current database's side's, as `BEGIN` is.
                 if xa.is_none() && !open && !on_engine {
@@ -2856,12 +2768,12 @@ impl PassSession {
                 let control = effects.iter().any(|e| {
                     matches!(
                         e,
-                        crate::backend::Effect::Begin
-                            | crate::backend::Effect::Commit
-                            | crate::backend::Effect::Rollback
-                            | crate::backend::Effect::Savepoint
-                            | crate::backend::Effect::XaStart
-                            | crate::backend::Effect::XaEnd
+                        crate::session::classify::Effect::Begin
+                            | crate::session::classify::Effect::Commit
+                            | crate::session::classify::Effect::Rollback
+                            | crate::session::classify::Effect::Savepoint
+                            | crate::session::classify::Effect::XaStart
+                            | crate::session::classify::Effect::XaEnd
                     )
                 });
                 if control {
@@ -2874,7 +2786,8 @@ impl PassSession {
                 if effects.iter().any(|e| {
                     matches!(
                         e,
-                        crate::backend::Effect::ImplicitCommit | crate::backend::Effect::LockTables
+                        crate::session::classify::Effect::ImplicitCommit
+                            | crate::session::classify::Effect::LockTables
                     )
                 }) {
                     if let Err(e) = self.engine_implicit_commit().await {
@@ -2948,9 +2861,9 @@ impl PassSession {
                     .await?;
                 self.fast_learnt(cat.version, plan.table.object);
                 if let Some(l) = logical {
-                    let oc = outcome_of(&o, &plan, status, &self.target.cluster);
+                    let oc = outcome_of(&o, &plan, status);
                     let ran = Ran {
-                        outcome: oc.as_ref(),
+                        outcome: Some(&oc),
                         errored: false,
                         params: &[],
                     };
@@ -3262,7 +3175,7 @@ impl PassSession {
             let values: Vec<String> = self
                 .stmts
                 .get_mut(stmt)?
-                .params_for_backend(params, persona)?
+                .bound_params(params, persona)?
                 .iter()
                 .map(|p| crate::exec::literal::sql(p, &client))
                 .collect();
@@ -3376,9 +3289,6 @@ impl PassSession {
                 });
             }
             s.clear_long_data();
-            if params.new_params_bound {
-                s.types = Some(params.params.iter().map(|p| p.param_type).collect());
-            }
         }
         // The columns for the session's results character set now.
         let sv = self.engine_vars(cx);
@@ -3423,9 +3333,9 @@ impl PassSession {
                 self.engine_answer(&plan, &columns, &o, RowFormat::Binary, answered, &sv, out)
                     .await?;
                 if let Some(l) = &logical {
-                    let oc = outcome_of(&o, &plan, status, &self.target.cluster);
+                    let oc = outcome_of(&o, &plan, status);
                     let ran = Ran {
-                        outcome: oc.as_ref(),
+                        outcome: Some(&oc),
                         errored: false,
                         params: &[],
                     };
@@ -3516,32 +3426,18 @@ impl PassSession {
     }
 }
 
-/// The outcome workload capture records; `cluster`: the session's.
-fn outcome_of(
-    o: &engine::exec::Outcome,
-    plan: &Plan,
-    status: StatusFlags,
-    cluster: &sprig_common::ids::ClusterId,
-) -> Option<StmtOutcome> {
-    Some(StmtOutcome {
+/// The outcome workload capture records.
+fn outcome_of(o: &engine::exec::Outcome, plan: &Plan, status: StatusFlags) -> StmtOutcome {
+    StmtOutcome {
         status,
-        warnings: o.warnings(),
         affected_rows: o.affected,
-        last_insert_id: o.last_insert_id,
-        error: None,
-        node: crate::backend::cluster::NodeKey {
-            cluster: cluster.clone(),
-            node: sprig_common::ids::NodeId::new("engine").ok()?,
-        },
-        route: crate::backend::RouteKind::Writer,
-        pinned: false,
         rows: if plan.is_select() {
             o.rows.len() as u64
         } else {
             0
         },
         examined: Some(o.examined),
-    })
+    }
 }
 
 /// MySQL's answer to sequence DDL: a syntax error at `SEQUENCE`.

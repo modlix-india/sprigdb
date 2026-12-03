@@ -53,8 +53,8 @@ use sprig_sql::rls::{inject, unsupported};
 
 use super::PassSession;
 use super::tenant::Step;
-use crate::backend::state::VarValue;
 use crate::pipeline::{ExecCtx, ResultSink, RowFormat};
+use crate::session::vars::VarValue;
 use crate::tenant::rls::{PolicyAnswer, Resolve, SessionValues};
 
 /// What a statement is, for the rewrite.
@@ -1266,28 +1266,8 @@ impl PassSession {
             values.context(&rls)
         };
         // The contexts of wrapped definer routines' definers, which
-        // those routines switch to while they run. A tenant without
-        // MariaDB has its routines in the engine catalog.
-        let engine_only =
-            ts.principal.backend.cluster.as_str() == crate::tenant::locator::ENGINE_ONLY_CLUSTER;
-        let accounts = if engine_only {
-            crate::tenant::rls::engine_definers(&cat)
-        } else {
-            match crate::tenant::rls::definers_of(
-                &Arc::clone(ts.services()),
-                ts.tenant.0,
-                cat.version,
-                &self.target.cluster,
-            )
-            .await
-            {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::warn!(error = %e, "definer routines' definers not read");
-                    std::collections::BTreeSet::new()
-                }
-            }
-        };
+        // those routines switch to while they run: the engine catalog's.
+        let accounts = crate::tenant::rls::engine_definers(&cat);
         // Their subtree sets, when a policy of the tenant names the
         // subtree functions (definers are the tenant's users: its subtree).
         let names_tree = !accounts.is_empty()
