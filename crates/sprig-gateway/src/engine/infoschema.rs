@@ -1006,6 +1006,10 @@ fn coldef_in(
 /// The planner's definition of table `t`.
 fn plan_def(t: &str) -> TableDef {
     let ci = collation_named("utf8mb4_general_ci");
+    // Table names compare exactly, as both servers compare them with
+    // `lower_case_table_names = 0` (`'testentity'` is not `TestEntity`;
+    // Hibernate's schema tools look tables up by name) (SE1355).
+    let bin = collation_named("utf8mb4_bin");
     let columns = cols_of(t)
         .map(|&(_, name, _, len, ty, flags)| {
             let cty = match ty {
@@ -1028,7 +1032,7 @@ fn plan_def(t: &str) -> TableDef {
                     unsigned: false,
                 },
                 0x0c => ColType::DateTime { fsp: 0 },
-                _ => match ci {
+                _ => match if name == "TABLE_NAME" { bin } else { ci } {
                     Some(collation) => ColType::VarChar {
                         chars: (len / 4).max(1),
                         collation,
@@ -2144,6 +2148,51 @@ fn add_schema(db: &mut MemDb, schema: &str, cs: &str, coll: &str) {
     t.insert("SCHEMA_COMMENT", s(""));
     if let Err(e) = db.insert("SCHEMATA", row_of("SCHEMATA", &t)) {
         tracing::warn!(table = "SCHEMATA", error = %e.message, "information_schema: a row doesn't fit its table");
+    }
+}
+
+/// The `performance_schema` tables' rows in `TABLES`, as the port's
+/// server lists them (SE1350): engine `PERFORMANCE_SCHEMA`, no sizes, the
+/// server's row format, row estimate and collation; MySQL gives them the
+/// server's start as `CREATE_TIME`, MariaDB none.
+fn add_ps_tables(db: &mut MemDb, mysql: bool) {
+    let (list, created) = if mysql {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let start = now.saturating_sub(crate::exec::status::uptime_secs());
+        (super::infoschema_ps::MYSQL, Some(utc_datetime(start)))
+    } else {
+        (super::infoschema_ps::MARIADB, None)
+    };
+    for &(name, format, rows, collation) in list {
+        let mut t = HashMap::new();
+        t.insert("TABLE_CATALOG", s("def"));
+        t.insert("TABLE_SCHEMA", s("performance_schema"));
+        t.insert("TABLE_NAME", s(name));
+        t.insert("TABLE_TYPE", s("BASE TABLE"));
+        t.insert("ENGINE", s("PERFORMANCE_SCHEMA"));
+        t.insert("VERSION", V::U(10));
+        t.insert("ROW_FORMAT", s(format));
+        t.insert("TABLE_ROWS", V::U(rows));
+        for k in [
+            "AVG_ROW_LENGTH",
+            "DATA_LENGTH",
+            "MAX_DATA_LENGTH",
+            "INDEX_LENGTH",
+            "DATA_FREE",
+            "MAX_INDEX_LENGTH",
+        ] {
+            t.insert(k, V::U(0));
+        }
+        t.insert("CREATE_TIME", created.clone().map_or(V::N, s));
+        t.insert("TABLE_COLLATION", s(collation));
+        t.insert("CREATE_OPTIONS", s(""));
+        t.insert("TABLE_COMMENT", s(""));
+        t.insert("TEMPORARY", s("N"));
+        if let Err(e) = db.insert("TABLES", row_of("TABLES", &t)) {
+            tracing::warn!(table = "TABLES", error = %e.message, "information_schema: a row doesn't fit its table");
+        }
     }
 }
 
@@ -3270,6 +3319,11 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
                 add_sequence_row(&mut db, &schema, d);
             }
         }
+    }
+    // `performance_schema`'s tables, where the name layer's view has
+    // their branch (SE1350).
+    if sql.contains("information_schema.TABLES WHERE `TABLE_SCHEMA` = 'performance_schema'") {
+        add_ps_tables(&mut db, mysql);
     }
     // The name layer wrote the statement for MariaDB, whichever port the
     // client is on: it runs under MariaDB's rules.

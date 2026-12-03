@@ -669,6 +669,10 @@ pub(crate) struct ExprCx<'a, 'b> {
     pub(crate) items: Option<&'a [Item]>,
     /// Whether aliases win over columns for a bare name at the top.
     pub(crate) alias_first: bool,
+    /// `HAVING`: a select-list alias wins over a column of the same name
+    /// at any depth outside an aggregate, unless that column is one of
+    /// these `GROUP BY` expressions (MySQL's and MariaDB's rule, SE1341).
+    pub(crate) having_group: Option<&'a [Expr]>,
     /// Where scalar subqueries tied to the block are collected; `None`
     /// where the clause can't hold one.
     pub(crate) applies: Option<&'b mut Vec<Apply>>,
@@ -688,6 +692,7 @@ impl<'a, 'b> ExprCx<'a, 'b> {
             aggs: None,
             items: None,
             alias_first: false,
+            having_group: None,
             applies: None,
             windows: None,
             named: &[],
@@ -1051,6 +1056,20 @@ impl Cx<'_> {
                 if x.alias_first && top && !x.in_agg {
                     if let Some(e) = alias_of(name)? {
                         return Ok(e);
+                    }
+                }
+                if let Some(group) = x.having_group
+                    && !x.in_agg
+                    && let Some(a) = alias_of(name)?
+                {
+                    let grouped = x
+                        .scope
+                        .unqualified(name, x.clause, maria)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| group.contains(&c));
+                    if !grouped {
+                        return Ok(a);
                     }
                 }
                 if let Some(e) = x.scope.unqualified(name, x.clause, maria)? {
@@ -2893,17 +2912,36 @@ impl Cx<'_> {
             }
             Err(e) => return Err(e),
         };
-        if types.len() != 1 {
+        // `(a, b) IN (SELECT x, y ...)` where it isn't a semi-join (the
+        // select list, under `OR`, `NOT IN`): the rows as row values, which
+        // the expression engine compares as `(a, b) IN ((1, 2), ...)`
+        // (SE1357).
+        let width = match &*a {
+            Expr::Func(n, items) if n == "ROW" => items.len(),
+            _ => 1,
+        };
+        if types.len() != width {
             return Err(SqlError::new(
                 1241,
                 "21000",
-                "Operand should contain 1 column(s)",
+                format!("Operand should contain {width} column(s)"),
             ));
         }
         if rows.is_empty() {
             return Ok(Expr::Bool(negated));
         }
-        let list = rows.iter().map(|r| literal(&r[0], &types[0])).collect();
+        let list = if width == 1 {
+            rows.iter().map(|r| literal(&r[0], &types[0])).collect()
+        } else {
+            rows.iter()
+                .map(|r| {
+                    Expr::Func(
+                        "ROW".into(),
+                        r.iter().zip(&types).map(|(v, t)| literal(v, t)).collect(),
+                    )
+                })
+                .collect()
+        };
         Ok(Expr::In(a, list, negated))
     }
 

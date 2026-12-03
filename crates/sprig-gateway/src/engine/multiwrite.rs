@@ -542,11 +542,20 @@ fn subquery_reads(text: &str, name: &str, opts: LexOptions) -> bool {
 /// The table names (their parts, as written) read in the `FROM` of a
 /// subquery of `text`.
 fn subquery_tables(text: &str, opts: LexOptions) -> Vec<Vec<String>> {
+    subquery_tables_in(text, opts, false)
+}
+
+/// [`subquery_tables`]; `outside_derived`: only those not inside a derived
+/// table. MySQL materializes a derived table inside the statement's
+/// subquery, so a target table read only there is no 1093 (SE1349).
+fn subquery_tables_in(text: &str, opts: LexOptions, outside_derived: bool) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let Some(k) = Toks::new(text, opts) else {
         return out;
     };
     let mut in_from = false;
+    // Per open parenthesis: whether it opens a derived table.
+    let mut derived: Vec<bool> = Vec::new();
     for i in 0..k.t.len() {
         if k.word(i, "FROM") || k.word(i, "JOIN") {
             in_from = true;
@@ -557,7 +566,12 @@ fn subquery_tables(text: &str, opts: LexOptions) -> Vec<Vec<String>> {
             && (k.word(i - 1, "FROM")
                 || k.word(i - 1, "JOIN")
                 || (in_from && k.punct(i - 1, b",")));
-        if after && k.depth[i] > 0 {
+        if k.punct(i, b"(") {
+            derived.push(after);
+        } else if k.punct(i, b")") {
+            derived.pop();
+        }
+        if after && k.depth[i] > 0 && !(outside_derived && derived.contains(&true)) {
             let mut j = i;
             let mut parts = vec![j];
             while j + 2 < k.t.len() && k.punct(j + 1, b".") {
@@ -767,7 +781,7 @@ fn resolve_parts<'a>(
                 .into_iter()
                 .chain(p.sets.iter().map(|(_, v)| *v))
                 .any(|t| {
-                    subquery_tables(t, opts)
+                    subquery_tables_in(t, opts, true)
                         .iter()
                         .any(|parts| names_target(cx, parts, def, *db))
                 });
@@ -935,6 +949,23 @@ fn plans(
         if let Some(o) = p.order {
             select.push_str(" ORDER BY ");
             select.push_str(o);
+        } else if !p.update
+            && p.limit.is_none()
+            && let [t] = targets.as_slice()
+            && let Some(fk) = &t.plan.fks
+            && !t.keys.is_empty()
+            && fk
+                .tables
+                .iter()
+                .any(|(o, n)| n.children.iter().any(|c| c.object == *o))
+        {
+            // A `DELETE` of a table that references itself: its rows in
+            // primary-key order, as InnoDB's scan gives them, each one's
+            // foreign keys checked as it goes (a child row before the
+            // parent it names, SE1348). A plan reading them through
+            // another index would meet a parent first.
+            select.push_str(" ORDER BY ");
+            select.push_str(&items[t.keys.clone()].join(", "));
         }
         if let Some(l) = p.limit {
             select.push_str(" LIMIT ");
@@ -1444,6 +1475,7 @@ impl Engine {
             no_index: rows.no_index || rows.full_scan,
             examined: rows.examined,
             conds,
+            held: None,
         };
         Ok((o, wr.streaming))
     }

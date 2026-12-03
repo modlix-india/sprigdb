@@ -1006,7 +1006,11 @@ fn bind_query(cx: &BindCtx<'_>, q: &Query) -> Result<Option<Plan>> {
         // Only the primary key's order (a one-column key).
         match (es.as_slice(), def.pk.as_slice()) {
             ([o], [pc]) => {
-                let col = c.compile(&o.expr)?;
+                // A name this binder can't read (a select-list alias) is the
+                // planner's to resolve, with its own errors (SE1356).
+                let col = c
+                    .compile(&o.expr)
+                    .map_err(|_| not_on_engine("ORDER BY other than the primary key"))?;
                 if !matches!(col, CExpr::Col(i) if i == *pc) || o.options.nulls_first.is_some() {
                     return Err(not_on_engine("ORDER BY other than the primary key"));
                 }

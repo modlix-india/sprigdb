@@ -15,6 +15,10 @@
 #   kafka     Apache Kafka 3.9.0 reference: kafka-python, the Java client
 #             through the image's own tools, franz-go, Confluent.Kafka
 #             (deploy/compose/clients-kafka)
+#   kafka-live  no reference: sprig-proto-kafka's own client tests (all 8) on
+#             1 and on 3 gateways, through tools/live/run.sh kafka, which
+#             starts its own stack and makes the users, groups and streams
+#             the tests read. (Selecting kafka also selects kafka-live.)
 #   mongoose  MongoDB 7.0.48 reference: Mongoose 8.24.8's whole suite in 8
 #             shards (deploy/compose/clients-mongo)
 #   neo4j     Neo4j 5.26.0 reference: the drivers' testkit through the Python,
@@ -30,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: "Jobs to run: all, or a comma-separated list of amqp, kafka, mongoose, neo4j"
+        description: "Jobs to run: all, or a comma-separated list of amqp, kafka, kafka-live, mongoose, neo4j"
         required: false
         default: all
 
@@ -120,6 +124,49 @@ jobs:
         run: |
           docker rm -f ci-ref-kafka || true
           deploy/compose/ci/stack-down.sh
+
+  kafka-live:
+    name: R9 Kafka live tests on ${{ matrix.gateways }} gateway(s) (sprig-proto-kafka's own client)
+    if: >-
+      github.event_name == 'schedule' || inputs.jobs == 'all' || contains(inputs.jobs, 'kafka')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        gateways: [1, 3]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      SPRIG_STUDIO_DIST: none
+      SPRIG_LIVE_GATEWAYS: ${{ matrix.gateways }}
+      # Three gateways without Raft TLS (tools/live/run.sh's header).
+      SPRIGDB_ENGINE_INSECURE_CLUSTER: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - run: rustup toolchain install
+      # etcd-client and tonic build scripts need protoc; rust-rocksdb's
+      # bindgen needs libclang.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler libclang-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug-nodebuginfo
+          cache-on-failure: true
+          save-if: false
+      - name: Build the stack's binaries
+        run: cargo build --locked -p sprigdb -p sprigctl
+      - name: kafka (all 8 tests on ${{ matrix.gateways }} gateway(s))
+        run: tools/live/run.sh kafka
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: heavy-kafka-live-${{ matrix.gateways }}
+          path: target/live-stack/*.log
+          if-no-files-found: ignore
 
   mongoose:
     # Each Mongoose test creates its own collections and indexes, so through

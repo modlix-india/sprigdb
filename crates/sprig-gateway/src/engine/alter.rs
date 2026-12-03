@@ -180,8 +180,11 @@ fn add(s: &[Tok], out: &mut Vec<Spec>) {
         i += 1;
     }
     i = skip_if(s, i);
-    let unquoted_key =
-        !column && matches!(s.get(i), Some(Tok::Word(w)) if KEY_WORDS.contains(&w.as_str()));
+    // `PERIOD` starts a period only as `PERIOD FOR` (a column may be named
+    // `period`, SE1340).
+    let unquoted_key = !column
+        && matches!(s.get(i), Some(Tok::Word(w)) if KEY_WORDS.contains(&w.as_str())
+            && (w != "PERIOD" || word(s.get(i + 1)) == Some("FOR")));
     if !unquoted_key {
         // `ADD (a INT, b INT)`: one column per element.
         if s.get(i) == Some(&Tok::Punct('(')) {
@@ -232,7 +235,8 @@ fn drop(s: &[Tok]) -> Spec {
             i = skip_if(s, i + 1);
             return name(s.get(i)).map_or_else(|| other(s), Spec::DropConstraint);
         }
-        Some("PARTITION" | "SYSTEM" | "PERIOD") => return other(s),
+        Some("PARTITION" | "SYSTEM") => return other(s),
+        Some("PERIOD") if word(s.get(i + 1)) == Some("FOR") => return other(s),
         Some("COLUMN") => i += 1,
         _ => {}
     }

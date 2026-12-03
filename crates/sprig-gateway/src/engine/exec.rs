@@ -60,6 +60,11 @@ pub(crate) struct Outcome {
     pub examined: u64,
     /// The notes and warnings the statement raised.
     pub conds: Vec<Condition>,
+    /// What the selected rows hold, charged to the node's memory governor
+    /// for as long as the outcome is kept (a one-table `SELECT` past 4 MiB
+    /// of rows; SE1235). Only dropped: the guard gives the bytes back.
+    #[allow(dead_code)] // held for its drop
+    pub held: Option<super::memgov::Charge>,
 }
 
 impl Outcome {
@@ -821,9 +826,14 @@ impl Engine {
                 let mut skip = plan.offset;
                 let limit = plan.limit.unwrap_or(u64::MAX);
                 let mut produced = 0u64;
-                let mut rows = Vec::new();
+                // The answer's rows are charged to the node's memory
+                // governor as they come, and stay charged while the answer
+                // is sent (SE1235).
+                let mut answer = Answer::default();
                 // A locking read, and any read of a SERIALIZABLE
-                // transaction: each row is locked and read as it is now.
+                // transaction: each row is locked and read as it is now, a
+                // store batch at a time; only the answer's columns of each
+                // batch are kept (SE1235).
                 let lock = plan.lock.map(Locking::from).or_else(|| {
                     tx.shared_reads().then_some(Locking {
                         mode: LockMode::Shared,
@@ -832,14 +842,16 @@ impl Engine {
                 });
                 if let Some(lk) = lock {
                     let max = limit.saturating_add(skip);
-                    let found = locked_rows(sp, tx, plan, a, &mut o, lk, max, false).await?;
-                    let skip = usize::try_from(skip).unwrap_or(usize::MAX);
-                    rows.extend(
-                        found
-                            .into_iter()
-                            .skip(skip)
-                            .map(|(_, r)| out.iter().map(|oc| r[oc.col].clone()).collect()),
-                    );
+                    let mut cur = Current::new(sp, plan, a, &mut o, max)?;
+                    while let Some(batch) = cur.next(sp, tx, plan, a, &mut o, lk, false).await? {
+                        for (_, r) in batch {
+                            if skip > 0 {
+                                skip -= 1;
+                                continue;
+                            }
+                            answer.push(out.iter().map(|oc| r[oc.col].clone()).collect())?;
+                        }
+                    }
                 } else if limit > 0 {
                     visit(sp, tx, plan, a, &mut o, &mut |_, r| {
                         if skip > 0 {
@@ -847,12 +859,13 @@ impl Engine {
                             return Ok(true);
                         }
                         produced += 1;
-                        rows.push(out.iter().map(|oc| r[oc.col].clone()).collect());
+                        answer.push(out.iter().map(|oc| r[oc.col].clone()).collect())?;
                         Ok(produced < limit)
                     })
                     .await?;
                 }
-                o.rows = rows;
+                o.rows = answer.rows;
+                o.held = answer.held;
                 o
             }
             Op::Insert { cols, rows, on_dup } => {
@@ -1932,44 +1945,67 @@ fn gather_refused(rows: usize) -> SprigError {
     )
 }
 
-/// The rows of a current read (an `UPDATE`'s or `DELETE`'s, a locking
-/// `SELECT`'s), in key order, up to `max`: every row the access path
-/// reaches is locked and read as it is now, and those whose `WHERE` holds
-/// on the locked version are returned with their keys. `dml`: an
-/// `UPDATE` (its primary-key scan may skip a locked row that doesn't
-/// match, at READ COMMITTED where the servers do; a `DELETE` and a
-/// locking `SELECT` wait for the row on both servers).
-///
-/// - A primary key: one locking read (a missing row's place is locked
-///   against inserts at REPEATABLE READ).
-/// - A primary-key range or the whole table: a locking scan, which at
-///   REPEATABLE READ and SERIALIZABLE also keeps other transactions from
-///   inserting into the stretch it read.
-/// - A secondary index: its entries by a locking scan, then each row.
-///
-/// Every row found is held until the end: an `UPDATE` or `DELETE` that
-/// can work through its rows as they come reads them with [`Current`]
-/// instead, a batch at a time (SE1110).
-#[allow(clippy::too_many_arguments)]
-async fn locked_rows(
-    sp: &Space,
-    tx: &mut Tx,
-    plan: &Plan,
-    a: &Args<'_>,
-    o: &mut Outcome,
-    lk: Locking,
-    max: u64,
-    dml: bool,
-) -> Result<Vec<(Bytes, Vec<Datum>)>> {
-    let mut cur = Current::new(sp, plan, a, o, max)?;
-    let mut out = Vec::new();
-    while let Some(batch) = cur.next(sp, tx, plan, a, o, lk, dml).await? {
-        out.extend(batch);
-    }
-    Ok(out)
+/// A one-table `SELECT`'s answer as it is built: the rows (the output
+/// columns' values), charged to the node's memory governor once they hold
+/// [`GATHER_CHARGE_STEP`], then each time they hold that much more (the
+/// query class, as a planner answer's rows; the caches give room for it
+/// first), the charge kept with the answer until it is sent
+/// ([`Outcome::held`]). Without room the statement is refused with 39003
+/// (retryable), rolled back, its locks kept as after any failed statement
+/// (SE1235). A locking `SELECT` fills it from a [`Current`]
+/// read, a batch at a time, so it never holds more than the answer and one
+/// store batch of rows.
+#[derive(Default)]
+struct Answer {
+    rows: Vec<Vec<Datum>>,
+    bytes: u64,
+    held: Option<super::memgov::Charge>,
 }
 
-/// Where a current read ([`locked_rows`]) stands.
+impl Answer {
+    /// Adds `row`, charging what the answer holds.
+    fn push(&mut self, row: Vec<Datum>) -> Result<()> {
+        self.bytes += answer_row_bytes(&row);
+        self.rows.push(row);
+        let have = self.held.as_ref().map_or(0, super::memgov::Charge::bytes);
+        if self.bytes >= have + GATHER_CHARGE_STEP {
+            let ok = match self.held.as_mut() {
+                Some(h) => h.grow(self.bytes - have),
+                None => super::memgov::Charge::with_room(self.bytes)
+                    .map(|h| self.held = Some(h))
+                    .is_some(),
+            };
+            if !ok {
+                let rows = self.rows.len();
+                self.rows = Vec::new();
+                return Err(SprigError::new(
+                    sprig_common::SprigCode::MemoryLimit,
+                    format!(
+                        "the node is short of memory for the {rows} rows this statement found: it \
+                         was rolled back; retry it, or read fewer rows at a time"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a row of an answer holds in memory, roughly: the vector, each
+/// value and the bytes of its strings (for the governor; as a planner
+/// answer's row is counted, SE1111).
+fn answer_row_bytes(row: &[Datum]) -> u64 {
+    let heap: usize = row
+        .iter()
+        .map(|d| match d {
+            Datum::Str(b) | Datum::Bytes(b) | Datum::Json(b) => b.len() + 32,
+            _ => 0,
+        })
+        .sum();
+    (48 + std::mem::size_of_val(row) + heap) as u64
+}
+
+/// Where a current read ([`Current`]) stands.
 enum Cursor {
     Done,
     /// One row key, not read yet.
@@ -1992,10 +2028,22 @@ enum Cursor {
 /// A current read taken a batch at a time: each [`Current::next`] locks and
 /// reads the rows of at most one store batch ([`SCAN_BATCH`] entries) and
 /// returns those whose `WHERE` holds on their locked version, in key order,
-/// with their keys. The rows, and the locks, are the same as
-/// [`locked_rows`]'s; only the caller's memory differs: an `UPDATE` or
-/// `DELETE` writes each batch before it reads the next, so a statement over
-/// a million rows never holds them all (SE1110).
+/// with their keys. An `UPDATE` or `DELETE` writes each batch before it
+/// reads the next, so a statement over a million rows never holds them all
+/// (SE1110); a locking `SELECT` keeps only each batch's answer columns,
+/// charged ([`Answer`], SE1235).
+///
+/// Every row the access path reaches is locked and read as it is now:
+/// - a primary key: one locking read (a missing row's place is locked
+///   against inserts at REPEATABLE READ);
+/// - a primary-key range or the whole table: a locking scan, which at
+///   REPEATABLE READ and SERIALIZABLE also keeps other transactions from
+///   inserting into the stretch it read;
+/// - a secondary index: its entries by a locking scan, then each row.
+///
+/// [`Current::next`]'s `dml`: an `UPDATE` (its primary-key scan may skip a
+/// locked row that doesn't match, at READ COMMITTED where the servers do; a
+/// `DELETE` and a locking `SELECT` wait for the row on both servers).
 struct Current<'p> {
     cursor: Cursor,
     filter: Option<&'p CExpr>,

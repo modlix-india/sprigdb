@@ -78,10 +78,17 @@ impl Cluster {
     }
 
     fn start(&mut self, id: NodeId, store: Arc<MemLogStore>) {
+        let log = Arc::clone(&store) as Arc<dyn LogStore>;
+        self.start_on(id, store, log);
+    }
+
+    /// [`Cluster::start`] with the node reading and writing its log through
+    /// `log` (a wrapper of `store`).
+    fn start_on(&mut self, id: NodeId, store: Arc<MemLogStore>, log: Arc<dyn LogStore>) {
         let node = Node::open(NodeOptions {
             id,
             config: self.cfg.clone(),
-            store: Arc::clone(&store) as Arc<dyn LogStore>,
+            store: log,
             transport: self.net.transport(id),
             clock: Arc::new(SystemClock),
             machines: Arc::clone(&self.machines),
@@ -1834,4 +1841,204 @@ fn a_replica_added_back_gives_no_vote_until_its_log_is_past_its_removal() {
         send(&c, candidate, 3, 0, m);
         (c.node(1).status(7)?.term == term + 5).then_some(())
     });
+}
+
+/// A toy machine whose apply calls each take `slow` milliseconds, as set
+/// now (0: at once).
+struct Throttled {
+    inner: KvMachine,
+    slow: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl StateMachine for Throttled {
+    fn apply(&mut self, entries: &[Entry]) -> Result<(), RaftError> {
+        let ms = self.slow.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        self.inner.apply(entries)
+    }
+    fn query(&self, q: &[u8]) -> Vec<u8> {
+        self.inner.query(q)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, RaftError> {
+        self.inner.snapshot()
+    }
+    fn restore(&mut self, index: u64, data: &[u8]) -> Result<(), RaftError> {
+        self.inner.restore(index, data)
+    }
+}
+
+/// A [`MemLogStore`] that reads entries back by range (as raft-engine
+/// does), each read taking `delay` (raft-engine reads on a thread of its
+/// own and decompresses the blocks it touches), and records how many
+/// entries each read of a group's log returned.
+struct ReadBack {
+    inner: Arc<MemLogStore>,
+    delay: Duration,
+    reads: std::sync::Mutex<Vec<usize>>,
+}
+
+impl LogStore for ReadBack {
+    fn write(&self, batch: &crate::logstore::WriteBatch, sync: bool) -> Result<(), RaftError> {
+        self.inner.write(batch, sync)
+    }
+    fn sync_pipeline(&self) -> usize {
+        self.inner.sync_pipeline()
+    }
+    fn write_unsynced(
+        &self,
+        batches: &[&crate::logstore::WriteBatch],
+        sync: bool,
+    ) -> Result<(), (usize, RaftError)> {
+        self.inner.write_unsynced(batches, sync)
+    }
+    fn sync_written(&self) -> Result<(), RaftError> {
+        self.inner.sync_written()
+    }
+    fn recover(&self) -> Result<Vec<crate::logstore::RecoveredGroup>, RaftError> {
+        self.inner.recover()
+    }
+    fn sync_delay(&self) -> Duration {
+        self.inner.sync_delay()
+    }
+    fn reads_ranges(&self) -> bool {
+        true
+    }
+    fn entries(&self, group: GroupId, from: u64, to: u64) -> Result<Vec<Entry>, RaftError> {
+        std::thread::sleep(self.delay);
+        let got = self.inner.entries(group, from, to)?;
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(got.len());
+        Ok(got)
+    }
+}
+
+/// SE1114: a replica restarted with its whole log persisted and committed
+/// but not applied (its machine starts empty) replays it on a slow apply
+/// thread, reading the log back from its store (20 ms a read). Holding
+/// back the persisted mark (SE1092) stops nothing here: nothing is left to
+/// persist. Once the apply thread has more than `apply_queue_bytes`
+/// queued, each ready carries one committed entry, so each read of the log
+/// returns one entry instead of a 4 MiB ready's (`max_apply_bytes`), and
+/// the apply queue holds far less of the log. Every entry still applies,
+/// in order, and the replica ends as the others.
+///
+/// The bound holds only while a ready costs more than applying an entry:
+/// with free reads the driver takes readies back to back, one entry each,
+/// and the whole log reaches the queue anyway (SE1236).
+#[test]
+#[allow(clippy::too_many_lines)] // one scene: load, restart, replay, check
+fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
+    const ENTRIES: u8 = 40;
+    let slow = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cfg = RaftConfig {
+        apply_queue_bytes: 2 << 20,
+        max_apply_bytes: 4 << 20,
+        memory_tail_bytes: 1 << 20,
+        ..RaftConfig::default()
+    };
+    let machines = Arc::clone(&slow);
+    let mut c = Cluster {
+        net: MemNetwork::new(),
+        cfg: cfg.clone(),
+        members: BTreeMap::new(),
+        machines: Arc::new(move |_| {
+            Box::new(Throttled {
+                inner: KvMachine::new(),
+                slow: Arc::clone(&machines),
+            }) as Box<dyn StateMachine>
+        }),
+    };
+    for id in [1, 2, 3] {
+        c.start(id, MemLogStore::new());
+    }
+    c.create(4, &[1, 2, 3]);
+    let lead = c.leader(4);
+    let leader = c.node(lead).clone();
+    // 40 entries of 1 MiB, applied at once everywhere.
+    let slots: Vec<_> = (0..ENTRIES)
+        .map(|i| {
+            leader
+                .propose(4, vec![i; 1 << 20], Durability::Strict)
+                .unwrap()
+        })
+        .collect();
+    for slot in slots {
+        assert!(matches!(
+            slot.wait_timeout(Duration::from_secs(30)),
+            Some(Ok(_))
+        ));
+    }
+    c.put(4, 1, 1);
+    c.converged(4);
+    let committed = c.node(lead).status(4).expect("leader").committed;
+    let follower = [1, 2, 3].into_iter().find(|id| *id != lead).unwrap();
+    until("the follower to hold the whole commit", || {
+        let st = c.node(follower).status(4)?;
+        (st.committed >= committed && st.applied >= committed).then_some(())
+    });
+    // Restarted, the follower's log is persisted to its end and every entry
+    // in it is committed: it applies them again, 15 ms a call (one 1 MiB
+    // entry a call), reading all but its last 1 MiB back from its store.
+    let store = c.stop(follower);
+    slow.store(15, std::sync::atomic::Ordering::Relaxed);
+    let log = Arc::new(ReadBack {
+        inner: Arc::clone(&store),
+        delay: Duration::from_millis(20),
+        reads: std::sync::Mutex::new(Vec::new()),
+    });
+    c.start_on(follower, store, Arc::clone(&log) as Arc<dyn LogStore>);
+    let replica = c.node(follower).clone();
+    let mut peak = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        peak = peak.max(
+            replica
+                .inner
+                .queued
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        if replica.status(4).is_some_and(|st| st.applied >= committed) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restarted replica didn't apply its log: {:?}",
+            replica.status(4)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let reads = log
+        .reads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let ones = reads.iter().filter(|n| **n == 1).count();
+    println!(
+        "restarted replica: apply queue peak {peak} bytes; {} reads of the log, {ones} of one entry: {reads:?}",
+        reads.len()
+    );
+    assert!(peak > 0, "the replica applied its log again");
+    assert!(
+        reads.iter().sum::<usize>() >= 30,
+        "the replica read most of its log back: {reads:?}"
+    );
+    // Without SE1114 every read but the last takes 4 MiB (4 entries).
+    assert!(
+        ones * 2 > reads.len(),
+        "most readies carried one entry: {reads:?}"
+    );
+    // Measured: 12-18 MiB with SE1114, 32 MiB without (of a 40 MiB log).
+    assert!(
+        peak <= 24 << 20,
+        "the apply queue held {peak} bytes: most of the log"
+    );
+    assert!(replica.stats().persist_holds > 0, "the replica held back");
+    slow.store(0, std::sync::atomic::Ordering::Relaxed);
+    c.put(4, 2, 2);
+    assert_eq!(c.get(4, 2), Some(2));
+    c.converged(4);
 }

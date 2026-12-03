@@ -22,6 +22,19 @@
 #                 SERIALIZABLE and REPEATABLE READ (snapshot isolation), then its MySQL
 #                 port at SERIALIZABLE. Needs Docker (builds sprigdb-elle:dev if missing)
 #                 and the stack's binaries (a release build in SPRIG_LIVE_BIN is faster).
+#   kafka         the gateway's Kafka listener with sprig-proto-kafka's own client
+#                 (sprig-proto-kafka: live, all 8 tests) on a stack of
+#                 SPRIG_LIVE_GATEWAYS gateways (default 1; 3 needs
+#                 SPRIGDB_ENGINE_INSECURE_CLUSTER=true without Raft TLS): turns on TLS
+#                 (optional) on the Kafka port and makes what the tests read, in tenant
+#                 live: database kr, a dual-password user (kdual), a user without SCRAM
+#                 verifiers (klegacy, through the accounts export and import), a group
+#                 with offsets committed from SQL (checked against what Kafka prints),
+#                 and a FOR EACH TENANT stream with records in member livefk (its fan-in
+#                 topic) plus a stream of livefk's own that must stay hidden. The
+#                 SPRIG_KAFKA_* names (DB, GROUP, ADDR: the bootstrap broker, default
+#                 gateway 1) may be set to override. Needs Docker, curl, jq, openssl and
+#                 the stack's binaries.
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release), and
@@ -53,6 +66,7 @@ die() {
     echo "live: $*" >&2
     exit 1
 }
+need_cmd() { command -v "$1" >/dev/null || die "needs $1 on the path"; }
 
 ref_redis() { # a reference Redis on 127.0.0.1:$REF
     docker rm -f "$REDIS_REF" >/dev/null 2>&1 || true
@@ -88,9 +102,93 @@ elle_image() { # elle-cli's image, built once
     docker image inspect sprigdb-elle:dev >/dev/null 2>&1 ||
         docker build -q -t sprigdb-elle:dev "$ROOT/deploy/compose/elle" >/dev/null
 }
-stack_up() { # the stack with one gateway and tenant "live"
-    "$STACK" up 1
+stack_up() { # the stack with one gateway (or $1) and tenant "live"
+    "$STACK" up "${1:-1}"
     "$STACK" tenant live sprig-live-app
+}
+
+# ---- kafka: what sprig-proto-kafka's tests/live.rs reads ----
+http_sql() { # http_sql <login> <password> <statement>: through gateway 1's HTTP listener,
+    # retried while the answer is retryable (a new unit or instance starting: 39110, 39899)
+    local body code out
+    body=$(jq -cn --arg s "$3" '{sql: $s}')
+    out=$(mktemp)
+    for _ in $(seq 1 120); do
+        code=$(curl -sS -o "$out" -w '%{http_code}' -u "$1:$2" -H 'content-type: application/json' \
+            -d "$body" "http://127.0.0.1:$("$STACK" port 1 http)/v1/databases/-/sql:execute") || code=000
+        if [[ $code == 200 ]]; then
+            rm -f "$out"
+            return 0
+        fi
+        [[ $code == 000 ]] || jq -e '.retryable == true' "$out" >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    say "SQL as $1 failed (HTTP $code): $3"
+    cat "$out" >&2
+    echo >&2
+    rm -f "$out"
+    return 1
+}
+kafka_fixtures() { # the users, grants, streams and records of tests/live.rs, in tenant live
+    local t=live pw=sprig-live-app member=livefk admin i acc
+    # Stream names of this run, so a stack that ran the suite before serves again.
+    local offs=koffs_$$ fan=kfan_$$ own=kown_$$
+    local db=${SPRIG_KAFKA_DB:-kr} group=${SPRIG_KAFKA_GROUP:-live_offsets}
+    admin=$("$STACK" env | sed -n 's/^SPRIG_LIVE_ADMIN=//p')
+    # TLS on the Kafka port (the tests log in with PLAIN over TLS, SCRAM in plaintext).
+    "$STACK" ctl settings set listener.kafka.tls optional --scope dc:dc-a --reason "tools/live kafka" --yes >/dev/null
+    for i in $(seq 1 "$("$STACK" status | grep -c '^gw[0-9] up')"); do
+        for _ in $(seq 1 60); do
+            openssl s_client -connect "127.0.0.1:$("$STACK" port "$i" kafka)" -servername localhost \
+                </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE' && continue 2
+            sleep 0.5
+        done
+        die "gateway $i's Kafka port didn't take TLS"
+    done
+    http_sql "$t.app" "$pw" "CREATE DATABASE IF NOT EXISTS $db"
+    # Dual passwords: kdual's old one retained (RETAIN CURRENT PASSWORD).
+    "$STACK" ctl tenant user add "$t" kdual --password kdual-old-1 --if-not-exists --yes >/dev/null
+    http_sql "$t.app" "$pw" "ALTER USER kdual IDENTIFIED BY 'kdual-old-1'"
+    http_sql "$t.app" "$pw" "ALTER USER kdual IDENTIFIED BY 'kdual-new-1' RETAIN CURRENT PASSWORD"
+    # No SCRAM verifiers: an account export carries none, so klegacy is exported,
+    # dropped and imported again; its first PLAIN login adds them (the test checks that).
+    "$STACK" ctl tenant user add "$t" klegacy --password klegacy-pw-1 --if-not-exists --yes >/dev/null
+    acc=$(mktemp)
+    curl -fsS "$admin/admin/v1/tenants/$t/accounts" |
+        jq '{users: [.users[] | select(.name == "klegacy")], roles: []}' >"$acc"
+    jq -e '.users | length == 1' "$acc" >/dev/null || die "klegacy isn't in the accounts export"
+    http_sql "$t.app" "$pw" "DROP USER klegacy"
+    curl -fsS -X POST -H 'content-type: application/json' --data-binary "@$acc" \
+        "$admin/admin/v1/tenants/$t/accounts" >/dev/null || die "the accounts import of klegacy failed"
+    rm -f "$acc"
+    # A group with offsets committed from SQL; Kafka must print the same.
+    http_sql "$t.app" "$pw" "CREATE STREAM $db.$offs PARTITIONS 2"
+    http_sql "$t.app" "$pw" "INSERT INTO $db.$offs (key, value) VALUES ('a', '1'), ('b', '2'), ('c', '3'), ('d', '4')"
+    for i in 0 1; do http_sql "$t.app" "$pw" "CALL sprig.commit_offset('$group', '$db.$offs', $i, $((i + 1)))"; done
+    KAFKA_OFFSETS="offset $db.$offs 0 1|offset $db.$offs 1 2"
+    # Fan-in: a FOR EACH TENANT stream with 5 records in member livefk's instance,
+    # and a stream of livefk's own, which tenant live must not see.
+    "$STACK" ctl tenant create "$member" --under "$t" --yes >/dev/null 2>&1 || true
+    http_sql "$t.app" "$pw" "CREATE STREAM $db.$fan FOR EACH TENANT PARTITIONS 2"
+    http_sql "$t.app" "$pw" "GRANT SPRIG_FAN_IN ON *.* TO app"
+    for i in 1 2 3 4 5; do
+        http_sql "$t.app" "$pw" "INSERT INTO $db.$fan FOR TENANT $member (key, value) VALUES ('k$i', 'v$i')"
+    done
+    for _ in $(seq 1 20); do
+        "$STACK" ctl tenant user add "$member" app --password "$pw" --if-not-exists --yes >/dev/null 2>&1 && break
+        sleep 2
+    done
+    http_sql "$member.app" "$pw" "CREATE DATABASE IF NOT EXISTS krown"
+    http_sql "$member.app" "$pw" "CREATE STREAM krown.$own PARTITIONS 1"
+    http_sql "$member.app" "$pw" "INSERT INTO krown.$own (key, value) VALUES ('k', 'own')"
+    export SPRIG_KAFKA_ADDR=${SPRIG_KAFKA_ADDR:-127.0.0.1:$("$STACK" port 1 kafka)}
+    export SPRIG_KAFKA_CA=$ROOT/deploy/compose/gateway-certs/ca.pem
+    export SPRIG_KAFKA_USER=$t.app SPRIG_KAFKA_PASSWORD=$pw SPRIG_KAFKA_DB=$db SPRIG_KAFKA_SCRAM=1
+    export SPRIG_KAFKA_DUAL_USER=$t.kdual SPRIG_KAFKA_DUAL_PASSWORDS=kdual-new-1,kdual-old-1
+    export SPRIG_KAFKA_LEGACY_USER=$t.klegacy SPRIG_KAFKA_LEGACY_PASSWORD=klegacy-pw-1
+    export SPRIG_KAFKA_GROUP=$group
+    export SPRIG_KAFKA_FANIN_TOPIC=__t.$member.$db.$fan SPRIG_KAFKA_FANIN_COUNT=5
+    export SPRIG_KAFKA_FANIN_HIDDEN=__t.$member.krown.$own
 }
 cleanup() {
     [[ $KEEP == 1 ]] && return
@@ -149,6 +247,22 @@ suite() {
                 SPRIG_TEST_ELLE_URL="mysql://elle.app:elle-pw-1@127.0.0.1:$("$STACK" port 1 "$port")" \
                 tests sprig-testkit elle_engine -- --nocapture
         done
+        ;;
+    kafka)
+        need_cmd openssl
+        STACK_STARTED=1
+        stack_up "${SPRIG_LIVE_GATEWAYS:-1}"
+        kafka_fixtures
+        local log line want
+        log=$(mktemp)
+        tests sprig-proto-kafka live -- --nocapture | tee "$log"
+        # live_print_group_offsets printed the group's offsets: the SQL commits. (Its
+        # first line follows "test live_print_group_offsets ... " on the same line.)
+        IFS='|' read -r -a want <<<"$KAFKA_OFFSETS"
+        for line in "${want[@]}"; do
+            grep -qE "(^|\.\.\. )$line\$" "$log" || die "OffsetFetch didn't print \"$line\" (the SQL commit)"
+        done
+        rm -f "$log"
         ;;
     *) die "unknown suite $1 (run.sh list)" ;;
     esac

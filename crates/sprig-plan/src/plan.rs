@@ -2910,12 +2910,29 @@ impl<'a> Cx<'a> {
                     out: &mut Vec<Expr>,
                     checked: &mut Vec<Expr>,
                     exempt: bool,
+                    applies: &[crate::resolve::Apply],
                 ) {
                     if groups.iter().any(|g| g == e) {
                         return;
                     }
                     if let Expr::Column(c) = e {
                         if (WIN_BASE..SUBQ_BASE).contains(&c.slot) {
+                            return;
+                        }
+                        // A subquery computed per row: its value is loose,
+                        // and what it reads of the row is what
+                        // `ONLY_FULL_GROUP_BY` checks (MySQL: a subquery
+                        // reading only grouped columns is fine, SE1344).
+                        if (SUBQ_BASE..AGG_BASE).contains(&c.slot) {
+                            if !out.iter().any(|o| o == e) {
+                                out.push(e.clone());
+                            }
+                            if !exempt && let Some(a) = applies.get(c.slot - SUBQ_BASE) {
+                                let mut read = Vec::new();
+                                for (k, _) in &a.keys {
+                                    walk(k, groups, &mut read, checked, false, applies);
+                                }
+                            }
                             return;
                         }
                         if c.slot < AGG_BASE && !out.iter().any(|o| o == e) {
@@ -2928,17 +2945,18 @@ impl<'a> Cx<'a> {
                     }
                     let exempt = exempt
                         || matches!(e, Expr::Func(n, _) if n.eq_ignore_ascii_case("ANY_VALUE"));
-                    exprs::for_children(e, &mut |x| walk(x, groups, out, checked, exempt));
+                    exprs::for_children(e, &mut |x| walk(x, groups, out, checked, exempt, applies));
                 }
+                let applies = &block.applies;
                 let [select, in_having, in_order] = &mut checked;
                 for e in items.iter().chain(wins.iter().flat_map(|w| w.exprs())) {
-                    walk(e, &groups, &mut loose, select, false);
+                    walk(e, &groups, &mut loose, select, false, applies);
                 }
                 if let Some(e) = &having {
-                    walk(e, &groups, &mut loose, in_having, false);
+                    walk(e, &groups, &mut loose, in_having, false, applies);
                 }
                 for (e, _) in &order {
-                    walk(e, &groups, &mut loose, in_order, false);
+                    walk(e, &groups, &mut loose, in_order, false, applies);
                 }
             }
             if checked.iter().any(|c| !c.is_empty()) && self.options.only_full_group_by {

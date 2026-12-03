@@ -710,7 +710,8 @@ pub(crate) fn element(p: &mut P<'_>, raw: &mut Raw, cs: &str) -> Result<(), Fail
         raw.keys.push(key_body(p, KeyKind::Vector, true)?);
         return Ok(());
     }
-    if p.is("PERIOD") {
+    // `PERIOD FOR p (a, b)`; `period INT` is a column (SE1340).
+    if p.is("PERIOD") && p.is_at(1, "FOR") {
         return Err(refuse("PERIOD FOR"));
     }
     let c = column(p, cs)?;

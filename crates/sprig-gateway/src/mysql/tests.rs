@@ -219,7 +219,9 @@ async fn both_personas_over_tls() {
             .query_first("SELECT @@hostname, @@max_allowed_packet")
             .await
             .unwrap();
-        assert_eq!(hp, Some(("gw-test".to_owned(), 64 << 20)));
+        // Each server's default (SE1351).
+        let packet: u64 = (if persona == Persona::MySql84 { 64 } else { 16 }) << 20;
+        assert_eq!(hp, Some(("gw-test".to_owned(), packet)));
         // Prepared statements through the executor's boundary.
         let echoed: Option<String> = c.exec_first("SELECT ?", (42,)).await.unwrap();
         assert_eq!(echoed.as_deref(), Some("42"));

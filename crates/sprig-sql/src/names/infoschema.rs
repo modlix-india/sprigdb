@@ -1187,6 +1187,9 @@ fn hidden_column_cond(col: &str, vis: Visibility) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" OR "))
 }
 
+/// The schema whose tables `TABLES` lists besides the tenant's (SE1350).
+const PS: &str = "performance_schema";
+
 #[allow(clippy::too_many_lines)]
 fn mapped_view(spec: &Spec, push: &Pushdown, ctx: &InfoSchemaCtx<'_>) -> Result<String, NameError> {
     let cols = ctx.registry.require(spec.table)?;
@@ -1330,6 +1333,39 @@ fn mapped_view(spec: &Spec, push: &Pushdown, ctx: &InfoSchemaCtx<'_>) -> Result<
             && let Some(rows) = ctx.map.remote_branch(&s, &sql[start..])
         {
             sql.push_str(&rows);
+        }
+    }
+    // `performance_schema`'s tables, which both servers list in `TABLES`
+    // (SE1350): a branch the engine answers with the port's server's list.
+    if spec.table == "TABLES"
+        && push
+            .schemas
+            .as_ref()
+            .is_none_or(|k| k.iter().any(|v| v.eq_ignore_ascii_case(PS)))
+    {
+        sql.push_str(" UNION ALL SELECT ");
+        for (k, (c, computed)) in shape.iter().enumerate() {
+            if k > 0 {
+                sql.push_str(", ");
+            }
+            let qc = quote(c);
+            let e = match computed {
+                Some(e) => e.clone(),
+                None => column_sql(spec, c, PS, &[], ctx),
+            };
+            if e == qc {
+                sql.push_str(&qc);
+            } else {
+                let _ = write!(sql, "{e} AS {qc}");
+            }
+        }
+        let _ = write!(
+            sql,
+            " FROM information_schema.TABLES WHERE `TABLE_SCHEMA` = {}",
+            lit(PS, ctx)
+        );
+        for (_, cond) in &push.names {
+            let _ = write!(sql, " AND {cond}");
         }
     }
     Ok(sql)

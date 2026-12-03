@@ -24,7 +24,9 @@ tools/live/stack.sh down                    # stop; `purge` also deletes target/
 ```
 
 `up 3` starts three gateways whose units replicate over Raft, for the
-checkers in `tools/checkers`. Ports are on 127.0.0.1 from a base of 45000
+checkers in `tools/checkers`. Without Raft TLS (`SPRIGDB_ENGINE_RAFT_TLS_DIR`)
+they start only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` in the
+environment, as on a development machine. Ports are on 127.0.0.1 from a base of 45000
 (`SPRIG_LIVE_PORT`): gateway n's MySQL port is 45000 + 100n + 6, MariaDB +7,
 Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0; `stack.sh port
 <n> <listener>` prints one. The script's header lists every variable. Two
@@ -44,7 +46,21 @@ tools/live/run.sh redis-engine     # Docker only: a reference Redis 7.4.11
 tools/live/run.sh redis            # + the stack: the gateway's Redis port
 tools/live/run.sh mongo            # + the stack and a reference MongoDB 7.0.48 (8.0.34 won't start on Linux 6.19+), started as a one-member replica set (rs0) because change streams need one
 tools/live/run.sh elle             # three gateways, placement on: Elle list-append on both SQL ports (SE1106)
+tools/live/run.sh kafka            # + the stack and its Kafka port: sprig-proto-kafka's 8 live tests (SPRIG_LIVE_GATEWAYS=3: three gateways)
 ```
+
+The `kafka` suite makes what those tests read before it runs them: TLS
+(optional) on the Kafka port, a database, a user with a retained second
+password, a user without SCRAM verifiers (exported, dropped and imported
+again, as an imported account arrives), a consumer group whose offsets are
+committed from SQL and compared with what Kafka prints, and a `FOR EACH
+TENANT` stream with records in a member tenant. Its stream names carry
+the run's process id, so it also runs on a stack it ran on before. The tests'
+client bootstraps from `SPRIG_KAFKA_ADDR` (gateway 1's by default) and
+follows Metadata as Kafka clients do (the controller for topic DDL and
+groups, each partition's leader for produce and fetch, Metadata again on
+NOT_LEADER), so `SPRIG_LIVE_GATEWAYS=3 tools/live/run.sh kafka` runs all 8
+on three gateways too.
 
 `run.sh` starts what the suite needs, sets its `SPRIG_TEST_*` variables,
 runs its ignored tests one at a time, and removes its containers (`--keep`

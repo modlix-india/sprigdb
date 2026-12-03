@@ -1302,6 +1302,7 @@ impl Engine {
             no_index: rows.no_index || rows.full_scan,
             examined: rows.examined,
             conds: counts.conds,
+            held: None,
         })
     }
 }

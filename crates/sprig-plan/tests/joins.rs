@@ -100,11 +100,10 @@ fn right_joins_after_other_joins_and_joins_in_parentheses() {
              a5.key_id=c1.association_key_id join d d1 on (exists(select 1 from association a6 \
              where d1.key_id=c1.key_id and a6.val=a5.val and a6.key_id=d1.association_key_id)) \
              order by 1",
-            // Not yet: a subquery that reads both sides in a left join's ON
-            // (the turned-round RIGHT JOIN's); both servers give `FOUR`.
-            &[
-                "ERROR 1235: This version of SprigDB doesn't yet support 'a subquery that reads its outer query here'",
-            ],
+            // A subquery that reads both sides in a left join's ON (the
+            // turned-round RIGHT JOIN's): the inner side as a lateral
+            // derived table (SE1346).
+            FOUR,
         ),
         (
             "select coalesce(a1.key_id,b1.key_id,c1.key_id,d1.key_id),a1.val,b1.val,c1.val,d1.val \
@@ -136,12 +135,51 @@ fn right_joins_after_other_joins_and_joins_in_parentheses() {
                 "NULL\tNULL\tNULL\tNULL\tNULL\tNULL\t4\tc4\t4",
             ],
         ),
-        // Not yet: USING inside the turned-round side (both servers give
-        // `key_id, c.val, c.association_key_id, a.val, ...` once each).
+        // USING inside the turned-round side: the merged column once
+        // (SE1347).
         (
             "select * from a join b using (key_id) right join c using (key_id) order by key_id",
             &[
-                "ERROR 1235: This version of SprigDB doesn't yet support 'USING or NATURAL inside a join in parentheses'",
+                "1\tc\t1\ta\t1\tb\t1",
+                "2\tc2\t2\tNULL\tNULL\tNULL\tNULL",
+                "4\tc4\t4\tNULL\tNULL\tNULL\tNULL",
+            ],
+        ),
+        (
+            "select a.val, b.val, c.val from a join b using (key_id) right join c using (key_id) \
+             order by c.key_id",
+            &["a\tb\tc", "NULL\tNULL\tc2", "NULL\tNULL\tc4"],
+        ),
+        (
+            "select * from d p left join (a join b using (key_id)) on p.key_id = a.key_id \
+             order by p.key_id",
+            &[
+                "1\td\t1\t1\ta\t1\tb\t1",
+                "2\td2\t2\tNULL\tNULL\tNULL\tNULL\tNULL",
+                "4\td4\t4\tNULL\tNULL\tNULL\tNULL\tNULL",
+                "5\td5\t5\tNULL\tNULL\tNULL\tNULL\tNULL",
+            ],
+        ),
+        // Subqueries in a left join's ON that read its rows (SE1346).
+        (
+            "select p.key_id, q.val from d p left join a q on q.key_id = p.key_id and exists \
+             (select 1 from association s where s.key_id = q.association_key_id and s.val = \
+             (select val from association where key_id = p.key_id)) order by p.key_id",
+            &["1\ta", "2\ta2", "4\tNULL", "5\tNULL"],
+        ),
+        (
+            "select p.key_id, q.val from d p left join a q on q.key_id = (select max(key_id) \
+             from a where key_id <= p.key_id) order by p.key_id",
+            &["1\ta", "2\ta2", "4\ta2", "5\ta2"],
+        ),
+        (
+            "select * from d p left join a q on q.key_id = p.key_id and q.val in (select val \
+             from a z where z.key_id = p.key_id) order by p.key_id",
+            &[
+                "1\td\t1\t1\ta\t1",
+                "2\td2\t2\t2\ta2\t2",
+                "4\td4\t4\tNULL\tNULL\tNULL",
+                "5\td5\t5\tNULL\tNULL\tNULL",
             ],
         ),
         (
@@ -376,5 +414,37 @@ fn a_left_joins_on_equalities_decide_its_columns() {
     for (sql, want) in decided {
         let got = rows(&run_ours(&db, &s, sql, None).outcome);
         assert_eq!(got, *want, "{sql}");
+    }
+}
+
+/// `HAVING` reads a select-list alias before a column of the same name
+/// (SE1341); a per-row subquery in a grouped select list reading grouped
+/// columns, and one in `ORDER BY` (SE1344).
+#[test]
+fn having_aliases_and_subqueries_in_grouped_and_ordered_queries() {
+    let db = world();
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "select key_id, case when val = 'a' then 'x' else 'y' end as val from a \
+             having val in ('x')",
+            &["1\tx"],
+        ),
+        (
+            "select c1.key_id, (select count(*) from association s where \
+             s.key_id = c1.key_id) from c c1 group by c1.key_id order by c1.key_id",
+            &["1\t1", "2\t1", "4\t1"],
+        ),
+        (
+            "select d1.key_id from d d1 order by (select count(*) from a where \
+             a.key_id <= d1.key_id) desc, d1.key_id",
+            &["2", "4", "5", "1"],
+        ),
+    ];
+    for persona in [Persona::MySql, Persona::MariaDb] {
+        let s = session(persona);
+        for (sql, want) in cases {
+            let got = rows(&run_ours(&db, &s, sql, None).outcome);
+            assert_eq!(got, *want, "{persona:?}: {sql}");
+        }
     }
 }

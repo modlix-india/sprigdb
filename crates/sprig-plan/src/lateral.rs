@@ -149,6 +149,23 @@ impl Cx<'_> {
             ));
         };
         let columns: Vec<String> = alias.columns.iter().map(|c| c.name.value.clone()).collect();
+        self.lateral_query_rel(subquery, &columns, &alias.name.value, scope, inner, true)
+    }
+
+    /// A lateral derived table of query `subquery` named `alias` (its
+    /// column list `columns`): see [`Self::lateral_rel`]. `unique`: its
+    /// column names must differ (1060), as a written one's must; a left
+    /// join's inner side made lateral ([`Self::on_lateral_rel`]) keeps its
+    /// members' names, reached through [`Rel::subs`].
+    pub(crate) fn lateral_query_rel(
+        &mut self,
+        subquery: &ast::Query,
+        columns: &[String],
+        alias: &str,
+        scope: &Scope<'_>,
+        inner: bool,
+        unique: bool,
+    ) -> Result<Rel> {
         let Some(catalog) = self.catalog.shared() else {
             return Err(unsupported("a LATERAL derived table here"));
         };
@@ -164,8 +181,8 @@ impl Cx<'_> {
         self.outer_refs = refs_before;
         let planned = planned?;
         let uses = rec.map(|r| r.uses).unwrap_or_default();
-        if uses.is_empty() {
-            return self.derived_rel(subquery, &columns, alias.name.value.clone(), true, inner);
+        if uses.is_empty() && unique {
+            return self.derived_rel(subquery, columns, alias.to_owned(), true, inner);
         }
         let maria = self.session.persona.is_maria();
         crate::recursive::check_column_list(maria, columns.len(), planned.types.len())?;
@@ -176,7 +193,7 @@ impl Cx<'_> {
             }
         }
         for (i, n) in names.iter().enumerate() {
-            if names[..i].iter().any(|m| m.eq_ignore_ascii_case(n)) {
+            if unique && names[..i].iter().any(|m| m.eq_ignore_ascii_case(n)) {
                 return Err(SqlError::new(
                     1060,
                     "42S21",
@@ -195,7 +212,7 @@ impl Cx<'_> {
         let types = planned.types.clone();
         let cols = derived_cols(0, &names, &types);
         let lat = LateralRel {
-            query: Rc::new((**subquery).clone()),
+            query: Rc::new(subquery.clone()),
             names: key_names,
             keys,
             key_types,
@@ -209,7 +226,7 @@ impl Cx<'_> {
             ctes: self.ctes.clone(),
             parent: self.bound_outer.clone(),
         };
-        let shown = alias.name.value.clone();
+        let shown = alias.to_owned();
         Ok(Rel {
             alias: shown.clone(),
             shown,
@@ -226,6 +243,130 @@ impl Cx<'_> {
             derived_id: Some(planned.id),
         })
     }
+}
+
+impl Cx<'_> {
+    /// The inner side `tf` of `... LEFT JOIN tf ON on`, where `on` holds a
+    /// subquery that reads the join's rows (which an `ON` condition can't
+    /// compute per pair of rows): the same rows as
+    /// `LEFT JOIN LATERAL (SELECT tf.* FROM tf WHERE on) tf ON TRUE`, whose
+    /// query is planned again for each row of the items before it, with
+    /// their names bound, so the subquery is an ordinary dependent one of
+    /// its `WHERE`. A join in parentheses keeps its members' names
+    /// ([`Rel::subs`], from `nested`, the item planned as written). Both
+    /// ports: MariaDB has no `LATERAL` keyword, but it gives these rows
+    /// (SE1346).
+    pub(crate) fn on_lateral_rel(
+        &mut self,
+        tf: &ast::TableFactor,
+        on: &ast::Expr,
+        scope: &Scope<'_>,
+        nested: Option<Rel>,
+    ) -> Result<Rel> {
+        let (names, qualified) = match tf {
+            ast::TableFactor::Table { name, alias, .. } => {
+                let parts = crate::resolve::object_name(name)?;
+                let shown = match alias {
+                    Some(a) => a.name.value.clone(),
+                    None => parts.last().cloned().unwrap_or_default(),
+                };
+                let qualified = match parts.as_slice() {
+                    [t] => self.catalog.default_schema().map(|s| (s, t.clone())),
+                    [s, t] => Some((s.clone(), t.clone())),
+                    _ => None,
+                };
+                (vec![shown], qualified)
+            }
+            _ => (
+                nested
+                    .as_ref()
+                    .map(|n| n.subs.iter().map(|m| m.alias.clone()).collect())
+                    .unwrap_or_default(),
+                None,
+            ),
+        };
+        if names.is_empty() {
+            return Err(unsupported("a subquery that reads its outer query here"));
+        }
+        let list: Vec<String> = names
+            .iter()
+            .map(|n| format!("`{}`.*", n.replace('`', "``")))
+            .collect();
+        let shell = format!("SELECT {} FROM dual", list.join(", "));
+        let mut query = crate::block::parse_query(&shell)?;
+        let ast::SetExpr::Select(select) = &mut *query.body else {
+            return Err(unsupported("a subquery that reads its outer query here"));
+        };
+        // A join in parentheses is the shell's whole `FROM` (written out
+        // flat there, so its items are planned as one block's).
+        let relation = match tf {
+            ast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => ast::TableFactor::NestedJoin {
+                table_with_joins: table_with_joins.clone(),
+                alias: None,
+            },
+            other => other.clone(),
+        };
+        select.from = vec![ast::TableWithJoins {
+            relation,
+            joins: Vec::new(),
+        }];
+        select.selection = Some(on.clone());
+        let alias = match &nested {
+            Some(n) => n.alias.clone(),
+            None => names[0].clone(),
+        };
+        let mut rel = self.lateral_query_rel(&query, &[], &alias, scope, true, false)?;
+        match nested {
+            Some(n) => {
+                if n.cols.len() != rel.cols.len() {
+                    return Err(unsupported("a subquery that reads its outer query here"));
+                }
+                for (c, m) in rel.cols.iter_mut().zip(&n.cols) {
+                    c.name.clone_from(&m.name);
+                }
+                rel.subs = n.subs;
+                rel.shown = n.shown;
+            }
+            None => rel.qualified = qualified,
+        }
+        Ok(rel)
+    }
+}
+
+/// Whether a subquery in `e` names one of `names` as a qualifier (it may
+/// read a row of the join `e` is the condition of).
+pub(crate) fn subquery_reads(e: &ast::Expr, names: &[&str]) -> bool {
+    let reads = |q: &ast::Query| {
+        let mut hit = false;
+        let _ = ast::visit_expressions(q, |x: &ast::Expr| {
+            if let ast::Expr::CompoundIdentifier(p) = x
+                && p.len() >= 2
+                && names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&p[p.len() - 2].value))
+            {
+                hit = true;
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        hit
+    };
+    let mut found = false;
+    let _ = ast::visit_expressions(e, |x: &ast::Expr| {
+        let q = match x {
+            ast::Expr::Subquery(q)
+            | ast::Expr::Exists { subquery: q, .. }
+            | ast::Expr::InSubquery { subquery: q, .. } => Some(q),
+            _ => None,
+        };
+        if q.is_some_and(|q| reads(q)) {
+            found = true;
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    found
 }
 
 /// Whether a `FROM` item is a `LATERAL` derived table.

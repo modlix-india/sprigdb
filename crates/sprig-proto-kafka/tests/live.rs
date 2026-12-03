@@ -15,6 +15,13 @@
 //! was set by a build that stores SCRAM verifiers, and
 //! SCRAM-SHA-256 and SCRAM-SHA-512 must both succeed.
 //!
+//! The client follows Metadata as Kafka clients do, so the tests also run
+//! on several gateways: `login()` dials the controller Metadata names (where
+//! topic DDL and groups go), a partition's produce and fetch go to the
+//! broker Metadata names its leader, and `NOT_LEADER_OR_FOLLOWER` or
+//! `LEADER_NOT_AVAILABLE` asks Metadata again and retries there, for up to
+//! `LEADER_WAIT`. `tools/live/run.sh kafka` makes this file's environment.
+//!
 //! `live_scram_upgrade_on_login` checks the verifier upgrade on login: with
 //! `SPRIG_KAFKA_LEGACY_USER` and `SPRIG_KAFKA_LEGACY_PASSWORD` naming an
 //! account whose SCRAM verifiers were deleted, SCRAM fails, a PLAIN login
@@ -51,8 +58,11 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 async fn connect(tls: bool) -> Client<Box<dyn Io>> {
-    let addr = env("SPRIG_KAFKA_ADDR").unwrap();
-    let tcp = TcpStream::connect(&addr).await.unwrap();
+    connect_at(&env("SPRIG_KAFKA_ADDR").unwrap(), tls).await
+}
+
+async fn connect_at(addr: &str, tls: bool) -> Client<Box<dyn Io>> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
     if !tls {
         return Client::new(Box::new(tcp), "r9kafka-live");
     }
@@ -72,8 +82,8 @@ async fn connect(tls: bool) -> Client<Box<dyn Io>> {
     Client::new(Box::new(s), "r9kafka-live")
 }
 
-async fn login() -> Client<Box<dyn Io>> {
-    let mut c = connect(true).await;
+async fn login_at(addr: &str) -> Client<Box<dyn Io>> {
+    let mut c = connect_at(addr, true).await;
     c.sasl_plain(
         &env("SPRIG_KAFKA_USER").unwrap(),
         &env("SPRIG_KAFKA_PASSWORD").unwrap(),
@@ -81,6 +91,68 @@ async fn login() -> Client<Box<dyn Io>> {
     .await
     .unwrap();
     c
+}
+
+/// How long a request follows a moving leader (Metadata again, a retry).
+const LEADER_WAIT: Duration = Duration::from_secs(30);
+
+/// The address of broker `id` in `m`.
+fn broker_addr(m: &MetadataResponse, id: i32) -> Option<String> {
+    m.brokers
+        .iter()
+        .find(|b| b.node_id == id)
+        .map(|b| format!("{}:{}", b.host, b.port))
+}
+
+/// A login to the controller Metadata names (topic DDL, configs and groups
+/// go there, as an admin client sends them): `SPRIG_KAFKA_ADDR` itself on
+/// one gateway.
+async fn login() -> Client<Box<dyn Io>> {
+    let boot = env("SPRIG_KAFKA_ADDR").unwrap();
+    let mut c = login_at(&boot).await;
+    let m: MetadataResponse = c
+        .call(
+            12,
+            &MetadataRequest {
+                topics: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    match broker_addr(&m, m.controller_id) {
+        Some(addr) if addr != boot => login_at(&addr).await,
+        _ => c,
+    }
+}
+
+/// A login to the broker Metadata names the leader of `topic`'s
+/// `partition`, asking again while it names none.
+async fn login_leader(topic: &str, partition: i32) -> Client<Box<dyn Io>> {
+    let t0 = Instant::now();
+    loop {
+        let mut c = login_at(&env("SPRIG_KAFKA_ADDR").unwrap()).await;
+        let m: MetadataResponse = c.call(12, &metadata_for(topic)).await.unwrap();
+        let leader = m.topics.first().and_then(|t| {
+            t.partitions
+                .iter()
+                .find(|p| p.partition_index == partition)
+                .and_then(|p| broker_addr(&m, p.leader_id))
+        });
+        if let Some(addr) = leader {
+            return login_at(&addr).await;
+        }
+        assert!(
+            t0.elapsed() < LEADER_WAIT,
+            "Metadata names no leader of {topic}/{partition}: {m:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether `code` sends a client back to Metadata for the partition's leader.
+fn leader_moved(code: i16) -> bool {
+    code == err::NOT_LEADER_OR_FOLLOWER || code == err::LEADER_NOT_AVAILABLE
 }
 
 fn join_req(group: &str, member: &str, topic: &str) -> JoinGroupRequest {
@@ -732,6 +804,8 @@ fn produce_req(topic: &str, partition: i32, records: Vec<u8>, acks: i16) -> Prod
     }
 }
 
+/// One produce; a partition whose leader moved is produced again at the
+/// leader Metadata names (`c` then logs in there; nothing was appended).
 async fn produce_one(
     c: &mut Client<Box<dyn Io>>,
     v: i16,
@@ -739,11 +813,39 @@ async fn produce_one(
     partition: i32,
     records: Vec<u8>,
 ) -> produce_response::PartitionProduceResponse {
-    let r: ProduceResponse = c
-        .call(v, &produce_req(topic, partition, records, -1))
-        .await
-        .unwrap();
-    r.responses[0].partition_responses[0].clone()
+    let t0 = Instant::now();
+    loop {
+        let r: ProduceResponse = c
+            .call(v, &produce_req(topic, partition, records.clone(), -1))
+            .await
+            .unwrap();
+        let p = r.responses[0].partition_responses[0].clone();
+        if !leader_moved(p.error_code) || t0.elapsed() > LEADER_WAIT {
+            return p;
+        }
+        println!(
+            "produce {topic}/{partition}: {} {:?}, to the leader Metadata names",
+            p.error_code, p.error_message
+        );
+        *c = login_leader(topic, partition).await;
+    }
+}
+
+/// One fetch of a single partition, at its leader as `produce_one`.
+async fn fetch_one(c: &mut Client<Box<dyn Io>>, v: i16, q: &FetchRequest) -> FetchResponse {
+    let t0 = Instant::now();
+    loop {
+        let r: FetchResponse = c.call(v, q).await.unwrap();
+        let p = &r.responses[0].partitions[0];
+        if !leader_moved(p.error_code) || t0.elapsed() > LEADER_WAIT {
+            return r;
+        }
+        println!(
+            "fetch {}/{}: {}, to the leader Metadata names",
+            q.topics[0].topic, p.partition_index, p.error_code
+        );
+        *c = login_leader(&q.topics[0].topic, p.partition_index).await;
+    }
 }
 
 fn fetch_req(topic: &str, partition: i32, offset: i64, max_wait_ms: i32) -> FetchRequest {
@@ -907,8 +1009,11 @@ async fn live_data_plane() {
         assert_eq!((a.min_version, a.max_version), (lo, hi), "api {k}");
     }
     create_topic(&mut c, &topic, 2).await;
-    let start0 = warm_up(&mut c, &topic, 0).await;
-    let start1 = warm_up(&mut c, &topic, 1).await;
+    // Each partition at its leader (`c` stays at the controller).
+    let mut c0 = login_leader(&topic, 0).await;
+    let mut c1 = login_leader(&topic, 1).await;
+    let start0 = warm_up(&mut c0, &topic, 0).await;
+    let start1 = warm_up(&mut c1, &topic, 1).await;
 
     // Every codec, at the oldest and newest produce versions.
     let mut want = Vec::new();
@@ -923,7 +1028,7 @@ async fn live_data_plane() {
         ] {
             let t0 = Instant::now();
             let r = produce_one(
-                &mut c,
+                &mut c0,
                 v,
                 &topic,
                 0,
@@ -953,7 +1058,7 @@ async fn live_data_plane() {
             let m: MetadataResponse = c.call(12, &metadata_for(&topic)).await.unwrap();
             q.topics[0].topic_id = m.topics[0].topic_id;
         }
-        let r: FetchResponse = c.call(v, &q).await.unwrap();
+        let r = fetch_one(&mut c0, v, &q).await;
         let p = &r.responses[0].partitions[0];
         assert_eq!(p.error_code, 0, "fetch v{v}");
         assert_eq!(p.high_watermark, next);
@@ -978,16 +1083,16 @@ async fn live_data_plane() {
     let pid = ip.producer_id;
     let b0 = data_batch(1000, 3, 10, Compression::Lz4, Some((pid, 0, 0)));
     let b1 = data_batch(1003, 2, 10, Compression::Snappy, Some((pid, 0, 3)));
-    let r0 = produce_one(&mut c, 9, &topic, 1, b0.clone()).await;
-    let r1 = produce_one(&mut c, 9, &topic, 1, b1.clone()).await;
+    let r0 = produce_one(&mut c1, 9, &topic, 1, b0.clone()).await;
+    let r1 = produce_one(&mut c1, 9, &topic, 1, b1.clone()).await;
     assert_eq!((r0.error_code, r0.base_offset), (0, start1));
     assert_eq!((r1.error_code, r1.base_offset), (0, start1 + 3));
-    let d0 = produce_one(&mut c, 9, &topic, 1, b0).await;
-    let d1 = produce_one(&mut c, 9, &topic, 1, b1).await;
+    let d0 = produce_one(&mut c1, 9, &topic, 1, b0).await;
+    let d1 = produce_one(&mut c1, 9, &topic, 1, b1).await;
     assert_eq!((d0.error_code, d0.base_offset), (0, start1));
     assert_eq!((d1.error_code, d1.base_offset), (0, start1 + 3));
     let gap = produce_one(
-        &mut c,
+        &mut c1,
         9,
         &topic,
         1,
@@ -995,7 +1100,7 @@ async fn live_data_plane() {
     )
     .await;
     assert_eq!(gap.error_code, err::OUT_OF_ORDER_SEQUENCE_NUMBER);
-    let f: FetchResponse = c.call(12, &fetch_req(&topic, 1, 0, 0)).await.unwrap();
+    let f = fetch_one(&mut c1, 12, &fetch_req(&topic, 1, 0, 0)).await;
     assert_eq!(f.responses[0].partitions[0].high_watermark, start1 + 5);
     println!(
         "idempotent producer {pid}: two retried batches kept their offsets {start1} and {}; 5 records, not 10",
@@ -1003,10 +1108,10 @@ async fn live_data_plane() {
     );
 
     // Long poll: a fetch at the high watermark waits for the next record.
-    let mut p = login().await;
+    let mut p = login_leader(&topic, 1).await;
     // (The wait is capped by kafka.fetch_max_wait_ms, 500 ms by default:
     // on a slow host the produce may land after it, so fetch again.)
-    let id = c
+    let id = c1
         .send(12, &fetch_req(&topic, 1, start1 + 5, 5000))
         .await
         .unwrap();
@@ -1021,12 +1126,9 @@ async fn live_data_plane() {
     )
     .await;
     let produced = t0.elapsed();
-    let mut r: FetchResponse = c.recv(12, id).await.unwrap();
+    let mut r: FetchResponse = c1.recv(12, id).await.unwrap();
     if values_of(&r.responses[0].partitions[0]).is_empty() {
-        r = c
-            .call(12, &fetch_req(&topic, 1, start1 + 5, 5000))
-            .await
-            .unwrap();
+        r = fetch_one(&mut c1, 12, &fetch_req(&topic, 1, start1 + 5, 5000)).await;
     }
     let woke = t0.elapsed();
     assert_eq!(values_of(&r.responses[0].partitions[0]).len(), 1);
@@ -1049,16 +1151,16 @@ async fn live_data_plane() {
         }],
         ..Default::default()
     };
-    let r: ListOffsetsResponse = c.call(7, &lo(-2)).await.unwrap();
+    let r: ListOffsetsResponse = c0.call(7, &lo(-2)).await.unwrap();
     assert_eq!(r.topics[0].partitions[0].offset, 0);
-    let r: ListOffsetsResponse = c.call(7, &lo(-1)).await.unwrap();
+    let r: ListOffsetsResponse = c0.call(7, &lo(-1)).await.unwrap();
     assert_eq!(r.topics[0].partitions[0].offset, next);
     let epoch = r.topics[0].partitions[0].leader_epoch;
-    let r: ListOffsetsResponse = c.call(5, &lo(0)).await.unwrap();
+    let r: ListOffsetsResponse = c0.call(5, &lo(0)).await.unwrap();
     assert_eq!(r.topics[0].partitions[0].offset, 0);
-    let r: ListOffsetsResponse = c.call(5, &lo(4_102_444_800_000)).await.unwrap();
+    let r: ListOffsetsResponse = c0.call(5, &lo(4_102_444_800_000)).await.unwrap();
     assert_eq!(r.topics[0].partitions[0].offset, -1);
-    let r: OffsetForLeaderEpochResponse = c
+    let r: OffsetForLeaderEpochResponse = c0
         .call(
             4,
             &OffsetForLeaderEpochRequest {
@@ -1096,7 +1198,7 @@ async fn live_data_plane() {
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
     let big = produce_one(
-        &mut c,
+        &mut c0,
         9,
         &topic,
         0,
@@ -1112,7 +1214,7 @@ async fn live_data_plane() {
     println!("max.message.bytes=100: {:?}", big.error_message);
 
     // acks=0 is refused by closing the connection (39950).
-    let mut z = login().await;
+    let mut z = login_leader(&topic, 0).await;
     let r: Result<ProduceResponse, ClientError> = z
         .call(
             9,
@@ -1162,7 +1264,8 @@ async fn live_headers_count_toward_max_message_bytes() {
     let topic = format!("{db}.sf7_headers_{}", std::process::id());
     let mut c = login().await;
     create_topic(&mut c, &topic, 1).await;
-    warm_up(&mut c, &topic, 0).await;
+    let mut c0 = login_leader(&topic, 0).await;
+    warm_up(&mut c0, &topic, 0).await;
     assert_eq!(
         alter_config(&mut c, &topic, "max.message.bytes", "100").await,
         0
@@ -1174,7 +1277,7 @@ async fn live_headers_count_toward_max_message_bytes() {
     };
     // 1 + 60 + {"h":"..."} (8 + n): 100 at n = 31.
     for (n, want) in [(0, 0), (31, 0), (32, err::MESSAGE_TOO_LARGE)] {
-        let r = produce_one(&mut c, 9, &topic, 0, headed_batch(vec![h(n)])).await;
+        let r = produce_one(&mut c0, 9, &topic, 0, headed_batch(vec![h(n)])).await;
         println!(
             "headers of {} bytes: {} {:?}",
             8 + n,
@@ -1199,14 +1302,14 @@ async fn live_throughput() {
     let mut admin = login().await;
     create_topic(&mut admin, &topic, parts).await;
     for part in 0..parts {
-        warm_up(&mut admin, &topic, part).await;
+        warm_up(&mut login_leader(&topic, part).await, &topic, part).await;
     }
     let t0 = Instant::now();
     let mut tasks = Vec::new();
     for part in 0..parts {
         let topic = topic.clone();
         tasks.push(tokio::spawn(async move {
-            let mut c = login().await;
+            let mut c = login_leader(&topic, part).await;
             let ip: InitProducerIdResponse = c
                 .call(
                     4,
@@ -1286,12 +1389,12 @@ async fn live_throughput() {
         medians
     );
     // Fetch everything back from one partition.
-    let mut c = login().await;
+    let mut c = login_leader(&topic, 0).await;
     let t0 = Instant::now();
     let mut off = 1i64;
     let mut got = 0usize;
     while got < n {
-        let r: FetchResponse = c.call(12, &fetch_req(&topic, 0, off, 500)).await.unwrap();
+        let r = fetch_one(&mut c, 12, &fetch_req(&topic, 0, off, 500)).await;
         let p = &r.responses[0].partitions[0];
         assert_eq!(p.error_code, 0);
         let v = values_of(p);
@@ -1380,7 +1483,8 @@ async fn live_fan_in_topics() {
     assert_eq!(m2.topics[0].topic_id, id);
     let mut got = 0;
     for p in &parts {
-        let f: FetchResponse = c.call(12, &fetch_req(&topic, *p, 0, 0)).await.unwrap();
+        let mut at = login_leader(&topic, *p).await;
+        let f = fetch_one(&mut at, 12, &fetch_req(&topic, *p, 0, 0)).await;
         let pd = &f.responses[0].partitions[0];
         assert_eq!(pd.error_code, 0, "fetch {topic}/{p}");
         got += values_of(pd).len();

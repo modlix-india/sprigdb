@@ -258,6 +258,77 @@ fn trim_from(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
     Some(Ok(f))
 }
 
+/// `CHAR(n, ... USING cs)` at the parser's place (the parser takes only
+/// `CHAR(n, ...)`): `CONVERT(CHAR(n, ...) USING cs)`, the same string (the
+/// bytes of the codes, read in `cs`), as both servers give it (SE1345).
+/// `None` (nothing consumed) otherwise.
+fn char_using(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    if !word(&parser.peek_nth_token(0).token, "CHAR")
+        || parser.peek_nth_token(1).token != Token::LParen
+    {
+        return None;
+    }
+    // A `USING` before the call's closing parenthesis, at its depth.
+    let mut depth = 0usize;
+    let mut k = 1;
+    let mut using = false;
+    loop {
+        match parser.peek_nth_token(k).token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Token::EOF => return None,
+            ref t if depth == 1 && word(t, "USING") => using = true,
+            _ => {}
+        }
+        k += 1;
+    }
+    if !using {
+        return None;
+    }
+    parser.advance_token();
+    parser.advance_token();
+    let mut args = Vec::new();
+    loop {
+        match parser.parse_expr() {
+            Ok(e) => args.push(e),
+            Err(e) => return Some(Err(e)),
+        }
+        if !parser.consume_token(&Token::Comma) {
+            break;
+        }
+    }
+    if !parser.parse_keyword(Keyword::USING) {
+        return Some(Err(ParserError::ParserError("expected USING".into())));
+    }
+    let cs = match parser.parse_identifier() {
+        Ok(i) => i,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Err(e) = parser.expect_token(&Token::RParen) {
+        return Some(Err(e));
+    }
+    let inner = call("CHAR", args);
+    // `ascii` is UTF-8's first 128 codes: the engine's strings hold it as
+    // `utf8mb4` (its `CONVERT ... USING` takes the UTF-8 sets only).
+    let cs = if cs.value.eq_ignore_ascii_case("ascii") {
+        ast::Ident::new("utf8mb4")
+    } else {
+        cs
+    };
+    let text = format!("CONVERT({inner} USING {cs})");
+    Some(
+        Parser::new(&SprigMySql)
+            .try_with_sql(&text)
+            .and_then(|mut p| p.parse_expr()),
+    )
+}
+
 impl Dialect for SprigMySql {
     fn dialect(&self) -> std::any::TypeId {
         std::any::TypeId::of::<MySqlDialect>()
@@ -288,6 +359,9 @@ impl Dialect for SprigMySql {
             return Some(f);
         }
         if let Some(f) = trim_from(parser) {
+            return Some(f);
+        }
+        if let Some(f) = char_using(parser) {
             return Some(f);
         }
         None
@@ -503,6 +577,21 @@ mod tests {
             one("SELECT TRIM(BOTH 'x' FROM 'xax')"),
             "SELECT TRIM(BOTH 'x' FROM 'xax')"
         );
+    }
+
+    /// `CHAR(n USING cs)`, which Hibernate writes for its cycle marks
+    /// (SE1345).
+    #[test]
+    fn char_using_parses_as_a_conversion() {
+        assert_eq!(
+            one("SELECT char(65 using ascii)"),
+            "SELECT CONVERT(CHAR(65) USING utf8mb4)"
+        );
+        assert_eq!(
+            one("SELECT CHAR(77, 121 USING utf8mb4) FROM t"),
+            "SELECT CONVERT(CHAR(77, 121) USING utf8mb4) FROM t"
+        );
+        assert_eq!(one("SELECT CHAR(65, 66)"), "SELECT CHAR(65, 66)");
     }
 
     #[test]

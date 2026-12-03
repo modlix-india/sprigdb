@@ -384,10 +384,12 @@ fn large_join_write_child() {
             o.info.as_deref(),
             Some("Rows matched: 30000  Changed: 30000  Warnings: 0")
         );
-        let want = s(&"abcdefghij".repeat(50));
-        let after = rows_of(&e, &f, "SELECT v FROM wide").await;
+        // (The ids of the rows with the new value: the 30,000 values
+        // themselves, 15 MB, are more than one answer may hold under this
+        // governor, SE1235.)
+        let want = "abcdefghij".repeat(50);
+        let after = rows_of(&e, &f, &format!("SELECT id FROM wide WHERE v = '{want}'")).await;
         assert_eq!(after.len(), 30_000);
-        assert!(after.iter().all(|r| r[0] == want));
         // One table alone: no keys remembered either.
         let w = bind_write(&f, "UPDATE wide SET v = REPEAT('x', 500) WHERE id <= 30000").unwrap();
         assert!(w.stream.as_ref().is_some_and(|r| r.alone));

@@ -96,6 +96,7 @@ mod locks;
 mod show;
 // `SHOW` statements about the server on a tenant without MariaDB.
 mod show_server;
+mod sleep;
 // DDL on the session's temporary tables.
 mod temp;
 // Multi-table and subquery UPDATE and DELETE.
@@ -386,6 +387,47 @@ fn row_alias_syntax(text: &str, al: &sqlparser::ast::InsertAliases) -> SprigErro
              MariaDB server version for the right syntax to use near '{shown}' at line 1"
         ),
     )
+}
+
+/// MariaDB's 1064 for a `LATERAL` derived table (`JOIN LATERAL (...)`,
+/// `, LATERAL (...)`), which MariaDB reads as a table named `lateral`
+/// followed by a `(` (SE1352): near that `(`, the rest of the client's
+/// text, cut to 77 characters and `...` when longer than 80, as MariaDB
+/// 11.8 shows it, at the line the `(` is on.
+fn lateral_syntax(text: &str) -> Option<SprigError> {
+    use sprig_sql::lex::{LexOptions, TokenKind, lex};
+    let b = text.as_bytes();
+    let toks: Vec<_> = lex(b, &LexOptions::mariadb())
+        .ok()?
+        .into_iter()
+        .filter(|t| !t.kind.is_trivia())
+        .collect();
+    let at = toks.windows(3).find(|w| {
+        let before = w[0].bytes(b);
+        (before.eq_ignore_ascii_case(b"JOIN") || before == b",")
+            && w[1].kind == TokenKind::Word
+            && w[1].bytes(b).eq_ignore_ascii_case(b"LATERAL")
+            && w[2].kind == TokenKind::Punct
+            && w[2].bytes(b) == b"("
+    })?[2]
+        .start as usize;
+    let rest = text.get(at..)?.trim_end().trim_end_matches(';').trim_end();
+    let shown: String = if rest.chars().count() > 80 {
+        let mut s: String = rest.chars().take(77).collect();
+        s.push_str("...");
+        s
+    } else {
+        rest.to_owned()
+    };
+    let line = text.get(..at)?.matches('\n').count() + 1;
+    Some(SprigError::standard(
+        1064,
+        *b"42000",
+        format!(
+            "You have an error in your SQL syntax; check the manual that corresponds to your \
+             MariaDB server version for the right syntax to use near '{shown}' at line {line}"
+        ),
+    ))
 }
 
 /// MySQL 8.4 takes a table value constructor only as `VALUES ROW(...)`:
@@ -1169,6 +1211,20 @@ impl PassSession {
         {
             return Err(e);
         }
+        // MariaDB has no `LATERAL`: its 1064 near the derived table, in the
+        // client's text.
+        if self.persona != sprig_proto_mysql::Persona::MySql84
+            && matches!(stmt, Statement::Query(_))
+            && let Some(e) = self
+                .eng
+                .entry
+                .as_deref()
+                .and_then(|t| std::str::from_utf8(t).ok())
+                .or(whole)
+                .and_then(lateral_syntax)
+        {
+            return Err(e);
+        }
         // MySQL's row alias of an INSERT is a syntax error to MariaDB.
         if self.persona != sprig_proto_mysql::Persona::MySql84
             && let Statement::Insert(ins) = &stmt
@@ -1287,7 +1343,7 @@ impl PassSession {
         // (A variable read the gateway couldn't answer stays out: the
         // planner would take it for a column.)
         if locking.is_none()
-            && !sessvars::reads_vars(text, self.reading_lex())
+            && !sessvars::reads_sys_vars(text, self.reading_lex())
             && sessvars::all_engine(cat)
             && let Ok(Some(g)) = crate::engine::general::bind_no_tables(&cx, &stmt, plain)
         {
@@ -2726,6 +2782,15 @@ impl PassSession {
             .await
             .map(Some);
         }
+        // `SELECT SLEEP(n)` on a tenant without MariaDB (SE1343).
+        if sessvars::all_engine(cat)
+            && let Ok(t) = std::str::from_utf8(sql)
+            && let Some((wait, name)) = sleep::sleep_query(t)
+        {
+            return Box::pin(self.engine_sleep(cx, wait, &name, more, out))
+                .await
+                .map(Some);
+        }
         // A text sent before in the same context reuses its plan.
         let lex = self.reading_lex();
         // `INSERT ... SELECT`: whether its query read a table without a key.
@@ -3943,6 +4008,34 @@ fn long_xid_error(sql: &[u8], opts: sprig_sql::lex::LexOptions, mysql: bool) -> 
             "You have an error in your SQL syntax; check the manual that corresponds to your {server} server version for the right syntax to use near '{near}' at line {line}"
         ),
     ))
+}
+
+#[cfg(test)]
+mod lateral_syntax_tests {
+    use super::lateral_syntax;
+
+    #[test]
+    fn lateral_is_mariadbs_1064_near_its_parenthesis() {
+        let q = "select p.id, d.name from j.t_primary p join lateral (select s.name from j.t_secondary s where s.id=p.secondary_id) d(name) on 1 order by 1,2";
+        let e = lateral_syntax(q).expect("refused");
+        assert!(
+            e.message.ends_with(
+                "near '(select s.name from j.t_secondary s where s.id=p.secondary_id) d(name) on 1 o...' at line 1"
+            ),
+            "{}",
+            e.message
+        );
+        let e =
+            lateral_syntax("select 1 from t, lateral (select 2) d\n order by 1;").expect("refused");
+        assert!(
+            e.message
+                .ends_with("near '(select 2) d\n order by 1' at line 1"),
+            "{}",
+            e.message
+        );
+        assert!(lateral_syntax("select lateral from t").is_none());
+        assert!(lateral_syntax("select 1 from t join `lateral` (x) on 1").is_none());
+    }
 }
 
 #[cfg(test)]

@@ -89,11 +89,18 @@ fn branches_of(sql: &str, restrict: &str) -> Vec<String> {
 fn one_branch_per_representative_schema() {
     let sql = run("SELECT * FROM information_schema.TABLES");
     // o'k has two shards in one group: its lowest shard represents it.
+    // And `performance_schema`'s tables, which the servers list too
+    // (SE1350).
     assert_eq!(
         branches_of(&sql, "TABLE_SCHEMA"),
-        ["t42_d1_g1_s1", "t42_d2_g2_s2", "t42_d3_g3_s4"]
+        [
+            "t42_d1_g1_s1",
+            "t42_d2_g2_s2",
+            "t42_d3_g3_s4",
+            "performance_schema"
+        ]
     );
-    assert_eq!(sql.matches(" UNION ALL ").count(), 2);
+    assert_eq!(sql.matches(" UNION ALL ").count(), 3);
     assert!(sql.ends_with(") AS `TABLES`"), "{sql}");
     assert!(
         sql.contains("CONVERT('o''k' USING utf8mb3) COLLATE utf8mb3_general_ci AS `TABLE_SCHEMA`"),
@@ -147,13 +154,37 @@ fn no_pushdown_when_unsafe() {
         "SELECT * FROM information_schema.TABLES a, information_schema.TABLES b WHERE a.TABLE_SCHEMA = 'crm'",
     ] {
         let sql = run(q);
-        assert_eq!(branches_of(&sql, "TABLE_SCHEMA").len() % 3, 0, "{q}: {sql}");
+        let tenant: Vec<String> = branches_of(&sql, "TABLE_SCHEMA")
+            .into_iter()
+            .filter(|b| b != "performance_schema")
+            .collect();
+        assert_eq!(tenant.len() % 3, 0, "{q}: {sql}");
     }
     // BETWEEN's AND is not a conjunct boundary.
     let sql = run(
         "SELECT 1 FROM information_schema.TABLES WHERE TABLE_ROWS BETWEEN 1 AND 2 AND TABLE_SCHEMA = 'crm'",
     );
     assert_eq!(branches_of(&sql, "TABLE_SCHEMA"), ["t42_d2_g2_s2"]);
+}
+
+#[test]
+fn performance_schema_tables_have_their_branch() {
+    let sql = run(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'performance_schema' AND TABLE_NAME = 'threads'",
+    );
+    assert_eq!(
+        branches_of(&sql, "TABLE_SCHEMA"),
+        ["__sprig_none", "performance_schema"]
+    );
+    assert!(
+        sql.contains(
+            "FROM information_schema.TABLES WHERE `TABLE_SCHEMA` = 'performance_schema' AND `TABLE_NAME` = 'threads') AS `TABLES`"
+        ),
+        "{sql}"
+    );
+    // Only `TABLES` has it.
+    let sql = run("SELECT * FROM information_schema.COLUMNS");
+    assert!(!sql.contains("'performance_schema'"), "{sql}");
 }
 
 #[test]

@@ -2437,7 +2437,11 @@ pub(crate) fn check_create(text: &str) -> std::result::Result<(), String> {
             Some("VECTOR") if matches!(word(1), Some("INDEX" | "KEY")) => continue,
             // Foreign keys are enforced by the engine.
             Some("FOREIGN" | "CONSTRAINT" | "CHECK") => continue,
-            Some("PERIOD") => return Err("an application-time period".into()),
+            // `PERIOD FOR p (a, b)`; a column may be named `period`
+            // (Hibernate's `CourseMeeting`, SE1340).
+            Some("PERIOD") if word(1) == Some("FOR") => {
+                return Err("an application-time period".into());
+            }
             Some("PRIMARY" | "UNIQUE" | "KEY" | "INDEX" | "FULLTEXT") if e.len() > 1 => continue,
             _ => {}
         }
@@ -2763,6 +2767,15 @@ mod tests {
         let e = check_create("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY)").unwrap_err();
         assert!(e.contains("GEOMETRY"), "{e}");
         assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, u UUID)").is_ok());
+        // A column named `period` (SE1340); `PERIOD FOR` stays refused.
+        assert!(
+            check_create(
+                "create table CourseMeeting (courseCode varchar(255) not null, period integer \
+                 not null, primary key (courseCode, period)) engine=InnoDB"
+            )
+            .is_ok()
+        );
+        assert!(check_create("CREATE TABLE t (a DATE, b DATE, PERIOD FOR p (a, b))").is_err());
         assert!(check_create("CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3))").is_ok());
         assert!(
             check_create(

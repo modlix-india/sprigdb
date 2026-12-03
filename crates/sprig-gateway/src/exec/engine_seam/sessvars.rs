@@ -711,16 +711,15 @@ pub(super) fn rewrite(sql: &[u8], opts: LexOptions, src: &dyn VarSource) -> Opti
     Some(out)
 }
 
-/// Whether `sql` reads or assigns a variable (`@@x`, `@x`), quoted names
-/// and strings aside.
-pub(super) fn reads_vars(sql: &[u8], opts: LexOptions) -> bool {
+/// Whether `sql` reads a system variable (`@@x`), quoted names and strings
+/// aside: the planner would take it for a column. User variables (`@v`,
+/// `@v := e`) it reads through the session (SE1354).
+pub(super) fn reads_sys_vars(sql: &[u8], opts: LexOptions) -> bool {
     if !sql.contains(&b'@') {
         return false;
     }
     match lex::lex(sql, &opts) {
-        Ok(t) => t
-            .iter()
-            .any(|t| matches!(t.kind, TokenKind::SysVar | TokenKind::UserVar)),
+        Ok(t) => t.iter().any(|t| t.kind == TokenKind::SysVar),
         Err(_) => true,
     }
 }

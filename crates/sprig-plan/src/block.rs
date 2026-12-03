@@ -552,7 +552,44 @@ impl Cx<'_> {
                     J::Right(c) | J::RightOuter(c) => (c, false, true),
                     other => return Err(unsupported(&format!("{other:?}"))),
                 };
-                let rel = if matches!(join.relation, ast::TableFactor::JsonTable { .. }) {
+                // A left join's ON holding a subquery that reads the
+                // join's rows: the inner side as a lateral derived table
+                // filtered by the condition (see `Cx::on_lateral_rel`).
+                let on_lateral = match constraint {
+                    ast::JoinConstraint::On(e) if left && has_subquery(e) => {
+                        let mut names: Vec<String> = from
+                            .rels
+                            .iter()
+                            .flat_map(|r| r.names().into_iter().map(str::to_owned))
+                            .collect();
+                        match &join.relation {
+                            ast::TableFactor::Table { .. }
+                            | ast::TableFactor::NestedJoin { .. } => {
+                                let named = member_names(&join.relation, &mut names).is_ok();
+                                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                                (named && crate::lateral::subquery_reads(e, &names)).then_some(e)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let rel = if let Some(on) = on_lateral {
+                    let nested = match &join.relation {
+                        ast::TableFactor::NestedJoin { .. } => {
+                            Some(self.relation(&join.relation, true, left)?)
+                        }
+                        _ => None,
+                    };
+                    let star: Vec<StarCol> = from.star.iter().chain(&chain).copied().collect();
+                    let scope = Scope {
+                        rels: &from.rels,
+                        star: &star,
+                        visible: 0..from.rels.len(),
+                        outer,
+                    };
+                    self.on_lateral_rel(&join.relation, on, &scope, nested)?
+                } else if matches!(join.relation, ast::TableFactor::JsonTable { .. }) {
                     let star: Vec<StarCol> = from.star.iter().chain(&chain).copied().collect();
                     let scope = Scope {
                         rels: &from.rels,
@@ -586,7 +623,13 @@ impl Cx<'_> {
                         "RIGHT JOIN after another join (write it as a LEFT JOIN)",
                     ));
                 }
-                let right_cols = cols_of(&from, r);
+                let right_cols = match self.nested_star(&join.relation, &from.rels[r])? {
+                    Some(shown) => shown
+                        .into_iter()
+                        .map(|col| StarCol { rel: r, col })
+                        .collect(),
+                    None => cols_of(&from, r),
+                };
                 let mut conds = Vec::new();
                 match constraint {
                     ast::JoinConstraint::None if swapped(&join.relation) => {
@@ -596,6 +639,14 @@ impl Cx<'_> {
                     ast::JoinConstraint::On(e) if !left && !right && has_subquery(e) => {
                         chain.extend(right_cols);
                         from.deferred_on.push(e.clone());
+                    }
+                    // Its condition is the lateral item's own `WHERE`.
+                    ast::JoinConstraint::On(_) if on_lateral.is_some() => {
+                        if swapped(&join.relation) {
+                            chain.splice(0..0, right_cols);
+                        } else {
+                            chain.extend(right_cols);
+                        }
                     }
                     ast::JoinConstraint::On(e) => {
                         if swapped(&join.relation) {
@@ -672,10 +723,13 @@ impl Cx<'_> {
                                 }
                             }
                             let l = found.ok_or_else(missing)?;
-                            let rc = from.rels[r]
-                                .cols
+                            // Among the columns `*` shows (a join in
+                            // parentheses with `USING` inside shows its
+                            // merged column once).
+                            let rc = right_cols
                                 .iter()
-                                .position(|c| c.name.eq_ignore_ascii_case(name))
+                                .map(|sc| sc.col)
+                                .find(|&c| from.rels[r].cols[c].name.eq_ignore_ascii_case(name))
                                 .ok_or_else(missing)?;
                             conds.push(Expr::binary(
                                 BinOp::Eq,
@@ -1130,6 +1184,7 @@ impl Cx<'_> {
             x.aggs = Some(&mut aggs);
             x.items = Some(&items);
             x.alias_first = true;
+            x.having_group = Some(&group_by);
             having = Some(self.expr(h, &mut x)?);
         }
 
@@ -1153,6 +1208,9 @@ impl Cx<'_> {
                 x.items = Some(&items);
                 x.alias_first = true;
                 x.windows = Some(&mut windows);
+                // A subquery tied to the row orders by its value per row,
+                // as one in the select list (SE1344).
+                x.applies = Some(&mut applies);
                 x.named = &select.named_window;
                 order.push((self.expr(&o.expr, &mut x)?, desc));
             }
@@ -1366,11 +1424,9 @@ impl Cx<'_> {
     /// as a derived table's, whose members' names still reach their
     /// columns ([`Rel::subs`]).
     fn nested_rel(&mut self, twj: &ast::TableWithJoins) -> Result<Rel> {
-        // `USING` / `NATURAL` merge columns that `*` then shows once: the
-        // members' own columns would not be the join's.
-        if using_inside(twj) {
-            return Err(unsupported("USING or NATURAL inside a join in parentheses"));
-        }
+        // `USING` / `NATURAL` inside merge columns that `*` then shows
+        // once: the item holds every member's columns, and `*` shows the
+        // join's (`Self::nested_star`, SE1347).
         let mut names = Vec::new();
         member_names(&twj.relation, &mut names)?;
         for j in &twj.joins {
@@ -1437,6 +1493,74 @@ impl Cx<'_> {
             derived_id: Some(id),
         })
     }
+}
+
+impl Cx<'_> {
+    /// The columns of a join in parentheses `tf` that `*` shows, in its
+    /// order, where `USING` or `NATURAL` inside merged some (`None`:
+    /// every column, as held): the join planned with `*`, its columns
+    /// found among the members' (`rel`, the item made by
+    /// [`Self::nested_rel`]).
+    fn nested_star(&mut self, tf: &ast::TableFactor, rel: &Rel) -> Result<Option<Vec<usize>>> {
+        let ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = tf
+        else {
+            return Ok(None);
+        };
+        if !using_inside(table_with_joins) {
+            return Ok(None);
+        }
+        let slots = |items: &[Item]| -> Vec<Option<usize>> {
+            items
+                .iter()
+                .map(|i| match &i.expr {
+                    Expr::Column(c) => Some(c.slot),
+                    _ => None,
+                })
+                .collect()
+        };
+        // The members' columns as the item holds them, and the join's.
+        let list: Vec<String> = rel
+            .subs
+            .iter()
+            .map(|m| format!("`{}`.*", m.alias.replace('`', "``")))
+            .collect();
+        let mut plan = |list: &str| -> Result<Vec<Option<usize>>> {
+            let mut select = parse_select(&format!("SELECT {list} FROM dual"))?;
+            select.from = vec![(**table_with_joins).clone()];
+            let id = self.next_id();
+            let block = self.select_block(&select, None, None, None, false, id)?;
+            Ok(slots(&block.items))
+        };
+        let held = plan(&list.join(", "))?;
+        let shown = plan("*")?;
+        if held.len() != rel.cols.len() {
+            return Err(unsupported("USING or NATURAL inside a join in parentheses"));
+        }
+        let mut out = Vec::with_capacity(shown.len());
+        for s in shown {
+            match held.iter().position(|h| s.is_some() && *h == s) {
+                Some(p) => out.push(p),
+                None => return Err(unsupported("USING or NATURAL inside a join in parentheses")),
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// A query parsed from text (a shell the planner fills in).
+pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> {
+    use sqlparser::dialect::MySqlDialect;
+    use sqlparser::parser::Parser;
+    Parser::parse_sql(&MySqlDialect {}, sql)
+        .ok()
+        .and_then(|mut v| v.pop())
+        .and_then(|s| match s {
+            ast::Statement::Query(q) => Some(*q),
+            _ => None,
+        })
+        .ok_or_else(|| unsupported("this join in parentheses"))
 }
 
 /// A `SELECT` parsed from text: the shell a nested join is planned in.

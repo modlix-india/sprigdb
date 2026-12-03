@@ -89,6 +89,11 @@ pub struct PersonaVars {
     pub tenant_globals: std::collections::BTreeMap<String, String>,
 }
 
+/// MySQL 8.4's default `max_allowed_packet` (the gateway's default limit).
+pub const MYSQL_DEFAULT_PACKET: u64 = 64 << 20;
+/// MariaDB 11.8's default `max_allowed_packet`.
+pub const MARIADB_DEFAULT_PACKET: u64 = 16 << 20;
+
 impl PersonaVars {
     /// The variables of `persona` with this version string.
     #[must_use]
@@ -120,10 +125,17 @@ impl PersonaVars {
         self
     }
 
-    /// With the session's packet limit.
+    /// With the session's packet limit, as the port's server reports it:
+    /// at MySQL 8.4's default (64 MiB, the gateway's own) the MariaDB port
+    /// reports MariaDB 11.8's default, 16 MiB (SE1351).
     #[must_use]
     pub fn with_max_allowed_packet(mut self, bytes: Option<u64>) -> Self {
-        self.max_allowed_packet = bytes;
+        self.max_allowed_packet = match bytes {
+            Some(MYSQL_DEFAULT_PACKET) if self.persona == Persona::MariaDb => {
+                Some(MARIADB_DEFAULT_PACKET)
+            }
+            b => b,
+        };
         self
     }
 
@@ -564,6 +576,12 @@ mod tests {
         );
         // Without a limit the backend answers.
         assert!(rw("SELECT @@max_allowed_packet", &my()).is_none());
+        // At MySQL's default, the MariaDB port reports MariaDB's (SE1351).
+        let maria = PersonaVars::new(Persona::MariaDb, "11.8.10-MariaDB")
+            .with_max_allowed_packet(Some(64 << 20));
+        assert_eq!(maria.max_allowed_packet, Some(16 << 20));
+        let mysql = my().with_max_allowed_packet(Some(64 << 20));
+        assert_eq!(mysql.max_allowed_packet, Some(64 << 20));
     }
 
     #[test]

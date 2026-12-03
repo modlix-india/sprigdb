@@ -79,6 +79,21 @@ async fn synthesized(
     .await
 }
 
+/// `@@max_allowed_packet` as the port's server reports it (SE1351): the
+/// session's limit, except that at the gateway's default (MySQL 8.4's
+/// 64 MiB) the MariaDB port reports MariaDB 11.8's default, 16 MiB, as
+/// its variable tables do.
+pub(crate) fn persona_packet(persona: Persona, limit: usize) -> usize {
+    const MARIADB_DEFAULT: usize = 16 * 1024 * 1024;
+    let gateway_default =
+        usize::try_from(super::settings::MAX_ALLOWED_PACKET_BYTES.default).unwrap_or(usize::MAX);
+    if persona == Persona::MariaDb && limit == gateway_default {
+        MARIADB_DEFAULT
+    } else {
+        limit
+    }
+}
+
 async fn variables(
     items: &[(String, PersonaVar)],
     env: &LocalEnv<'_>,
@@ -97,7 +112,9 @@ async fn variables(
             PersonaVar::Version => env.version.to_owned(),
             PersonaVar::VersionComment => format!("SprigDB {}", env!("CARGO_PKG_VERSION")),
             PersonaVar::ProtocolVersion => "10".to_owned(),
-            PersonaVar::MaxAllowedPacket => env.max_allowed_packet.to_string(),
+            PersonaVar::MaxAllowedPacket => {
+                persona_packet(env.persona, env.max_allowed_packet).to_string()
+            }
             PersonaVar::Hostname => env.hostname.to_owned(),
         });
     }

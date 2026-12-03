@@ -893,6 +893,179 @@ impl EnumLits<'_> {
         }
     }
 
+    /// [`Self::member_text`] in the column's collation (`COLLATE`), where
+    /// the text is compared: the servers compare an `ENUM` value in its
+    /// column's collation. Other character sets keep the plain text.
+    fn member_text_in(&mut self, e: &Expr) -> Option<Expr> {
+        let collation = self
+            .column(e)
+            .and_then(|(_, c)| c.collation.filter(|_| !c.mb3))
+            .filter(|c| c.charset() == sprig_engine::keys::collation::Charset::Utf8mb4);
+        let text = self.member_text(e, None)?;
+        Some(match collation {
+            Some(c) => Expr::Collate {
+                expr: Box::new(text),
+                collation: sqlparser::ast::ObjectName::from(vec![Ident::new(c.name())]),
+            },
+            None => text,
+        })
+    }
+
+    /// Whether built-in function `name` (upper case) reads its arguments
+    /// as strings, so an `ENUM` argument is its member text there.
+    fn text_function(name: &str) -> bool {
+        matches!(
+            name,
+            "LOWER"
+                | "LCASE"
+                | "UPPER"
+                | "UCASE"
+                | "LENGTH"
+                | "OCTET_LENGTH"
+                | "CHAR_LENGTH"
+                | "CHARACTER_LENGTH"
+                | "BIT_LENGTH"
+                | "SUBSTRING"
+                | "SUBSTR"
+                | "MID"
+                | "LEFT"
+                | "RIGHT"
+                | "LTRIM"
+                | "RTRIM"
+                | "TRIM"
+                | "REPLACE"
+                | "REVERSE"
+                | "LPAD"
+                | "RPAD"
+                | "REPEAT"
+                | "INSTR"
+                | "LOCATE"
+                | "STRCMP"
+                | "UNHEX"
+                | "HEX"
+                | "MD5"
+                | "SHA1"
+                | "SHA2"
+                | "SOUNDEX"
+                | "QUOTE"
+                | "MIN"
+                | "MAX"
+                | "GROUP_CONCAT"
+        )
+    }
+
+    /// Whether `e` is a string value (a string constant, a `CASE` or
+    /// `IF` of such, a function of strings): an `ENUM` column compared
+    /// with it compares its member text.
+    fn stringy(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Nested(x) => self.stringy(x),
+            Expr::Value(ValueWithSpan {
+                value: SqlValue::SingleQuotedString(_) | SqlValue::DoubleQuotedString(_),
+                ..
+            })
+            | Expr::Cast {
+                data_type:
+                    sqlparser::ast::DataType::Char(_) | sqlparser::ast::DataType::Character(_),
+                ..
+            } => true,
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                let null = |x: &Expr| {
+                    matches!(
+                        x,
+                        Expr::Value(ValueWithSpan {
+                            value: SqlValue::Null,
+                            ..
+                        })
+                    )
+                };
+                let mut any = false;
+                for x in conditions
+                    .iter()
+                    .map(|w| &w.result)
+                    .chain(else_result.as_deref())
+                {
+                    if null(x) {
+                        continue;
+                    }
+                    if !self.stringy(x) && self.column(x).is_none() {
+                        return false;
+                    }
+                    any = true;
+                }
+                any
+            }
+            Expr::Function(f) => {
+                let name = f.name.to_string().to_ascii_uppercase();
+                matches!(
+                    name.as_str(),
+                    "CONCAT"
+                        | "CONCAT_WS"
+                        | "LOWER"
+                        | "LCASE"
+                        | "UPPER"
+                        | "UCASE"
+                        | "SUBSTRING"
+                        | "SUBSTR"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "TRIM"
+                        | "LTRIM"
+                        | "RTRIM"
+                        | "REPLACE"
+                        | "ELT"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// `l op r` where one side is an `ENUM` column and the other a string
+    /// value, or both are `ENUM` columns with different members: each
+    /// column becomes its member text (SE1342).
+    fn string_sides(
+        &mut self,
+        l: &mut Box<Expr>,
+        op: &sqlparser::ast::BinaryOperator,
+        r: &mut Box<Expr>,
+    ) {
+        use sqlparser::ast::BinaryOperator as B;
+        let lc = self.column(l);
+        let rc = self.column(r);
+        match (lc, rc) {
+            (Some(_), None) if self.stringy(r) => {
+                if let Some(t) = self.member_text_in(l) {
+                    **l = t;
+                }
+            }
+            (None, Some(_)) if self.stringy(l) => {
+                if let Some(t) = self.member_text_in(r) {
+                    **r = t;
+                }
+            }
+            // Two columns: equal members compare by number alike for
+            // equality; anything else by text.
+            (Some((lm, _)), Some((rm, _))) => {
+                if lm == rm && matches!(op, B::Eq | B::NotEq | B::Spaceship) {
+                    self.safe.insert(std::ptr::from_ref(&**l));
+                    self.safe.insert(std::ptr::from_ref(&**r));
+                    return;
+                }
+                if let Some(t) = self.member_text_in(l) {
+                    **l = t;
+                }
+                if let Some(t) = self.member_text_in(r) {
+                    **r = t;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn num(n: i64) -> Expr {
         Expr::Value(ValueWithSpan {
             value: SqlValue::Number(n.to_string(), false),
@@ -909,11 +1082,35 @@ impl VisitorMut for EnumLits<'_> {
         if matches!(&*q.body, SetExpr::SetOperation { .. }) || (self.texts && inner) {
             self.set_branches(&mut q.body);
         }
+        // `ORDER BY e`: the servers sort an `ENUM` by its member number,
+        // which the engine holds (SE1342). (A set operation's result is
+        // text by then.)
+        if !matches!(&*q.body, SetExpr::SetOperation { .. })
+            && let Some(ob) = &q.order_by
+            && let sqlparser::ast::OrderByKind::Expressions(list) = &ob.kind
+        {
+            let found: Vec<*const Expr> = list
+                .iter()
+                .filter(|o| self.column(&o.expr).is_some())
+                .map(|o| std::ptr::from_ref(&o.expr))
+                .collect();
+            self.safe.extend(found);
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
         self.scopes.push(Scope::of(s, &self.ctes));
+        // `GROUP BY e`: groups of member numbers are the groups of the
+        // members (SE1342).
+        if let sqlparser::ast::GroupByExpr::Expressions(list, _) = &s.group_by {
+            let found: Vec<*const Expr> = list
+                .iter()
+                .filter(|g| self.column(g).is_some())
+                .map(std::ptr::from_ref)
+                .collect();
+            self.safe.extend(found);
+        }
         // A `BIT` column as a whole condition: its truth, a number (SE1179).
         let mut whole: Vec<&Expr> = s.selection.iter().chain(s.having.iter()).collect();
         for t in &s.from {
@@ -997,13 +1194,63 @@ impl VisitorMut for EnumLits<'_> {
             | Expr::IsFalse(x)
             | Expr::IsNotTrue(x)
             | Expr::IsNotFalse(x) => marked.extend(self.bit(x).map(std::ptr::from_ref)),
+            // `CASE WHEN b THEN ...`: a truth value; `CASE b WHEN 1 ...`
+            // against numbers (SE1353).
+            Expr::Case {
+                operand,
+                conditions,
+                ..
+            } => {
+                for w in conditions {
+                    marked.extend(self.bit(&w.condition).map(std::ptr::from_ref));
+                }
+                if let Some(o) = operand
+                    && let Some(b) = self.bit(o)
+                    && conditions.iter().all(|w| numeric(&w.condition))
+                {
+                    marked.push(std::ptr::from_ref(b));
+                }
+            }
+            // `b IN (1, 0)`, `(b, x) IN ((1, 2), ...)`: a `BIT` column
+            // against numbers at its place (SE1353).
+            Expr::InList { expr, list, .. } => {
+                let at = |e: &Expr, i: Option<usize>| -> bool {
+                    let mut e = e;
+                    while let Expr::Nested(y) = e {
+                        e = y;
+                    }
+                    match (e, i) {
+                        (Expr::Tuple(t), Some(i)) => t.get(i).is_some_and(&numeric),
+                        (v, None) => numeric(v),
+                        _ => false,
+                    }
+                };
+                match &**expr {
+                    Expr::Tuple(items) => {
+                        for (i, it) in items.iter().enumerate() {
+                            if let Some(b) = self.bit(it)
+                                && list.iter().all(|v| at(v, Some(i)))
+                            {
+                                marked.push(std::ptr::from_ref(b));
+                            }
+                        }
+                    }
+                    one => {
+                        if let Some(b) = self.bit(one)
+                            && list.iter().all(|v| at(v, None))
+                        {
+                            marked.push(std::ptr::from_ref(b));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         self.safe.extend(marked);
         match e {
             Expr::BinaryOp {
                 left,
-                op: B::Eq | B::NotEq | B::Spaceship,
+                op: op @ (B::Eq | B::NotEq | B::Spaceship),
                 right,
             } => {
                 if let Some((_, col)) = self.column(left)
@@ -1016,6 +1263,57 @@ impl VisitorMut for EnumLits<'_> {
                 {
                     **left = Self::num(n);
                     self.safe.insert(std::ptr::from_ref(&**right));
+                } else {
+                    let op = op.clone();
+                    self.string_sides(left, &op, right);
+                }
+            }
+            // An `ENUM` column compared with a string value by order: the
+            // servers compare its member text (SE1342).
+            Expr::BinaryOp {
+                left,
+                op: op @ (B::Lt | B::LtEq | B::Gt | B::GtEq),
+                right,
+            } => {
+                let op = op.clone();
+                self.string_sides(left, &op, right);
+            }
+            // `(a, e) IN (SELECT x, f ...)`: an `ENUM` column against the
+            // subquery's column at its place: one with the same members
+            // compares by number alike; a string value compares the text
+            // (SE1342).
+            Expr::InSubquery { expr, subquery, .. } => {
+                let SetExpr::Select(sel) = &mut *subquery.body else {
+                    return ControlFlow::Continue(());
+                };
+                let outer: Vec<&mut Expr> = match &mut **expr {
+                    Expr::Tuple(items) => items.iter_mut().collect(),
+                    other => vec![other],
+                };
+                if outer.len() != sel.projection.len() {
+                    return ControlFlow::Continue(());
+                }
+                for (o, item) in outer.into_iter().zip(sel.projection.iter_mut()) {
+                    let (SelectItem::UnnamedExpr(inner)
+                    | SelectItem::ExprWithAlias { expr: inner, .. }) = item
+                    else {
+                        continue;
+                    };
+                    let Some((om, _)) = self.column(o) else {
+                        continue;
+                    };
+                    match self.column(inner) {
+                        Some((im, _)) if im == om => {
+                            self.safe.insert(std::ptr::from_ref(&*o));
+                            self.safe.insert(std::ptr::from_ref(&*inner));
+                        }
+                        None if self.stringy(inner) => {
+                            if let Some(t) = self.member_text_in(o) {
+                                *o = t;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Expr::InList { expr, list, .. } => {
@@ -1025,6 +1323,28 @@ impl VisitorMut for EnumLits<'_> {
                     if let Some(nums) = nums {
                         *list = nums.into_iter().map(Self::num).collect();
                         self.safe.insert(std::ptr::from_ref(&**expr));
+                    }
+                } else if let Expr::Tuple(items) = &**expr {
+                    // `(e, x) IN (('A', 1), ...)`: each `ENUM` place's
+                    // strings as member numbers (SE1342).
+                    for (i, it) in items.iter().enumerate() {
+                        let Some((_, col)) = self.column(it) else {
+                            continue;
+                        };
+                        let nums: Option<Vec<i64>> = list
+                            .iter()
+                            .map(|v| match v {
+                                Expr::Tuple(t) => t.get(i).and_then(|x| self.number(&col, x)),
+                                _ => None,
+                            })
+                            .collect();
+                        let Some(nums) = nums else { continue };
+                        for (v, n) in list.iter_mut().zip(nums) {
+                            if let Expr::Tuple(t) = v {
+                                t[i] = Self::num(n);
+                            }
+                        }
+                        self.safe.insert(std::ptr::from_ref(it));
                     }
                 }
             }
@@ -1041,14 +1361,62 @@ impl VisitorMut for EnumLits<'_> {
                 let skip = match name.as_str() {
                     "IF" => 1,
                     "IFNULL" | "COALESCE" | "NULLIF" | "CONCAT" | "CONCAT_WS" => 0,
+                    // Functions of a string (SE1342): the text, as the
+                    // servers give it; `MIN` / `MAX` compare the text, as
+                    // MySQL and MariaDB document.
+                    n if Self::text_function(n) => 0,
+                    "SUM" => usize::MAX,
                     _ => return ControlFlow::Continue(()),
                 };
+                // `SUM` of an `ENUM`: of its member numbers, as the
+                // servers read it in a number context.
+                if skip == usize::MAX
+                    && let FunctionArguments::List(l) = &f.args
+                {
+                    let found: Vec<*const Expr> = l
+                        .args
+                        .iter()
+                        .filter_map(|a| match a {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
+                            _ => None,
+                        })
+                        .filter(|x| self.column(x).is_some())
+                        .map(std::ptr::from_ref)
+                        .collect();
+                    self.safe.extend(found);
+                }
+                if skip == usize::MAX {
+                    return ControlFlow::Continue(());
+                }
+                // `GROUP_CONCAT(... ORDER BY e)`: by member number, as
+                // `ORDER BY` sorts.
+                if let FunctionArguments::List(l) = &f.args {
+                    let found: Vec<*const Expr> = l
+                        .clauses
+                        .iter()
+                        .filter_map(|c| match c {
+                            sqlparser::ast::FunctionArgumentClause::OrderBy(o) => Some(o),
+                            _ => None,
+                        })
+                        .flatten()
+                        .filter(|o| self.column(&o.expr).is_some())
+                        .map(|o| std::ptr::from_ref(&o.expr))
+                        .collect();
+                    self.safe.extend(found);
+                }
+                // `MIN` / `MAX` compare the text in the column's collation.
+                let ordered = matches!(name.as_str(), "MIN" | "MAX");
                 if let FunctionArguments::List(l) = &mut f.args {
                     for a in l.args.iter_mut().skip(skip) {
-                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a
-                            && let Some(t) = self.member_text(x, None)
-                        {
-                            *x = t;
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {
+                            let t = if ordered {
+                                self.member_text_in(x)
+                            } else {
+                                self.member_text(x, None)
+                            };
+                            if let Some(t) = t {
+                                *x = t;
+                            }
                         }
                     }
                 }

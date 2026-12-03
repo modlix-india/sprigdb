@@ -718,11 +718,11 @@ async fn what_the_planner_does_not_run_is_refused() {
             .unwrap()
             .is_some()
     );
+    // (Grouping, ordering, comparisons with strings and string functions
+    // run, SE1342; arithmetic and `AVG` don't.)
     for sql in [
-        "SELECT tier, COUNT(*) FROM customers GROUP BY tier",
-        // (`tier = 'gold'` runs: a member-number comparison.)
-        "SELECT id FROM customers WHERE tier > 'gold' ORDER BY name",
-        "SELECT UPPER(tier) FROM customers",
+        "SELECT tier + 1 FROM customers",
+        "SELECT AVG(tier) FROM customers",
     ] {
         let (code, msg) = refused(&f, sql);
         assert_eq!(code, NOT_ON_ENGINE, "{sql}: {msg}");
@@ -955,16 +955,42 @@ async fn enum_columns_compare_with_their_members_on_the_engine() {
     .await
     .unwrap();
     assert!(none.is_empty(), "{none:?}");
-    // Computing with the member text is still refused (but `CONCAT`,
-    // `IF`, `CASE` and `COALESCE` read it as text).
+    // String functions and order comparisons read the member text
+    // (SE1342).
+    let got = select(
+        &e,
+        &f,
+        "SELECT UPPER(c.tier) FROM customers c JOIN customers d ON d.id = c.id WHERE c.id = 3",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(got), "GOLD");
+    let got = select(
+        &e,
+        &f,
+        "SELECT c.id FROM customers c JOIN customers d ON d.id = c.id WHERE c.tier < 'none' \
+         ORDER BY c.id",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(got), "3,6,9,12,15,18,21,24");
+    // A row of an `ENUM` and another column against rows of strings.
+    let got = select(
+        &e,
+        &f,
+        "SELECT c.id FROM customers c JOIN customers d ON d.id = c.id \
+         WHERE (c.tier, c.id) IN (('gold', 3), ('silver', 4), ('gold', 4)) ORDER BY c.id",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(got), "3,4");
+    // Arithmetic on the member number stays refused.
     let (code, msg) = refused(
         &f,
-        "SELECT UPPER(c.tier) FROM customers c JOIN customers d ON d.id = c.id",
-    );
-    assert_eq!(code, NOT_ON_ENGINE, "{msg}");
-    let (code, msg) = refused(
-        &f,
-        "SELECT c.id FROM customers c JOIN customers d ON d.id = c.id WHERE c.tier < 'none'",
+        "SELECT c.tier + 1 FROM customers c JOIN customers d ON d.id = c.id",
     );
     assert_eq!(code, NOT_ON_ENGINE, "{msg}");
 }
