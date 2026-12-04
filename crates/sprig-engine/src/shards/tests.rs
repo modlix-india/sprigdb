@@ -443,6 +443,70 @@ fn a_write_during_the_cutover_waits_then_is_refused() {
     assert!(waited >= Duration::from_millis(100));
 }
 
+/// SE1663: an index backfill's entries land as versions at the backfill's
+/// timestamp: visible when nothing newer is there, under a newer version
+/// or delete of the same key, idempotent, refused when the unit's split
+/// epoch moved.
+#[test]
+fn an_ingest_writes_versions_at_its_timestamp_under_newer_ones() {
+    let d = TempDir::new("ingest");
+    let e = Engine::open(cfg(d.path())).unwrap();
+    let unit = Engine::unit_of_tenant(T);
+    let commit = |k: Vec<u8>, v: Option<&str>| {
+        let mut t = e
+            .begin(TxnOptions {
+                durability: Some(Durability::Local),
+                ..TxnOptions::default()
+            })
+            .unwrap();
+        match v {
+            Some(v) => t.put(k, v.as_bytes().to_vec()).unwrap(),
+            None => t.delete(k).unwrap(),
+        }
+        let c = t.commit().unwrap();
+        c.wait().unwrap();
+        c.cts().0
+    };
+    let at = commit(key(0, 5, 1), Some("row"));
+    // Written after the backfill's timestamp: a live entry and a delete.
+    commit(key(0, 6, 2), Some("live"));
+    commit(key(0, 6, 3), Some("gone"));
+    commit(key(0, 6, 3), None);
+    assert_eq!(e.split_epoch(unit), 0);
+    let entries = vec![
+        (key(0, 6, 1), b"one".to_vec()),
+        (key(0, 6, 2), b"old".to_vec()),
+        (key(0, 6, 3), b"old".to_vec()),
+    ];
+    for _ in 0..2 {
+        // Twice: idempotent.
+        let t = e
+            .propose_ingest(unit, 77, at, 0, entries.clone(), Durability::Local)
+            .unwrap();
+        settle(&e, &t);
+    }
+    assert_eq!(get(&e, &key(0, 6, 1)).as_deref(), Some("one"));
+    assert_eq!(
+        get(&e, &key(0, 6, 2)).as_deref(),
+        Some("live"),
+        "under the newer version"
+    );
+    assert_eq!(get(&e, &key(0, 6, 3)), None, "under the newer delete");
+    let err = e
+        .propose_ingest(unit, 77, at, 9, entries, Durability::Local)
+        .unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardBusy));
+    // The command's bytes.
+    let c = SplitCmd::Ingest {
+        job: 77,
+        at_ts: at,
+        split_epoch: 3,
+        entries: vec![(vec![1, 2], vec![3]), (vec![], vec![4, 5])],
+    };
+    assert_eq!(SplitCmd::decode(&c.encode()).unwrap(), c);
+    assert_eq!(c.job(), 77);
+}
+
 #[test]
 fn a_restore_into_another_tenant_moves_split_values() {
     let spec = SplitSpec {
@@ -492,6 +556,20 @@ fn a_restore_into_another_tenant_moves_split_values() {
     assert_eq!(&from[..8], &9u64.to_be_bytes());
     assert_eq!(&to[..8], &9u64.to_be_bytes());
     assert_eq!(&from[8..], &key(0, 21, 1)[8..]);
+    // An index backfill's entries (SE1663) move with their keys.
+    let ingest = SplitCmd::Ingest {
+        job: 6,
+        at_ts: 50,
+        split_epoch: 4,
+        entries: vec![(key(0, 21, 3), b"v".to_vec())],
+    };
+    let moved = retenant_value(SPLIT_CMD, &ingest.encode(), T, 9).unwrap();
+    let SplitCmd::Ingest { entries, .. } = SplitCmd::decode(&moved).unwrap() else {
+        panic!("not an ingest");
+    };
+    assert_eq!(&entries[0].0[..8], &9u64.to_be_bytes());
+    assert_eq!(&entries[0].0[8..], &key(0, 21, 3)[8..]);
+    assert_eq!(entries[0].1, b"v");
     // Other fields, and the same tenant, are left alone.
     assert!(retenant_value(b"born", b"x", T, 9).is_none());
     assert!(retenant_value(b"split/4", &st.encode(), T, T).is_none());

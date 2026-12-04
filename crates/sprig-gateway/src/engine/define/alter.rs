@@ -767,6 +767,15 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                         format!("Key '{n}' doesn't exist in table '{}'", d.name),
                     ));
                 };
+                // An online build's key in F1's `delete_only` (SE1661):
+                // `IGNORED` moves it to `write_only` (still ignored, now
+                // kept by writes); `NOT IGNORED` takes it out as well.
+                if super::delete_only(&d.keys[i]) {
+                    super::set_delete_only(&mut d.keys[i], false);
+                    if ig {
+                        continue;
+                    }
+                }
                 d.keys[i].ignored = ig;
             }
             Clause::Add(raw) => {
@@ -781,7 +790,10 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                         && !k.ignored
                         && crate::engine::ddl::USER_ONLINE.try_with(|_| ()).is_ok();
                     if online {
+                        // Published in `delete_only` first; the build moves
+                        // it to `write_only` behind the barrier (SE1661).
                         k.ignored = true;
+                        super::set_delete_only(&mut k, true);
                     }
                     add_key(d, k)?;
                     if online && let Some(name) = d.keys.last().map(|k| k.name.clone()) {

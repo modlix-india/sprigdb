@@ -292,6 +292,9 @@ pub(crate) struct Index {
     /// MariaDB's `IGNORED`: every write keeps its entries, no plan reads
     /// them (an index being built online, or one an operator set aside).
     pub ignored: bool,
+    /// F1's `delete_only` (SE1661): writes delete its entries and add
+    /// none; an online change's first published state.
+    pub delete_only: bool,
 }
 
 /// What a foreign key does when its parent row is deleted or its key
@@ -1485,7 +1488,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
     }
     let mut cols: Vec<RawCol> = Vec::new();
     let mut pk: Vec<RawPart> = Vec::new();
-    let mut keys: Vec<(String, Vec<RawPart>, bool, bool)> = Vec::new();
+    let mut keys: Vec<(String, Vec<RawPart>, bool, bool, bool)> = Vec::new();
     let mut fts: Vec<(String, Vec<RawPart>, Option<String>)> = Vec::new();
     // `VECTOR` keys: name, column, ignored, options (lower-case name, value).
     let mut vecs: Vec<RawVecKey> = Vec::new();
@@ -1699,7 +1702,20 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                 } else {
                     p.word("IGNORED")
                 };
-                keys.push((n, l, unique, ignored));
+                // The engine's state option (`sprig_state`='delete_only'):
+                // only in its own stored text.
+                let mut delete_only = false;
+                while let Some(Tok::Ident(o)) = p.peek().cloned() {
+                    if !o.eq_ignore_ascii_case(super::define::STATE_OPTION) {
+                        break;
+                    }
+                    p.i += 1;
+                    let (true, Some(Tok::Str(v))) = (p.punct('='), p.next()) else {
+                        return bad("a key's state option");
+                    };
+                    delete_only = v.eq_ignore_ascii_case(super::define::DELETE_ONLY);
+                }
+                keys.push((n, l, unique, ignored, delete_only));
             }
             Some(Tok::Word(w)) if w == "FULLTEXT" => {
                 p.i += 1;
@@ -2063,14 +2079,14 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
     // it. Without one either, the rows are keyed by a hidden row number.
     let mut pk_name = String::from("PRIMARY");
     if pk.is_empty()
-        && let Some(at) = keys.iter().position(|(_, parts, unique, _)| {
+        && let Some(at) = keys.iter().position(|(_, parts, unique, _, _)| {
             *unique
                 && parts.iter().all(|rp| {
                     rp.prefix.is_none() && find(&rp.name).is_some_and(|i| !columns[i].nullable)
                 })
         })
     {
-        let (n, parts, _, _) = keys.remove(at);
+        let (n, parts, _, _, _) = keys.remove(at);
         pk = parts;
         pk_name = n;
     }
@@ -2089,7 +2105,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
         pk_parts.push(KeyColumn::new(HIDDEN_TYPE));
     }
     let mut indexes = Vec::new();
-    for (n, l, unique, ignored) in &keys {
+    for (n, l, unique, ignored, delete_only) in &keys {
         let mut idx = Vec::new();
         let mut parts = Vec::new();
         for rp in l {
@@ -2105,6 +2121,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             parts,
             unique: *unique,
             ignored: *ignored,
+            delete_only: *delete_only,
         });
     }
     let auto_inc = columns.iter().position(|c| c.auto_inc);

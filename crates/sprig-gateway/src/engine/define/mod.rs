@@ -823,12 +823,62 @@ pub(crate) fn key_body(p: &mut P<'_>, kind: KeyKind, named: bool) -> Result<Key,
             return Err(refuse("full-text parsers"));
         } else if p.is("CLUSTERING") {
             return Err(refuse("CLUSTERING keys"));
-        } else if vector && vector_option(p, &mut k.opts)? {
+        } else if (vector && vector_option(p, &mut k.opts)?)
+            || (!vector && STORED.get() && state_option(p, &mut k.opts))
+        {
         } else {
             break;
         }
     }
     Ok(k)
+}
+
+thread_local! {
+    /// Set while [`parse_stored`] reads the engine's own text: only there
+    /// does a key take the engine's state option (a user's statement
+    /// can't write it).
+    static STORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The engine-only key option naming an online change's state (SE1661).
+pub(crate) const STATE_OPTION: &str = "sprig_state";
+/// Its value for F1's `delete_only`: writes delete the key's entries and
+/// add none.
+pub(crate) const DELETE_ONLY: &str = "delete_only";
+
+/// The engine's state option of a key in its stored text, if one is next:
+/// `` `sprig_state`='delete_only' ``.
+fn state_option(p: &mut P<'_>, opts: &mut Vec<(String, String)>) -> bool {
+    let named = matches!(p.peek().map(|t| &t.t), Some(T::Quoted(w) | T::Word(w)) if w.eq_ignore_ascii_case(STATE_OPTION));
+    if !named || !p.t.get(p.i + 1).is_some_and(|t| t.op("=")) {
+        return false;
+    }
+    let Some(T::Str(v)) = p.t.get(p.i + 2).map(|t| &t.t) else {
+        return false;
+    };
+    let v = v.clone();
+    p.i += 3;
+    opts.retain(|(n, _)| !n.eq_ignore_ascii_case(STATE_OPTION));
+    opts.push((STATE_OPTION.to_owned(), v));
+    true
+}
+
+/// Whether key `k` is in F1's `delete_only` state (published, its entries
+/// deleted by writes and added by none).
+pub(crate) fn delete_only(k: &Key) -> bool {
+    k.opts
+        .iter()
+        .any(|(n, v)| n.eq_ignore_ascii_case(STATE_OPTION) && v.eq_ignore_ascii_case(DELETE_ONLY))
+}
+
+/// Puts key `k` in `delete_only`, or takes it out.
+pub(crate) fn set_delete_only(k: &mut Key, on: bool) {
+    k.opts
+        .retain(|(n, _)| !n.eq_ignore_ascii_case(STATE_OPTION));
+    if on {
+        k.opts
+            .push((STATE_OPTION.to_owned(), DELETE_ONLY.to_owned()));
+    }
 }
 
 /// The options a `VECTOR` key takes (MariaDB 11.8's).
@@ -2468,7 +2518,10 @@ pub(crate) fn parse_stored(text: &str) -> Result<Def, SprigError> {
         mysql: false,
         db_cs: ("utf8mb4".into(), "utf8mb4_uca1400_ai_ci".into()),
     };
-    match create(text, &cx)? {
+    STORED.set(true);
+    let read = create(text, &cx);
+    STORED.set(false);
+    match read? {
         Created::Def(d) => Ok(*d),
         Created::Like(..) => Err(SprigError::internal(
             "engine: a stored definition reads as LIKE",

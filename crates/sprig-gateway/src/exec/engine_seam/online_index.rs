@@ -222,6 +222,56 @@ impl PassSession {
     }
 }
 
+/// F1's second step for indexes `names` of `db`.`table` (SE1661): those
+/// still in `delete_only` move to `write_only` (`ALTER INDEX k IGNORED`, one
+/// catalog version), and the build waits until every node serving the
+/// tenant holds that version, so every write from then on keeps the
+/// entries. The job's record follows. Gives the table's definition as it
+/// is now.
+async fn to_write_only(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    db: &str,
+    table: &str,
+    names: &[String],
+) -> Result<Arc<crate::engine::table::TableDef>> {
+    let cat = svc.cache.get(tenant, Freshness::Latest).await?;
+    let def = crate::autoindex::ddl::table_def(svc, &cat, db, table)
+        .ok_or_else(|| SprigError::internal(format!("table {db}.{table} went")))?;
+    let deleting: Vec<&String> = names
+        .iter()
+        .filter(|n| {
+            def.indexes
+                .iter()
+                .any(|x| x.delete_only && x.name.eq_ignore_ascii_case(n))
+        })
+        .collect();
+    if deleting.is_empty() {
+        return Ok(def);
+    }
+    let clause = deleting
+        .iter()
+        .map(|n| format!("ALTER INDEX {} IGNORED", q(n)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let published =
+        crate::autoindex::ddl::alter_published(svc, tenant, db, table, &clause, WAIT, false)
+            .await?;
+    if let Some(v) = published {
+        svc.catalog.hold(tenant, v).await?;
+    }
+    let eng = crate::engine::engine()?;
+    if let Ok(o) = crate::engine::object_of(&def)
+        && let Some(mut job) = eng.ddl_job(tenant.0, o)?
+    {
+        job.state = crate::engine::ddljob::JobState::WriteOnly;
+        eng.put_ddl_job(tenant.0, &job).await?;
+    }
+    let cat = svc.cache.get(tenant, Freshness::Latest).await?;
+    crate::autoindex::ddl::table_def(svc, &cat, db, table)
+        .ok_or_else(|| SprigError::internal(format!("table {db}.{table} went")))
+}
+
 /// Writes the entries of the new indexes `built` of `db`.`table`, then
 /// makes them public; on a failure they are dropped. Either way the
 /// table's online build mark goes. `mysql`: a duplicate's key is named as
@@ -243,9 +293,8 @@ async fn finish(
     // over by the node leading the tenant.
     let beat = std::sync::Arc::new(tokio::sync::Notify::new());
     let r = async {
-        let cat = svc.cache.get(tenant, Freshness::Latest).await?;
-        let def = crate::autoindex::ddl::table_def(svc, &cat, db, table)
-            .ok_or_else(|| SprigError::internal(format!("table {db}.{table} went")))?;
+        // delete_only → write_only behind the barrier first (SE1661).
+        let def = to_write_only(svc, tenant, db, table, built).await?;
         object = crate::engine::object_of(&def).ok();
         if let Some(o) = object {
             let stop = Arc::clone(&beat);
@@ -357,6 +406,9 @@ async fn resume_named(
     if unfinished.is_empty() {
         return Ok(());
     }
+    // Any still in delete_only reach write_only first (SE1661).
+    let owned: Vec<String> = unfinished.iter().map(|s| (*s).clone()).collect();
+    let def = to_write_only(svc, tenant, db, table, &owned).await?;
     let cache = svc.cache.clone();
     let (d, t) = (db.to_owned(), table.to_owned());
     let svc2 = Arc::clone(svc);

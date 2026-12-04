@@ -331,6 +331,22 @@ pub enum SplitCmd {
         /// The job.
         job: u64,
     },
+    /// An online schema change's backfill (N2 M16, SE1663): write each
+    /// entry as a version at `at_ts`, under any newer version of its key.
+    /// Applied like a [`SplitCmd::Chunk`]'s copies: idempotent, mirrored
+    /// into a split's targets. Skipped whole when the unit's split epoch
+    /// ([`Engine::split_epoch`]) is no longer `split_epoch`, or a split is
+    /// building over it; entries outside the unit are skipped.
+    Ingest {
+        /// The schema change's job.
+        job: u64,
+        /// The version every entry is written at.
+        at_ts: u64,
+        /// The unit's split epoch as the job saw it.
+        split_epoch: u64,
+        /// Logical keys (no version) and values.
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    },
 }
 
 /// Where a source stands.
@@ -513,6 +529,22 @@ impl SplitCmd {
                 e.u8(4);
                 e.u64(*job);
             }
+            SplitCmd::Ingest {
+                job,
+                at_ts,
+                split_epoch,
+                entries,
+            } => {
+                e.u8(5);
+                e.u64(*job);
+                e.u64(*at_ts);
+                e.u64(*split_epoch);
+                e.u32(len32(entries.len()));
+                for (k, v) in entries {
+                    e.bytes(k);
+                    e.bytes(v);
+                }
+            }
         }
         e.0
     }
@@ -544,6 +576,21 @@ impl SplitCmd {
                 }
             }
             4 => SplitCmd::Abort { job: d.u64()? },
+            5 => {
+                let job = d.u64()?;
+                let at_ts = d.u64()?;
+                let split_epoch = d.u64()?;
+                let n = d.count()?;
+                let entries = (0..n)
+                    .map(|_| Ok((d.bytes()?, d.bytes()?)))
+                    .collect::<Result<_>>()?;
+                SplitCmd::Ingest {
+                    job,
+                    at_ts,
+                    split_epoch,
+                    entries,
+                }
+            }
             _ => return Err(corrupt()),
         };
         Ok(c)
@@ -569,7 +616,8 @@ impl SplitCmd {
             SplitCmd::Build(s) => s.job,
             SplitCmd::Chunk { job, .. }
             | SplitCmd::Cutover { job, .. }
-            | SplitCmd::Abort { job } => *job,
+            | SplitCmd::Abort { job }
+            | SplitCmd::Ingest { job, .. } => *job,
         }
     }
 }
@@ -692,6 +740,11 @@ pub fn retenant_value(field: &[u8], value: &[u8], from: u64, to: u64) -> Option<
             } => {
                 move_key(lo);
                 move_key(hi);
+            }
+            SplitCmd::Ingest { entries, .. } => {
+                for (k, _) in entries.iter_mut() {
+                    move_key(k);
+                }
             }
             SplitCmd::Cutover { .. } | SplitCmd::Abort { .. } => return None,
         }
@@ -874,6 +927,17 @@ impl Shards {
     /// `unit`'s building job.
     pub(crate) fn building(&self, unit: UnitId) -> Option<Arc<SourceState>> {
         self.source(unit).filter(|s| s.phase == Phase::Building)
+    }
+
+    /// `unit`'s split epoch: the newest split or merge it was a source of
+    /// (0: none). An index backfill's entries carry the epoch they were
+    /// routed under (SE1663).
+    pub(crate) fn epoch_of(&self, unit: UnitId) -> u64 {
+        self.states(unit)
+            .iter()
+            .map(|s| s.spec.job)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Every job state of `unit`, by job.
@@ -1343,6 +1407,42 @@ impl Shards {
                 }
                 Ok(Vec::new())
             }
+            SplitCmd::Ingest {
+                job,
+                at_ts,
+                split_epoch,
+                entries,
+            } => {
+                if self.building(unit).is_some() || self.epoch_of(unit) != *split_epoch {
+                    tracing::warn!(
+                        unit = unit.0,
+                        job = *job,
+                        "shards: an index backfill's entries meet a changed split state; skipped"
+                    );
+                    return Ok(Vec::new());
+                }
+                let tenant = unit_tenant(unit);
+                let ts = keys::Ts(*at_ts);
+                let mut ops: Vec<BatchOp> = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    if unit_of_tenant_key(tenant, k) != unit {
+                        continue;
+                    }
+                    let mut value = Vec::with_capacity(v.len() + 1);
+                    crate::txn::mvcc::encode_value_into(&mut value, Some(v));
+                    ops.push(BatchOp::Put {
+                        cf: Cf::Data,
+                        key: keys::versioned(k, ts),
+                        value,
+                    });
+                }
+                for o in self.propagate(ops) {
+                    if let BatchOp::Put { cf, key, value } = o {
+                        batch.put(cf, key, value);
+                    }
+                }
+                Ok(Vec::new())
+            }
             SplitCmd::Cutover {
                 job,
                 voters,
@@ -1741,6 +1841,51 @@ impl crate::Engine {
         if let SplitCmd::Build(spec) = cmd {
             spec.validate()?;
         }
+        self.consensus()
+            .propose(unit, cmd.payload(unit), durability)
+    }
+
+    /// `unit`'s split epoch (SE1663): the newest split or merge job it was a
+    /// source of, 0 when none.
+    #[must_use]
+    pub fn split_epoch(&self, unit: UnitId) -> u64 {
+        self.shards().epoch_of(unit)
+    }
+
+    /// Proposes an index backfill's entries to `unit`, led here: one log
+    /// entry writing each as a version at `at_ts` ([`SplitCmd::Ingest`]).
+    ///
+    /// # Errors
+    /// 39470 when the unit's split epoch isn't `split_epoch` or a split is
+    /// building over it; 39110 when this node doesn't lead it; the log's.
+    pub fn propose_ingest(
+        &self,
+        unit: UnitId,
+        job: u64,
+        at_ts: u64,
+        split_epoch: u64,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        durability: crate::Durability,
+    ) -> Result<crate::log::Ticket> {
+        if self.leader_epoch(unit) == 0 {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                "this node doesn't lead the index entries' unit; retry on its leader",
+            ));
+        }
+        let sh = self.shards();
+        if sh.building(unit).is_some() || sh.epoch_of(unit) != split_epoch {
+            return Err(SprigError::new(
+                SprigCode::ShardBusy,
+                "the unit's shards changed since the schema change started",
+            ));
+        }
+        let cmd = SplitCmd::Ingest {
+            job,
+            at_ts,
+            split_epoch,
+            entries,
+        };
         self.consensus()
             .propose(unit, cmd.payload(unit), durability)
     }

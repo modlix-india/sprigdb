@@ -510,6 +510,20 @@ impl<B: VersionBackend> Versioner<B> {
         self
     }
 
+    /// Waits until every node serving `tenant` holds its catalog at
+    /// `version` or newer, through the barrier (at once without one). An
+    /// online schema change waits here before it relies on a state it
+    /// published (N2 M16, SE1661): the state is then the oldest in use.
+    ///
+    /// # Errors
+    /// The barrier's.
+    pub async fn hold(&self, tenant: TenantId, version: u64) -> Result<()> {
+        match &self.barrier {
+            Some(b) => b.hold(tenant, version).await,
+            None => Ok(()),
+        }
+    }
+
     /// The same versioner with a failpoint, for crash tests.
     #[must_use]
     #[doc(hidden)]

@@ -786,7 +786,7 @@ async fn an_online_build_records_a_job_that_a_quiet_owner_hands_over() {
     let j = &jobs[0];
     assert_eq!(
         (j.object, j.kind, j.state),
-        (object, JobKind::AddUnique, JobState::WriteOnly)
+        (object, JobKind::AddUnique, JobState::DeleteOnly)
     );
     assert_eq!(j.indexes, vec!["uk".to_owned()]);
     assert_eq!(j.owner, crate::engine::temp::owner());
@@ -878,4 +878,73 @@ async fn a_change_waits_for_a_split_of_its_table() {
         false,
     )
     .await;
+}
+
+/// SE1661: in F1's `delete_only` a write deletes the index's entries and
+/// adds none; at `write_only` (plain `IGNORED`) writes add them again.
+#[tokio::test]
+async fn delete_only_writes_delete_entries_and_add_none() {
+    let (e, mut f, _d) = sysbench(20).await;
+    let deleting = SBTEST.replace(
+        "PRIMARY KEY (`id`)",
+        &format!("PRIMARY KEY (`id`),\n  KEY `{NAME}` (`k`) IGNORED `sprig_state`='delete_only'"),
+    );
+    // A table-holding change builds the entries of the rows there are.
+    change(
+        &e,
+        &mut f,
+        &deleting,
+        &format!("ALTER TABLE sbtest1 ADD KEY {NAME} (k)"),
+        false,
+    )
+    .await;
+    let d = def_of(&f);
+    assert!(d.indexes.iter().any(|x| x.name == NAME && x.delete_only));
+    assert_eq!(entries(&e, &d).await, expected(&e, &d).await);
+    // A new row gets no entry; a deleted row's entry goes.
+    run(
+        &e,
+        &f,
+        "INSERT INTO sbtest1(id, k, c, pad) VALUES (1001, 777, 'x', 'y')",
+        &[],
+    )
+    .await
+    .unwrap();
+    run(&e, &f, "DELETE FROM sbtest1 WHERE id = 1", &[])
+        .await
+        .unwrap();
+    let (got, want) = (entries(&e, &d).await, expected(&e, &d).await);
+    assert_eq!(
+        want.len(),
+        got.len() + 1,
+        "only the new row's entry missing"
+    );
+    assert!(got.is_subset(&want), "no entry without its row");
+    // write_only: kept by writes again.
+    change(
+        &e,
+        &mut f,
+        &with_key(true),
+        &format!("ALTER TABLE sbtest1 ALTER INDEX {NAME} IGNORED"),
+        false,
+    )
+    .await;
+    let d2 = def_of(&f);
+    assert!(
+        d2.indexes
+            .iter()
+            .any(|x| x.name == NAME && !x.delete_only && x.ignored)
+    );
+    let before = entries(&e, &d2).await.len();
+    run(
+        &e,
+        &f,
+        "INSERT INTO sbtest1(id, k, c, pad) VALUES (1002, 778, 'x', 'y')",
+        &[],
+    )
+    .await
+    .unwrap();
+    let (got2, want2) = (entries(&e, &d2).await, expected(&e, &d2).await);
+    assert_eq!(got2.len(), before + 1, "the new row's entry written");
+    assert!(got2.is_subset(&want2));
 }

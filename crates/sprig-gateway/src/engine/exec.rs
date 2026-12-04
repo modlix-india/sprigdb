@@ -1450,7 +1450,8 @@ async fn conflict(
         }
     }
     for (ix, x) in def.indexes.iter().enumerate() {
-        if !x.unique || x.cols.iter().any(|&c| row[c].is_null()) {
+        // A `delete_only` index holds no entry to collide with (SE1661).
+        if !x.unique || x.delete_only || x.cols.iter().any(|&c| row[c].is_null()) {
             continue;
         }
         let Some((k, _)) = keys::index_entry(sp, def, ix, row) else {
@@ -1497,6 +1498,12 @@ async fn put_index_entry(
     row: &[Datum],
 ) -> Result<()> {
     let x = &def.indexes[ix];
+    // F1's `delete_only` (SE1661): writes delete the index's entries (as
+    // `delete_row` and `replace_row` do for every index) and add none, so
+    // a node still at the state before it can't leave an entry behind.
+    if x.delete_only {
+        return Ok(());
+    }
     let Some((k, v)) = keys::index_entry(sp, def, ix, row) else {
         return Err(SprigError::internal(
             "engine: an index value of the wrong type",

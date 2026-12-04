@@ -141,7 +141,8 @@ pub(crate) fn now_ms() -> u64 {
 
 impl DdlJob {
     /// A job that adds `indexes` to table `object`, owned by this process,
-    /// in `write_only` (the indexes are published and kept by writes).
+    /// in `delete_only` (the indexes are published; writes delete their
+    /// entries and add none until the build moves them on: SE1661).
     pub(crate) fn add_indexes(object: u32, indexes: &[&str], unique: bool) -> Self {
         let now = now_ms();
         Self {
@@ -152,7 +153,7 @@ impl DdlJob {
             } else {
                 JobKind::AddIndex
             },
-            state: JobState::WriteOnly,
+            state: JobState::DeleteOnly,
             indexes: indexes.iter().map(|s| (*s).to_owned()).collect(),
             write_only_ts: None,
             shards: BTreeMap::new(),

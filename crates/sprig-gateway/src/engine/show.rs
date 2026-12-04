@@ -200,15 +200,20 @@ pub(crate) fn with_counter_for(def: &Def, next: Option<u64>, mysql: bool) -> Str
 /// left out unless `show_auto` (`@sprig_show_auto_indexes = 1`), so schema
 /// tools never see them. Plans still read them; `EXPLAIN` names them.
 pub(crate) fn visible(def: Def, show_auto: bool) -> Def {
+    let mut d = def;
+    // An online change's state (SE1661) is the engine's own: a key in
+    // `delete_only` shows as the `IGNORED` key it is to users.
+    for k in &mut d.keys {
+        define::set_delete_only(k, false);
+    }
     if show_auto
-        || !def
+        || !d
             .keys
             .iter()
             .any(|k| sprig_common::names::is_auto_index(&k.name))
     {
-        return def;
+        return d;
     }
-    let mut d = def;
     d.keys
         .retain(|k| !sprig_common::names::is_auto_index(&k.name));
     d

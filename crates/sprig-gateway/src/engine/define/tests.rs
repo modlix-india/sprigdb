@@ -536,3 +536,34 @@ fn a_lob_takes_a_parenthesised_default_on_mysql() {
         shown(sql)
     );
 }
+
+/// SE1661: a key's F1 state is the engine's own option: read only from
+/// stored text (a user's statement can't write it), printed back, and
+/// moved on by `ALTER INDEX k IGNORED`.
+#[test]
+fn a_keys_delete_only_state_reads_from_stored_text_only() {
+    let stored = "CREATE TABLE `s1` (\n  `id` int(11) NOT NULL,\n  `b` int(11) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `k` (`b`) IGNORED `sprig_state`='delete_only'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+    let d = super::parse_stored(stored).unwrap();
+    let k = &d.keys[d.key("k").unwrap()];
+    assert!(k.ignored && super::delete_only(k));
+    assert_eq!(render(&d), stored, "printed back as stored");
+    // A user's statement doesn't take the option.
+    assert!(create(stored, &cx()).is_err());
+    // `ALTER INDEX k IGNORED`: write_only (still ignored).
+    let d2 = alter(&d, "alter table s1 alter index k ignored", &cx()).unwrap();
+    let k2 = &d2.keys[d2.key("k").unwrap()];
+    assert!(k2.ignored && !super::delete_only(k2));
+    // `NOT IGNORED` from delete_only: public, the state gone too.
+    let d3 = alter(&d, "alter table s1 alter index k not ignored", &cx()).unwrap();
+    let k3 = &d3.keys[d3.key("k").unwrap()];
+    assert!(!k3.ignored && !super::delete_only(k3));
+    // The engine's table definition reads the state.
+    let td = crate::engine::table::parse(
+        sprig_common::ids::ObjectId(5),
+        1,
+        sprig_common::ids::DbId(1),
+        stored,
+    )
+    .unwrap();
+    assert!(td.indexes[0].delete_only && td.indexes[0].ignored);
+}
