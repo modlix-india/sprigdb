@@ -322,6 +322,12 @@ impl Tx {
         self.t.get_snapshot(key)
     }
 
+    /// With `false`, scans leave the blocks they read from disk out of the
+    /// block cache (a whole-table pass: SE1753).
+    pub(crate) fn fill_cache(&mut self, fill: bool) {
+        self.t.set_fill_cache(fill);
+    }
+
     /// Up to `limit` entries of `[lo, hi)` at the read view, descending
     /// when `reverse`.
     ///

@@ -199,8 +199,10 @@ pub(crate) async fn analyze_on(
     let prev = stored(eng, tenant, object)?;
     let ff = sp.first_format;
 
-    // The rows.
+    // The rows. A pass over the whole table: the blocks it reads stay out
+    // of the block cache (SE1753).
     let mut tx = eng.begin(TxnOptions::default())?;
+    tx.fill_cache(false);
     let p = sp.rows();
     let end = keys::prefix_end(&p);
     let mut lo = p.clone();

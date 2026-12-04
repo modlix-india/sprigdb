@@ -80,6 +80,15 @@ num!(
     "The longest a write waits while the node is short of memory before it is refused with 39003, retryably, ms (write admission)"
 );
 
+num!(
+    COMMIT_WAIT_MS,
+    "memory.commit_wait_ms",
+    10_000,
+    0,
+    600_000,
+    "The longest a large commit (copies of 32 MiB or more) waits for the node to have its memory free before it is refused with 39003 and rolled back, ms; it holds its row locks meanwhile"
+);
+
 /// `memory.shrink_order`.
 pub(crate) static SHRINK_ORDER: Setting<Cow<'static, str>> = Setting {
     key: "memory.shrink_order",
@@ -117,6 +126,7 @@ pub(crate) fn config_from(live: &LiveSettings, dc: &DcId) -> Config {
         reserve_pct: live.get(&RESERVE_PCT, &ctx),
         reserve_min: live.get(&RESERVE_MIN_MB, &ctx) << 20,
         write_wait: Duration::from_millis(live.get(&WRITE_WAIT_MS, &ctx)),
+        commit_wait: Duration::from_millis(live.get(&COMMIT_WAIT_MS, &ctx)),
         ..Config::default()
     };
     let order = live.get(&SHRINK_ORDER, &ctx);

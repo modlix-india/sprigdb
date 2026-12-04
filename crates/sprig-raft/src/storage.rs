@@ -39,6 +39,15 @@ pub(crate) fn read_backs() -> (u64, u64) {
 /// (SE1114). A ready of committed entries (at most 64 MiB) is one call.
 const READ_CALL_BYTES: u64 = 64 << 20;
 
+/// The most bytes of written entries raft-rs hasn't handed to apply yet
+/// that a group keeps in memory past its tail (SE1752): a large entry the
+/// node just wrote is applied from memory, not read back from the log store
+/// (raft-engine's read decompresses its block and copies the entry out:
+/// twice or three times its size for a moment, on the leader and on every
+/// follower). Past this the oldest leave memory as before (a leader that
+/// can't commit keeps writing its log).
+const UNHANDED_MAX: usize = 256 << 20;
+
 /// Where a group's written entries are read back from.
 #[derive(Clone)]
 struct Reader {
@@ -78,6 +87,9 @@ pub(crate) struct GroupStorage {
     conf_floor: u64,
     /// raft-rs asked for a snapshot that isn't there yet.
     wanted: Cell<bool>,
+    /// The last entry raft-rs handed to apply ([`GroupStorage::set_handed`]);
+    /// `None` until the driver says.
+    handed: Option<u64>,
 }
 
 fn size_of(e: &Entry) -> u32 {
@@ -158,6 +170,16 @@ impl GroupStorage {
         }
     }
 
+    /// raft-rs handed the entries up to `index` to apply: written ones may
+    /// leave memory; later ones stay (up to [`UNHANDED_MAX`] past the tail)
+    /// until handed, so their apply doesn't read them back (SE1752).
+    pub(crate) fn set_handed(&mut self, index: u64) {
+        if self.handed.is_none_or(|h| h < index) {
+            self.handed = Some(index);
+            self.evict();
+        }
+    }
+
     fn evict(&mut self) {
         let Some(r) = &self.reader else {
             return;
@@ -165,6 +187,8 @@ impl GroupStorage {
         while self.held_bytes > self.tail_bytes
             && let Some(front) = self.entries.front()
             && front.index <= r.written
+            && (self.handed.is_none_or(|h| front.index <= h)
+                || self.held_bytes > self.tail_bytes.saturating_add(UNHANDED_MAX))
         {
             self.held_bytes -= front.data.len();
             self.entries.pop_front();

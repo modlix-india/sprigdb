@@ -6412,7 +6412,6 @@ dependencies = [
  "sprig-settings",
  "tantivy",
  "tokio",
- "tracing",
 ]
 
 [[package]]

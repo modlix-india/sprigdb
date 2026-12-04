@@ -18,6 +18,16 @@ pub trait StateMachine: Send {
     /// The state could not be written. The driver stops.
     fn apply(&mut self, entries: &[Entry]) -> Result<(), RaftError>;
 
+    /// [`StateMachine::apply`] given the entries to keep: a machine that
+    /// needs their data as its own can take it without a copy when nothing
+    /// else holds it (SE1752). By default, [`StateMachine::apply`].
+    ///
+    /// # Errors
+    /// As [`StateMachine::apply`].
+    fn apply_owned(&mut self, entries: Vec<Entry>) -> Result<(), RaftError> {
+        self.apply(&entries)
+    }
+
     /// Answers a read against the current state (the driver calls it once
     /// the read's index is applied).
     fn query(&self, q: &[u8]) -> Vec<u8>;

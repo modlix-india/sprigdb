@@ -196,17 +196,33 @@ impl DataKey {
     /// # Errors
     /// No randomness for the nonce.
     pub fn seal(&self, name: &str, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal_built(name, plain.len(), |out| out.extend_from_slice(plain))
+    }
+
+    /// Seals as the object `name` the body `build` appends to the buffer it
+    /// is given (about `len` bytes): the body is written once, where it is
+    /// sealed (SE1751: a segment's entries go straight in, each dropped
+    /// once copied, with no separate body).
+    ///
+    /// # Errors
+    /// No randomness for the nonce.
+    pub fn seal_built(
+        &self,
+        name: &str,
+        len: usize,
+        build: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<Vec<u8>> {
         let mut nonce = [0u8; 12];
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| err("no randomness"))?;
         // One buffer, sealed where it lies: a copy of the body and the
         // tag's append (a reallocation) held a large segment three times.
-        let mut out = Vec::with_capacity(HEAD + plain.len() + 16);
+        let mut out = Vec::with_capacity(HEAD + len + 16);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.id);
         out.extend_from_slice(&nonce);
-        out.extend_from_slice(plain);
+        build(&mut out);
         let tag = self
             .seal
             .seal_in_place_separate_tag(
@@ -276,6 +292,31 @@ mod tests {
         assert!(other.open("a/b", &s).is_err(), "another tenant's key");
         assert_eq!(k.chunk_name(b"x"), k.chunk_name(b"x"));
         assert_ne!(k.chunk_name(b"x"), other.chunk_name(b"x"));
+    }
+
+    /// A segment sealed as it is built opens to the body
+    /// `encode_segment` writes, and decodes to its entries.
+    #[test]
+    fn a_segment_sealed_as_built_is_the_segment() {
+        use crate::archive::{decode_segment, encode_segment, encode_segment_into, segment_len};
+        use sprig_engine::log::LogEntry;
+        let k = derive(&[7u8; 32], 5).unwrap();
+        let entries = vec![
+            LogEntry::new(1, 4, b"four".to_vec()),
+            LogEntry::new(1, 6, vec![9u8; 300_000]),
+            LogEntry::new(2, 7, Vec::new()),
+        ];
+        let body = encode_segment(3, &entries);
+        assert_eq!(segment_len(&entries), body.len());
+        let sealed = k
+            .seal_built("t/log/s", segment_len(&entries), |out| {
+                encode_segment_into(out, 3, entries.clone());
+            })
+            .unwrap();
+        assert_eq!(k.open("t/log/s", &sealed).unwrap(), body);
+        let got = decode_segment(3, &body).unwrap();
+        let idx: Vec<(u64, usize)> = got.iter().map(|a| (a.index, a.data.len())).collect();
+        assert_eq!(idx, vec![(4, 4), (6, 300_000), (7, 0)]);
     }
 
     #[test]

@@ -341,6 +341,50 @@ fn rocks_cache_only_reads_would_block() {
 /// must see every later write, on every thread, across flushes and
 /// compactions, and the store must close (and open again) with cursors
 /// still kept.
+/// A scan that doesn't fill the block cache (statistics: SE1753) reads
+/// every row from disk and leaves the cache as it was; the same scan
+/// filling it puts the blocks there.
+#[test]
+fn rocks_scans_without_cache_fill_leave_the_cache_alone() {
+    let dir = TempDir::new("nofill");
+    let opts = RocksOptions {
+        block_cache_bytes: 64 << 20,
+        ..RocksOptions::default()
+    };
+    let used = {
+        let s = RocksStore::open(dir.path(), &opts).unwrap();
+        let mut b = StoreBatch::new();
+        for i in 0u32..20_000 {
+            b.put(
+                Cf::Data,
+                keys::versioned(&i.to_be_bytes(), Ts(1)),
+                vec![7u8; 200],
+            );
+        }
+        s.write(&b, WalMode::On).unwrap();
+        s.flush_all().unwrap();
+        s.block_cache_stats().used
+    };
+    let s = RocksStore::open(dir.path(), &opts).unwrap();
+    let before = s.block_cache_stats().used;
+    let cold = IterOpts {
+        no_cache_fill: true,
+        ..IterOpts::default()
+    };
+    assert_eq!(scan(&s, Cf::Data, cold, false).len(), 20_000);
+    let after_cold = s.block_cache_stats().used;
+    assert!(
+        after_cold < before + (1 << 20),
+        "a scan without fill grew the cache {before} -> {after_cold} (written with {used})"
+    );
+    assert_eq!(scan(&s, Cf::Data, IterOpts::default(), false).len(), 20_000);
+    let after_warm = s.block_cache_stats().used;
+    assert!(
+        after_warm > after_cold + (2 << 20),
+        "a filling scan put {after_cold} -> {after_warm} in the cache"
+    );
+}
+
 #[test]
 fn rocks_kept_point_cursors_see_later_writes() {
     let dir = TempDir::new("kept");

@@ -238,6 +238,10 @@ pub struct IterOpts {
     pub prefix_same_as_start: bool,
     /// Memory only, or disk too.
     pub tier: ReadTier,
+    /// Blocks read from disk don't go into the block cache: a scan of a
+    /// whole table (statistics) would push out what point reads use
+    /// (SE1753).
+    pub no_cache_fill: bool,
 }
 
 impl IterOpts {

@@ -188,6 +188,11 @@ pub struct Config {
     /// The longest a write waits for memory before it is refused (write
     /// admission, [`Governor::admit_write`]).
     pub write_wait: Duration,
+    /// The longest a large commit waits for its copies to fit
+    /// ([`Governor::wait_free`]) before it is refused: it holds its row
+    /// locks meanwhile, so it waits less than a statement's first write
+    /// (SE1756).
+    pub commit_wait: Duration,
 }
 
 impl Default for Config {
@@ -210,6 +215,7 @@ impl Default for Config {
             rebalance_ratio: 2.0,
             min_miss_rate: f64::from(1u32 << 20) / 10.0,
             write_wait: Duration::from_secs(30),
+            commit_wait: Duration::from_secs(10),
         }
     }
 }
@@ -590,6 +596,12 @@ impl Governor {
         self.lock().cfg.write_wait
     }
 
+    /// The longest a large commit waits for its copies (`Config::commit_wait`).
+    #[must_use]
+    pub fn commit_wait(&self) -> Duration {
+        self.lock().cfg.commit_wait
+    }
+
     /// Whether new writes would wait now ([`Governor::admit_write`]'s
     /// test), for callers that wait asynchronously: a large request before
     /// it is parsed. One atomic load without pressure.
@@ -635,8 +647,9 @@ impl Governor {
     /// gave back stays with the allocator until a trim: meanwhile the
     /// pressure hooks ask for one at most once a second, and `between`
     /// runs every 20 ms (the engine lets applied commits go). Counted as a
-    /// write wait. `Err` gives how long it waited (`Config::write_wait`):
-    /// refuse the commit, retryably. Without a known limit, no wait.
+    /// write wait. `Err` gives how long it waited (`Config::commit_wait`:
+    /// the commit holds its locks meanwhile): refuse the commit, retryably.
+    /// Without a known limit, no wait.
     ///
     /// # Errors
     /// The node never had the room within the wait.
@@ -664,7 +677,7 @@ impl Governor {
             return Ok(());
         }
         let started = Instant::now();
-        let max = self.write_wait();
+        let max = self.commit_wait();
         metrics::counter!("sprig_memory_write_waits_total").increment(1);
         let got = loop {
             if self.due(&self.hook_at, HOOK_EVERY_MS) {

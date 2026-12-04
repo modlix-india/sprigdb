@@ -89,6 +89,34 @@ fn unwritten_entries_stay_until_written() {
     assert_eq!(read(&s, 58, 61), vec![58, 59, 60]);
 }
 
+/// A written entry raft-rs hasn't handed to apply yet stays in memory past
+/// the tail (its apply reads no log back: SE1752), until it is handed.
+#[test]
+fn written_entries_stay_until_handed_to_apply() {
+    let (log, ents) = written(50);
+    let mut s = GroupStorage::default();
+    s.append(&ents);
+    s.read_from(Arc::clone(&log) as Arc<dyn LogStore>, 7, 0);
+    s.set_handed(50);
+    assert!(s.entries.is_empty(), "handed and written: gone");
+    // A large entry, written and committed but not handed yet.
+    let big = ent(51, 6, 8 << 20);
+    s.append(std::slice::from_ref(&big));
+    let mut b = WriteBatch::default();
+    b.group(7).entries = vec![big.clone()];
+    log.write(&b, true).unwrap();
+    s.set_written(51);
+    assert_eq!(s.entries.len(), 1, "written, not handed: kept");
+    assert_eq!(
+        s.entries[0].data.as_ptr(),
+        big.data.as_ptr(),
+        "the same bytes"
+    );
+    s.set_handed(51);
+    assert!(s.entries.is_empty(), "handed: gone");
+    assert_eq!(read(&s, 51, 52), vec![51]);
+}
+
 #[test]
 fn an_append_that_replaces_read_back_entries_starts_over_there() {
     let (log, ents) = written(30);

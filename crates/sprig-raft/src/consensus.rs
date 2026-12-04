@@ -371,7 +371,25 @@ impl StateMachine for UnitMachine {
     fn apply(&mut self, entries: &[Entry]) -> std::result::Result<(), RaftError> {
         let es: Vec<LogEntry> = entries
             .iter()
-            .map(|e| LogEntry::new(e.term, e.index, e.data.to_vec()))
+            .map(|e| {
+                LogEntry::new(e.term, e.index, e.data.to_vec())
+                    .with_synced(crate::node::needs_sync(e))
+            })
+            .collect();
+        self.sm
+            .apply(self.unit, &es)
+            .map_err(|e| RaftError::Storage(e.to_string()))
+    }
+
+    /// The entries' data moves into the engine's entries: no copy of a
+    /// large commit's payload when the node holds it nowhere else (SE1752).
+    fn apply_owned(&mut self, entries: Vec<Entry>) -> std::result::Result<(), RaftError> {
+        let es: Vec<LogEntry> = entries
+            .into_iter()
+            .map(|e| {
+                let synced = crate::node::needs_sync(&e);
+                LogEntry::new(e.term, e.index, Vec::from(e.data)).with_synced(synced)
+            })
             .collect();
         self.sm
             .apply(self.unit, &es)

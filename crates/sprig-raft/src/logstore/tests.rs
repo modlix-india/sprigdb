@@ -542,3 +542,58 @@ fn note_blobs_go_out_come_back_and_cut_a_torn_tail() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A large entry is written as a [`WriteEntry`] (SE1752): the same bytes as
+/// the plain entry, with the batch's buffer reserved for raft-engine's
+/// compression; it reads back whole, compressed and not, beside small ones.
+#[test]
+fn a_large_entry_is_written_reserved_and_reads_back() {
+    let mut big = ent(2, 1);
+    big.data = (0..(RESERVE_MIN + 7))
+        .map(|i| u8::try_from(i % 13).unwrap_or(0))
+        .collect::<Vec<u8>>()
+        .into();
+    // A read parses every field as raft-proto does.
+    let mut full = big.clone();
+    full.set_entry_type(raft::prelude::EntryType::EntryConfChangeV2);
+    full.context = b"ctx".to_vec().into();
+    full.sync_log = true;
+    let bytes = protobuf::Message::write_to_bytes(&full).unwrap();
+    let read: ReadEntry = protobuf::Message::parse_from_bytes(&bytes).unwrap();
+    assert_eq!(read.0, full);
+    assert_eq!(read.0.data.len(), RESERVE_MIN + 7);
+    assert!(<ReadEntry as protobuf::Message>::parse_from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    let mut plain = vec![0u8; 16];
+    protobuf::Message::write_to_vec(&big, &mut plain).unwrap();
+    let mut reserved = vec![0u8; 16];
+    protobuf::Message::write_to_vec(&WriteEntry(big.clone()), &mut reserved).unwrap();
+    assert_eq!(plain, reserved, "the same bytes");
+    assert!(
+        reserved.capacity() >= 3 * reserved.len(),
+        "{} for {}",
+        reserved.capacity(),
+        reserved.len()
+    );
+    let dir = std::env::temp_dir().join(format!("sprig-raft-large-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let s = EngineLogStore::open(&dir, SyncMode::Full, None).unwrap();
+        s.write(
+            &batch(vec![GroupWrite {
+                group: 1,
+                entries: vec![ent(1, 1), big.clone(), ent(3, 1)],
+                hard_state: Some(hs(1, 3)),
+                ..GroupWrite::default()
+            }]),
+            true,
+        )
+        .unwrap();
+        let got = s.entries(1, 1, 4).unwrap();
+        assert_eq!(got, vec![ent(1, 1), big.clone(), ent(3, 1)]);
+    }
+    let s = EngineLogStore::open(&dir, SyncMode::Full, None).unwrap();
+    let r = s.recover().unwrap();
+    assert_eq!(r[0].entries, vec![ent(1, 1), big, ent(3, 1)]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}

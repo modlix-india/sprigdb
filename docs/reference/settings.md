@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-569 settings in 56 groups.
+570 settings in 56 groups.
 
 ## `advisor`
 
@@ -542,6 +542,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
+| `memory.commit_wait_ms` | int | `10000` | dc, global (operator only) | 0 to 600000 | live | The longest a large commit (copies of 32 MiB or more) waits for the node to have its memory free before it is refused with 39003 and rolled back, ms; it holds its row locks meanwhile |
 | `memory.floors_mb` | text | `block_cache=32,memtables=32,query=16,txn=8` | dc, global (operator only) | - | live | The least memory each class keeps, as class=MiB pairs (the classes of memory.shrink_order, and query, txn, index) |
 | `memory.max_pct` | int | `75` | dc, global (operator only) | 10 to 95 | live | The most of the process's memory limit the node's memory governor gives the engine's caches and pools, percent |
 | `memory.reserve_min_mb` | int | `512` | dc, global (operator only) | 0 to 1048576 | live | The least memory the governor keeps free, MiB (never more than a quarter of the limit) |

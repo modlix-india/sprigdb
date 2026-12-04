@@ -1,6 +1,6 @@
 [package]
 name = "sprig-search"
-description = "SprigDB: Tantivy indexes, analyzers, search workers and query integration"
+description = "SprigDB: Full-text search on the storage engine's apply-time Tantivy indexes: definitions, analyzers, queries and highlights"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,6 @@ serde_json.workspace = true
 sprig-common.workspace = true
 sprig-settings.workspace = true
 tantivy.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

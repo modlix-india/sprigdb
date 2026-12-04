@@ -192,10 +192,29 @@ impl<'a> VersionScan<'a> {
     /// are logical keys or prefix bounds), in `dir` order.
     #[must_use]
     pub fn new(store: &'a dyn SortedStore, range: &KeyRange, dir: Dir, at: Ts) -> Self {
+        Self::new_filling(store, range, dir, at, true)
+    }
+
+    /// [`VersionScan::new`]; with `fill` false, blocks it reads from disk
+    /// stay out of the block cache (SE1753).
+    #[must_use]
+    pub fn new_filling(
+        store: &'a dyn SortedStore,
+        range: &KeyRange,
+        dir: Dir,
+        at: Ts,
+        fill: bool,
+    ) -> Self {
         let edge_from = edge_from(&range.start, range.end.as_deref());
         Self {
             store,
-            it: store.iter(Cf::Data, IterOpts::range(range)),
+            it: store.iter(
+                Cf::Data,
+                IterOpts {
+                    no_cache_fill: !fill,
+                    ..IterOpts::range(range)
+                },
+            ),
             dir,
             at,
             started: false,

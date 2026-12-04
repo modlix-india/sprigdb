@@ -23,7 +23,6 @@ const PROTOS: &[&str] = &[
     "sprig/internal/logic/v1/logic.proto",
     "sprig/internal/v1/queues.proto",
     "sprig/internal/v1/redis.proto",
-    "sprig/internal/v1/search.proto",
     "sprig/internal/v1/catalog.proto",
     "sprig/internal/v1/forward.proto",
     "sprig/internal/v1/streams.proto",

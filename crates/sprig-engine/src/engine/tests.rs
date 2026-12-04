@@ -809,12 +809,13 @@ fn governed_write_sets_take_room_from_caches_then_refuse_retryably() {
     );
     let mut t = e.begin(TxnOptions::default()).unwrap();
     let value = vec![7u8; 64 << 10];
-    // 1 MiB written costs 11 MiB at commit (the buffer and ten copies,
-    // SE901, p1-oom): past the pool's 6.4, taken from the block cache.
-    for i in 0..16 {
+    // 2 MiB written costs 12 MiB at commit (the buffer and five copies,
+    // SE901, p1-oom, SE1757): past the pool's 6.4, taken from the block
+    // cache.
+    for i in 0..32 {
         t.put(row_key(i), value.clone()).unwrap();
     }
-    assert!(t.charged_bytes() >= 11 << 20);
+    assert!(t.charged_bytes() >= 12 << 20);
     let block_now = gov.view(Class::BlockCache).cap;
     assert!(block_now < block_start, "the block cache gave room");
     let (rocks_block, _) = e.inner.rocks.as_ref().unwrap().memory_limits();
@@ -824,7 +825,7 @@ fn governed_write_sets_take_room_from_caches_then_refuse_retryably() {
     );
     // Keep writing until the governor can make no more room.
     let mut refused = None;
-    for i in 16..2000 {
+    for i in 32..2000 {
         // One statement per row, as a session's statements are: a refusal
         // rolls back only its own statement.
         t.begin_statement();
@@ -908,4 +909,59 @@ fn governed_row_locks_are_charged_and_refused_retryably() {
     assert!(t.charged_bytes() > 4 << 20);
     t.rollback();
     assert_eq!(e.budgets().txn.used(), 0, "given back at the end");
+}
+
+/// A large entry the log synced goes into the store in parts (SE1754) and
+/// ends exactly as one written whole: every write, and the applied index.
+#[test]
+fn a_large_synced_entry_applies_in_parts_like_a_whole_one() {
+    use crate::log::{LogEntry, Payload};
+    for synced in [true, false] {
+        let dir = TempDir::new("apply-parts");
+        let e = Engine::open(cfg(dir.path(), StoreKind::Rocks)).unwrap();
+        let unit = Engine::unit_of_tenant(77);
+        let mut p = Payload::new();
+        let part = u32::try_from(APPLY_PART_OPS).unwrap();
+        let n = 3 * part + 17;
+        for i in 0..n {
+            p.put(
+                Cf::Data,
+                &row_key_in(77, i32::try_from(i).unwrap()),
+                &i.to_be_bytes(),
+            );
+        }
+        p.delete(Cf::Data, &row_key_in(77, 5));
+        let sm = e.state_machine();
+        let before = sm.applied_index(unit).unwrap();
+        sm.apply(
+            unit,
+            &[LogEntry::new(1, before + 1, p.into_bytes()).with_synced(synced)],
+        )
+        .unwrap();
+        assert_eq!(sm.applied_index(unit).unwrap(), before + 1);
+        for i in [0u32, 6, part, n - 1] {
+            let got = e
+                .store()
+                .get(
+                    Cf::Data,
+                    &row_key_in(77, i32::try_from(i).unwrap()),
+                    ReadTier::All,
+                )
+                .unwrap()
+                .expect_ready()
+                .unwrap();
+            assert_eq!(
+                got.as_deref(),
+                Some(&i.to_be_bytes()[..]),
+                "row {i}, synced {synced}"
+            );
+        }
+        let gone = e
+            .store()
+            .get(Cf::Data, &row_key_in(77, 5), ReadTier::All)
+            .unwrap()
+            .expect_ready()
+            .unwrap();
+        assert!(gone.is_none(), "the delete after the puts, synced {synced}");
+    }
 }

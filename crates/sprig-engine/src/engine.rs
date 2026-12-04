@@ -298,16 +298,37 @@ impl StateMachine for StoreMachine {
                     )?);
                     continue;
                 }
-                let from = batch.ops().len();
-                log::payload::decode_into(&e.data, &mut batch)?;
-                Self::scan_ops(
-                    *unit,
-                    &tp,
-                    &batch.ops()[from..],
-                    &mut prepares,
-                    &mut part_max,
-                );
-                self.shards.mirror(*unit, &mut batch, from);
+                // A large entry the log has synced (a statement that changed
+                // a million rows) goes into the store in parts: the batch and
+                // RocksDB's copy of it hold at most a part, not the whole
+                // entry twice over (SE1754). Every write is idempotent
+                // (versioned puts, deletes) and the applied index goes in
+                // last: a crash between parts replays the entry from the log.
+                let (max_ops, max_bytes) = if e.synced {
+                    (APPLY_PART_OPS, APPLY_PART_BYTES)
+                } else {
+                    (usize::MAX, usize::MAX)
+                };
+                let mut pos = 0;
+                loop {
+                    let from = batch.ops().len();
+                    let done = log::payload::decode_some(
+                        &e.data, &mut pos, &mut batch, max_ops, max_bytes,
+                    )?;
+                    Self::scan_ops(
+                        *unit,
+                        &tp,
+                        &batch.ops()[from..],
+                        &mut prepares,
+                        &mut part_max,
+                    );
+                    self.shards.mirror(*unit, &mut batch, from);
+                    if done {
+                        break;
+                    }
+                    self.store.write(&batch, WalMode::Off)?;
+                    batch = StoreBatch::new();
+                }
             }
             batch.put(
                 Cf::Data,
@@ -394,6 +415,15 @@ fn notify_observers(
 
 /// An apply step this long is logged with where its time went.
 const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The most operations one store write of an apply step carries (SE1754):
+/// a 2,000,000-write `DELETE`'s entry held its batch (two allocations an
+/// operation) and RocksDB's write batch at once, about 370 bytes a write
+/// on top of the memtable.
+const APPLY_PART_OPS: usize = 32 << 10;
+
+/// ... or this many bytes of keys and values.
+const APPLY_PART_BYTES: usize = 16 << 20;
 
 /// Logs a slow apply step (at most once a second): the observers' lock
 /// wait, building the batch, the store write, the bookkeeping after it, and

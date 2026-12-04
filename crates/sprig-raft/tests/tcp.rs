@@ -141,10 +141,13 @@ async fn shared_listener(t: Arc<TcpTransport>, node: Node) -> SocketAddr {
 }
 
 fn run_cluster(tls: impl Fn(u64) -> Option<TlsConfig>) {
-    run_cluster_on(tls, false);
+    run_cluster_on(tls, false, 0);
 }
 
-fn run_cluster_on(tls: impl Fn(u64) -> Option<TlsConfig>, shared: bool) {
+/// Three nodes replicate 20 writes; with `pad`, every other write's entry
+/// is `pad` bytes long (the writer sends its data as a piece of its own,
+/// shared, and followers keep it in the frame's buffer: SE1750).
+fn run_cluster_on(tls: impl Fn(u64) -> Option<TlsConfig>, shared: bool, pad: usize) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -199,7 +202,11 @@ fn run_cluster_on(tls: impl Fn(u64) -> Option<TlsConfig>, shared: bool) {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         };
-        if let Ok(slot) = l.propose(1, toy::put(1, written), Durability::Strict)
+        let mut p = toy::put(1, written);
+        if pad > 0 && written % 2 == 1 {
+            p.resize(pad, u8::try_from(written).unwrap_or(0));
+        }
+        if let Ok(slot) = l.propose(1, p, Durability::Strict)
             && let Some(Ok(_)) = slot.wait_timeout(Duration::from_secs(5))
         {
             written += 1;
@@ -243,6 +250,17 @@ fn replicates_over_plain_tcp() {
 fn replicates_over_mutual_tls() {
     let pki = Pki::new();
     run_cluster(|id| Some(pki.tls(&format!("node{id}"))));
+}
+
+#[test]
+fn replicates_large_entries_over_plain_tcp() {
+    run_cluster_on(|_| None, false, 3 << 20);
+}
+
+#[test]
+fn replicates_large_entries_over_mutual_tls() {
+    let pki = Pki::new();
+    run_cluster_on(|id| Some(pki.tls(&format!("node{id}"))), false, 3 << 20);
 }
 
 #[test]
@@ -318,13 +336,13 @@ fn replicates_over_mutual_tls_with_node_identity() {
 
 #[test]
 fn replicates_through_a_shared_listener_in_plaintext() {
-    run_cluster_on(|_| None, true);
+    run_cluster_on(|_| None, true, 0);
 }
 
 #[test]
 fn replicates_through_a_shared_listener_with_node_identity() {
     let pki = Pki::new();
-    run_cluster_on(|id| Some(identity(&pki, id, id)), true);
+    run_cluster_on(|id| Some(identity(&pki, id, id)), true, 0);
 }
 
 #[test]

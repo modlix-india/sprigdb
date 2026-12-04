@@ -748,6 +748,9 @@ impl SortedStore for RocksStore {
         if opts.tier == ReadTier::CacheOnly {
             ro.set_read_tier(RocksTier::BlockCache);
         }
+        if opts.no_cache_fill {
+            ro.fill_cache(false);
+        }
         Box::new(RocksIter {
             it: self.db.raw_iterator_cf_opt(self.cf(cf), ro),
         })

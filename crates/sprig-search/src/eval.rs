@@ -26,10 +26,10 @@ use std::ops::Bound;
 use sprig_common::{Result, SprigCode, SprigError};
 
 use crate::def::{FieldDef, FieldKind, IndexDef};
+use crate::hits::Bucket;
 use crate::innodb::{self, Analyzer, DocId, Node, Op, Postings, Prefixed, Tok, UNINDEXED};
 use crate::query::{Lit, SearchQuery};
 use crate::schema::{Key, Val};
-use crate::search::Bucket;
 
 /// A document's values, field by field (a row's columns, a document's
 /// paths).
@@ -857,7 +857,7 @@ fn check(q: &Q, doc: &dyn DocValues, an: &Analyzer) -> bool {
 
 /// Postings of `inner` restricted to the documents of `allow`: a caller a
 /// row policy binds ranks with statistics of the rows it may see
-/// ([`crate::search::Scoring::Matched`]).
+/// ([`crate::hits::Scoring::Matched`]).
 pub struct Within<'a> {
     /// The index.
     pub inner: &'a dyn Postings,

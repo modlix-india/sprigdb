@@ -154,21 +154,41 @@ pub struct Archived {
 /// Encodes a segment body.
 #[must_use]
 pub fn encode_segment(unit: u64, entries: &[LogEntry]) -> Vec<u8> {
-    let n: usize = entries.iter().map(|e| e.data.len() + 20).sum();
-    let mut out = Vec::with_capacity(16 + n);
+    let mut out = Vec::with_capacity(segment_len(entries));
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&unit.to_be_bytes());
     for e in entries {
-        out.extend_from_slice(&e.index.to_be_bytes());
-        out.extend_from_slice(&entry_ts(&e.data).to_be_bytes());
-        out.extend_from_slice(
-            &u32::try_from(e.data.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
-        out.extend_from_slice(&e.data);
+        put_entry(&mut out, e);
     }
     out
+}
+
+/// The length of the segment body [`encode_segment`] writes for `entries`.
+#[must_use]
+pub fn segment_len(entries: &[LogEntry]) -> usize {
+    16 + entries.iter().map(|e| e.data.len() + 20).sum::<usize>()
+}
+
+/// [`encode_segment`] appended to `out`, each entry dropped once copied:
+/// a large entry is held twice for a moment at most, not three times
+/// (the entries, a body, the sealed copy: SE1751).
+pub fn encode_segment_into(out: &mut Vec<u8>, unit: u64, entries: Vec<LogEntry>) {
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&unit.to_be_bytes());
+    for e in entries {
+        put_entry(out, &e);
+    }
+}
+
+fn put_entry(out: &mut Vec<u8>, e: &LogEntry) {
+    out.extend_from_slice(&e.index.to_be_bytes());
+    out.extend_from_slice(&entry_ts(&e.data).to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(e.data.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(&e.data);
 }
 
 /// Decodes a segment body written for `unit`.
@@ -921,12 +941,15 @@ impl Archiver {
             }
             let first = floor + 1;
             let name = segment_name(u.0, u.0, first, last);
-            let body = encode_segment(u.0, &seg);
-            target.put(&name, &key.seal(&name, &body)?)?;
+            let entries = seg.len() as u64;
+            let len = segment_len(&seg);
+            let sealed = key.seal_built(&name, len, |out| encode_segment_into(out, u.0, seg))?;
+            target.put(&name, &sealed)?;
+            drop(sealed);
             write_head(target, &key, u, last)?;
             engine.set_log_floors(FLOOR, &[(u, last)])?;
             segs += 1;
-            n += seg.len() as u64;
+            n += entries;
             bytes += seg_bytes as u64;
             floor = last;
         }

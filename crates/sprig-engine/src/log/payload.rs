@@ -159,11 +159,33 @@ impl<'a> Reader<'a> {
 /// # Errors
 /// The payload is malformed.
 pub fn decode_into(data: &[u8], batch: &mut StoreBatch) -> Result<()> {
-    let mut r = Reader(data);
-    if r.byte()? != FORMAT {
+    decode_some(data, &mut 0, batch, usize::MAX, usize::MAX).map(|_| ())
+}
+
+/// [`decode_into`] in parts: the operations from byte `*pos` of `data` (0:
+/// its start, with the format byte) until `batch` holds `max_ops`
+/// operations or `max_bytes` bytes; `*pos` is then where the next call
+/// goes on. True once the payload is done (SE1754: a large entry is applied
+/// in parts).
+///
+/// # Errors
+/// The payload is malformed.
+pub fn decode_some(
+    data: &[u8],
+    pos: &mut usize,
+    batch: &mut StoreBatch,
+    max_ops: usize,
+    max_bytes: usize,
+) -> Result<bool> {
+    let mut r = Reader(data.get(*pos..).ok_or_else(Reader::bad)?);
+    if *pos == 0 && r.byte()? != FORMAT {
         return Err(Reader::bad());
     }
     while !r.0.is_empty() {
+        if batch.ops().len() >= max_ops || batch.bytes() >= max_bytes {
+            *pos = data.len() - r.0.len();
+            return Ok(false);
+        }
         match r.byte()? {
             PUT => {
                 let cf = r.cf()?;
@@ -187,7 +209,8 @@ pub fn decode_into(data: &[u8], batch: &mut StoreBatch) -> Result<()> {
             _ => return Err(Reader::bad()),
         }
     }
-    Ok(())
+    *pos = data.len();
+    Ok(true)
 }
 
 /// The payload's only operation when it is exactly one put: its column
@@ -364,6 +387,55 @@ mod tests {
         let bytes = p.into_bytes();
         assert_eq!(notes(&bytes).unwrap(), vec![&b"one"[..], &b"two"[..]]);
         assert!(decode_into(&[1, 1, 0, 5, b'x'], &mut StoreBatch::new()).is_err());
+    }
+
+    /// Decoding in parts (SE1754) gives the operations of one decode, in
+    /// order, each part at most the limit (or the bytes limit's first
+    /// operation past it).
+    #[test]
+    fn decoding_in_parts_gives_the_same_operations() {
+        let mut p = Payload::new();
+        for i in 0u32..1000 {
+            if i % 3 == 0 {
+                p.delete(Cf::Data, &i.to_be_bytes());
+            } else {
+                p.put(
+                    Cf::Data,
+                    &i.to_be_bytes(),
+                    &[u8::try_from(i % 251).unwrap_or(0); 40],
+                );
+            }
+            if i % 100 == 0 {
+                p.note(b"n");
+            }
+        }
+        let bytes = p.into_bytes();
+        let mut whole = StoreBatch::new();
+        decode_into(&bytes, &mut whole).unwrap();
+        for (ops, by) in [(7, usize::MAX), (usize::MAX, 500), (1, 1)] {
+            let mut got: Vec<BatchOp> = Vec::new();
+            let mut pos = 0;
+            let mut parts = 0;
+            loop {
+                let mut b = StoreBatch::new();
+                let done = decode_some(&bytes, &mut pos, &mut b, ops, by).unwrap();
+                assert!(b.ops().len() <= ops, "{} ops", b.ops().len());
+                got.extend(b.ops().iter().cloned());
+                parts += 1;
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(got, whole.ops(), "limits {ops}/{by}");
+            assert!(parts > 1);
+        }
+        // A batch already full takes nothing, and the next call goes on.
+        let mut b = StoreBatch::new();
+        let mut pos = 0;
+        assert!(!decode_some(&bytes, &mut pos, &mut b, 0, usize::MAX).unwrap());
+        assert_eq!(pos, 1);
+        assert!(decode_some(&bytes, &mut pos, &mut b, usize::MAX, usize::MAX).unwrap());
+        assert_eq!(b.ops(), whole.ops());
     }
 
     #[test]

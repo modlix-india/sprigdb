@@ -13,6 +13,86 @@ pub mod tcp;
 pub trait Transport: Send + Sync {
     /// Sends `frame` to `to` without blocking.
     fn send(&self, to: NodeId, frame: Vec<u8>);
+
+    /// Sends a frame given in pieces ([`FrameBytes`]): a large log entry's
+    /// bytes are the node's own, shared by every peer's frame. By default
+    /// the pieces are joined into one buffer for [`Transport::send`]; the
+    /// TCP transport writes them as they are (SE1750).
+    fn send_frame(&self, to: NodeId, frame: FrameBytes) {
+        self.send(to, frame.into_vec());
+    }
+}
+
+/// An encoded frame as pieces sent one after another. A log entry's data
+/// of [`FrameBytes::SHARE_MIN`] bytes or more is a piece of its own that
+/// shares the entry's bytes (a reference count, not a copy): a large
+/// commit's entry is not copied once for each follower (SE1750).
+#[derive(Debug, Clone, Default)]
+pub struct FrameBytes {
+    parts: Vec<bytes::Bytes>,
+    len: usize,
+}
+
+impl FrameBytes {
+    /// Entry data at least this long is shared, not copied, into a frame.
+    pub const SHARE_MIN: usize = 64 << 10;
+
+    /// A frame of one piece.
+    #[must_use]
+    pub fn from_vec(b: Vec<u8>) -> Self {
+        let len = b.len();
+        Self {
+            parts: if len == 0 { Vec::new() } else { vec![b.into()] },
+            len,
+        }
+    }
+
+    /// The frame's length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the frame has no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The pieces, in order.
+    #[must_use]
+    pub fn parts(&self) -> &[bytes::Bytes] {
+        &self.parts
+    }
+
+    /// The frame in one buffer (the pieces copied, unless there is one).
+    #[must_use]
+    pub fn into_vec(mut self) -> Vec<u8> {
+        if self.parts.len() == 1 {
+            return Vec::from(self.parts.swap_remove(0));
+        }
+        let mut v = Vec::with_capacity(self.len);
+        for p in &self.parts {
+            v.extend_from_slice(p);
+        }
+        v
+    }
+
+    /// Appends `b`, copied.
+    pub(crate) fn put(&mut self, b: Vec<u8>) {
+        if !b.is_empty() {
+            self.len += b.len();
+            self.parts.push(b.into());
+        }
+    }
+
+    /// Appends `b`, shared.
+    pub(crate) fn share(&mut self, b: bytes::Bytes) {
+        if !b.is_empty() {
+            self.len += b.len();
+            self.parts.push(b);
+        }
+    }
 }
 
 /// Nodes in one process, connected directly. Links can be cut for tests.

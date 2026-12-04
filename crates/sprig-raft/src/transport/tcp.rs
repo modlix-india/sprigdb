@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::NodeId;
 use crate::node::Node;
-use crate::transport::Transport;
+use crate::transport::{FrameBytes, Transport};
 
 /// The ALPN protocol a Raft connection offers over TLS.
 pub const ALPN: &[u8] = b"sprig-raft/1";
@@ -60,7 +60,7 @@ const LATE_FRAME: Duration = Duration::from_millis(300);
 const LATE_LOG_EVERY: Duration = Duration::from_secs(5);
 
 /// A frame and when it was queued.
-type Queued = (std::time::Instant, Vec<u8>);
+type Queued = (std::time::Instant, FrameBytes);
 
 /// Mutual TLS for the transport: the client side presents this node's
 /// certificate, the server side requires the peer's (the configs say how
@@ -534,6 +534,10 @@ impl TcpTransport {
 
 impl Transport for TcpTransport {
     fn send(&self, to: NodeId, frame: Vec<u8>) {
+        self.send_frame(to, FrameBytes::from_vec(frame));
+    }
+
+    fn send_frame(&self, to: NodeId, frame: FrameBytes) {
         if self
             .cut
             .read()
@@ -736,15 +740,57 @@ impl Conn {
 
     async fn write_all(&mut self, b: &[u8]) -> io::Result<()> {
         match self {
-            Conn::Plain(s) => write_flush(s, b).await,
-            Conn::Tls(s) => write_flush(s.as_mut(), b).await,
+            Conn::Plain(s) => s.write_all(b).await,
+            Conn::Tls(s) => s.write_all(b).await,
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush().await,
+            Conn::Tls(s) => s.flush().await,
         }
     }
 }
 
-async fn write_flush<S: AsyncWrite + Unpin>(s: &mut S, b: &[u8]) -> io::Result<()> {
-    s.write_all(b).await?;
-    s.flush().await
+/// Writes queued frames: small pieces gathered in `buf`, a large piece (a
+/// large entry's data, shared with the node's log) written where it lies
+/// (SE1750). Returns the bytes written.
+async fn write_batch(
+    conn: &mut Conn,
+    buf: &mut Vec<u8>,
+    first: FrameBytes,
+    rx: &mut mpsc::Receiver<Queued>,
+) -> io::Result<usize> {
+    let mut sent = 0;
+    let mut next = Some(first);
+    while let Some(f) = next.take() {
+        buf.extend_from_slice(&u32::try_from(f.len()).unwrap_or(u32::MAX).to_le_bytes());
+        for p in f.parts() {
+            if p.len() < FrameBytes::SHARE_MIN {
+                buf.extend_from_slice(p);
+                continue;
+            }
+            if !buf.is_empty() {
+                conn.write_all(buf).await?;
+                sent += buf.len();
+                buf.clear();
+            }
+            conn.write_all(p).await?;
+            sent += p.len();
+        }
+        if sent + buf.len() < WRITE_CHUNK
+            && let Ok((_, f)) = rx.try_recv()
+        {
+            next = Some(f);
+        }
+    }
+    if !buf.is_empty() {
+        conn.write_all(buf).await?;
+        sent += buf.len();
+    }
+    conn.flush().await?;
+    Ok(sent)
 }
 
 async fn write_frames(
@@ -811,17 +857,16 @@ async fn write_frames(
                 );
             }
             buf.clear();
-            push_frame(&mut buf, &f);
-            while buf.len() < WRITE_CHUNK {
-                match rx.try_recv() {
-                    Ok((_, f)) => push_frame(&mut buf, &f),
-                    Err(_) => break,
-                }
-            }
             let began = std::time::Instant::now();
-            if conn.write_all(&buf).await.is_err() {
-                break;
+            let written = write_batch(&mut conn, &mut buf, f, &mut rx).await;
+            // A burst of frames gathered past the chunk: don't keep its
+            // buffer for good.
+            if buf.capacity() > 4 * WRITE_CHUNK {
+                buf = Vec::with_capacity(64 << 10);
             }
+            let Ok(written) = written else {
+                break;
+            };
             let took = began.elapsed();
             if took >= LATE_FRAME && late_logged.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
                 late_logged = Some(std::time::Instant::now());
@@ -829,15 +874,10 @@ async fn write_frames(
                     node = me,
                     peer = to,
                     took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-                    bytes = buf.len(),
+                    bytes = written,
                     "raft tcp: a write to a peer took long (the peer reads slowly)"
                 );
             }
         }
     }
-}
-
-fn push_frame(buf: &mut Vec<u8>, f: &[u8]) {
-    buf.extend_from_slice(&u32::try_from(f.len()).unwrap_or(u32::MAX).to_le_bytes());
-    buf.extend_from_slice(f);
 }

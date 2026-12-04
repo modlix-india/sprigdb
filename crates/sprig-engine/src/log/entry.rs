@@ -23,6 +23,12 @@ pub struct LogEntry {
     pub index: u64,
     /// The payload ([`super::Payload`]).
     pub data: Vec<u8>,
+    /// The log had synced this entry when it was handed to apply (a replica
+    /// writes a strict commit's entry with a sync before it applies it).
+    /// Only such an entry may go into the store in parts (SE1754): a part
+    /// a store flush kept could otherwise outlive the entry in a power
+    /// loss. Not encoded.
+    pub synced: bool,
     unknown: UnknownFields,
     cached: CachedSize,
 }
@@ -44,6 +50,13 @@ impl LogEntry {
             ..Self::default()
         }
     }
+
+    /// This entry, marked as synced by the log or not ([`LogEntry::synced`]).
+    #[must_use]
+    pub fn with_synced(mut self, synced: bool) -> Self {
+        self.synced = synced;
+        self
+    }
 }
 
 impl Clear for LogEntry {
@@ -51,6 +64,7 @@ impl Clear for LogEntry {
         self.term = 0;
         self.index = 0;
         self.data.clear();
+        self.synced = false;
         self.unknown.clear();
     }
 }

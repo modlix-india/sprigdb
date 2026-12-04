@@ -479,7 +479,7 @@ impl<'a> Run<'a> {
         path: &str,
         n: usize,
         bounds: Option<&[f64]>,
-    ) -> Result<Vec<sprig_search::search::Bucket>> {
+    ) -> Result<Vec<sprig_search::Bucket>> {
         let f = self
             .idx
             .fields

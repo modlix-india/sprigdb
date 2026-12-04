@@ -845,7 +845,7 @@ const TRANSFER_MAX_LAG: u64 = 1024;
 /// byte; every other entry is synced before it is acknowledged.
 const RELAXED: u8 = b'r';
 
-fn needs_sync(e: &Entry) -> bool {
+pub(crate) fn needs_sync(e: &Entry) -> bool {
     e.context.first() != Some(&RELAXED)
 }
 
@@ -2619,7 +2619,7 @@ impl Node {
                 let r = if batch.is_empty() {
                     Ok(())
                 } else {
-                    m.sm.apply(&batch)
+                    m.sm.apply_owned(std::mem::take(&mut batch))
                 };
                 if r.is_ok()
                     && let Some(&(i, t)) = ids.last()
@@ -3289,14 +3289,14 @@ impl Node {
         }
         w.mark(Step::Frames, 0);
         let mut decoded: Vec<Frame> = Vec::with_capacity(frames.len());
-        for bytes in &frames {
-            match Frame::decode(bytes) {
+        for bytes in frames {
+            // A large entry's data stays in the frame's buffer (SE1750).
+            match Frame::decode_shared(&bytes::Bytes::from(bytes)) {
                 Some(f) if f.to == self.inner.id => decoded.push(f),
                 Some(_) => {}
                 None => tracing::debug!(node = self.inner.id, "raft: malformed frame dropped"),
             }
         }
-        drop(frames);
         let superseded = coalesce_heartbeats(&mut decoded);
         if superseded > 0 {
             bump(&self.inner.counters.heartbeats_coalesced, superseded as u64);
@@ -4394,6 +4394,12 @@ impl Node {
                 .push(Item::Raft(gid, g.applied, m));
         }
         let committed = rd.take_committed_entries();
+        // Written entries up to here may leave memory; later ones are
+        // applied from memory, not read back (SE1752).
+        let handed = committed
+            .last()
+            .map_or(g.raw.raft.raft_log.applied, |e| e.index);
+        g.raw.mut_store().set_handed(handed);
         for rs in rd.take_read_states() {
             let mut b = [0u8; 8];
             let n = rs.request_ctx.len().min(8);
@@ -5575,7 +5581,7 @@ impl Node {
             items,
         };
         bump(&self.inner.counters.frames_sent, 1);
-        self.inner.transport.send(to, frame.encode());
+        self.inner.transport.send_frame(to, frame.encode_parts());
     }
 
     /// Step 4 for one group: after the write, the ready is persisted; a
@@ -5803,7 +5809,7 @@ impl Node {
                 .collect();
             if !data.is_empty() {
                 self.inner.watch.applied(data.len(), payload_bytes(&data));
-                m.sm.apply(&data)?;
+                m.sm.apply_owned(data)?;
             }
             if let Some(e) = run.last()
                 && e.index > m.applied
@@ -5926,7 +5932,7 @@ impl Node {
             };
             bump(&self.inner.counters.frames_sent, 1);
             bump(&self.inner.counters.messages_sent, n as u64);
-            self.inner.transport.send(to, frame.encode());
+            self.inner.transport.send_frame(to, frame.encode_parts());
         }
     }
 }

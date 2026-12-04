@@ -586,6 +586,243 @@ impl MessageExt for EntryExt {
     }
 }
 
+/// An entry at least this long is written as a [`WriteEntry`].
+const RESERVE_MIN: usize = 4 << 20;
+
+/// What a [`WriteEntry`] reserves beyond the batch it ends, for what the
+/// batch takes after it (other groups' entries, hard states).
+const RESERVE_SLACK: usize = 1 << 20;
+
+/// raft-engine's view of the entries a write batch holds when one is large
+/// ([`WriteEntryExt`]).
+struct WriteEntryExt;
+
+impl MessageExt for WriteEntryExt {
+    type Entry = WriteEntry;
+
+    fn index(e: &WriteEntry) -> u64 {
+        e.0.index
+    }
+}
+
+/// A raft-rs entry as a log write encodes it: the same bytes, but a large
+/// entry first reserves the batch's whole buffer. raft-engine compresses a
+/// batch where it lies, appending the compressed bytes after the plain
+/// ones, and asks for the room only then: an unreserved buffer moved the
+/// whole batch into a new one three times its size, so for a moment the
+/// leader held a large commit's batch twice (SE1752). The format and the
+/// bytes on disk are unchanged.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct WriteEntry(Entry);
+
+static WRITE_ENTRY_DEFAULT: std::sync::LazyLock<WriteEntry> =
+    std::sync::LazyLock::new(WriteEntry::default);
+
+impl protobuf::Clear for WriteEntry {
+    fn clear(&mut self) {
+        protobuf::Clear::clear(&mut self.0);
+    }
+}
+
+impl protobuf::Message for WriteEntry {
+    fn descriptor(&self) -> &'static protobuf::reflect::MessageDescriptor {
+        protobuf::Message::descriptor(&self.0)
+    }
+
+    fn is_initialized(&self) -> bool {
+        protobuf::Message::is_initialized(&self.0)
+    }
+
+    fn merge_from(
+        &mut self,
+        is: &mut protobuf::CodedInputStream<'_>,
+    ) -> protobuf::ProtobufResult<()> {
+        protobuf::Message::merge_from(&mut self.0, is)
+    }
+
+    fn write_to_with_cached_sizes(
+        &self,
+        os: &mut protobuf::CodedOutputStream<'_>,
+    ) -> protobuf::ProtobufResult<()> {
+        protobuf::Message::write_to_with_cached_sizes(&self.0, os)
+    }
+
+    fn compute_size(&self) -> u32 {
+        protobuf::Message::compute_size(&self.0)
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        protobuf::Message::get_cached_size(&self.0)
+    }
+
+    fn get_unknown_fields(&self) -> &protobuf::UnknownFields {
+        protobuf::Message::get_unknown_fields(&self.0)
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut protobuf::UnknownFields {
+        protobuf::Message::mut_unknown_fields(&mut self.0)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn default_instance() -> &'static Self {
+        &WRITE_ENTRY_DEFAULT
+    }
+
+    fn write_to_vec(&self, v: &mut Vec<u8>) -> protobuf::ProtobufResult<()> {
+        let size = protobuf::Message::compute_size(&self.0) as usize;
+        if size >= RESERVE_MIN {
+            // raft-engine's LZ4 step (lz4::append_compress_block) reserves,
+            // beyond the batch's `len` bytes, `len` more plus 4 plus LZ4's
+            // bound on the content (`len + len / 255 + 16`): room for about
+            // three times the batch. Reserved now, the batch is encoded and
+            // compressed in one buffer whose untouched room costs nothing.
+            let len = v.len() + size + RESERVE_SLACK;
+            let want = 3 * len + len / 255 + 20;
+            v.reserve(want.saturating_sub(v.len()));
+        }
+        protobuf::Message::write_to_vec(&self.0, v)
+    }
+}
+
+/// raft-engine's view of the entries a read gives back ([`ReadEntry`]).
+struct ReadEntryExt;
+
+impl MessageExt for ReadEntryExt {
+    type Entry = ReadEntry;
+
+    fn index(e: &ReadEntry) -> u64 {
+        e.0.index
+    }
+}
+
+/// The most a [`ReadEntry`] sizes an entry's buffer for before reading it:
+/// a damaged length then fails to read instead of reserving more.
+const PRESIZE_MAX: usize = 1 << 30;
+
+/// A raft-rs entry as a log read parses it: its data read into a buffer of
+/// its own size at once. protobuf's parser reads a field of 10 MB or more
+/// from a slice in growing steps, each copying what it has so far, so a
+/// large entry read back (the backup archive's read of a commit's entry, a
+/// lagging follower's) held about twice its size on top of raft-engine's
+/// decompressed block (SE1751).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ReadEntry(Entry);
+
+static READ_ENTRY_DEFAULT: std::sync::LazyLock<ReadEntry> =
+    std::sync::LazyLock::new(ReadEntry::default);
+
+impl protobuf::Clear for ReadEntry {
+    fn clear(&mut self) {
+        protobuf::Clear::clear(&mut self.0);
+    }
+}
+
+impl protobuf::Message for ReadEntry {
+    fn descriptor(&self) -> &'static protobuf::reflect::MessageDescriptor {
+        protobuf::Message::descriptor(&self.0)
+    }
+
+    fn is_initialized(&self) -> bool {
+        protobuf::Message::is_initialized(&self.0)
+    }
+
+    /// raft-proto's `Entry::merge_from`, but the data's buffer sized first.
+    fn merge_from(
+        &mut self,
+        is: &mut protobuf::CodedInputStream<'_>,
+    ) -> protobuf::ProtobufResult<()> {
+        use protobuf::wire_format::WireType::{WireTypeLengthDelimited, WireTypeVarint};
+        let e = &mut self.0;
+        while !is.eof()? {
+            let (field, wt) = is.read_tag_unpack()?;
+            match field {
+                1 if wt == WireTypeVarint => e.entry_type = is.read_enum()?,
+                2 if wt == WireTypeVarint => e.term = is.read_uint64()?,
+                3 if wt == WireTypeVarint => e.index = is.read_uint64()?,
+                4 if wt == WireTypeLengthDelimited => {
+                    let len = is.read_raw_varint32()?;
+                    let mut v = Vec::with_capacity((len as usize).min(PRESIZE_MAX));
+                    is.read_raw_bytes_into(len, &mut v)?;
+                    e.data = v.into();
+                }
+                5 if wt == WireTypeVarint => e.sync_log = is.read_bool()?,
+                6 => protobuf::rt::read_singular_proto3_carllerche_bytes_into(
+                    wt,
+                    is,
+                    &mut e.context,
+                )?,
+                1..=5 => return Err(protobuf::rt::unexpected_wire_type(wt)),
+                _ => protobuf::rt::read_unknown_or_skip_group(
+                    field,
+                    wt,
+                    is,
+                    protobuf::Message::mut_unknown_fields(e),
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    fn write_to_with_cached_sizes(
+        &self,
+        os: &mut protobuf::CodedOutputStream<'_>,
+    ) -> protobuf::ProtobufResult<()> {
+        protobuf::Message::write_to_with_cached_sizes(&self.0, os)
+    }
+
+    fn compute_size(&self) -> u32 {
+        protobuf::Message::compute_size(&self.0)
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        protobuf::Message::get_cached_size(&self.0)
+    }
+
+    fn get_unknown_fields(&self) -> &protobuf::UnknownFields {
+        protobuf::Message::get_unknown_fields(&self.0)
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut protobuf::UnknownFields {
+        protobuf::Message::mut_unknown_fields(&mut self.0)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn default_instance() -> &'static Self {
+        &READ_ENTRY_DEFAULT
+    }
+}
+
+/// raft-engine's read of `[lo, hi)` of `group` (stopping at `max` bytes),
+/// appended to `out`, each entry's data read into a buffer of its size
+/// ([`ReadEntry`]).
+fn fetch(
+    engine: &raft_engine::Engine<LogFs>,
+    group: GroupId,
+    lo: u64,
+    hi: u64,
+    max: Option<usize>,
+    out: &mut Vec<Entry>,
+) -> Result<usize, raft_engine::Error> {
+    let mut v: Vec<ReadEntry> = Vec::new();
+    let n = engine.fetch_entries_to::<ReadEntryExt>(group, lo, hi, max, &mut v)?;
+    out.extend(v.into_iter().map(|r| r.0));
+    Ok(n)
+}
+
 const KEY_HS: &[u8] = b"hs";
 const KEY_SNAP: &[u8] = b"snap";
 const KEY_TOMB: &[u8] = b"tomb";
@@ -714,7 +951,12 @@ impl EngineLogStore {
                     Some(b) => take_out(b, g, &w.entries)?,
                     None => Cow::Borrowed(&w.entries[..]),
                 };
-                lb.add_entries::<EntryExt>(g, &entries).map_err(enc)?;
+                if entries.iter().any(|e| e.data.len() >= RESERVE_MIN) {
+                    let large: Vec<WriteEntry> = entries.iter().cloned().map(WriteEntry).collect();
+                    lb.add_entries::<WriteEntryExt>(g, &large).map_err(enc)?;
+                } else {
+                    lb.add_entries::<EntryExt>(g, &entries).map_err(enc)?;
+                }
             }
             if let Some(hs) = &w.hard_state {
                 lb.put_message(g, KEY_HS.to_vec(), hs).map_err(enc)?;
@@ -860,8 +1102,7 @@ impl EngineLogStore {
                 let mut entries = on_fresh_thread(|| {
                     let mut entries = Vec::new();
                     if lo <= last {
-                        self.engine
-                            .fetch_entries_to::<EntryExt>(g, lo, last + 1, None, &mut entries)
+                        fetch(&self.engine, g, lo, last + 1, None, &mut entries)
                             .map_err(|e| engine_err("read", &e))?;
                     }
                     Ok(entries)
@@ -907,8 +1148,7 @@ impl EngineLogStore {
         'read: while from <= last {
             let batch = on_fresh_thread(|| {
                 let mut v = Vec::new();
-                self.engine
-                    .fetch_entries_to::<EntryExt>(g, from, last + 1, Some(SCAN_BATCH), &mut v)
+                fetch(&self.engine, g, from, last + 1, Some(SCAN_BATCH), &mut v)
                     .map_err(|e| engine_err("read", &e))?;
                 Ok(v)
             })?;
@@ -975,8 +1215,7 @@ impl EngineLogStore {
             let (lo, hi) = (from.max(first), to.min(last + 1));
             let mut out = Vec::new();
             if lo < hi {
-                self.engine
-                    .fetch_entries_to::<EntryExt>(group, lo, hi, max_bytes, &mut out)
+                fetch(&self.engine, group, lo, hi, max_bytes, &mut out)
                     .map_err(|e| engine_err("read", &e))?;
             }
             self.put_back(group, &mut out)?;
@@ -1180,8 +1419,7 @@ impl LogStore for EngineLogStore {
         while lo < hi {
             let batch = on_fresh_thread(|| {
                 let mut v = Vec::new();
-                self.engine
-                    .fetch_entries_to::<EntryExt>(group, lo, hi, Some(SCAN_BATCH), &mut v)
+                fetch(&self.engine, group, lo, hi, Some(SCAN_BATCH), &mut v)
                     .map_err(|e| engine_err("read", &e))?;
                 Ok(v)
             })?;

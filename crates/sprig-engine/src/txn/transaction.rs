@@ -436,6 +436,9 @@ pub struct Txn {
     /// are taken off), for the charge of what the lock table holds for it
     /// (SE1112).
     locks_made: usize,
+    /// Whether its scans put the blocks they read from disk into the block
+    /// cache ([`Txn::set_fill_cache`]).
+    fill_cache: bool,
 }
 
 /// The longest a transaction with participants on several units waits for
@@ -452,19 +455,19 @@ pub(crate) const CHARGE_CHUNK: usize = 256 << 10;
 pub(crate) const ENTRY_OVERHEAD: usize = 160;
 
 /// A commit holds its write set's bytes this many more times while it
-/// replicates and applies: the log payload, the Raft log's entry and
-/// raft-engine's encoded and compressed batch (whose buffer it reserves
-/// at about three times the entries), a frame for each of two replicas,
-/// the overlay and the apply's write batch. Measured on a 400,000-row
-/// one-table `UPDATE` (92 MB written) and a 2,000,000-write `DELETE`:
-/// the leader's resident set rose by about 10 times the bytes written
-/// plus [`COMMIT_ENTRY_OVERHEAD`] a write within half a second of the
-/// commit (SE901 counted three copies).
-pub(crate) const COMMIT_COPIES: usize = 10;
+/// replicates and applies: the log payload (shared by the Raft log's
+/// entry and both followers' frames), raft-engine's encoded and
+/// compressed batch, and the apply's parts. Measured at 8,192 MB caps on
+/// four statements (400,000-row and 1,000,000-row one-table `UPDATE`s, a
+/// 150,000-row join `UPDATE`, a 2,000,000-write `DELETE`): the leader's
+/// resident set rose by about 3.8 times the bytes written plus about 250
+/// bytes a write (SE1757; it was 10 times plus 170 before SE1750-SE1754,
+/// SE1301). Charged with a margin.
+pub(crate) const COMMIT_COPIES: usize = 5;
 
 /// What a commit holds per write beside its bytes: the overlay's entry,
-/// the unapplied key list, the payload's and write batch's framing.
-pub(crate) const COMMIT_ENTRY_OVERHEAD: usize = 192;
+/// the unapplied key list, the payload's framing, the apply's part.
+pub(crate) const COMMIT_ENTRY_OVERHEAD: usize = 256;
 
 /// The memory a write set of `bytes` in `entries` writes holds at its
 /// commit: the buffer (bytes and [`ENTRY_OVERHEAD`] a write) and the
@@ -496,6 +499,61 @@ pub(crate) const LOCK_COST: usize = 512;
 /// locks a few rows (every `SERIALIZABLE` read takes one) never touches the
 /// node-wide pool for them (SE1112).
 pub(crate) const FREE_LOCKS: usize = 4096;
+
+/// What a refused large transaction is told (SE1755): it needs about
+/// `need` bytes for `n` writes (or row locks) (`more`: at least that, a
+/// statement refused part way), the node's transactions could hold about
+/// `room` bytes; commit it in parts that take at most half of that room
+/// (rounded down to two significant figures; at least 1,000). `noun`
+/// names what `n` counts, `example` how to split. Empty for a transaction
+/// too small for splitting to help.
+pub(crate) fn split_hint(
+    need: usize,
+    more: bool,
+    n: usize,
+    room: u64,
+    noun: &str,
+    example: &str,
+) -> String {
+    if n < 2_000 || need == 0 {
+        return String::new();
+    }
+    let per = (need / n).max(1) as u64;
+    let mut part = (room / 2 / per).max(1_000);
+    let mut scale = 1;
+    while part >= 100 {
+        part /= 10;
+        scale *= 10;
+    }
+    let part = (part * scale).min(n as u64 / 2).max(1_000);
+    format!(
+        "; it needs {} {} MiB of memory and the node's transactions can hold about {} MiB now: do it in parts of about {} {noun} each, {}",
+        if more { "more than" } else { "about" },
+        need.div_ceil(1 << 20),
+        room >> 20,
+        group(part),
+        example.replace("{n}", &part.to_string())
+    )
+}
+
+/// How [`split_hint`] says to split a write.
+const SPLIT_WRITES: &str = "committing each (a write is a row, or an index entry, it changes), for example `UPDATE ... WHERE id BETWEEN a AND b` over key ranges, or `UPDATE ... LIMIT {n}` repeated until it changes nothing";
+
+/// How [`split_hint`] says to split a locking read.
+const SPLIT_LOCKS: &str = "for example `... WHERE id BETWEEN a AND b FOR UPDATE` over key ranges, each in a transaction of its own";
+
+/// `n` with thousands separators.
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// What `locks` record locks cost beyond [`FREE_LOCKS`].
 pub(crate) fn lock_cost(locks: usize) -> usize {
@@ -561,6 +619,7 @@ impl Txn {
             charge: None,
             admitted_seq: 0,
             locks_made: 0,
+            fill_cache: true,
         };
         // A consistent snapshot opens the view at once. (SERIALIZABLE with
         // snapshot isolation opens it when the first statement starts: see
@@ -607,6 +666,14 @@ impl Txn {
     #[must_use]
     pub fn options(&self) -> &TxnOptions {
         &self.opts
+    }
+
+    /// With `false`, this transaction's scans leave the blocks they read
+    /// from disk out of the block cache: a pass over a whole table (the
+    /// statistics' collection) would otherwise push out what point reads
+    /// keep there, and grow the cache's memory while it runs (SE1753).
+    pub fn set_fill_cache(&mut self, fill: bool) {
+        self.fill_cache = fill;
     }
 
     /// The read view's timestamp, if one is open.
@@ -835,15 +902,28 @@ impl Txn {
             wait()
         };
         got.map_err(|waited| {
+            let writes = self.writes.len();
+            let need = write_set_cost(self.writes.bytes(), writes);
+            let hint = split_hint(need, false, writes, self.pool_room(), "writes", SPLIT_WRITES);
             SprigError::new(
                 sprig_common::SprigCode::MemoryLimit,
                 format!(
-                    "the node is short of memory for this transaction's commit ({} MiB of copies): it waited {} ms and was rolled back; retry it, or commit smaller transactions",
+                    "the node is short of memory for this transaction's commit ({} MiB of copies): it waited {} ms and was rolled back; retry it, or commit smaller transactions{hint}",
                     copies >> 20,
                     waited.as_millis()
                 ),
             )
         })
+    }
+
+    /// About how much the node's transactions can hold now: the
+    /// transaction pool's limit (the governor grows it while the node has
+    /// room), or what this transaction holds if more.
+    fn pool_room(&self) -> u64 {
+        self.shared()
+            .txn_pool()
+            .map_or(0, |p| p.limit())
+            .max(self.charged_bytes())
     }
 
     /// Gives back what the write set no longer holds (after a rollback).
@@ -871,10 +951,33 @@ impl Txn {
         {
             return Ok(());
         }
+        let need = write_set_cost(self.writes.bytes(), self.writes.undo_len())
+            .saturating_add(lock_cost(self.locks_made));
+        // A statement that writes what it locks (an UPDATE takes a lock on
+        // each row it reads too) is told in writes; a locking read in locks.
+        let hint = if self.writes.undo_len().saturating_mul(4) >= self.locks_made {
+            split_hint(
+                need,
+                true,
+                self.writes.undo_len(),
+                self.pool_room(),
+                "writes",
+                SPLIT_WRITES,
+            )
+        } else {
+            split_hint(
+                need,
+                true,
+                self.locks_made,
+                self.pool_room(),
+                "row locks",
+                SPLIT_LOCKS,
+            )
+        };
         Err(self.statement_error(SprigError::new(
             sprig_common::SprigCode::MemoryLimit,
             format!(
-                "the node's transaction memory is full: the transaction's {} row locks and {} writes ({} MiB) don't fit; the statement was rolled back; retry it, or lock fewer rows at a time",
+                "the node's transaction memory is full: the transaction's {} row locks and {} writes ({} MiB) don't fit; the statement was rolled back; retry it, or lock fewer rows at a time{hint}",
                 self.locks_made,
                 self.writes.undo_len(),
                 self.charged_bytes() >> 20
@@ -1221,7 +1324,8 @@ impl Txn {
             let store: &mut dyn Visible = if let Some(v) = ext {
                 v
             } else {
-                local = VersionScan::new(self.path.store(), range, dir, at);
+                local =
+                    VersionScan::new_filling(self.path.store(), range, dir, at, self.fill_cache);
                 &mut local
             };
             let mut store_head = store.next_visible()?;
@@ -2342,10 +2446,27 @@ impl Txn {
         // buffered; full after the governor shrank every cache it could,
         // the statement is refused, retryably.
         if !self.charge_for(after, self.writes.undo_len() + 1) {
-            return Err(self.statement_error(SprigError::new(
-                sprig_common::SprigCode::MemoryLimit,
-                "the node's transaction memory is full: the statement was rolled back; retry it, or commit smaller transactions",
-            )));
+            let writes = self.writes.undo_len() + 1;
+            let hint = split_hint(
+                write_set_cost(after, writes).saturating_add(lock_cost(self.locks_made)),
+                true,
+                writes,
+                self.pool_room(),
+                "writes",
+                SPLIT_WRITES,
+            );
+            let msg = if hint.is_empty() {
+                "the node's transaction memory is full: the statement was rolled back; retry it, or commit smaller transactions".to_owned()
+            } else {
+                format!(
+                    "the node's transaction memory is full: the statement was rolled back after {} writes ({} MiB){hint}",
+                    group(writes as u64),
+                    after.div_ceil(1 << 20)
+                )
+            };
+            return Err(
+                self.statement_error(SprigError::new(sprig_common::SprigCode::MemoryLimit, msg))
+            );
         }
         self.writes.put(key, value);
         self.sync_weight();
@@ -2603,5 +2724,41 @@ impl Drop for Txn {
             self.rollback_inner();
             self.finish(Phase::Done);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{SPLIT_LOCKS, SPLIT_WRITES, group, split_hint};
+
+    /// A refused large transaction is told its memory and a part size that
+    /// takes half the room, in two significant figures (SE1755).
+    #[test]
+    fn a_large_refusal_says_how_to_split() {
+        assert_eq!(group(1_234_567), "1,234,567");
+        assert_eq!(group(999), "999");
+        // 400,000 writes needing 600 MiB, 450 MiB of room: 1,572 B a write,
+        // half the room is 150,000 writes.
+        let h = split_hint(600 << 20, false, 400_000, 450 << 20, "writes", SPLIT_WRITES);
+        assert!(h.contains("needs about 600 MiB"), "{h}");
+        assert!(h.contains("about 450 MiB"), "{h}");
+        assert!(h.contains("parts of about 150,000 writes each"), "{h}");
+        assert!(h.contains("LIMIT 150000"), "{h}");
+        // Never more than half the transaction, never under 1,000.
+        let h = split_hint(10 << 20, true, 4_000, 1 << 30, "writes", SPLIT_WRITES);
+        assert!(h.contains("about 2,000 writes"), "{h}");
+        assert!(h.contains("needs more than 10 MiB"), "{h}");
+        let h = split_hint(
+            900 << 20,
+            true,
+            1_000_000,
+            1 << 20,
+            "row locks",
+            SPLIT_LOCKS,
+        );
+        assert!(h.contains("about 1,000 row locks"), "{h}");
+        assert!(h.contains("FOR UPDATE"), "{h}");
+        // Small transactions get no hint.
+        assert!(split_hint(1 << 20, false, 100, 1 << 20, "writes", SPLIT_WRITES).is_empty());
     }
 }

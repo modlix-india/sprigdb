@@ -540,7 +540,8 @@ fn a_large_commit_waits_for_its_copies_to_fit_and_asks_for_a_trim() {
     let g = Governor::new(
         256 * MB,
         Config {
-            write_wait: Duration::from_millis(300),
+            commit_wait: Duration::from_millis(300),
+            write_wait: Duration::from_secs(60),
             ..cfg()
         },
     );
