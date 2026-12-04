@@ -69,6 +69,14 @@
 //!   reads and writes of units placed elsewhere as retryable (39110).
 //!   `off` (the default): every node holds every tenant unit, as before.
 //!   Every replica must use the same value.
+//! - `SPRIGDB_ENGINE_SHARD_PLACEMENT=own` (S1b, with placement on): a split
+//!   or merge writes each new shard unit a descriptor of its own (a copy of
+//!   the one its source follows) once it cuts over, so re-replication,
+//!   read copies and the balancer's moves treat it as a unit of its own and
+//!   a table's shards can live on different nodes; a retired shard source
+//!   loses its own. `tenant` (the default): new shards follow their
+//!   tenant's descriptor and are led on its home, as before (SE584). Any
+//!   node honours descriptors it finds either way.
 //! - `SPRIGDB_ENGINE_FAILURE_DOMAIN`: this node's failure domain (rack or
 //!   zone) for placement: a unit's voters sit in distinct domains. Unset:
 //!   a domain of its own.
@@ -295,6 +303,26 @@ fn raft_tls(id: u64) -> Result<Option<sprig_raft::tcp::TlsConfig>> {
     .map_err(|e| SprigError::internal(format!("{RAFT_TLS_DIR_VAR}: {e}")))
 }
 
+/// Shard units placed on their own (S1b): `own` or `tenant` (default).
+pub const SHARD_PLACEMENT_VAR: &str = "SPRIGDB_ENGINE_SHARD_PLACEMENT";
+
+/// Whether new shard units get descriptors of their own
+/// ([`SHARD_PLACEMENT_VAR`] `own`, with placement on).
+#[must_use]
+pub fn shard_placement_own() -> bool {
+    shard_placement_from(|k| std::env::var(k).ok())
+}
+
+fn shard_placement_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    placement_from(&lookup)
+        && lookup(SHARD_PLACEMENT_VAR).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "own" | "on" | "true"
+            )
+        })
+}
+
 /// Whether units are placed per tenant on a replicated node
 /// ([`PLACEMENT_VAR`]).
 #[must_use]
@@ -394,8 +422,15 @@ pub fn start_placement(
     if let Some(dir) = unit_directory() {
         let _ = DC_STORE.set(Arc::clone(&dc));
         dir.on_removed(|unit| {
+            // Only the tenant's own descriptor goes with the tenant. A shard
+            // unit's own descriptor that goes (a merge took the shard, or it
+            // was folded back) leaves the shard following its tenant's
+            // again; the stale-replica sweep drops copies placed nowhere.
+            if tenant_of_unit(unit) != unit {
+                return;
+            }
             // Off the watch's task: dropping clears the units' keys.
-            tokio::task::spawn_blocking(move || drop_tenant_units(tenant_of_unit(unit)));
+            tokio::task::spawn_blocking(move || drop_tenant_units(unit));
         });
         tokio::spawn(sweep_deleted(
             Arc::clone(&dir),
@@ -719,7 +754,26 @@ pub(crate) fn tenant_of_unit(unit: u64) -> u64 {
     sprig_streams::seg::group_of_unit(unit).map_or(unit, |(t, _)| t)
 }
 
-/// Where a unit starts, from the descriptors: its tenant's voters; tenant
+/// The unit whose descriptor `unit` follows: its own when it has one (a
+/// shard unit placed on its own, S1b), else its tenant's (the tenant's own
+/// unit, its partition groups, and shard units placed with the tenant).
+pub(crate) fn placed_by(dir: &sprig_catalog::units::UnitDirectory, unit: u64) -> u64 {
+    if dir.get(unit).is_some_and(|d| d.unit == unit) {
+        unit
+    } else {
+        tenant_of_unit(unit)
+    }
+}
+
+/// The descriptor `unit` follows ([`placed_by`]).
+pub(crate) fn descriptor_of(
+    dir: &sprig_catalog::units::UnitDirectory,
+    unit: u64,
+) -> Option<sprig_catalog::units::UnitDescriptor> {
+    dir.get(placed_by(dir, unit))
+}
+
+/// Where a unit starts, from the descriptors: its own or its tenant's voters; tenant
 /// 0's (data no tenant owns) on every node; anything else not known yet.
 /// A unit not known yet has its descriptor read from the DC tier on
 /// `rt` (once per tenant every 2 s at most): a new tenant's home node
@@ -732,7 +786,7 @@ fn placement_of(
     rt: &tokio::runtime::Handle,
 ) -> sprig_raft::UnitPlacement {
     let tenant = tenant_of_unit(unit);
-    match dir.get(tenant) {
+    match descriptor_of(dir, unit) {
         Some(d) => sprig_raft::UnitPlacement::Voters(d.voters),
         None if tenant == 0 => sprig_raft::UnitPlacement::Static,
         None => {
@@ -1045,7 +1099,7 @@ fn preferred(all: &[u64], unit: u64) -> Option<u64> {
 
 fn preferred_any(all: &[u64], unit: u64) -> Option<u64> {
     if let Some(dir) = unit_directory() {
-        let d = dir.get(tenant_of_unit(unit))?;
+        let d = descriptor_of(&dir, unit)?;
         if sprig_streams::seg::group_of_unit(unit).is_some() {
             let mut voters = d.voters;
             voters.sort_unstable();
@@ -1256,6 +1310,8 @@ pub fn engine() -> Result<Engine> {
                     // opened the SQL backend (SE937).
                     crate::engine::fulltext::start(&e);
                     crate::engine::memgov::report_on(&e);
+                    // Deadlocks across nodes (SE43): replicated nodes only.
+                    crate::deadlock::start(&e, raft.as_ref().map(|r| r.id));
                     Ok(e)
                 }
                 Err(e) => {
@@ -1746,7 +1802,7 @@ pub fn units_report() -> serde_json::Value {
         .filter_map(|g| node.status(g))
         .map(|st| {
             let home = unit_directory()
-                .and_then(|d| d.get(tenant_of_unit(st.group)))
+                .and_then(|d| descriptor_of(&d, st.group))
                 .map(|d| d.home);
             serde_json::json!({
                 "unit": st.group,

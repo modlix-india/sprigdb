@@ -1,0 +1,72 @@
+// Deadlocks across nodes (N2 M14, SE43): every node reports its lock
+// waits that cross nodes to each tenant's detector on the tenant's home
+// node; the detector confirms a cycle's edges with their nodes and has
+// the youngest member aborted. On the peer listener (7403, mutual TLS).
+syntax = "proto3";
+
+package sprig.internal.v1;
+
+// A transaction as the whole cluster names it (sprig-engine GlobalTxn).
+message GlobalTxnId {
+  // The node that coordinates it.
+  uint64 node = 1;
+  // Its transaction id there.
+  uint64 id = 2;
+  // When it took its first lock (hybrid-clock timestamp).
+  uint64 start = 3;
+}
+
+// One wait: `waiter` waits for `holder` on `key`.
+message DeadlockEdge {
+  GlobalTxnId waiter = 1;
+  GlobalTxnId holder = 2;
+  // The physical key waited on.
+  bytes key = 3;
+  // An insert waiting for the holder's gap lock.
+  bool insert = 4;
+  // When the wait began, in the reporting node's clock's milliseconds.
+  uint64 since_ms = 5;
+}
+
+message DeadlockReportRequest {
+  uint64 tenant_id = 1;
+  // The reporting node.
+  uint64 node = 2;
+  // Rises with each report from the node (also across its restarts).
+  uint64 epoch = 3;
+  // The node's full set of edges for the tenant; empty clears it.
+  repeated DeadlockEdge edges = 4;
+}
+
+message DeadlockReportReply {
+  // False when the receiver no longer leads the tenant's unit (the
+  // reporter looks the home up again).
+  bool accepted = 1;
+}
+
+message DeadlockConfirmRequest {
+  uint64 tenant_id = 1;
+  GlobalTxnId waiter = 2;
+  GlobalTxnId holder = 3;
+}
+
+message DeadlockConfirmReply {
+  // The waiter still waits for the holder on this node.
+  bool waiting = 1;
+}
+
+message DeadlockAbortRequest {
+  uint64 tenant_id = 1;
+  GlobalTxnId victim = 2;
+}
+
+message DeadlockAbortReply {
+  // "wait_ended", "doomed" or "not_here".
+  string outcome = 1;
+}
+
+service DeadlockPeer {
+  rpc Report(DeadlockReportRequest) returns (DeadlockReportReply);
+  rpc Confirm(DeadlockConfirmRequest) returns (DeadlockConfirmReply);
+  rpc Abort(DeadlockAbortRequest) returns (DeadlockAbortReply);
+}

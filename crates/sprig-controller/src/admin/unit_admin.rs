@@ -1,11 +1,12 @@
 //! `sprigctl unit move|home` and `sprigctl balancer show`: planned moves of
 //! engine units placed per tenant.
 //!
-//! - `POST /admin/v1/units/{tenant}:move` `{from, to, reason?}`: writes a
+//! - `POST /admin/v1/units/{tenant}:move` `{from, to, reason?, unit?}`
+//!   (`unit`: a shard unit placed on its own, S1b; default the tenant's): writes a
 //!   replica move into the unit's descriptor; the unit's leader copies the
 //!   unit to `to` and takes `from` out (the balancer's moves are the same
 //!   writes);
-//! - `POST /admin/v1/units/{tenant}:home` `{node}`: names a voter the unit's
+//! - `POST /admin/v1/units/{tenant}:home` `{node, unit?}`: names a voter the unit's
 //!   home; that node then asks for the leadership (a leadership move);
 //! - `GET /admin/v1/balancer/units`: per node units and homes, moves
 //!   pending, and what the balancer's next pass would do.
@@ -43,6 +44,12 @@ impl AdminService {
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| invalid(format!("the body needs \"{k}\": a node id")))
         };
+        // A shard unit placed on its own (S1b): `"unit"` names it; else the
+        // tenant's own unit.
+        let unit = body
+            .get("unit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(id);
         let dc = self.stores.dc.as_ref();
         let d = match method {
             "move" => {
@@ -51,9 +58,10 @@ impl AdminService {
                     .get("reason")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("sprigctl unit move");
-                units::start_move(dc, id, from, to, &format!("operator: {reason}")).await?
+                units::start_move_unit(dc, id, unit, from, to, &format!("operator: {reason}"))
+                    .await?
             }
-            "home" => units::set_home(dc, id, node("node")?).await?,
+            "home" => units::set_home_unit(dc, id, unit, node("node")?).await?,
             m => {
                 return Err(invalid(format!(
                     "POST /admin/v1/units/{tenant}:{m}: expected :move or :home"
@@ -61,7 +69,7 @@ impl AdminService {
             }
         };
         tracing::info!(event = "decision", component = "controller", kind = %format!("unit.{method}"),
-            tenant = id, voters = ?d.voters, home = d.home, moving = ?d.moving,
+            tenant = id, unit, voters = ?d.voters, home = d.home, moving = ?d.moving,
             "an operator moved an engine unit or its leadership");
         Ok(d)
     }

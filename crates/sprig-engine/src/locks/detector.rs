@@ -61,6 +61,8 @@ pub struct CycleEdge {
     pub waiter: GlobalTxn,
     /// The transaction it waits for.
     pub holder: GlobalTxn,
+    /// When the wait began, in the reporting node's clock's milliseconds.
+    pub since_ms: u64,
 }
 
 /// A cycle the detector found, and the transaction it would abort.
@@ -214,8 +216,10 @@ impl Detector {
     /// victim can break several cycles and each cycle gets one victim.
     #[must_use]
     pub fn candidates(&self, now_ms: u64) -> Vec<Candidate> {
-        // waiter -> [(holder, node)], fresh edges only.
+        // waiter -> [(holder, node)], fresh edges only; and each edge's wait
+        // start.
         let mut graph: HashMap<GlobalTxn, Vec<(GlobalTxn, u64)>> = HashMap::new();
+        let mut since: HashMap<(GlobalTxn, GlobalTxn, u64), u64> = HashMap::new();
         for (&node, r) in &self.reports {
             if now_ms.saturating_sub(r.at_ms) > self.cfg.period_ms {
                 continue;
@@ -228,6 +232,7 @@ impl Detector {
                 if !v.iter().any(|(h, n)| *h == e.holder && *n == node) {
                     v.push((e.holder, node));
                 }
+                since.insert((e.waiter, e.holder, node), e.since_ms);
             }
         }
         // Deterministic search order: each waiter's holders oldest first.
@@ -250,9 +255,15 @@ impl Detector {
                     break;
                 }
             }
-            let Some(cycle) = found else {
+            let Some(mut cycle) = found else {
                 break;
             };
+            for e in &mut cycle {
+                e.since_ms = since
+                    .get(&(e.waiter, e.holder, e.node))
+                    .copied()
+                    .unwrap_or_default();
+            }
             let members: Vec<GlobalTxn> = cycle.iter().map(|e| e.waiter).collect();
             let victim = youngest(&members).unwrap_or(members[0]);
             removed.insert(victim);
@@ -297,6 +308,7 @@ impl Detector {
                     node,
                     waiter: from,
                     holder: h,
+                    since_ms: 0,
                 });
                 return Some(taken);
             }
@@ -307,6 +319,7 @@ impl Detector {
                 node,
                 waiter: from,
                 holder: h,
+                since_ms: 0,
             });
             on_path.insert(h);
             stack.push((h, 0));
@@ -451,6 +464,22 @@ mod tests {
         let (a, b) = (g(1, 1, 10), g(1, 2, 20));
         d.report(1, 1, vec![e(a, b), e(b, a)], 1_000);
         assert!(d.resolve(1_010, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_cycles_edges_carry_their_wait_start() {
+        let mut d = Detector::new(DetectorConfig::default());
+        let (a, b) = (g(1, 1, 10), g(2, 1, 20));
+        let mut ab = e(a, b);
+        ab.since_ms = 900;
+        let mut ba = e(b, a);
+        ba.since_ms = 950;
+        d.report(2, 1, vec![ab], 1_000);
+        d.report(1, 1, vec![ba], 1_000);
+        let got = d.resolve(1_010, |_| true);
+        let mut since: Vec<u64> = got[0].cycle.iter().map(|c| c.since_ms).collect();
+        since.sort_unstable();
+        assert_eq!(since, vec![900, 950]);
     }
 
     #[test]

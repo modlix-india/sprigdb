@@ -16,8 +16,13 @@
 //!            not moved within the cooldown, never back to a node it left
 //!            within the no-return window, the target's failure domain not
 //!            used by its other voters; units homed on the source first when
-//!            the source has more homes, then the smallest, ties by a hash
+//!            the source has more homes, then those whose tenant has the
+//!            fewest units on the target (one tenant's shard units spread
+//!            over nodes), then the smallest, ties by a hash
 //! ```
+//!
+//! A unit is a tenant's own unit or a shard unit placed on its own (S1b);
+//! both count alike, so a tenant bigger than one node spreads its shards.
 //!
 //! Every move lowers the sum of the squared counts by at least 2, so the
 //! plans of successive passes end, and moving a unit back would need the
@@ -40,8 +45,11 @@ pub struct Node {
 /// A unit as the balancer sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
-    /// Its tenant (the unit's id).
+    /// Its tenant.
     pub tenant: u64,
+    /// Its id: the tenant's own unit (`== tenant`), or a shard unit placed
+    /// on its own (S1b).
+    pub unit: u64,
     /// Its voters.
     pub voters: Vec<u64>,
     /// Its learners (read copies, a move's target).
@@ -90,6 +98,8 @@ pub enum Action {
     Move {
         /// The unit's tenant.
         tenant: u64,
+        /// The unit.
+        unit: u64,
         /// The voter that leaves.
         from: u64,
         /// The node that joins.
@@ -101,6 +111,8 @@ pub enum Action {
     Home {
         /// The unit's tenant.
         tenant: u64,
+        /// The unit.
+        unit: u64,
         /// Its home now.
         from: u64,
         /// Its new home.
@@ -161,6 +173,28 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
     let units_of = |c: &BTreeMap<u64, (usize, usize)>, n: u64| c.get(&n).map_or(0, |x| x.0);
     let homes_of = |c: &BTreeMap<u64, (usize, usize)>, n: u64| c.get(&n).map_or(0, |x| x.1);
     let mut changed: HashSet<u64> = HashSet::new();
+    // Per (tenant, node): the tenant's units with a voter there, and those
+    // homed there, as the passes move them.
+    let mut sib: BTreeMap<(u64, u64), (usize, usize)> = BTreeMap::new();
+    for u in units {
+        for v in &u.voters {
+            if u.moving.is_none_or(|(f, _)| f != *v) {
+                sib.entry((u.tenant, *v)).or_default().0 += 1;
+            }
+        }
+        if let Some((_, to)) = u.moving
+            && !u.voters.contains(&to)
+        {
+            sib.entry((u.tenant, to)).or_default().0 += 1;
+        }
+        sib.entry((u.tenant, u.home)).or_default().1 += 1;
+    }
+    let sib_units = |s: &BTreeMap<(u64, u64), (usize, usize)>, t: u64, n: u64| {
+        s.get(&(t, n)).map_or(0, |x| x.0)
+    };
+    let sib_homes = |s: &BTreeMap<(u64, u64), (usize, usize)>, t: u64, n: u64| {
+        s.get(&(t, n)).map_or(0, |x| x.1)
+    };
 
     // Leaders: homes even out among usable nodes, without copying.
     for _ in 0..rules.max_home_moves {
@@ -171,19 +205,26 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
             let h = homes_of(&c, hi);
             let best = units
                 .iter()
-                .filter(|u| u.home == hi && u.moving.is_none() && !changed.contains(&u.tenant))
+                .filter(|u| u.home == hi && u.moving.is_none() && !changed.contains(&u.unit))
                 .filter_map(|u| {
                     u.voters
                         .iter()
                         .copied()
                         .filter(|v| *v != hi && usable.contains(v) && homes_of(&c, *v) + 2 <= h)
-                        .min_by_key(|v| (homes_of(&c, *v), *v))
+                        .min_by_key(|v| (homes_of(&c, *v), sib_homes(&sib, u.tenant, *v), *v))
                         .map(|v| (u, v))
                 })
-                .min_by_key(|(u, v)| (homes_of(&c, *v), mix(u.tenant, *v)));
+                .min_by_key(|(u, v)| {
+                    (
+                        homes_of(&c, *v),
+                        sib_homes(&sib, u.tenant, *v),
+                        mix(u.unit, *v),
+                    )
+                });
             if let Some((u, to)) = best {
                 out.push(Action::Home {
                     tenant: u.tenant,
+                    unit: u.unit,
                     from: hi,
                     to,
                     reason: format!(
@@ -191,11 +232,15 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
                         homes_of(&c, to)
                     ),
                 });
-                changed.insert(u.tenant);
+                changed.insert(u.unit);
                 if let Some(x) = c.get_mut(&hi) {
                     x.1 -= 1;
                 }
                 c.entry(to).or_default().1 += 1;
+                if let Some(x) = sib.get_mut(&(u.tenant, hi)) {
+                    x.1 = x.1.saturating_sub(1);
+                }
+                sib.entry((u.tenant, to)).or_default().1 += 1;
                 done = true;
                 break;
             }
@@ -235,7 +280,7 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
                             && !u.voters.contains(&dst)
                             && !u.learners.contains(&dst)
                             && u.moving.is_none()
-                            && !changed.contains(&u.tenant)
+                            && !changed.contains(&u.unit)
                     })
                     .filter(|u| {
                         u.last_move.is_none_or(|(from, _, at)| {
@@ -254,8 +299,9 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
                     .min_by_key(|u| {
                         (
                             !(src_more_homes && u.home == src),
+                            sib_units(&sib, u.tenant, dst),
                             u.bytes,
-                            mix(u.tenant, dst),
+                            mix(u.unit, dst),
                         )
                     });
                 if let Some(u) = pick {
@@ -267,6 +313,7 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
         let Some((u, src, dst)) = chosen else { break };
         out.push(Action::Move {
             tenant: u.tenant,
+            unit: u.unit,
             from: src,
             to: dst,
             reason: format!(
@@ -275,8 +322,12 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
                 units_of(&c, dst)
             ),
         });
-        changed.insert(u.tenant);
+        changed.insert(u.unit);
         pending += 1;
+        if let Some(x) = sib.get_mut(&(u.tenant, src)) {
+            x.0 = x.0.saturating_sub(1);
+        }
+        sib.entry((u.tenant, dst)).or_default().0 += 1;
         *incoming.entry(dst).or_default() += 1;
         if let Some(x) = c.get_mut(&src) {
             x.0 -= 1;
@@ -287,6 +338,10 @@ pub fn plan(nodes: &[Node], units: &[Unit], rules: &Rules, now_ms: u64) -> Vec<A
                 x.1 -= 1;
             }
             c.entry(dst).or_default().1 += 1;
+            if let Some(x) = sib.get_mut(&(u.tenant, src)) {
+                x.1 = x.1.saturating_sub(1);
+            }
+            sib.entry((u.tenant, dst)).or_default().1 += 1;
         }
     }
     out
@@ -307,6 +362,7 @@ mod tests {
     fn unit(tenant: u64, voters: [u64; 3], home: u64) -> Unit {
         Unit {
             tenant,
+            unit: tenant,
             voters: voters.to_vec(),
             learners: Vec::new(),
             home,
@@ -316,14 +372,45 @@ mod tests {
         }
     }
 
+    /// S1b: a tenant's shard units placed on their own count as units, and
+    /// a move picks the unit whose tenant has the fewest units on the
+    /// target, so one tenant's shards spread over nodes.
+    #[test]
+    fn a_tenants_shard_units_spread_over_nodes() {
+        let nodes: Vec<Node> = (1..=4).map(node).collect();
+        let shard = |unit: u64, voters: [u64; 3], home: u64| Unit {
+            unit,
+            ..unit_of(1, voters, home)
+        };
+        // Homes even (one per node), so no leadership moves come first.
+        let units = vec![
+            unit_of(1, [1, 2, 3], 1),
+            shard(0x2000_0000_0010_0002, [1, 2, 3], 2),
+            shard(0x2000_0000_0010_0003, [2, 3, 4], 4),
+            unit_of(2, [1, 2, 3], 3),
+        ];
+        let a = plan(&nodes, &units, &Rules::default(), 0);
+        let first = a
+            .iter()
+            .find_map(|x| match x {
+                Action::Move { unit, to, .. } => Some((*unit, *to)),
+                Action::Home { .. } => None,
+            })
+            .unwrap();
+        // Node 4 already holds one of tenant 1's shards: tenant 2's unit goes.
+        assert_eq!(first, (2, 4));
+    }
+
+    fn unit_of(tenant: u64, voters: [u64; 3], home: u64) -> Unit {
+        unit(tenant, voters, home)
+    }
+
     /// Applies a pass's actions as the cluster would once they finish.
     fn apply(units: &mut [Unit], actions: &[Action], now: u64) {
         for a in actions {
             match a {
-                Action::Move {
-                    tenant, from, to, ..
-                } => {
-                    let u = units.iter_mut().find(|u| u.tenant == *tenant).unwrap();
+                Action::Move { unit, from, to, .. } => {
+                    let u = units.iter_mut().find(|u| u.unit == *unit).unwrap();
                     u.voters.retain(|v| v != from);
                     u.voters.push(*to);
                     u.voters.sort_unstable();
@@ -332,8 +419,8 @@ mod tests {
                     }
                     u.last_move = Some((*from, *to, now));
                 }
-                Action::Home { tenant, to, .. } => {
-                    units.iter_mut().find(|u| u.tenant == *tenant).unwrap().home = *to;
+                Action::Home { unit, to, .. } => {
+                    units.iter_mut().find(|u| u.unit == *unit).unwrap().home = *to;
                 }
             }
         }

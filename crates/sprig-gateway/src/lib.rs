@@ -75,6 +75,8 @@ pub(crate) mod engine;
 pub mod docs;
 pub mod exec;
 pub mod failover;
+// Deadlocks across nodes: the per-tenant detector and its reports (SE43).
+pub mod deadlock;
 pub mod forward;
 pub mod frontend;
 // Native graphs in the tenant catalog.

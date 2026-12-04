@@ -462,6 +462,15 @@ fn a_wait_across_units_is_capped_at_10_s() {
         waited >= Duration::from_secs(10) && waited < Duration::from_secs(11),
         "{waited:?}"
     );
+    // Counted as a cycle no detector broke (the backstop's metric).
+    assert_eq!(
+        c.nodes[0]
+            .locks()
+            .stats
+            .capped_timeouts
+            .load(Ordering::Relaxed),
+        1
+    );
     let id = t.id();
     t.rollback();
     c.release_proxies(0, id);

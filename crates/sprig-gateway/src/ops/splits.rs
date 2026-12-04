@@ -12,9 +12,19 @@
 //!   once every source of the job is copied (a merge: both, led here):
 //!     cutover on each source, under its fence (writes into the span
 //!     wait for the cutover's commit, then go to the new shards)
-//!   start the new shards' Raft groups here (they follow the tenant's
-//!   descriptor, as partition groups do, and are led on its home)
+//!   start the new shards' Raft groups here (they follow the descriptor
+//!   their source follows, and are led on its home)
+//!   with SPRIGDB_ENGINE_SHARD_PLACEMENT=own (S1b), once cut over: each new
+//!   shard gets a descriptor of its own (a copy of its source's), and a
+//!   retired shard source loses its own; from then on re-replication, read
+//!   copies and the balancer treat a new shard as a unit of its own
 //! ```
+//!
+//! A merge needs both sources on one set of replicas, led on one node
+//! (SE581). With shards placed on their own they may not be: the merge
+//! request then first moves one replica of the second source onto the
+//! first's voters (a normal replica move), or names the first's home its
+//! home, and answers 39470 (retry the merge once that is done).
 //!
 //! A copy cut short by a leadership change starts over on the next leader
 //! (copying a slice twice writes the same versions again). A table's rows
@@ -115,7 +125,19 @@ fn tick() {
     let Ok(e) = node_engine::engine() else {
         return;
     };
+    let rt = tokio::runtime::Handle::current();
     for (unit, st) in e.split_sources() {
+        if st.phase == Phase::Retired
+            && e.leader_epoch(unit) != 0
+            && node_engine::shard_placement_own()
+            && !adopted()
+                .get_or_insert_with(HashSet::new)
+                .contains(&st.spec.job)
+        {
+            let spec = st.spec.clone();
+            rt.spawn(async move { adopt(&spec).await });
+            continue;
+        }
         if st.phase != Phase::Building || e.leader_epoch(unit) == 0 {
             continue;
         }
@@ -290,6 +312,66 @@ fn drive(e: &Engine, spec: &SplitSpec) -> Result<bool> {
     Ok(true)
 }
 
+/// Jobs whose new shards have their own descriptors (S1b), this process.
+static ADOPTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+fn adopted() -> std::sync::MutexGuard<'static, Option<HashSet<u64>>> {
+    ADOPTED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// S1b, after a job cut over: each new shard gets a descriptor of its own,
+/// a copy of the one its first source follows (the voters its group
+/// started with), written once (an existing one wins); each retired source
+/// that is a shard unit with a descriptor of its own loses it. Run by the
+/// sources' leader; reruns write nothing new.
+async fn adopt(spec: &SplitSpec) {
+    let (Some(dc), Some(dir)) = (super::dc(), node_engine::unit_directory()) else {
+        return;
+    };
+    let Some(first) = spec.source_units().first().copied() else {
+        return;
+    };
+    let Some(from) = node_engine::descriptor_of(&dir, first.0) else {
+        return;
+    };
+    let mut ok = true;
+    for t in spec.target_units() {
+        if dir.get(t.0).is_some_and(|d| d.unit == t.0) {
+            continue;
+        }
+        let mut d = from.clone();
+        d.unit = t.0;
+        d.moving = None;
+        d.last_move = None;
+        d.learners.clear();
+        match sprig_catalog::units::place_once(dc.as_ref(), &d, &[]).await {
+            Ok(stored) => {
+                tracing::info!(tenant = spec.tenant, unit = t.0, voters = ?stored.voters, home = stored.home, "split: a new shard is placed on its own");
+                dir.put(stored);
+            }
+            Err(e) => {
+                ok = false;
+                tracing::debug!(unit = t.0, error = %e, "split: a new shard's descriptor wasn't written now");
+            }
+        }
+    }
+    for u in spec.source_units() {
+        if u.0 == spec.tenant || dir.get(u.0).is_none_or(|d| d.unit != u.0) {
+            continue;
+        }
+        match sprig_catalog::units::remove_unit(dc.as_ref(), spec.tenant, u.0).await {
+            Ok(()) => dir.forget(u.0),
+            Err(e) => {
+                ok = false;
+                tracing::debug!(unit = u.0, error = %e, "split: a retired shard's descriptor wasn't removed now");
+            }
+        }
+    }
+    if ok {
+        adopted().get_or_insert_with(HashSet::new).insert(spec.job);
+    }
+}
+
 fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
@@ -366,6 +448,21 @@ fn points(lo: u64, hi: Option<u64>, n: u64) -> Vec<u64> {
             u64::try_from(lo128 + (hi - lo128) * u128::from(i) / u128::from(n)).unwrap_or(u64::MAX)
         })
         .collect()
+}
+
+/// The node must lead `shard` of `tenant` (a shard placed on its own may be
+/// led away from the tenant's home).
+fn leads_shard(e: &Engine, tenant: u64, shard: u32) -> Result<()> {
+    let unit = shards::shard_unit(tenant, shard).unwrap_or(UnitId(tenant));
+    if e.leader_epoch(unit) == 0 {
+        return Err(SprigError::new(
+            SprigCode::ShardMoved,
+            format!(
+                "this node doesn't lead shard {shard}; send the request to the node leading it"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn leads_tenant(e: &Engine, tenant: u64) -> Result<()> {
@@ -475,7 +572,14 @@ fn list(e: &Engine, tenant: u64) -> Value {
 }
 
 fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value> {
-    leads_tenant(e, tenant)?;
+    match body
+        .get("shard")
+        .and_then(Value::as_u64)
+        .and_then(|s| u32::try_from(s).ok())
+    {
+        Some(shard) => leads_shard(e, tenant, shard)?,
+        None => leads_tenant(e, tenant)?,
+    }
     let ways = body.get("ways").and_then(Value::as_u64).unwrap_or(2);
     if !(2..=MAX_WAYS).contains(&ways) {
         return Err(bad(format!("'ways' must be 2 to {MAX_WAYS}")));
@@ -557,7 +661,6 @@ fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value
 }
 
 fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
-    leads_tenant(e, tenant)?;
     let want: Vec<u32> = body
         .get("shards")
         .and_then(Value::as_array)
@@ -587,6 +690,8 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
             "only neighbouring shards of one table merge",
         ));
     }
+    colocate(tenant, *a, *b)?;
+    leads_shard(e, tenant, *a)?;
     let id = fresh_shards(e, tenant, 1)[0];
     let spec = SplitSpec {
         job: now_ms(),
@@ -596,6 +701,93 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
         targets: vec![Target { lo, shard: id }],
     };
     start_job(e, &spec, &[object])
+}
+
+/// A merge's sources must share one set of replicas led on one node
+/// (SE581). When `b` follows other voters than `a` (shards placed on their
+/// own, S1b), one replica of `b` moves onto `a`'s voters first (`b` gets a
+/// descriptor of its own for the move if it had none); when only the homes
+/// differ, `b` takes `a`'s home. Either way 39470: retry the merge once it
+/// is done.
+fn colocate(tenant: u64, a: u32, b: u32) -> Result<()> {
+    let (Some(dir), Some(dc)) = (node_engine::unit_directory(), super::dc()) else {
+        return Ok(());
+    };
+    let unit = |s: u32| shards::shard_unit(tenant, s).map_or(tenant, |u| u.0);
+    let (ua, ub) = (unit(a), unit(b));
+    let (Some(da), Some(db)) = (
+        node_engine::descriptor_of(&dir, ua),
+        node_engine::descriptor_of(&dir, ub),
+    ) else {
+        return Ok(());
+    };
+    let plan = colocation(&da, &db);
+    if plan == Colocate::Ready {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Handle::current();
+    rt.block_on(async {
+        if db.unit != ub {
+            let mut own = db.clone();
+            own.unit = ub;
+            own.moving = None;
+            own.last_move = None;
+            own.learners.clear();
+            sprig_catalog::units::place_once(dc.as_ref(), &own, &[]).await?;
+        }
+        match plan {
+            Colocate::Move { from, to } => sprig_catalog::units::start_move_unit(
+                dc.as_ref(),
+                tenant,
+                ub,
+                from,
+                to,
+                &format!("merge: shard {b} onto shard {a}'s voters"),
+            )
+            .await
+            .map(|_| ()),
+            Colocate::Home(h) => sprig_catalog::units::set_home_unit(dc.as_ref(), tenant, ub, h)
+                .await
+                .map(|_| ()),
+            Colocate::Ready | Colocate::Busy => Ok(()),
+        }
+    })?;
+    Err(SprigError::new(
+        SprigCode::ShardBusy,
+        format!(
+            "shard {b} is being placed with shard {a} first (both must share one set of replicas \
+             and one leader to merge); retry the merge once it is done"
+        ),
+    ))
+}
+
+/// What a merge of `a`'s and `b`'s units needs first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Colocate {
+    /// Nothing: one set of voters, one home.
+    Ready,
+    /// A move of `b` is under way already.
+    Busy,
+    /// One replica of `b` moves from `from` to `to` (a voter of `a`).
+    Move { from: u64, to: u64 },
+    /// `b` takes `a`'s home.
+    Home(u64),
+}
+
+fn colocation(
+    a: &sprig_catalog::units::UnitDescriptor,
+    b: &sprig_catalog::units::UnitDescriptor,
+) -> Colocate {
+    if b.moving.is_some() || a.moving.is_some() {
+        return Colocate::Busy;
+    }
+    let from = b.voters.iter().copied().find(|v| !a.voters.contains(v));
+    let to = a.voters.iter().copied().find(|v| !b.voters.contains(v));
+    match (from, to) {
+        (Some(from), Some(to)) => Colocate::Move { from, to },
+        _ if a.home != b.home => Colocate::Home(a.home),
+        _ => Colocate::Ready,
+    }
 }
 
 /// 39470 when one of `tables` of `tenant` has an online schema change in
@@ -669,6 +861,44 @@ fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn d(unit: u64, voters: &[u64], home: u64) -> sprig_catalog::units::UnitDescriptor {
+        sprig_catalog::units::UnitDescriptor {
+            tenant: 9,
+            unit,
+            voters: voters.to_vec(),
+            learners: Vec::new(),
+            home,
+            generation: 1,
+            moving: None,
+            last_move: None,
+        }
+    }
+
+    #[test]
+    fn a_merge_places_its_sources_together_first() {
+        let a = d(1, &[1, 2, 3], 1);
+        assert_eq!(colocation(&a, &d(2, &[1, 2, 3], 1)), Colocate::Ready);
+        assert_eq!(colocation(&a, &d(2, &[1, 2, 3], 2)), Colocate::Home(1));
+        assert_eq!(
+            colocation(&a, &d(2, &[2, 3, 4], 2)),
+            Colocate::Move { from: 4, to: 1 }
+        );
+        // One replica at a time: the next pass moves the next one.
+        assert_eq!(
+            colocation(&a, &d(2, &[4, 5, 6], 4)),
+            Colocate::Move { from: 4, to: 1 }
+        );
+        let mut busy = d(2, &[2, 3, 4], 2);
+        busy.moving = Some(sprig_catalog::units::UnitMove {
+            from: 4,
+            to: 1,
+            since_ms: 0,
+            home_was: 2,
+            reason: String::new(),
+        });
+        assert_eq!(colocation(&a, &busy), Colocate::Busy);
+    }
 
     /// SE1691: only SQL tables split; the refusal names the model and M15.
     #[test]

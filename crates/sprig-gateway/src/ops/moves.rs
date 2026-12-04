@@ -7,14 +7,16 @@
 //! a crash anywhere resumes from the descriptor:
 //!
 //! ```text
-//! every second, for each unit led here (the tenant's own, or one of its
-//! partition groups) whose tenant's descriptor has moving {from, to}:
+//! every second, for each unit led here (a unit with a descriptor of its
+//! own: the tenant's, or a shard unit placed on its own (S1b); or one that
+//! follows one: a partition group, a shard placed with its tenant) whose
+//! descriptor has moving {from, to}:
 //!   a joint configuration still open      → wait
 //!   a member on a lost node               → own unit: give the move up
 //!                                           (re-replication goes first)
 //!   to a voter, from not                  → done: the own unit's leader
 //!                                           writes the descriptor once every
-//!                                           partition group held here has
+//!                                           unit following it held here has
 //!                                           dropped `from` too
 //!   to and from both voters (four)    → on `from`: leadership to `to` (one
 //!                                           transfer, writes pause briefly);
@@ -35,10 +37,11 @@
 //! ```
 //!
 //! `from` drops its replica once the descriptor no longer lists it (the
-//! stale-replica sweep of re-replication). A partition group with no move
-//! pending follows its tenant's descriptor: a learner the descriptor
-//! doesn't list leaves it, and a voter the descriptor doesn't list is
-//! replaced by the one it lacks.
+//! stale-replica sweep of re-replication). A unit with no descriptor of its
+//! own and no move pending follows the one it is placed by
+//! (`node_engine::placed_by`): a learner the descriptor doesn't list leaves
+//! it, and a voter the descriptor doesn't list is replaced by the one it
+//! lacks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -105,7 +108,7 @@ fn avoid(unit: u64, node: u64) {
 #[must_use]
 pub fn leaving(unit: u64, node: u64) -> bool {
     node_engine::unit_directory()
-        .and_then(|d| d.get(node_engine::tenant_of_unit(unit)))
+        .and_then(|d| node_engine::descriptor_of(&d, unit))
         .and_then(|d| d.moving)
         .is_some_and(|m| m.from == node || m.to == node)
 }
@@ -272,16 +275,20 @@ fn work() -> Vec<Work> {
         if tenant == 0 {
             continue;
         }
-        let Some(desc) = dir.get(tenant) else {
+        // The descriptor this unit follows: its own (the tenant's unit, or
+        // a shard unit placed on its own) or its tenant's.
+        let owner = node_engine::placed_by(&dir, g);
+        let Some(desc) = dir.get(owner) else {
             continue;
         };
-        let own = g == tenant;
+        let own = g == owner;
         let Some(st) = node.status(g) else { continue };
         if !st.is_leader {
             // The target of a move loads the tenant's catalog ahead of the
             // sessions the leadership will bring.
             // (Once it votes, so the catalog it loads is the latest.)
             if own
+                && owner == tenant
                 && let Some(m) = &desc.moving
                 && m.to == me
                 && st.voters.contains(&me)
@@ -314,7 +321,8 @@ fn work() -> Vec<Work> {
         let groups_done = !own
             || groups.iter().all(|x| {
                 *x == g
-                    || node_engine::tenant_of_unit(*x) != tenant
+                    || *x >= sprig_engine::NODE_UNIT.0
+                    || node_engine::placed_by(&dir, *x) != owner
                     || node.status(*x).is_some_and(|s| {
                         !s.voters.contains(&m.from) && s.voters_outgoing.is_empty()
                     })
@@ -409,7 +417,9 @@ async fn pass(dc: &Arc<dyn MetaStore>) {
                     continue;
                 };
                 let how = MoveEnd::Done(voters);
-                match units::end_move(dc.as_ref(), w.tenant, m.from, m.to, &how).await {
+                match units::end_move_unit(dc.as_ref(), w.tenant, w.desc.unit, m.from, m.to, &how)
+                    .await
+                {
                     Ok(Some(d)) => {
                         if let Some(dir) = node_engine::unit_directory() {
                             dir.put(d.clone());
@@ -566,7 +576,16 @@ async fn abandon(dc: &Arc<dyn MetaStore>, w: &Work, m: &UnitMove, why: &str) {
         let _ = tokio::task::spawn_blocking(move || remove_learner(unit, to)).await;
     }
     avoid(w.unit, m.to);
-    match units::end_move(dc.as_ref(), w.tenant, m.from, m.to, &MoveEnd::Abandoned).await {
+    match units::end_move_unit(
+        dc.as_ref(),
+        w.tenant,
+        w.desc.unit,
+        m.from,
+        m.to,
+        &MoveEnd::Abandoned,
+    )
+    .await
+    {
         Ok(Some(d)) => {
             if let Some(dir) = node_engine::unit_directory() {
                 dir.put(d);

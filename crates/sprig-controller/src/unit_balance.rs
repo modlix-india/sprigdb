@@ -155,6 +155,8 @@ pub struct PlannedAction {
     pub kind: &'static str,
     /// The unit's tenant.
     pub tenant: u64,
+    /// The unit (the tenant's own, or a shard unit placed on its own).
+    pub unit: u64,
     /// From node.
     pub from: u64,
     /// To node.
@@ -168,24 +170,28 @@ impl From<&Action> for PlannedAction {
         match a {
             Action::Move {
                 tenant,
+                unit,
                 from,
                 to,
                 reason,
             } => Self {
                 kind: "unit.move",
                 tenant: *tenant,
+                unit: *unit,
                 from: *from,
                 to: *to,
                 reason: reason.clone(),
             },
             Action::Home {
                 tenant,
+                unit,
                 from,
                 to,
                 reason,
             } => Self {
                 kind: "leader.move",
                 tenant: *tenant,
+                unit: *unit,
                 from: *from,
                 to: *to,
                 reason: reason.clone(),
@@ -215,9 +221,10 @@ pub async fn view(dc: &dyn MetaStore) -> Result<(Vec<Node>, Vec<Unit>, BTreeMap<
     let descs = units::list(dc).await?;
     let us = descs
         .into_iter()
-        .filter(|d| d.unit == d.tenant && d.tenant != 0)
+        .filter(|d| d.tenant != 0)
         .map(|d| Unit {
             tenant: d.tenant,
+            unit: d.unit,
             voters: d.voters,
             learners: d.learners,
             home: d.home,
@@ -271,14 +278,25 @@ async fn act(dc: &dyn MetaStore, a: &Action) -> Result<()> {
     match a {
         Action::Move {
             tenant,
+            unit,
             from,
             to,
             reason,
         } => {
-            units::start_move(dc, *tenant, *from, *to, &format!("balancer: {reason}")).await?;
+            units::start_move_unit(
+                dc,
+                *tenant,
+                *unit,
+                *from,
+                *to,
+                &format!("balancer: {reason}"),
+            )
+            .await?;
         }
-        Action::Home { tenant, to, .. } => {
-            units::set_home(dc, *tenant, *to).await?;
+        Action::Home {
+            tenant, unit, to, ..
+        } => {
+            units::set_home_unit(dc, *tenant, *unit, *to).await?;
         }
     }
     Ok(())
@@ -347,7 +365,7 @@ impl Reconciler for UnitBalanceLoop {
             metrics::counter!("sprig_balancer_unit_moves_total", "kind" => kind, "outcome" => outcome)
                 .increment(1);
             tracing::info!(event = "decision", component = "balancer", kind = p.kind,
-                tenant = p.tenant, from = p.from, to = p.to, mode = %k.mode, outcome,
+                tenant = p.tenant, unit = p.unit, from = p.from, to = p.to, mode = %k.mode, outcome,
                 reason = %p.reason, "balancer: an engine unit or its leadership moves");
         }
         Ok(Outcome::RequeueAfter(k.interval))

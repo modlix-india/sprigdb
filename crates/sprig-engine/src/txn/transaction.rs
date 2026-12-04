@@ -1414,10 +1414,11 @@ impl Txn {
     /// a transaction with participants on several units (chapter 18's rule,
     /// the backstop of the deadlock detector across nodes, SE43). A
     /// session's smaller value wins; `WAIT n` is the statement's own.
-    fn wait_limit(&self, wait: Wait, key: &[u8]) -> Option<Duration> {
+    /// Also says whether the cap cut the limit.
+    fn wait_limit(&self, wait: Wait, key: &[u8]) -> (Option<Duration>, bool) {
         let limit = self.timeout_for(wait);
         if wait != Wait::Block || limit.is_some_and(|d| d <= MULTI_UNIT_WAIT_CAP) {
-            return limit;
+            return (limit, false);
         }
         let path = &self.path;
         if self
@@ -1425,9 +1426,9 @@ impl Txn {
             .locks
             .spans_units(self.id, key, |k| path.unit_of(k))
         {
-            return Some(MULTI_UNIT_WAIT_CAP);
+            return (Some(MULTI_UNIT_WAIT_CAP), true);
         }
-        limit
+        (limit, false)
     }
 
     /// Whether a request with this wait policy may queue. One that would
@@ -1581,14 +1582,23 @@ impl Txn {
                     return Err(self.interrupted_error(why));
                 }
                 let new = !w.is_upgrade() && !w.is_insert_intention();
-                let limit = self.wait_limit(wait, w.key());
+                let (limit, capped) = self.wait_limit(wait, w.key());
                 let out = match how {
                     How::Async => w.wait(limit).await,
                     How::Blocking => w.wait_blocking(limit),
                 };
                 match out {
                     WaitOutcome::Granted => Ok(Some(Grant { new, waited: true })),
-                    WaitOutcome::TimedOut => Err(self.statement_error(errors::lock_wait_timeout())),
+                    WaitOutcome::TimedOut => {
+                        if capped {
+                            self.shared()
+                                .locks
+                                .stats
+                                .capped_timeouts
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(self.statement_error(errors::lock_wait_timeout()))
+                    }
                     WaitOutcome::Deadlock => {
                         Err(self.abort(AbortReason::Deadlock, errors::deadlock()))
                     }

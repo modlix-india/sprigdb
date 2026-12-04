@@ -13,8 +13,10 @@
 //!     3. descriptor: voters := Raft's voters, learners -= new,
 //!        home := this node if the home was lost        (generation + 1)
 //!   a learner on a lost node → removed from the group
-//! a partition group led here takes the replacement its tenant's
-//! descriptor names (no descriptor writes of its own)
+//! a unit without a descriptor of its own (a partition group, a shard
+//! placed with its tenant) takes the replacement the descriptor it follows
+//! names (no descriptor writes of its own); a shard unit placed on its own
+//! (S1b) is re-replicated from its own descriptor, as a tenant's unit
 //! at most REBUILDS units at once per node
 //!
 //! every 10 s: a unit held here whose descriptor (generation > 0) lists
@@ -160,7 +162,10 @@ pub(super) fn start(dc: &Arc<dyn MetaStore>, stop: sprig_common::CancellationTok
 struct Work {
     unit: u64,
     tenant: u64,
-    /// Its tenant's own unit (else a partition group).
+    /// The unit whose descriptor it follows (`node_engine::placed_by`).
+    owner: u64,
+    /// It has a descriptor of its own (`unit == owner`): the tenant's unit
+    /// or a shard unit placed on its own; else it follows `owner`'s.
     own: bool,
     lost_voter: Option<u64>,
     lost_learners: Vec<u64>,
@@ -173,7 +178,7 @@ struct Work {
 #[must_use]
 pub fn short_of_copies(unit: u64) -> bool {
     node_engine::unit_directory()
-        .and_then(|d| d.get(node_engine::tenant_of_unit(unit)))
+        .and_then(|d| node_engine::descriptor_of(&d, unit))
         .is_some_and(|d| d.voters.iter().any(|v| nodes::is_lost(*v)))
 }
 
@@ -193,7 +198,8 @@ fn work() -> Vec<Work> {
             continue;
         }
         let tenant = node_engine::tenant_of_unit(g);
-        if tenant == 0 || dir.get(tenant).is_none() {
+        let owner = node_engine::placed_by(&dir, g);
+        if tenant == 0 || dir.get(owner).is_none() {
             continue;
         }
         let Some(st) = node.status(g) else { continue };
@@ -213,8 +219,8 @@ fn work() -> Vec<Work> {
             // voters). Learners are read copies, kept by their own
             // reconciler from the descriptor; they are left alone here.
             // A planned move's leader writes the descriptor itself.
-            if g == tenant
-                && let Some(d) = dir.get(tenant)
+            if g == owner
+                && let Some(d) = dir.get(owner)
                 && d.moving.is_none()
             {
                 let mut v = st.voters.clone();
@@ -225,6 +231,7 @@ fn work() -> Vec<Work> {
                     out.push(Work {
                         unit: g,
                         tenant,
+                        owner,
                         own: true,
                         lost_voter: None,
                         lost_learners: Vec::new(),
@@ -238,7 +245,8 @@ fn work() -> Vec<Work> {
         out.push(Work {
             unit: g,
             tenant,
-            own: g == tenant,
+            owner,
+            own: g == owner,
             lost_voter,
             lost_learners,
             voters: st.voters,
@@ -363,7 +371,7 @@ async fn pass(dc: &Arc<dyn MetaStore>) -> sprig_common::Result<()> {
             }
             set.insert(w.unit);
         }
-        let Some(desc) = udir.get(w.tenant) else {
+        let Some(desc) = udir.get(w.owner) else {
             busy().get_or_insert_with(HashSet::new).remove(&w.unit);
             continue;
         };
@@ -435,7 +443,7 @@ async fn rebuild(
             .await
             .map_err(|e| sprig_common::SprigError::internal(e.to_string()))??;
         if w.own {
-            units::update(dc.as_ref(), w.tenant, |d| {
+            units::update_unit(dc.as_ref(), w.tenant, w.owner, |d| {
                 let had = d.learners.len();
                 d.learners.retain(|x| *x != l);
                 d.learners.len() != had
@@ -447,7 +455,7 @@ async fn rebuild(
         // Tidy: the descriptor takes Raft's voters and no learners.
         let mut v = w.voters.clone();
         v.sort_unstable();
-        units::update(dc.as_ref(), w.tenant, |d| {
+        units::update_unit(dc.as_ref(), w.tenant, w.owner, |d| {
             let mut dv = d.voters.clone();
             dv.sort_unstable();
             if dv == v {
@@ -474,7 +482,7 @@ async fn rebuild(
         return Ok(());
     };
     if w.own && !desc.learners.contains(&new) && !desc.voters.contains(&new) {
-        list_learner(dc.as_ref(), w.tenant, new).await?;
+        list_learner(dc.as_ref(), w.tenant, w.owner, new).await?;
     }
     tracing::info!(
         event = "decision",
@@ -523,7 +531,7 @@ async fn rebuild(
                 let _ = tokio::task::spawn_blocking(move || remove_learner(unit, new)).await;
             }
             if w.own {
-                let _ = units::update(dc.as_ref(), w.tenant, |d| {
+                let _ = units::update_unit(dc.as_ref(), w.tenant, w.owner, |d| {
                     let had = d.learners.len();
                     d.learners.retain(|x| *x != new);
                     d.learners.len() != had
@@ -534,7 +542,7 @@ async fn rebuild(
         }
     };
     if w.own {
-        take_voters(dc.as_ref(), w.tenant, &voters, me, None).await?;
+        take_voters(dc.as_ref(), w.tenant, w.owner, &voters, me, None).await?;
     }
     metrics::counter!("sprig_node_rereplications_total", "result" => "ok").increment(1);
     metrics::histogram!("sprig_node_rereplication_seconds").record(started.elapsed().as_secs_f64());
@@ -551,11 +559,17 @@ async fn rebuild(
     Ok(())
 }
 
-/// Lists `new` as a learner of `tenant`'s descriptor (unless it is a member
-/// already): before it joins the group, so its node keeps the replica it is
-/// given (the stale-replica sweep drops what the descriptor doesn't list).
-async fn list_learner(dc: &dyn MetaStore, tenant: u64, new: u64) -> sprig_common::Result<()> {
-    units::update(dc, tenant, |d| {
+/// Lists `new` as a learner of the descriptor of `tenant`'s unit `owner`
+/// (unless it is a member already): before it joins the group, so its node
+/// keeps the replica it is given (the stale-replica sweep drops what the
+/// descriptor doesn't list).
+async fn list_learner(
+    dc: &dyn MetaStore,
+    tenant: u64,
+    owner: u64,
+    new: u64,
+) -> sprig_common::Result<()> {
+    units::update_unit(dc, tenant, owner, |d| {
         if d.learners.contains(&new) || d.voters.contains(&new) {
             return false;
         }
@@ -566,18 +580,19 @@ async fn list_learner(dc: &dyn MetaStore, tenant: u64, new: u64) -> sprig_common
     Ok(())
 }
 
-/// After Raft's change: `tenant`'s descriptor takes the group's `voters`
+/// After Raft's change: the descriptor of `tenant`'s unit `owner` takes the group's `voters`
 /// (its learners lose them), and its home is `me` when the home left. With
 /// `home_back`, the home an operator's replacement moved here goes back to
 /// that node if it is still a voter and not lost.
 async fn take_voters(
     dc: &dyn MetaStore,
     tenant: u64,
+    owner: u64,
     voters: &[u64],
     me: u64,
     home_back: Option<u64>,
 ) -> sprig_common::Result<()> {
-    units::update(dc, tenant, |d| {
+    units::update_unit(dc, tenant, owner, |d| {
         let mut v = voters.to_vec();
         v.sort_unstable();
         let mut changed = d.voters != v || d.learners.iter().any(|l| v.contains(l));
@@ -601,14 +616,19 @@ async fn take_voters(
     Ok(())
 }
 
-/// Makes `me` the home of `tenant`'s unit while an operator's replacement
+/// Makes `me` the home of `tenant`'s unit `owner` while an operator's replacement
 /// runs here: the old home's preferred-leader thread would otherwise ask
 /// for the leadership back mid-change, and on that node the read copies'
 /// reconciler would drop the new learner. Returns the old home (`None`
 /// when it already was `me`).
-async fn home_here(dc: &dyn MetaStore, tenant: u64, me: u64) -> sprig_common::Result<Option<u64>> {
+async fn home_here(
+    dc: &dyn MetaStore,
+    tenant: u64,
+    owner: u64,
+    me: u64,
+) -> sprig_common::Result<Option<u64>> {
     let mut old = None;
-    units::update(dc, tenant, |d| {
+    units::update_unit(dc, tenant, owner, |d| {
         if d.home == me {
             old = None;
             return false;
@@ -696,25 +716,27 @@ async fn replace_one(
     // joins (partition groups follow their tenant's descriptor); a tenant's
     // own unit has its home here meanwhile (`home_here`).
     let tenant = node_engine::tenant_of_unit(unit);
+    let owner = node_engine::unit_directory().map_or(tenant, |d| node_engine::placed_by(&d, unit));
     let placed = unit < sprig_engine::NODE_UNIT.0
         && tenant != 0
-        && node_engine::unit_directory().is_some_and(|d| d.get(tenant).is_some());
+        && node_engine::unit_directory().is_some_and(|d| d.get(owner).is_some());
     let dc = super::dc().filter(|_| placed);
     let mut home_back = None;
     if let Some(dc) = &dc
-        && unit == tenant
+        && unit == owner
     {
-        home_back = home_here(dc.as_ref(), tenant, me)
+        home_back = home_here(dc.as_ref(), tenant, owner, me)
             .await
             .map_err(|e| format!("making this node the unit's home: {e}"))?;
     }
-    let changed = change_with_retries(unit, dead, new, deadline, dc.as_deref(), tenant).await;
+    let changed =
+        change_with_retries(unit, dead, new, deadline, dc.as_deref(), tenant, owner).await;
     let voters = match changed {
         Ok(v) => v,
         Err(e) => {
             // The home goes back to where it was (Raft's voters didn't change).
             if let (Some(dc), Some(h)) = (&dc, home_back) {
-                let _ = units::update(dc.as_ref(), tenant, |d| {
+                let _ = units::update_unit(dc.as_ref(), tenant, owner, |d| {
                     if d.home == me && d.voters.contains(&h) {
                         d.home = h;
                         return true;
@@ -727,9 +749,9 @@ async fn replace_one(
         }
     };
     if let Some(dc) = &dc
-        && unit == tenant
+        && unit == owner
     {
-        take_voters(dc.as_ref(), tenant, &voters, me, home_back)
+        take_voters(dc.as_ref(), tenant, owner, &voters, me, home_back)
             .await
             .map_err(|e| format!("the unit's descriptor after the change: {e}"))?;
     }
@@ -757,6 +779,7 @@ async fn change_with_retries(
     deadline: Instant,
     dc: Option<&dyn MetaStore>,
     tenant: u64,
+    owner: u64,
 ) -> Result<Vec<u64>, String> {
     let join = |e: tokio::task::JoinError| e.to_string();
     loop {
@@ -764,7 +787,7 @@ async fn change_with_retries(
             .await
             .map_err(join)??;
         if let Some(dc) = dc {
-            list_learner(dc, tenant, new)
+            list_learner(dc, tenant, owner, new)
                 .await
                 .map_err(|e| format!("listing the new node in the unit's descriptor: {e}"))?;
         }
@@ -830,7 +853,7 @@ pub fn drop_stale() -> usize {
     let node = raft.node();
     let snaps = sprig_raft::EngineSnapshots::new(engine);
     let mut dropped = 0;
-    let mut by_tenant: HashMap<u64, Option<UnitDescriptor>> = HashMap::new();
+    let mut by_owner: HashMap<u64, Option<UnitDescriptor>> = HashMap::new();
     for g in node.groups() {
         if g >= sprig_engine::NODE_UNIT.0 {
             continue;
@@ -839,7 +862,8 @@ pub fn drop_stale() -> usize {
         if tenant == 0 {
             continue;
         }
-        let d = by_tenant.entry(tenant).or_insert_with(|| dir.get(tenant));
+        let owner = node_engine::placed_by(&dir, g);
+        let d = by_owner.entry(owner).or_insert_with(|| dir.get(owner));
         let Some(d) = d else { continue };
         if d.generation == 0 || d.voters.contains(&me) || d.learners.contains(&me) {
             continue;
@@ -879,8 +903,7 @@ pub fn drop_stale() -> usize {
                 continue;
             }
             let tenant = node_engine::tenant_of_unit(u);
-            let placed_here = dir
-                .get(tenant)
+            let placed_here = node_engine::descriptor_of(&dir, u)
                 .is_some_and(|d| d.voters.contains(&me) || d.learners.contains(&me));
             if tenant != 0 && !placed_here {
                 forget_streams(u);

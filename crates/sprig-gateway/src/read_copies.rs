@@ -98,10 +98,12 @@ async fn apply_settings(dir: &UnitDirectory, store: &dyn MetaStore) {
         if g >= sprig_engine::NODE_UNIT.0 || engine.leader_epoch(sprig_engine::UnitId(g)) == 0 {
             continue;
         }
-        let Some(d) = dir.get(g) else { continue };
-        if d.unit != d.tenant {
+        // A unit with a descriptor of its own: the tenant's, or a shard
+        // unit placed on its own (S1b), which keeps its tenant's number of
+        // read copies.
+        let Some(d) = dir.get(g).filter(|d| d.unit == g) else {
             continue;
-        }
+        };
         // A voter on a lost node: the unit is being re-replicated, and its
         // learner is the replacement catching up, not a read copy. Likewise
         // while a replacement of it runs here (SE1132).
@@ -123,7 +125,7 @@ async fn apply_settings(dir: &UnitDirectory, store: &dyn MetaStore) {
         }
         let Some(all) = nodes.as_deref() else { return };
         let counts = dir.counts();
-        let r = set_learners(store, d.tenant, |d| {
+        let r = set_learners(store, d.tenant, d.unit, |d| {
             let next = choose(d, want, all, &counts);
             if next == d.learners {
                 return false;
@@ -135,7 +137,7 @@ async fn apply_settings(dir: &UnitDirectory, store: &dyn MetaStore) {
         match r {
             Ok(Some(d)) => {
                 dir.put(d.clone());
-                tracing::info!(tenant = d.tenant, learners = ?d.learners, "read copies: the unit's descriptor follows placement.read_copies");
+                tracing::info!(tenant = d.tenant, unit = d.unit, learners = ?d.learners, "read copies: the unit's descriptor follows placement.read_copies");
             }
             Ok(None) => {}
             Err(e) => {
@@ -199,15 +201,17 @@ pub fn choose(
     out
 }
 
-/// Rewrites `tenant`'s own unit's descriptor with `f`, compare-and-set,
-/// raising its generation; `f` returns `false` to leave it. The descriptor
-/// stored, `None` when there is none or `f` left it.
+/// Rewrites the descriptor of `tenant`'s unit `unit` (its own unit, or a
+/// shard unit placed on its own) with `f`, compare-and-set, raising its
+/// generation; `f` returns `false` to leave it. The descriptor stored,
+/// `None` when there is none or `f` left it.
 async fn set_learners(
     store: &dyn MetaStore,
     tenant: u64,
+    unit: u64,
     mut f: impl FnMut(&mut UnitDescriptor) -> bool,
 ) -> Result<Option<UnitDescriptor>> {
-    let key = sprig_catalog::units::unit_key(store, tenant, tenant)?;
+    let key = sprig_catalog::units::unit_key(store, tenant, unit)?;
     for _ in 0..5 {
         let Some(kv) = store.get(&key, Consistency::Linearizable).await? else {
             return Ok(None);

@@ -292,9 +292,23 @@ pub async fn set_node_state(
 pub async fn update(
     store: &dyn MetaStore,
     tenant: u64,
+    f: impl FnMut(&mut UnitDescriptor) -> bool,
+) -> Result<Option<UnitDescriptor>> {
+    update_unit(store, tenant, tenant, f).await
+}
+
+/// [`update`] for any of `tenant`'s units with a descriptor of its own: the
+/// tenant's unit (`unit == tenant`) or a shard unit placed on its own (S1b).
+///
+/// # Errors
+/// The store's.
+pub async fn update_unit(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
     mut f: impl FnMut(&mut UnitDescriptor) -> bool,
 ) -> Result<Option<UnitDescriptor>> {
-    let key = unit_key(store, tenant, tenant)?;
+    let key = unit_key(store, tenant, unit)?;
     for _ in 0..20 {
         let Some(kv) = store.get(&key, Consistency::Linearizable).await? else {
             return Ok(None);
@@ -342,9 +356,24 @@ pub async fn start_move(
     to: u64,
     reason: &str,
 ) -> Result<UnitDescriptor> {
+    start_move_unit(store, tenant, tenant, from, to, reason).await
+}
+
+/// [`start_move`] for one of `tenant`'s units with a descriptor of its own.
+///
+/// # Errors
+/// As [`start_move`].
+pub async fn start_move_unit(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+    from: u64,
+    to: u64,
+    reason: &str,
+) -> Result<UnitDescriptor> {
     let invalid = |m: String| SprigError::new(SprigCode::AdminRequestInvalid, m);
     let mut refused: Option<SprigError> = None;
-    let r = update(store, tenant, |d| {
+    let r = update_unit(store, tenant, unit, |d| {
         refused = check_move(d, from, to).err();
         if refused.is_some() {
             return false;
@@ -367,7 +396,7 @@ pub async fn start_move(
     if let Some(e) = refused {
         return Err(e);
     }
-    r.ok_or_else(|| invalid(format!("tenant {tenant}'s unit has no descriptor")))
+    r.ok_or_else(|| invalid(format!("unit {unit} of tenant {tenant} has no descriptor")))
 }
 
 /// Whether a move of `d`'s unit from `from` to `to` may start now.
@@ -421,7 +450,22 @@ pub async fn end_move(
     to: u64,
     how: &MoveEnd,
 ) -> Result<Option<UnitDescriptor>> {
-    update(store, tenant, |d| {
+    end_move_unit(store, tenant, tenant, from, to, how).await
+}
+
+/// [`end_move`] for one of `tenant`'s units with a descriptor of its own.
+///
+/// # Errors
+/// The store's.
+pub async fn end_move_unit(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+    from: u64,
+    to: u64,
+    how: &MoveEnd,
+) -> Result<Option<UnitDescriptor>> {
+    update_unit(store, tenant, unit, |d| {
         let Some(m) = d.moving.clone() else {
             return false;
         };
@@ -464,8 +508,21 @@ pub async fn end_move(
 /// # Errors
 /// 39792 when there is no descriptor or `home` isn't a voter; the store's.
 pub async fn set_home(store: &dyn MetaStore, tenant: u64, home: u64) -> Result<UnitDescriptor> {
+    set_home_unit(store, tenant, tenant, home).await
+}
+
+/// [`set_home`] for one of `tenant`'s units with a descriptor of its own.
+///
+/// # Errors
+/// As [`set_home`].
+pub async fn set_home_unit(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+    home: u64,
+) -> Result<UnitDescriptor> {
     let mut not_voter = false;
-    let r = update(store, tenant, |d| {
+    let r = update_unit(store, tenant, unit, |d| {
         not_voter = !d.voters.contains(&home);
         if not_voter || d.home == home {
             return false;
@@ -477,12 +534,12 @@ pub async fn set_home(store: &dyn MetaStore, tenant: u64, home: u64) -> Result<U
     match r {
         Some(_) if not_voter => Err(SprigError::new(
             SprigCode::AdminRequestInvalid,
-            format!("node {home} isn't a voter of tenant {tenant}'s unit"),
+            format!("node {home} isn't a voter of unit {unit} of tenant {tenant}"),
         )),
         Some(d) => Ok(d),
         None => Err(SprigError::new(
             SprigCode::AdminRequestInvalid,
-            format!("tenant {tenant}'s unit has no descriptor"),
+            format!("unit {unit} of tenant {tenant} has no descriptor"),
         )),
     }
 }
@@ -723,7 +780,25 @@ pub async fn read(store: &dyn MetaStore, tenant: u64) -> Result<Option<UnitDescr
     }
 }
 
-/// Every descriptor in the DC, by tenant (its own unit's).
+/// The descriptor of one of `tenant`'s units, when it has one of its own
+/// (a shard unit placed on its own, S1b; `unit == tenant`: [`read`]).
+///
+/// # Errors
+/// The store's.
+pub async fn read_unit(
+    store: &dyn MetaStore,
+    tenant: u64,
+    unit: u64,
+) -> Result<Option<UnitDescriptor>> {
+    let key = unit_key(store, tenant, unit)?;
+    match store.get(&key, Consistency::Linearizable).await? {
+        Some(kv) => decode(&kv.value).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Every descriptor in the DC: tenants' own units' and shard units placed
+/// on their own (S1b).
 ///
 /// # Errors
 /// The store's.
@@ -768,6 +843,30 @@ pub async fn remove(store: &dyn MetaStore, tenant: u64) -> Result<()> {
         .txn(sprig_meta::Txn {
             when: Vec::new(),
             then: page.kvs.into_iter().map(|kv| Op::Delete(kv.key)).collect(),
+            otherwise: Vec::new(),
+        })
+        .await
+        .map(|_| ())
+}
+
+/// Deletes the descriptor of one of `tenant`'s shard units placed on its
+/// own (S1b: the shard was retired by a split or merge). The unit then
+/// follows its tenant's descriptor again. Refuses the tenant's own unit
+/// ([`remove`] takes the whole tenant).
+///
+/// # Errors
+/// 39792 for the tenant's own unit; the store's.
+pub async fn remove_unit(store: &dyn MetaStore, tenant: u64, unit: u64) -> Result<()> {
+    if unit == tenant {
+        return Err(SprigError::new(
+            SprigCode::AdminRequestInvalid,
+            "a tenant's own unit's descriptor goes only with the tenant",
+        ));
+    }
+    store
+        .txn(sprig_meta::Txn {
+            when: Vec::new(),
+            then: vec![Op::Delete(unit_key(store, tenant, unit)?)],
             otherwise: Vec::new(),
         })
         .await
@@ -1083,10 +1182,96 @@ mod tests {
         assert_eq!(*gone.lock().unwrap(), vec![20, 21]);
     }
 
+    /// S1b: a shard unit with a descriptor of its own is read, moved and
+    /// re-homed on its own key, beside its tenant's, and goes with the
+    /// tenant.
+    #[tokio::test]
+    async fn a_shard_unit_has_a_descriptor_of_its_own() {
+        let s = store();
+        let tenant = 30;
+        let shard = 0x2000_0005_0000_001e_u64;
+        place_once(s.as_ref(), &desc(tenant, &[1, 2, 3]), &[])
+            .await
+            .unwrap();
+        let mut own = desc(tenant, &[4, 5, 6]);
+        own.unit = shard;
+        place_once(s.as_ref(), &own, &[]).await.unwrap();
+        assert_eq!(
+            read_unit(s.as_ref(), tenant, shard).await.unwrap(),
+            Some(own)
+        );
+        assert_eq!(
+            read(s.as_ref(), tenant).await.unwrap().unwrap().voters,
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            read_unit(s.as_ref(), tenant, shard + 1).await.unwrap(),
+            None
+        );
+        // A move of the shard leaves the tenant's descriptor alone.
+        let m = start_move_unit(s.as_ref(), tenant, shard, 4, 7, "test")
+            .await
+            .unwrap();
+        assert_eq!(m.home, 7);
+        assert_eq!(m.learners, vec![7]);
+        assert!(
+            read(s.as_ref(), tenant)
+                .await
+                .unwrap()
+                .unwrap()
+                .moving
+                .is_none()
+        );
+        let e = start_move(s.as_ref(), tenant, 4, 7, "test")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::AdminRequestInvalid));
+        let done = end_move_unit(
+            s.as_ref(),
+            tenant,
+            shard,
+            4,
+            7,
+            &MoveEnd::Done(vec![5, 6, 7]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.voters, vec![5, 6, 7]);
+        assert!(done.moving.is_none());
+        assert_eq!(
+            set_home_unit(s.as_ref(), tenant, shard, 5)
+                .await
+                .unwrap()
+                .home,
+            5
+        );
+        assert_eq!(
+            set_home_unit(s.as_ref(), tenant, shard, 1)
+                .await
+                .unwrap_err()
+                .code(),
+            Some(SprigCode::AdminRequestInvalid)
+        );
+        assert_eq!(list(s.as_ref()).await.unwrap().len(), 2);
+        // The tenant's own descriptor goes only with the tenant; a shard's
+        // goes on its own.
+        assert!(remove_unit(s.as_ref(), tenant, tenant).await.is_err());
+        remove_unit(s.as_ref(), tenant, shard).await.unwrap();
+        assert_eq!(read_unit(s.as_ref(), tenant, shard).await.unwrap(), None);
+        place_once(s.as_ref(), &done, &[]).await.unwrap();
+        // The tenant's removal takes its shards' descriptors too.
+        remove(s.as_ref(), tenant).await.unwrap();
+        assert!(list(s.as_ref()).await.unwrap().is_empty());
+    }
+
     #[test]
     fn descriptor_keys_name_their_tenant_and_unit() {
         let s = store();
         let k = unit_key(s.as_ref(), 28_306_000_001, 28_306_000_001).unwrap();
         assert_eq!(tenant_of(&k), Some((28_306_000_001, 28_306_000_001)));
+        let shard = 0x2000_0002_0000_0001_u64;
+        let k = unit_key(s.as_ref(), 28_306_000_001, shard).unwrap();
+        assert_eq!(tenant_of(&k), Some((28_306_000_001, shard)));
     }
 }

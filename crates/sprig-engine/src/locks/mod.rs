@@ -193,6 +193,10 @@ pub struct LockStats {
     /// Deadlocks across nodes this table's waits were ended for (the
     /// detector's victim waited here, or was coordinated here).
     pub cross_node_deadlocks: AtomicU64,
+    /// Waits of transactions with participants on several units that timed
+    /// out at the 10 s cap: cycles no detector broke (one spanning two
+    /// tenants' detectors, or formed while reports were lost).
+    pub capped_timeouts: AtomicU64,
 }
 
 /// Why a transaction was doomed: its next lock request, wait or commit

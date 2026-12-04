@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-444 metrics in 53 groups.
+449 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -202,6 +202,21 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_ddl_jobs_total` | counter | `kind`, `outcome` | sprig-catalog | Schema-change jobs across shards; `kind` is the job kind, `outcome` how it ended (such as `ok` or `rolled_back`). Unit: count. |
 | `sprig_ddl_shard_skew_total` | counter | - | sprig-catalog | Shards whose definition of a table differed from the first shard's after a schema change. Unit: count. |
 | `sprig_ddl_shard_steps_total` | counter | `method`, `outcome` | sprig-catalog | Per-shard steps of schema changes; `method` is the algorithm used (such as instant or inplace), `outcome` `ok` or `error`. Unit: count. |
+
+## `sprig_deadlock_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_deadlock_detect_seconds` | histogram | - | sprig-gateway | Time from the oldest wait of a deadlock cycle across nodes to the detector's decision to abort its youngest member, on the tenant's home node (the waits' starts are their nodes' clocks). Unit: seconds. |
+| `sprig_deadlock_detector_cycles_unresolved_total` | counter | - | sprig-gateway | Lock waits of transactions with participants on several units that timed out at the 10 s cap on `innodb_lock_wait_timeout`: cycles no detector broke (one spanning two tenants' detectors, or formed while reports were lost). Unit: count. |
+| `sprig_deadlock_reports_lost_total` | counter | - | sprig-gateway | Reports of a node's lock waits to a tenant's deadlock detector on another node that failed in transport (the next period's full report replaces them). Unit: count. |
+| `sprig_deadlock_unconfirmed_total` | counter | - | sprig-gateway | Deadlock cycles across nodes the detector left alone because a node did not confirm one of the waits (it had ended, or the confirmation was lost). Unit: count. |
+
+## `sprig_deadlocks_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_deadlocks_total` | counter | `scope` | sprig-gateway | Deadlocks broken by aborting a transaction (1213); `scope` is `local` (a cycle inside one node's lock table, found when its last wait queued) or `cross_node` (a cycle through several nodes, found by the tenant's detector; counted on the node where the abort landed). Unit: count. |
 
 ## `sprig_dim_*`
 
