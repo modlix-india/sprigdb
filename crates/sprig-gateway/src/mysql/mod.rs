@@ -629,7 +629,6 @@ async fn login_phase(
         nonce,
     };
     let mut exec = shared.cfg.executor.open(&LoginInfo {
-        backend: principal.backend.clone(),
         principal: principal.clone(),
         persona,
     });

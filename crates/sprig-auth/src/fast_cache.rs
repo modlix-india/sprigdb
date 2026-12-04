@@ -220,7 +220,6 @@ mod tests {
     use sprig_common::time::ManualClock;
 
     use super::*;
-    use crate::accounts::BackendTarget;
     use crate::verifier::{CachingSha2Verifier, caching_sha2_scramble};
 
     fn account(pw: &[u8]) -> Account {
@@ -228,11 +227,6 @@ mod tests {
             user: "app".into(),
             caching_sha2: Some(CachingSha2Verifier::create(pw, 5000).unwrap()),
             native: None,
-            backend: BackendTarget {
-                cluster: sprig_common::ids::ClusterId::new("dc-a-c1").unwrap(),
-                user: "root".into(),
-                credentials: "env:X".parse().unwrap(),
-            },
         }
     }
 

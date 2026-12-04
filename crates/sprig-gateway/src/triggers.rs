@@ -147,7 +147,6 @@ pub(crate) async fn principal_of(
         .user(UserId(user_id))
         .cloned()
         .ok_or_else(|| not_found(format!("user {user_id} no longer exists")))?;
-    let backend = cl.backend_of(&tenant, &user)?;
     Ok(Principal {
         tenant: Some(tenant.id),
         tenant_name: Some(tenant.name.clone()),
@@ -158,7 +157,6 @@ pub(crate) async fn principal_of(
         must_change_password: false,
         limits: user.row.limits,
         auth_version: catalog.auth_version,
-        backend,
     })
 }
 

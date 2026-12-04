@@ -365,7 +365,6 @@ impl SqlEngine {
         let proto = self.proto(caller, multi);
         let mut exec = self.executor.open(&LoginInfo {
             principal: caller.principal.clone(),
-            backend: caller.principal.backend.clone(),
             persona: Persona::MySql84,
         });
         // `SPRIG_CLAIM()` reads the verified session token's claims; Basic

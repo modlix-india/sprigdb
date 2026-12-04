@@ -53,33 +53,20 @@ backend_credentials = "file:creds.toml#backend"
 }
 
 #[test]
-fn parses_accounts_and_resolves_relative_credentials() {
-    let base = TempDir::new();
-    std::fs::write(
-        base.join("creds.toml"),
-        "[backend]\nuser = \"root\"\npassword = \"sprig-dev-root\"\ntls = \"skip_verify\"\n",
-    )
-    .unwrap();
+fn parses_accounts_and_ignores_the_old_backend_fields() {
     let text = format!(
-        "{}\n[[account]]\nuser = \"legacy\"\nmysql_native_password = \"*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\"\ncluster = \"dc-a-c2\"\nbackend_user = \"root\"\nbackend_credentials = \"env:SPRIG_TEST_UNSET_VAR\"\n\n[unrelated]\nkey = 1\n",
+        "{}\n[[account]]\nuser = \"legacy\"\nmysql_native_password = \"*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\"\ncluster = \"dc-a-c2\"\nbackend_user = \"root\"\nbackend_credentials = \"env:SPRIG_TEST_UNSET_VAR\"\n\n[unrelated]\nkey = 1\n[[account]]\nuser = \"plain\"\nmysql_native_password = \"*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\"\n",
         file_with("app", &sha2("sprig-dev-app"))
     );
-    let accounts = parse_accounts(&text, &base).unwrap();
-    assert_eq!(accounts.len(), 2);
+    let accounts = parse_accounts(&text, Path::new("/")).unwrap();
+    assert_eq!(accounts.len(), 3);
     let app = &accounts[0];
     assert!(app.verify_password(b"sprig-dev-app"));
     assert!(!app.verify_password(b"nope"));
-    assert_eq!(app.backend.cluster.as_str(), "dc-a-c1");
-    assert_eq!(
-        app.backend.credentials.source,
-        SecretSource::File(base.join("creds.toml"))
-    );
-    let cred = app.backend.credential().unwrap();
-    assert_eq!(cred.user, "root");
     let legacy = &accounts[1];
     assert!(legacy.caching_sha2.is_none());
     assert!(legacy.verify_password(b"secret"));
-    assert!(legacy.backend.credential().is_err(), "variable unset");
+    assert!(accounts[2].verify_password(b"secret"), "no backend fields");
 }
 
 #[test]
@@ -101,10 +88,6 @@ fn invalid_files_are_refused_without_leaking() {
         format!("{}{}", file_with("a", &v), file_with("a", &v)),
         // Bad verifier.
         file_with("a", "$A$005$tooshort"),
-        // Bad cluster id.
-        file_with("a", &v).replace("dc-a-c1", "DC A"),
-        // Bad credentials reference.
-        file_with("a", &v).replace("file:creds.toml#backend", "vault:x"),
         // Unknown field.
         file_with("a", &v).replace("backend_user", "backend_usr"),
         // Empty user.
@@ -118,20 +101,6 @@ fn invalid_files_are_refused_without_leaking() {
         assert!(!e.message.contains(&v[7..]), "{}", e.message);
     }
     assert!(parse_accounts("", base).unwrap().is_empty());
-}
-
-#[test]
-fn backend_user_must_match_the_credential() {
-    let base = TempDir::new();
-    std::fs::write(
-        base.join("creds.toml"),
-        "[backend]\nuser = \"other\"\npassword = \"x\"\n",
-    )
-    .unwrap();
-    let accounts = parse_accounts(&file_with("a", &sha2("pw")), &base).unwrap();
-    let e = accounts[0].backend.credential().unwrap_err();
-    assert!(e.message.contains("other"), "{}", e.message);
-    assert!(!e.message.contains("password = "));
 }
 
 #[test]
@@ -214,27 +183,20 @@ fn static_accounts_and_fast_path() {
     assert!(cache.verify_scramble(&a, &nonce, &caching_sha2_scramble(b"pw", &nonce)));
 }
 
-/// The Compose example file parses, its verifiers accept the documented dev
-/// password, and its backend credential resolves from the same file.
+/// The Compose example file parses and its verifiers accept the documented
+/// dev password.
 #[test]
 fn compose_dev_accounts_file() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../deploy/compose/gateway-accounts.dev.toml");
     let store = FileAccounts::open(&path).unwrap();
     assert_eq!(store.len(), 3);
-    for (user, cluster) in [
-        ("app", "dc-a-c1"),
-        ("app_repl", "dc-a-c2"),
-        ("app_galera", "dc-a-c3"),
-    ] {
+    for user in ["app", "app_repl", "app_galera"] {
         let a = store.lookup(user).unwrap();
         assert!(a.verify_password(b"sprig-dev-app"), "{user}");
         assert!(
             a.native.as_ref().unwrap().verify(b"sprig-dev-app"),
             "{user}"
         );
-        assert_eq!(a.backend.cluster.as_str(), cluster);
-        let cred = a.backend.credential().unwrap();
-        assert_eq!(cred.user, "root");
     }
 }

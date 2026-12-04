@@ -79,11 +79,6 @@ fn principal(user: u32) -> Principal {
         must_change_password: false,
         limits: crate::store::AccountLimits::default(),
         auth_version: 0,
-        backend: crate::BackendTarget {
-            cluster: sprig_common::ids::ClusterId::new("dev-c1").unwrap(),
-            user: "t42_u3".into(),
-            credentials: "file:/dev/null".parse().unwrap(),
-        },
     }
 }
 

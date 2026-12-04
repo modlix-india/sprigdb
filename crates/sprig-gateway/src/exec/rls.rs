@@ -409,7 +409,7 @@ impl PassSession {
     #[allow(clippy::too_many_lines)] // one step per check, in order
     pub(super) async fn deploy_checks(&mut self, object: ObjectId) -> Result<()> {
         let persona = self.persona;
-        let own_cluster = self.target.cluster.clone();
+        let own_cluster = crate::tenant::locator::engine_only_cluster();
         let (lex_opts, _) = self.lex_opts();
         let Some(ts) = self.tenant.as_deref_mut() else {
             return Err(SprigError::internal("no tenant"));
@@ -738,7 +738,7 @@ impl PassSession {
     /// The deployment's.
     #[allow(clippy::too_many_lines)] // one step per check, in order
     pub(super) async fn ensure_checks(&mut self, object: ObjectId) -> Result<()> {
-        let own_cluster = self.target.cluster.clone();
+        let own_cluster = crate::tenant::locator::engine_only_cluster();
         let Some(ts) = self.tenant.as_deref() else {
             return Ok(());
         };
@@ -1798,7 +1798,7 @@ impl PassSession {
     ) -> std::collections::HashSet<ObjectId> {
         use std::hash::{Hash, Hasher};
         let mut safe = std::collections::HashSet::new();
-        let own_cluster = self.target.cluster.clone();
+        let own_cluster = crate::tenant::locator::engine_only_cluster();
         let Some(state) = RlsState::of(cat) else {
             return safe;
         };

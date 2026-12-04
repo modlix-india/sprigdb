@@ -23,7 +23,6 @@ sprig-controller = { path = "crates/sprig-controller" }
 sprig-worker = { path = "crates/sprig-worker" }
 sprig-cluster = { path = "crates/sprig-cluster" }
 sprig-testkit = { path = "crates/sprig-testkit" }
-sprig-provision = { path = "crates/sprig-provision" }
 sprig-binlog = { path = "crates/sprig-binlog" }
 sprig-catalog = { path = "crates/sprig-catalog" }
 # The mover (chapter 10) and the R0 sharding pieces it moves (chapter 15).

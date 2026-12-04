@@ -126,14 +126,6 @@ fn native(vid: u64, user: u32, pw: &[u8]) -> VerifierRow {
     r
 }
 
-fn backend() -> BackendTarget {
-    BackendTarget {
-        cluster: ClusterId::new("dc-a-c1").unwrap(),
-        user: "sprig_t42".into(),
-        credentials: "env:SPRIG_T42".parse().unwrap(),
-    }
-}
-
 pub(crate) struct World {
     pub(crate) svc: Arc<LoginService>,
     pub(crate) catalogs: Arc<Catalogs>,
@@ -268,7 +260,6 @@ pub(crate) fn world_at(
     let logins = CatalogLogins::new(
         Arc::clone(&tenants) as Arc<dyn crate::account::TenantDirectory>,
         catalogs.clone(),
-        Arc::new(StaticBackends::new(Some(backend()))),
         Arc::new(policy),
     );
     logins.set_sni_suffixes(vec!["db.test".into()]);
@@ -447,7 +438,6 @@ async fn a_catalog_login_then_the_fast_path() {
         (p.user_id, p.user.as_str(), p.host.as_str()),
         (Some(UserId(1)), "alice", "%")
     );
-    assert_eq!(p.backend, backend());
     assert_eq!(p.auth_version, 7);
     assert!(!p.must_change_password);
     // The full login filled the fast cache: the next one takes the fast
@@ -829,7 +819,6 @@ async fn the_file_source_still_works() {
         user: "app".into(),
         caching_sha2: Some(crate::verifier::CachingSha2Verifier::create(b"pw", 5000).unwrap()),
         native: None,
-        backend: backend(),
     };
     let svc = Arc::new(LoginService::new(
         LoginSource::File(Arc::new(crate::accounts::StaticAccounts::new([account]))),

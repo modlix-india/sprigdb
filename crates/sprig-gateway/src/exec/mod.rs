@@ -116,7 +116,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sprig_auth::BackendTarget;
 use sprig_common::{Result, SprigError};
 use sprig_proto_mysql::command::QueryAttrs;
 use sprig_proto_mysql::packets::OkPacket;
@@ -181,7 +180,6 @@ impl Executor for PassThrough {
             _ => None,
         };
         Box::new(PassSession {
-            target: login.backend.clone(),
             persona: login.persona,
             settings: self.settings.clone(),
             vars: None,
@@ -203,8 +201,6 @@ impl Executor for PassThrough {
 /// One session's side of the executor.
 #[allow(clippy::struct_excessive_bools)] // independent flags of one session
 pub struct PassSession {
-    /// The login's backend target: `engine-only` for every tenant (SE445).
-    target: BackendTarget,
     persona: Persona,
     settings: ExecSettingsSource,
     /// The session's client-visible state (variables, the current schema,
@@ -246,7 +242,6 @@ pub struct PassSession {
 impl std::fmt::Debug for PassSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PassSession")
-            .field("cluster", &self.target.cluster)
             .field("persona", &self.persona)
             .finish_non_exhaustive()
     }

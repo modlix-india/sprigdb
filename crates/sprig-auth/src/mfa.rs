@@ -744,7 +744,6 @@ pub async fn account_principal(
     if (need_tls && !tls) || u.row.require_tls == RequireTls::X509 {
         return Err(denied("the account requires TLS"));
     }
-    let backend = cl.backend_of(&t, &u)?;
     Ok(Principal {
         tenant: Some(t.id),
         tenant_name: Some(t.name.clone()),
@@ -755,7 +754,6 @@ pub async fn account_principal(
         must_change_password: false,
         limits: u.row.limits,
         auth_version: catalog.auth_version,
-        backend,
     })
 }
 

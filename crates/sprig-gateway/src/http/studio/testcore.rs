@@ -182,11 +182,6 @@ pub(crate) fn principal() -> Principal {
         must_change_password: false,
         limits: sprig_auth::store::AccountLimits::default(),
         auth_version: 0,
-        backend: sprig_auth::BackendTarget {
-            cluster: sprig_common::ids::ClusterId::new("dc-a-c1").unwrap(),
-            user: "root".into(),
-            credentials: "env:SPRIG_TEST_BACKEND".parse().unwrap(),
-        },
     }
 }
 

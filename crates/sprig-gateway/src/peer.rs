@@ -1059,7 +1059,6 @@ mod tests {
     use std::net::IpAddr;
 
     use sprig_auth::Principal;
-    use sprig_auth::accounts::BackendTarget;
     use sprig_common::time::SystemClock;
     use sprig_meta::{MemStore, Op, Record, Txn};
 
@@ -1235,11 +1234,6 @@ mod tests {
                     must_change_password: false,
                     limits: sprig_auth::store::AccountLimits::default(),
                     auth_version: 7,
-                    backend: BackendTarget {
-                        cluster: sprig_common::ids::ClusterId::new("fra1-c1").unwrap(),
-                        user: "t42_u1".into(),
-                        credentials: "file:/etc/sprigdb/creds/fra1.toml".parse().unwrap(),
-                    },
                 }),
                 token,
             )
@@ -1353,10 +1347,6 @@ mod tests {
         assert_eq!(
             (p.user.as_str(), p.tenant, p.client_ip),
             ("alice", Some(TenantId(42)), ip)
-        );
-        assert_eq!(
-            p.backend.credentials.to_string(),
-            "file:/etc/sprigdb/creds/fra1.toml"
         );
         token_handoffs_keep_claims_and_roles(&target, ip).await;
         let r = target

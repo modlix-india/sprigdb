@@ -20,7 +20,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::rand::SystemRandom;
 use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
 use serde_json::{Value, json};
-use sprig_common::ids::{ClusterId, RoleId, TenantId, UserId};
+use sprig_common::ids::{RoleId, TenantId, UserId};
 use sprig_common::time::{Clock, ManualClock};
 use sprig_proto_mysql::Persona;
 use sprig_proto_mysql::auth::{AuthPath, AuthVerdict, LoginFlow, Outcome};
@@ -29,13 +29,10 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::account::{StaticTenants, TenantInfo};
-use crate::accounts::BackendTarget;
 use crate::cache::TenantAuth;
 use crate::cache::tests::row;
 use crate::mysql::tests::Catalogs;
-use crate::mysql::{
-    CatalogLogins, FixedPolicy, LoginRequest, LoginService, LoginSource, StaticBackends,
-};
+use crate::mysql::{CatalogLogins, FixedPolicy, LoginRequest, LoginService, LoginSource};
 use crate::store::AuthMethods;
 
 /// A 2048-bit RSA key made for these tests with `openssl genpkey` (PKCS#8,
@@ -855,11 +852,6 @@ async fn world_in(
     let logins = CatalogLogins::new(
         Arc::clone(&tenants) as Arc<dyn crate::account::TenantDirectory>,
         Arc::clone(&catalogs) as _,
-        Arc::new(StaticBackends::new(Some(BackendTarget {
-            cluster: ClusterId::new("dc-a-c1").unwrap(),
-            user: "sprig_t42".into(),
-            credentials: "env:SPRIG_T42".parse().unwrap(),
-        }))),
         Arc::new(policy),
     );
     let audit = crate::audit::MemoryAudit::new();

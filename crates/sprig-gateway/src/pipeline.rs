@@ -53,7 +53,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sprig_auth::BackendTarget;
 use sprig_common::{Result, SprigError};
 use sprig_proto_mysql::command::{BulkExecute, ExecuteParams, QueryAttrs, StmtExecute};
 use sprig_proto_mysql::packets::OkPacket;
@@ -243,8 +242,6 @@ pub struct ExecSummary {
 pub struct LoginInfo {
     /// The session's principal.
     pub principal: Principal,
-    /// The backend account and cluster the login's statements use.
-    pub backend: BackendTarget,
     /// The listener's persona.
     pub persona: Persona,
 }

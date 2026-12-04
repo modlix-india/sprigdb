@@ -58,7 +58,7 @@ pub struct TokenLogin<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenDenied {
     /// `bad_credentials`, `temp_locked`, `suspended`, `locked`,
-    /// `tls_required`, `unavailable`, `no_backend`.
+    /// `tls_required`, `unavailable`.
     pub reason: &'static str,
     /// The error.
     pub error: ErrPacket,
@@ -174,7 +174,7 @@ impl LoginService {
         req: &TokenLogin<'_>,
         dcs: &[sprig_common::ids::DcId],
     ) -> Result<(Principal, VerifiedToken), TokenDenied> {
-        let (Some(handoff), LoginSource::Catalog(logins)) = (self.handoff(), self.source()) else {
+        let (Some(handoff), LoginSource::Catalog(_)) = (self.handoff(), self.source()) else {
             return Err(TokenDenied {
                 reason: "unavailable",
                 error: unavailable(),
@@ -191,7 +191,7 @@ impl LoginService {
                 )
                 .await;
             match reply {
-                Ok(HandoffResult::Accepted(mut principal, token)) => {
+                Ok(HandoffResult::Accepted(principal, token)) => {
                     metrics::counter!("sprig_auth_handoffs_total", "outcome" => "decided")
                         .increment(1);
                     let Some(token) = token else {
@@ -201,17 +201,6 @@ impl LoginService {
                             error: unavailable(),
                         });
                     };
-                    match logins.local_backend(&principal) {
-                        Some(Ok(b)) => principal.backend = b,
-                        Some(Err(e)) => {
-                            tracing::warn!(error = %e, "no backend for a handed-off token login");
-                            return Err(TokenDenied {
-                                reason: "no_backend",
-                                error: ErrPacket::from_error(Persona::MySql84, &e),
-                            });
-                        }
-                        None => {}
-                    }
                     return Ok((*principal, *token));
                 }
                 Ok(HandoffResult::Refused(packet)) => {
@@ -422,13 +411,6 @@ impl LoginService {
                 ),
             });
         }
-        let backend = cl.backend_of(&tenant, &user).map_err(|e| {
-            tracing::error!(tenant = %tenant.name, error = %e, "no backend for a verified token");
-            TokenDenied {
-                reason: "no_backend",
-                error: ErrPacket::from_error(Persona::MySql84, &e),
-            }
-        })?;
         *ignored = super::roles::audit_login(ev, &verified, &catalog);
         Ok((
             Principal {
@@ -441,7 +423,6 @@ impl LoginService {
                 must_change_password: false,
                 limits: row.limits,
                 auth_version: catalog.auth_version,
-                backend,
             },
             verified,
         ))

@@ -116,11 +116,6 @@ fn processlist_rows() {
         must_change_password: false,
         limits: sprig_auth::store::AccountLimits::default(),
         auth_version: 0,
-        backend: sprig_auth::BackendTarget {
-            cluster: sprig_common::ids::ClusterId::new("dc-a-c1").unwrap(),
-            user: "root".into(),
-            credentials: "env:SPRIG_TEST_BACKEND".parse().unwrap(),
-        },
     });
     a.set_state(SessionState::Ready);
     a.set_db(Some("shop".into()));
@@ -163,11 +158,6 @@ fn principal_of(tenant: Option<u64>) -> Principal {
         must_change_password: false,
         limits: sprig_auth::store::AccountLimits::default(),
         auth_version: 0,
-        backend: sprig_auth::BackendTarget {
-            cluster: sprig_common::ids::ClusterId::new("dc-a-c1").unwrap(),
-            user: "root".into(),
-            credentials: "env:SPRIG_TEST_BACKEND".parse().unwrap(),
-        },
     }
 }
 

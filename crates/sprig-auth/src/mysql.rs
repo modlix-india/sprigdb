@@ -18,15 +18,14 @@
 //!    d. no TLS, and auth.require_tls or REQUIRE SSL/X509 asks for it → 1045
 //!    e. password expired (flag, or lifetime passed):
 //!         client has CAN_HANDLE_EXPIRED_PASSWORDS → sandbox mode; else 1862
-//! 4. Success: the Principal, with the backend target.
+//! 4. Success: the Principal.
 //! ```
 //!
 //! How the gateway uses it: one [`LoginService`] per process (the login
 //! source, the fast cache, the hashing slots); per connection
 //! [`LoginService::start`] with the handshake's [`LoginRequest`], then
 //! `sprig_proto_mysql::auth::authenticate(.., &mut login)`, then on
-//! `Accept` [`MysqlLogin::principal`] (tenant, user, backend target,
-//! sandbox flag).
+//! `Accept` [`MysqlLogin::principal`] (tenant, user, sandbox flag).
 //!
 //! **Login sources** ([`LoginSource`]): `Catalog` resolves the tenant
 //! ([`crate::account`]) and reads the account from the cached tenant
@@ -34,11 +33,6 @@
 //! gateway's `TenantCache`). `File` is the TOML accounts file
 //! ([`crate::accounts`]), kept behind the switch until the gateway is rewired; it has no
 //! tenants and no policy columns.
-//!
-//! **Backend targets** (a stopgap from before per-user backend accounts):
-//! per-tenant backend accounts `t<tenant>_u<user_id>` don't exist yet, so
-//! a catalog login is mapped by a [`BackendResolver`] to a cluster and one
-//! configured backend account per tenant ([`StaticBackends`]).
 //!
 //! **Choices made here:** suspension is reported (39303)
 //! only after the credentials verified, so it doesn't reveal the tenant; a
@@ -51,7 +45,6 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
@@ -59,19 +52,18 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use serde::Deserialize;
 use sprig_catalog::{Freshness, TenantCache, TenantCatalog};
-use sprig_common::ids::{ClusterId, DcId, TenantId, UserId};
+use sprig_common::ids::{DcId, TenantId, UserId};
 use sprig_common::time::{Clock, SystemClock};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::auth::{AuthPath, AuthVerdict, LoginFlow, Method, Outcome};
 use sprig_proto_mysql::handshake::NONCE_LEN;
 use sprig_proto_mysql::{ErrPacket, Persona};
-use sprig_provision::credentials::{SecretRef, SecretSource};
 use sprig_settings::{Bounds, SettingCtx, Settings, Value};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::account::{TenantDirectory, TenantInfo, parse_login};
-use crate::accounts::{Account, AccountStore, BackendTarget};
+use crate::accounts::{Account, AccountStore};
 use crate::audit::{self, AuditEvent, AuditSink, NoAudit};
 use crate::cache::{AuthUser, TenantAuth};
 use crate::fast_cache::{FastCache, FastKey};
@@ -170,8 +162,6 @@ pub struct Principal {
     pub limits: AccountLimits,
     /// The auth version the login was decided at.
     pub auth_version: u64,
-    /// Where the session's statements go.
-    pub backend: BackendTarget,
 }
 
 // ---- dependencies of catalog logins ----
@@ -191,130 +181,6 @@ pub trait AuthCatalogs: Send + Sync + 'static {
 impl AuthCatalogs for TenantCache {
     async fn catalog(&self, tenant: TenantId) -> Result<Arc<TenantCatalog>> {
         self.get(tenant, Freshness::Latest).await
-    }
-}
-
-/// Maps a logged-in catalog user to a backend target.
-pub trait BackendResolver: Send + Sync + 'static {
-    /// The backend target of `user` of `tenant`.
-    ///
-    /// # Errors
-    /// 39998 if nothing is configured for the tenant.
-    fn backend(&self, tenant: &TenantInfo, user: &AuthUser) -> Result<BackendTarget>;
-
-    /// The backend target of user `user_id` of `tenant`, whose login
-    /// another DC decided (a residency hand-off): this gateway's own
-    /// account and credential on `cluster`, never the deciding gateway's.
-    /// `None` when this resolver needs the catalog row.
-    fn backend_for(
-        &self,
-        tenant: &TenantInfo,
-        user_id: UserId,
-        cluster: &ClusterId,
-    ) -> Option<Result<BackendTarget>> {
-        let _ = (tenant, user_id, cluster);
-        None
-    }
-}
-
-/// One backend account per tenant, from configuration: the stopgap
-/// mapping from before per-user backend accounts.
-#[derive(Debug, Clone, Default)]
-pub struct StaticBackends {
-    default: Option<BackendTarget>,
-    tenants: HashMap<TenantId, BackendTarget>,
-}
-
-/// A backend target as configured.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BackendSpec {
-    /// A registered cluster id.
-    pub cluster: String,
-    /// The MariaDB account.
-    pub backend_user: String,
-    /// Its credential, a `credentials_ref` (`file:` or `env:`).
-    pub backend_credentials: String,
-}
-
-impl BackendSpec {
-    /// The target; a relative `file:` path is taken relative to `base`.
-    ///
-    /// # Errors
-    /// 39998 for a bad cluster id, an empty user or a bad reference.
-    pub fn target(&self, base: &Path) -> Result<BackendTarget> {
-        let cluster = ClusterId::new(&self.cluster)
-            .map_err(|e| SprigError::new(SprigCode::ConfigInvalid, e.to_string()))?;
-        if self.backend_user.is_empty() {
-            return Err(SprigError::new(
-                SprigCode::ConfigInvalid,
-                "backend_user is empty",
-            ));
-        }
-        let mut credentials: SecretRef = self.backend_credentials.parse()?;
-        if let SecretSource::File(p) = &credentials.source
-            && p.is_relative()
-        {
-            credentials.source = SecretSource::File(base.join(p));
-        }
-        Ok(BackendTarget {
-            cluster,
-            user: self.backend_user.clone(),
-            credentials,
-        })
-    }
-}
-
-impl StaticBackends {
-    /// Every tenant goes to `default` unless given its own.
-    #[must_use]
-    pub fn new(default: Option<BackendTarget>) -> Self {
-        Self {
-            default,
-            tenants: HashMap::new(),
-        }
-    }
-
-    /// `tenant` goes to `target`.
-    #[must_use]
-    pub fn with(mut self, tenant: TenantId, target: BackendTarget) -> Self {
-        self.tenants.insert(tenant, target);
-        self
-    }
-}
-
-impl BackendResolver for StaticBackends {
-    fn backend_for(
-        &self,
-        tenant: &TenantInfo,
-        _user_id: UserId,
-        _cluster: &ClusterId,
-    ) -> Option<Result<BackendTarget>> {
-        Some(
-            self.tenants
-                .get(&tenant.id)
-                .or(self.default.as_ref())
-                .cloned()
-                .ok_or_else(|| {
-                    SprigError::new(
-                        SprigCode::ConfigInvalid,
-                        format!("no backend configured for tenant {}", tenant.name),
-                    )
-                }),
-        )
-    }
-
-    fn backend(&self, tenant: &TenantInfo, _user: &AuthUser) -> Result<BackendTarget> {
-        self.tenants
-            .get(&tenant.id)
-            .or(self.default.as_ref())
-            .cloned()
-            .ok_or_else(|| {
-                SprigError::new(
-                    SprigCode::ConfigInvalid,
-                    format!("no backend configured for tenant {}", tenant.name),
-                )
-            })
     }
 }
 
@@ -425,12 +291,11 @@ fn policy_u64(
         .unwrap_or(s.default)
 }
 
-/// Catalog-backed logins: tenant resolution, the cached tenant catalogs,
-/// policy settings and backend targets.
+/// Catalog-backed logins: tenant resolution, the cached tenant catalogs
+/// and policy settings.
 pub struct CatalogLogins {
     tenants: Arc<dyn TenantDirectory>,
     catalogs: Arc<dyn AuthCatalogs>,
-    backends: Arc<dyn BackendResolver>,
     policy: Arc<dyn PolicySettings>,
     sni_suffixes: ArcSwap<Vec<String>>,
 }
@@ -444,19 +309,17 @@ impl std::fmt::Debug for CatalogLogins {
 }
 
 impl CatalogLogins {
-    /// Logins through `tenants` and `catalogs`, mapped by `backends`, with
-    /// `policy` for the `auth.*` keys, and no tenant endpoints.
+    /// Logins through `tenants` and `catalogs`, with `policy` for the
+    /// `auth.*` keys, and no tenant endpoints.
     #[must_use]
     pub fn new(
         tenants: Arc<dyn TenantDirectory>,
         catalogs: Arc<dyn AuthCatalogs>,
-        backends: Arc<dyn BackendResolver>,
         policy: Arc<dyn PolicySettings>,
     ) -> Self {
         Self {
             tenants,
             catalogs,
-            backends,
             policy,
             sni_suffixes: ArcSwap::from_pointee(Vec::new()),
         }
@@ -498,14 +361,6 @@ impl CatalogLogins {
         )
     }
 
-    /// The backend target of a verified `user` of `tenant`.
-    ///
-    /// # Errors
-    /// The resolver's (39998).
-    pub fn backend_of(&self, tenant: &TenantInfo, user: &AuthUser) -> Result<BackendTarget> {
-        self.backends.backend(tenant, user)
-    }
-
     /// Sets `listener.tenant_sni_suffixes` (live).
     pub fn set_sni_suffixes(&self, suffixes: Vec<String>) {
         self.sni_suffixes.store(Arc::new(suffixes));
@@ -527,22 +382,6 @@ impl CatalogLogins {
     ///
     /// # Errors
     /// The directory's.
-    /// This gateway's backend target for a principal another DC accepted
-    /// (see [`BackendResolver::backend_for`]).
-    pub(crate) fn local_backend(&self, p: &Principal) -> Option<Result<BackendTarget>> {
-        let (Some(tenant), Some(user_id)) = (p.tenant, p.user_id) else {
-            return None;
-        };
-        let info = TenantInfo {
-            id: tenant,
-            name: p.tenant_name.clone().unwrap_or_default(),
-            can_log_in: true,
-            suspended: false,
-        };
-        self.backends
-            .backend_for(&info, user_id, &p.backend.cluster)
-    }
-
     pub(crate) async fn residency_of(
         &self,
         req: &LoginRequest,
@@ -1161,7 +1000,7 @@ impl std::fmt::Debug for MysqlLogin {
 impl MysqlLogin {
     /// Why the login was refused, once [`LoginFlow::decide`] refused
     /// (`bad_credentials`, `locked`, `temp_locked`, `suspended`, `expired`,
-    /// `tls_required`, `unavailable`, `rate_limited`, `no_backend`).
+    /// `tls_required`, `unavailable`, `rate_limited`).
     #[must_use]
     pub fn refusal_reason(&self) -> Option<&'static str> {
         self.reason
@@ -1293,8 +1132,7 @@ impl MysqlLogin {
         }
     }
 
-    /// The file account, once accepted (the gateway's file-mode code
-    /// keeps it for its backend).
+    /// The file account, once accepted.
     #[must_use]
     pub fn file_account(&self) -> Option<&Arc<Account>> {
         match &self.target {
@@ -1483,18 +1321,6 @@ impl MysqlLogin {
         if expired && !self.req.can_handle_expired_password {
             return self.refuse("expired", path, must_change(persona));
         }
-        let backend = match &self.svc.source {
-            LoginSource::Catalog(cl) => cl.backends.backend(&c.tenant, &c.user),
-            LoginSource::File(_) => Err(SprigError::internal("catalog target from a file source")),
-        };
-        let backend = match backend {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!(tenant = %c.tenant.name, error = %e, "no backend for a verified login");
-                let pkt = ErrPacket::from_error(persona, &e);
-                return self.refuse("no_backend", path, pkt);
-            }
-        };
         let principal = Principal {
             tenant: Some(c.tenant.id),
             tenant_name: Some(c.tenant.name.clone()),
@@ -1505,7 +1331,6 @@ impl MysqlLogin {
             must_change_password: expired,
             limits: row.limits,
             auth_version: c.catalog.auth_version,
-            backend,
         };
         self.accept(principal, path)
     }
@@ -1897,7 +1722,6 @@ impl MysqlLogin {
                         must_change_password: false,
                         limits: AccountLimits::default(),
                         auth_version: 0,
-                        backend: a.backend.clone(),
                     };
                     self.accept(principal, path)
                 } else {

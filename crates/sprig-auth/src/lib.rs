@@ -86,13 +86,12 @@ pub mod verifier;
 pub use account::{
     MetaTenants, StaticTenants, TenantDirectory, TenantInfo, TenantResidency, parse_login,
 };
-pub use accounts::{Account, AccountStore, BackendTarget, FileAccounts, StaticAccounts};
+pub use accounts::{Account, AccountStore, FileAccounts, StaticAccounts};
 pub use cache::{AuthExtension, AuthUser, TenantAuth};
 pub use fast_cache::{FastCache, FastKey};
 pub use mysql::{
-    AuthCatalogs, BackendResolver, BackendSpec, CatalogLogins, LoginMode, LoginRequest,
-    LoginService, LoginSource, MysqlLogin, PolicySettings, Principal, SettingsPolicy,
-    StaticBackends,
+    AuthCatalogs, CatalogLogins, LoginMode, LoginRequest, LoginService, LoginSource, MysqlLogin,
+    PolicySettings, Principal, SettingsPolicy,
 };
 pub use scram::{ScramKind, ScramVerifier};
 pub use store::{AUTH_MODULE, AuthStore, UserRow, VerifierRow};

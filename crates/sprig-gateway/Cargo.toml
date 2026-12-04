@@ -56,7 +56,6 @@ sprig-embed.workspace = true
 rayon.workspace = true
 sprig-meta.workspace = true
 sprig-proto-mysql.workspace = true
-sprig-provision.workspace = true
 sprig-settings.workspace = true
 # The tenant map a cutover holds and flips.
 sprig-shard.workspace = true

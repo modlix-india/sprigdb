@@ -54,7 +54,6 @@ use sprig_proto_mysql::handshake::NONCE_LEN;
 use sprig_proto_mysql::{ErrPacket, Persona};
 use zeroize::Zeroizing;
 
-use crate::accounts::BackendTarget;
 use crate::audit::{self, AuditEvent};
 use crate::mysql::{LoginRequest, LoginService, MysqlLogin, Principal, max_user_len};
 use crate::oidc::{IssuerKind, TokenLogin, TokenProtocol, VerifiedToken};
@@ -532,11 +531,7 @@ pub struct RelayLogin {
     peers: Arc<dyn HandoffTarget>,
     result: Option<HandoffResult>,
     used_password: bool,
-    rebackend: Option<Rebackend>,
 }
-
-/// The source gateway's own backend target for an accepted principal.
-type Rebackend = Arc<dyn Fn(&Principal) -> Option<Result<BackendTarget>> + Send + Sync>;
 
 impl std::fmt::Debug for RelayLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -565,43 +560,7 @@ impl RelayLogin {
             peers,
             result: None,
             used_password: false,
-            rebackend: None,
         }
-    }
-
-    /// The same relay giving accepted principals this gateway's own
-    /// backend target (its account and credential), never the deciding
-    /// gateway's.
-    #[must_use]
-    pub fn with_rebackend(mut self, f: Rebackend) -> Self {
-        self.rebackend = Some(f);
-        self
-    }
-
-    /// An accepted principal with this gateway's backend target; a refusal
-    /// (39301) when none can be had.
-    fn localize(&self, r: HandoffResult) -> HandoffResult {
-        let HandoffResult::Accepted(mut p, token) = r else {
-            return r;
-        };
-        match self.rebackend.as_ref().and_then(|f| f(&p)) {
-            Some(Ok(b)) => p.backend = b,
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "no backend for a handed-off login");
-                return HandoffResult::Refused(ErrPacket::from_error(self.req.persona, &e));
-            }
-            None if p.backend.credentials.to_string() == UNRESOLVED => {
-                return HandoffResult::Refused(ErrPacket::from_error(
-                    self.req.persona,
-                    &SprigError::new(
-                        SprigCode::AuthUnavailable,
-                        "no backend account for a handed-off login",
-                    ),
-                ));
-            }
-            None => {}
-        }
-        HandoffResult::Accepted(p, token)
     }
 
     /// The principal, once accepted.
@@ -650,7 +609,6 @@ impl LoginFlow for RelayLogin {
         for dc in &self.dcs {
             match self.peers.login(dc, start.clone(), password.clone()).await {
                 Ok(r) => {
-                    let r = self.localize(r);
                     metrics::counter!("sprig_auth_handoffs_total", "outcome" => "decided")
                         .increment(1);
                     let ok = matches!(r, HandoffResult::Accepted(..));
@@ -815,12 +773,7 @@ impl LoginService {
                     Some(h) => (h.here.clone(), Arc::clone(&h.peers)),
                     None => return ResidentLogin::Local(Box::new(self.start(req).await)),
                 };
-                let mut relay = RelayLogin::new(req, here, dcs, peers);
-                if let crate::mysql::LoginSource::Catalog(c) = self.source() {
-                    let c = Arc::clone(c);
-                    relay = relay.with_rebackend(Arc::new(move |p: &Principal| c.local_backend(p)));
-                }
-                ResidentLogin::Relay(Box::new(relay))
+                ResidentLogin::Relay(Box::new(RelayLogin::new(req, here, dcs, peers)))
             }
         }
     }
@@ -979,15 +932,9 @@ impl LoginFlow for ResidentLogin {
     }
 }
 
-/// What a principal's backend credential crosses as when it isn't a
-/// `file:` or `env:` reference (the derived per-user backend passwords):
-/// the source gateway derives its own.
-const UNRESOLVED: &str = "env:SPRIG_HANDOFF_UNRESOLVED";
-
 /// A [`Principal`] on the wire (`GatewayPeer.HandoffLogin`'s reply): the
-/// principal's fields only. The backend credential crosses as its
-/// reference, never the secret, and the source replaces the target with
-/// its own ([`RelayLogin::with_rebackend`]).
+/// principal's fields only. (The MariaDB backend target it carried went in
+/// P3 slice 16; a peer from before sends it, and it is ignored.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalWire {
     /// The tenant.
@@ -1009,12 +956,6 @@ pub struct PrincipalWire {
     pub limits: [u32; 4],
     /// The auth version.
     pub auth_version: u64,
-    /// The backend cluster.
-    pub backend_cluster: String,
-    /// The backend account.
-    pub backend_user: String,
-    /// The backend credential's reference.
-    pub backend_credentials: String,
     /// The issuer's token the login used, as the deciding DC verified it.
     /// A target from before token hand-offs sends none: the session then
     /// has no claims and no token roles, as before.
@@ -1107,12 +1048,6 @@ impl PrincipalWire {
                 p.limits.max_user_connections,
             ],
             auth_version: p.auth_version,
-            backend_cluster: p.backend.cluster.to_string(),
-            backend_user: p.backend.user.clone(),
-            backend_credentials: match &p.backend.credentials.source {
-                sprig_provision::credentials::SecretSource::Resolved(_) => UNRESOLVED.to_owned(),
-                _ => p.backend.credentials.to_string(),
-            },
             token: None,
         }
     }
@@ -1138,7 +1073,7 @@ impl PrincipalWire {
     /// The principal.
     ///
     /// # Errors
-    /// Internal for a malformed cluster id or credential reference.
+    /// None today (kept for the wire form's future fields).
     pub fn principal(&self) -> Result<Principal> {
         Ok(Principal {
             tenant: self.tenant.map(sprig_common::ids::TenantId),
@@ -1155,14 +1090,6 @@ impl PrincipalWire {
                 max_user_connections: self.limits[3],
             },
             auth_version: self.auth_version,
-            backend: BackendTarget {
-                cluster: sprig_common::ids::ClusterId::new(&self.backend_cluster)
-                    .map_err(|e| SprigError::internal(format!("handoff principal: {e}")))?,
-                user: self.backend_user.clone(),
-                credentials: self.backend_credentials.parse().map_err(|e: SprigError| {
-                    SprigError::internal(format!("handoff principal: {}", e.message))
-                })?,
-            },
         })
     }
 }

@@ -414,7 +414,7 @@ impl HttpAuth {
                 "authentication unavailable; retry",
             ))
         };
-        let (Some(handoff), LoginSource::Catalog(logins)) = (self.svc.handoff(), self.svc.source())
+        let (Some(handoff), LoginSource::Catalog(_)) = (self.svc.handoff(), self.svc.source())
         else {
             return Err(unavailable());
         };
@@ -425,17 +425,9 @@ impl HttpAuth {
                 .login(dc, start.clone(), Zeroizing::new(key.as_bytes().to_vec()))
                 .await;
             match reply {
-                Ok(HandoffResult::Accepted(mut principal, _)) => {
+                Ok(HandoffResult::Accepted(principal, _)) => {
                     metrics::counter!("sprig_auth_handoffs_total", "outcome" => "decided")
                         .increment(1);
-                    match logins.local_backend(&principal) {
-                        Some(Ok(b)) => principal.backend = b,
-                        Some(Err(e)) => {
-                            tracing::warn!(error = %e, "no backend for a handed-off API key");
-                            return Err(HttpAuthError::from_error(&e));
-                        }
-                        None => {}
-                    }
                     return Ok(*principal);
                 }
                 Ok(HandoffResult::Refused(packet)) => {
@@ -585,10 +577,6 @@ impl HttpAuth {
                 HttpAuthError::denied(name, req.client_ip, true),
             ));
         }
-        let backend = cl.backend_of(&tenant, &user).map_err(|e| {
-            tracing::error!(tenant = %tenant.name, error = %e, "no backend for a verified API key");
-            ("no_backend", HttpAuthError::from_error(&e))
-        })?;
         Ok(Principal {
             tenant: Some(tenant.id),
             tenant_name: Some(tenant.name.clone()),
@@ -599,7 +587,6 @@ impl HttpAuth {
             must_change_password: false,
             limits: user.row.limits,
             auth_version: catalog.auth_version,
-            backend,
         })
     }
 }

@@ -916,11 +916,11 @@ impl CommandLoop {
         self.session.set_principal(principal.clone());
         self.proto.max_packet = self.settings.max_allowed_packet;
         self.framed.codec_mut().max_packet = self.settings.max_allowed_packet;
-        self.exec = self.shared.cfg.executor.open(&LoginInfo {
-            backend: principal.backend.clone(),
-            principal,
-            persona,
-        });
+        self.exec = self
+            .shared
+            .cfg
+            .executor
+            .open(&LoginInfo { principal, persona });
         // SPRIG_CLAIM() and token roles: the claims of the issuer's token
         // the login used, here or in the DC it was handed to.
         self.exec

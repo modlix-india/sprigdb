@@ -1017,19 +1017,16 @@ fn logins(
             if node_engine::replicated_from_env() {
                 crate::engine::engine()?;
             }
-            // Every tenant's sessions carry the `engine-only` target; a
-            // backends file named MariaDB accounts (SE1215).
+            // A backends file named MariaDB accounts (SE1215).
             if let Some(p) = &cfg.backends_file {
                 tracing::warn!(path = %p.display(), "[gateway] backends_file is no longer read (no MariaDB accounts)");
             }
-            let resolver = tenant::backends::EngineOnlyBackends;
             let catalogs = Arc::new(CatalogLogins::new(
                 Arc::new(MetaTenants::new(
                     Arc::clone(&tenants.global),
                     sprig_auth::account::META_TENANTS_TTL,
                 )),
                 Arc::new(tenants.cache.clone()),
-                Arc::new(resolver),
                 Arc::new(sprig_auth::SettingsPolicy::new(
                     tenants.settings.clone(),
                     tenants.dc.clone(),

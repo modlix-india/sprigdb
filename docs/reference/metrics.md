@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-446 metrics in 55 groups.
+445 metrics in 54 groups.
 
 ## `sprig_advisor_*`
 
@@ -506,12 +506,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_process_malloc_free_bytes` | gauge | - | sprig-common | Free memory glibc's allocator holds in its arenas, taken from the system (RocksDB's allocations are glibc's; Rust code allocates with mimalloc). Read only when a trim is due (reading it walks every arena). Above 64 MiB and a quarter of what is in use it is given back when the process's RSS reaches 80% of its memory limit (SE680, SE825). Unit: bytes. |
 | `sprig_process_malloc_in_use_bytes` | gauge | - | sprig-common | Memory glibc's allocator has handed out and not had back: mostly RocksDB's block cache and memtables. Unit: bytes. |
 | `sprig_process_malloc_trims_total` | counter | - | sprig-common | Times glibc's free memory was given back to the system (malloc_trim): with the process's RSS at 80% of its memory limit, glibc holding more than 64 MiB and a quarter of what is in use, after 64 MiB of growth and at least 30 s since the last trim (any growth and 5 s above 92%), and never sooner than 50 times the last trim's duration (a trim stalls the threads that allocate with glibc). Unit: count. |
-
-## `sprig_provision_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_provision_jobs_total` | counter | `op`, `provisioner`, `result` | sprig-provision | Provisioning jobs; `provisioner` is the provisioner (such as `vm`), `op` the operation, `result` the outcome. Unit: count. |
 
 ## `sprig_queue_*`
 

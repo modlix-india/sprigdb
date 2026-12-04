@@ -385,13 +385,9 @@ impl TenantSession {
     /// [`super::aliases`]).
     #[must_use]
     pub fn aliases(&self) -> super::aliases::AccountAliases {
-        let backend = &self.principal.backend.user;
         super::aliases::AccountAliases {
-            backend: if backend.is_empty() {
-                Vec::new()
-            } else {
-                vec![backend.clone()]
-            },
+            // No backend account since the MariaDB backend went.
+            backend: Vec::new(),
             user: self.principal.user.clone(),
         }
     }

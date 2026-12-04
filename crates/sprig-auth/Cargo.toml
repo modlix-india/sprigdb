@@ -44,7 +44,6 @@ sprig-catalog.workspace = true
 sprig-common.workspace = true
 sprig-meta.workspace = true
 sprig-proto-mysql.workspace = true
-sprig-provision.workspace = true
 sprig-settings.workspace = true
 # SASLprep (RFC 4013) of SCRAM-SHA-256 passwords.
 stringprep.workspace = true

@@ -5619,7 +5619,6 @@ dependencies = [
  "sprig-common",
  "sprig-meta",
  "sprig-proto-mysql",
- "sprig-provision",
  "sprig-settings",
  "stringprep",
  "subtle",
@@ -5988,7 +5987,6 @@ dependencies = [
  "sprig-proto-mongo",
  "sprig-proto-mysql",
  "sprig-proto-redis",
- "sprig-provision",
  "sprig-queues",
  "sprig-raft",
  "sprig-redis",
@@ -6299,25 +6297,6 @@ dependencies = [
  "bytes",
  "proptest",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sprig-provision"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "metrics",
- "mysql_async",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sprig-cluster",
- "sprig-common",
- "sprig-meta",
- "tokio",
- "toml",
- "tracing",
- "uuid",
 ]
 
 [[package]]

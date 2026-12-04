@@ -33,6 +33,18 @@ use tokio::sync::watch;
 /// cluster (the controller places it so): nothing of it reaches MariaDB.
 pub const ENGINE_ONLY_CLUSTER: &str = "engine-only";
 
+/// [`ENGINE_ONLY_CLUSTER`] as a cluster id: the cluster every tenant
+/// session is on (a login carried it as its backend target until P3 slice
+/// 16).
+///
+/// # Panics
+/// Never: the placeholder's name is a valid cluster id.
+#[must_use]
+pub fn engine_only_cluster() -> sprig_common::ids::ClusterId {
+    sprig_common::ids::ClusterId::new(ENGINE_ONLY_CLUSTER)
+        .expect("the engine-only placeholder is a cluster id")
+}
+
 /// How long the never-connecting pool keeps an idle connection (it has
 /// none).
 const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);

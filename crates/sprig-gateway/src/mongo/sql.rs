@@ -373,7 +373,6 @@ impl SqlSession {
         };
         let exec = executor.open(&LoginInfo {
             principal: principal.clone(),
-            backend: principal.backend.clone(),
             persona: PERSONA,
         });
         Ok(Self {

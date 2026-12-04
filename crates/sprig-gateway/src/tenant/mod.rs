@@ -25,7 +25,6 @@
 pub mod aliases;
 pub mod authz;
 pub mod autoindex;
-pub mod backends;
 pub mod catalog_records;
 pub mod ddl;
 pub mod ddl_owners;

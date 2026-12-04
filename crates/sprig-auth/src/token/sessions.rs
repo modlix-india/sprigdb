@@ -870,7 +870,6 @@ impl SessionStore for CatalogSessions {
         if (need_tls && !who.tls) || user.row.require_tls == RequireTls::X509 {
             return Err(denied("the account requires TLS"));
         }
-        let backend = cl.backend_of(&tenant, &user)?;
         Ok((
             Principal {
                 tenant: Some(tenant.id),
@@ -882,7 +881,6 @@ impl SessionStore for CatalogSessions {
                 must_change_password: false,
                 limits: user.row.limits,
                 auth_version: catalog.auth_version,
-                backend,
             },
             session.created_at,
         ))

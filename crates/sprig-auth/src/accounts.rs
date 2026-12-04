@@ -13,15 +13,12 @@
 //! # authentication_string (SELECT HEX(authentication_string) ...).
 //! caching_sha2_password = "$A$005$<20 salt bytes><43-character digest>"
 //! mysql_native_password = "*<40 hex digits>"       # optional
-//! cluster = "dc-a-c1"                              # a registered cluster id
-//! backend_user = "root"
-//! # A credentials_ref: file:<path>[#section] or env:<VAR>[#section].
-//! # A relative file path is relative to this file's directory.
-//! backend_credentials = "file:backend-creds.toml#app"
 //! ```
 //!
-//! Other top-level tables are ignored, so a development file can carry the
-//! backend credential itself (`file:<this file>#<table>`).
+//! An account's `cluster`, `backend_user` and `backend_credentials` named
+//! the MariaDB account its statements went to; they are read and ignored
+//! since that backend went (P3 slice 16). Other top-level tables are
+//! ignored.
 //!
 //! The file is polled every second ([`FileAccounts::spawn_watcher`]) and a
 //! changed file swaps in atomically. A missing file means no accounts, so
@@ -36,9 +33,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use serde::Deserialize;
-use sprig_common::ids::ClusterId;
 use sprig_common::{CancellationToken, Result, SprigCode, SprigError};
-use sprig_provision::credentials::{Credential, SecretRef, SecretSource};
 
 use crate::verifier::{CachingSha2Verifier, NativeVerifier, decode_hex};
 
@@ -49,37 +44,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// (32 through 3306, 80 through 3307).
 pub const MAX_USER_LEN: usize = 80;
 
-/// Where a login's statements go (one cluster per login).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackendTarget {
-    /// A cluster registered in the DC tier.
-    pub cluster: ClusterId,
-    /// The MariaDB account the gateway connects as.
-    pub user: String,
-    /// The account's credential, by reference; resolved at each connect so
-    /// a rotated secret is picked up.
-    pub credentials: SecretRef,
-}
-
-impl BackendTarget {
-    /// Resolves the backend credential. A credential naming no user gets
-    /// [`BackendTarget::user`].
-    ///
-    /// # Errors
-    /// 39998 if the secret can't be read or parsed, or names a different
-    /// user than `backend_user`. The message never contains the secret.
-    pub fn credential(&self) -> Result<Credential> {
-        let c = self.credentials.resolve(&self.user)?;
-        if c.user != self.user {
-            return Err(invalid(format!(
-                "backend credential {} is for user {:?}, but backend_user is {:?}",
-                self.credentials, c.user, self.user
-            )));
-        }
-        Ok(c)
-    }
-}
-
 /// One login account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -89,8 +53,6 @@ pub struct Account {
     pub caching_sha2: Option<CachingSha2Verifier>,
     /// The `mysql_native_password` verifier.
     pub native: Option<NativeVerifier>,
-    /// Where its statements go.
-    pub backend: BackendTarget,
 }
 
 impl Account {
@@ -357,9 +319,13 @@ struct RawAccount {
     caching_sha2_password: Option<String>,
     #[serde(default)]
     mysql_native_password: Option<String>,
-    cluster: String,
-    backend_user: String,
-    backend_credentials: String,
+    // The MariaDB backend's fields: read and ignored (module docs).
+    #[serde(default, rename = "cluster")]
+    _cluster: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "backend_user")]
+    _backend_user: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "backend_credentials")]
+    _backend_credentials: Option<serde::de::IgnoredAny>,
 }
 
 /// The file: `[[account]]` tables; anything else is ignored.
@@ -369,14 +335,13 @@ struct RawFile {
     account: Vec<RawAccount>,
 }
 
-/// Parses an accounts file's text. Relative `file:` credential paths are
-/// taken relative to `base`.
+/// Parses an accounts file's text (`base`: its directory, unused since the
+/// backend credentials went).
 ///
 /// # Errors
-/// 39998 for invalid TOML, an unknown field, a bad verifier, cluster id or
-/// credentials reference, an account with no verifier, or a duplicate user.
-/// Messages never contain verifiers or secrets.
-pub fn parse_accounts(text: &str, base: &Path) -> Result<Vec<Account>> {
+/// 39998 for invalid TOML, an unknown field, a bad verifier, an account
+/// with no verifier, or a duplicate user. Messages never contain verifiers.
+pub fn parse_accounts(text: &str, _base: &Path) -> Result<Vec<Account>> {
     let raw: RawFile = toml::from_str(text).map_err(|e: toml::de::Error| {
         invalid(format!("not a valid accounts file: {}", e.message()))
     })?;
@@ -407,28 +372,10 @@ pub fn parse_accounts(text: &str, base: &Path) -> Result<Vec<Account>> {
                 "needs caching_sha2_password or mysql_native_password".to_owned()
             ));
         }
-        let cluster = ClusterId::new(&r.cluster).map_err(|e| at(e.to_string()))?;
-        if r.backend_user.is_empty() {
-            return Err(at("backend_user is empty".to_owned()));
-        }
-        let mut credentials: SecretRef = r
-            .backend_credentials
-            .parse()
-            .map_err(|e: SprigError| at(e.message))?;
-        if let SecretSource::File(p) = &credentials.source
-            && p.is_relative()
-        {
-            credentials.source = SecretSource::File(base.join(p));
-        }
         out.push(Account {
             user: r.user,
             caching_sha2,
             native,
-            backend: BackendTarget {
-                cluster,
-                user: r.backend_user,
-                credentials,
-            },
         });
     }
     Ok(out)

@@ -205,7 +205,12 @@ impl PassSession {
         decl.tier = sprig_logic::declare::TierPref::Engine;
         // Every shard of the database:
         // a sharded database gets the routines on each, all or nothing.
-        let shard_list = shard_list(ts, &self.target.cluster, &db, &row)?;
+        let shard_list = shard_list(
+            ts,
+            &crate::tenant::locator::engine_only_cluster(),
+            &db,
+            &row,
+        )?;
         // Compiled code publishes to no stream: streams are stored on the
         // engine, which compiled routines can't reach.
         let streams = service::StreamList::new();
