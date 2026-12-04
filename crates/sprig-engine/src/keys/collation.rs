@@ -711,17 +711,26 @@ impl Collation {
     /// contraction is made of ASCII characters only). `None` for the
     /// single-byte collations, which weigh bytes through a table already.
     fn ascii_weights(self, level: usize) -> Option<&'static AsciiWeights> {
-        static T: OnceLock<Vec<Option<AsciiWeights>>> = OnceLock::new();
-        let all = Collation::all();
-        let at = all.iter().position(|c| *c == self)?;
-        T.get_or_init(|| {
-            all.iter()
+        // The tables in `Collation::all()`'s order, and each collation's
+        // place there: found per string by a hash lookup instead of a
+        // search of the list (SE1544).
+        type Tables = (
+            std::collections::HashMap<Collation, usize>,
+            Vec<Option<AsciiWeights>>,
+        );
+        static T: OnceLock<Tables> = OnceLock::new();
+        let (place, tables) = T.get_or_init(|| {
+            let all = Collation::all();
+            let place = all.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+            let tables = all
+                .iter()
                 .flat_map(|c| (0..3).map(move |l| (*c, l)))
                 .map(|(c, l)| AsciiWeights::of(c, l))
-                .collect()
-        })
-        .get(at * 3 + level)?
-        .as_ref()
+                .collect();
+            (place, tables)
+        });
+        let at = *place.get(&self)?;
+        tables.get(at * 3 + level)?.as_ref()
     }
 
     fn put_weight(self) -> fn(&mut Vec<u8>, u32) {
@@ -729,6 +738,23 @@ impl Collation {
             Source::CodePoint => put_utf8,
             Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => put_u8,
             Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => put_u16,
+        }
+    }
+
+    /// Appends each of `w` as [`Collation::put_weight`] would, in one loop
+    /// without a call per weight (sort and DISTINCT keys are built per row,
+    /// SE1544).
+    fn put_weights(self, w: &[u32], out: &mut Vec<u8>) {
+        match self.source() {
+            Source::CodePoint => w.iter().for_each(|&x| put_utf8(out, x)),
+            Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => {
+                // Byte weights.
+                #[allow(clippy::cast_possible_truncation)]
+                out.extend(w.iter().map(|&x| x as u8));
+            }
+            Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => {
+                put_u16s(w, out);
+            }
         }
     }
 
@@ -780,9 +806,7 @@ impl Collation {
         match self.pad() {
             Pad::NoPad => {
                 raw.clear();
-                for &x in w.iter() {
-                    put(raw, x);
-                }
+                self.put_weights(w, raw);
                 memcmp::put_bytes(out, raw);
             }
             Pad::Space => encode_padded(w, self.space(0), put, out),
@@ -791,9 +815,7 @@ impl Collation {
             w.clear();
             self.later_level_into(s, level, w);
             raw.clear();
-            for &x in w.iter() {
-                put_u16(raw, x);
-            }
+            put_u16s(w, raw);
             memcmp::put_bytes(out, raw);
         }
     }
@@ -995,6 +1017,14 @@ fn put_u16(out: &mut Vec<u8>, w: u32) {
     // Table weights are u16; implicit weights are built to fit.
     #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(w as u16).to_be_bytes());
+}
+
+/// [`put_u16`] for each of `w`.
+fn put_u16s(w: &[u32], out: &mut Vec<u8>) {
+    out.reserve(w.len() * 2);
+    // Table weights are u16; implicit weights are built to fit.
+    #[allow(clippy::cast_possible_truncation)]
+    out.extend(w.iter().flat_map(|&x| (x as u16).to_be_bytes()));
 }
 
 fn put_utf8(out: &mut Vec<u8>, cp: u32) {

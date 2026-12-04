@@ -1115,6 +1115,17 @@ impl<'a> Resolve<'a> {
     /// # Errors
     /// The policy's (39364).
     pub fn new_row_check(&self, key: usize, bit: u8, qual: &str) -> Result<String> {
+        self.row_condition(key, bit, Clause::Check, qual)
+    }
+
+    /// The session's condition for command `bit` on protected table `key`:
+    /// `Clause::Check` as [`Self::new_row_check`]; `Clause::Using` the rows
+    /// the command may touch (the `USING` an `UPDATE` or `DELETE` checks on
+    /// the row an upsert or `REPLACE` meets, SE1760).
+    ///
+    /// # Errors
+    /// The policy's (39364).
+    pub fn row_condition(&self, key: usize, bit: u8, clause: Clause, qual: &str) -> Result<String> {
         let t = self
             .table(key)
             .ok_or_else(|| SprigError::internal("an unknown protected table"))?;
@@ -1124,7 +1135,7 @@ impl<'a> Resolve<'a> {
             .get(t.object)
             .map(|o| o.name.clone())
             .unwrap_or_default();
-        self.render_one(&t, bit, Clause::Check, qual, &name)
+        self.render_one(&t, bit, clause, qual, &name)
     }
 
     fn render_one(

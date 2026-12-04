@@ -118,6 +118,11 @@ pub struct PlanOptions {
     /// MariaDB's `max_recursive_iterations` (the passes stop there, with
     /// warning 1931).
     pub max_recursion: u64,
+    /// Check a block's conditions written after a per-row subquery
+    /// condition or a semi-join only after it (SE1762): set for sessions
+    /// bound by row-level security, whose predicate the gateway writes
+    /// first, so nothing the client wrote runs on a row it hides.
+    pub ordered_conditions: bool,
 }
 
 impl PlanOptions {
@@ -131,6 +136,7 @@ impl PlanOptions {
             keep_filters: false,
             memory_limit: None,
             max_recursion: 1000,
+            ordered_conditions: false,
         }
     }
 }
@@ -832,6 +838,88 @@ fn reads_subquery(e: &Expr) -> bool {
     exprs::slots(e)
         .iter()
         .any(|s| (SUBQ_BASE..AGG_BASE).contains(s))
+}
+
+/// The items `e` reads, those its per-row subqueries read included.
+fn mask_with_applies(block: &Block, e: &Expr) -> u64 {
+    let mut m = mask_of(&block.rels, e);
+    for s in exprs::slots(e) {
+        if let Some(a) = s
+            .checked_sub(SUBQ_BASE)
+            .filter(|_| s < AGG_BASE)
+            .and_then(|k| block.applies.get(k))
+        {
+            for (outer_e, _) in &a.keys {
+                m |= mask_of(&block.rels, outer_e);
+            }
+            if let Some(g) = &a.guard {
+                m |= mask_of(&block.rels, g);
+            }
+        }
+    }
+    m
+}
+
+/// SE1762: for each of the block's conditions, whether it is checked in
+/// the late stage, and if so whether it is an inner join's `ON` condition
+/// (`Some(true)`: checked last). Without `ordered`, only the conditions
+/// that read a per-row subquery are. A barrier is a condition that reads a per-row subquery, or a
+/// semi-join; a condition waits for one when it reads the same items and
+/// was written after it, or is an inner join's `ON` condition (the
+/// client's own: row-level security's predicate is never there). The
+/// predicate row-level security writes first in `WHERE` is then checked
+/// before anything the client wrote can see the rows it hides, even when
+/// the predicate needs a subquery. A condition that reads a per-row subquery
+/// itself is late anyway (`None`).
+fn after_barriers(block: &Block, ordered: bool) -> Vec<Option<bool>> {
+    let n = block.filters.len();
+    let mut out = vec![None; n];
+    if !ordered {
+        for (i, f) in block.filters.iter().enumerate() {
+            if reads_subquery(f) {
+                out[i] = Some(false);
+            }
+        }
+        return out;
+    }
+    // (the first position after the barrier, the items it reads)
+    let mut barriers: Vec<(usize, u64)> = Vec::new();
+    for (i, f) in block.filters.iter().enumerate() {
+        if reads_subquery(f) {
+            barriers.push((i + 1, mask_with_applies(block, f)));
+        }
+    }
+    for semi in &block.semis {
+        let m = semi
+            .keys
+            .iter()
+            .fold(0u64, |m, (e, _)| m | mask_of(&block.rels, e));
+        barriers.push((semi.at, m));
+    }
+    if barriers.is_empty() {
+        return out;
+    }
+    for (i, f) in block.filters.iter().enumerate() {
+        if reads_subquery(f) {
+            continue;
+        }
+        let m = mask_of(&block.rels, f);
+        let on = block.on_conds.contains(&i);
+        if barriers
+            .iter()
+            .any(|(start, bm)| m & bm != 0 && (on || i >= *start))
+        {
+            out[i] = Some(on);
+        }
+    }
+    // A late condition (one reading a subquery) keeps its own place
+    // among the waiting ones.
+    for (i, f) in block.filters.iter().enumerate() {
+        if reads_subquery(f) {
+            out[i] = Some(false);
+        }
+    }
+    out
 }
 
 /// Whether making the rows of a subquery distinct by their own column
@@ -1767,10 +1855,17 @@ impl<'a> Cx<'a> {
         }
         let id = block.id;
 
+        // Conditions written after a per-row subquery condition or a
+        // semi-join on the same rows wait for it (SE1762).
+        let waits = after_barriers(&block, self.options.ordered_conditions);
         // Conditions without columns are settled now.
         let mut impossible = false;
         let mut filters = Vec::new();
-        for f in std::mem::take(&mut block.filters) {
+        let mut waiting: Vec<(Expr, bool)> = Vec::new();
+        for (fi, f) in std::mem::take(&mut block.filters).into_iter().enumerate() {
+            if let Some(on_late) = waits[fi] {
+                waiting.push((f.clone(), on_late));
+            }
             if exprs::is_const(&f) {
                 if let Ok(c) = compile(&f, &self.session) {
                     let mut ctx = Ctx::new(&self.session);
@@ -1788,8 +1883,18 @@ impl<'a> Cx<'a> {
         }
         // Conditions that read a per-row subquery wait until its value is
         // there; they take no part in choosing access paths or joins.
-        let (late, mut filters): (Vec<Expr>, Vec<Expr>) =
+        // Those that wait for one (`waiting`) still choose access paths,
+        // but are checked with them, in the order written, the inner
+        // joins' `ON` conditions last (SE1762).
+        let (_, mut filters): (Vec<Expr>, Vec<Expr>) =
             filters.into_iter().partition(reads_subquery);
+        let deferred: Vec<Expr> = waiting.iter().map(|(e, _)| e.clone()).collect();
+        let late: Vec<Expr> = waiting
+            .iter()
+            .filter(|(_, on)| !on)
+            .chain(waiting.iter().filter(|(_, on)| *on))
+            .map(|(e, _)| e.clone())
+            .collect();
         // `ORDER BY SPRIG_HYBRID(...) DESC LIMIT n`: the fused rows and
         // their scores, put into the block.
         let hybrid_rows = self.hybrid(&mut block, &filters, &late, impossible)?;
@@ -2436,7 +2541,18 @@ impl<'a> Cx<'a> {
                             reverse: bool,
                             using_where: &mut bool|
              -> Result<Box<dyn RowSource>> {
-                let kept: Vec<Expr> = path.kept.iter().map(|i| info.local[*i].clone()).collect();
+                // Conditions that wait for a barrier are checked in the late
+                // stage (SE1762); `EXPLAIN` shows the scan as before.
+                let kept: Vec<Expr> = path
+                    .kept
+                    .iter()
+                    .map(|i| info.local[*i].clone())
+                    .filter(|e| {
+                        let waits = deferred.contains(e);
+                        *using_where |= waits;
+                        !waits
+                    })
+                    .collect();
                 let mut kept = Some(kept);
                 let mut src: Box<dyn RowSource> = match &rel.kind {
                     RelKind::Table(table) => {
@@ -2759,6 +2875,12 @@ impl<'a> Cx<'a> {
                         continue;
                     }
                 }
+                // Checked in the late stage, after what it waits for
+                // (SE1762); `EXPLAIN` shows the step as before.
+                if deferred.contains(f) {
+                    using_where = true;
+                    continue;
+                }
                 now.push(f.clone());
             }
             if let Some(cond) = exprs::and_all(now) {
@@ -2851,18 +2973,39 @@ impl<'a> Cx<'a> {
         }
 
         // Scalar subqueries computed per row, each adding a column, and
-        // then the conditions that read them.
-        for (ai, apply) in block.applies.iter().enumerate() {
+        // the conditions that read them or wait for them, in the order
+        // written: a condition's subqueries are computed just before it,
+        // so a later one's run only on the rows the earlier conditions
+        // kept (row-level security's predicate comes first, SE1762).
+        let mut next_apply = 0;
+        for cond in &late {
+            let need = exprs::slots(cond)
+                .iter()
+                .filter(|s| (SUBQ_BASE..AGG_BASE).contains(*s))
+                .map(|s| s - SUBQ_BASE + 1)
+                .max()
+                .unwrap_or(0);
+            while next_apply < need.min(block.applies.len()) {
+                source = self.apply_source(
+                    source,
+                    &block.applies[next_apply],
+                    &final_map,
+                    apply_base + next_apply,
+                    &mut explain_rows,
+                )?;
+                next_apply += 1;
+            }
+            source = Box::new(Filter::new(source, self.compile_at(cond, &final_map)?));
+        }
+        while next_apply < block.applies.len() {
             source = self.apply_source(
                 source,
-                apply,
+                &block.applies[next_apply],
                 &final_map,
-                apply_base + ai,
+                apply_base + next_apply,
                 &mut explain_rows,
             )?;
-        }
-        if let Some(cond) = exprs::and_all(late.iter().cloned()) {
-            source = Box::new(Filter::new(source, self.compile_at(&cond, &final_map)?));
+            next_apply += 1;
         }
         if impossible {
             source = Box::new(Fixed::new(Vec::new(), source.types()));
@@ -3589,6 +3732,11 @@ impl<'a> Cx<'a> {
         width: usize,
         explain_rows: &mut Vec<ExplainRow>,
     ) -> Result<Box<dyn RowSource>> {
+        // The branch the subquery sits in (SE1761).
+        let guard = match &apply.guard {
+            Some(g) => Some(self.compile_at(g, map)?),
+            None => None,
+        };
         if let Some(spec) = &apply.dep {
             let mut keys = Vec::with_capacity(apply.keys.len());
             for (outer_e, _) in &apply.keys {
@@ -3599,6 +3747,7 @@ impl<'a> Cx<'a> {
                 keys,
                 spec: spec.clone(),
                 cache: std::collections::HashMap::new(),
+                guard,
             }));
         }
         let Some(rel) = &apply.rel else {
@@ -3727,6 +3876,7 @@ impl<'a> Cx<'a> {
             memory: self.memory.clone(),
             joined_types,
             cache: std::collections::HashMap::new(),
+            guard,
         }))
     }
 

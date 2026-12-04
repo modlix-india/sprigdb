@@ -287,11 +287,15 @@ impl std::fmt::Debug for Archiver {
     }
 }
 
-/// Whether a unit is a tenant's (the node unit and the reserved tenant's
-/// are not archived).
+/// Whether a unit is a tenant's own (the node unit and the reserved
+/// tenant's are not archived). A tenant's shard units and partition
+/// groups aren't either, until N2 M17 archives every unit under its
+/// tenant (SE1690): read as tenants of their own, which don't exist, they
+/// stalled the archive. Restores of a tenant that has them are refused
+/// ([`crate::units`]).
 #[must_use]
 pub fn is_tenant_unit(u: UnitId) -> bool {
-    u != NODE_UNIT && u.0 != keys::META_TENANT
+    u != NODE_UNIT && u.0 != keys::META_TENANT && crate::units::owner(u).is_none()
 }
 
 impl Archiver {
@@ -424,6 +428,13 @@ impl Archiver {
         let mut set = Vec::new();
         for (u, applied) in engine.units() {
             if !is_tenant_unit(u) {
+                // A shard unit or partition group held by an earlier build
+                // (SE1690): let its log go, as for a tenant with backups off.
+                if crate::units::owner(u).is_some()
+                    && engine.log_floor_of(u, FLOOR).is_some_and(|f| f < applied)
+                {
+                    set.push((u, applied));
+                }
                 continue;
             }
             let floor = engine.log_floor_of(u, FLOOR);

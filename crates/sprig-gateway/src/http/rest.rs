@@ -368,10 +368,39 @@ async fn shards_admin(
         .authorized(auth.as_deref(), relay_client(info, &req))
         .await?;
     let body = read_body(req, 64 << 10).await?;
-    let v = tokio::task::spawn_blocking(move || crate::ops::splits::handle(&path, &body))
-        .await
-        .map_err(|e| SprigError::internal(format!("shards: {e}")))??;
+    // A split takes only SQL tables (SE1691): what each object is comes
+    // from the tenant's catalog.
+    let models = match crate::ops::splits::tenant_of(&body) {
+        Some(t) if path.ends_with(":split") => shard_models(core, t).await,
+        _ => None,
+    };
+    let v = tokio::task::spawn_blocking(move || {
+        crate::ops::splits::handle(&path, &body, models.as_ref())
+    })
+    .await
+    .map_err(|e| SprigError::internal(format!("shards: {e}")))??;
     Ok(json_response(200, &v))
+}
+
+/// The kinds of `tenant`'s catalog objects by engine object id; `None`
+/// when the catalog can't be read here now.
+async fn shard_models(core: &Arc<Core>, tenant: u64) -> Option<crate::ops::splits::Models> {
+    let svc = core.engine.tenants.as_deref()?;
+    let cat = svc
+        .cache
+        .get(
+            sprig_common::ids::TenantId(tenant),
+            sprig_catalog::Freshness::Latest,
+        )
+        .await
+        .ok()?;
+    Some(
+        cat.objects
+            .iter()
+            .filter(|o| o.state != sprig_catalog::store::ObjectState::Dropped)
+            .filter_map(|o| Some((u32::try_from(o.object_id.0).ok()?, o.kind.as_str())))
+            .collect(),
+    )
 }
 
 async fn admin(

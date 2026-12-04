@@ -837,6 +837,9 @@ impl Aggregate {
 struct AggState {
     count: u64,
     sum_dec: Option<Dec>,
+    /// The integers of an exact `SUM` or `AVG`, added up without a decimal
+    /// per row; joined to `sum_dec` when the group ends (SE1545).
+    sum_int: Option<i128>,
     sum_real: f64,
     best: Option<(OrdKey, Value)>,
     text: Vec<u8>,
@@ -900,7 +903,17 @@ impl Aggregate {
             AggKind::CountStar | AggKind::Count => st.count += 1,
             AggKind::Sum | AggKind::Avg => {
                 st.count += 1;
-                if self.exact {
+                let int = match &v {
+                    Value::Int(i) => Some(i128::from(*i)),
+                    Value::UInt(u) => Some(i128::from(*u)),
+                    _ => None,
+                };
+                if self.exact
+                    && let Some(i) = int
+                    && let Some(t) = st.sum_int.unwrap_or(0).checked_add(i)
+                {
+                    st.sum_int = Some(t);
+                } else if self.exact {
                     if let Some(d) = conv::to_dec(ctx, &v) {
                         st.sum_dec = Some(match st.sum_dec.take() {
                             Some(s) => s.add(&d),
@@ -1042,6 +1055,13 @@ impl Aggregate {
                 };
             }
             _ => {}
+        }
+        if let Some(i) = st.sum_int.take() {
+            let d = Dec::from_i128(i);
+            st.sum_dec = Some(match st.sum_dec.take() {
+                Some(s) => s.add(&d),
+                None => d,
+            });
         }
         match self.kind {
             AggKind::CountStar | AggKind::Count => {

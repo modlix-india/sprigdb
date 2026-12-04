@@ -1836,6 +1836,100 @@ async fn new_rows_must_meet_the_row_security_check() {
     assert_eq!(all.rows, vec![vec![Datum::UInt(1)], vec![Datum::UInt(7)]]);
 }
 
+/// `cond` compiled over `owned` (qualified `owned`).
+fn owned_cond(p: &Plan, cond: &str) -> super::expr::CExpr {
+    let e = Parser::new(&MySqlDialect {})
+        .try_with_sql(cond)
+        .unwrap()
+        .parse_expr()
+        .unwrap();
+    let mut c = super::expr::Compiler {
+        def: &p.table,
+        quals: vec!["owned".into()],
+        params: 0,
+        read: vec![false; p.table.columns.len()],
+        backslash: true,
+        hints: Vec::new(),
+    };
+    c.compile(&e).unwrap()
+}
+
+/// `owned`'s rows in key order.
+async fn owned_rows(e: &Engine, f: &Fake) -> Vec<Vec<Datum>> {
+    run(e, f, "SELECT id, owner, v FROM owned ORDER BY id", &[])
+        .await
+        .unwrap()
+        .rows
+}
+
+/// SE1760: the row an upsert or a `REPLACE` meets must pass the `UPDATE`
+/// (`DELETE`) policies' `USING`, and an upsert's new version their `WITH
+/// CHECK`, as MariaDB's `BEFORE UPDATE` / `BEFORE DELETE` triggers checked.
+#[tokio::test]
+async fn upserts_and_replaces_check_the_row_in_the_way() {
+    let (e, _d) = mem();
+    let f = Fake::new();
+    run(
+        &e,
+        &f,
+        "INSERT INTO owned VALUES (1, 'me', 1), (2, 'you', 2)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let mine = "`owned`.`owner` = 'me'";
+    let upsert = |sql: &str| {
+        let mut p = with_check(bind(&f, sql).unwrap().unwrap(), mine);
+        let (u, c) = (owned_cond(&p, mine), owned_cond(&p, mine));
+        p.dup_check = Some(Box::new(plan::DupCheck::Update(u, c)));
+        p
+    };
+    let replace = |sql: &str| {
+        let mut p = with_check(bind(&f, sql).unwrap().unwrap(), mine);
+        p.dup_check = Some(Box::new(plan::DupCheck::Delete(owned_cond(&p, mine))));
+        p
+    };
+    let rls = |r: sprig_common::Result<Outcome>| {
+        r.unwrap_err().code() == Some(sprig_common::SprigCode::RlsCheckFailed)
+    };
+    let before = owned_rows(&e, &f).await;
+    // A hidden row in the way: refused, unchanged.
+    let hidden = upsert("INSERT INTO owned VALUES (2, 'me', 9) ON DUPLICATE KEY UPDATE v = 9");
+    assert!(rls(exec(&e, &hidden, &[]).await));
+    let hidden = replace("REPLACE INTO owned VALUES (2, 'me', 9)");
+    assert!(rls(exec(&e, &hidden, &[]).await));
+    assert_eq!(owned_rows(&e, &f).await, before);
+    // The session's own row: updated (2) or replaced (2).
+    let own = upsert("INSERT INTO owned VALUES (1, 'me', 7) ON DUPLICATE KEY UPDATE v = 7");
+    assert_eq!(exec(&e, &own, &[]).await.unwrap().affected, 2);
+    let own = replace("REPLACE INTO owned VALUES (1, 'me', 8)");
+    assert_eq!(exec(&e, &own, &[]).await.unwrap().affected, 2);
+    // An update moving the row out of the policies fails its WITH CHECK.
+    let out = upsert("INSERT INTO owned VALUES (1, 'me', 8) ON DUPLICATE KEY UPDATE owner = 'you'");
+    assert!(rls(exec(&e, &out, &[]).await));
+    // A condition the engine can't evaluate refuses only a statement that
+    // meets a row.
+    let mut p = with_check(
+        bind(
+            &f,
+            "INSERT INTO owned VALUES (3, 'me', 3) ON DUPLICATE KEY UPDATE v = 3",
+        )
+        .unwrap()
+        .unwrap(),
+        mine,
+    );
+    p.dup_check = Some(Box::new(plan::DupCheck::Unreadable));
+    assert_eq!(exec(&e, &p, &[]).await.unwrap().affected, 1);
+    let r = exec(&e, &p, &[]).await;
+    assert_eq!(
+        r.unwrap_err().code(),
+        Some(sprig_common::SprigCode::NotOnEngine)
+    );
+    let all = owned_rows(&e, &f).await;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[1], before[1], "the hidden row is unchanged");
+}
+
 // ----- lock rules found by the two-server differential ------------------------
 
 /// Runs a locking `SELECT` (`FOR UPDATE`) in `s`'s open transaction.

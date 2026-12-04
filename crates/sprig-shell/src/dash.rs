@@ -7,9 +7,7 @@
 //!
 //! `nodes` and `units` show the storage engine as `sprigctl node list` and
 //! `sprigctl unit balance` do (`GET /admin/v1/nodes`,
-//! `GET /admin/v1/balancer/units`). `nodes` adds the MariaDB clusters of
-//! the earlier layout (`GET /admin/v1/clusters`) only when the controller
-//! lists some.
+//! `GET /admin/v1/balancer/units`).
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -358,25 +356,6 @@ pub async fn fetch(src: &Source, view: &str) -> Panel {
                 )],
             )
             .await;
-            // The earlier layout's MariaDB clusters, only where the DC still
-            // has some; a controller without them isn't an error here.
-            if let Some(a) = &src.admin
-                && let Ok(v) = a.get("/admin/v1/clusters").await
-            {
-                let (cols, rows) = json_table(
-                    &v,
-                    Some("clusters"),
-                    &[
-                        "record.id",
-                        "record.state",
-                        "record.topology",
-                        "health_report.writer",
-                        "health_report.max_lag_ms",
-                    ],
-                    9,
-                );
-                append(&mut p, "MariaDB clusters", cols, rows);
-            }
             if p.columns.is_empty() && p.note.is_none() {
                 p.note =
                     Some("no engine nodes registered: this DC's engine doesn't replicate".into());

@@ -158,8 +158,11 @@ pub struct RaftConfig {
     /// The most bytes of log a leader keeps above a snapshot it is building
     /// or sending to a replica, so the replica can catch up from the log
     /// once the snapshot is installed. Trims stop at the snapshot's index
-    /// while the entries above it come to at most this; past it the leader
-    /// trims anyway and builds a newer snapshot when the replica asks.
+    /// while the entries above it come to at most this or the snapshot's own
+    /// size, whichever is larger (SE1520: a large unit's snapshot takes long
+    /// to send and restore, and a fixed bound let it go meanwhile); past it
+    /// the leader trims anyway and builds a newer snapshot when the replica
+    /// asks.
     pub snapshot_pin_bytes: u64,
     /// The most bytes of written log entries a group holds in memory (the
     /// newest: what a leader sends next). Older ones are read back from the

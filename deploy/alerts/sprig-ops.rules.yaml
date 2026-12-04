@@ -122,6 +122,13 @@ groups:
         annotations:
           summary: A stalled backup archive skipped part of a unit's log; moments in the gap can't be restored
           runbook: "The archive went on after a gap because its location stayed unreachable past the bound (see BackupArchiveStalled). A new backup is taken as soon as the location answers; until then later moments can't be restored either. Fix the location, then check the gateway's log for 'backup taken after a gap in the archive' (sprigctl unit list no longer shows 'archive gap')"
+      - alert: BackupUnitsNotCovered
+        expr: max by (instance) (sprig_backup_units_not_covered) > 0
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: A tenant's backups are refused because it has data outside its own unit (a split table's shards, or stream partition groups); it has no new backups
+          runbook: "The gateway's log names the tenant ('backup refused: the tenant has units beyond its own'), and sprigctl tenant backup <tenant> answers ER_SPRIG_BACKUP_UNITS_NOT_COVERED (39560). Backups of every unit come with N2 M17; until then keep a separate copy of the split tables and the streams' records (see the error's entry in the error reference)"
       - alert: SprigTracesDropped
         expr: sum by (instance) (increase(sprig_telemetry_spans_dropped_total[15m])) > 1000
         labels: { severity: ticket }

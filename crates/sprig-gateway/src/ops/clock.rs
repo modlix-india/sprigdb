@@ -17,6 +17,13 @@
 //! node's own commits only need its clock to move forward (the HLC), so
 //! stepping down is enough to keep leases honest.
 //!
+//! `SPRIGDB_TEST_CLOCK_OFFSET_MS` (test clusters only: honoured with
+//! `SPRIGDB_ENGINE_INSECURE_CLUSTER=true`, SE1606) moves this node's whole
+//! clock: the engine's hybrid clock takes it
+//! (`sprig_engine::txn::hlc::test_clock_offset_ms`) and so does the time the
+//! watch reads, reports to others and compares their answers with, so the
+//! node looks to its peers as a node with a wrong clock would.
+//!
 //! `SPRIGDB_ENGINE_CLOCK_SKEW_FILE` (fault tests only) names a file holding a
 //! number of milliseconds added to this node's clock as the watch reads it
 //! (what it reports to others and what it compares their answers with),
@@ -55,10 +62,13 @@ pub const CLOCK_PATH: &str = "/admin/v1/engine/clock";
 /// Fault tests only: a file with milliseconds added to the reported time.
 pub const SKEW_FILE_VAR: &str = "SPRIGDB_ENGINE_CLOCK_SKEW_FILE";
 
+/// The system clock in microseconds, moved by the test clock offset (the
+/// same one the engine's hybrid clock takes).
 fn unix_us() -> i64 {
-    std::time::SystemTime::now()
+    let us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+    us.saturating_add(sprig_engine::txn::hlc::test_clock_offset_ms().saturating_mul(1000))
 }
 
 fn skew_us() -> i64 {
@@ -180,6 +190,9 @@ async fn probe(client: &HttpClient, url: &str) -> Option<i64> {
 }
 
 pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::CancellationToken) {
+    // Read (and log) a test clock offset at start rather than at the first
+    // timestamp.
+    let _ = sprig_engine::txn::hlc::test_clock_offset_ms();
     tokio::spawn(async move {
         let mut http = HttpConnector::new();
         http.set_connect_timeout(Some(Duration::from_secs(1)));
@@ -255,6 +268,27 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watch_reads_the_engines_test_clock_offset() {
+        // Whatever this process's offset is (none in unit tests), the time
+        // the watch reads and reports is the system clock moved by it, as
+        // the engine's hybrid clock is.
+        let off_us = sprig_engine::txn::hlc::test_clock_offset_ms() * 1000;
+        let sys_us = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap();
+        assert!((unix_us() - (sys_us + off_us)).abs() < 1_000_000);
+        let engine_ms = i64::try_from(sprig_engine::txn::hlc::Clock::now_ms(
+            &sprig_engine::txn::hlc::SystemClock,
+        ))
+        .unwrap();
+        assert!((unix_us() / 1000 - engine_ms).abs() < 1_000);
+    }
 
     #[test]
     fn a_majority_beyond_the_bound_judges_this_node_off() {

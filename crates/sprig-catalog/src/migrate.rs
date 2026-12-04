@@ -1267,7 +1267,7 @@ async fn refuse_fenced(conn: &mut Conn, schema: &str) -> Result<()> {
 }
 
 /// The tables of `schema` named like a rename fence's
-/// (`__sprig_f_<16 hex digits>`, `sprig_cluster::fence::fenced_name`).
+/// (`__sprig_f_<16 hex digits>`, the MariaDB cluster fence's names).
 ///
 /// # Errors
 /// A backend error if the read fails.

@@ -115,6 +115,11 @@ struct Inner {
     /// Tenants whose backup after an archive gap failed: when to try again
     /// and the wait after that (SE1161).
     rebase_retry: Mutex<HashMap<u64, (std::time::Instant, Duration)>>,
+    /// Tenants whose last backup here was refused for units beyond their
+    /// own (39560, SE1690): the `BackupUnitsNotCovered` alert's gauge.
+    refused: Mutex<std::collections::HashSet<u64>>,
+    /// Partition groups whose marker is written ([`crate::units`]).
+    marked: Mutex<std::collections::HashSet<u64>>,
     stop: AtomicBool,
 }
 
@@ -175,6 +180,8 @@ impl BackupService {
                 daily: Mutex::new(HashMap::new()),
                 newest: Mutex::new(HashMap::new()),
                 rebase_retry: Mutex::new(HashMap::new()),
+                refused: Mutex::new(std::collections::HashSet::new()),
+                marked: Mutex::new(std::collections::HashSet::new()),
                 stop: AtomicBool::new(false),
             }),
         })
@@ -239,13 +246,71 @@ impl BackupService {
     /// See [`Archiver::pass`].
     pub fn archive_pass(&self, force: bool) -> Result<PassReport> {
         let i = &self.inner;
-        i.archiver.pass(
+        let r = i.archiver.pass(
             &i.engine,
             &|t| self.enabled_target(t),
             i.keys.as_ref(),
             &|u| self.leads(u),
             force,
-        )
+        );
+        self.mark_groups();
+        r
+    }
+
+    /// Writes a marker for each partition group led here whose tenant's
+    /// backups are on, once (SE1690): a restore of the tenant to a later
+    /// moment is refused, as the group's records aren't in its backups.
+    fn mark_groups(&self) {
+        let i = &self.inner;
+        for (u, _) in i.engine.units() {
+            let Some((t, crate::units::Extra::Group(_))) = crate::units::owner(u) else {
+                continue;
+            };
+            if lock(&i.marked).contains(&u.0) || !self.leads(u) {
+                continue;
+            }
+            let r = self.enabled_target(t).and_then(|target| match target {
+                Some(target) => {
+                    crate::units::mark(target.as_ref(), &i.keys.key_for(t)?, t, u.0, now_ms())
+                        .map(|()| true)
+                }
+                None => Ok(false),
+            });
+            match r {
+                Ok(true) => {
+                    lock(&i.marked).insert(u.0);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(tenant = t, unit = u.0, error = %e, "the partition group's backup marker wasn't written; tried again next pass");
+                }
+            }
+        }
+    }
+
+    /// How many tenants this node leads had their last backup here refused
+    /// for units beyond their own (39560, SE1690).
+    #[must_use]
+    pub fn units_not_covered(&self) -> usize {
+        let mut r = lock(&self.inner.refused);
+        r.retain(|t| self.leads(Engine::unit_of_tenant(*t)));
+        r.len()
+    }
+
+    /// Notes a backup's outcome for [`BackupService::units_not_covered`].
+    fn note_refusal(&self, tenant: u64, r: &Result<BackupReport>) {
+        let refused =
+            matches!(r, Err(e) if e.code() == Some(sprig_common::SprigCode::BackupUnitsNotCovered));
+        let mut set = lock(&self.inner.refused);
+        if refused {
+            if set.insert(tenant)
+                && let Err(e) = r
+            {
+                tracing::warn!(tenant, error = %e, "backup refused: the tenant has units beyond its own (N2 M17 backs them up)");
+            }
+        } else if r.is_ok() {
+            set.remove(&tenant);
+        }
     }
 
     /// The led units whose archive is failing now (SE1161).
@@ -289,7 +354,9 @@ impl BackupService {
             tenant,
             &i.cfg.work_dir,
             rate,
-        )?;
+        );
+        self.note_refusal(tenant, &r);
+        let r = r?;
         self.saw_backup(tenant, r.manifest.taken_ms);
         // Moments from here on restore from this backup: an archive gap
         // before it no longer matters (SE1161).
@@ -445,6 +512,7 @@ impl BackupService {
         let i = &self.inner;
         let target = self.target(tenant)?;
         let key = i.keys.key_for(tenant)?;
+        crate::units::refuse_restore(Some(&i.engine), target.as_ref(), &key, tenant, to_ms, false)?;
         restore::verify(target.as_ref(), &key, tenant, to_ms, &i.cfg.work_dir)
     }
 
@@ -557,6 +625,13 @@ impl BackupService {
                 Ok(true) => {}
                 Ok(false) => match self.backup_locked(t) {
                     Ok(_) => done.push(t),
+                    // Refused for units beyond its own (SE1690): not again
+                    // today (the gauge and its alert carry it), and its
+                    // older backups are kept, retention skipped.
+                    Err(e) if e.code() == Some(sprig_common::SprigCode::BackupUnitsNotCovered) => {
+                        lock(&self.inner.daily).insert(t, day);
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!(tenant = t, error = %e, "daily backup failed; retrying next pass");
                         continue;

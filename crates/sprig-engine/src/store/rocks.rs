@@ -41,6 +41,10 @@ use super::{
 };
 use crate::keys::{self, KeyRange, Ts, VERSION_LEN, strip_version};
 
+/// `SPRIGDB_ENGINE_COMPACTION_MBPS`: flush and compaction writes capped at
+/// this many MB/s (SE1524; unset or 0: no cap).
+const COMPACTION_MBPS_VAR: &str = "SPRIGDB_ENGINE_COMPACTION_MBPS";
+
 /// What [`RocksStore::open`] needs.
 #[derive(Clone)]
 pub struct RocksOptions {
@@ -345,6 +349,17 @@ impl RocksStore {
         db_opts.set_max_background_jobs(opts.tuning.background_jobs);
         db_opts.set_max_subcompactions(2);
         db_opts.set_bytes_per_sync(1 << 20);
+        // Flush and compaction writes capped at this many MB/s, when set
+        // (SE1524): on a volume with a bandwidth cap (OCI block volumes) an
+        // unpaced compaction takes the whole volume for seconds and the
+        // node's Raft log syncs wait behind it. Unset or 0: no cap.
+        if let Some(mb) = std::env::var(COMPACTION_MBPS_VAR)
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|mb| *mb > 0)
+        {
+            db_opts.set_ratelimiter(mb << 20, 100_000, 10);
+        }
         db_opts.set_write_buffer_manager(&wbm);
         db_opts.set_avoid_flush_during_shutdown(opts.tuning.avoid_flush_on_close);
         // Tickers only (cheap): the memory governor reads the block

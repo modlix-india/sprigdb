@@ -68,6 +68,88 @@ pub trait UnitSnapshotPart: Send + Sync {
     fn forget(&self, unit: UnitId) {
         let _ = unit;
     }
+    /// The part's bytes of a unit (what [`export`] wrote) moved to another
+    /// tenant id, for a restore into another tenant (SE1675): `from` and
+    /// `to` are the tenants. `None` leaves the part out of the restored
+    /// unit. By default a part is left out: a part whose state names its
+    /// tenant says how to move it, or the restored tenant starts without it.
+    ///
+    /// # Errors
+    /// The bytes are malformed, or they belong to a tenant other than
+    /// `from`.
+    ///
+    /// [`export`]: UnitSnapshotPart::export
+    fn retenant(&self, bytes: &[u8], from: u64, to: u64) -> Result<Option<Vec<u8>>> {
+        let _ = (bytes, from, to);
+        Ok(None)
+    }
+    /// Whether the part's bytes hold records a restore must carry: a
+    /// restore that can't carry parts is refused when one does (SE1675).
+    /// False by default.
+    fn holds_records(&self, bytes: &[u8]) -> bool {
+        let _ = bytes;
+        false
+    }
+}
+
+/// A parts section (see the module docs) as `(name, bytes)` pairs, each
+/// part's chunks joined. An empty section (a snapshot written before parts
+/// existed) has none.
+///
+/// # Errors
+/// The section is malformed.
+pub fn split_parts(section: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let bad = || SprigError::internal("snapshot parts: malformed section");
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let u32_at = |at: usize| -> Result<u32> {
+        section
+            .get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_be_bytes)
+            .ok_or_else(bad)
+    };
+    if section.is_empty() {
+        return Ok(out);
+    }
+    loop {
+        let n = u32_at(at)?;
+        at += 4;
+        if n == END {
+            return Ok(out);
+        }
+        let name = section.get(at..at + n as usize).ok_or_else(bad)?;
+        at += n as usize;
+        let name = String::from_utf8_lossy(name).into_owned();
+        let mut bytes = Vec::new();
+        loop {
+            let c = u32_at(at)? as usize;
+            at += 4;
+            if c == 0 {
+                break;
+            }
+            bytes.extend_from_slice(section.get(at..at + c).ok_or_else(bad)?);
+            at += c;
+        }
+        out.push((name, bytes));
+    }
+}
+
+/// The parts section of `parts` (the inverse of [`split_parts`]).
+#[must_use]
+pub fn join_parts(parts: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, bytes) in parts {
+        out.extend_from_slice(&len32(name.len()).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        for c in bytes.chunks(CHUNK) {
+            out.extend_from_slice(&len32(c.len()).to_be_bytes());
+            out.extend_from_slice(c);
+        }
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+    out.extend_from_slice(&END.to_be_bytes());
+    out
 }
 
 /// A part's bytes from an ingested snapshot, kept until the part registers:
@@ -423,6 +505,69 @@ impl Engine {
             files: Vec::new(),
             checksum: sum,
         })
+    }
+
+    /// A unit's parts section (from its export) moved from tenant `from` to
+    /// tenant `to` by each part's [`UnitSnapshotPart::retenant`]: what a
+    /// restore into another tenant ingests (SE1675). A part that isn't
+    /// registered here can't be moved, so the restore stops rather than
+    /// lose it.
+    ///
+    /// # Errors
+    /// The section is malformed, a part isn't registered on this engine,
+    /// or a part refused its bytes.
+    pub fn retenant_parts(&self, section: &[u8], from: u64, to: u64) -> Result<Vec<u8>> {
+        if from == to || section.is_empty() {
+            return Ok(section.to_vec());
+        }
+        let registered = self
+            .snapshot_parts()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut out = Vec::new();
+        for (name, bytes) in split_parts(section)? {
+            let p = registered
+                .iter()
+                .find(|p| p.name() == name)
+                .ok_or_else(|| {
+                    SprigError::internal(format!(
+                        "the backup's '{name}' state can't be moved to tenant {to}: that part \
+                     isn't running on this node"
+                    ))
+                })?;
+            match p.retenant(&bytes, from, to)? {
+                Some(b) => out.push((name, b)),
+                None => {
+                    tracing::info!(part = %name, from, to, "a snapshot part left out of a restore into another tenant");
+                }
+            }
+        }
+        Ok(join_parts(&out))
+    }
+
+    /// The names of the parts in a parts section that hold records
+    /// ([`UnitSnapshotPart::holds_records`]); parts not registered here
+    /// count as holding records.
+    ///
+    /// # Errors
+    /// The section is malformed.
+    pub fn parts_holding_records(&self, section: &[u8]) -> Result<Vec<String>> {
+        let registered = self
+            .snapshot_parts()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok(split_parts(section)?
+            .into_iter()
+            .filter(|(name, bytes)| {
+                registered
+                    .iter()
+                    .find(|p| p.name() == name)
+                    .is_none_or(|p| p.holds_records(bytes))
+            })
+            .map(|(name, _)| name)
+            .collect())
     }
 
     /// Replaces the unit's state with a stream written by
@@ -917,5 +1062,25 @@ mod spool_tests {
         drop(big);
         assert!(!path.exists(), "the spool file goes with its bytes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+
+    #[test]
+    fn a_parts_section_splits_and_joins() {
+        let big: Vec<u8> = (0..(2 * CHUNK + 5))
+            .map(|i| u8::try_from(i % 13).unwrap_or(0))
+            .collect();
+        let parts = vec![
+            ("streams".to_owned(), big),
+            ("changes".to_owned(), Vec::new()),
+        ];
+        let section = join_parts(&parts);
+        assert_eq!(split_parts(&section).unwrap(), parts);
+        assert!(split_parts(&[]).unwrap().is_empty());
+        assert!(split_parts(&section[..section.len() - 2]).is_err());
     }
 }

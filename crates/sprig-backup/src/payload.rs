@@ -12,6 +12,8 @@ use sprig_engine::keys::{self, PREFIX_LEN, VERSION_LEN};
 /// Swaps one tenant id for another in keys.
 #[derive(Debug, Clone)]
 pub struct Rekey {
+    from_tenant: u64,
+    to_tenant: u64,
     from: [u8; 8],
     to: [u8; 8],
     meta_from: Vec<u8>,
@@ -29,6 +31,8 @@ impl Rekey {
                 (keys::unit_meta_key(from, b""), keys::unit_meta_key(to, b""));
             let end = |r: keys::KeyRange| r.end.unwrap_or_default();
             Rekey {
+                from_tenant: from,
+                to_tenant: to,
                 from: from.to_be_bytes(),
                 to: to.to_be_bytes(),
                 ends: vec![
@@ -54,6 +58,15 @@ impl Rekey {
             }
         }
         self.key(key)
+    }
+
+    /// The value stored under `key` (an old key) for the new tenant: a
+    /// unit bookkeeping value that names its tenant (a split state or a
+    /// split command, SE1675) moved; `None` when it stays as it is.
+    #[must_use]
+    pub fn value(&self, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+        let field = key.strip_prefix(self.meta_from.as_slice())?;
+        sprig_engine::shards::retenant_value(field, value, self.from_tenant, self.to_tenant)
     }
 
     /// `key` under the new tenant (unchanged when it isn't the old one's).
@@ -187,7 +200,10 @@ pub fn rekey_payload(data: &[u8], r: &Rekey) -> Option<Vec<u8>> {
             out.push(1);
             out.push(cf);
             put_slice(&mut out, &r.key(k));
-            put_slice(&mut out, v);
+            match r.value(k, v) {
+                Some(nv) => put_slice(&mut out, &nv),
+                None => put_slice(&mut out, v),
+            }
         }
         Op::Delete(cf, k) => {
             out.push(2);

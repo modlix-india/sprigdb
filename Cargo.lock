@@ -5542,7 +5542,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sprig-catalog",
- "sprig-cluster",
  "sprig-common",
  "sprig-doc",
  "sprig-settings",
@@ -5722,31 +5721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sprig-cluster"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "futures",
- "getrandom 0.3.4",
- "metrics",
- "mysql_async",
- "rcgen",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sprig-binlog",
- "sprig-common",
- "sprig-meta",
- "sprig-settings",
- "tokio",
- "tokio-rustls",
- "tracing",
- "twox-hash",
-]
-
-[[package]]
 name = "sprig-common"
 version = "0.0.1"
 dependencies = [
@@ -5796,7 +5770,6 @@ dependencies = [
  "sprig-approvals",
  "sprig-auth",
  "sprig-catalog",
- "sprig-cluster",
  "sprig-common",
  "sprig-docs",
  "sprig-feed",

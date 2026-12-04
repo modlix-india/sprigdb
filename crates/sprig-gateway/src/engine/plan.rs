@@ -269,6 +269,25 @@ pub(crate) enum OnDup {
     Update(Vec<(usize, CExpr)>, usize),
 }
 
+/// Row-level security on the existing row an `INSERT ... ON DUPLICATE KEY
+/// UPDATE` updates or a `REPLACE` deletes, as for an `UPDATE` or a
+/// `DELETE` of it (SE1760): the row must pass the `UPDATE` (or `DELETE`)
+/// policies' `USING`, and an updated row's new version their `WITH CHECK`;
+/// else 39363 and nothing changes. MariaDB's write triggers checked this
+/// (`BEFORE UPDATE`, `BEFORE DELETE`).
+#[derive(Debug, Clone)]
+pub(crate) enum DupCheck {
+    /// `REPLACE`: the `DELETE` policies' `USING` on the row in the way.
+    Delete(CExpr),
+    /// `ON DUPLICATE KEY UPDATE`: the `UPDATE` policies' `USING` on the
+    /// row in the way, and their `WITH CHECK` on its new version.
+    Update(CExpr, CExpr),
+    /// A condition the engine can't evaluate (a subquery): a row the
+    /// statement meets is refused (`ER_SPRIG_NOT_ON_ENGINE`), never
+    /// written unchecked.
+    Unreadable,
+}
+
 /// What a statement does.
 #[derive(Debug, Clone)]
 pub(crate) enum Op {
@@ -344,6 +363,9 @@ pub(crate) struct Plan {
     /// or `UPDATE` writes (the policies' `WITH CHECK`, bound to the
     /// session): a row that doesn't meet it fails the statement.
     pub check: Option<CExpr>,
+    /// Row-level security on the row in the way of an `INSERT ... ON
+    /// DUPLICATE KEY UPDATE` or a `REPLACE` (SE1760).
+    pub dup_check: Option<Box<DupCheck>>,
     /// A write through a view `WITH CHECK OPTION`: the condition each new
     /// row version must meet, and (database, view, MySQL's wording) for
     /// the error.
@@ -908,6 +930,7 @@ fn finish(
         ordered: false,
         lock: None,
         check: None,
+        dup_check: None,
         view_check: None,
         fks,
         table: def,

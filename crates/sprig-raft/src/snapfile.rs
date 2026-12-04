@@ -48,6 +48,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use raft::prelude::Message;
@@ -159,6 +160,9 @@ pub(crate) struct SyncedFile {
     /// Syncs so far.
     syncs: u64,
     fp: Option<Fingerprint>,
+    /// Synced by itself after this many bytes ([`SYNC_EVERY`]; `u64::MAX`:
+    /// only by [`SyncedFile::sync_now`], for a writer that paces it).
+    every: u64,
 }
 
 impl SyncedFile {
@@ -168,7 +172,24 @@ impl SyncedFile {
             unsynced: 0,
             syncs: 0,
             fp: None,
+            every: SYNC_EVERY,
         }
+    }
+
+    /// Syncs only when told ([`SyncedFile::sync_now`]).
+    pub(crate) fn synced_by_caller(mut self) -> Self {
+        self.every = u64::MAX;
+        self
+    }
+
+    /// Syncs what was written since the last sync.
+    pub(crate) fn sync_now(&mut self) -> std::io::Result<()> {
+        if self.unsynced > 0 {
+            self.file.sync_data()?;
+            self.unsynced = 0;
+            self.syncs += 1;
+        }
+        Ok(())
     }
 
     /// [`SyncedFile::new`], hashing what is written.
@@ -197,10 +218,277 @@ impl std::io::Write for SyncedFile {
             fp.update(&buf[..n]);
         }
         self.unsynced += n as u64;
-        if self.unsynced >= SYNC_EVERY {
+        if self.unsynced >= self.every {
             self.file.sync_data()?;
             self.unsynced = 0;
             self.syncs += 1;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// The node's Raft log syncs as a snapshot build sees them (SE1522): one
+/// running now (since when), and how long the last ones took.
+#[derive(Debug)]
+pub(crate) struct LogSyncs {
+    origin: std::time::Instant,
+    /// Syncs running now.
+    running: AtomicU64,
+    /// When the oldest running sync began (micros after `origin`, plus 1);
+    /// 0: none runs.
+    since: AtomicU64,
+    /// The last finished sync's duration in micros, and how many finished.
+    last_us: AtomicU64,
+    done: AtomicU64,
+    /// The slowest sync finished since a build last looked ([`LogSyncs::worst`]).
+    worst_us: AtomicU64,
+}
+
+impl Default for LogSyncs {
+    fn default() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            running: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            last_us: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            worst_us: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LogSyncs {
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX - 1)
+    }
+
+    /// A sync of the log begins.
+    pub(crate) fn begin(&self) {
+        if self.running.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.since.store(self.now_us() + 1, Ordering::Release);
+        }
+    }
+
+    /// A sync of the log that began `took` ago ended.
+    pub(crate) fn end(&self, took: std::time::Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.last_us.store(us, Ordering::Release);
+        self.worst_us.fetch_max(us, Ordering::AcqRel);
+        self.done.fetch_add(1, Ordering::AcqRel);
+        if self.running.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.since.store(0, Ordering::Release);
+        }
+    }
+
+    /// How long the oldest sync running now has run (`None`: none runs).
+    pub(crate) fn running_for(&self) -> Option<std::time::Duration> {
+        match self.since.load(Ordering::Acquire) {
+            0 => None,
+            t => Some(std::time::Duration::from_micros(
+                self.now_us().saturating_sub(t - 1),
+            )),
+        }
+    }
+
+    /// The slowest sync finished since the last call (zero: none): a build
+    /// step sees every slow sync between its steps, not only the last one.
+    pub(crate) fn worst(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.worst_us.swap(0, Ordering::AcqRel))
+    }
+
+    /// Syncs finished so far, and the last one's duration.
+    pub(crate) fn last(&self) -> (u64, std::time::Duration) {
+        (
+            self.done.load(Ordering::Acquire),
+            std::time::Duration::from_micros(self.last_us.load(Ordering::Acquire)),
+        )
+    }
+}
+
+/// Bytes a snapshot build writes between its syncs: its I/O in flight ahead
+/// of a log sync is at most this (about 9 ms on a 120 MB/s volume).
+pub(crate) const BUILD_SYNC_STEP: u64 = 1 << 20;
+
+/// The queuing delay a build lets the Raft log's syncs take on, over their
+/// quiet baseline: past it the build slows down, under it it speeds up.
+pub(crate) const BUILD_TARGET_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// A build step's own sync slower than this means the disk is saturated
+/// whatever the log saw: the build halves its rate.
+pub(crate) const BUILD_SLOW_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A paced build with no delay to go by speeds up by the cap over this many
+/// steps (1 MiB each): from an eighth of 160 MB/s to all of it in about
+/// 224 MiB written, so it takes the disk back gradually after a slowdown
+/// while a halving acts at once.
+pub(crate) const BUILD_RAMP_STEPS: u64 = 256;
+
+/// The slowest a paced build writes, so it always ends.
+pub(crate) const BUILD_MIN_RATE: u64 = 4 << 20;
+
+/// The longest a build step waits for the log sync running when it is
+/// ready to sync: under steady writes the log syncs back to back, so the
+/// step lets one of them finish (a clear disk for it), not all.
+const BUILD_YIELD_MAX: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How long one half of the baseline's window lasts: the baseline is the
+/// fastest log sync seen in the last one to two of these.
+const BUILD_BASE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A snapshot build's file (SE1522). The build shares its node's disk with
+/// the Raft log and the store, and must not take the disk from them: a
+/// 3.26 GB build wrote at the OCI volume's whole 116 MB/s and the leader's
+/// log syncs waited up to 635 ms behind it (writers saw a 914 ms gap).
+///
+/// - It syncs every [`BUILD_SYNC_STEP`], so its I/O in flight ahead of a log
+///   sync is bounded, and lets a log sync running when a step is ready end
+///   first (up to [`BUILD_YIELD_MAX`]).
+/// - With a rate cap (the node's snapshot send rate) it paces itself like a
+///   background transfer that yields to the foreground (LEDBAT's idea): the
+///   delay of the slowest log sync since its last step over their baseline
+///   (the fastest in the last 5-10 s) steers the rate. Over [`BUILD_TARGET_DELAY`] it slows (by a quarter, or
+///   by half past twice the target, or when its own step took
+///   [`BUILD_SLOW_STEP`]); under it, or with no log sync to go by, it speeds
+///   up by the cap over [`BUILD_RAMP_STEPS`] steps. Never under
+///   [`BUILD_MIN_RATE`].
+/// - It counts what it wrote, for the log pin while it builds (SE1520).
+pub(crate) struct BuildWriter {
+    file: SyncedFile,
+    syncs: Arc<LogSyncs>,
+    written: Arc<AtomicU64>,
+    /// The rate cap (bytes a second; 0: unpaced, and not adapted).
+    cap: u64,
+    rate: u64,
+    pace: Pace,
+    unsynced: u64,
+    seen: u64,
+    /// The fastest log sync of this window and of the one before.
+    base: [std::time::Duration; 2],
+    window: std::time::Instant,
+    /// Time spent waiting for log syncs, and times the rate went down.
+    pub(crate) yielded: std::time::Duration,
+    pub(crate) slowed: u64,
+    /// The slowest step sync, and the highest delay over the baseline seen.
+    pub(crate) slowest_step: std::time::Duration,
+    pub(crate) worst_delay: std::time::Duration,
+}
+
+impl BuildWriter {
+    /// A build writing `file` (hashed; synced only by this writer) on a node
+    /// whose log syncs are `syncs`, at most `cap` bytes a second (0: no
+    /// cap), counting its bytes in `written` (reset here).
+    pub(crate) fn new(
+        file: SyncedFile,
+        syncs: Arc<LogSyncs>,
+        written: Arc<AtomicU64>,
+        cap: u64,
+    ) -> Self {
+        written.store(0, Ordering::Relaxed);
+        let seen = syncs.last().0;
+        Self {
+            file: file.synced_by_caller(),
+            syncs,
+            written,
+            cap,
+            rate: if cap == 0 {
+                0
+            } else {
+                (cap / 8).max(BUILD_MIN_RATE.min(cap))
+            },
+            pace: Pace::new(),
+            unsynced: 0,
+            seen,
+            base: [std::time::Duration::MAX; 2],
+            window: std::time::Instant::now(),
+            yielded: std::time::Duration::ZERO,
+            slowed: 0,
+            slowest_step: std::time::Duration::ZERO,
+            worst_delay: std::time::Duration::ZERO,
+        }
+    }
+
+    /// The file.
+    pub(crate) fn get_ref(&self) -> &SyncedFile {
+        &self.file
+    }
+
+    /// The rate it writes at now (0: unpaced).
+    pub(crate) fn rate(&self) -> u64 {
+        self.rate
+    }
+
+    fn step(&mut self) -> std::io::Result<()> {
+        let began = std::time::Instant::now();
+        let done_before = self.syncs.last().0;
+        while self.syncs.running_for().is_some()
+            && self.syncs.last().0 == done_before
+            && began.elapsed() < BUILD_YIELD_MAX
+        {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+        self.yielded += began.elapsed();
+        let t = std::time::Instant::now();
+        self.file.sync_now()?;
+        let own = t.elapsed();
+        self.slowest_step = self.slowest_step.max(own);
+        self.unsynced = 0;
+        if self.cap == 0 {
+            return Ok(());
+        }
+        if self.window.elapsed() >= BUILD_BASE_WINDOW {
+            self.base = [std::time::Duration::MAX, self.base[0]];
+            self.window = std::time::Instant::now();
+        }
+        let (done, last) = self.syncs.last();
+        let worst = self.syncs.worst().max(last);
+        let fresh = done != self.seen;
+        self.seen = done;
+        let delay = if fresh {
+            self.base[0] = self.base[0].min(last);
+            let d = worst.saturating_sub(self.base[0].min(self.base[1]));
+            self.worst_delay = self.worst_delay.max(d);
+            Some(d)
+        } else {
+            None
+        };
+        let floor = BUILD_MIN_RATE.min(self.cap);
+        let slower = if own >= BUILD_SLOW_STEP {
+            Some(2)
+        } else {
+            match delay {
+                Some(d) if d > 2 * BUILD_TARGET_DELAY => Some(2),
+                Some(d) if d > BUILD_TARGET_DELAY => Some(4),
+                _ => None,
+            }
+        };
+        self.rate = match slower {
+            Some(2) => (self.rate / 2).max(floor),
+            Some(_) => (self.rate - self.rate / 4).max(floor),
+            None => (self.rate + (self.cap / BUILD_RAMP_STEPS).max(1)).min(self.cap),
+        };
+        self.slowed += u64::from(slower.is_some());
+        Ok(())
+    }
+
+    /// Syncs what is left (the end of the build).
+    pub(crate) fn finish(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.file.sync_now()
+    }
+}
+
+impl std::io::Write for BuildWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pace.wait(buf.len(), self.rate);
+        let n = self.file.write(buf)?;
+        self.written.fetch_add(n as u64, Ordering::Relaxed);
+        self.unsynced += n as u64;
+        if self.unsynced >= BUILD_SYNC_STEP {
+            self.step()?;
         }
         Ok(n)
     }
@@ -473,6 +761,11 @@ pub(crate) struct Snaps {
     pub(crate) expired: std::sync::atomic::AtomicU64,
     /// Complete files whose bytes didn't hash to the offered value.
     pub(crate) damaged: std::sync::atomic::AtomicU64,
+    /// Files being restored, by group: their sender, identity and hash, so
+    /// an offer of the same file meanwhile (the leader's retry window ran
+    /// out during a long restore) hears that it is all here, instead of
+    /// starting the whole transfer again (SE1521).
+    pub(crate) restoring: Mutex<HashMap<GroupId, (NodeId, SnapId, u64)>>,
 }
 
 impl Snaps {
@@ -626,6 +919,23 @@ impl Snaps {
         (snap, hash, start): (SnapId, u64, bool),
         now: std::time::Instant,
     ) -> Item {
+        if crate::node::lock(&self.restoring)
+            .get(&group)
+            .is_some_and(|r| *r == (from, snap, hash))
+        {
+            // Being restored: all of it is here, and nothing is sent again.
+            tracing::info!(
+                group,
+                from,
+                bytes = snap.total,
+                "raft: an offer of the snapshot file being restored here: all of it is here, nothing is sent again"
+            );
+            return Item::SnapHave {
+                group,
+                snap,
+                offset: snap.total,
+            };
+        }
         let mut inc = crate::node::lock(&self.incoming);
         if let Some(i) = inc.get_mut(&(group, snap.id))
             && i.from == from
@@ -921,6 +1231,7 @@ impl Snaps {
             }
         }
         crate::node::lock(&self.incoming).retain(|(g, _), _| *g != group);
+        crate::node::lock(&self.restoring).remove(&group);
         crate::node::lock(&self.outgoing).remove(&group);
         crate::node::lock(&self.answers).retain(|(_, g, _), _| *g != group);
     }
@@ -1016,6 +1327,67 @@ mod tests {
         assert_eq!(f.syncs, 2);
         assert_eq!(f.get_ref().metadata().unwrap().len(), 9 * CHUNK as u64);
         drop(f);
+        remove(&path);
+    }
+
+    /// SE1522: a paced build slows down when the log's syncs take on delay
+    /// over their baseline and speeds up again when they don't; its step
+    /// waits for a log sync running; it counts its bytes for the log pin.
+    #[test]
+    fn a_build_yields_to_the_logs_syncs() {
+        use std::time::Duration;
+        let path = std::env::temp_dir().join(format!("sprig-build-{}", std::process::id()));
+        let syncs = Arc::new(LogSyncs::default());
+        let written = Arc::new(AtomicU64::new(7));
+        let mut w = BuildWriter::new(
+            SyncedFile::hashed(File::create(&path).unwrap()),
+            Arc::clone(&syncs),
+            Arc::clone(&written),
+            1 << 30,
+        );
+        assert_eq!(written.load(Ordering::Relaxed), 0, "reset for the build");
+        let step = vec![3u8; usize::try_from(BUILD_SYNC_STEP).unwrap()];
+        let write_after = |w: &mut BuildWriter, log_sync: Duration| {
+            syncs.begin();
+            syncs.end(log_sync);
+            w.write_all(&step).unwrap();
+            w.rate()
+        };
+        // The log's baseline (1 ms), then quiet syncs: faster each step.
+        let r0 = write_after(&mut w, Duration::from_millis(1));
+        let r1 = write_after(&mut w, Duration::from_millis(1));
+        assert_eq!(r1, r0 + (1 << 30) / BUILD_RAMP_STEPS);
+        // 8 ms (7 over the baseline, past the 5 ms target): a quarter off.
+        let r2 = write_after(&mut w, Duration::from_millis(8));
+        assert_eq!(r2, r1 - r1 / 4);
+        // 30 ms (past twice the target): half.
+        let r3 = write_after(&mut w, Duration::from_millis(30));
+        assert_eq!(r3, r2 / 2);
+        // A slow sync followed by a quick one before the step: still seen.
+        syncs.begin();
+        syncs.end(Duration::from_millis(30));
+        let r4 = write_after(&mut w, Duration::from_millis(1));
+        assert_eq!(r4, r3 / 2);
+        assert_eq!(w.slowed, 3);
+        // A log sync running when a step syncs: the step lets it end
+        // first, but waits 20 ms at most for a sync that doesn't.
+        syncs.begin();
+        let before = w.yielded;
+        w.write_all(&step).unwrap();
+        let waited = w.yielded.saturating_sub(before);
+        assert!(
+            waited >= Duration::from_millis(19) && waited < Duration::from_millis(200),
+            "{waited:?}"
+        );
+        syncs.end(Duration::from_millis(1));
+        w.finish().unwrap();
+        assert_eq!(written.load(Ordering::Relaxed), 6 * BUILD_SYNC_STEP);
+        let mut fp = Fingerprint::default();
+        for _ in 0..6 {
+            fp.update(&step);
+        }
+        assert_eq!(w.get_ref().fingerprint(), Some(fp.finish()));
+        drop(w);
         remove(&path);
     }
 
@@ -1137,6 +1509,35 @@ mod tests {
         );
         let file = store.take(7, 3, 1000, Some(1)).expect("complete");
         assert_eq!(std::fs::read(&file.path).unwrap(), data);
+    }
+
+    /// SE1521: a file being restored is answered as all here when its
+    /// sender offers it again (its retry window ran out during a long
+    /// restore), whether the offer starts or asks; another sender's offer,
+    /// or another file, is answered as before.
+    #[test]
+    fn a_file_being_restored_is_all_here_when_offered_again() {
+        let store = snaps("restoring");
+        let now = std::time::Instant::now();
+        let snap = SnapId {
+            id: 5,
+            total: 4096,
+            index: 70,
+            term: 3,
+            epoch: 11,
+        };
+        crate::node::lock(&store.restoring).insert(9, (1, snap, 0xfeed));
+        assert_eq!(have(&store.offer(1, 9, (snap, 0xfeed, true), now)), 4096);
+        assert_eq!(have(&store.offer(1, 9, (snap, 0xfeed, false), now)), 4096);
+        // Nothing was started for it: no unfinished file of the group.
+        assert!(crate::node::lock(&store.incoming).is_empty());
+        // Another sender's file, or a newer file: not the one restored.
+        assert_eq!(have(&store.offer(2, 9, (snap, 0xfeed, false), now)), 0);
+        let newer = SnapId { id: 6, ..snap };
+        assert_eq!(have(&store.offer(1, 9, (newer, 0xbeef, true), now)), 0);
+        // The restore ended (or the replica left): offers start over.
+        store.forget(9);
+        assert_eq!(have(&store.offer(1, 9, (snap, 0xfeed, true), now)), 0);
     }
 
     /// Bytes that don't hash to the offered value make the file unusable

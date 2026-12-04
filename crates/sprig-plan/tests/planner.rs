@@ -1062,3 +1062,107 @@ fn an_explicit_collation_is_no_range_of_a_binary_key() {
         }
     }
 }
+
+/// SE1761: a per-row subquery in a branch that an `IF`, `CASE`, `IFNULL`,
+/// `COALESCE`, `AND` or `OR` doesn't take isn't run, as on both servers:
+/// its 1242 comes only from a row that takes the branch.
+#[test]
+fn a_subquery_in_a_branch_not_taken_is_not_run() {
+    // Two rows for every employee: 1242 wherever it runs.
+    let many = "(SELECT d.id FROM dept d WHERE d.id IN (10, 20) AND d.id <> e.id - 100)";
+    let all = ["1", "2", "3", "4", "5", "6"];
+    for sql in [
+        format!("SELECT e.id FROM emp e WHERE IF(e.name = 'nobody', {many}, 1) = 1 ORDER BY e.id"),
+        format!("SELECT e.id FROM emp e WHERE IF(e.id > 0, 1, {many}) = 1 ORDER BY e.id"),
+        format!(
+            "SELECT e.id FROM emp e WHERE CASE WHEN e.name = 'nobody' THEN {many} \
+             WHEN e.id > 0 THEN 1 ELSE {many} END = 1 ORDER BY e.id"
+        ),
+        format!("SELECT e.id FROM emp e WHERE COALESCE(e.id, {many}) > 0 ORDER BY e.id"),
+        format!("SELECT e.id FROM emp e WHERE IFNULL(e.id, {many}) > 0 ORDER BY e.id"),
+        format!("SELECT e.id FROM emp e WHERE (e.id > 0 OR {many} = 1) ORDER BY e.id"),
+        format!("SELECT e.id FROM emp e WHERE NOT (e.id < 0 AND {many} = 1) ORDER BY e.id"),
+        format!("SELECT IF(e.id > 100, {many}, e.id) FROM emp e ORDER BY e.id"),
+    ] {
+        assert_eq!(run(&sql).0, all, "{sql}");
+    }
+    // A row that takes the branch still fails.
+    let (code, _) = error(
+        Persona::MariaDb,
+        &format!("SELECT e.id FROM emp e WHERE IF(e.id = 3, {many}, 1) = 1"),
+    );
+    assert_eq!(code, 1242);
+}
+
+/// SE1761 and SE1762: conditions that read per-row subqueries are checked
+/// in the order written, each subquery computed just before its condition,
+/// so a later condition's subquery runs only on the rows the earlier ones
+/// kept. With `ordered_conditions` (sessions bound by row-level security),
+/// the block's other conditions written after such a condition, and its
+/// inner joins' `ON` conditions, wait for it too.
+#[test]
+fn later_conditions_wait_for_a_subquery_condition() {
+    let db = db();
+    let many = "(SELECT d.id FROM dept d WHERE d.id IN (10, 20) AND d.id <> e.id - 100)";
+    // Keeps employees 1 and 2 (department 10, 'eng'); the second condition
+    // runs its subquery (1242) on any row outside department 10.
+    let sql = format!(
+        "SELECT e.id FROM emp e WHERE (e.sal > 50000 OR (SELECT d.title FROM dept d \
+         WHERE d.id = e.dept) = 'eng') AND IF(e.dept = 10, 1, {many}) = 1 ORDER BY e.id"
+    );
+    assert_eq!(run(&sql).0, ["1", "2"]);
+    // Keeps no row; MySQL refuses the JSON condition (3141) on every name.
+    let ordered = Some(PlanOptions {
+        ordered_conditions: true,
+        ..PlanOptions::for_persona(Persona::MySql)
+    });
+    let sess = session(Persona::MySql);
+    // (`true`: without the option the JSON condition runs first; a
+    // semi-join may come first by itself.)
+    for (sql, first) in [
+        (
+            "SELECT e.id FROM emp e WHERE (e.sal > 50000 OR (SELECT d.title FROM dept d \
+             WHERE d.id = e.dept) = 'none') AND JSON_EXTRACT(e.name, '$') IS NULL",
+            true,
+        ),
+        (
+            "SELECT e.id FROM emp e JOIN dept d2 ON JSON_EXTRACT(e.name, '$') IS NULL \
+             WHERE (e.sal > 50000 OR (SELECT d.title FROM dept d WHERE d.id = e.dept) = 'none')",
+            true,
+        ),
+        (
+            "SELECT e.id FROM emp e WHERE EXISTS (SELECT 1 FROM dept d WHERE d.id = e.dept \
+             AND d.title = 'none') AND JSON_EXTRACT(e.name, '$') IS NULL",
+            false,
+        ),
+    ] {
+        let plain = run_ours(&db, &sess, sql, None);
+        assert!(
+            !first || matches!(plain.outcome, Outcome::Error(3141, _)),
+            "{sql}: {:?}",
+            plain.outcome
+        );
+        let waited = run_ours(&db, &sess, sql, ordered.clone());
+        assert!(
+            matches!(&waited.outcome, Outcome::Rows(r) if r.is_empty()),
+            "{sql}: {:?}",
+            waited.outcome
+        );
+    }
+    // The rows and the plan shown are the same either way.
+    for sql in [
+        "SELECT e.id FROM emp e WHERE e.dept IN (SELECT id FROM dept WHERE title > 'a') \
+         AND e.name > 'b' ORDER BY e.id",
+        "SELECT e.id, d.title FROM emp e JOIN dept d ON d.id = e.dept \
+         WHERE (SELECT COUNT(*) FROM emp f WHERE f.dept = e.dept) > 1 AND e.id < 6 ORDER BY e.id",
+    ] {
+        let a = run_ours(&db, &sess, sql, None);
+        let b = run_ours(&db, &sess, sql, ordered.clone());
+        assert!(common::same(&a.outcome, &b.outcome, true), "{sql}");
+        assert_eq!(
+            format!("{:?}", a.explain),
+            format!("{:?}", b.explain),
+            "{sql}"
+        );
+    }
+}

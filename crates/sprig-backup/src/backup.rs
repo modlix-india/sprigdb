@@ -330,6 +330,10 @@ fn take_into(
     if tenant == keys::META_TENANT || UnitId(tenant) == sprig_engine::NODE_UNIT {
         return Err(err("the engine's own unit has no backup"));
     }
+    // Only the tenant's own unit is exported: refuse a tenant with shard
+    // units or partition groups rather than back it up without them
+    // (N2P-13, SE1690; N2 M17 backs up every unit).
+    crate::units::refuse_take(engine, tenant)?;
     let unit = Engine::unit_of_tenant(tenant);
     if engine.last_applied_of(unit) == 0 && engine.log_first_index_of(unit).is_none() {
         return Err(SprigError::new(

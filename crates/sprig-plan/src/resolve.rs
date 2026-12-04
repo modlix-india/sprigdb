@@ -403,6 +403,10 @@ pub(crate) struct SemiJoin {
     /// The subquery, when it is one stored table with conditions: it can
     /// then be probed by key for each outer row.
     pub(crate) simple: Option<SimpleInner>,
+    /// Where its conjunct stood among the block's conditions
+    /// ([`Block::filters`]' positions): conditions written after it are
+    /// checked after it (SE1762).
+    pub(crate) at: usize,
 }
 
 /// A subquery over one stored table.
@@ -440,6 +444,11 @@ pub(crate) struct Apply {
     /// A subquery planned again for each combination of the outer values
     /// in `keys` (their inner sides unused).
     pub(crate) dep: Option<Rc<crate::dependent::DepSpec>>,
+    /// The condition (over the block's row) under which the expression
+    /// holding the subquery reads its value: the branch of an `IF`,
+    /// `CASE`, `IFNULL`, `COALESCE`, `AND` or `OR` it sits in. Rows where
+    /// it isn't true don't run the subquery (SE1761).
+    pub(crate) guard: Option<Expr>,
 }
 
 /// What a window function computes.
@@ -526,6 +535,9 @@ pub(crate) struct Block {
     /// block's `WHERE` when it is a subquery tied to its outer block by
     /// equalities.
     pub(crate) correlated: Vec<(Expr, Expr)>,
+    /// The positions in `filters` of inner joins' `ON` conditions (the
+    /// client's own, never row-level security's, SE1762).
+    pub(crate) on_conds: Vec<usize>,
 }
 
 /// What names can be seen from a place in a block.
@@ -701,6 +713,11 @@ pub(crate) struct ExprCx<'a, 'b> {
     /// The block's named windows (`WINDOW w AS (...)`).
     pub(crate) named: &'a [ast::NamedWindowDefinition],
     in_agg: bool,
+    /// The conditions of the branches the expression being resolved sits
+    /// in (an `IF`'s condition for its second argument, its negation for
+    /// the third, ...): a per-row subquery found here runs only where all
+    /// hold (`Apply::guard`, SE1761).
+    guards: Vec<Expr>,
 }
 
 impl<'a, 'b> ExprCx<'a, 'b> {
@@ -716,7 +733,13 @@ impl<'a, 'b> ExprCx<'a, 'b> {
             windows: None,
             named: &[],
             in_agg: false,
+            guards: Vec::new(),
         }
+    }
+
+    /// The branch conditions in force, as one condition.
+    fn guard(&self) -> Option<Expr> {
+        crate::exprs::and_all(self.guards.iter().cloned())
     }
 }
 
@@ -1323,6 +1346,30 @@ impl Cx<'_> {
         Ok(Box::new(self.expr_in(e, x, false)?))
     }
 
+    /// `f` with branch condition `pushed` in force (`ExprCx::guards`,
+    /// SE1761). A condition that reads an aggregate or a window function
+    /// can't be checked per row before them: then none is pushed, and a
+    /// subquery inside runs on every row, as before.
+    fn guarded<T>(
+        &mut self,
+        pushed: Option<Expr>,
+        x: &mut ExprCx<'_, '_>,
+        f: impl FnOnce(&mut Self, &mut ExprCx<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        let pushed = pushed.filter(|g| {
+            exprs::slots(g)
+                .iter()
+                .all(|s| *s < WIN_BASE || (SUBQ_BASE..AGG_BASE).contains(s))
+        });
+        let Some(g) = pushed else {
+            return f(self, x);
+        };
+        x.guards.push(g);
+        let r = f(self, x);
+        x.guards.pop();
+        r
+    }
+
     /// Resolves an expression.
     pub(crate) fn expr(&mut self, e: &ast::Expr, x: &mut ExprCx<'_, '_>) -> Result<Expr> {
         self.expr_in(e, x, true)
@@ -1610,7 +1657,14 @@ impl Cx<'_> {
                     other => return Err(unsupported(&format!("the operator {other}"))),
                 };
                 let l = self.boxed(left, x)?;
-                let r = self.boxed(right, x)?;
+                // `a AND b` reads `b` only where `a` isn't false, `a OR b`
+                // only where `a` isn't true (SE1761).
+                let pushed = match op {
+                    BinOp::And => Some(Expr::IsTruth(l.clone(), Truth::False, true)),
+                    BinOp::Or => Some(Expr::IsTruth(l.clone(), Truth::True, true)),
+                    _ => None,
+                };
+                let r = self.guarded(pushed, x, |me, x| me.boxed(right, x))?;
                 Expr::Binary(op, l, r)
             }
             A::IsNull(a) => Expr::IsNull(self.boxed(a, x)?, false),
@@ -1683,13 +1737,31 @@ impl Cx<'_> {
                     Some(o) => Some(self.boxed(o, x)?),
                     None => None,
                 };
+                // A searched CASE reads each result only where its WHEN is
+                // the first true one (SE1761): its subqueries run on those
+                // rows alone. (A CASE with an operand compares as its own
+                // type rules say: its results stay unguarded.)
+                let searched = operand.is_none();
                 let mut whens = Vec::with_capacity(conditions.len());
+                let mut misses: Vec<Expr> = Vec::new();
                 for w in conditions {
-                    let c = self.expr_in(&w.condition, x, false)?;
-                    whens.push((c, self.expr_in(&w.result, x, false)?));
+                    let before = exprs::and_all(misses.clone()).filter(|_| searched);
+                    let c = self.guarded(before, x, |me, x| me.expr_in(&w.condition, x, false))?;
+                    let taken = exprs::and_all(misses.iter().cloned().chain([Expr::IsTruth(
+                        Box::new(c.clone()),
+                        Truth::True,
+                        false,
+                    )]))
+                    .filter(|_| searched);
+                    let r = self.guarded(taken, x, |me, x| me.expr_in(&w.result, x, false))?;
+                    misses.push(Expr::IsTruth(Box::new(c.clone()), Truth::True, true));
+                    whens.push((c, r));
                 }
                 let otherwise = match else_result {
-                    Some(o) => Some(self.boxed(o, x)?),
+                    Some(o) => {
+                        let rest = exprs::and_all(misses).filter(|_| searched);
+                        Some(self.guarded(rest, x, |me, x| me.boxed(o, x))?)
+                    }
                     None => None,
                 };
                 Expr::Case {
@@ -1905,11 +1977,26 @@ impl Cx<'_> {
         if let Some(e) = self.unit_call(&name, args, x)? {
             return Ok(e);
         }
-        let mut out = Vec::with_capacity(args.len());
-        for a in args {
+        let mut out: Vec<Expr> = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
             match a {
                 ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-                    out.push(self.expr_in(e, x, false)?);
+                    // The arguments a function reads only on some rows:
+                    // their per-row subqueries run on those rows alone
+                    // (SE1761).
+                    let pushed = match (name.as_str(), i) {
+                        ("IF", 1) => {
+                            Some(Expr::IsTruth(Box::new(out[0].clone()), Truth::True, false))
+                        }
+                        ("IF", 2) => {
+                            Some(Expr::IsTruth(Box::new(out[0].clone()), Truth::True, true))
+                        }
+                        ("IFNULL" | "NVL" | "COALESCE", 1..) => exprs::and_all(
+                            out.iter().map(|p| Expr::IsNull(Box::new(p.clone()), false)),
+                        ),
+                        _ => None,
+                    };
+                    out.push(self.guarded(pushed, x, |me, x| me.expr_in(e, x, false))?);
                 }
                 _ => return Err(unsupported(&format!("{name} with these arguments"))),
             }
@@ -2690,10 +2777,12 @@ impl Cx<'_> {
             ctes: self.ctes.clone(),
             parent: self.bound_outer.clone(),
         };
+        let guard = x.guard();
         let Some(applies) = x.applies.as_deref_mut() else {
             return Err(unsupported("a subquery that reads its outer query here"));
         };
         applies.push(Apply {
+            guard,
             rel: None,
             keys,
             filters: Vec::new(),
@@ -3018,6 +3107,7 @@ impl Cx<'_> {
                     && !block.grouped
                     && block.limit.is_none_or(|l| l > 0)
                     && block.offset == 0;
+                let guard = x.guard();
                 let Some(applies) = x.applies.as_deref_mut().filter(|_| simple) else {
                     return Err(unsupported(
                         "EXISTS of this form that reads its outer query here",
@@ -3025,6 +3115,7 @@ impl Cx<'_> {
                 };
                 let count = ExprType::bigint(false);
                 applies.push(Apply {
+                    guard,
                     rel: Some(block.rels.remove(0)),
                     keys: block.correlated,
                     filters: block.filters,
@@ -3115,10 +3206,12 @@ impl Cx<'_> {
                     }
                     let item = block.items.remove(0).expr;
                     let ty = self.type_of(&item)?.nullable();
+                    let guard = x.guard();
                     let Some(applies) = x.applies.as_deref_mut() else {
                         return Err(unsupported("a subquery that reads its outer query here"));
                     };
                     applies.push(Apply {
+                        guard,
                         rel: Some(block.rels.remove(0)),
                         keys: block.correlated,
                         filters: block.filters,

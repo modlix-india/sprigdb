@@ -201,13 +201,20 @@ impl Assembly<'_> {
                     self.crc_out.update(frame);
                     self.out.extend_from_slice(frame);
                 }
-                Some(r) => {
-                    let k = r.key(&frame[4..4 + kl]);
-                    let s = self.out.len();
-                    self.out.extend_from_slice(&len32(k.len()));
-                    self.out.extend_from_slice(&k);
-                    self.out.extend_from_slice(&frame[4 + kl..]);
-                    let (_, new) = self.out.split_at(s);
+                Some(rk) => {
+                    let old = &frame[4..4 + kl];
+                    let moved = rk.key(old);
+                    let start = self.out.len();
+                    self.out.extend_from_slice(&len32(moved.len()));
+                    self.out.extend_from_slice(&moved);
+                    match rk.value(old, &frame[8 + kl..]) {
+                        Some(nv) => {
+                            self.out.extend_from_slice(&len32(nv.len()));
+                            self.out.extend_from_slice(&nv);
+                        }
+                        None => self.out.extend_from_slice(&frame[4 + kl..]),
+                    }
+                    let (_, new) = self.out.split_at(start);
                     self.crc_out.update(new);
                 }
             }
@@ -465,11 +472,26 @@ pub fn verify(
     to_ms: Option<u64>,
     work: &Path,
 ) -> Result<RestoreReport> {
+    crate::units::refuse_restore(None, target, key, tenant, to_ms, false)?;
     let dir = work.join(format!("verify-t{tenant}-{}", now_ms()));
-    let r = rebuild(target, key, tenant, tenant, to_ms, StoreKind::Rocks, &dir);
-    let out = r.map(|b| b.report);
+    let r = rebuild(target, key, tenant, tenant, to_ms, StoreKind::Rocks, &dir).and_then(|b| {
+        if crate::units::holds_split(&b.engine, b.unit)? {
+            return Err(split_refusal(tenant));
+        }
+        Ok(b.report)
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    out
+    r
+}
+
+/// A rebuilt moment with a split table: its shard units aren't in the
+/// backup (SE1690).
+fn split_refusal(tenant: u64) -> SprigError {
+    crate::units::refusal(
+        tenant,
+        "a table split into shard units at that moment",
+        "a restore",
+    )
 }
 
 fn marker(work: &Path, into: u64) -> PathBuf {
@@ -530,6 +552,8 @@ pub fn restore_into(
             format!("this node doesn't lead tenant {into}'s unit: run the restore on its leader"),
         ));
     }
+    // Shard units and partition groups aren't in backups yet (SE1690).
+    crate::units::refuse_restore(Some(engine), target, key, tenant, to_ms, false)?;
     let empty = !has_data && !replicated;
     let mode = if empty { "ingest" } else { "log" };
     std::fs::create_dir_all(work).map_err(|e| err(format!("create {}: {e}", work.display())))?;
@@ -539,7 +563,7 @@ pub fn restore_into(
     let export = work.join(format!("export-t{into}-{stamp}"));
     // The rebuild touches only the scratch engine: an error there (no
     // backup at that moment, a gap) leaves the target as it was.
-    let built = match rebuild(
+    let mut built = match rebuild(
         target,
         key,
         tenant,
@@ -554,6 +578,11 @@ pub fn restore_into(
             return Err(e);
         }
     };
+    if let Err(e) = accept_rebuilt(engine, &mut built, tenant, into, empty) {
+        drop(built);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
     write_synced(
         &mark,
         &serde_json::json!({"tenant": tenant, "into": into, "to_ms": to_ms, "started_ms": stamp, "mode": mode})
@@ -602,6 +631,50 @@ pub fn restore_into(
         }
     }
     r
+}
+
+/// Checks a rebuilt state before anything reaches the target: no split
+/// table (SE1690), and its parts as the target takes them (SE1675).
+fn accept_rebuilt(
+    engine: &Engine,
+    built: &mut Rebuilt,
+    tenant: u64,
+    into: u64,
+    empty: bool,
+) -> Result<()> {
+    if crate::units::holds_split(&built.engine, built.unit)? {
+        return Err(split_refusal(tenant));
+    }
+    built.parts = parts_for_target(engine, &built.parts, tenant, into, empty)?;
+    Ok(())
+}
+
+/// The backup's parts section as the target takes it. State kept beside
+/// the store (stream partitions, the change log) names its tenant: moved to
+/// the target by each part, or the restore stops before writing anything
+/// (SE1675). A restore through the log (`empty` false) carries keys only,
+/// so one whose backup holds stream records is refused rather than
+/// succeeding without them.
+fn parts_for_target(
+    engine: &Engine,
+    parts: &[u8],
+    tenant: u64,
+    into: u64,
+    empty: bool,
+) -> Result<Vec<u8>> {
+    if empty {
+        return engine.retenant_parts(parts, tenant, into);
+    }
+    let held = engine.parts_holding_records(parts)?;
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    Err(invalid(format!(
+        "tenant {tenant}'s backup holds {} records, which a restore through tenant {into}'s \
+         commit log can't carry yet (it carries keys only); restoring without them would lose \
+         data. Restore into a tenant id that holds nothing on a node that doesn't replicate it",
+        held.join(" and ")
+    )))
 }
 
 /// The one-step form: export the rebuilt unit as files, put the backup's

@@ -845,13 +845,6 @@ macro_rules! admin_service {
     };
 }
 
-admin_service!(ClustersSvc, clusters_server::Clusters, ClustersServer, "Clusters", {
-    register_cluster: BodyRequest => "RegisterCluster",
-    list_clusters: ListRequest => "ListClusters",
-    get_cluster: NameRequest => "GetCluster",
-    probe_cluster: NameRequest => "ProbeCluster",
-    drain_cluster: NameRequest => "DrainCluster",
-});
 admin_service!(DcsSvc, data_centers_server::DataCenters, DataCentersServer, "DataCenters", {
     register_dc: BodyRequest => "RegisterDc",
     list_dcs: ListRequest => "ListDcs",
@@ -1088,7 +1081,6 @@ impl sprig_api::proto::v1::changes_server::Changes for ChangesSvc {
 /// Every gRPC service over `core`, as one router.
 #[must_use]
 pub fn routes(core: &Arc<Core>) -> tonic::service::Routes {
-    use sprig_api::proto::admin::clusters_server::ClustersServer;
     use sprig_api::proto::admin::data_centers_server::DataCentersServer;
     use sprig_api::proto::admin::explain_server::ExplainServer;
     use sprig_api::proto::admin::gateways_server::GatewaysServer;
@@ -1136,7 +1128,6 @@ pub fn routes(core: &Arc<Core>) -> tonic::service::Routes {
             sprig_api::proto::v1::connections_server::ConnectionsServer::new(SinksSvc(c())),
         )
         .add_service(HealthServer::new(HealthSvc(c())))
-        .add_service(ClustersServer::new(ClustersSvc(c())))
         .add_service(DataCentersServer::new(DcsSvc(c())))
         .add_service(TenantsServer::new(TenantsSvc(c())))
         .add_service(UsersServer::new(UsersSvc(c())))

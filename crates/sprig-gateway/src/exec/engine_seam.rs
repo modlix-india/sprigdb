@@ -938,6 +938,13 @@ impl PassSession {
         if let Some(ts) = self.tenant.as_deref() {
             info.user = format!("{}@{}", ts.principal.user, ts.principal.client_ip);
             info.current_user = format!("{}@{}", ts.principal.user, ts.principal.host);
+            // Bound by row-level security: the policy's predicate is
+            // checked before anything the client wrote (SE1762).
+            v.general.ordered_conditions = ts.catalog().is_some_and(|cat| {
+                crate::tenant::authz::privileges(ts, cat)
+                    .row_policies()
+                    .is_some_and(|r| !r.is_empty())
+            });
         }
         info.version = self.settings.persona_version(self.persona);
         info.user_vars = self
@@ -1556,12 +1563,101 @@ impl PassSession {
         cat: &Arc<TenantCatalog>,
         plan: &Plan,
     ) -> Result<Option<expr::CExpr>> {
-        use sprig_auth::authz::rls::cmd;
+        use sprig_auth::authz::rls::{Clause, cmd};
         let bit = match plan.op {
             Op::Insert { .. } => cmd::INSERT,
             Op::Update { .. } => cmd::UPDATE,
             Op::Select { .. } | Op::Delete => return Ok(None),
         };
+        let Some(text) = self
+            .engine_rls_text(cx, cat, plan, bit, Clause::Check)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.engine_rls_compile(plan, &text)
+            .map(Some)
+            .ok_or_else(|| {
+                not_on_engine(
+                    "a write to a table whose row-level security WITH CHECK condition the engine \
+                     can't evaluate (a subquery, or a function it doesn't have)",
+                )
+            })
+    }
+
+    /// Row-level security on the row in the way of an `INSERT ... ON
+    /// DUPLICATE KEY UPDATE` (the `UPDATE` policies: `USING` on it, `WITH
+    /// CHECK` on its new version) or a `REPLACE` (the `DELETE` policies'
+    /// `USING`), which MariaDB's `BEFORE UPDATE` and `BEFORE DELETE`
+    /// triggers checked (SE1760). `None` for another statement, or when
+    /// the table's policies don't bind the session. A condition the
+    /// engine can't evaluate refuses only a statement that meets a row.
+    ///
+    /// # Errors
+    /// The policy's (39364, 39366).
+    async fn engine_dup_check(
+        &mut self,
+        cx: &ExecCtx<'_>,
+        cat: &Arc<TenantCatalog>,
+        plan: &Plan,
+    ) -> Result<Option<Box<plan::DupCheck>>> {
+        use sprig_auth::authz::rls::{Clause, cmd};
+        let Op::Insert { on_dup, .. } = &plan.op else {
+            return Ok(None);
+        };
+        let check = match on_dup {
+            plan::OnDup::Replace => {
+                let Some(t) = self
+                    .engine_rls_text(cx, cat, plan, cmd::DELETE, Clause::Using)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                self.engine_rls_compile(plan, &t)
+                    .map_or(plan::DupCheck::Unreadable, plan::DupCheck::Delete)
+            }
+            plan::OnDup::Update(..) => {
+                let Some(u) = self
+                    .engine_rls_text(cx, cat, plan, cmd::UPDATE, Clause::Using)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(c) = self
+                    .engine_rls_text(cx, cat, plan, cmd::UPDATE, Clause::Check)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                match (
+                    self.engine_rls_compile(plan, &u),
+                    self.engine_rls_compile(plan, &c),
+                ) {
+                    (Some(u), Some(c)) => plan::DupCheck::Update(u, c),
+                    _ => plan::DupCheck::Unreadable,
+                }
+            }
+            plan::OnDup::Error | plan::OnDup::Ignore => return Ok(None),
+        };
+        Ok(Some(Box::new(check)))
+    }
+
+    /// The session's row-level security condition on `plan`'s table for
+    /// command `bit` and `clause`, as SQL text over the statement's alias
+    /// with the session's values bound (`TRUE` for the session's own
+    /// exempt work); `None` when the table's policies don't bind the
+    /// session.
+    ///
+    /// # Errors
+    /// The policy's (39364, 39366).
+    async fn engine_rls_text(
+        &mut self,
+        cx: &ExecCtx<'_>,
+        cat: &Arc<TenantCatalog>,
+        plan: &Plan,
+        bit: u8,
+        clause: sprig_auth::authz::rls::Clause,
+    ) -> Result<Option<String>> {
         let exempt = crate::tenant::rls::is_exempt(cx.session.id);
         let lex = self.reading_lex();
         let Some(ts) = self.tenant.as_deref() else {
@@ -1579,52 +1675,50 @@ impl PassSession {
         // row-level security (a record hierarchy's paths follow rows the
         // user can't see): every row passes, as on MariaDB, where those
         // statements bypass the policies.
-        let text = if exempt {
-            "TRUE".to_owned()
-        } else {
-            let mut values = crate::tenant::rls::SessionValues::of(ts, cat);
-            Box::pin(crate::tenant::rls::bind_tree(ts, cat, &rls, &mut values)).await?;
-            // The resolver isn't `Send`: it ends before anything is awaited.
-            let none = std::collections::HashSet::new();
-            let temp = |_: Option<&str>, _: &str| false;
-            let r = crate::tenant::rls::Resolve::new(
-                cat,
-                &rls,
-                None,
-                ts.lower_case_table_names(),
-                &temp,
-                &values,
-                lex,
-                &none,
-            );
-            let db = String::from_utf8_lossy(&plan.db_name);
-            let table = String::from_utf8_lossy(&plan.org_table);
-            let Some(k) = sprig_sql::rls::Resolver::protected(&r, Some(&db), &table) else {
-                return Ok(None);
-            };
-            r.new_row_check(k, bit, &sprig_sql::rls::quote(&alias))?
+        if exempt {
+            return Ok(Some("TRUE".to_owned()));
+        }
+        let mut values = crate::tenant::rls::SessionValues::of(ts, cat);
+        Box::pin(crate::tenant::rls::bind_tree(ts, cat, &rls, &mut values)).await?;
+        // The resolver isn't `Send`: it ends before anything is awaited.
+        let none = std::collections::HashSet::new();
+        let temp = |_: Option<&str>, _: &str| false;
+        let r = crate::tenant::rls::Resolve::new(
+            cat,
+            &rls,
+            None,
+            ts.lower_case_table_names(),
+            &temp,
+            &values,
+            lex,
+            &none,
+        );
+        let db = String::from_utf8_lossy(&plan.db_name);
+        let table = String::from_utf8_lossy(&plan.org_table);
+        let Some(k) = sprig_sql::rls::Resolver::protected(&r, Some(&db), &table) else {
+            return Ok(None);
         };
+        r.row_condition(k, bit, clause, &sprig_sql::rls::quote(&alias))
+            .map(Some)
+    }
+
+    /// `text` (a row-level security condition) compiled over `plan`'s
+    /// table; `None` when the engine can't read or evaluate it.
+    fn engine_rls_compile(&self, plan: &Plan, text: &str) -> Option<expr::CExpr> {
+        let lex = self.reading_lex();
         let parsed = Parser::new(&sprig_plan::dialect::SprigMySql)
-            .try_with_sql(&text)
+            .try_with_sql(text)
             .and_then(|mut p| p.parse_expr())
-            .map_err(|_| {
-                not_on_engine("a row-level security WITH CHECK condition the engine can't read")
-            })?;
+            .ok()?;
         let mut c = expr::Compiler {
             def: &plan.table,
-            quals: vec![alias],
+            quals: vec![String::from_utf8_lossy(&plan.alias).into_owned()],
             params: 0,
             read: vec![false; plan.table.columns.len()],
             backslash: !lex.no_backslash_escapes,
             hints: Vec::new(),
         };
-        let compiled = c.compile(&parsed).map_err(|_| {
-            not_on_engine(
-                "a write to a table whose row-level security WITH CHECK condition the engine \
-                 can't evaluate (a subquery, or a function it doesn't have)",
-            )
-        })?;
-        Ok(Some(compiled))
+        c.compile(&parsed).ok()
     }
 
     /// The lock a `SELECT`'s locking clause asks for; the clause's parts
@@ -3009,6 +3103,10 @@ impl PassSession {
             Ok(c) => plan.check = c,
             Err(e) => return self.fail(out, &e).await.map(Some),
         }
+        match self.engine_dup_check(cx, cat, &plan).await {
+            Ok(c) => plan.dup_check = c,
+            Err(e) => return self.fail(out, &e).await.map(Some),
+        }
         if let Err(e) = self.engine_checks(cat, &plan, None) {
             return self.fail(out, &e).await.map(Some);
         }
@@ -3249,6 +3347,7 @@ impl PassSession {
         };
         let mut plan = *plan;
         plan.check = self.engine_row_check(cx, &cat, &plan).await?;
+        plan.dup_check = self.engine_dup_check(cx, &cat, &plan).await?;
         let checked = self.engine_checks(&cat, &plan, None)?;
         let results = self.engine_vars(cx).results;
         let persona = self.persona;

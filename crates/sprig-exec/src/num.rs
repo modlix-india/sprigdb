@@ -314,6 +314,14 @@ impl Dec {
         }
     }
 
+    pub(crate) fn from_i128(v: i128) -> Self {
+        Self {
+            neg: v < 0,
+            mag: BigU::from_u128(v.unsigned_abs()),
+            scale: 0,
+        }
+    }
+
     pub(crate) fn from_u64(v: u64) -> Self {
         Self {
             neg: false,

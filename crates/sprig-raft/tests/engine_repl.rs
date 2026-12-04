@@ -2064,6 +2064,173 @@ fn a_snapshot_slow_to_be_offered_is_the_only_one_built_for_its_replica() {
     c.converged(unit);
 }
 
+/// A replica restores the leader's snapshot slowly (3 s) while 1 KiB writes
+/// go on: returns whether it caught up, and the
+/// snapshots built, snapshot bytes sent and pins let go meanwhile.
+fn slow_restore(name: &str, tenant: u64) -> (bool, u64, u64, u64) {
+    let mut c = Cluster::with_config(name, |_| RaftConfig {
+        retain_log_bytes: 64 << 10,
+        snapshot_pin_bytes: 64 << 10,
+        ..fast()
+    });
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    fill(&c, unit, tenant, 8);
+    c.converged(unit);
+    let leader = c.leader(unit);
+    let away = VOTERS.into_iter().find(|id| *id != leader).unwrap();
+    c.kill(away);
+    for i in 0..400u64 {
+        c.put(unit, &key(tenant, 1 << 30 | i), &[3u8; 1024]);
+    }
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+        // The restarted replica's restore starts after its delay is set.
+        r.node
+            .node()
+            .set_snapshot_offer_delay(Duration::from_millis(500));
+    }
+    let stat = |c: &Cluster, f: fn(&sprig_raft::NodeStats) -> u64| -> u64 {
+        c.replicas.values().map(|r| f(&r.node.node().stats())).sum()
+    };
+    let (built0, sent0, gone0) = (
+        stat(&c, |s| s.snapshots_built),
+        stat(&c, |s| s.snapshot_bytes_sent),
+        stat(&c, |s| s.snapshots_abandoned),
+    );
+    c.start(away);
+    c.replicas[&away]
+        .node
+        .node()
+        .set_restore_delay(Duration::from_secs(3));
+    let started = Instant::now();
+    let mut i = 0u64;
+    let caught_up = loop {
+        c.put(unit, &key(tenant, 1 << 31 | i), &[5u8; 1024]);
+        if i.is_multiple_of(50) {
+            let l = c.leader(unit);
+            let _ = c.replicas[&l].engine.checkpoint();
+        }
+        if i > 400
+            && c.try_get(away, &key(tenant, 1 << 31 | (i - 5)))
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            break true;
+        }
+        if started.elapsed() > Duration::from_secs(90) {
+            break false;
+        }
+        i += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    let built = stat(&c, |s| s.snapshots_built) - built0;
+    let sent = stat(&c, |s| s.snapshot_bytes_sent) - sent0;
+    let gone = stat(&c, |s| s.snapshots_abandoned) - gone0;
+    eprintln!(
+        "{name}: caught up {caught_up} after {:?}, {i} writes, {built} built, {sent} bytes sent, {gone} let go",
+        started.elapsed()
+    );
+    if caught_up {
+        c.converged(unit);
+    }
+    (caught_up, built, sent, gone)
+}
+
+/// SE1520: one snapshot per move, whatever the restore costs. Writes during
+/// the slow restore pass `snapshot_pin_bytes` (64 KiB here) but stay far
+/// below the snapshot's own size, so the leader keeps the log above the
+/// snapshot and the replica catches up from it. Before: the pin went at
+/// 64 KiB and the leader built more whole snapshots (the OCI 50 GB move's
+/// second snapshot, 271 MB written during its 837 s restore).
+#[test]
+fn a_long_restore_keeps_the_log_its_snapshot_needs() {
+    let (caught_up, built, sent, gone) = slow_restore("slow-restore-pin", TENANT + 36);
+    assert!(
+        caught_up,
+        "the replica never caught up ({built} snapshots built)"
+    );
+    assert_eq!(gone, 0, "the leader let its snapshot go during the restore");
+    assert_eq!(
+        built, 1,
+        "the leader built {built} snapshots for one replica"
+    );
+    assert!(
+        sent < 12 << 20,
+        "{sent} snapshot bytes sent: more than one file"
+    );
+}
+
+/// SE1520, after the install: a replica that restored the leader's
+/// snapshot and then fell behind again (here: it stops right after the
+/// restore while 400 KiB more are written, past `retain_log_bytes`) catches
+/// up from the log when it comes back, because the leader keeps up to the
+/// snapshot's size of log for it. Before: the leader trimmed at
+/// `retain_log_bytes` and built a second whole snapshot (m10stall's 10 GB
+/// move, whose slow target replayed the log for minutes after its restore).
+#[test]
+fn a_replica_behind_after_its_restore_catches_up_from_the_log() {
+    let mut c = Cluster::with_config("after-restore", |_| RaftConfig {
+        retain_log_bytes: 64 << 10,
+        snapshot_pin_bytes: 64 << 10,
+        ..fast()
+    });
+    let tenant = TENANT + 37;
+    let unit = Engine::unit_of_tenant(tenant);
+    c.replicas[&1].node.start_unit(unit, &VOTERS).unwrap();
+    fill(&c, unit, tenant, 8);
+    c.converged(unit);
+    let leader = c.leader(unit);
+    let away = VOTERS.into_iter().find(|id| *id != leader).unwrap();
+    c.kill(away);
+    for i in 0..400u64 {
+        c.put(unit, &key(tenant, 1 << 30 | i), &[3u8; 1024]);
+    }
+    for r in c.replicas.values() {
+        r.engine.checkpoint().unwrap();
+    }
+    let built = |c: &Cluster| -> u64 {
+        c.replicas
+            .values()
+            .map(|r| r.node.node().stats().snapshots_built)
+            .sum()
+    };
+    let before = built(&c);
+    // Back, it gets the snapshot (its log was trimmed past it) and restores.
+    c.start(away);
+    let last_down = key(tenant, (1 << 30) + 399);
+    until("the replica restored the snapshot", || {
+        c.try_get(away, &last_down).ok().flatten()
+    });
+    let after_install = built(&c) - before;
+    // It stops again; 400 KiB more are written and the leader checkpoints.
+    c.kill(away);
+    for i in 0..400u64 {
+        c.put(unit, &key(tenant, 1 << 31 | i), &[4u8; 1024]);
+        if i.is_multiple_of(50) {
+            let l = c.leader(unit);
+            c.replicas[&l].engine.checkpoint().unwrap();
+        }
+    }
+    let l = c.leader(unit);
+    c.replicas[&l].engine.checkpoint().unwrap();
+    c.start(away);
+    let last = key(tenant, (1 << 31) + 399);
+    until("the replica caught up", || {
+        c.try_get(away, &last).ok().flatten()
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    let total = built(&c) - before;
+    eprintln!("after-restore: {after_install} built for the install, {total} in all");
+    assert_eq!(
+        total, after_install,
+        "the leader built another snapshot for a replica it had just sent one"
+    );
+    c.converged(unit);
+}
+
 /// SE1151: a replica reports what its unit's log holds (trim point, last
 /// index, bytes) and the floors on it; a floor below the applied index
 /// keeps the log above it through checkpoints, and once it moves the next

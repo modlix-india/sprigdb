@@ -502,6 +502,12 @@ fn check_new_row(plan: &Plan, row: &[Datum], a: &Args<'_>) -> Result<()> {
     let Some(c) = &plan.check else {
         return Ok(());
     };
+    rls_holds(plan, c, row, a)
+}
+
+/// 39363 unless row-level security condition `c` holds on `row` (a `NULL`
+/// result fails).
+fn rls_holds(plan: &Plan, c: &expr::CExpr, row: &[Datum], a: &Args<'_>) -> Result<()> {
     if row::truth(&expr::eval(c, row, a)?) == Some(true) {
         return Ok(());
     }
@@ -512,6 +518,34 @@ fn check_new_row(plan: &Plan, row: &[Datum], a: &Args<'_>) -> Result<()> {
             String::from_utf8_lossy(&plan.org_table)
         ),
     ))
+}
+
+/// Row-level security on the row in the way of an `INSERT ... ON
+/// DUPLICATE KEY UPDATE` or a `REPLACE` (SE1760): it must pass the `UPDATE`
+/// (or `DELETE`) policies' `USING`, as a row an `UPDATE` or `DELETE`
+/// names; else 39363 (with the text of MariaDB's write triggers, which
+/// checked it there) and the statement changes nothing.
+fn check_dup_row(plan: &Plan, old: &[Datum], a: &Args<'_>) -> Result<()> {
+    match plan.dup_check.as_deref() {
+        None => Ok(()),
+        Some(super::plan::DupCheck::Delete(c) | super::plan::DupCheck::Update(c, _)) => {
+            rls_holds(plan, c, old, a)
+        }
+        Some(super::plan::DupCheck::Unreadable) => Err(super::not_on_engine(
+            "an INSERT ... ON DUPLICATE KEY UPDATE or REPLACE meeting a row of a table whose \
+             row-level security condition the engine can't evaluate (a subquery, or a function \
+             it doesn't have)",
+        )),
+    }
+}
+
+/// The `UPDATE` policies' `WITH CHECK` on the new version an `ON DUPLICATE
+/// KEY UPDATE` gives the row in the way (SE1760).
+fn check_dup_new(plan: &Plan, new: &[Datum], a: &Args<'_>) -> Result<()> {
+    match plan.dup_check.as_deref() {
+        Some(super::plan::DupCheck::Update(_, c)) => rls_holds(plan, c, new, a),
+        _ => Ok(()),
+    }
 }
 
 /// A statement gave generated column `c` a value: MySQL refuses (3105);
@@ -1281,12 +1315,14 @@ impl Engine {
                             done = true;
                         }
                         OnDup::Replace => {
+                            check_dup_row(plan, &old, a)?;
                             delete_row(sp, def, tx, ckey, &old).await?;
                             o.affected += 1;
                             dups += 1;
                             continue;
                         }
                         OnDup::Update(sets, _) => {
+                            check_dup_row(plan, &old, a)?;
                             let mut both: Vec<Datum> = old[..ncols.min(old.len())].to_vec();
                             both.extend_from_slice(&row[..ncols.min(row.len())]);
                             let mut new = old.clone();
@@ -1317,6 +1353,7 @@ impl Engine {
                                     }
                                 }
                             }
+                            check_dup_new(plan, &new, a)?;
                             if new == old {
                                 if found_rows {
                                     o.affected += 1;

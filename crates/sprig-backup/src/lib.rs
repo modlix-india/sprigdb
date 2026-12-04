@@ -21,7 +21,12 @@
 //! t<t>/chunks/<keyed hash>                    chunk (sealed)
 //! t<t>/log/u<unit, 20 digits>/<first>-<last>.seg   archived entries (sealed)
 //! t<t>/log/u<unit, 20 digits>/head            the last index archived (sealed)
+//! t<t>/units/u<unit, 20 digits>                a partition group seen (sealed; [`units`])
 //! ```
+//!
+//! A tenant with units beyond its own (a split table's shard units, stream
+//! partition groups) is refused backups and restores with 39560 until N2
+//! M17 ([`units`]).
 
 pub mod archive;
 pub mod backup;
@@ -33,6 +38,7 @@ pub mod s3;
 pub mod service;
 pub mod settings;
 pub mod target;
+pub mod units;
 
 pub use backup::{BackupManifest, BackupReport};
 pub use crypt::{DataKey, KeyFile, KeyProvider};

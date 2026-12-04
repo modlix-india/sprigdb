@@ -442,3 +442,57 @@ fn a_write_during_the_cutover_waits_then_is_refused() {
     assert!(ok, "the write after a lifted fence goes through");
     assert!(waited >= Duration::from_millis(100));
 }
+
+#[test]
+fn a_restore_into_another_tenant_moves_split_values() {
+    let spec = SplitSpec {
+        job: 4,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![21],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+    };
+    let st = SourceState {
+        spec: spec.clone(),
+        shard: 0,
+        phase: Phase::Retired,
+        cut_ts: 99,
+    };
+    let moved = retenant_value(b"split/4", &st.encode(), T, 9).unwrap();
+    let back = SourceState::decode(&moved).unwrap();
+    assert_eq!(back.spec.tenant, 9);
+    assert_eq!(
+        back.spec.target_units(),
+        vec![shard_unit(9, 2).unwrap(), shard_unit(9, 3).unwrap()]
+    );
+    assert_eq!(
+        (back.shard, back.phase, back.cut_ts),
+        (0, Phase::Retired, 99)
+    );
+    let build = retenant_value(SPLIT_CMD, &SplitCmd::Build(spec).encode(), T, 9).unwrap();
+    let SplitCmd::Build(s) = SplitCmd::decode(&build).unwrap() else {
+        panic!("not a build");
+    };
+    assert_eq!(s.tenant, 9);
+    let chunk = SplitCmd::Chunk {
+        job: 4,
+        from: key(0, 21, 1),
+        to: key(0, 21, 9),
+    };
+    let moved = retenant_value(SPLIT_CMD, &chunk.encode(), T, 9).unwrap();
+    let SplitCmd::Chunk { from, to, .. } = SplitCmd::decode(&moved).unwrap() else {
+        panic!("not a chunk");
+    };
+    assert_eq!(&from[..8], &9u64.to_be_bytes());
+    assert_eq!(&to[..8], &9u64.to_be_bytes());
+    assert_eq!(&from[8..], &key(0, 21, 1)[8..]);
+    // Other fields, and the same tenant, are left alone.
+    assert!(retenant_value(b"born", b"x", T, 9).is_none());
+    assert!(retenant_value(b"split/4", &st.encode(), T, T).is_none());
+}

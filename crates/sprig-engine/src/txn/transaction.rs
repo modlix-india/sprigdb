@@ -438,6 +438,11 @@ pub struct Txn {
     locks_made: usize,
 }
 
+/// The longest a transaction with participants on several units waits for
+/// a lock under `innodb_lock_wait_timeout` (chapter 18's rule): the backstop
+/// for deadlocks the detector across nodes can't see (SE43).
+pub(crate) const MULTI_UNIT_WAIT_CAP: Duration = Duration::from_secs(10);
+
 /// The transaction pool is charged in steps of this many bytes, so most
 /// writes don't touch the node-wide counter.
 pub(crate) const CHARGE_CHUNK: usize = 256 << 10;
@@ -1300,6 +1305,27 @@ impl Txn {
         }
     }
 
+    /// How long a queued request on `key` may wait: [`Txn::timeout_for`],
+    /// with `innodb_lock_wait_timeout` capped at [`MULTI_UNIT_WAIT_CAP`] for
+    /// a transaction with participants on several units (chapter 18's rule,
+    /// the backstop of the deadlock detector across nodes, SE43). A
+    /// session's smaller value wins; `WAIT n` is the statement's own.
+    fn wait_limit(&self, wait: Wait, key: &[u8]) -> Option<Duration> {
+        let limit = self.timeout_for(wait);
+        if wait != Wait::Block || limit.is_some_and(|d| d <= MULTI_UNIT_WAIT_CAP) {
+            return limit;
+        }
+        let path = &self.path;
+        if self
+            .shared()
+            .locks
+            .spans_units(self.id, key, |k| path.unit_of(k))
+        {
+            return Some(MULTI_UNIT_WAIT_CAP);
+        }
+        limit
+    }
+
     /// Whether a request with this wait policy may queue. One that would
     /// give up at once (`NOWAIT`, `SKIP LOCKED`, a zero timeout) never
     /// does, so it can't be picked, or pick anyone, as a deadlock victim.
@@ -1406,12 +1432,19 @@ impl Txn {
     }
 
     /// 1213 if the leadership of a unit whose locks the transaction holds
-    /// or waited for left this node: the transaction is rolled back.
+    /// or waited for left this node, or if the deadlock detector across
+    /// nodes chose it (SE43): the transaction is rolled back.
     fn check_doomed(&mut self) -> Result<()> {
-        if self.shared().locks.is_doomed(self.id) {
-            return Err(self.abort(AbortReason::LeaderChange, errors::leader_lost()));
+        match self.shared().locks.doom_of(self.id) {
+            None => Ok(()),
+            Some(crate::locks::Doom::LeaderChange) => {
+                Err(self.abort(AbortReason::LeaderChange, errors::leader_lost()))
+            }
+            // The deadlock detector across nodes chose it (SE43).
+            Some(crate::locks::Doom::Deadlock) => {
+                Err(self.abort(AbortReason::Deadlock, errors::deadlock()))
+            }
         }
-        Ok(())
     }
 
     fn check_interrupt(&mut self) -> Result<()> {
@@ -1444,7 +1477,7 @@ impl Txn {
                     return Err(self.interrupted_error(why));
                 }
                 let new = !w.is_upgrade() && !w.is_insert_intention();
-                let limit = self.timeout_for(wait);
+                let limit = self.wait_limit(wait, w.key());
                 let out = match how {
                     How::Async => w.wait(limit).await,
                     How::Blocking => w.wait_blocking(limit),

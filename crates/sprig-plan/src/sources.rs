@@ -435,6 +435,8 @@ pub(crate) struct ApplyOp {
     pub(crate) memory: Arc<Memory>,
     pub(crate) joined_types: Vec<ExprType>,
     pub(crate) cache: HashMap<String, Value>,
+    /// When the value is read at all; see `DependentOp::guard` (SE1761).
+    pub(crate) guard: Option<Compiled>,
 }
 
 impl ApplyOp {
@@ -502,6 +504,12 @@ impl RowSource for ApplyOp {
         let Some(mut row) = self.outer.next(ctx)? else {
             return Ok(None);
         };
+        if let Some(g) = &self.guard
+            && !g.eval_bool(ctx, &row)?
+        {
+            row.push(Value::Null);
+            return Ok(Some(row));
+        }
         let mut key = String::new();
         for k in &self.keys {
             let _ = write!(key, "{:?}|", k.eval(ctx, &row)?);

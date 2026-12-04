@@ -1,0 +1,21 @@
+suite = "raft_files"
+seed = 1520000960
+failure = "SE1580 (found by m10stall, 4 Dec): group 3 leases overlap (n1 term 10 believed until 16.416 s, n3 term 11 from 16.334 s) in raft_gates_with_chunked_snapshots; failed on the tree before leasecheck's fix, passes with it"
+
+[[plan.faults]]
+at_ms = 58
+kind = "one_way"
+from = ["n2"]
+to = ["n1", "n3", "n4", "n5"]
+for_ms = 1986
+
+[[plan.faults]]
+at_ms = 7851
+kind = "pause"
+node = "n1"
+for_ms = 3768
+
+[[plan.faults]]
+at_ms = 15771
+kind = "kill"
+node = "n1"

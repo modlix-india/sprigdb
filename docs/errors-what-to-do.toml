@@ -344,8 +344,8 @@ meaning = "A split, merge or shard move holds a shard of the table, and the sche
 what_to_do = "Retry when the job named in the message finishes (`sprigctl shard list <tenant>`)."
 
 [ER_SPRIG_SPLIT_NOT_ALLOWED]
-meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, or the request doesn't fit the shard map."
-what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait for running jobs, and merge only adjacent shards."
+meaning = "The split, merge or re-key can't run: the table group isn't active, the range is a single hash value, the shards to merge aren't adjacent, the request doesn't fit the shard map, or the object to split isn't a SQL table. On the storage engine only SQL tables split into shard units: MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15, and the message names the object's model."
+what_to_do = "Check the group's shards with `sprigctl shard list <tenant>`; wait for running jobs, and merge only adjacent shards. To split, name a SQL table's object id, or use `--object largest`, which picks the largest SQL table not split yet."
 
 [ER_SPRIG_SHARDED_TENANT_MOVE]
 meaning = "A whole-tenant move was asked for a tenant whose tables are in table groups; moving the tenant whole would leave the groups' shard maps behind, so it is refused."
@@ -594,6 +594,10 @@ what_to_do = "Retry the statement; the previous commit is finishing."
 [ER_SPRIG_TENANT_MOVE_REFUSED]
 meaning = "A move of the tenant to another data centre can't start: the tenant is pinned, not active, already homed in the target, already moving, the target has no cluster for it, or the request was made outside its home data centre."
 what_to_do = "Not raised today: moving a tenant's home to another data centre is planned for N3 (the earlier MariaDB-based moves were removed)."
+
+[ER_SPRIG_BACKUP_UNITS_NOT_COVERED]
+meaning = "A backup, a restore (to a moment or to the newest state) or a restore check of a tenant was refused because the tenant has data outside its own unit, which backups don't cover yet: a table split into shard units (`sprigctl shard split`), or stream records that a replicated node commits through the tenant's partition groups (`SPRIGDB_ENGINE_STREAM_GROUPS`, `auto` by default). A backup taken anyway would restore without that data. The node's `sprig_backup_units_not_covered` gauge counts such tenants and the `BackupUnitsNotCovered` alert fires."
+what_to_do = "Backups of every unit of a tenant come with N2 M17. Until then, keep a separate copy of the data the backup can't cover: export the split tables and the streams' records (for example `mysqldump` of the tables, a Kafka consumer reading the topics from the beginning). A new cluster that needs backups of stream records now can start every node with `SPRIGDB_ENGINE_STREAM_GROUPS=0` (partitions then commit through each tenant's own unit, which backups cover; a node's stream log keeps the groups it was first written with, so this doesn't change an existing node). Don't split tables of tenants that need backups. A merge back doesn't lift the refusal: the tenant's unit keeps the split's record. Restores to moments before the split, or more than an hour before the first stream record in a partition group, still work."
 
 [ER_SPRIG_TYPE_MULTIPLE_INHERITANCE]
 meaning = "A table or type declares more than one parent; a type may inherit from one parent only."

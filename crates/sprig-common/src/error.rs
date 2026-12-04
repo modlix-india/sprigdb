@@ -535,6 +535,10 @@ sprig_codes! {
     /// pinned, not active, already homed in the target, already moving,
     /// or the target has no cluster for it.
     TenantMoveRefused = 39550, "ER_SPRIG_TENANT_MOVE_REFUSED", "SprigTenantMoveRefused", SQLSTATE_GENERAL, false;
+    /// A backup, restore or restore check of a tenant with units beyond
+    /// its own (a table split into shard units, stream partition groups):
+    /// backups cover only the tenant's own unit until N2 M17 (SE1690).
+    BackupUnitsNotCovered = 39560, "ER_SPRIG_BACKUP_UNITS_NOT_COVERED", "SprigBackupUnitsNotCovered", SQLSTATE_GENERAL, false;
     /// A type with two parents.
     TypeMultipleInheritance = 39701, "ER_SPRIG_TYPE_MULTIPLE_INHERITANCE", "SprigTypeMultipleInheritance", SQLSTATE_GENERAL, false;
     /// A field clashes with an inherited one, or with a subtype's.
@@ -1536,6 +1540,7 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
         | SprigCode::MoveTargetIncompatible
         | SprigCode::MoveUnsupported
         | SprigCode::TenantMoveRefused
+        | SprigCode::BackupUnitsNotCovered
         | SprigCode::FailoverRefused
         | SprigCode::ResidencyUnsatisfiable
         | SprigCode::FailoverBlocked

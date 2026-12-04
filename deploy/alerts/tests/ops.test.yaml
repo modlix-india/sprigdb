@@ -116,6 +116,23 @@ tests:
         alertname: BackupMissed
         exp_alerts: []
 
+  # Backups refused for units beyond a tenant's own (SE1690): gw-1 leads
+  # such a tenant from minute 0; gw-2 for 3 minutes only.
+  - interval: 1m
+    input_series:
+      - series: 'sprig_backup_units_not_covered{instance="gw-1"}'
+        values: '1x10'
+      - series: 'sprig_backup_units_not_covered{instance="gw-2"}'
+        values: '1x3 0x7'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BackupUnitsNotCovered
+        exp_alerts:
+          - exp_labels: { severity: page, instance: gw-1 }
+            exp_annotations:
+              summary: A tenant's backups are refused because it has data outside its own unit (a split table's shards, or stream partition groups); it has no new backups
+              runbook: "The gateway's log names the tenant ('backup refused: the tenant has units beyond its own'), and sprigctl tenant backup <tenant> answers ER_SPRIG_BACKUP_UNITS_NOT_COVERED (39560). Backups of every unit come with N2 M17; until then keep a separate copy of the split tables and the streams' records (see the error's entry in the error reference)"
+
   # Backup archives (SE1161): gw-1's archive fails for 20 minutes and then
   # skips a gap; gw-2's failed for 5 minutes only.
   - interval: 1m

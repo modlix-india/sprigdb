@@ -15,7 +15,7 @@ use sprig_common::Result;
 
 use super::hlc::Ts;
 use crate::keys::{self, KeyRange};
-use crate::store::{Cf, IterOpts, ReadTier, SortedStore, StoreIter};
+use crate::store::{Cf, IterOpts, Read, ReadTier, SortedStore, StoreIter};
 use crate::txn::Dir;
 
 /// A committed version of one logical key.
@@ -53,15 +53,34 @@ pub fn is_tombstone(raw: &[u8]) -> bool {
     raw.first() != Some(&keys::value::PUT)
 }
 
-/// The newest version of `logical` with `ts <= at`, from the store.
+/// Runs `f`, a store read that has to go to the disk, off the runtime's
+/// worker when called on one: the worker's other sessions move to another
+/// thread for the read's time. A read the memtables or the block cache
+/// answer never gets here (SE1547).
+fn off_worker<R>(f: impl FnOnce() -> R) -> R {
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+/// The newest version of `logical` with `ts <= at`, from the store. A read
+/// past the caches leaves the runtime's worker first ([`off_worker`]).
 ///
 /// # Errors
 /// Store failures.
 pub fn read_at(store: &dyn SortedStore, logical: &[u8], at: Ts) -> Result<Option<Version>> {
     let mut buf = Vec::new();
-    let ts = store
-        .get_version(Cf::Data, logical, at, ReadTier::All, &mut buf)?
-        .expect_ready()?;
+    let ts = match store.get_version(Cf::Data, logical, at, ReadTier::CacheOnly, &mut buf)? {
+        Read::Ready(ts) => ts,
+        Read::WouldBlock => {
+            off_worker(|| store.get_version(Cf::Data, logical, at, ReadTier::All, &mut buf))?
+                .expect_ready()?
+        }
+    };
     Ok(ts.map(|ts| Version {
         ts,
         value: decode_value(&buf),
@@ -78,9 +97,14 @@ pub fn read_many_at(
     logicals: &[&[u8]],
     at: Ts,
 ) -> Result<Vec<Option<Version>>> {
-    Ok(store
-        .get_versions(Cf::Data, logicals, at, ReadTier::All)?
-        .expect_ready()?
+    let got = match store.get_versions(Cf::Data, logicals, at, ReadTier::CacheOnly)? {
+        Read::Ready(v) => v,
+        Read::WouldBlock => {
+            off_worker(|| store.get_versions(Cf::Data, logicals, at, ReadTier::All))?
+                .expect_ready()?
+        }
+    };
+    Ok(got
         .into_iter()
         .map(|v| {
             v.map(|(ts, raw)| Version {

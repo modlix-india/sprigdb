@@ -94,6 +94,12 @@ fn split(input: &[u8], n: usize) -> Result<(&[u8], &[u8])> {
 /// terminator.
 pub fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.reserve(b.len() + 2);
+    // Most strings hold no zero byte: copied in one go.
+    if !b.contains(&0) {
+        out.extend_from_slice(b);
+        out.extend_from_slice(&[0, 0]);
+        return;
+    }
     for &c in b {
         out.push(c);
         if c == 0 {
@@ -341,6 +347,27 @@ mod tests {
         let mut o = Vec::new();
         put_bytes(&mut o, b);
         o
+    }
+
+    #[test]
+    fn byte_strings_with_and_without_zeros_round_trip_in_order() {
+        let cases: [&[u8]; 6] = [b"", b"a", b"ab", b"a\0", b"a\0b", b"\0\0"];
+        let enc = |b: &[u8]| {
+            let mut o = Vec::new();
+            put_bytes(&mut o, b);
+            o
+        };
+        for a in cases {
+            let e = enc(a);
+            let (back, rest) = get_bytes(&e).unwrap();
+            assert_eq!(back, a);
+            assert!(rest.is_empty());
+            for b in cases {
+                assert_eq!(a.cmp(b), e.cmp(&enc(b)), "{a:?} vs {b:?}");
+            }
+        }
+        assert_eq!(enc(b"ab"), b"ab\0\0");
+        assert_eq!(enc(b"a\0b"), b"a\0\xFFb\0\0");
     }
 
     #[test]

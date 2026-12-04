@@ -704,7 +704,12 @@ impl DocTexts {
             .zip(snap.hits_of(&cands))
             .filter_map(|(d, h)| h.map(|h| (*d, h.key)))
             .collect();
-        let need_docs = !c.exact() || facets.is_some();
+        // A collection whose row-level security binds the session: only
+        // the documents it may see are hits, counted and faceted (SE1772;
+        // the index holds every document). The command runs under the
+        // session's guard (`sprig_doc::docstore::guard`).
+        let policies = sprig_doc::docstore::guard::current().and_then(|g| g.of(object).cloned());
+        let need_docs = !c.exact() || facets.is_some() || policies.is_some();
         let mut docs: HashMap<inn::DocId, Document> = HashMap::new();
         let mut matched: Vec<(inn::DocId, Vec<u8>)> = Vec::with_capacity(keys.len());
         if need_docs {
@@ -724,7 +729,8 @@ impl DocTexts {
                 else {
                     continue;
                 };
-                if c.exact() || c.check(&BsonDoc(&doc), &fx.kind.an) {
+                let seen = policies.as_ref().is_none_or(|p| p.select.passes(&doc));
+                if seen && (c.exact() || c.check(&BsonDoc(&doc), &fx.kind.an)) {
                     docs.insert(d, doc);
                     matched.push((d, k));
                 }

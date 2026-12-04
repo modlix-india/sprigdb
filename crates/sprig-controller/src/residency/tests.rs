@@ -40,8 +40,9 @@ fn registry() -> Vec<DcRecord> {
     vec![
         rec("fra1", json!({"jurisdiction": "EU", "country": "DE"})),
         rec("ams1", json!({"jurisdiction": "EU", "country": "NL"})),
-        rec("sin1", json!({"jurisdiction": "SG"})),
-        rec("sin2", json!({"jurisdiction": "SG"})),
+        rec("sin1", json!({"jurisdiction": "SG", "zone": "a"})),
+        rec("sin2", json!({"jurisdiction": "SG", "zone": "b"})),
+        rec("zrh1", json!({"jurisdiction": "CH"})),
     ]
 }
 
@@ -111,29 +112,23 @@ fn facts() -> Facts {
 }
 
 #[test]
-fn the_books_flow_plans_the_home_move_and_the_standby() {
+fn a_home_outside_is_blocked_and_the_standby_dropped() {
     let eu = set(&["ams1", "fra1"]);
-    let p = plan(&facts(), &eu, &[dc("fra1"), dc("ams1")]);
-    assert_eq!(
-        p.steps,
-        vec![
-            Step::MoveHome {
-                from: dc("sin1"),
-                to: dc("fra1")
-            },
-            Step::DropStandby(dc("sin2")),
-        ]
-    );
-    assert!(p.blocking.is_empty());
-    // No allowed DC has a cluster: blocked.
-    let p = plan(&facts(), &eu, &[]);
+    // The home can't move between DCs: blocked, and the standby outside
+    // still goes.
+    let p = plan(&facts(), &eu);
+    assert_eq!(p.steps, vec![Step::DropStandby(dc("sin2"))]);
     assert_eq!(p.blocking.len(), 1, "{p:?}");
-    // Pinned outside: blocked, never moved.
+    assert!(p.blocking[0].contains("home DC sin1 is outside"), "{p:?}");
+    // Pinned outside: blocked, with how to unblock.
     let mut f = facts();
     f.pinned_dc = Some(dc("sin1"));
-    let p = plan(&f, &eu, &[dc("fra1")]);
-    assert!(p.steps.iter().all(|s| !matches!(s, Step::MoveHome { .. })));
+    let p = plan(&f, &eu);
     assert!(p.blocking[0].contains("unpin"));
+    // The home inside: only the standby outside goes.
+    let p = plan(&facts(), &set(&["sin1", "ams1"]));
+    assert_eq!(p.steps, vec![Step::DropStandby(dc("sin2"))]);
+    assert!(p.blocking.is_empty());
 }
 
 #[test]
@@ -146,7 +141,7 @@ fn clusters_with_copies_outside_and_moves_in_flight_are_planned() {
         dcs: set(&["fra1", "sin1"]),
     }];
     f.migration_to = Some(dc("sin2"));
-    let p = plan(&f, &set(&["ams1", "fra1"]), &[dc("fra1")]);
+    let p = plan(&f, &set(&["ams1", "fra1"]));
     assert_eq!(
         p.steps,
         vec![
@@ -160,7 +155,7 @@ fn clusters_with_copies_outside_and_moves_in_flight_are_planned() {
     // Compliant: nothing to do.
     f.clusters[0].dcs = set(&["fra1"]);
     f.migration_to = None;
-    assert_eq!(plan(&f, &set(&["ams1", "fra1"]), &[]), Plan::default());
+    assert_eq!(plan(&f, &set(&["ams1", "fra1"])), Plan::default());
 }
 
 #[test]
@@ -203,9 +198,9 @@ struct World {
     child: TenantId,
 }
 
-/// Four DCs (EU: fra1, ams1; SG: sin1, sin2), each with one active
-/// cluster; `acme` homed in sin1 with a standby in sin2, and its child
-/// `acme-eu` homed in fra1.
+/// Five DCs (EU: fra1, ams1; SG: sin1 zone a, sin2 zone b; CH: zrh1);
+/// `acme` homed in sin1 with a standby in sin2, and its child `acme-eu`
+/// homed in fra1.
 async fn world() -> World {
     let mem: Arc<dyn MetaStore> = Arc::new(MemStore::new(Tier::Dc(dc("sin1"))));
     let global = TierView::over(&mem, Tier::Global);
@@ -216,33 +211,6 @@ async fn world() -> World {
             Record::new(r.clone()).encode().unwrap(),
         )
         .await;
-        let reg = ClusterRegistry::new(
-            Arc::clone(&global),
-            TierView::over(&mem, Tier::Dc(r.dc_id.clone())),
-        )
-        .unwrap();
-        let c = reg
-            .register(sprig_cluster::registry::Registration {
-                name: "c1".into(),
-                topology: sprig_cluster::record::TopologyKind::SingleNode,
-                provisioner: sprig_cluster::record::ProvisionerKind::External,
-                nodes: vec![sprig_cluster::record::NodeSpec {
-                    node: sprig_common::ids::NodeId::new("n1").unwrap(),
-                    addr: "127.0.0.1:1".into(),
-                    zone: None,
-                }],
-                secrets: sprig_cluster::record::SecretRefs {
-                    ctl: "file:/dev/null".into(),
-                    repl: "file:/dev/null".into(),
-                },
-                capacity: sprig_cluster::record::Capacity::default(),
-                declared: None,
-            })
-            .await
-            .unwrap();
-        reg.set_admin_state(&c.body().cluster_id, AdminState::Active, Vec::new())
-            .await
-            .unwrap();
     }
     let dir = Directory::new(Arc::clone(&global));
     let mk = |name: &str, parent: Option<TenantId>, home: &str| NewTenant {
@@ -343,8 +311,11 @@ async fn set_policy_dry_run_then_apply() {
     assert!(!v.applied);
     assert_eq!(v.allowed_dcs, Some(vec![dc("ams1"), dc("fra1")]));
     let acme_plan = &v.plans.iter().find(|p| p.tenant == "acme").unwrap().plan;
+    // The home (sin1) is outside, and homes don't move between DCs.
     assert!(
-        acme_plan[0].contains("from sin1 to ams1") || acme_plan[0].contains("from sin1 to fra1"),
+        acme_plan
+            .iter()
+            .any(|l| l.starts_with("blocked:") && l.contains("home DC sin1 is outside")),
         "{acme_plan:?}"
     );
     assert!(
@@ -358,8 +329,8 @@ async fn set_policy_dry_run_then_apply() {
         "fra1 is allowed: {child_plan:?}"
     );
     assert_eq!(r.show("acme").await.unwrap().state, "none");
-    // Apply.
-    let v = r
+    // Applying it is refused: no way to comply (39507).
+    let e = r
         .set(
             "acme",
             &ResidencyRequest {
@@ -368,22 +339,39 @@ async fn set_policy_dry_run_then_apply() {
             },
         )
         .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(SprigCode::ResidencyUnsatisfiable));
+    // A policy that keeps the home applies, and the SG standby stays.
+    let wide = r#"jurisdiction in ("EU", "SG")"#;
+    let v = r
+        .set(
+            "acme",
+            &ResidencyRequest {
+                policy: Some(wide.into()),
+                apply: true,
+                ..ResidencyRequest::default()
+            },
+        )
+        .await
         .unwrap();
     assert!(v.applied);
-    assert_eq!(v.state, "converging");
+    assert_eq!(v.state, "compliant");
     let s = r.show("acme").await.unwrap();
-    assert_eq!(s.policy, r#"jurisdiction = "EU""#);
-    assert_eq!(s.state, "converging");
+    assert_eq!(s.policy, wide);
+    assert_eq!(s.state, "compliant");
     // The child got the inherited set.
     let s = r.show("acme-eu").await.unwrap();
-    assert_eq!(s.allowed_dcs, Some(vec![dc("ams1"), dc("fra1")]));
+    assert_eq!(
+        s.allowed_dcs,
+        Some(vec![dc("ams1"), dc("fra1"), dc("sin1"), dc("sin2")])
+    );
     assert_eq!(s.policy, "");
-    // The child can't ask for Singapore now (only the intersection: none).
+    // The child can't ask for Switzerland (only the intersection: none).
     let e = r
         .set(
             "acme-eu",
             &ResidencyRequest {
-                policy: Some(r#"jurisdiction = "SG""#.into()),
+                policy: Some(r#"jurisdiction = "CH""#.into()),
                 apply: true,
                 ..ResidencyRequest::default()
             },
@@ -415,20 +403,19 @@ async fn set_policy_dry_run_then_apply() {
 async fn the_loop_drops_the_standby_and_reports_what_is_left() {
     let w = world().await;
     let r = residency(&w, "sin1");
+    // sin1 and the EU: acme's home stays, its standby in sin2 goes.
+    let policy = r#"zone = "a" or jurisdiction = "EU""#;
     r.set(
         "acme",
         &ResidencyRequest {
-            policy: Some(r#"jurisdiction = "EU""#.into()),
+            policy: Some(policy.into()),
             apply: true,
             ..ResidencyRequest::default()
         },
     )
     .await
     .unwrap();
-    // DC moves are gone (P3 slice 13): the home can't move, so the tenant
-    // is violated, with why.
-    let out = r.reconcile_tenant(w.acme).await.unwrap();
-    assert_eq!(out, Outcome::RequeueAfter(RECHECK));
+    assert_eq!(r.reconcile_tenant(w.acme).await.unwrap(), Outcome::Done);
     let e = home::read_home(&*w.global, w.acme).await.unwrap().unwrap();
     assert!(standby_dcs(&e.raw).is_empty(), "sin2 dropped");
     let sin2 = TierView::over(&w.mem, Tier::Dc(dc("sin2")));
@@ -441,18 +428,39 @@ async fn the_loop_drops_the_standby_and_reports_what_is_left() {
         .unwrap();
     assert!(maps.kvs.is_empty(), "the standby map in sin2 is gone");
     let b = ResidencyBlock::of(&e.raw).unwrap();
-    assert_eq!(b.state, "violated");
-    assert!(
-        b.pending.iter().any(|p| p.contains("move the home")),
-        "{b:?}"
-    );
-    // Re-tagging sin1 into the EU makes acme compliant where it is.
-    let mut sin1 = rec("sin1", json!({"jurisdiction": "EU"}));
-    sin1.dc_epoch = 2;
+    assert_eq!(b.state, "compliant", "{b:?}");
+    // sin1 re-tagged out of the set: the home can't move between DCs, so
+    // the tenant is violated, with why.
+    let retag = |zone: &str, epoch: u64| {
+        let mut sin1 = rec("sin1", json!({"jurisdiction": "SG", "zone": zone}));
+        sin1.dc_epoch = epoch;
+        sin1
+    };
     put(
         &*w.global,
         sprig_meta::dclease::dc_key(&dc("sin1")).unwrap(),
-        Record::new(sin1).encode().unwrap(),
+        Record::new(retag("c", 2)).encode().unwrap(),
+    )
+    .await;
+    let r = residency(&w, "sin1");
+    assert_eq!(
+        r.reconcile_tenant(w.acme).await.unwrap(),
+        Outcome::RequeueAfter(RECHECK)
+    );
+    let e = home::read_home(&*w.global, w.acme).await.unwrap().unwrap();
+    let b = ResidencyBlock::of(&e.raw).unwrap();
+    assert_eq!(b.state, "violated");
+    assert!(
+        b.pending
+            .iter()
+            .any(|p| p.contains("home DC sin1 is outside")),
+        "{b:?}"
+    );
+    // Tagged back: compliant where it is.
+    put(
+        &*w.global,
+        sprig_meta::dclease::dc_key(&dc("sin1")).unwrap(),
+        Record::new(retag("a", 3)).encode().unwrap(),
     )
     .await;
     let r = residency(&w, "sin1");
@@ -552,27 +560,28 @@ async fn feed_subscriptions_stay_inside_the_residency() {
         created_at_ms: 1,
     };
     let sin2 = Subscriptions::new(TierView::over(&w.mem, Tier::Dc(dc("sin2"))));
-    let fra1 = Subscriptions::new(TierView::over(&w.mem, Tier::Dc(dc("fra1"))));
+    let ams1 = Subscriptions::new(TierView::over(&w.mem, Tier::Dc(dc("ams1"))));
     // Before any policy: anywhere.
-    fra1.register(&sub("logic:b1")).await.unwrap();
+    ams1.register(&sub("logic:b1")).await.unwrap();
     sin2.register(&sub("logic:b2")).await.unwrap();
     let r = residency(&w, "sin1");
     r.set(
         "acme",
         &ResidencyRequest {
-            policy: Some(r#"jurisdiction = "SG""#.into()),
+            // SG and Germany: the child homed in fra1 stays inside; ams1 is out.
+            policy: Some(r#"jurisdiction = "SG" or country = "DE""#.into()),
             apply: true,
             ..ResidencyRequest::default()
         },
     )
     .await
     .unwrap();
-    let e = fra1.register(&sub("logic:b3")).await.unwrap_err();
+    let e = ams1.register(&sub("logic:b3")).await.unwrap_err();
     assert_eq!(e.code(), Some(SprigCode::ResidencyUnsatisfiable));
     sin2.register(&sub("logic:b4")).await.unwrap();
-    // The loop pauses fra1's old one; sin2's stay active.
+    // The loop pauses ams1's old one; sin2's stay active.
     assert_eq!(r.reconcile_tenant(w.acme).await.unwrap(), Outcome::Done);
-    assert_eq!(fra1.get(w.acme, "logic:b1").await.unwrap().state, "paused");
+    assert_eq!(ams1.get(w.acme, "logic:b1").await.unwrap().state, "paused");
     assert_eq!(sin2.get(w.acme, "logic:b2").await.unwrap().state, "active");
     let b = ResidencyBlock::of(
         &home::read_home(&*w.global, w.acme)

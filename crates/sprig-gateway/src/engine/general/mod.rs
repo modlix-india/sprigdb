@@ -154,6 +154,7 @@ impl General {
             ordered: false,
             lock: None,
             check: None,
+            dup_check: None,
             view_check: None,
             fks: None,
         })
@@ -463,6 +464,10 @@ pub(crate) struct Seed {
     /// `WITH RECURSIVE`'s limit: `cte_max_recursion_depth` (3306),
     /// `max_recursive_iterations` (3307).
     pub max_recursion: u64,
+    /// The session is bound by row-level security: the planner checks a
+    /// block's conditions in the order written after a per-row subquery
+    /// or a semi-join (`PlanOptions::ordered_conditions`, SE1762).
+    pub ordered_conditions: bool,
 }
 
 impl Seed {
@@ -566,6 +571,7 @@ impl Seed {
             session: s,
             only_full_group_by,
             max_recursion,
+            ordered_conditions: false,
         }
     }
 
@@ -910,6 +916,7 @@ impl Engine {
                 only_full_group_by: a.seed.only_full_group_by,
                 memory_limit: Some(MEMORY_LIMIT),
                 max_recursion: a.seed.max_recursion,
+                ordered_conditions: a.seed.ordered_conditions,
                 ..PlanOptions::for_persona(session.persona)
             };
             let started = std::time::Instant::now();
@@ -1360,6 +1367,7 @@ impl Engine {
             only_full_group_by: seed.only_full_group_by,
             memory_limit: Some(MEMORY_LIMIT),
             max_recursion: seed.max_recursion,
+            ordered_conditions: seed.ordered_conditions,
             ..PlanOptions::for_persona(session.persona)
         };
         let base = estimate(

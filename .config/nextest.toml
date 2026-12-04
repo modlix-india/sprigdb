@@ -27,8 +27,6 @@ advisor-rollout = { max-threads = 1 }
 # Binaries whose tests share fixed names, ports or servers within the
 # binary (their doc comments ask for --test-threads 1).
 serial-advisor-replay = { max-threads = 1 }
-serial-cluster-compose = { max-threads = 1 }
-serial-cluster-fence = { max-threads = 1 }
 serial-controller-bins = { max-threads = 1 }
 serial-gateway-authfix2 = { max-threads = 1 }
 serial-gateway-authjwt = { max-threads = 1 }
@@ -65,14 +63,6 @@ test-group = 'advisor-rollout'
 [[profile.default.overrides]]
 filter = 'binary_id(sprig-advisor::replay_live)'
 test-group = 'serial-advisor-replay'
-
-[[profile.default.overrides]]
-filter = 'binary_id(sprig-cluster::compose)'
-test-group = 'serial-cluster-compose'
-
-[[profile.default.overrides]]
-filter = 'binary_id(sprig-cluster::fence)'
-test-group = 'serial-cluster-fence'
 
 # The real-binary tests: each starts its own etcd, MariaDB containers and
 # about a dozen sprigdb processes on fixed ports, so even two of them at
@@ -190,8 +180,7 @@ test-group = 'serial-types'
 [[profile.default.overrides]]
 filter = '''
 binary_id(sprig-binlog::live_stream)
-| (test(/scratch/) & (binary_id(sprig-binlog::live_groups) | binary_id(sprig-binlog::live_types)
-   | binary_id(sprig-cluster::dump_probe)))
+| (test(/scratch/) & (binary_id(sprig-binlog::live_groups) | binary_id(sprig-binlog::live_types)))
 '''
 test-group = 'binlog-scratch'
 

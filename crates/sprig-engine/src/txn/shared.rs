@@ -298,6 +298,7 @@ impl TxnShared {
     #[must_use]
     pub fn with_config(config: UnitConfig, clock: Arc<dyn Clock>) -> Self {
         let now_ms = clock.now_ms();
+        let lock_clock = clock.clone();
         let hlc = Hlc::new(clock);
         // A millisecond ahead of the wall clock, as a second line of defence
         // behind recovery's `observe` of the store's highest commit
@@ -307,9 +308,12 @@ impl TxnShared {
         let start = hlc.now();
         Self {
             hlc,
-            locks: Arc::new(LockTable::new(LockConfig {
-                max_lock_bytes_per_txn: config.max_lock_bytes_per_txn,
-            })),
+            locks: Arc::new(LockTable::with_clock(
+                LockConfig {
+                    max_lock_bytes_per_txn: config.max_lock_bytes_per_txn,
+                },
+                lock_clock,
+            )),
             overlay: Overlay::default(),
             latches: RwLock::new(HashMap::new()),
             inflight: Mutex::new(Inflight::default()),

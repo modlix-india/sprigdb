@@ -104,6 +104,12 @@ pub(crate) struct DependentOp {
     pub(crate) keys: Vec<Compiled>,
     pub(crate) spec: Rc<DepSpec>,
     pub(crate) cache: HashMap<String, Value>,
+    /// The condition under which the expression reading the value reads
+    /// it at all (the branch of an `IF`, `CASE`, `IFNULL`, `COALESCE`,
+    /// `AND` or `OR` it sits in): on other rows the subquery isn't run and
+    /// the value is `NULL`, as both servers run it only when the branch is
+    /// taken (SE1761).
+    pub(crate) guard: Option<Compiled>,
 }
 
 impl DependentOp {
@@ -202,6 +208,12 @@ impl RowSource for DependentOp {
         let Some(mut row) = self.outer.next(ctx)? else {
             return Ok(None);
         };
+        if let Some(g) = &self.guard
+            && !g.eval_bool(ctx, &row)?
+        {
+            row.push(Value::Null);
+            return Ok(Some(row));
+        }
         let mut vals = Vec::with_capacity(self.keys.len());
         let mut key = String::new();
         for k in &self.keys {

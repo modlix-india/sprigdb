@@ -62,8 +62,11 @@ const SCAN_BATCH: usize = 256;
 const RANGE_PROBE: usize = 24;
 /// A range the table's statistics put at this many rows or more isn't
 /// probed: the probe could only say "at least [`RANGE_PROBE`]", and the
-/// estimate would be the statistics' anyway (SE822).
-const PROBE_SKIP_ROWS: u64 = 4 * RANGE_PROBE as u64;
+/// estimate would be the statistics' anyway (SE822). Three times the probe,
+/// not four: a sampled histogram puts a 100-row range at 93 to 108 rows,
+/// and every estimate under the line cost a second read of the range
+/// (SE1541).
+const PROBE_SKIP_ROWS: u64 = 3 * RANGE_PROBE as u64;
 
 #[cfg(test)]
 thread_local! {
@@ -908,6 +911,21 @@ impl Storage for TxStorage {
             }
             KeyId::Primary => false,
         };
+        // The first read takes the whole range when a single integer key
+        // part's bounds say how many rows it can hold (`id BETWEEN ? AND ?`):
+        // each further read of a growing batch is another store seek, and a
+        // locking read's gap and record locks another round on the lock
+        // table (SE1540).
+        let first = match key {
+            KeyId::Primary if b.def.pk.len() == 1 && !b.def.hidden => {
+                ranges.first().and_then(integer_span).map_or(8, |n| {
+                    usize::try_from(n)
+                        .unwrap_or(SCAN_BATCH)
+                        .clamp(8, SCAN_BATCH)
+                })
+            }
+            _ => 8,
+        };
         Ok(Box::new(Cursor {
             inner: Arc::clone(&self.inner),
             table: at,
@@ -916,7 +934,7 @@ impl Storage for TxStorage {
             ranges: bytes.into(),
             buf: VecDeque::new(),
             more: true,
-            batch: 8,
+            batch: first,
             started: false,
             reverse,
             key_only,

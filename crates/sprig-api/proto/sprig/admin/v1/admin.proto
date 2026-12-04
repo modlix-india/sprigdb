@@ -55,38 +55,6 @@ message JsonReply {
   string json = 1;
 }
 
-// MariaDB clusters of this DC.
-service Clusters {
-  rpc RegisterCluster(BodyRequest) returns (JsonReply) {
-    option (google.api.http) = {
-      post: "/admin/v1/clusters"
-      body: "*"
-    };
-  }
-  rpc ListClusters(ListRequest) returns (JsonReply) {
-    option (google.api.http) = {
-      get: "/admin/v1/clusters"
-    };
-  }
-  rpc GetCluster(NameRequest) returns (JsonReply) {
-    option (google.api.http) = {
-      get: "/admin/v1/clusters/{name}"
-    };
-  }
-  rpc ProbeCluster(NameRequest) returns (JsonReply) {
-    option (google.api.http) = {
-      post: "/admin/v1/clusters/{name}:probe"
-      body: "*"
-    };
-  }
-  rpc DrainCluster(NameRequest) returns (JsonReply) {
-    option (google.api.http) = {
-      post: "/admin/v1/clusters/{name}:drain"
-      body: "*"
-    };
-  }
-}
-
 // Data centers.
 service DataCenters {
   rpc RegisterDc(BodyRequest) returns (JsonReply) {

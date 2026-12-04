@@ -15,6 +15,10 @@
 //! - `sprig_backup_last_success_timestamp_seconds{cluster="engine-<node>",
 //!   kind="full"}`: the oldest newest-backup among the tenants this node
 //!   leads, for the `BackupMissed` alert.
+//! - `sprig_backup_units_not_covered`: tenants this node leads whose
+//!   backup was refused because they have units beyond their own (a split
+//!   table's shard units, stream partition groups; 39560, SE1690), for the
+//!   `BackupUnitsNotCovered` alert.
 //!
 //! - `SPRIGDB_BACKUP=off` leaves the service closed.
 //! - `SPRIGDB_BACKUP_KEY_FILE`: the per-installation key (default
@@ -272,7 +276,8 @@ pub(crate) fn open_on(e: &Engine) {
 
 /// Exports `sprig_backup_last_success_timestamp_seconds{cluster, kind="full"}`
 /// every 30 s: the oldest newest-backup among the tenants this node leads
-/// (now when it leads none), under `cluster="engine-<node>"`.
+/// (now when it leads none), under `cluster="engine-<node>"`; and
+/// `sprig_backup_units_not_covered`.
 fn spawn_gauge(s: &BackupService, e: &Engine) {
     let label = crate::node_engine::raft_node().map_or_else(
         || format!("engine-{}", e.data_dir().display()),
@@ -287,6 +292,9 @@ fn spawn_gauge(s: &BackupService, e: &Engine) {
                 #[allow(clippy::cast_precision_loss)]
                 metrics::gauge!("sprig_backup_last_success_timestamp_seconds", "cluster" => label.clone(), "kind" => "full")
                     .set(ms as f64 / 1000.0);
+                #[allow(clippy::cast_precision_loss)]
+                metrics::gauge!("sprig_backup_units_not_covered")
+                    .set(svc.units_not_covered() as f64);
                 std::thread::sleep(Duration::from_secs(30));
             }
         });
@@ -447,6 +455,21 @@ pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE1690: sprig-backup reads partition groups' units as the stream
+    /// log numbers them.
+    #[test]
+    fn backups_know_partition_groups_and_shard_units() {
+        use sprig_backup::units::{Extra, owner};
+        let t = 45_000_000_007;
+        for g in [0, 1, 2, 255] {
+            let u = sprig_engine::UnitId(sprig_streams::seg::group_unit(t, g));
+            assert_eq!(owner(u), Some((t, Extra::Group(g))));
+        }
+        let s = sprig_engine::shards::shard_unit(t, 4).unwrap();
+        assert_eq!(owner(s), Some((t, Extra::Shard(4))));
+        assert_eq!(owner(sprig_engine::UnitId(t)), None);
+    }
 
     /// SE760 (M2): a backup thread asking for a tenant whose cache slot is
     /// empty loads the catalog, and is refused with 39301 when it can't be

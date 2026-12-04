@@ -1002,6 +1002,35 @@ fn json_contains_path_per_server() {
     );
 }
 
+/// An exact SUM and AVG of integers past the 64-bit range stay exact: the
+/// integers are added up as 128-bit numbers and joined to the decimal sum
+/// when the group ends (SE1545).
+#[test]
+fn integer_sums_past_64_bits_stay_exact() {
+    let session = Session::new(Persona::MySql);
+    let col = || compile(&int_col(0, "n"), &session).unwrap();
+    let rows = vec![
+        vec![Value::Int(i64::MAX)],
+        vec![Value::Int(i64::MAX)],
+        vec![Value::Null],
+        vec![Value::Int(-1)],
+    ];
+    let types = vec![ExprType::of_column(&ColumnType::int(false), true)];
+    let mut plan = Aggregation::hash(
+        Box::new(VecSource::new(rows, types)),
+        vec![],
+        vec![
+            Aggregate::new(AggKind::Sum, Some(col()), false, &session).unwrap(),
+            Aggregate::new(AggKind::Avg, Some(col()), false, &session).unwrap(),
+        ],
+        Memory::unlimited(),
+    );
+    assert_eq!(
+        texts(&mut plan, &session),
+        ["18446744073709551613,6148914691236517204.3333"]
+    );
+}
+
 #[test]
 fn random_bytes_lengths_and_range() {
     for n in [1, 16, 1024] {

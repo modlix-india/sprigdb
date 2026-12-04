@@ -424,6 +424,13 @@ struct Group {
     /// build took its point): trims keep the log above it, as they do for
     /// the snapshot held to send ([`Node::compact_durable`]).
     building_at: Option<u64>,
+    /// The size of the newest snapshot this replica built (0: none yet). A
+    /// leader keeps up to this much log for a lagging replica, not only
+    /// `retain_log_bytes`: a replica that just installed that snapshot
+    /// catches up from the log written while it was sent and restored
+    /// (SE1520), and a replica that is down a while costs no more log than
+    /// a new snapshot would.
+    snap_bytes: u64,
     /// Committed entries a turn handed out but didn't apply: its apply
     /// budget ([`APPLY_BUDGET`]) ran out. The next turn applies them first.
     deferred: Vec<Entry>,
@@ -565,6 +572,10 @@ struct Cell {
     /// was still running when the replica left can't write the unit back
     /// after its state went.
     restore_gate: Mutex<()>,
+    /// The bytes written so far of the snapshot file being built for this
+    /// group (0: none being built). While a build runs, the log above its
+    /// point is kept up to at least this much ([`Node::snapshot_pin`]).
+    building_bytes: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Default)]
@@ -699,6 +710,8 @@ struct Inner {
     snaps: crate::snapfile::Snaps,
     /// [`RaftConfig::snapshot_bytes_per_second`], as changed since.
     snapshot_rate: AtomicU64,
+    /// The log's syncs as snapshot builds see them (SE1522).
+    log_syncs: Arc<crate::snapfile::LogSyncs>,
     next_snapshot: AtomicU64,
     /// Tests: each snapshot restore from a file waits this long first (ms).
     restore_delay_ms: AtomicU64,
@@ -920,6 +933,7 @@ impl Node {
             writer: Writer::default(),
             snaps,
             snapshot_rate: AtomicU64::new(rate),
+            log_syncs: Arc::default(),
             next_snapshot: AtomicU64::new(1),
             restore_delay_ms: AtomicU64::new(0),
             offer_delay_ms: AtomicU64::new(0),
@@ -1288,6 +1302,7 @@ impl Node {
                 restoring: None,
                 prerestored: None,
                 building_at: None,
+                snap_bytes: 0,
                 deferred: Vec::new(),
                 draining: false,
                 removed_at: 0,
@@ -1295,6 +1310,7 @@ impl Node {
             }),
             progress: Arc::new(Progress::default()),
             restore_gate: Mutex::new(()),
+            building_bytes: Arc::new(AtomicU64::new(0)),
         });
         cell.progress.set(applied, applied);
         {
@@ -2098,13 +2114,20 @@ impl Node {
                 .filter(|(id, _)| **id != me)
                 .map(|(_, p)| p.matched)
                 .min();
+            // Up to the size of the newest snapshot built here, when larger:
+            // the target of a large move installs it after minutes and then
+            // catches up from the log written meanwhile; trimmed at
+            // `retain_log_bytes` (64 MiB) it needed a second whole snapshot
+            // (m10stall's 10 GB move, SE1520).
+            let keep = self.inner.cfg.retain_log_bytes.max(g.snap_bytes);
             if let Some(low) = lowest
                 && low < up_to
-                && g.raw.store().bytes_between(low, up_to) <= self.inner.cfg.retain_log_bytes
+                && g.raw.store().bytes_between(low, up_to) <= keep
             {
                 up_to = low;
             }
-            up_to = self.snapshot_pin(&mut g, up_to);
+            let building = cell.building_bytes.load(Ordering::Relaxed);
+            up_to = self.snapshot_pin(&mut g, up_to, building);
         }
         if !g.durable
             || up_to > g.applied
@@ -2140,16 +2163,30 @@ impl Node {
 
     /// Where a leader's trim stops for a snapshot it is building or holds
     /// to send: at the snapshot's index while a replica still lacks it and
-    /// the entries above come to at most `snapshot_pin_bytes`. A replica
-    /// that installs a snapshot catches up from the entries after its
-    /// index; trimmed past it, the snapshot was useless the moment it was
-    /// built, and the leader built another (n-bulk's OCI rerun: 28.9 GB
-    /// snapshots, built for 6-10 minutes each, one after another, none
-    /// sent while writes went on).
-    fn snapshot_pin(&self, g: &mut Group, up_to: u64) -> u64 {
-        let at = g
-            .building_at
-            .or_else(|| g.raw.store().cached_data().map(|(_, at)| at));
+    /// the entries above come to at most the larger of `snapshot_pin_bytes`
+    /// and the snapshot's own size (`building_bytes`: what a build running
+    /// has written so far). A replica that installs a snapshot catches up
+    /// from the entries after its index; trimmed past it, the snapshot was
+    /// useless the moment it was built, and the leader built another
+    /// (n-bulk's OCI rerun: 28.9 GB snapshots, built for 6-10 minutes each,
+    /// one after another, none sent while writes went on).
+    ///
+    /// The bound grows with the snapshot (SE1520): a large unit's snapshot
+    /// takes long to build, send and restore (OCI 3 Dec: 53.7 GB, 705 s +
+    /// 448 s + 837 s), and the 256 MiB fixed bound let the pin go during
+    /// the restore (271 MB written meanwhile), so the target needed a second
+    /// whole snapshot. Keeping up to as much log as the snapshot weighs is
+    /// never worse than sending a new one, and the log costs disk only
+    /// (entries are read back on demand, SE890), no more than the file the
+    /// leader already keeps for the transfer.
+    fn snapshot_pin(&self, g: &mut Group, up_to: u64, building_bytes: u64) -> u64 {
+        let (at, size) = match g.building_at {
+            Some(at) => (Some(at), building_bytes),
+            None => (
+                g.raw.store().cached_data().map(|(_, at)| at),
+                g.raw.store().cached_len() as u64,
+            ),
+        };
         let Some(at) = at.filter(|at| *at < up_to) else {
             return up_to;
         };
@@ -2164,18 +2201,20 @@ impl Node {
             return up_to;
         }
         let above = g.raw.store().bytes_between(at, up_to);
-        if above <= self.inner.cfg.snapshot_pin_bytes {
+        let bound = self.inner.cfg.snapshot_pin_bytes.max(size);
+        if above <= bound {
             return at;
         }
-        // Held too long: the log above it would cost the leader more memory
-        // than a newer snapshot costs work. Let it go once.
+        // Held too long: the log above it outweighs the snapshot itself, so
+        // a newer snapshot costs less than the catch-up. Let it go once.
         g.building_at = None;
         bump(&self.inner.counters.snapshots_abandoned, 1);
         tracing::warn!(
             group = g.id,
             index = at,
             log_bytes_above = above,
-            "raft: a snapshot for a lagging replica was let go: the log written since outgrew snapshot_pin_bytes; a newer one is built when the replica asks"
+            snapshot_bytes = size,
+            "raft: a snapshot for a lagging replica was let go: the log written since outgrew it and snapshot_pin_bytes; a newer one is built when the replica asks"
         );
         up_to
     }
@@ -2882,6 +2921,9 @@ impl Node {
             let n = jobs.len();
             let batches: Vec<&WriteBatch> = jobs.iter().map(|j| &j.batch).collect();
             let began = Instant::now();
+            if sync {
+                self.inner.log_syncs.begin();
+            }
             let res = match self.inner.store.write_all(&batches, sync) {
                 Ok(()) => {
                     bump(&self.inner.counters.writes, n as u64);
@@ -2892,6 +2934,9 @@ impl Node {
                     Err(e)
                 }
             };
+            if sync {
+                self.inner.log_syncs.end(began.elapsed());
+            }
             if sync && res.is_ok() {
                 bump(&self.inner.counters.syncs, 1);
                 bump(&self.inner.counters.sync_micros, micros(began));
@@ -2988,7 +3033,9 @@ impl Node {
                 }
                 drop(g);
                 let began = Instant::now();
+                self.inner.log_syncs.begin();
                 let res = self.inner.store.sync_written();
+                self.inner.log_syncs.end(began.elapsed());
                 g = lock(&q.0);
                 match res {
                     Ok(()) => {
@@ -4640,6 +4687,12 @@ impl Node {
         inc.path = own;
         let index = m.get_snapshot().get_metadata().index;
         g.restoring = Some((id, index));
+        // An offer of this same file while it is restored is answered as
+        // all here (SE1521): a long restore outlasts the leader's retry
+        // window, and the leader's next try then sends nothing again.
+        if let Some((snap, hash)) = inc.resume {
+            lock(&self.inner.snaps.restoring).insert(g.id, (inc.from, snap, hash));
+        }
         let (node, cell, msg, gid) = (self.clone(), Arc::clone(cell), m.clone(), g.id);
         let spawned = std::thread::Builder::new()
             .name(format!("sprig-raft-restore-{gid}"))
@@ -4677,6 +4730,7 @@ impl Node {
         if let Err(e) = spawned {
             tracing::warn!(group = gid, error = %e, "raft: a snapshot restore thread didn't start; the leader sends it again");
             g.restoring = None;
+            lock(&self.inner.snaps.restoring).remove(&gid);
         }
         true
     }
@@ -4700,6 +4754,7 @@ impl Node {
             return;
         }
         g.restoring = None;
+        lock(&self.inner.snaps.restoring).remove(&gid);
         if let Err(e) = r.outcome {
             bump(&self.inner.counters.snapshot_restore_failures, 1);
             tracing::error!(
@@ -4883,6 +4938,7 @@ impl Node {
             return;
         }
         lock(&self.inner.snaps.outgoing).insert(gid, (id, file));
+        g.snap_bytes = len;
         g.raw.mut_store().set_cached(snap);
         // raft-rs asked again each time it tried to send while the build
         // ran: those asks are answered by this snapshot. Left set, the next
@@ -4909,9 +4965,16 @@ impl Node {
     ) -> Result<(SnapshotMetadata, u64, u64), RaftError> {
         let io = |e: std::io::Error| RaftError::Storage(format!("a snapshot file: {e}"));
         let f = std::fs::File::create(path).map_err(io)?;
+        // Paced and polite to the log's syncs (SE1522); counts its bytes for
+        // the log pin (SE1520).
         let mut w = std::io::BufWriter::with_capacity(
             crate::snapfile::CHUNK,
-            crate::snapfile::SyncedFile::hashed(f),
+            crate::snapfile::BuildWriter::new(
+                crate::snapfile::SyncedFile::hashed(f),
+                Arc::clone(&self.inner.log_syncs),
+                Arc::clone(&cell.building_bytes),
+                self.inner.snapshot_rate.load(Ordering::Relaxed),
+            ),
         );
         let mut guard = Some(self.lock_both(cell));
         let mut meta = None;
@@ -4932,8 +4995,19 @@ impl Node {
         drop(guard);
         r?;
         std::io::Write::flush(&mut w).map_err(io)?;
-        let len = w.get_ref().get_ref().metadata().map_err(io)?.len();
-        let hash = w.get_ref().fingerprint().unwrap_or(0);
+        w.get_mut().finish().map_err(io)?;
+        let b = w.get_ref();
+        let len = b.get_ref().get_ref().metadata().map_err(io)?.len();
+        let hash = b.get_ref().fingerprint().unwrap_or(0);
+        tracing::info!(
+            bytes = len,
+            yielded_ms = u64::try_from(b.yielded.as_millis()).unwrap_or(u64::MAX),
+            slowed = b.slowed,
+            rate_at_end = b.rate(),
+            slowest_step_ms = u64::try_from(b.slowest_step.as_millis()).unwrap_or(u64::MAX),
+            worst_log_delay_ms = u64::try_from(b.worst_delay.as_millis()).unwrap_or(u64::MAX),
+            "raft: a snapshot build's pacing"
+        );
         let meta =
             meta.ok_or_else(|| RaftError::Storage("the export never fixed its point".into()))?;
         Ok((meta, len, hash))

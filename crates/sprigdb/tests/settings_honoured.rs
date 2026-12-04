@@ -39,24 +39,7 @@ const KNOWN_UNREAD: &[(&str, &str)] = &[(
 /// declares them, which nothing outside it calls yet: the key stays hidden
 /// until something wires the library. The test fails once another file
 /// names one (unmark it then).
-const UNBUILT_LIBRARY_READS: &[(&str, &str)] = &[
-    (
-        "tuning.interval_minutes",
-        "sprig-cluster's tuner; the tuning pass isn't scheduled",
-    ),
-    (
-        "tuning.memory_budget_pct",
-        "sprig-cluster's tuner; the tuning pass isn't scheduled",
-    ),
-    (
-        "tuning.min_change_pct",
-        "sprig-cluster's tuner; the tuning pass isn't scheduled",
-    ),
-    (
-        "tuning.table_open_cache_mode",
-        "sprig-cluster's tuner; the tuning pass isn't scheduled",
-    ),
-];
+const UNBUILT_LIBRARY_READS: &[(&str, &str)] = &[];
 
 /// Keys tenants may set whose reading files show no tenant context, each
 /// read per tenant in a way the scan can't see. Real gaps (read at dc and
@@ -117,6 +100,10 @@ const KNOWN_TENANT_GAPS: &[(&str, &str)] = &[
     ),
     (
         "sink.lag_alert_seconds",
+        "not a gap: the sink.* option merge reads the tenant's rows",
+    ),
+    (
+        "sink.probe_interval_seconds",
         "not a gap: the sink.* option merge reads the tenant's rows",
     ),
     (

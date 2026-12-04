@@ -70,6 +70,7 @@
 //! world.
 
 pub mod clock;
+pub mod deadlock;
 pub mod engine;
 pub mod faults;
 pub mod linearize;
@@ -80,6 +81,7 @@ pub mod raft;
 pub mod repl;
 pub mod rng;
 pub mod shards;
+pub mod snapshot;
 pub mod trace;
 
 use std::future::Future;

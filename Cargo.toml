@@ -21,7 +21,6 @@ sprig-meta = { path = "crates/sprig-meta" }
 sprig-gateway = { path = "crates/sprig-gateway" }
 sprig-controller = { path = "crates/sprig-controller" }
 sprig-worker = { path = "crates/sprig-worker" }
-sprig-cluster = { path = "crates/sprig-cluster" }
 sprig-testkit = { path = "crates/sprig-testkit" }
 sprig-binlog = { path = "crates/sprig-binlog" }
 sprig-catalog = { path = "crates/sprig-catalog" }

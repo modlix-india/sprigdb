@@ -21,8 +21,6 @@ serde_json.workspace = true
 sprig-catalog.workspace = true
 sprig-common.workspace = true
 # Validation connects to the validation node with
-# sprig-cluster's probe sessions and reads its profile types.
-sprig-cluster.workspace = true
 sprig-settings.workspace = true
 # Keys, groups, shard maps and `_sprig_rk` (the advisor's first design
 # creates groups and back-fills hashes).

@@ -656,6 +656,50 @@ impl BornRecord {
     }
 }
 
+/// A unit bookkeeping value moved from tenant `from` to tenant `to`, for a
+/// restore into another tenant (SE1675): `field` is the bookkeeping key
+/// after [`keys::unit_meta_key`]'s prefix. A split state (`split/<job>`)
+/// and a split command (`split-cmd`, in archived log entries) name their
+/// tenant, and a chunk command's bounds are its keys. `None` when the value
+/// needs no change (any other field, or one that doesn't parse, which the
+/// apply step then refuses as it would have anyway).
+#[must_use]
+pub fn retenant_value(field: &[u8], value: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    let move_spec = |s: &mut SplitSpec| {
+        if s.tenant == from {
+            s.tenant = to;
+        }
+    };
+    let move_key = |k: &mut Vec<u8>| {
+        if k.len() >= 8 && k[..8] == from.to_be_bytes() {
+            k[..8].copy_from_slice(&to.to_be_bytes());
+        }
+    };
+    if from == to {
+        return None;
+    }
+    if field.starts_with(SPLIT) {
+        let mut st = SourceState::decode(value).ok()?;
+        move_spec(&mut st.spec);
+        return Some(st.encode());
+    }
+    if field == SPLIT_CMD {
+        let mut c = SplitCmd::decode(value).ok()?;
+        match &mut c {
+            SplitCmd::Build(s) => move_spec(s),
+            SplitCmd::Chunk {
+                from: lo, to: hi, ..
+            } => {
+                move_key(lo);
+                move_key(hi);
+            }
+            SplitCmd::Cutover { .. } | SplitCmd::Abort { .. } => return None,
+        }
+        return Some(c.encode());
+    }
+    None
+}
+
 /// The bookkeeping key of `unit`'s state of `job`.
 fn split_key(unit: UnitId, job: u64) -> Vec<u8> {
     let mut f = SPLIT.to_vec();

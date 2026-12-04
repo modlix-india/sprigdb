@@ -27,7 +27,6 @@ sprig-ai.workspace = true
 sprig-approvals.workspace = true
 sprig-auth.workspace = true
 sprig-catalog.workspace = true
-sprig-cluster.workspace = true
 sprig-common.workspace = true
 # The docs pack, its rows and the docs.* settings (docs_loader).
 sprig-docs.workspace = true

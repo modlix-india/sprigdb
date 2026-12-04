@@ -307,41 +307,6 @@ pub static ROUTES: &[Route] = &[
         stream
     ),
     r!(
-        "sprig.admin.v1.Clusters",
-        "RegisterCluster",
-        "POST",
-        "/admin/v1/clusters",
-        "BodyRequest"
-    ),
-    r!(
-        "sprig.admin.v1.Clusters",
-        "ListClusters",
-        "GET",
-        "/admin/v1/clusters",
-        "ListRequest"
-    ),
-    r!(
-        "sprig.admin.v1.Clusters",
-        "GetCluster",
-        "GET",
-        "/admin/v1/clusters/{name}",
-        "NameRequest"
-    ),
-    r!(
-        "sprig.admin.v1.Clusters",
-        "ProbeCluster",
-        "POST",
-        "/admin/v1/clusters/{name}:probe",
-        "NameRequest"
-    ),
-    r!(
-        "sprig.admin.v1.Clusters",
-        "DrainCluster",
-        "POST",
-        "/admin/v1/clusters/{name}:drain",
-        "NameRequest"
-    ),
-    r!(
         "sprig.admin.v1.DataCenters",
         "RegisterDc",
         "POST",

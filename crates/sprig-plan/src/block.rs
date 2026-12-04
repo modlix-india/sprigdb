@@ -25,6 +25,8 @@ struct From {
     /// the block's `WHERE` (an inner join's `ON` filters the same rows),
     /// where a scalar subquery may read the row it is computed for.
     deferred_on: Vec<ast::Expr>,
+    /// The positions in `filters` of inner joins' `ON` conditions.
+    on_conds: Vec<usize>,
 }
 
 /// Whether `e` holds a subquery.
@@ -796,6 +798,8 @@ impl Cx<'_> {
                     nullable_cols(&mut from.rels[chain_start]);
                 } else {
                     from.filters.extend(pending);
+                    let at = from.filters.len();
+                    from.on_conds.extend(at..at + conds.len());
                     from.filters.extend(conds);
                 }
             }
@@ -916,6 +920,7 @@ impl Cx<'_> {
             anti,
             id,
             simple,
+            at: 0,
         }))
     }
 
@@ -948,6 +953,7 @@ impl Cx<'_> {
             star,
             mut filters,
             deferred_on,
+            on_conds,
             ..
         } = {
             // What a merged derived table's columns would be copied into.
@@ -976,7 +982,8 @@ impl Cx<'_> {
                 // expression path (a dependent subquery there).
                 let refs = self.outer_refs;
                 match self.semi_join(part, &scope) {
-                    Ok(Some(semi)) => {
+                    Ok(Some(mut semi)) => {
+                        semi.at = filters.len();
                         semis.push(semi);
                         continue;
                     }
@@ -1310,6 +1317,7 @@ impl Cx<'_> {
             rollup,
             id,
             correlated,
+            on_conds,
         })
     }
 }

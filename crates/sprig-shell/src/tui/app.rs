@@ -361,8 +361,6 @@ const ADMIN_DESTRUCTIVE: &[&[&str]] = &[
     &["tenant", "delete"],
     &["tenant", "failover"],
     &["tenant", "move"],
-    &["cluster", "retire"],
-    &["cluster", "drain"],
     &["dc", "failover"],
     &["job", "cancel"],
     &["job", "cutover"],

@@ -13,9 +13,8 @@
 //!    deny_remote_access, state, pending} on T, allowed_dcs on its descendants
 //! residency loop (DC leader, every tenant homed in its DC, every 10 s while not
 //! compliant; again on every directory or DC record change):
-//!    re-resolve (DC tags change); drop standbys outside the set; start a move of a
-//!    home outside the set (cause residency, migration.mode ignored); shards on
-//!    clusters whose DCs leave the set move through the balancer's residency_change;
+//!    re-resolve (DC tags change); drop standbys outside the set; a home outside
+//!    the set is reported, not moved (homes move between DCs with N3);
 //!    state compliant | converging | violated, with what is pending
 //! ```
 //!
@@ -45,8 +44,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sprig_catalog::placement::{MapRole, ShardMap};
-use sprig_cluster::record::{AdminState, ClusterRecord};
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::ids::{ClusterId, DcId, TenantId};
 use sprig_common::time::Clock;
 use sprig_common::{Result, SprigCode, SprigError};
@@ -129,24 +126,6 @@ impl ResidencyBlock {
     }
 }
 
-/// The DCs a cluster's data is in: its own, and every replica's (the
-/// cluster-level replica rule). Backup targets join once backups exist.
-#[must_use]
-pub fn cluster_dcs(c: &ClusterRecord) -> BTreeSet<DcId> {
-    let mut out = BTreeSet::from([c.dc_id.clone()]);
-    if let Some(d) = &c.declared {
-        out.extend(d.replica_dcs.iter().cloned());
-    }
-    out
-}
-
-/// `eligible(c, T) = cluster_dcs(c) ⊆ allowed_dcs(T)`; every cluster is
-/// eligible for a tenant without residency.
-#[must_use]
-pub fn eligible(c: &ClusterRecord, allowed: Option<&BTreeSet<DcId>>) -> bool {
-    allowed.is_none_or(|a| cluster_dcs(c).is_subset(a))
-}
-
 /// One tenant as tree resolution sees it.
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -206,7 +185,8 @@ pub fn resolve_tree(
 pub struct ClusterFacts {
     /// The cluster.
     pub id: ClusterId,
-    /// `cluster_dcs`.
+    /// The DCs its data is in (its own; replica DCs were the MariaDB
+    /// clusters', which went in P3 slice 17).
     pub dcs: BTreeSet<DcId>,
 }
 
@@ -274,13 +254,6 @@ pub fn standby_dcs(raw: &Map<String, Value>) -> Vec<DcId> {
 /// One step of a compliance plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Move the tenant's home (a `tenant_migration`).
-    MoveHome {
-        /// From.
-        from: DcId,
-        /// To.
-        to: DcId,
-    },
     /// Stop treating a DC as a standby; the operator removes the copy.
     DropStandby(DcId),
     /// Move the tenant off a cluster whose copies are outside the set.
@@ -305,7 +278,6 @@ pub enum Step {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Step::MoveHome { from, to } => write!(f, "move the home from {from} to {to}"),
             Step::DropStandby(d) => write!(
                 f,
                 "drop the standby in {d} (SprigDB stops failing over there; remove the copy's replication and data)"
@@ -344,11 +316,11 @@ impl Plan {
     }
 }
 
-/// Step 4 for one tenant: what it takes to comply with `allowed`.
-/// `targets` are the allowed DCs that could take the home (active, with
-/// an active eligible cluster), best first.
+/// Step 4 for one tenant: what it takes to comply with `allowed`. A home
+/// outside `allowed` can't comply: a tenant's home doesn't move between
+/// DCs (that comes with N3).
 #[must_use]
-pub fn plan(f: &Facts, allowed: &BTreeSet<DcId>, targets: &[DcId]) -> Plan {
+pub fn plan(f: &Facts, allowed: &BTreeSet<DcId>) -> Plan {
     let mut p = Plan::default();
     if allowed.is_empty() {
         p.blocking
@@ -375,14 +347,10 @@ pub fn plan(f: &Facts, allowed: &BTreeSet<DcId>, targets: &[DcId]) -> Plan {
             "the tenant is pinned to {pin}, outside the allowed DCs: sprigctl tenant unpin {} first",
             f.name
         ));
-    } else if let Some(to) = targets.iter().find(|d| allowed.contains(d)) {
-        p.steps.push(Step::MoveHome {
-            from: f.home_dc.clone(),
-            to: to.clone(),
-        });
     } else {
         p.blocking.push(format!(
-            "no allowed DC ({}) has an active cluster that keeps every copy inside the allowed DCs",
+            "the home DC {} is outside the allowed DCs ({}), and a tenant's home can't move to another DC",
+            f.home_dc,
             list_dcs(allowed)
         ));
     }
@@ -651,56 +619,13 @@ impl Residency {
                 ids.extend(m.body.ranges.iter().map(|r| r.cluster_id.clone()));
             }
         }
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let reg = ClusterRegistry::new(Arc::clone(&self.global), tier)?;
-        let mut out = Vec::new();
-        for id in ids {
-            let dcs = match reg.get(&id).await? {
-                Some(c) => cluster_dcs(c.body()),
-                None => BTreeSet::from([dc.clone()]),
-            };
-            out.push(ClusterFacts { id, dcs });
-        }
-        Ok(out)
-    }
-
-    /// Allowed DCs that could take a home: active, full, with an active
-    /// cluster whose copies all stay inside `allowed`; nearest to `from`
-    /// first by the latency matrix, then by id.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // RTT ms, sorting only
-    async fn targets(&self, dcs: &[DcRecord], allowed: &BTreeSet<DcId>, from: &DcId) -> Vec<DcId> {
-        let matrix = crate::latency::Matrix::read(&*self.global)
-            .await
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        for d in dcs {
-            if d.kind != "full" || d.state != "active" || !allowed.contains(&d.dc_id) {
-                continue;
-            }
-            let Ok(reg) = ClusterRegistry::new(Arc::clone(&self.global), (self.tiers)(&d.dc_id))
-            else {
-                continue;
-            };
-            let ok = reg.list().await.is_ok_and(|cs| {
-                cs.iter().any(|c| {
-                    c.body().admin_state == AdminState::Active && eligible(c.body(), Some(allowed))
-                })
-            });
-            if ok {
-                out.push(d.dc_id.clone());
-            }
-        }
-        out.sort_by_key(|d| {
-            (
-                matrix
-                    .rtt(from.as_str(), d.as_str())
-                    .map_or(u64::MAX, |r| (r.max(0.0) * 1000.0) as u64),
-                d.clone(),
-            )
-        });
-        out
+        Ok(ids
+            .into_iter()
+            .map(|id| ClusterFacts {
+                id,
+                dcs: BTreeSet::from([dc.clone()]),
+            })
+            .collect())
     }
 
     async fn facts(&self, e: &Entry, dcs: &[DcRecord]) -> Result<Facts> {
@@ -834,8 +759,7 @@ impl Residency {
                 None => Vec::new(),
                 Some(set) => {
                     let f = self.facts(e, &snap.dcs).await?;
-                    let targets = self.targets(&snap.dcs, set, &e.home.home_dc).await;
-                    let pl = plan(&f, set, &targets);
+                    let pl = plan(&f, set);
                     for b in &pl.blocking {
                         blocked.push(format!("{}: {b}", e.name()));
                     }
@@ -969,8 +893,7 @@ impl Residency {
             return Ok(Outcome::Done);
         };
         let f = self.facts(e, &snap.dcs).await?;
-        let targets = self.targets(&snap.dcs, &set, &e.home.home_dc).await;
-        let pl = plan(&f, &set, &targets);
+        let pl = plan(&f, &set);
         let mut pending = pl.lines();
         let mut failed = !pl.blocking.is_empty();
         // Act.
@@ -985,15 +908,6 @@ impl Residency {
                             .increment(1);
                         pending.retain(|l| *l != step.to_string());
                     }
-                }
-                // DC moves went in P3 slice 13 (K3): the home stays and
-                // the tenant is reported violated until an operator acts
-                // (engine homes move between DCs in N3).
-                Step::MoveHome { to, .. } => {
-                    pending.push(format!(
-                        "the home must move to {to}, and DC moves are not available"
-                    ));
-                    failed = true;
                 }
                 Step::PauseFeed { dc, name } => {
                     let subs = sprig_feed::subs::Subscriptions::new((self.tiers)(dc));

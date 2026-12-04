@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-582 settings in 57 groups.
+569 settings in 56 groups.
 
 ## `advisor`
 
@@ -282,24 +282,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `catalog.tombstone_retention_hours` | int | `24` | dc, global (operator only) | 0 to 87600 | live | Keep dropped rows this long |
 | `catalog.tree_sync_concurrency` | int | `16` | dc, global (operator only) | 1 to 1024 | live | Descendant catalogs updated at once per DC after an ancestor's settings change |
 | `catalog.version_wait_ms` | int | `2000` | dc, global (operator only) | 0 to 600000 | live | How long a loader waits for a version before switching to the writer or accepting a gap |
-
-## `cluster`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `cluster.capability_upgrade_sustain_seconds` | int | `60` | cluster, dc, global (operator only) | 0 to 86400 | live | An upgrade must hold this long |
-| `cluster.clock_skew_warn_ms` | int | `500` | cluster, dc, global (operator only) | 1 to 600000 | live | Clock skew warning |
-| `cluster.fence_lock_wait_seconds` | int | `1` | cluster, dc, global (operator only) | 1 to 3600 | live | Lock wait for a rename fence |
-| `cluster.galera_writer_rejoin_seconds` | int | `120` | cluster, dc, global (operator only) | 0 to 86400 | live | Healthy time before a node rejoins the Galera writer set |
-| `cluster.health_interval_seconds` | int | `5` | cluster, dc, global (operator only) | 1 to 3600 | live | Light probe period |
-| `cluster.heartbeat_interval_ms` | int | `1000` | cluster, dc, global (operator only) | 100 to 60000 | live | Heartbeat period |
-| `cluster.kill_wait_ms` | int | `1000` | cluster, dc, global (operator only) | 20 to 600000 | live | Wait for sessions killed by a fence |
-| `cluster.lower_case_table_names` | int | `0` | global (operator only) | 0 to 2 | live | Fleet lower_case_table_names; every cluster must match |
-| `cluster.max_replica_lag_seconds` | int | `10` | cluster, dc, global (operator only) | 1 to 86400 | live | Lag before a replica is lagging |
-| `cluster.min_binlog_retention_hours` | int | `24` | cluster, dc, global (operator only) | 1 to 8760 | live | Binlog horizon warning |
-| `cluster.probe_interval_seconds` | int | `300` | cluster, dc, global (operator only) | 10 to 86400 | live | Full probe period |
-| `cluster.probe_timeout_ms` | int | `2000` | cluster, dc, global (operator only) | 100 to 60000 | live | Probe statement timeout |
-| `cluster.unhealthy_after_failures` | int | `3` | cluster, dc, global (operator only) | 1 to 100 | live | Failed probes before a node is unreachable |
 
 ## `compat`
 

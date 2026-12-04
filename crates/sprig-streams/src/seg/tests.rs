@@ -1216,3 +1216,49 @@ async fn fan_in_topic_ids_are_given_once_and_kept() {
     assert_eq!(r.fan_in_target(8, a).unwrap(), None);
     assert_eq!(r.fan_in_id(8, 70, 1 << 48).await.unwrap(), a);
 }
+
+/// A restore into another tenant (SE1675): a unit's stream part moved to
+/// the new tenant ingests there with the same records and offsets, and the
+/// source tenant's partitions are untouched; the part as it was (naming
+/// the source tenant) is refused for the new tenant's unit instead of
+/// overwriting the source's files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_part_moves_to_another_tenant_and_never_overwrites_the_source() {
+    let d = TempDir::new("retenant");
+    let a = open(d.path());
+    for i in 0..12 {
+        put(&a, key(i % 3), &batch_bytes(2, i64::from(i), 10)).await;
+    }
+    let want: Vec<_> = (0..3).map(|p| all(&a, key(p))).collect();
+    let bounds: Vec<_> = (0..3).map(|p| a.bounds(key(p))).collect();
+    let mut part = Vec::new();
+    a.inner.export_unit(U5.0, 0, &mut part).unwrap();
+    let snap = SnapshotPart(Arc::downgrade(&a.inner));
+    assert!(sprig_engine::snapshot::UnitSnapshotPart::holds_records(
+        &snap, &part
+    ));
+    let moved_key = |p: u32| PartKey {
+        tenant: 9,
+        ..key(p)
+    };
+    // As it was: refused for tenant 9's unit.
+    let err = a.ingest_unit(9, 0, &mut part.as_slice()).unwrap_err();
+    assert!(err.to_string().contains("another tenant"), "{err}");
+    // Moved: tenant 9 gets the same records at the same offsets.
+    let moved = sprig_engine::snapshot::UnitSnapshotPart::retenant(&snap, &part, 5, 9)
+        .unwrap()
+        .unwrap();
+    a.ingest_unit(9, 0, &mut moved.as_slice()).unwrap();
+    for p in 0..3 {
+        assert_eq!(all(&a, moved_key(p)), want[p as usize]);
+        // The source is as it was.
+        assert_eq!(all(&a, key(p)), want[p as usize]);
+        let (x, y) = (a.bounds(key(p)), &bounds[p as usize]);
+        assert_eq!(
+            (x.log_start, x.high_watermark),
+            (y.log_start, y.high_watermark)
+        );
+    }
+    // A part of another tenant can't be moved as tenant 5's.
+    assert!(retenant_unit_streams(&moved, 5, 7).is_err());
+}

@@ -737,3 +737,310 @@ fn a_run_of_free_keys_is_locked_under_one_latch_and_stops_at_a_held_one() {
     assert_eq!(t.key_count() + small.key_count(), 0);
     assert_eq!(t.gap_count(), 0);
 }
+
+// ----- deadlocks across nodes: edges, confirm, abort (SE43) -----------------------
+
+fn clocked(ms: u64) -> (Arc<LockTable>, Arc<crate::txn::hlc::ManualClock>) {
+    let clock = Arc::new(crate::txn::hlc::ManualClock::new(ms));
+    let t = Arc::new(LockTable::with_clock(LockConfig::default(), clock.clone()));
+    t.set_node(1);
+    (t, clock)
+}
+
+fn remote(node: u64, id: TxnId, start_ms: u64) -> GlobalTxn {
+    GlobalTxn {
+        node,
+        id,
+        start: crate::keys::Ts::from_parts(start_ms, 0),
+    }
+}
+
+fn waiting(a: Acquire) -> LockWait {
+    match a {
+        Acquire::Wait(w) => w,
+        other => panic!("expected a wait, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_edges_without_a_distributed_transaction() {
+    let (t, clock) = clocked(1_000);
+    let k = key("k");
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let _w2 = waiting(t.acquire(2, &w(), &k, LockMode::Exclusive, true, true));
+    clock.set(2_000);
+    assert!(!t.has_distributed());
+    assert!(t.remote_edges(Duration::from_millis(50)).is_empty());
+    // The local edge is still there for the local detector.
+    assert_eq!(t.waits_for(), vec![(2, 1)]);
+}
+
+#[test]
+fn a_proxys_wait_is_reported_after_the_minimum_age() {
+    let (t, clock) = clocked(1_000);
+    let k = key("k");
+    // A local transaction holds k; a proxy for node 2's transaction 7
+    // queues behind it.
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let r = remote(2, 7, 900);
+    t.mark_distributed(50, Some(r));
+    let _p = waiting(t.acquire(50, &w(), &k, LockMode::Exclusive, true, true));
+    assert!(t.has_distributed());
+    clock.set(1_049);
+    assert!(
+        t.remote_edges(Duration::from_millis(50)).is_empty(),
+        "too young"
+    );
+    clock.set(1_050);
+    let e = t.remote_edges(Duration::from_millis(50));
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].waiter, r);
+    // The holder is named as this node's transaction 1, started when it
+    // first came to the table.
+    assert_eq!(e[0].holder, remote(1, 1, 1_000));
+    assert_eq!(e[0].key, k);
+    assert!(!e[0].insert);
+    assert_eq!(e[0].since_ms, 1_000);
+    assert!(t.confirm_wait(&r, &remote(1, 1, 1_000)));
+    assert!(!t.confirm_wait(&r, &remote(1, 2, 1_000)));
+    // The holder commits: the proxy is granted and no edge is left.
+    t.release_all(1);
+    assert!(t.remote_edges(Duration::ZERO).is_empty());
+    assert!(!t.confirm_wait(&r, &remote(1, 1, 1_000)));
+    // Releasing the proxy forgets it was distributed.
+    t.release_all(50);
+    assert!(!t.has_distributed());
+}
+
+#[test]
+fn a_local_wait_for_a_proxy_is_reported_too() {
+    let (t, clock) = clocked(5_000);
+    let k = key("k");
+    let r = remote(3, 4, 4_000);
+    t.mark_distributed(60, Some(r));
+    assert!(granted(&t.acquire(
+        60,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let _l = waiting(t.acquire(2, &w(), &k, LockMode::Shared, true, true));
+    clock.set(5_100);
+    let e = t.remote_edges(Duration::from_millis(50));
+    assert_eq!(e.len(), 1);
+    assert_eq!((e[0].waiter, e[0].holder), (remote(1, 2, 5_000), r));
+}
+
+#[test]
+fn an_insert_waiting_for_a_proxys_gap_is_an_edge() {
+    let (t, clock) = clocked(1_000);
+    let r = remote(2, 9, 500);
+    t.mark_distributed(70, Some(r));
+    let lo = Pos::at(key("a"));
+    let hi = Pos::at(key("z"));
+    assert_eq!(
+        t.gap_acquire(70, &w(), &lo, &hi, false, false),
+        GapAcquire::Granted
+    );
+    let _i = waiting(t.insert_intent(3, &w(), &key("m"), true, true));
+    clock.set(2_000);
+    let e = t.remote_edges(Duration::from_millis(50));
+    assert_eq!(e.len(), 1);
+    assert!(e[0].insert);
+    assert_eq!(e[0].holder, r);
+}
+
+#[test]
+fn aborting_a_waiting_victim_ends_its_wait_with_a_deadlock() {
+    let (t, _clock) = clocked(1_000);
+    let k = key("k");
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let r = remote(2, 7, 900);
+    t.mark_distributed(50, Some(r));
+    let p = waiting(t.acquire(50, &w(), &k, LockMode::Exclusive, true, true));
+    let behind = waiting(t.acquire(3, &w(), &k, LockMode::Shared, true, true));
+    assert_eq!(t.abort_cross_node(&r), CrossAbort::WaitEnded);
+    assert_eq!(
+        p.wait_blocking(Some(Duration::from_millis(10))),
+        WaitOutcome::Deadlock
+    );
+    assert_eq!(t.stats.cross_node_deadlocks.load(Ordering::Relaxed), 1);
+    // A second abort for the same victim finds no wait.
+    assert_eq!(t.abort_cross_node(&r), CrossAbort::NotHere);
+    // The holder's commit grants the reader that was behind the victim.
+    t.release_all(1);
+    assert_eq!(
+        behind.wait_blocking(Some(Duration::from_millis(10))),
+        WaitOutcome::Granted
+    );
+}
+
+#[test]
+fn aborting_a_victim_coordinated_here_dooms_it_with_a_deadlock() {
+    let (t, _clock) = clocked(1_000);
+    let k = key("k");
+    assert!(granted(&t.acquire(
+        5,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    // Transaction 5 waits on another node (not here): marked distributed.
+    t.mark_distributed(5, None);
+    let me = t.global(5);
+    assert_eq!(me, remote(1, 5, 1_000));
+    assert_eq!(t.abort_cross_node(&me), CrossAbort::Doomed);
+    assert_eq!(t.doom_of(5), Some(Doom::Deadlock));
+    assert!(t.is_doomed(5));
+    // Its rollback clears the doom and the distributed mark.
+    t.release_all(5);
+    assert_eq!(t.doom_of(5), None);
+    assert!(!t.has_distributed());
+    // A transaction of another node with no proxy here: nothing to do.
+    assert_eq!(
+        t.abort_cross_node(&remote(9, 5, 1_000)),
+        CrossAbort::NotHere
+    );
+}
+
+#[test]
+fn a_leader_change_dooms_with_its_own_reason() {
+    let (t, _clock) = clocked(1_000);
+    let k = key("k");
+    assert!(granted(&t.acquire(
+        5,
+        &w(),
+        &k,
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let doomed = t.doom_range(&crate::keys::KeyRange {
+        start: b"a".to_vec(),
+        end: Some(b"z".to_vec()),
+    });
+    assert_eq!(doomed, vec![5]);
+    assert_eq!(t.doom_of(5), Some(Doom::LeaderChange));
+}
+
+#[test]
+fn spanning_units_is_read_from_the_locks_held() {
+    let t = table();
+    // A key's unit is its first byte here.
+    let unit = |k: &[u8]| u64::from(k.first().copied().unwrap_or(0));
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &key("a1"),
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    assert!(granted(&t.acquire(
+        1,
+        &w(),
+        &key("a2"),
+        LockMode::Shared,
+        true,
+        true
+    )));
+    assert!(!t.spans_units(1, b"a9", unit));
+    assert!(t.spans_units(1, b"b9", unit));
+    // A transaction with a part on another node spans units.
+    t.mark_distributed(2, None);
+    assert!(t.spans_units(2, b"a9", unit));
+    // One that holds nothing doesn't.
+    assert!(!t.spans_units(3, b"a9", unit));
+}
+
+#[test]
+fn a_coordinator_marked_before_its_first_lock_keeps_its_identity() {
+    let (t, clock) = clocked(1_000);
+    // Marked distributed (a part on another node) before any lock here.
+    t.mark_distributed(8, None);
+    let before = t.global(8);
+    assert_eq!(before, remote(1, 8, 1_000));
+    clock.set(1_500);
+    assert!(granted(&t.acquire(
+        8,
+        &w(),
+        &key("k"),
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    // Its first lock comes later; its identity doesn't change.
+    assert_eq!(t.global(8), before);
+    // Marking it again changes nothing.
+    t.mark_distributed(8, None);
+    assert_eq!(t.global(8), before);
+    t.release_all(8);
+    assert!(!t.has_distributed());
+}
+
+#[test]
+fn local_waits_are_reported_too_once_a_transaction_is_distributed() {
+    let (t, clock) = clocked(1_000);
+    // A local chain: 3 waits for 2 (both never left this node), and 2 waits
+    // for a proxy of node 2's transaction 7. A cycle across nodes through
+    // 3 and 2 needs the 3 -> 2 link as well.
+    let r = remote(2, 7, 500);
+    t.mark_distributed(50, Some(r));
+    assert!(granted(&t.acquire(
+        50,
+        &w(),
+        &key("a"),
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    assert!(granted(&t.acquire(
+        2,
+        &w(),
+        &key("b"),
+        LockMode::Exclusive,
+        true,
+        true
+    )));
+    let _w2 = waiting(t.acquire(2, &w(), &key("a"), LockMode::Exclusive, true, true));
+    let _w3 = waiting(t.acquire(3, &w(), &key("b"), LockMode::Exclusive, true, true));
+    clock.set(2_000);
+    let mut e: Vec<(GlobalTxn, GlobalTxn)> = t
+        .remote_edges(Duration::from_millis(50))
+        .into_iter()
+        .map(|e| (e.waiter, e.holder))
+        .collect();
+    e.sort_by_key(|(w, _)| w.id);
+    assert_eq!(
+        e,
+        vec![
+            (remote(1, 2, 1_000), r),
+            (remote(1, 3, 1_000), remote(1, 2, 1_000)),
+        ]
+    );
+}

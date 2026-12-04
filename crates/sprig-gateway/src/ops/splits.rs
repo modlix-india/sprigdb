@@ -20,7 +20,7 @@
 //! (copying a slice twice writes the same versions again). A table's rows
 //! move as the engine routes them: by the hash of each entry's key.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,51 @@ const CHUNK_BYTES: usize = 256 << 10;
 const COPY_BYTES_PER_SECOND: u64 = 96 << 20;
 /// Most children one split makes.
 const MAX_WAYS: u64 = 4;
+
+/// What the tenant's catalog says each object is: its kind's name
+/// (`table`, `collection`, `graph`, ...) by engine object id. Only SQL
+/// tables split (SE585, SE1691); `None` when the catalog couldn't be read.
+pub type Models = HashMap<u32, &'static str>;
+
+/// The model an engine object id belongs to by its range, for the ids
+/// other models take (`None`: a catalog object's id, counted up from 1).
+fn model_of_id(object: u32) -> Option<&'static str> {
+    use sprig_doc::docstore::layout::{CATALOG, MAX_COLLECTION};
+    use sprig_graph::engine_keys::{GRAPH_OBJECT_BASE, MAX_GRAPH_ID};
+    let graphs = u64::from(GRAPH_OBJECT_BASE)..=u64::from(GRAPH_OBJECT_BASE) + MAX_GRAPH_ID;
+    if (CATALOG..=CATALOG.saturating_add(MAX_COLLECTION)).contains(&object) {
+        Some("collection")
+    } else if graphs.contains(&u64::from(object)) {
+        Some("graph")
+    } else if object == sprig_streams::seg::records::OBJECT {
+        Some("stream")
+    } else {
+        None
+    }
+}
+
+/// Why `object` may not split, naming its model: only SQL tables (the
+/// catalog's tables, outside the other models' id ranges) leave the
+/// tenant's unit until N2 M15 shards the other models (SE585, SE1691).
+fn not_a_table(object: u32, catalog: Option<&str>) -> Option<SprigError> {
+    let model = model_of_id(object).or(catalog);
+    let what = match model {
+        Some("table") => return None,
+        Some("collection") => "a MongoDB collection's data (the document model)".to_owned(),
+        Some("graph") => "a graph's data (the graph model)".to_owned(),
+        Some("stream") => "the tenant's streams (Kafka topics and offsets)".to_owned(),
+        Some("kv_namespace") => "a key-value namespace".to_owned(),
+        Some(m) => format!("a {m}, not a table"),
+        None => "not a SQL table of the tenant's catalog".to_owned(),
+    };
+    Some(SprigError::new(
+        SprigCode::SplitNotAllowed,
+        format!(
+            "object {object} is {what}: only SQL tables split into shard units; documents, \
+             graphs and streams stay in the tenant's unit until N2 M15 shards them"
+        ),
+    ))
+}
 
 /// Jobs being carried out here.
 static RUNNING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -333,12 +378,24 @@ fn leads_tenant(e: &Engine, tenant: u64) -> Result<()> {
     Ok(())
 }
 
+/// The tenant a request body names, if it parses (the HTTP route reads the
+/// tenant's catalog for a split before [`handle`] runs).
+#[must_use]
+pub fn tenant_of(body: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<Value>(body)
+        .ok()?
+        .get("tenant")
+        .and_then(Value::as_u64)
+}
+
 /// Handles `POST /admin/v1/engine/shards:<action>` (`split`, `merge`,
-/// `list`, `abort`).
+/// `list`, `abort`). `models` is the tenant's catalog's view of its
+/// objects, which a split needs (`None`: not readable now).
 ///
 /// # Errors
-/// A bad request, the node doesn't lead the units, or the engine refused.
-pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
+/// A bad request, the node doesn't lead the units, the object isn't a SQL
+/// table (39471), or the engine refused.
+pub fn handle(path: &str, body: &[u8], models: Option<&Models>) -> Result<Value> {
     let action = path.strip_prefix(SHARDS_PATH).unwrap_or("");
     let body: Value = if body.is_empty() {
         json!({})
@@ -352,7 +409,16 @@ pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
         .ok_or_else(|| bad("'tenant' (a tenant id) is required"))?;
     match action {
         "list" => Ok(list(&e, tenant)),
-        "split" => split(&e, tenant, &body),
+        "split" => split(
+            &e,
+            tenant,
+            &body,
+            models.ok_or_else(|| {
+                crate::tenant::settings_unavailable(
+                    &"the tenant's catalog can't be read to check the object",
+                )
+            })?,
+        ),
         "merge" => merge(&e, tenant, &body),
         "abort" => {
             let shard = body.get("shard").and_then(Value::as_u64).unwrap_or(0);
@@ -408,7 +474,7 @@ fn list(e: &Engine, tenant: u64) -> Value {
     json!({"tenant": tenant, "jobs": jobs, "objects": maps})
 }
 
-fn split(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
+fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value> {
     leads_tenant(e, tenant)?;
     let ways = body.get("ways").and_then(Value::as_u64).unwrap_or(2);
     if !(2..=MAX_WAYS).contains(&ways) {
@@ -443,10 +509,13 @@ fn split(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
         let object = match body.get("object") {
             Some(Value::String(s)) if s == "largest" => shard0_objects(e, tenant)
                 .into_iter()
-                .filter(|(o, _)| e.object_map(tenant, *o).is_none())
+                .filter(|(o, _)| {
+                    e.object_map(tenant, *o).is_none()
+                        && not_a_table(*o, models.get(o).copied()).is_none()
+                })
                 .max_by_key(|(_, size)| *size)
                 .map(|(o, _)| o)
-                .ok_or_else(|| bad("the tenant has no table to split"))?,
+                .ok_or_else(|| bad("the tenant has no SQL table to split"))?,
             Some(v) => v
                 .as_u64()
                 .and_then(|o| u32::try_from(o).ok())
@@ -458,6 +527,9 @@ fn split(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
                 SprigCode::SplitNotAllowed,
                 "only tables split into shards",
             ));
+        }
+        if let Some(refused) = not_a_table(object, models.get(&object).copied()) {
+            return Err(refused);
         }
         if e.object_map(tenant, object).is_some() {
             return Err(SprigError::new(
@@ -555,6 +627,32 @@ fn start_job(e: &Engine, spec: &SplitSpec) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE1691: only SQL tables split; the refusal names the model and M15.
+    #[test]
+    fn only_tables_split() {
+        assert!(not_a_table(7, Some("table")).is_none());
+        for (object, model, says) in [
+            (7, Some("collection"), "MongoDB collection"),
+            (7, Some("graph"), "graph model"),
+            (7, Some("kv_namespace"), "key-value namespace"),
+            (7, Some("view"), "a view, not a table"),
+            (7, None, "not a SQL table"),
+            // By id, whatever the catalog says (the ids live runs saw).
+            (0x4D00_0000, None, "MongoDB collection"),
+            (0x4D00_0001, Some("table"), "MongoDB collection"),
+            (0x4752_0001, None, "graph model"),
+            (0x4B00_0000, None, "streams"),
+        ] {
+            let e = not_a_table(object, model).expect("refused");
+            assert_eq!(e.code(), Some(SprigCode::SplitNotAllowed), "{model:?}");
+            let m = e.to_string();
+            assert!(
+                m.contains(says) && m.contains("M15") && m.contains(&format!("object {object}")),
+                "{m}"
+            );
+        }
+    }
 
     #[test]
     fn equal_points_cover_the_range() {

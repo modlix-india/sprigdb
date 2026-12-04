@@ -519,6 +519,18 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
         SegLog { inner }.ingest_unit(unit.0, index, input)
     }
 
+    fn retenant(&self, bytes: &[u8], from: u64, to: u64) -> Result<Option<Vec<u8>>> {
+        retenant_unit_streams(bytes, from, to).map(Some)
+    }
+
+    fn holds_records(&self, bytes: &[u8]) -> bool {
+        unit_streams_head(bytes).is_ok_and(|(h, _)| {
+            h.parts
+                .iter()
+                .any(|p| p.next_offset > p.log_start || p.segments.iter().any(|s| s.len > 0))
+        })
+    }
+
     fn forget(&self, unit: sprig_engine::UnitId) {
         if let Some(inner) = self.0.upgrade() {
             let n = SegLog { inner }.forget_unit(unit.0);
@@ -531,6 +543,76 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
             }
         }
     }
+}
+
+/// A unit's snapshot holds only its own tenant's partitions: one naming
+/// another tenant would overwrite that tenant's files (a restore into
+/// another tenant that didn't move its parts, SE1675). The node unit (where
+/// appends rode before tenant units) is not checked.
+fn own_tenant_only(unit: u64, head: &UnitStreams) -> Result<()> {
+    if unit == sprig_engine::NODE_UNIT.0 {
+        return Ok(());
+    }
+    match head
+        .parts
+        .iter()
+        .find(|pm| !holds_tenant(unit, pm.key.tenant))
+    {
+        None => Ok(()),
+        Some(pm) => Err(SprigError::internal(format!(
+            "stream log: a snapshot of unit {unit} holds stream {} partition {} of tenant {}; \
+             refused (it would write another tenant's partitions)",
+            pm.key.stream, pm.key.partition, pm.key.tenant
+        ))),
+    }
+}
+
+/// A unit's stream part (what [`Inner::export_unit`] wrote): its head and
+/// where the segment bytes start.
+fn unit_streams_head(bytes: &[u8]) -> Result<(UnitStreams, usize)> {
+    let bad = || SprigError::internal("stream log: snapshot is corrupt");
+    let n = bytes
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(bad)? as usize;
+    let body = bytes.get(4..4 + n).ok_or_else(bad)?;
+    let head: UnitStreams = serde_json::from_slice(body)
+        .map_err(|e| SprigError::internal(format!("stream log: snapshot is corrupt: {e}")))?;
+    Ok((head, 4 + n))
+}
+
+/// A unit's stream part moved from tenant `from` to tenant `to`, for a
+/// restore into another tenant (SE1675): every partition's key and the
+/// dropped streams name the new tenant; the segment bytes (Kafka batches)
+/// name none and are kept as they are.
+///
+/// # Errors
+/// The bytes are malformed, or a partition belongs to a tenant other than
+/// `from`.
+fn retenant_unit_streams(bytes: &[u8], from: u64, to: u64) -> Result<Vec<u8>> {
+    let (mut head, at) = unit_streams_head(bytes)?;
+    for pm in &mut head.parts {
+        if pm.key.tenant != from {
+            return Err(SprigError::internal(format!(
+                "stream log: a backup of tenant {from} holds a partition of tenant {}",
+                pm.key.tenant
+            )));
+        }
+        pm.key.tenant = to;
+    }
+    for d in &mut head.dropped {
+        if d.0 == from {
+            d.0 = to;
+        }
+    }
+    let body = serde_json::to_vec(&head)
+        .map_err(|e| SprigError::internal(format!("stream log: snapshot: {e}")))?;
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&bytes[at..]);
+    Ok(out)
 }
 
 impl Inner {
@@ -642,6 +724,7 @@ impl SegLog {
         r(input, &mut body)?;
         let head: UnitStreams = serde_json::from_slice(&body)
             .map_err(|e| SprigError::internal(format!("stream log: snapshot is corrupt: {e}")))?;
+        own_tenant_only(unit, &head)?;
         let applied = head.applied.max(index);
         {
             // A snapshot older than what this log already holds of the unit

@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-445 metrics in 54 groups.
+444 metrics in 53 groups.
 
 ## `sprig_advisor_*`
 
@@ -135,6 +135,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_backup_archive_floors_let_go_total` | counter | `role` | sprig-gateway | Archive floors a gateway's node moved to the applied index past their bound, leaving the unit's archive with a gap until a new backup. `role` is `leader` (this node leads the unit and its archive couldn't upload for more than 1 GiB of log or an hour: the `BackupArchiveGap` alert; a new backup is taken as soon as the location answers) or `follower` (no archive head moved the floor: no shared backup location, or the leader's archive stalled). Unit: count. |
 | `sprig_backup_archive_stalled_units` | gauge | - | sprig-gateway | Units the node leads whose backup archive failed its last pass (the backup location unreachable, failing or refusing the key): each keeps its Raft log from its archive floor until the archive uploads, up to the bound above; `sprigctl unit list` marks them `backup (archive stalled N s)`. The `BackupArchiveStalled` alert fires after 15 minutes. Unit: count. |
 | `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway | When the newest successful backup of each cluster finished, as the backup tool recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
+| `sprig_backup_units_not_covered` | gauge | - | sprig-gateway | Tenants this node leads whose last backup was refused because they have data outside their own unit, which backups don't cover yet: a table split into shard units, or stream records in the tenant's partition groups (39560, `ER_SPRIG_BACKUP_UNITS_NOT_COVERED`). Their backups and restores stay refused until N2 M17; the `BackupUnitsNotCovered` alert fires while it is above 0. Refreshed every 30 seconds. |
 
 ## `sprig_balancer_*`
 
@@ -171,13 +172,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_catalog_loads_total` | counter | `kind`, `outcome`, `source` | sprig-catalog | Tenant catalog loads into the cache; `kind` is `full` or `incremental`, `source` the node read from, `outcome` the result. Unit: count. |
 | `sprig_catalog_reconcile_findings_total` | counter | `finding` | sprig-controller | Problems the catalog reconciler found, such as stuck states or orphan schemas; `finding` names the kind. Unit: count. |
 | `sprig_catalog_version_lag_seconds` | gauge | - | sprig-catalog | How long the most-behind cached tenant catalog has known of a newer version than it holds. Unit: seconds. |
-
-## `sprig_cluster_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_cluster_probe_duration_seconds` | histogram | `probe` | sprig-cluster | Duration of cluster probes; `probe` is the probe (`binlog_dump` for the binlog check), others are labelled by `dc` and `cluster`. Unit: seconds. |
-| `sprig_cluster_probe_failures_total` | counter | `probe` | sprig-cluster | Failed cluster probes; `dc`, `cluster` and `node` identify the node, `probe` the check that failed. Unit: count. |
 
 ## `sprig_controller_*`
 
