@@ -161,10 +161,16 @@ fn tokens(text: &str) -> Option<Vec<Tok<'_>>> {
 pub(crate) fn split(text: &str) -> Option<(&str, Clause)> {
     // Cheap refusals first: nearly every statement stops here.
     let head = text.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-    if !head
-        .get(..6)
-        .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
-    {
+    let word = |w: &str| {
+        head.get(..w.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(w))
+    };
+    let starts =
+        |w: &str| word(w) && head[w.len()..].starts_with(|c: char| c.is_whitespace() || c == '(');
+    // An `EXPLAIN` of a locking `SELECT` (Django's `explain()` of a
+    // `select_for_update()`) describes the query without its clause
+    // (SE1485).
+    if !(word("SELECT") || starts("EXPLAIN") || starts("DESCRIBE") || starts("DESC")) {
         return None;
     }
     let tail = &text.as_bytes()[text.len().saturating_sub(64)..];

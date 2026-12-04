@@ -2504,3 +2504,425 @@ async fn redis_policy_attaches_after_upgrade() {
         after.len()
     );
 }
+
+/// The Redis database the key filter's live checks use (SE1430).
+const RF_DB: u32 = 9;
+const RF_PW: &str = "Rf-suite-pw-1";
+
+/// Conditions the transcript's generated policy sets use.
+const RF_ATOMS: &[&str] = &[
+    "k LIKE 'rf_alice:%'",
+    "k LIKE 'rf_bob:s%'",
+    "k IN ('pub:x', 'rf_bob:h')",
+    "SUBSTRING_INDEX(k, ':', 1) = 'rf_alice'",
+    "k BETWEEN 'rf_alice:a' AND 'rf_alice:t'",
+    "type = 'string'",
+    "type <> 'list'",
+    "expires_at IS NOT NULL",
+    "JSON_VALUE(v, '$.owner') = 'rf_alice'",
+    "v LIKE 'v%'",
+    "LENGTH(k) < 11",
+];
+/// The commands they apply to.
+const RF_FOR: &[&str] = &[
+    "",
+    "FOR SELECT ",
+    "FOR INSERT ",
+    "FOR UPDATE ",
+    "FOR DELETE ",
+];
+/// Policy sets for the key filter's transcript: each a list of `CREATE
+/// POLICY` bodies (after `CREATE POLICY rf_<i> ON redis.db9`). Fixed ones
+/// for each class and shape, then generated ones.
+fn rf_policy_sets() -> Vec<Vec<String>> {
+    let own = "USING (k LIKE CONCAT(SUBSTRING_INDEX(CURRENT_USER(), '@', 1), ':%'))";
+    let mut sets: Vec<Vec<String>> = vec![
+        vec![own.into()],
+        vec![own.into(), "FOR SELECT USING (LEFT(k, 4) = 'pub:')".into()],
+        vec![
+            own.into(),
+            "AS RESTRICTIVE USING (k NOT LIKE '%:secret')".into(),
+        ],
+        vec![
+            "FOR SELECT USING (k LIKE 'rf_%')".into(),
+            "FOR INSERT WITH CHECK (k LIKE 'rf_alice:%')".into(),
+            "FOR UPDATE USING (k LIKE 'rf_alice:%')".into(),
+            "FOR DELETE USING (k LIKE 'rf_alice:s%')".into(),
+        ],
+        vec!["USING (type = 'string')".into()],
+        vec![
+            own.into(),
+            "FOR SELECT USING (type IN ('hash', 'set'))".into(),
+        ],
+        vec!["USING (expires_at IS NULL AND k LIKE 'rf_alice:%')".into()],
+        vec!["USING (JSON_VALUE(v, '$.owner') = SUBSTRING_INDEX(CURRENT_USER(), '@', 1))".into()],
+        vec![format!(
+            "{own} WITH CHECK (k LIKE '%:n1' OR k LIKE '%:cnt%' OR k LIKE '%:t1')"
+        )],
+        vec!["USING (k IN (SELECT a.k FROM rf_acl.acl AS a WHERE a.u = CURRENT_USER()))".into()],
+        vec!["AS RESTRICTIVE USING (TRUE)".into()],
+        vec!["USING (k > 10)".into()],
+        vec!["USING (CAST(k AS CHAR) LIKE 'RF_ALICE%')".into()],
+        vec!["USING (k LIKE 'rf_alice:%') WITH CHECK (type IS NULL)".into()],
+    ];
+    // Generated: conditions over k, type and v, per command, permissive
+    // and restrictive.
+    let mut x: u64 = 0x1430_5eed;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        usize::try_from(x % u64::try_from(n).unwrap()).unwrap()
+    };
+    for _ in 0..12 {
+        let mut set = Vec::new();
+        for _ in 0..=next(3) {
+            let a = RF_ATOMS[next(RF_ATOMS.len())];
+            let cond = if next(2) == 0 {
+                a.to_owned()
+            } else {
+                format!("({a}) OR ({})", RF_ATOMS[next(RF_ATOMS.len())])
+            };
+            let restrictive = if next(4) == 0 { "AS RESTRICTIVE " } else { "" };
+            let f = RF_FOR[next(RF_FOR.len())];
+            let body = if f == "FOR INSERT " {
+                format!("{restrictive}{f}WITH CHECK ({cond})")
+            } else {
+                format!("{restrictive}{f}USING ({cond})")
+            };
+            set.push(body);
+        }
+        sets.push(set);
+    }
+    sets
+}
+
+/// The owner's keys of the transcript, written again before each set.
+const RF_SEED: &[&[&str]] = &[
+    &["SET", "rf_alice:s1", "{\"owner\":\"rf_alice\"}"],
+    &["SET", "rf_alice:s2", "v"],
+    &["SET", "rf_alice:e", "v", "EX", "100000"],
+    &["SET", "rf_alice:secret", "s"],
+    &["HSET", "rf_alice:h", "f1", "a"],
+    &["SADD", "rf_alice:set", "m1"],
+    &["ZADD", "rf_alice:z", "1", "m1"],
+    &["RPUSH", "rf_alice:l", "x"],
+    &["SET", "rf_bob:s1", "{\"owner\":\"rf_alice\"}"],
+    &["SET", "rf_bob:s2", "v2"],
+    &["HSET", "rf_bob:h", "f1", "a", "f2", "b"],
+    &["RPUSH", "rf_bob:l", "x", "y"],
+    &["SADD", "rf_bob:set", "m1", "m2"],
+    &["SET", "pub:x", "p"],
+    &["SET", "20", "n"],
+    &["SET", "5", "n"],
+];
+
+/// The script alice runs under each policy set: (commands sent as one
+/// pipeline when more than one).
+fn rf_script() -> Vec<Vec<Vec<&'static str>>> {
+    let one = |c: &[&'static str]| vec![c.to_vec()];
+    let mut s: Vec<Vec<Vec<&'static str>>> = Vec::new();
+    for k in [
+        "rf_alice:s1",
+        "rf_alice:s2",
+        "rf_bob:s1",
+        "rf_bob:s2",
+        "pub:x",
+        "rf_alice:secret",
+        "rf_none",
+        "20",
+        "5",
+    ] {
+        s.push(one(&["GET", k]));
+    }
+    for c in [
+        &["MGET", "rf_alice:s1", "rf_bob:s1", "pub:x", "rf_none", "20"][..],
+        &["EXISTS", "rf_alice:s1", "rf_bob:h", "rf_bob:l", "5"],
+        &["TYPE", "rf_bob:h"],
+        &["TYPE", "rf_alice:h"],
+        &["HGETALL", "rf_bob:h"],
+        &["HGETALL", "rf_alice:h"],
+        &["SMEMBERS", "rf_bob:set"],
+        &["LRANGE", "rf_bob:l", "0", "-1"],
+        &["ZRANGE", "rf_alice:z", "0", "-1"],
+        &["STRLEN", "rf_bob:s2"],
+        &["KEYS", "*"],
+        &["SCAN", "0", "COUNT", "1000"],
+        &["DBSIZE"],
+        &["SET", "rf_alice:n1", "x"],
+        &["SET", "rf_bob:n1", "x"],
+        &["SET", "rf_alice:s2", "y"],
+        &["SET", "rf_bob:s2", "y"],
+        &["HSET", "rf_bob:h", "f9", "z"],
+        &["HSET", "rf_alice:h", "f9", "z"],
+        &["INCR", "rf_alice:cnt"],
+        &["INCR", "rf_bob:cnt"],
+        &["APPEND", "pub:x", "z"],
+        &["DEL", "rf_bob:s2", "rf_alice:s2"],
+        &["UNLINK", "rf_bob:l"],
+        &["GETDEL", "rf_alice:secret"],
+        &["RENAME", "rf_alice:s1", "rf_alice:s1b"],
+        &["COPY", "rf_bob:s1", "rf_alice:copy"],
+        &["SUNIONSTORE", "rf_alice:u", "rf_bob:set", "rf_alice:set"],
+        &["MSET", "rf_alice:m", "1", "rf_bob:m", "2"],
+        &["EXPIRE", "rf_bob:s1", "100000"],
+        &["SET", "", "empty"],
+    ] {
+        s.push(one(c));
+    }
+    s.push(vec![
+        vec!["SET", "rf_alice:p1", "x"],
+        vec!["GET", "rf_alice:p1"],
+        vec!["GET", "rf_bob:s1"],
+        vec!["SET", "rf_bob:p", "1"],
+        vec!["DEL", "rf_alice:p1"],
+        vec!["INCR", "rf_alice:pc"],
+        vec!["KEYS", "rf_alice:p*"],
+    ]);
+    s.push(vec![
+        vec!["MULTI"],
+        vec!["SET", "rf_alice:t1", "v"],
+        vec!["GET", "rf_alice:t1"],
+        vec!["GET", "rf_bob:s1"],
+        vec!["SET", "rf_bob:t", "1"],
+        vec!["INCR", "rf_alice:cnt2"],
+        vec!["EXISTS", "rf_bob:h", "rf_alice:t1"],
+        vec!["DEL", "rf_alice:t1", "rf_alice:cnt2"],
+        vec!["EXEC"],
+    ]);
+    s
+}
+
+/// A reply with what changes from run to run (a TTL's seconds, a SCAN
+/// reply's order) made stable.
+fn rf_stable(cmd: &[&str], reply: &str) -> String {
+    match cmd.first().copied() {
+        Some("KEYS") => format!("{:?}", items(reply)),
+        Some("SCAN") => format!("{:?}", scan_keys(reply)),
+        Some("TTL") if reply.starts_with(':') && reply != ":-1" && reply != ":-2" => ":T".into(),
+        _ => reply.to_owned(),
+    }
+}
+
+/// The key filter's live differential (SE1430): every policy set of
+/// [`rf_policy_sets`], alice's script and the owner's dump after it,
+/// written to `SPRIG_RLS_TRANSCRIPT`. Run once with `rls.key_filter` on
+/// and once off (tools: the gate script), then compared: the two must be
+/// equal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_REDIS, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_RLS_TRANSCRIPT; tools/live/README.md"]
+async fn redis_rls_transcript() {
+    let mut c = sql_conn().await;
+    for st in [
+        "CREATE DATABASE IF NOT EXISTS redis",
+        "CREATE DATABASE IF NOT EXISTS rf_acl",
+        "DROP TABLE IF EXISTS rf_acl.acl",
+        "CREATE TABLE rf_acl.acl (u VARCHAR(64), k VARBINARY(64), PRIMARY KEY (u, k))",
+        "INSERT INTO rf_acl.acl VALUES ('rf_alice@%', 'rf_bob:s1'), ('rf_alice@%', 'rf_alice:s2'), ('rf_alice@%', 'rf_alice:n1')",
+        "DROP USER IF EXISTS 'rf_alice'@'%'",
+    ] {
+        c.query_drop(st)
+            .await
+            .unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    c.query_drop(format!(
+        "CREATE USER 'rf_alice'@'%' IDENTIFIED BY '{RF_PW}'"
+    ))
+    .await
+    .unwrap();
+    for st in [
+        "GRANT SELECT, INSERT, UPDATE, DELETE, DROP, EXECUTE ON redis.* TO 'rf_alice'@'%'",
+        "GRANT SELECT ON rf_acl.* TO 'rf_alice'@'%'",
+    ] {
+        c.query_drop(st).await.unwrap();
+    }
+    let sets = rf_policy_sets();
+    let mut out = Vec::new();
+    let mut owner = Resp::open(&redis_addr(1), &user(), &password(), RF_DB).await;
+    let alice = login_of("rf_alice");
+    let mut policies = 0;
+    for (i, set) in sets.iter().enumerate() {
+        // A fresh start: no policy, the owner's keys.
+        for p in 0..policies {
+            let _ = c
+                .query_drop(format!("DROP POLICY IF EXISTS rf_{p} ON redis.db{RF_DB}"))
+                .await;
+        }
+        assert_eq!(owner.cmd(&["FLUSHDB"]).await, "+OK");
+        for cmd in RF_SEED {
+            let r = owner.cmd(cmd).await;
+            assert!(!r.starts_with('-'), "{cmd:?}: {r}");
+        }
+        for (p, body) in set.iter().enumerate() {
+            let st = format!("CREATE POLICY rf_{p} ON redis.db{RF_DB} {body}");
+            c.query_drop(&st)
+                .await
+                .unwrap_or_else(|e| panic!("{st}: {e}"));
+            out.push(format!("== set {i}: {st}"));
+        }
+        policies = policies.max(set.len());
+        c.query_drop(format!(
+            "ALTER TABLE redis.db{RF_DB} ENABLE ROW LEVEL SECURITY"
+        ))
+        .await
+        .unwrap();
+        // A new login: the policies as they are now.
+        let mut a = Resp::open(&redis_addr(1), &alice, RF_PW, RF_DB).await;
+        for step in rf_script() {
+            let cmds: Vec<&[&str]> = step.iter().map(Vec::as_slice).collect();
+            let replies = a.pipe(&cmds).await;
+            for (cmd, r) in cmds.iter().zip(replies) {
+                out.push(format!("{} -> {}", cmd.join(" "), rf_stable(cmd, &r)));
+            }
+        }
+        // WATCH of a key the owner changes.
+        out.push(format!("WATCH -> {}", a.cmd(&["WATCH", "rf_bob:s1"]).await));
+        assert_eq!(owner.cmd(&["SET", "rf_bob:s1", "w"]).await, "+OK");
+        let r = a
+            .pipe(&[&["MULTI"], &["SET", "rf_alice:w", "1"], &["EXEC"]])
+            .await;
+        out.push(format!("WATCH EXEC -> {}", r[2]));
+        for line in redis_dump_lines(&mut owner).await {
+            out.push(format!("dump {line}"));
+        }
+    }
+    for p in 0..policies {
+        let _ = c
+            .query_drop(format!("DROP POLICY IF EXISTS rf_{p} ON redis.db{RF_DB}"))
+            .await;
+    }
+    c.query_drop(format!(
+        "ALTER TABLE redis.db{RF_DB} DISABLE ROW LEVEL SECURITY"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(owner.cmd(&["FLUSHDB"]).await, "+OK");
+    let _ = c.query_drop("DROP USER IF EXISTS 'rf_alice'@'%'").await;
+    let _ = c.query_drop("DROP DATABASE IF EXISTS rf_acl").await;
+    std::fs::write(var("SPRIG_RLS_TRANSCRIPT"), out.join("\n") + "\n").unwrap();
+    println!("{} policy sets, {} lines", sets.len(), out.len());
+}
+
+/// A policy change binds a login's next command (SE1430): each change
+/// made on gateway 1, then alice's open connections on every gateway
+/// asked again at once and until the change shows (10 s at most). The
+/// first answer on gateway 1 and the settled answers go to
+/// `SPRIG_RLS_CHANGES`, to compare with the key filter on and off; how
+/// long each gateway took is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_REDIS, SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD, SPRIG_RLS_CHANGES; tools/live/README.md"]
+async fn redis_rls_policy_changes() {
+    let mut c = sql_conn().await;
+    c.query_drop("CREATE DATABASE IF NOT EXISTS redis")
+        .await
+        .unwrap();
+    for p in ["rc_own", "rc_r"] {
+        let _ = c
+            .query_drop(format!("DROP POLICY IF EXISTS {p} ON redis.db{RF_DB}"))
+            .await;
+    }
+    let _ = c.query_drop("DROP USER IF EXISTS 'rf_carol'@'%'").await;
+    c.query_drop(format!(
+        "CREATE USER 'rf_carol'@'%' IDENTIFIED BY '{RF_PW}'"
+    ))
+    .await
+    .unwrap();
+    c.query_drop("ALTER USER 'rf_carol'@'%' ATTRIBUTE '{\"team\": \"rc_a\"}'")
+        .await
+        .unwrap();
+    c.query_drop("GRANT SELECT, INSERT, UPDATE, DELETE ON redis.* TO 'rf_carol'@'%'")
+        .await
+        .unwrap();
+    let mut owner = Resp::open(&redis_addr(1), &user(), &password(), RF_DB).await;
+    assert_eq!(owner.cmd(&["FLUSHDB"]).await, "+OK");
+    for k in ["rc_a:1", "rc_b:1"] {
+        assert_eq!(owner.cmd(&["SET", k, "v"]).await, "+OK");
+    }
+    let n = gateways().await;
+    let carol = login_of("rf_carol");
+    let mut conns = Vec::new();
+    for gw in 1..=n {
+        conns.push(Resp::open(&redis_addr(gw), &carol, RF_PW, RF_DB).await);
+    }
+    // Before any policy: carol reads both (and the filter is built).
+    for a in &mut conns {
+        assert_eq!(a.cmd(&["GET", "rc_b:1"]).await, "$v");
+    }
+    let t = format!("redis.db{RF_DB}");
+    // (change, probe command, the answer once it shows)
+    let steps: Vec<(String, [&str; 2], &str)> = vec![
+        (
+            format!("CREATE POLICY rc_own ON {t} USING (k LIKE 'rc_a:%')"),
+            ["GET", "rc_b:1"],
+            "$v",
+        ),
+        (
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+            ["GET", "rc_b:1"],
+            "$nil",
+        ),
+        (
+            format!("ALTER POLICY rc_own ON {t} USING (k LIKE 'rc_b:%')"),
+            ["GET", "rc_b:1"],
+            "$v",
+        ),
+        (
+            format!("CREATE POLICY rc_r ON {t} AS RESTRICTIVE USING (k <> 'rc_b:1')"),
+            ["GET", "rc_b:1"],
+            "$nil",
+        ),
+        (format!("DROP POLICY rc_r ON {t}"), ["GET", "rc_b:1"], "$v"),
+        (
+            format!(
+                "ALTER POLICY rc_own ON {t} USING (k LIKE CONCAT(SPRIG_USER_ATTR('team'), ':%'))"
+            ),
+            ["GET", "rc_b:1"],
+            "$nil",
+        ),
+        (
+            "ALTER USER 'rf_carol'@'%' ATTRIBUTE '{\"team\": \"rc_b\"}'".to_owned(),
+            ["GET", "rc_b:1"],
+            "$v",
+        ),
+        (
+            format!("ALTER POLICY rc_own ON {t} USING (k LIKE 'rc_a:%')"),
+            ["GET", "rc_b:1"],
+            "$nil",
+        ),
+        (
+            format!("ALTER TABLE {t} DISABLE ROW LEVEL SECURITY"),
+            ["GET", "rc_b:1"],
+            "$v",
+        ),
+    ];
+    let mut out = Vec::new();
+    for (st, probe, want) in &steps {
+        c.query_drop(st.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("{st}: {e}"));
+        let changed = Instant::now();
+        for (i, a) in conns.iter_mut().enumerate() {
+            let first = a.cmd(probe).await;
+            let mut got = first.clone();
+            while got != *want && changed.elapsed() < Duration::from_secs(10) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                got = a.cmd(probe).await;
+            }
+            println!(
+                "gw{} {st}: first {first}, settled {got} after {} ms",
+                i + 1,
+                changed.elapsed().as_millis()
+            );
+            assert_eq!(&got, want, "gw{} {st}", i + 1);
+            if i == 0 {
+                out.push(format!("{st}: first {first}"));
+            }
+        }
+    }
+    let _ = c
+        .query_drop(format!("DROP POLICY IF EXISTS rc_own ON {t}"))
+        .await;
+    assert_eq!(owner.cmd(&["FLUSHDB"]).await, "+OK");
+    let _ = c.query_drop("DROP USER IF EXISTS 'rf_carol'@'%'").await;
+    std::fs::write(var("SPRIG_RLS_CHANGES"), out.join("\n") + "\n").unwrap();
+}

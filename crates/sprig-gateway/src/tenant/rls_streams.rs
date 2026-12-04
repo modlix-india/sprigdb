@@ -5,8 +5,8 @@
 //! records through [`record_filter`]: its `SELECT` policies, rendered with
 //! its own session values exactly as the rewrite renders them for the
 //! table, are evaluated by MariaDB over each record's `before` and `after`
-//! images (`JSON_TABLE` with the table's column types and collations,
-//! [`filter_columns`]):
+//! images (`JSON_TABLE` with the table's column types and collations, from
+//! the engine catalog's columns):
 //!
 //! ```text
 //! c: after visible        d: before visible       ddl, t: always
@@ -22,8 +22,7 @@
 //! every image of the table.
 
 use sprig_catalog::TenantCatalog;
-use sprig_catalog::pool_wait::Bounded as _;
-use sprig_common::{Result, SprigCode, SprigError};
+use sprig_common::{Result, SprigError};
 
 /// A column of a protected table as a change record's image types it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,91 +134,6 @@ fn members(column_type: &str) -> Vec<String> {
         .filter_map(|t| sprig_sql::lex::string_value(t.bytes(src), false))
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .collect()
-}
-
-/// An `information_schema.COLUMNS` row as [`filter_columns`] reads it.
-type ColumnRow = (String, String, String, Option<String>, Option<String>);
-
-/// Columns by (tenant, table, schema version).
-type ColumnCache =
-    std::sync::Mutex<std::collections::HashMap<(u64, u64, u64), std::sync::Arc<Vec<FilterColumn>>>>;
-
-fn column_cache() -> &'static ColumnCache {
-    static C: std::sync::OnceLock<ColumnCache> = std::sync::OnceLock::new();
-    C.get_or_init(Default::default)
-}
-
-/// Table `table`'s columns in shard schema `schema` of `cluster` as
-/// [`FilterColumn`]s, cached by the table's schema version. Internal
-/// columns (`_sprig…`, `__sprig…`) are left out: records never carry them.
-///
-/// # Errors
-/// The cluster's.
-pub async fn filter_columns(
-    svc: &super::TenantServices,
-    tenant: u64,
-    object: &sprig_catalog::store::ObjectRow,
-    cluster: &sprig_common::ids::ClusterId,
-    schema: &str,
-) -> Result<std::sync::Arc<Vec<FilterColumn>>> {
-    use mysql_async::prelude::Queryable;
-    let key = (tenant, object.object_id.0, object.schema_version);
-    if let Some(c) = column_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        return Ok(std::sync::Arc::clone(c));
-    }
-    let pool = svc.locator.ctl_pool(cluster).await?;
-    let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            format!("sprig_ctl on {cluster}: {e}"),
-        )
-    })?;
-    let rows: Vec<ColumnRow> = conn
-        .exec(
-            "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, COLLATION_NAME \
-             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-             ORDER BY ORDINAL_POSITION",
-            (schema, object.name.as_str()),
-        )
-        .await
-        .map_err(|e| SprigError::new(SprigCode::BackendUnavailable, format!("{cluster}: {e}")))?;
-    drop(conn);
-    if rows.is_empty() {
-        return Err(SprigError::internal(format!(
-            "table {} has no columns in {schema}",
-            object.name
-        )));
-    }
-    let cols: Vec<FilterColumn> = rows
-        .into_iter()
-        .filter(|(n, ..)| !n.starts_with("_sprig") && !n.starts_with("__sprig"))
-        .map(|(name, dt, ct, cs, co)| {
-            let (ty, opaque) = json_table_type(&dt, &ct, cs.as_deref(), co.as_deref());
-            // A name a JSON path can't spell plainly is never read.
-            let odd = name.contains(['"', '\\', '\'']);
-            let binary = matches!(
-                dt.to_ascii_lowercase().as_str(),
-                "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
-            );
-            FilterColumn {
-                name,
-                ty,
-                opaque: opaque || odd,
-                plain: (binary && !odd).then(|| ct.to_ascii_lowercase()),
-                carried: carried_of(&dt, &ct, cs.as_deref(), co.as_deref()),
-            }
-        })
-        .collect();
-    let cols = std::sync::Arc::new(cols);
-    column_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, std::sync::Arc::clone(&cols));
-    Ok(cols)
 }
 
 /// The `JSON_TABLE` column list of `columns`.

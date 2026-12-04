@@ -630,7 +630,6 @@ Usage: sprigctl [OPTIONS] <COMMAND>
 
 Commands:
   dc               Data centers
-  cluster          MariaDB clusters
   tenant           Tenants
   settings         See and change settings at every scope [alias: config]
   recommendations  Recommendations held for approval, and their policies
@@ -649,7 +648,6 @@ Commands:
   ai               The AI assistants: providers, and the administration agent's incidents, health checks, write-ups and upgrade checks
   sink             Sinks: list, show, pause, resume, reset, dead letters, connections
   graph            Graphs
-  search           Search indexes and their copies on workers
   login            Log in as a named operator; the session is kept per endpoint
   logout           End this endpoint's login session
   whoami           Who the Admin API takes you for

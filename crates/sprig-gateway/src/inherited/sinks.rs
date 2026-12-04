@@ -42,7 +42,6 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sprig_catalog::ddl::database_key;
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::version::VersionKind;
 use sprig_catalog::{CatalogLocator, Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, TenantId, UserId};
@@ -165,10 +164,6 @@ struct ConnConfig {
 fn expand(v: &str, name: &str, id: TenantId) -> String {
     v.replace("{tenant}", name)
         .replace("{tenant_id}", &id.0.to_string())
-}
-
-fn cat_err(e: mysql_async::Error) -> SprigError {
-    SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable").with_source(e)
 }
 
 /// The sealed form of member credentials in an override:
@@ -1480,12 +1475,6 @@ impl DeployHost {
             Some(&self.cat.settings),
         ) == 1
     }
-
-    async fn conn(&self) -> Result<(mysql_async::Conn, String)> {
-        let ep = self.svc.locator.writer(self.cat.tenant).await?;
-        let c = ep.pool.get_conn_bounded().await.map_err(cat_err)?;
-        Ok((c, ep.store.schema().to_owned()))
-    }
 }
 
 #[async_trait]
@@ -1586,10 +1575,10 @@ impl Host for DeployHost {
         let tenant = self.cat.tenant;
         if !self.migrated {
             let ep = self.svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run.
+            // A catalog of engine records only needs no MariaDB run; any
+            // other catalog was on MariaDB, which isn't served (SE1216).
             if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                let (mut conn, schema) = self.conn().await?;
-                sprig_sinks::store::migrate(&mut conn, &schema).await?;
+                return Err(crate::exec::no_backend());
             }
             self.migrated = true;
         }

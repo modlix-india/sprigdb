@@ -350,6 +350,10 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             let [a] = take(name, nodes)?;
             Ok(misc::is_uuid(a, env))
         }
+        "RANDOM_BYTES" => {
+            let [a] = take(name, nodes)?;
+            Ok(misc::random_bytes(a, env))
+        }
         "TO_BASE64" => {
             let [a] = take(name, nodes)?;
             Ok(misc::to_base64(a, env))
@@ -464,6 +468,7 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             Ok(json::quote(a, env))
         }
         "JSON_CONTAINS" => json::contains_fn(nodes, env),
+        "JSON_CONTAINS_PATH" => json::contains_path(nodes, env),
         "JSON_SET" => json::modify(json::Modify::Set, nodes, env),
         "JSON_INSERT" => json::modify(json::Modify::Insert, nodes, env),
         "JSON_REPLACE" => json::modify(json::Modify::Replace, nodes, env),

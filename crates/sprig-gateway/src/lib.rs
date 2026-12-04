@@ -20,8 +20,7 @@
 //!   compression and live listener hooks;
 //! - [`tenant`]: tenants: the catalog cache with the auth module, name
 //!   virtualization per statement, DDL through the catalog, settings in SQL
-//!   and `information_schema.SPRIG_SETTINGS`, the per-tenant backend
-//!   accounts of `[gateway] backends_file`;
+//!   and `information_schema.SPRIG_SETTINGS`;
 //! - [`pipeline`]: the `Request`, `Executor` and `ResultSink` boundary
 //!   between front ends and the execution layer, a
 //!   `NullExecutor` and a canned executor for tests.
@@ -63,7 +62,6 @@
 pub mod amqp;
 pub(crate) mod autoindex;
 pub(crate) mod autovector;
-pub mod backend;
 pub mod backup;
 // The Bolt listener on 7687.
 pub mod bolt;
@@ -102,7 +100,6 @@ pub mod pipeline;
 pub mod reader;
 // Extra read-only copies (learners) per unit descriptor.
 pub mod read_copies;
-pub mod reads;
 pub mod redis;
 pub mod registry;
 // Full-text search.
@@ -196,7 +193,7 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     let gateway_id = ctx.config.node.id();
     // Components stop on this token, at the end of the drain, whether
     // SIGTERM or the Admin API started it. It is not a child of
-    // `ctx.shutdown`: on SIGTERM the permit loop, the backends and the
+    // `ctx.shutdown`: on SIGTERM the permit loop and the
     // registration must keep running while the gateway drains, or writes
     // that still arrive during the drain get 39501 (a stopping gateway
     // would refuse writes for 5-6 s before it closed its listeners).
@@ -227,23 +224,7 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let certs = Arc::new(CertStore::new(clock.clone()));
     let watcher = certs.spawn_watcher(tls::POLL_INTERVAL, stop.clone());
-    // Backend pools and read routing: clusters from the DC
-    // tier's registry, settings from the live mirror.
     let stores = live.stores();
-    let backends = backend::Backends::new(
-        dc.clone(),
-        // The DC tier also holds each cluster's writer lease.
-        backend::RegistryClusters::with_leases(
-            sprig_cluster::registry::ClusterRegistry::new(
-                Arc::clone(&stores.global),
-                Arc::clone(&stores.dc),
-            )?,
-            Some(Arc::clone(&stores.dc)),
-            Duration::from_secs(2),
-        ),
-        backend::LiveBackendSettings::new(live.clone(), dc.clone()),
-    );
-    let _reaper = backends.start();
     let sessions = Arc::new(SessionTable::new(clock.clone()));
 
     // Registration: the slot first, so connection ids
@@ -364,14 +345,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
         here: dc.clone(),
         peers: Arc::new(peer::PeerHandoff::new(Arc::clone(&peers))),
     });
-    let (login, tenants, login_tasks) = logins(
-        &rctx,
-        &live,
-        Arc::clone(&backends),
-        Arc::clone(&sessions),
-        clock.clone(),
-        handoff,
-    )?;
+    let (login, tenants, login_tasks) =
+        logins(&rctx, &live, Arc::clone(&sessions), clock.clone(), handoff)?;
     if let Some(t) = &tenants {
         let _ = t.peers.set(Arc::clone(&peers));
         // Tenants' `backup.*` keys come from their catalogs (SE760).
@@ -635,25 +610,17 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
             u32::from(sessions.slot()),
         )
     });
-    // Full-text search: index copies in this
-    // gateway, fed by the change feed; SQL and MongoDB use it.
-    if let Some(t) = &tenants
-        && let Err(e) = search::SearchService::start(
-            search::SearchDeps {
-                tenants: Arc::clone(t),
-                dc_store: Arc::clone(&stores.dc),
-                login: Arc::clone(&login),
-                executor: Arc::clone(&shared_exec),
-                sessions: Arc::clone(&sessions),
-                live: live.clone(),
-                dc: dc.clone(),
-                gateway_id: gateway_id.clone(),
-                peer_tls: peer_tls.clone(),
-            },
-            stop.clone(),
-        )
-    {
-        tracing::warn!(error = %e, "full-text search unavailable");
+    // Full-text search on the engine's apply-time indexes; SQL, the
+    // Search API, MongoDB and Redis use it.
+    if let Some(t) = &tenants {
+        search::SearchService::start(search::SearchDeps {
+            tenants: Arc::clone(t),
+            login: Arc::clone(&login),
+            executor: Arc::clone(&shared_exec),
+            sessions: Arc::clone(&sessions),
+            live: live.clone(),
+            dc: dc.clone(),
+        });
     }
     // MongoDB: catalog logins through SCRAM; the
     // document engine runs in the user's executor session.
@@ -847,7 +814,6 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     let _ = follower.await;
     let _ = reporter.await;
     let _ = txn_reaper.await;
-    backends.shutdown();
     let _ = watcher.await;
     mysql.join().await;
     for t in login_tasks {
@@ -1021,7 +987,6 @@ type Logins = (
 fn logins(
     ctx: &RoleContext,
     live: &LiveSettings,
-    backends: Arc<backend::Backends>,
     sessions: Arc<SessionTable>,
     clock: Arc<dyn Clock>,
     handoff: Arc<sprig_auth::handoff::HandoffConfig>,
@@ -1044,7 +1009,7 @@ fn logins(
              login_mode) is no longer supported: tenants log in from their catalogs",
         )),
         LoginModeConfig::Catalog => {
-            let tenants = tenant::TenantServices::start(live, backends, sessions, clock.clone())?;
+            let tenants = tenant::TenantServices::start(live, sessions, clock.clone())?;
             // A replica's cached catalogs follow what replication applies.
             node_engine::follow_catalogs(tenants.cache.clone())?;
             // A replica counts the row changes it applies from the start (for
@@ -1052,16 +1017,12 @@ fn logins(
             if node_engine::replicated_from_env() {
                 crate::engine::engine()?;
             }
-            let resolver = if let Some(p) = &cfg.backends_file {
-                tenant::backends::TenantBackends::open(p, Arc::clone(&tenants.locator))?
-            } else {
-                tracing::warn!(
-                    "no [gateway] backends_file: catalog logins fail with 39998 until one names a backend account"
-                );
-                tenant::backends::TenantBackends::none(Arc::clone(&tenants.locator))
-            };
-            // Per-user backend accounts, when configured.
-            tenants.authz.configure(resolver.per_user());
+            // Every tenant's sessions carry the `engine-only` target; a
+            // backends file named MariaDB accounts (SE1215).
+            if let Some(p) = &cfg.backends_file {
+                tracing::warn!(path = %p.display(), "[gateway] backends_file is no longer read (no MariaDB accounts)");
+            }
+            let resolver = tenant::backends::EngineOnlyBackends;
             let catalogs = Arc::new(CatalogLogins::new(
                 Arc::new(MetaTenants::new(
                     Arc::clone(&tenants.global),

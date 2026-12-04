@@ -1,5 +1,5 @@
 //! Authorization in the gateway: privilege checks on every tenant
-//! statement, the account statements, and the per-user backend accounts.
+//! statement and the account statements.
 //!
 //! **Checks.** Each session compiles its privileges from the snapshot it
 //! reads ([`AuthzState`] in the catalog cache) and compiles again when the
@@ -17,18 +17,8 @@
 //! | `USE` | any privilege in the database | 1044 |
 //! | `SHOW DATABASES` | rows filtered to reachable databases | |
 //!
-//! What the gateway can't model (statements sqlparser-rs doesn't parse,
-//! column lists, view and routine bodies) MariaDB checks through the
-//! user's own backend account.
-//!
-//! **Backend accounts.** With per-user accounts configured (`[per_user]`
-//! in the backends file), [`AuthzServices::ensure`] brings the tenant's
-//! accounts on its cluster to what the snapshot says before a session uses
-//! them: after every auth or catalog change this gateway sees, compare the
-//! wanted grants' hash with the last applied one and reconcile when it
-//! moved. Accounts whose grants changed get their pooled connections
-//! retired (MariaDB keeps a connection's database privileges until its
-//! next `USE`).
+//! The per-user MariaDB accounts and their grant reconciliation are gone
+//! with MariaDB (SE1215).
 //!
 //! **Engines.** Every decision goes through the tenant's authorization
 //! engine (`auth.authorizer`, [`sprig_auth::authz::Authorizer`]): a
@@ -42,21 +32,16 @@
 //!
 //! **Renamed tables.** Before a `RENAME TABLE` or `ALTER TABLE ... RENAME`
 //! runs, the tables it moves go to the engine ([`objects_renamed`]): their
-//! grants stay with their old names, as MySQL's do. After it, MariaDB's
-//! grants on the session's cluster follow the new snapshot before the
-//! client gets its `OK` ([`after_rename`]).
+//! grants stay with their old names, as MySQL's do.
 //!
 //! **Migration.** A tenant whose catalog predates the `authz` module is
 //! migrated by the first session that reads it (every existing user keeps
 //! `ALL` and `SPRIG_TENANT_ADMIN`; see `sprig_auth::authz::store`).
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
-use sprig_auth::TenantAuth;
 use sprig_auth::authz::account_sql::{
     self, AccountCtx, Outcome, db_denied, routine_denied, table_denied,
 };
@@ -64,8 +49,6 @@ use sprig_auth::authz::authorizer::{
     self as engines, Dropped, Renamed, SettingsDenied, SettingsOp, Subject, row_filter_unsupported,
     row_policy_ddl_refused,
 };
-use sprig_auth::authz::backend::{self, BackendKey};
-use sprig_auth::authz::definers;
 use sprig_auth::authz::settings::{
     ACTIVATE_ALL_ROLES_ON_LOGIN, AUTHORIZER, GRANTS_ON_DROP, UNSAFE_PRIVILEGE_ACTION,
 };
@@ -75,10 +58,9 @@ use sprig_auth::authz::{
     Target,
 };
 use sprig_catalog::ddl::{database_key, object_key};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::store::{DbState, Namespace, ObjectKind, ObjectState};
 use sprig_catalog::{Freshness, TenantCatalog};
-use sprig_common::ids::{ClusterId, DbId, RoleId, TenantId};
+use sprig_common::ids::{DbId, RoleId, TenantId};
 use sprig_common::{Result, SprigError};
 use sprig_proto_mysql::Persona;
 use sprig_sql::access::{self, Need};
@@ -86,15 +68,7 @@ use sprig_sql::lex::LexOptions;
 use sprig_sql::names::{LocalAnswer, StmtKind, StmtPlan, SystemSchema, UseTarget};
 
 use super::TenantServices;
-use super::backends::PerUser;
 use super::session::TenantSession;
-
-/// Serializes reconciles of one tenant on one cluster.
-type Gate = Arc<tokio::sync::Mutex<()>>;
-
-/// What a reconcile was checked at: catalog version, auth version, and
-/// the row-level security enforcement digest.
-type Checked = (u64, u64, u64);
 
 /// A compiled set and what it was compiled at: auth and catalog
 /// versions, active roles.
@@ -113,41 +87,16 @@ fn engine_for(svc: &TenantServices, cat: &TenantCatalog) -> Option<Arc<dyn Autho
     e
 }
 
-/// The process-wide half: per-user account settings and what was applied.
-#[derive(Default)]
+/// The process-wide half: which tenants' `auth` and `authz` modules this
+/// process brought to their newest formats.
+#[derive(Debug, Default)]
 pub struct AuthzServices {
-    per_user: ArcSwapOption<PerUser>,
-    applied: Mutex<HashMap<(TenantId, ClusterId), u64>>,
-    /// Per tenant, cluster and backend account: a hash of the account's
-    /// database-level grants this gateway last applied.
-    db_grants: Mutex<HashMap<(TenantId, ClusterId), HashMap<String, u64>>>,
-    /// The snapshot versions last compared, per tenant and cluster, and
-    /// when.
-    checked: Mutex<HashMap<(TenantId, ClusterId), (Checked, std::time::Instant)>>,
-    /// Per tenant: what its clusters were last reconciled at.
-    placed: Mutex<HashMap<TenantId, Checked>>,
-    gates: Mutex<HashMap<(TenantId, ClusterId), Gate>>,
     migrating: Mutex<HashSet<TenantId>>,
     /// Tenants whose `auth` and `authz` modules this process found (or
     /// brought) at their newest formats (a catalog left at an older `auth`
     /// format refused `CREATE USER` with 1265, its `verifiers.mechanism`
     /// lacking `scram_sha_512`).
     current: Mutex<HashSet<TenantId>>,
-    /// Tenants being deleted or deleted: their
-    /// backend accounts are never made again here.
-    gone: Mutex<HashSet<TenantId>>,
-    /// Tenants a session sent MariaDB a statement for, since this process
-    /// started: only their backend accounts are reconciled
-    /// ([`AuthzServices::ensure_needed`]).
-    needed: Mutex<HashSet<TenantId>>,
-}
-
-impl std::fmt::Debug for AuthzServices {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthzServices")
-            .field("per_user", &self.per_user.load().is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -155,63 +104,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl AuthzServices {
-    /// Turns per-user backend accounts on (`[per_user]` in the backends
-    /// file).
-    pub fn configure(&self, per_user: Option<PerUser>) {
-        self.per_user.store(per_user.map(Arc::new));
-    }
-
-    /// `tenant` is being deleted (or is gone): from now on [`Self::ensure`]
-    /// refuses it, so no session that still runs a statement, and no new
-    /// login, makes its backend accounts again after the tenant's cleanup
-    /// dropped them.
-    pub fn deleting(&self, tenant: TenantId) {
-        lock(&self.gone).insert(tenant);
-    }
-
-    fn refuse_gone(&self, tenant: TenantId) -> Result<()> {
-        if lock(&self.gone).contains(&tenant) {
-            return Err(SprigError::new(
-                sprig_common::SprigCode::TenantNotReady,
-                format!("tenant {tenant} is being deleted"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Forgets what was reconciled for `tenant` (it was deleted).
-    pub fn forget(&self, tenant: TenantId) {
-        lock(&self.applied).retain(|(t, _), _| *t != tenant);
-        lock(&self.checked).retain(|(t, _), _| *t != tenant);
-        lock(&self.gates).retain(|(t, _), _| *t != tenant);
-        lock(&self.placed).remove(&tenant);
-    }
-
-    /// `tenant`'s physical relations changed without a catalog version (a
-    /// share view or an inherited table's materialized copy was made): its next
-    /// statement reconciles its backend grants, so accounts whose grants
-    /// row-level security narrowed to single relations get `SELECT` on the
-    /// new one.
-    pub fn relations_changed(&self, tenant: TenantId) {
-        lock(&self.checked).retain(|(t, _), _| *t != tenant);
-    }
-
-    /// Whether sessions run as per-user backend accounts.
-    #[must_use]
-    pub fn per_user(&self) -> bool {
-        self.per_user.load().is_some()
-    }
-
-    /// The key per-user passwords derive from.
-    #[must_use]
-    pub fn key(&self) -> Option<BackendKey> {
-        self.per_user.load().as_ref().map(|p| p.key.clone())
-    }
-
-    /// Migrates `cat`'s tenant to the `authz` module if it predates it (once
-    /// per process and tenant at a time; a failure is logged and retried
-    /// by a later session).
-    async fn migrate_if_needed(&self, svc: &TenantServices, cat: &TenantCatalog) {
+    /// Migrates `cat`'s tenant to the newest `auth` and `authz` formats if
+    /// it predates them (once per process and tenant at a time; a failure
+    /// is logged and retried by a later session).
+    pub async fn ensure(&self, svc: &TenantServices, cat: &TenantCatalog) {
         // Format 2 too (WATCH where SELECT was granted): an upgraded
         // tenant's watchers keep watching.
         // The `auth` module too, once per process and tenant: nothing else
@@ -238,384 +134,6 @@ impl AuthzServices {
         }
         lock(&self.migrating).remove(&cat.tenant);
     }
-
-    /// Brings the tenant's per-user backend accounts on `cluster` to what
-    /// `cat` says (see the module docs). A no-op without per-user
-    /// accounts, or when nothing changed since the last reconcile.
-    ///
-    /// Table, column and routine grants name every schema holding the
-    /// object on the cluster: when the snapshot's catalog or auth version
-    /// moves, the next statement of any session of the tenant here
-    /// reconciles this cluster and every other cluster of the tenant this
-    /// gateway reconciled. Every `auth.reconcile_interval_seconds` a cluster is
-    /// compared with MariaDB's grants again even when nothing changed (the
-    /// drift sweep).
-    ///
-    /// # Errors
-    /// The cluster's (no `sprig_ctl` pool, a failed statement).
-    pub async fn ensure(
-        &self,
-        svc: &TenantServices,
-        cat: &TenantCatalog,
-        cluster: &ClusterId,
-    ) -> Result<()> {
-        self.migrate_if_needed(svc, cat).await;
-        if self.per_user.load().is_none() {
-            return Ok(());
-        }
-        // Every database is the engine's, so MariaDB holds nothing of the
-        // tenant: its accounts are made only once one of its sessions
-        // still has to send MariaDB a statement.
-        if !lock(&self.needed).contains(&cat.tenant) {
-            return Ok(());
-        }
-        self.refuse_gone(cat.tenant)?;
-        // A changed `rls.backend_enforcement` (a global value changes no
-        // catalog version) narrows or widens grants now.
-        let digest = super::rls::enforcement_digest(svc, cat);
-        // Where the accounts log in from moves with the tenant's path and
-        // its cluster's relay, not the catalog.
-        let clusters = vec![cluster.clone()];
-        let mut hosts = std::collections::hash_map::DefaultHasher::new();
-        for c in &clusters {
-            (c, login_hosts(svc, cat, c).await.ok()).hash(&mut hosts);
-        }
-        let versions = (cat.version, cat.auth_version, digest ^ hosts.finish());
-        let every = Duration::from_secs(svc.settings.get(
-            &sprig_auth::authz::settings::RECONCILE_INTERVAL_SECONDS,
-            &cat.setting_ctx(&svc.dc),
-            Some(&cat.settings),
-        ));
-        let key = (cat.tenant, cluster.clone());
-        let sweep = match lock(&self.checked).get(&key) {
-            Some((v, at)) if *v == versions => {
-                if at.elapsed() < every {
-                    return Ok(());
-                }
-                true
-            }
-            _ => false,
-        };
-        self.ensure_one(svc, cat, cluster, versions, sweep).await?;
-        // The grants or the catalog moved: the tenant's other clusters
-        // follow now (a REVOKE reaches them).
-        let moved = lock(&self.placed).insert(cat.tenant, versions) != Some(versions);
-        if moved {
-            let others: Vec<ClusterId> = lock(&self.applied)
-                .keys()
-                .filter(|(t, c)| *t == cat.tenant && c != cluster)
-                .map(|(_, c)| c.clone())
-                .collect();
-            for c in others {
-                if let Err(e) = self.ensure_one(svc, cat, &c, versions, false).await {
-                    tracing::warn!(tenant = %cat.tenant, cluster = %c, error = %e, "backend grants after a placement change not reconciled yet");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// [`Self::ensure`] before a session of the tenant sends MariaDB a
-    /// statement (a form the engine doesn't answer): from then on, in this
-    /// process, the tenant's backend accounts follow its catalog.
-    ///
-    /// # Errors
-    /// As [`Self::ensure`].
-    pub async fn ensure_needed(
-        &self,
-        svc: &TenantServices,
-        cat: &TenantCatalog,
-        cluster: &ClusterId,
-    ) -> Result<()> {
-        // A tenant bootstrapped without its catalog schema notes
-        // that it now has accounts on MariaDB, for its cleanup.
-        if !lock(&self.needed).contains(&cat.tenant) {
-            sprig_catalog::migrate::note_mariadb_use(cat.tenant).await?;
-        }
-        lock(&self.needed).insert(cat.tenant);
-        self.ensure(svc, cat, cluster).await
-    }
-
-    /// One cluster of [`Self::ensure`]; `sweep` compares with MariaDB even
-    /// when the wanted grants didn't change.
-    #[allow(clippy::too_many_lines)] // derive, place, narrow, apply, definers
-    async fn ensure_one(
-        &self,
-        svc: &TenantServices,
-        cat: &TenantCatalog,
-        cluster: &ClusterId,
-        versions: Checked,
-        sweep: bool,
-    ) -> Result<()> {
-        let Some(per_user) = self.per_user.load_full() else {
-            return Ok(());
-        };
-        let key = (cat.tenant, cluster.clone());
-        let now = std::time::Instant::now;
-        let Some(auth) = TenantAuth::of(cat) else {
-            return Ok(());
-        };
-        let hosts = login_hosts(svc, cat, cluster).await?;
-        let Some(engine) = engine_for(svc, cat) else {
-            return Ok(());
-        };
-        let mut want = engine.backend_grants(cat, auth);
-        // Table, column and routine grants on every schema of
-        // this cluster that holds the object.
-        let names = backend::object_names(&want);
-        if !names.is_empty() {
-            match placement_on(svc, cat.tenant, cluster, &names).await {
-                Ok(here) => want = engine.backend_grants_on(cat, auth, &here),
-                Err(e) => {
-                    tracing::warn!(tenant = %cat.tenant, %cluster, error = %e, "where the tenant's tables are wasn't read; table grants name the default schemas");
-                }
-            }
-        }
-        // Accounts bound by a table's policies read it only through its
-        // policy view.
-        if let Err(e) = super::rls::narrow_backend(svc, cat, cluster, &mut want).await {
-            tracing::warn!(tenant = %cat.tenant, %cluster, error = %e, "row-level security grants not narrowed; MariaDB doesn't filter bound users' reads until the next reconcile");
-        }
-        let hash = {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            want.hash(&mut h);
-            hosts.hash(&mut h);
-            h.finish()
-        };
-        if !sweep && lock(&self.applied).get(&key) == Some(&hash) {
-            lock(&self.checked).insert(key, (versions, now()));
-            return Ok(());
-        }
-        let gate = Arc::clone(lock(&self.gates).entry(key.clone()).or_default());
-        let _g = gate.lock().await;
-        let full = match lock(&self.applied).get(&key) {
-            Some(h) if *h == hash && !sweep => {
-                lock(&self.checked).insert(key, (versions, now()));
-                return Ok(());
-            }
-            Some(_) => false,
-            None => true,
-        };
-        // A deletion that began while this reconcile waited.
-        self.refuse_gone(cat.tenant)?;
-        let pool = svc.locator.ctl_pool(cluster).await?;
-        let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(
-                sprig_common::SprigCode::BackendUnavailable,
-                format!("sprig_ctl on {cluster}: {e}"),
-            )
-        })?;
-        let started = std::time::Instant::now();
-        let rep = backend::reconcile_at(&mut conn, cat.tenant, &want, &per_user.key, full, &hosts)
-            .await?;
-        if rep.statements > 0 && hosts.locks_any() {
-            tracing::info!(tenant = %cat.tenant, %cluster, hosts = ?hosts.hosts(), "backend accounts log in only from the cluster's relays");
-        }
-        // Share views run as their parent's share definer: a full
-        // reconcile moves other stored code off non-tenant definers;
-        // it and the drift sweep re-point share views with another definer
-        // (an older build's) and give the definer what it lacks.
-        if full || sweep {
-            let ancestors: Vec<TenantId> = cat.ancestry.iter().map(|a| a.id).collect();
-            let r = if full {
-                // Stored code created as sprig_ctl before definers were the
-                // session's account.
-                let state = AuthzState::of(cat).cloned().unwrap_or_default();
-                let to = definers::wanted(cat, &state, auth);
-                definers::migrate(&mut conn, cat.tenant, &ancestors, &to).await
-            } else {
-                definers::repair_shares(&mut conn, cat.tenant, &ancestors).await
-            };
-            match r {
-                Ok(r) => {
-                    if !r.stale_shares.is_empty() {
-                        // Repaired here; the next statement reading the
-                        // inherited table also makes them again.
-                        sprig_inherit::upstream::forget(cat.tenant.0);
-                        for o in &r.stale_shares {
-                            tracing::warn!(tenant = %cat.tenant, %cluster, schema = %o.schema, name = %o.name, definer = %o.definer, repaired = r.repaired.contains(o), "share view not running as its parent's share definer");
-                        }
-                    }
-                    for o in &r.moved {
-                        tracing::warn!(tenant = %cat.tenant, %cluster, kind = o.kind.keyword(), schema = %o.schema, name = %o.name, from = %o.definer, "stored code moved off a non-tenant definer");
-                    }
-                    for (o, e) in &r.failed {
-                        tracing::error!(tenant = %cat.tenant, %cluster, kind = o.kind.keyword(), schema = %o.schema, name = %o.name, definer = %o.definer, error = %e, "stored code still has a non-tenant definer");
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(tenant = %cat.tenant, %cluster, error = %e, "checking stored code definers failed");
-                }
-            }
-        }
-        drop(conn);
-        for acct in &rep.changed {
-            svc.locator.retire_account(acct);
-        }
-        // An account whose database-level grants changed here is retired
-        // even when another gateway's reconcile already applied them
-        // (`rep.changed` is then empty), so this gateway's sessions pinned
-        // to its connections send `USE` again.
-        for acct in db_grants_moved(&mut lock(&self.db_grants), &key, &want) {
-            if !rep.changed.contains(&acct) {
-                svc.locator.retire_account(&acct);
-            }
-        }
-        metrics::histogram!("sprig_auth_reconcile_duration_seconds", "cluster" => cluster.to_string())
-            .record(started.elapsed().as_secs_f64());
-        if rep.statements > 0 {
-            tracing::info!(tenant = %cat.tenant, %cluster, statements = rep.statements, created = rep.created, dropped = rep.dropped, changed = rep.changed.len(), "backend grants reconciled");
-        }
-        if sweep && rep.statements > 0 {
-            metrics::counter!("sprig_auth_drift_corrections_total", "cluster" => cluster.to_string())
-                .increment(rep.statements as u64);
-        }
-        lock(&self.applied).insert(key.clone(), hash);
-        lock(&self.checked).insert(key, (versions, now()));
-        Ok(())
-    }
-}
-
-/// Where `cat`'s per-user accounts on `cluster` may log in from: only the
-/// hosts of the cluster's relays for a tenant on Sprig 2PC's relay path
-/// (`txn.non_xa_policy = sprig_2pc` and `txn.sprig_2pc_path = relay`) once
-/// the cluster has relays that published them; anywhere otherwise.
-///
-/// # Errors
-/// The cluster's view can't be read.
-async fn login_hosts(
-    svc: &TenantServices,
-    cat: &TenantCatalog,
-    cluster: &ClusterId,
-) -> Result<backend::LoginHosts> {
-    let ctx = cat.setting_ctx(&svc.dc);
-    let relayed = svc.settings.get(
-        &sprig_txn::settings::NON_XA_POLICY,
-        &ctx,
-        Some(&cat.settings),
-    ) == "sprig_2pc"
-        && sprig_txn::settings::relay_path(&svc.settings.get(
-            &sprig_txn::settings::SPRIG_2PC_PATH,
-            &ctx,
-            Some(&cat.settings),
-        ));
-    if !relayed {
-        return Ok(backend::LoginHosts::Anywhere);
-    }
-    Ok(match svc.locator.relay_hosts(cluster).await? {
-        Some(h) if !h.is_empty() => backend::LoginHosts::Only(h),
-        // No relays, or relays of a build that doesn't publish its hosts.
-        _ => backend::LoginHosts::Anywhere,
-    })
-}
-
-/// The accounts of `want` whose database-level grants (`mysql.db`)
-/// differ from what `seen` last recorded for `key`, and records `want`'s
-/// The first call for a key records only.
-fn db_grants_moved(
-    seen: &mut HashMap<(TenantId, ClusterId), HashMap<String, u64>>,
-    key: &(TenantId, ClusterId),
-    want: &sprig_auth::authz::backend::BackendState,
-) -> Vec<String> {
-    let now: HashMap<String, u64> = want
-        .iter()
-        .map(|(acct, grants)| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            for (t, set) in grants {
-                if matches!(t, sprig_auth::authz::backend::BackendTarget::Db(_)) {
-                    (t, set).hash(&mut h);
-                }
-            }
-            (acct.clone(), h.finish())
-        })
-        .collect();
-    let moved = match seen.get(key) {
-        Some(before) => now
-            .iter()
-            .filter(|(a, h)| before.get(*a).is_some_and(|b| b != *h))
-            .map(|(a, _)| a.clone())
-            .collect(),
-        None => Vec::new(),
-    };
-    seen.insert(key.clone(), now);
-    moved
-}
-
-/// Where `tenant`'s tables, views and routines named in `names` are on
-/// `cluster`, and its schemas there, read as `sprig_ctl` from
-/// `information_schema`: what MariaDB's table, column and routine grants
-/// must name.
-///
-/// # Errors
-/// The cluster's.
-async fn placement_on(
-    svc: &TenantServices,
-    tenant: TenantId,
-    cluster: &ClusterId,
-    names: &std::collections::BTreeSet<String>,
-) -> Result<backend::Placement> {
-    use mysql_async::prelude::Queryable;
-    let pool = svc.locator.ctl_pool(cluster).await?;
-    let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(
-            sprig_common::SprigCode::BackendUnavailable,
-            format!("sprig_ctl on {cluster}: {e}"),
-        )
-    })?;
-    let like = format!("t{tenant}\\_d%");
-    let unavailable = |e: String| {
-        SprigError::new(
-            sprig_common::SprigCode::BackendUnavailable,
-            format!("{cluster}: {e}"),
-        )
-    };
-    let marks = vec!["?"; names.len()].join(", ");
-    let mut params: Vec<mysql_async::Value> = vec![like.clone().into()];
-    params.extend(names.iter().map(|n| mysql_async::Value::from(n.as_str())));
-    let mut rows: Vec<(String, String, String)> = conn
-        .exec(
-            format!(
-                "SELECT ROUTINE_TYPE, ROUTINE_SCHEMA, ROUTINE_NAME \
-                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA LIKE ? \
-                 AND ROUTINE_NAME IN ({marks})"
-            ),
-            params,
-        )
-        .await
-        .map_err(|e| unavailable(e.to_string()))?;
-    // The schemas from a directory listing, then the tables one schema at a
-    // time; a LIKE on TABLE_SCHEMA lists every table of every tenant on the
-    // server (`sprig_catalog::infoschema`).
-    let schemas = sprig_catalog::infoschema::schemas_like(&mut conn, &like).await?;
-    let in_names = names
-        .iter()
-        .map(|n| sprig_catalog::infoschema::literal(n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    rows.extend(
-        sprig_catalog::infoschema::read_per_schema::<(String, String, String)>(
-            &mut conn,
-            "SELECT 'T', TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES",
-            "TABLE_SCHEMA",
-            &schemas,
-            &format!(" AND TABLE_NAME IN ({in_names})"),
-        )
-        .await?,
-    );
-    rows.extend(
-        schemas
-            .into_iter()
-            .map(|s| ("S".to_owned(), s, String::new())),
-    );
-    let mut here = backend::Placement::default();
-    for (kind, schema, name) in rows {
-        match kind.as_str() {
-            "T" => here.add_relation(&schema, &name),
-            "S" => here.add_schema(&schema),
-            k => here.add_routine(&schema, &name, k),
-        }
-    }
-    Ok(here)
 }
 
 /// One session's authorization state.
@@ -999,17 +517,7 @@ pub async fn account_statement(
                     // 39229: sinks whose owner lost
                     // (or regained) access to their source.
                     super::sink_owners::after_grants(&svc, &c, lctn).await;
-                    let cluster = ts.principal.backend.cluster.clone();
-                    if let Err(e) = svc.authz.ensure(&svc, &c, &cluster).await {
-                        tracing::warn!(tenant = %ts.tenant, error = %e, "backend grants not applied yet; the gateway enforces the change");
-                        return Ok(AccountAnswer::Ok(vec![super::session::LocalWarning {
-                            level: "Warning",
-                            code: 39351,
-                            message: "ER_SPRIG_AUTH_PROPAGATION_PENDING: the change holds in the \
-                                      gateway; MariaDB's grants follow"
-                                .to_owned(),
-                        }]));
-                    }
+                    svc.authz.ensure(&svc, &c).await;
                 }
             }
             Ok(AccountAnswer::Ok(
@@ -1738,10 +1246,7 @@ pub async fn objects_dropped(ts: &TenantSession, dropped: &[Dropped]) {
     match engine.objects_dropped(&svc.auth, &cat, dropped).await {
         Ok(Some(v)) => {
             if let Some(c) = await_auth(&svc, ts.tenant, v).await {
-                let cluster = ts.principal.backend.cluster.clone();
-                if let Err(e) = svc.authz.ensure(&svc, &c, &cluster).await {
-                    tracing::warn!(tenant = %ts.tenant, error = %e, "backend grants after a DROP not applied yet");
-                }
+                svc.authz.ensure(&svc, &c).await;
             }
         }
         Ok(None) => {}
@@ -1865,52 +1370,6 @@ pub async fn objects_renamed(ts: &TenantSession, renamed: &[Renamed]) {
         Err(e) => {
             tracing::warn!(tenant = %ts.tenant, error = %e, "grants of renamed tables not moved to their names");
         }
-    }
-}
-
-/// Whether `stmt` renames tables or views (`RENAME TABLE`, `ALTER TABLE
-/// ... RENAME`).
-#[must_use]
-pub fn renames_relations(stmt: &sprig_catalog::ddl::DdlStatement) -> bool {
-    use sprig_catalog::ddl::DdlStatement;
-    match stmt {
-        DdlStatement::RenameTables { .. } => true,
-        DdlStatement::AlterObject {
-            kind,
-            rename_to: Some(_),
-            ..
-        } => kind.namespace() == Namespace::Relation,
-        _ => false,
-    }
-}
-
-/// After a rename committed at catalog `version`: brings MariaDB's grants
-/// on the session's cluster to that snapshot before the client gets its
-/// `OK` (grants held by the new names now apply to the renamed tables,
-/// those of names left empty don't), as a `DROP` does. Without this, a
-/// session whose snapshot still predates the rename could reach MariaDB
-/// before any reconcile at the new snapshot. Failures are logged.
-pub async fn after_rename(ts: &TenantSession, version: u64) {
-    let svc = Arc::clone(ts.services());
-    let cat = match svc
-        .cache
-        .get(
-            ts.tenant,
-            Freshness::Cached {
-                min_version: version,
-            },
-        )
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(tenant = %ts.tenant, error = %e, "backend grants after a rename not applied yet");
-            return;
-        }
-    };
-    let cluster = ts.principal.backend.cluster.clone();
-    if let Err(e) = svc.authz.ensure(&svc, &cat, &cluster).await {
-        tracing::warn!(tenant = %ts.tenant, error = %e, "backend grants after a rename not applied yet");
     }
 }
 
@@ -2066,18 +1525,5 @@ mod tests {
         );
         assert_eq!(call_target(b"call `p` ()", lex), Some((None, "p".into())));
         assert_eq!(call_target(b"SELECT 1", lex), None);
-    }
-
-    #[test]
-    fn a_tenant_being_deleted_gets_no_account_made_again() {
-        let a = AuthzServices::default();
-        assert!(a.refuse_gone(TenantId(3)).is_ok());
-        a.deleting(TenantId(3));
-        let e = a.refuse_gone(TenantId(3)).unwrap_err();
-        assert_eq!(e.code(), Some(sprig_common::SprigCode::TenantNotReady));
-        // Only that tenant: 30 isn't 3.
-        assert!(a.refuse_gone(TenantId(30)).is_ok());
-        a.forget(TenantId(3));
-        assert!(a.refuse_gone(TenantId(3)).is_err());
     }
 }

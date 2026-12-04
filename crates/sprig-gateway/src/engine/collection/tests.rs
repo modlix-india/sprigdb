@@ -116,6 +116,10 @@ async fn setup() -> (Engine, Fake, TempDir) {
             "ev_json",
             "CREATE TABLE `ev_json` (\n  `_id` varchar(1024) CHARACTER SET utf8mb4 COLLATE utf8mb4_nopad_bin NOT NULL,\n  `doc` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`doc`)),\n  PRIMARY KEY (`_id`)",
         ),
+        (
+            "nums",
+            "CREATE TABLE `nums` (\n  `id` int(11) NOT NULL,\n  `n` int(11) DEFAULT NULL,\n  `vb` varbinary(8) DEFAULT NULL,\n  PRIMARY KEY (`id`)",
+        ),
     ];
     let mut tables = HashMap::new();
     for (i, (name, body)) in defs.iter().enumerate() {
@@ -158,6 +162,7 @@ async fn setup() -> (Engine, Fake, TempDir) {
     for sql in [
         "INSERT INTO customers (id, name) VALUES (3, 'Asha'), (4, 'Ben'), (5, 'Chen')",
         "INSERT INTO refs (id, ev) VALUES (1, 'e3'), (2, '1'), (3, 'nope'), (4, '650000000000000000000001')",
+        "INSERT INTO nums (id, n, vb) VALUES (1, NULL, X'31')",
     ] {
         let p = plan::bind(&cx(&f), &parse(sql)).unwrap().unwrap();
         e.run(TENANT.0, &p, &[], false, TxnOptions::default())
@@ -917,6 +922,26 @@ async fn one_statement_writes_a_table_and_a_collection() {
     );
 }
 
+/// SE1471: a table's number column written by the same `UPDATE` as a
+/// collection stores a byte string as a multi-table write does: a binary
+/// column's value as its text's number, a hexadecimal literal as its bytes'.
+#[tokio::test]
+async fn a_table_written_with_a_collection_stores_byte_strings_as_the_servers_do() {
+    let (e, f, _d) = setup().await;
+    let store = DocStore::new(Arc::new(f.eng.clone()));
+    for (set, want) in [("n.vb", "1"), ("0x31", "49"), ("_binary '2'", "2")] {
+        let sql = format!(
+            "UPDATE nums n JOIN events ev ON ev._id = 'e3' AND n.id = 1 SET n.n = {set}, ev.doc = JSON_SET(ev.doc, '$.x', 1)"
+        );
+        write(&e, &f, &store, &sql).await.unwrap();
+        assert_eq!(
+            select(&e, &f, "SELECT n FROM nums WHERE id = 1").await,
+            vec![want.to_owned()],
+            "{sql}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_field_index_answers_as_a_scan_does() {
     let (e, f, _d) = setup().await;
@@ -965,6 +990,158 @@ async fn a_field_index_answers_as_a_scan_does() {
     }
     // The planner reads the index.
     let c = f.collection(DB, "events").unwrap();
-    assert_eq!(c.paths.len(), 1);
-    assert_eq!(c.paths[0].path, "$.customer_id");
+    assert_eq!(c.paths.len(), 2, "a number key and a string key");
+    assert_eq!(c.paths[0].fields, [("$.customer_id".to_owned(), false)]);
+    assert!(!c.paths[0].text && c.paths[1].text);
+    assert_eq!(c.paths[1].name, "cust_1$text");
+}
+
+/// The keys `EXPLAIN` shows for `sql`.
+async fn explained(e: &Engine, f: &Fake, sql: &str) -> String {
+    select(e, f, &format!("EXPLAIN {sql}")).await.join("\n")
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // the documents, 23 queries, 4 indexes
+async fn string_compound_and_descending_indexes_answer_as_a_scan_does() {
+    let (e, f, _d) = setup().await;
+    let store = DocStore::new(Arc::new(f.eng.clone()));
+    let texts = [
+        Bson::String("v1".into()),
+        Bson::String("v1 ".into()),
+        Bson::String("V1".into()),
+        Bson::String("v1\u{1}".into()),
+        Bson::String("v10".into()),
+        Bson::String("v2".into()),
+        Bson::String(String::new()),
+        Bson::String("7".into()),
+        Bson::Int32(7),
+        Bson::Double(7.0),
+        Bson::Boolean(true),
+        Bson::Null,
+        Bson::String("true".into()),
+        Bson::ObjectId(bson::oid::ObjectId::parse_str("650000000000000000000001").unwrap()),
+        Bson::DateTime(bson::DateTime::from_millis(1_700_000_000_000)),
+    ];
+    let mut docs = Vec::new();
+    for i in 0..120i32 {
+        let mut d = doc! {"_id": i, "a": i % 5, "b": i % 7 - 3, "d": i - 60};
+        if i % 9 == 4 {
+            d.insert("b", format!("{}", i % 7));
+        }
+        if i % 13 != 6 {
+            d.insert(
+                "s",
+                texts[usize::try_from(i).unwrap() % texts.len()].clone(),
+            );
+        }
+        docs.push(Bson::Document(d));
+    }
+    store
+        .command(
+            TENANT.0,
+            "app",
+            "shop",
+            "insert",
+            &doc! {"insert": "items", "documents": docs},
+        )
+        .await
+        .unwrap();
+    let queries = [
+        ("JSON_VALUE(doc, '$.s') = 'v1'", "s_1$text"),
+        ("JSON_VALUE(doc, '$.s') = 'v1   '", "s_1$text"),
+        ("JSON_VALUE(doc, '$.s') = '7'", "s_1$text"),
+        ("JSON_VALUE(doc, '$.s') = 'true'", "s_1$text"),
+        (
+            "JSON_VALUE(doc, '$.s') = '650000000000000000000001'",
+            "s_1$text",
+        ),
+        ("JSON_VALUE(doc, '$.s') = ''", "s_1$text"),
+        ("JSON_VALUE(doc, '$.s') IN ('v2', 'v10')", "s_1$text"),
+        ("JSON_VALUE(doc, '$.s') > 'v1'", ""),
+        ("JSON_VALUE(doc, '$.s') BETWEEN 'v1' AND 'v2'", ""),
+        ("JSON_VALUE(doc, '$.s') <= 'V1'", ""),
+        ("JSON_VALUE(doc, '$.s') LIKE 'v1%'", ""),
+        ("JSON_VALUE(doc, '$.s') IS NULL", ""),
+        ("JSON_EXTRACT(doc, '$.s') = 'v1'", "s_1$text"),
+        ("JSON_VALUE(doc, '$.s') = 7", ""),
+        ("doc->>'$.a' = 2 AND doc->>'$.b' = 3", "a_1_b_-1"),
+        ("doc->>'$.a' = 2 AND doc->>'$.b' > 0", "a_1_b_-1"),
+        ("doc->>'$.a' IN (1, 4) AND doc->>'$.b' <= -2", "a_1_b_-1"),
+        (
+            "doc->>'$.a' = 3 AND doc->>'$.b' BETWEEN -1 AND 1",
+            "a_1_b_-1",
+        ),
+        ("doc->>'$.d' < -50", "d_-1"),
+        ("doc->>'$.d' BETWEEN -3 AND 4", "d_-1"),
+        ("doc->>'$.d' = 0", "d_-1"),
+        ("doc->>'$.d' > 55 OR doc->>'$.d' = -60", "d_-1"),
+        (
+            "JSON_VALUE(doc, '$.s') = 'v1' AND JSON_VALUE(doc, '$.a') = '1'",
+            "s_1*",
+        ),
+    ];
+    // (A range of strings also reads every entry that is no string: on so
+    // few documents the planner may well prefer a scan; only the answers
+    // are compared for those, marked "".)
+    let mut before = Vec::new();
+    for (q, _) in queries {
+        before.push(
+            select(
+                &e,
+                &f,
+                &format!("SELECT _id FROM items WHERE {q} ORDER BY _id"),
+            )
+            .await,
+        );
+    }
+    // Every query found something to compare (but the last few).
+    assert!(
+        before.iter().filter(|r| !r.is_empty()).count() >= 18,
+        "{before:?}"
+    );
+    for (key, name) in [
+        (doc! {"s": 1}, "s_1"),
+        (doc! {"a": 1, "b": -1}, "a_1_b_-1"),
+        (doc! {"d": -1}, "d_-1"),
+        (doc! {"s": 1, "a": -1}, "s_1_a_-1"),
+    ] {
+        store
+            .command(
+                TENANT.0,
+                "app",
+                "shop",
+                "createIndexes",
+                &doc! {"createIndexes": "items", "indexes": [{"key": key, "name": name}]},
+            )
+            .await
+            .unwrap();
+    }
+    for (i, (q, key)) in queries.iter().enumerate() {
+        let sql = format!("SELECT _id FROM items WHERE {q} ORDER BY _id");
+        assert_eq!(select(&e, &f, &sql).await, before[i], "{q}");
+        let plan = explained(&e, &f, &sql).await;
+        let wanted = match key.strip_suffix('*') {
+            Some(k) => format!("|{k}"),
+            None => format!("|{key}|"),
+        };
+        if !key.is_empty() {
+            assert!(plan.contains(&wanted), "{q}: wanted {key}: {plan}");
+        }
+    }
+    let c = f.collection(DB, "items").unwrap();
+    let names: Vec<&str> = c.paths.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "s_1",
+            "s_1$text",
+            "a_1_b_-1",
+            "a_1_b_-1$text",
+            "d_-1",
+            "d_-1$text",
+            "s_1_a_-1",
+            "s_1_a_-1$text"
+        ]
+    );
 }

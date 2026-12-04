@@ -16,7 +16,8 @@
 //!   the table's policies don't bind the session → v = 1
 //!   bound: the session's SELECT policies, rendered with its session values
 //!     (sprig_gateway::tenant::rls_streams::record_filter), evaluated by
-//!     MariaDB over the image as a row of the table → v = 0 or 1
+//!     the engine over the image as a row of the table → v = 0 or 1;
+//!     a bound table that isn't the engine's → 39960 (SE1216)
 //! ```
 
 use std::sync::OnceLock;
@@ -171,7 +172,6 @@ impl PassSession {
         req: &ImagesRequest,
     ) -> Result<Vec<(usize, usize, bool)>> {
         let (lex, _) = self.lex_opts();
-        let current = self.current_logical();
         let mut out = Vec::new();
         for (ti, t) in req.tables.iter().enumerate() {
             let none = |out: &mut Vec<(usize, usize, bool)>| {
@@ -207,7 +207,7 @@ impl PassSession {
                 none(&mut out);
                 continue;
             };
-            let (filter, slot) = {
+            let filter = {
                 let ts = self
                     .tenant
                     .as_deref()
@@ -225,16 +225,7 @@ impl PassSession {
                     none(&mut out);
                     continue;
                 }
-                let bound = !g.unrestricted() && g.row_filter(on, Action::Select).is_some();
-                let slot = if bound && engine_table(&cat, obj.object_id) {
-                    None
-                } else if bound {
-                    ts.schema_of(Some(&db.name))
-                        .map(|tm| (tm, self.target.cluster.clone()))
-                } else {
-                    None
-                };
-                (bound, slot)
+                !g.unrestricted() && g.row_filter(on, Action::Select).is_some()
             };
             if !filter {
                 for i in 0..t.images.len() {
@@ -253,100 +244,9 @@ impl PassSession {
                     .increment(seen.iter().filter(|v| !**v).count() as u64);
                 continue;
             }
-            let Some((schema, cluster)) = slot else {
-                none(&mut out);
-                continue;
-            };
-            let f = {
-                let ts = self
-                    .tenant
-                    .as_deref()
-                    .ok_or_else(|| SprigError::internal("no tenant"))?;
-                let columns = crate::tenant::rls_streams::filter_columns(
-                    ts.services(),
-                    cat.tenant.0,
-                    &obj,
-                    &cluster,
-                    &schema,
-                )
-                .await?;
-                let columns: Vec<_> = if req.plain_binary {
-                    columns
-                        .iter()
-                        .map(|c| match &c.plain {
-                            Some(ty) => crate::tenant::rls_streams::FilterColumn {
-                                ty: ty.clone(),
-                                opaque: false,
-                                ..c.clone()
-                            },
-                            None => c.clone(),
-                        })
-                        .collect()
-                } else {
-                    columns.to_vec()
-                };
-                crate::tenant::rls_streams::record_filter(
-                    ts,
-                    &cat,
-                    &db.name,
-                    obj.object_id,
-                    &columns,
-                    lex,
-                    current.as_deref(),
-                )
-                .await?
-            };
-            let Some(f) = f else {
-                for i in 0..t.images.len() {
-                    out.push((ti, i, true));
-                }
-                continue;
-            };
-            // Null images are the privilege alone; the others go to MariaDB
-            // in one statement.
-            let mut parts = Vec::new();
-            for (i, img) in t.images.iter().enumerate() {
-                match img {
-                    None => out.push((ti, i, true)),
-                    Some(m) => {
-                        let v = serde_json::json!({ "before": m }).to_string();
-                        parts.push(format!(
-                            "SELECT {i} AS i, {} AS v",
-                            sprig_sql::rls::sql_string(&v, lex.no_backslash_escapes)
-                        ));
-                    }
-                }
-            }
-            if parts.is_empty() {
-                continue;
-            }
-            let sql = format!(
-                "SELECT `__sprig_cl`.i, {} FROM ({}) AS `__sprig_cl`",
-                sprig_streams::read::image_visible(&f, "$.before"),
-                parts.join(" UNION ALL ")
-            );
-            let c = self.run_checked(cx, &sql, false).await?;
-            let mut seen = vec![false; t.images.len()];
-            for r in &c.rows {
-                let cell = |k: usize| {
-                    r.get(k)
-                        .cloned()
-                        .flatten()
-                        .and_then(|b| String::from_utf8(b).ok())
-                };
-                if let (Some(i), Some(v)) = (cell(0).and_then(|x| x.parse::<usize>().ok()), cell(1))
-                    && let Some(slot) = seen.get_mut(i)
-                {
-                    *slot = v == "1";
-                }
-            }
-            for (i, img) in t.images.iter().enumerate() {
-                if img.is_some() {
-                    out.push((ti, i, seen[i]));
-                }
-            }
-            metrics::counter!("sprig_rls_feed_events_filtered_total", "protocol" => "images")
-                .increment(seen.iter().filter(|v| !**v).count() as u64);
+            // A bound table that isn't the engine's had its images checked
+            // by MariaDB, which isn't served (SE1216).
+            return Err(super::no_backend());
         }
         Ok(out)
     }

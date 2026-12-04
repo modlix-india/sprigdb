@@ -168,52 +168,6 @@ impl Gateways {
         self.channel(g).map(LogicPeerClient::new)
     }
 
-    /// One `SearchSeed.SeedPage` on the first
-    /// gateway, in rendezvous order for `seed`, that answers; the reply's
-    /// JSON.
-    ///
-    /// # Errors
-    /// 39788 (retryable) when none does.
-    pub async fn seed_page(&self, seed: u64, request_json: String) -> Result<String> {
-        use sprig_api::proto::internal::SeedPageRequest;
-        use sprig_api::proto::internal::search_seed_client::SearchSeedClient;
-        let mut gws = self.ready().await?;
-        if gws.is_empty() {
-            return Err(unreachable_gw(
-                "no ready gateway with a peer port in this DC",
-            ));
-        }
-        gws.sort_by_key(|g| std::cmp::Reverse(rendezvous(seed, &g.gateway_id)));
-        let mut last = None;
-        for g in &gws {
-            let ch = match self.channel(g) {
-                Ok(c) => c,
-                Err(e) => {
-                    last = Some(e);
-                    continue;
-                }
-            };
-            match SearchSeedClient::new(ch)
-                .max_decoding_message_size(256 << 20)
-                .seed_page(SeedPageRequest {
-                    request_json: request_json.clone(),
-                })
-                .await
-            {
-                Ok(r) => return Ok(r.into_inner().reply_json),
-                Err(s) => {
-                    last = Some(unreachable_gw(format!(
-                        "gateway {}: {}",
-                        g.gateway_id,
-                        s.message()
-                    )));
-                    *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| unreachable_gw("no gateway answered")))
-    }
-
     fn channel(&self, g: &GwRecord) -> Result<Channel> {
         let port = g.listeners.get("peer").copied().unwrap_or(7403);
         let scheme = if self.tls.is_some() { "https" } else { "http" };

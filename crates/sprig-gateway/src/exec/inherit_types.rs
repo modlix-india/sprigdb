@@ -16,11 +16,9 @@ use std::sync::Arc;
 use sprig_catalog::TenantCatalog;
 use sprig_catalog::ddl::database_key;
 use sprig_common::ids::ObjectId;
-use sprig_common::{Result, SprigCode, SprigError};
+use sprig_common::{Result, SprigError};
 use sprig_types::model::{FieldDef, TypeDef, TypeState};
 use sprig_types::{TypesChange, TypesState};
-
-use crate::tenant::TenantServices;
 
 /// The fields of `want` with the child's own additions to the type kept.
 fn merged_fields(want: &[FieldDef], have: Option<&TypeDef>) -> Vec<FieldDef> {
@@ -215,7 +213,6 @@ const LIVE_ROWS: &str = "`_sprig_state` <> 'hide'";
 /// subtype whose rows don't tell its value, rows that disagree) is left as
 /// it was, with a warning, until its next catalog change.
 pub(crate) async fn follow_discriminators(
-    svc: &Arc<TenantServices>,
     child: &TenantCatalog,
     follow: Vec<Follow>,
     lctn: bool,
@@ -226,12 +223,7 @@ pub(crate) async fn follow_discriminators(
         return Ok(());
     }
     let t = child.tenant;
-    let cluster = svc.locator.cluster(t).await?;
-    let pool = svc.locator.ctl_pool(&cluster).await?;
-    let conn = pool.get_conn().await.map_err(|e| {
-        SprigError::new(SprigCode::BackendUnavailable, e.to_string()).with_source(e)
-    })?;
-    let mut run = ProvRunner { conn };
+    let mut run = NoMariaRunner;
     for f in follow {
         let schema = sprig_inherit::plan::physical_schema(child, &f.db_name, lctn)?;
         match sprig_types::ddl::follow_discriminator(
@@ -285,56 +277,20 @@ pub(crate) async fn follow_discriminators(
     Ok(())
 }
 
-/// The type layer's runner on a provisioning connection, physical names
-/// ([`follow_discriminators`]).
-struct ProvRunner {
-    conn: mysql_async::Conn,
-}
-
-fn prov_err(e: mysql_async::Error) -> SprigError {
-    match &e {
-        mysql_async::Error::Server(s) => {
-            let mut state = *b"HY000";
-            if s.state.len() == 5 {
-                state.copy_from_slice(s.state.as_bytes());
-            }
-            SprigError::backend(s.code, state, format!("{} ({})", s.message, s.code))
-        }
-        other => SprigError::new(SprigCode::BackendUnavailable, other.to_string()),
-    }
-    .with_source(e)
-}
+/// The type layer's runner for [`follow_discriminators`]: the
+/// conversion ran on the tenant's MariaDB cluster, which isn't served
+/// (SE1216), so each statement answers 39960 and the tree is left as it
+/// was, with a warning.
+struct NoMariaRunner;
 
 #[async_trait::async_trait]
-impl sprig_types::Runner for ProvRunner {
-    async fn query(&mut self, sql: &str) -> Result<sprig_types::Rows> {
-        use mysql_async::prelude::Queryable;
-        let rows: Vec<mysql_async::Row> = self.conn.query(sql).await.map_err(prov_err)?;
-        Ok(sprig_types::Rows {
-            columns: Vec::new(),
-            rows: rows
-                .into_iter()
-                .map(|r| {
-                    r.unwrap()
-                        .into_iter()
-                        .map(|v| match v {
-                            mysql_async::Value::NULL => None,
-                            mysql_async::Value::Bytes(b) => Some(b),
-                            other => Some(other.as_sql(true).into_bytes()),
-                        })
-                        .collect()
-                })
-                .collect(),
-        })
+impl sprig_types::Runner for NoMariaRunner {
+    async fn query(&mut self, _sql: &str) -> Result<sprig_types::Rows> {
+        Err(super::no_backend())
     }
 
-    async fn exec(&mut self, sql: &str) -> Result<sprig_types::Done> {
-        use mysql_async::prelude::Queryable;
-        self.conn.query_drop(sql).await.map_err(prov_err)?;
-        Ok(sprig_types::Done {
-            affected_rows: self.conn.affected_rows(),
-            ..sprig_types::Done::default()
-        })
+    async fn exec(&mut self, _sql: &str) -> Result<sprig_types::Done> {
+        Err(super::no_backend())
     }
 
     fn in_transaction(&self) -> bool {

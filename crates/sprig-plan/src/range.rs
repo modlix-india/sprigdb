@@ -120,6 +120,9 @@ pub(crate) struct KeyCtx<'a> {
     /// Per part of the key, its JSON path ([`PathPart`]); empty for a key
     /// of columns only.
     pub(crate) paths: &'a [Option<PathPart>],
+    /// The static type of a non-constant expression (a path part's
+    /// `JSON_VALUE(col, p)`, ...); `None` when the key has no path parts.
+    pub(crate) ty_of: Option<&'a dyn Fn(&Expr) -> Option<ExprType>>,
 }
 
 /// The column slot and path of `JSON_VALUE(col, path ...)`,
@@ -205,9 +208,10 @@ impl KeyCtx<'_> {
         // A path part: the same column and path.
         if let Some((slot, path)) = json_path(e) {
             let col = slot.checked_sub(self.base)?;
-            return (0..self.parts.len()).find(|&i| {
+            let part = (0..self.parts.len()).find(|&i| {
                 self.parts[i].column == col && self.path(i).is_some_and(|p| p.path == path)
-            });
+            })?;
+            return self.path_compares_as_part(part, e).then_some(part);
         }
         let Expr::Column(c) = e else { return None };
         let col = c.slot.checked_sub(self.base)?;
@@ -215,6 +219,23 @@ impl KeyCtx<'_> {
             return None;
         }
         (0..self.parts.len()).find(|&i| self.parts[i].column == col && self.path(i).is_none())
+    }
+
+    /// Whether path expression `e` compares as its part's type: always for
+    /// a number part (a string meets it as a number); for a string part
+    /// only when `e` is a string of the part's own collation, not a JSON
+    /// value (MySQL compares those as JSON), since the part's bounds are
+    /// ordered in that collation.
+    fn path_compares_as_part(&self, part: usize, e: &Expr) -> bool {
+        let collation = match self.ty(part) {
+            ColumnType::Char { collation, .. }
+            | ColumnType::VarChar { collation, .. }
+            | ColumnType::Text { collation, .. } => *collation,
+            _ => return true,
+        };
+        self.ty_of
+            .and_then(|f| f(e))
+            .is_some_and(|t| t.kind == Kind::Str && !t.json && t.coll == collation)
     }
 
     fn is_real(&self, konst: &Expr) -> bool {
@@ -397,10 +418,10 @@ impl KeyCtx<'_> {
                     Value::Str(bytes::Bytes::from(hi)),
                 )
             }
-            (ColumnType::Binary { bytes }, _) if ty.kind == sprig_exec::Kind::Str => {
+            (ColumnType::Binary { bytes }, _) if crate::keyval::binary_holds(ty) => {
                 Self::byte_bounds(prefix, usize::from(bytes))
             }
-            (ColumnType::VarBinary { bytes }, _) if ty.kind == sprig_exec::Kind::Str => {
+            (ColumnType::VarBinary { bytes }, _) if crate::keyval::binary_holds(ty) => {
                 Self::byte_bounds(prefix, bytes as usize)
             }
             _ => return None,
@@ -827,6 +848,7 @@ mod tests {
             base: 0,
             eval: &eval,
             paths: &[],
+            ty_of: None,
         };
         let tree = ctx.tree(e)?;
         ctx.ranges(&tree)

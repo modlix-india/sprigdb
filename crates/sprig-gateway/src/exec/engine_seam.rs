@@ -80,6 +80,8 @@ mod fast;
 // General SELECTs (joins, grouping, subqueries) through the planner.
 mod general;
 // `SET` of session variables kept in the gateway.
+/// `COM_STMT_BULK_EXECUTE` of an engine statement.
+mod bulk;
 /// `LOAD DATA LOCAL INFILE` into engine tables.
 mod loaddata;
 mod online_index;
@@ -108,6 +110,8 @@ mod explain_dml;
 mod display_modes;
 
 mod collwrite;
+// `INSERT ... VALUES` whose values are scalar subqueries (SE1472).
+mod valuesubq;
 
 /// What the session's variables say, as the engine path needs it. Worked
 /// out once and kept while only prepared engine statements run (they
@@ -274,6 +278,10 @@ enum Bound {
     /// `INSERT ... SELECT` into an engine table: the query (the planner's)
     /// runs first, then its rows are inserted.
     InsertSelect(Box<(crate::engine::general::General, sqlparser::ast::Insert)>),
+    /// `INSERT ... VALUES` (or `ON DUPLICATE KEY UPDATE`) with scalar
+    /// subqueries for values, `?` in their places: the subqueries (the
+    /// planner's) run first (SE1472).
+    InsertValues(Box<(sqlparser::ast::Insert, Vec<crate::engine::general::General>)>),
     /// An SQL write of a MongoDB collection (`engine::collwrite`).
     CollWrite(Box<crate::engine::collwrite::CollWrite>),
 }
@@ -1418,6 +1426,28 @@ impl PassSession {
                     None => Err(e),
                 };
             }
+            // `INSERT ... VALUES` with scalar subqueries for values: they
+            // are the planner's (SE1472).
+            Err(e)
+                if e.code() == Some(sprig_common::SprigCode::NotOnEngine)
+                    && valuesubq::lift(&stmt).is_some() =>
+            {
+                let Some((ins, queries)) = valuesubq::lift(&stmt) else {
+                    return Err(e);
+                };
+                let mut gs = Vec::with_capacity(queries.len());
+                for q in queries {
+                    let query = Statement::Query(Box::new(q));
+                    match crate::engine::general::bind_view(&cx, &query, None) {
+                        Ok(Some(g)) => gs.push(g),
+                        _ => return Err(e),
+                    }
+                }
+                return match plan::bind(&cx, &Statement::Insert(ins.clone())) {
+                    Ok(Some(_)) => Ok(Bound::InsertValues(Box::new((ins, gs)))),
+                    _ => Err(e),
+                };
+            }
             // An UPDATE or DELETE outside them: a join, a subquery, ORDER BY.
             Err(e)
                 if matches!(stmt, Statement::Update(_) | Statement::Delete(_))
@@ -2206,7 +2236,9 @@ impl PassSession {
                     current.is_some_and(|c| catalog::of(cat).is_some_and(|e| e.dbs.contains(&c)));
                 // With no branch and no transaction here, the statement is
                 // the current database's side's, as `BEGIN` is.
-                if xa.is_none() && !open && !on_engine {
+                // A tenant without MariaDB takes it without a current
+                // database too (SE1487).
+                if xa.is_none() && !open && !on_engine && !sessvars::all_engine(cat) {
                     return Ok(None);
                 }
                 let e = match engine::engine() {
@@ -2222,20 +2254,45 @@ impl PassSession {
                     Xa::Other | Xa::RecoverWith => fail!(not_on_engine(
                         "this form of XA statement on an engine database"
                     )),
-                    Xa::Recover => {
+                    Xa::RecoverConvert if !mysql => fail!(not_on_engine(
+                        "this form of XA statement on an engine database"
+                    )),
+                    Xa::Recover | Xa::RecoverConvert => {
+                        let convert = matches!(x, Xa::RecoverConvert);
                         return self
-                            .engine_xa_recover(cx, e, tenant, more, out)
+                            .engine_xa_recover(cx, e, tenant, convert, more, out)
                             .await
                             .map(Some);
                     }
-                    Xa::Start { xid, join } => {
+                    // `RESUME`: the session's idle branch goes on (both
+                    // servers; SE1487).
+                    Xa::Start {
+                        xid, resume: true, ..
+                    } => match xa {
+                        Some(XaPhase::Idle) if self.eng.txn.xa_is(&xid) => {
+                            self.eng.txn.xa_resume();
+                        }
+                        Some(XaPhase::Idle) => fail!(session::xa_nota()),
+                        Some(XaPhase::Active) | None => fail!(session::xa_inval()),
+                        Some(ph) => fail!(session::xa_rmfail(ph.name())),
+                    },
+                    Xa::Start { xid, join, .. } => {
+                        // `JOIN` neither server takes.
+                        if join {
+                            fail!(session::xa_inval());
+                        }
                         if let Some(ph) = xa {
                             fail!(session::xa_rmfail(ph.name()));
                         }
-                        if join || (xid.gtrid.is_empty() && !mysql) {
+                        if xid.gtrid.is_empty() && !mysql {
                             fail!(session::xa_inval());
                         }
-                        if open {
+                        // A transaction that has read and written nothing
+                        // (savepoints under `autocommit = 0`) is none to
+                        // the servers: it ends quietly.
+                        if open && self.eng.txn.untouched() {
+                            let _ = self.eng.txn.rollback();
+                        } else if open {
                             fail!(session::xa_outside());
                         }
                         let key = xid.engine_key(tenant);
@@ -2396,6 +2453,7 @@ impl PassSession {
         cx: &ExecCtx<'_>,
         e: &engine::Engine,
         tenant: u64,
+        convert: bool,
         more: bool,
         out: &mut dyn ResultSink,
     ) -> Result<Step> {
@@ -2443,6 +2501,15 @@ impl PassSession {
             let bqual_len = xid.bqual.len().to_string();
             let mut data = xid.gtrid.clone();
             data.extend_from_slice(&xid.bqual);
+            // `CONVERT XID`: `0x` and the bytes in hexadecimal.
+            if convert {
+                use std::fmt::Write as _;
+                let mut hex = String::from("0x");
+                for b in &data {
+                    let _ = write!(hex, "{b:02X}");
+                }
+                data = hex.into_bytes();
+            }
             let row: [Option<&[u8]>; 4] = [
                 Some(format.as_bytes()),
                 Some(gtrid_len.as_bytes()),
@@ -2883,6 +2950,12 @@ impl PassSession {
                     Err(e) => return self.fail(out, &e).await.map(Some),
                 }
             }
+            Ok(Bound::InsertValues(x)) => {
+                match Box::pin(self.insert_values_rows(cx, cat, current, *x)).await {
+                    Ok(p) => p,
+                    Err(e) => return self.fail(out, &e).await.map(Some),
+                }
+            }
             Ok(Bound::Elsewhere { tables }) => {
                 if !self.eng.txn.is_open() {
                     let Some(e) = self.xa_held_refusal().filter(|_| tables) else {
@@ -3158,6 +3231,11 @@ impl PassSession {
             Bound::Elsewhere { .. } => return Ok(None),
             Bound::InsertSelect(_) => {
                 return Err(not_on_engine("INSERT ... SELECT as a prepared statement"));
+            }
+            Bound::InsertValues(_) => {
+                return Err(not_on_engine(
+                    "INSERT ... VALUES with a subquery as a prepared statement",
+                ));
             }
             Bound::Write(w) => {
                 let results = self.engine_vars(cx).results;

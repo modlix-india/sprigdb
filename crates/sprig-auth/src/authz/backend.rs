@@ -708,7 +708,7 @@ fn doc_session_grants(grants: &mut BTreeMap<BackendTarget, ActionSet>, tenant_pa
 }
 
 /// Sprig 2PC: a held branch commits with a marker row in
-/// its schema's `__sprig_redo` (`sprig_txn::redo::REDO_TABLE`), inserted by
+/// its schema's `__sprig_redo` (the redo table of the old 2PC crate), inserted by
 /// the session's own account inside the branch's transaction. A user whose
 /// grants in a schema are table-level only, without `INSERT` on the
 /// schema, and who may write there, gets `INSERT` on that table there (with `CREATE`: MariaDB keeps

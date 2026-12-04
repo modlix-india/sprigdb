@@ -128,7 +128,7 @@ It may not use placeholders (`?`), user or system variables, stored functions, n
 | `SPRIG_CLAIM('key')` | A claim of the token the session logged in with: an identity provider's token (any of its claims, on MySQL, MariaDB, Redis, MongoDB, REST and gRPC), or SprigDB's own session token (REST, gRPC, Studio: `sub`, `ten`, `amr`, ...); `NULL` without one |
 | `SPRIG_SESSION_SPACE()` | The session's space, for [data inheritance](../data-models/inheritance.md) |
 
-The values are bound into the statement as literals by the gateway, so they cost nothing at run time. `SPRIG_TENANT_IN_SUBTREE` and `SPRIG_TENANT_MANAGED` become `IN` lists of tenant ids up to `rls.inline_subtree_max` (1000) tenants; above that, they read a table of the subtree that gateways keep on each cluster.
+The values are bound into the statement as literals by the gateway, so they cost nothing at run time. `SPRIG_TENANT_IN_SUBTREE` and `SPRIG_TENANT_MANAGED` become `IN` lists of tenant ids up to `rls.inline_subtree_max` (1000) tenants; above that, the statement is refused with 39366: raise `rls.inline_subtree_max` (up to 100,000).
 
 ## Recipes
 
@@ -200,7 +200,7 @@ Policies are table policies, so they apply wherever the table's rows go:
 | Redis commands on the storage engine | Policies go on `redis.db<n>`, the key table of Redis database `n`; each command of a user they bind is checked per key. See [Redis databases](#redis-databases) below |
 | Redis keyspace notifications | Filtered the same way, per key |
 | Redis hashes, sets, lists and sorted sets | Their elements follow the policies of the key-value table, so a user sees only the elements of keys they may read |
-| Key-value API namespaces on the storage engine (REST and gRPC `Get`, `Put`, `Delete`, `Scan`, `Exec`) | Policies go on the namespace's key table `db.<ns>`; each call asks the caller's SQL session about its keys, so hidden keys read as absent and writes outside the policies answer 39363; scripts and commands whose keys can't be told answer 39366; the element relations (`<ns>__hash` and the rest) follow the key table, and a policy on one answers 39364. See [Key-value](../data-models/key-value.md#api-namespaces-on-the-storage-engine) |
+| Key-value API namespaces on the storage engine (REST and gRPC `Get`, `Put`, `Delete`, `Scan`, `Exec`) | Policies go on the namespace's key table `db.<ns>`; each call checks its keys against the caller's policies (through the key filter when they compile, else the caller's SQL session; see [Redis databases](#redis-databases)), so hidden keys read as absent and writes outside the policies answer 39363; scripts and commands whose keys can't be told answer 39366; the element relations (`<ns>__hash` and the rest) follow the key table, and a policy on one answers 39364. See [Key-value](../data-models/key-value.md#api-namespaces-on-the-storage-engine) |
 | `LOAD DATA` into a protected table | The engine's write checks |
 
 Change records carry some columns in another form than the table, and the filter reads them back as the table types them: binary strings (such as a key-value table's key) as their bytes, `TIMESTAMP` values in the reader's time zone, and `ENUM` and `SET` values as their members' text when the policy compares them with string literals. A policy that uses an `ENUM` or `SET` column any other way, or reads a bit, spatial or vector column, hides every change record of the table from the users it binds; the table itself is filtered as usual.
@@ -230,7 +230,7 @@ For a user the policies bind, each command on database `n` is checked per key:
 | `DBSIZE` | Counts only the keys the user can see |
 | Writes (`SET`, `HSET`, `APPEND`, `EXPIRE`, `RENAME`, `MSET`, `LPUSH`, `ZADD`, `INCR`, ...) | Every key the command names, its sources included, must be one the user may write; otherwise the command answers `SPRIG RLS_CHECK_FAILED 39363` and changes nothing |
 | `DEL`, `UNLINK`, `GETDEL` | A hidden key reads as absent (0 or nil) and stays |
-| A pipeline | Its commands run one at a time, each as if sent alone; each sees the one before |
+| A pipeline | When no check needs to read a key (a policy on `k` alone), the commands are checked first and run as one batch, as without a policy; otherwise they run one at a time, each as if sent alone, each seeing the one before |
 | `MULTI`/`EXEC` | Each command is checked before the transaction, in the database it runs in (a `SELECT` inside moves the rest). A refused command's error takes its place in `EXEC`'s reply and the others run, as Redis treats a command that fails at run time. A key an earlier command of the transaction wrote counts as the user's own |
 | `WATCH` | A hidden key is watched as a key that never changes, so another user's change to it never aborts the transaction (or reveals itself) |
 | Keyspace notifications, `PUBSUB CHANNELS` | A key's name reaches the user only when the row `(k, NULL, NULL, NULL)` passes their `SELECT` policies, or the key is visible to them |
@@ -244,7 +244,16 @@ These commands answer `SPRIG RLS_UNSUPPORTED 39366`:
 
 Run these as a user the policies don't bind.
 
-**What it costs.** Without a policy that binds the user, there is no measurable cost: in our tests `SET` ran at about 16,000-18,000 and `GET` at about 62,000-66,000 operations a second on one gateway, the same as before, with policies on other databases or with a policy that doesn't bind the user. A user a policy binds pays one (`GET`) to three (`SET`) SQL statements per command, and a pipeline loses its one-commit batch: in the same test, about 500-1,700 `SET` and 500-2,100 `GET` a second.
+**What it costs.** Without a policy that binds the user, nothing: with policies on other databases, or a policy that doesn't bind the user, commands run as fast as without any. For a user a policy binds, the policies are compiled once (per login and database, again after any policy, grant or user change) into an in-memory key filter, and each command is checked against it:
+
+| The policy reads | Cost per command | In our tests (one gateway, 100,000 keys, share of an unbound user's speed) |
+|---|---|---|
+| `k` only (`k LIKE CONCAT(SUBSTRING_INDEX(CURRENT_USER(), '@', 1), ':%')`, `LEFT(k, 4) = 'pub:'`) | none: decided from the key's name | `GET` and `SET` about 1.0x, pipelines about 0.95x, `SCAN` no slower |
+| `type` or `expires_at` | one read of the keys' metadata | `GET` about 0.95x, `SET` about 1.0x, `SCAN` about 0.9x |
+| `v` (a string's value) | the metadata and the string | `GET` about 0.95x, `SET` about 0.95x, `SCAN` about 0.7x |
+| another table (a subquery, such as an access-list table), more tenants than `rls.inline_subtree_max`, or a function that reads the session or the clock | one to three SQL statements per command, and a pipeline loses its one-commit batch | about 300-2,100 operations a second |
+
+The answers are the same either way: the filter evaluates the policies' own SQL with the same expression engine as `SELECT ... FROM redis.db<n>`. `sprig_rls_key_filter_total` counts the checks by how they were answered, and setting `rls.key_filter` to `false` sends every check to SQL statements.
 
 **Limits.** As for key-value API namespaces, the check and the command are separate steps: a change to a key between them, by a session the policies let write it, isn't checked again. A policy that reads SQL session variables sees the check's own session, not one a client set through `SPRIG.QUERY`.
 
@@ -311,7 +320,8 @@ The rules:
 
 | Setting | Type | Default | Scopes | Meaning |
 |---|---|---|---|---|
-| `rls.inline_subtree_max` | int | 1000 | tenant, dc, global | Tenant ids inlined for `SPRIG_TENANT_IN_SUBTREE` and `SPRIG_TENANT_MANAGED`. Above it, sessions read the ids from a table. After-commit triggers and schedules get their definer's subtree and managed tenants inline at any size, up to 100,000 tenants; beyond that the sets are empty for them, so such a policy hides every row from that code (it fails closed) |
+| `rls.key_filter` | bool | `true` | tenant, dc, global | Check Redis commands and key-value API calls of bound users with the policies compiled into an in-memory key filter (see [What it costs](#redis-databases)). Off, every check runs as an SQL statement, as before: a switch to compare the two or to rule the filter out |
+| `rls.inline_subtree_max` | int | 1000 | tenant, dc, global | Tenant ids inlined for `SPRIG_TENANT_IN_SUBTREE` and `SPRIG_TENANT_MANAGED`. Above it, a session's statement that uses them is refused (39366). After-commit triggers and schedules get their definer's subtree and managed tenants inline at any size, up to 100,000 tenants; beyond that the sets are empty for them, so such a policy hides every row from that code (it fails closed) |
 | `studio.view_as` | text | `on` | tenant, dc, global | Allow the row-level security tester |
 
 ## Not supported yet

@@ -13,8 +13,8 @@
 //! - the catalog's [`DdlEngine`] and
 //!   [`TenantSettingsWriter`], both versioned through the
 //!   tenant's directory entry;
-//! - the [`locator::GatewayLocator`]: shard maps to clusters, and
-//!   `sprig_ctl` pools for catalog work and database DDL;
+//! - the [`locator::GatewayLocator`]: shard maps, tenants' home DCs and
+//!   routing;
 //! - what the statement plan needs per statement: the
 //!   `information_schema` column registry, the gateway's sessions, and
 //!   the backend version for executable-comment neutralization.
@@ -57,7 +57,6 @@ use sprig_catalog::{
     LogDecisions, MariaBackend, MariaCatalog, RecordsSource, TenantCache, TenantSettingsWriter,
     Versioner,
 };
-use sprig_cluster::registry::ClusterRegistry;
 use sprig_common::Result;
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::time::Clock;
@@ -65,7 +64,6 @@ use sprig_meta::MetaStore;
 use sprig_settings::{LiveSettings, Registration, Registry, Settings};
 use sprig_sql::names::ColumnRegistry;
 
-use crate::backend::Backends;
 use crate::session::SessionTable;
 
 use self::locator::GatewayLocator;
@@ -131,7 +129,7 @@ pub struct TenantServices {
     pub ddl: DdlEngine<MariaBackend>,
     /// Setting writes at tenant, database and object scope.
     pub writer: TenantSettingsWriter<MariaBackend>,
-    /// Catalogs, clusters and `sprig_ctl` pools.
+    /// Shard maps, homes and routing.
     pub locator: Arc<GatewayLocator>,
     /// The gateway's sessions (`SHOW PROCESSLIST`).
     pub sessions: Arc<SessionTable>,
@@ -144,7 +142,7 @@ pub struct TenantServices {
     /// The auth change feed (revocation), over the cache's load
     /// feed; the privilege cache can follow it too.
     pub auth_changes: Arc<AuthChanges>,
-    /// Per-user backend accounts and their reconcile state.
+    /// The `auth` and `authz` modules' format migrations.
     pub authz: authz::AuthzServices,
     /// The queue engine, set when the AMQP front end starts
     /// (`sprig.mq_*` calls in SQL use it).
@@ -165,20 +163,13 @@ impl std::fmt::Debug for TenantServices {
     }
 }
 
-/// The tenant settings writer's guards: `auth.authorizer` names an engine
-/// every live gateway knows, and `txn.commit_resolve_timeout_ms` stays
-/// below `txn.resolver_min_age_seconds`.
-fn settings_guard(live: &LiveSettings, dc: &DcId) -> Arc<dyn sprig_settings::ValueGuard> {
-    Arc::new(sprig_settings::AllGuards(vec![
-        Arc::new(sprig_auth::authz::engine_guard::EngineGuard::new(
-            Arc::clone(&live.stores().global),
-            Arc::clone(&live.stores().dc),
-        )),
-        Arc::new(sprig_txn::settings::ResolveWindowGuard::new(
-            live.clone(),
-            dc.clone(),
-        )),
-    ]))
+/// The tenant settings writer's guard: `auth.authorizer` names an engine
+/// every live gateway knows.
+fn settings_guard(live: &LiveSettings) -> Arc<dyn sprig_settings::ValueGuard> {
+    Arc::new(sprig_auth::authz::engine_guard::EngineGuard::new(
+        Arc::clone(&live.stores().global),
+        Arc::clone(&live.stores().dc),
+    ))
 }
 
 impl TenantServices {
@@ -196,8 +187,7 @@ impl TenantServices {
     }
 
     /// Builds the services over `live`'s stores (the global tier for the
-    /// directory, this DC's tier for shard maps and cluster records),
-    /// asking `backends` for writers.
+    /// directory, this DC's tier for shard maps).
     ///
     /// # Errors
     /// `Internal` if the catalog modules' migrations are malformed (a
@@ -205,7 +195,6 @@ impl TenantServices {
     #[allow(clippy::too_many_lines)] // one wiring step after another
     pub fn start(
         live: &LiveSettings,
-        backends: Arc<Backends>,
         sessions: Arc<SessionTable>,
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>> {
@@ -225,12 +214,8 @@ impl TenantServices {
         // client hints, and traffic reports to the home DCs.
         let routing = crate::dc::DcRouting::new(dc.clone());
         let locator = Arc::new(
-            GatewayLocator::new(
-                Arc::clone(&stores.dc),
-                ClusterRegistry::new(Arc::clone(&global), Arc::clone(&stores.dc))?,
-                backends,
-            )
-            .with_homes(Arc::clone(&global), Arc::clone(&routing)),
+            GatewayLocator::new(Arc::clone(&stores.dc), dc.clone())
+                .with_homes(Arc::clone(&global), Arc::clone(&routing)),
         );
         crate::dc::install_registry(crate::dc::DcRegistry::start(&global)?);
         drop(crate::dc::DcRouting::spawn_reporter(
@@ -330,7 +315,7 @@ impl TenantServices {
             Arc::new(LogDecisions),
             Arc::clone(&clock),
         )
-        .with_guard(settings_guard(live, &dc));
+        .with_guard(settings_guard(live));
         let svc = Arc::new(Self {
             cache,
             settings,
@@ -360,19 +345,15 @@ impl TenantServices {
         crate::inherited::sinks::retry::start(&svc);
         // Members' inherited sinks no definition reaches any more.
         crate::inherited::orphan_sinks::start(&svc);
-        // A deleted tenant's pooled backend connections close as soon as
-        // its directory entry goes.
+        // A deleted tenant's units here go as soon as its directory entry
+        // does.
         close_deleted_tenants(&svc);
-        close_dropped_users(&svc);
         Ok(svc)
     }
 }
 
 /// Follows the directory (`tenants/<id>`): when a tenant's entry is
-/// deleted (its cleanup finished), every pooled backend connection of its
-/// accounts on this gateway closes, and the gateway forgets what it
-/// reconciled for it (otherwise each served user would keep an idle
-/// connection per cluster until `backend.idle_timeout_seconds`).
+/// deleted (its cleanup finished), this node's copies of its units go.
 fn close_deleted_tenants(svc: &Arc<TenantServices>) {
     use futures::StreamExt;
     use sprig_common::ids::TenantId;
@@ -395,35 +376,15 @@ fn close_deleted_tenants(svc: &Arc<TenantServices>) {
                         };
                         let key = match ev {
                             Ok(WatchEvent::Delete { key, .. }) => key,
-                            // A tenant marked `deleting` gets no backend
-                            // account made again here.
-                            Ok(WatchEvent::Put(kv)) => {
-                                let deleting =
-                                    sprig_meta::Record::<crate::inherited::DirEntry>::decode(
-                                        &kv.value,
-                                    )
-                                    .is_ok_and(|r| {
-                                        matches!(r.body.state.as_str(), "deleting" | "deleted")
-                                    });
-                                if deleting
-                                    && let (Some(t), Some(svc)) = (id_of(&kv.key), weak.upgrade())
-                                {
-                                    svc.authz.deleting(t);
-                                }
-                                continue;
-                            }
                             Ok(_) => continue,
                             Err(_) => break,
                         };
                         let Some(t) = id_of(&key) else {
                             continue;
                         };
-                        let Some(svc) = weak.upgrade() else {
+                        if weak.strong_count() == 0 {
                             return;
-                        };
-                        svc.authz.deleting(t);
-                        svc.locator.retire_tenant(t);
-                        svc.authz.forget(t);
+                        }
                         // Its cleanup finished: this node's copies of its
                         // units go (and their keys and index files). On a
                         // cluster placing units per tenant the descriptor's
@@ -432,7 +393,7 @@ fn close_deleted_tenants(svc: &Arc<TenantServices>) {
                         drop(tokio::task::spawn_blocking(move || {
                             crate::node_engine::drop_tenant_units(id)
                         }));
-                        tracing::info!(tenant = %t, "tenant deleted: its backend connections closed");
+                        tracing::info!(tenant = %t, "tenant deleted: its units here dropped");
                     }
                 }
                 Err(e) => {
@@ -443,38 +404,6 @@ fn close_deleted_tenants(svc: &Arc<TenantServices>) {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    });
-}
-
-/// Follows the auth change feed: a dropped user's pooled backend
-/// connections close on every gateway that loads the change. The
-/// reconciling gateway also retires them when it drops the
-/// account; the others never see a grant change for it.
-fn close_dropped_users(svc: &Arc<TenantServices>) {
-    use sprig_auth::revoke::RevokeReason;
-    use tokio::sync::broadcast::error::RecvError;
-    let mut changes = svc.auth_changes.subscribe();
-    let weak = Arc::downgrade(svc);
-    tokio::spawn(async move {
-        loop {
-            let change = match changes.recv().await {
-                Ok(c) => c,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return,
-            };
-            let Some(svc) = weak.upgrade() else {
-                return;
-            };
-            for r in &change.revoked {
-                if r.reason == RevokeReason::Dropped {
-                    svc.locator
-                        .retire_account(&sprig_auth::authz::backend::account(
-                            change.tenant,
-                            r.user_id,
-                        ));
-                }
-            }
         }
     });
 }

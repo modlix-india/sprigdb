@@ -1357,13 +1357,28 @@ impl VisitorMut for EnumLits<'_> {
         let isbit = |x: &Expr| self.bit(x).is_some() || !self.derived_bits(x).is_empty();
         let mut ctx: Vec<&Expr> = Vec::new();
         match &*e {
+            // Arithmetic too: both servers read a `BIT` column as its
+            // number (`v + 0`, `v * 2`, `-v`) (SE1473). Bitwise operators
+            // are not here: MySQL 8.4 computes them on binary strings.
             Expr::UnaryOp {
-                op: sqlparser::ast::UnaryOperator::Not,
+                op:
+                    sqlparser::ast::UnaryOperator::Not
+                    | sqlparser::ast::UnaryOperator::Minus
+                    | sqlparser::ast::UnaryOperator::Plus,
                 expr,
             } => ctx.push(expr),
             Expr::BinaryOp {
                 left,
-                op: B::And | B::Or | B::Xor,
+                op:
+                    B::And
+                    | B::Or
+                    | B::Xor
+                    | B::Plus
+                    | B::Minus
+                    | B::Multiply
+                    | B::Divide
+                    | B::Modulo
+                    | B::MyIntegerDivide,
                 right,
             } => {
                 ctx.push(left);

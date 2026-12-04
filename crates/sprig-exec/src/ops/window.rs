@@ -5,7 +5,8 @@
 //! [`Window`] reads rows already sorted by the window's partition and
 //! order keys, holds one partition at a time, and appends one column per
 //! function to each row. Frames are `ROWS` or `RANGE` with `UNBOUNDED`,
-//! `CURRENT ROW` or (for `ROWS`) a row count as bounds; an aggregate whose
+//! `CURRENT ROW`, a row count (`ROWS`) or an offset from the order key's
+//! value (`RANGE`, [`FrameBound::Value`]) as bounds; an aggregate whose
 //! frame starts at the partition's first row is computed incrementally,
 //! any other frame row by row.
 
@@ -33,6 +34,11 @@ pub enum FrameBound {
     Following(u64),
     /// `UNBOUNDED FOLLOWING`
     UnboundedFollowing,
+    /// `n PRECEDING` or `n FOLLOWING` of a `RANGE` frame: the rows whose
+    /// order key reaches the value [`WinFunc::range`] computes from the
+    /// current row (`key - n`, `key + INTERVAL n DAY`, ...). A row whose
+    /// key is `NULL` has its peers as such a bound, as on both servers.
+    Value,
 }
 
 /// A window frame: `ROWS` (`rows` set) or `RANGE` between two bounds.
@@ -104,6 +110,9 @@ pub struct WinFunc {
     pub kind: WinKind,
     /// The frame (used by the value functions and the aggregates).
     pub frame: Frame,
+    /// The bound values of a frame's [`FrameBound::Value`] start and end,
+    /// computed from the current row.
+    pub range: [Option<Compiled>; 2],
     /// The result type.
     pub ty: ExprType,
 }
@@ -223,6 +232,12 @@ impl Window {
         }
         let mut out = Vec::with_capacity(self.funcs.len());
         for f in &self.funcs {
+            let span = Span {
+                frame: &f.frame,
+                ps: &peer_start,
+                pe: &peer_end,
+                value: self.value_bounds(ctx, f, rows, &okeys, &peer_start, &peer_end)?,
+            };
             let mut col = Vec::with_capacity(n);
             match &f.kind {
                 WinKind::RowNumber => {
@@ -291,7 +306,7 @@ impl Window {
                 }
                 WinKind::FirstValue(arg) | WinKind::LastValue(arg) | WinKind::NthValue(arg, _) => {
                     for r in 0..n {
-                        let (lo, hi) = bounds(&f.frame, r, n, &peer_start, &peer_end);
+                        let (lo, hi) = span.at(r, n);
                         let pick = match &f.kind {
                             WinKind::FirstValue(_) => (lo < hi).then_some(lo),
                             WinKind::LastValue(_) => (lo < hi).then(|| hi - 1),
@@ -313,7 +328,7 @@ impl Window {
                         let mut st = AggState::default();
                         let mut added = 0usize;
                         for r in 0..n {
-                            let (_, hi) = bounds(&f.frame, r, n, &peer_start, &peer_end);
+                            let (_, hi) = span.at(r, n);
                             while added < hi {
                                 agg.update(&mut st, ctx, &rows[added], 0)?;
                                 added += 1;
@@ -322,7 +337,7 @@ impl Window {
                         }
                     } else {
                         for r in 0..n {
-                            let (lo, hi) = bounds(&f.frame, r, n, &peer_start, &peer_end);
+                            let (lo, hi) = span.at(r, n);
                             let mut st = AggState::default();
                             for row in rows.iter().take(hi).skip(lo) {
                                 agg.update(&mut st, ctx, row, 0)?;
@@ -354,10 +369,122 @@ impl KeysEq for Vec<OrdKey> {
     }
 }
 
+/// One function's frames over a partition.
+struct Span<'a> {
+    frame: &'a Frame,
+    /// Each row's first and last peer.
+    ps: &'a [usize],
+    pe: &'a [usize],
+    /// Each row's [`FrameBound::Value`] start and end (row positions,
+    /// the end one past the last row), when the frame has them.
+    value: Option<Vec<(usize, usize)>>,
+}
+
+impl Span<'_> {
+    /// The frame of row `r` of a partition of `n` rows: rows `lo..hi`.
+    fn at(&self, r: usize, n: usize) -> (usize, usize) {
+        let (lo, hi) = bounds(self.frame, r, n, self.ps, self.pe);
+        let Some(v) = &self.value else {
+            return (lo, hi);
+        };
+        let lo = if self.frame.start == FrameBound::Value {
+            v[r].0
+        } else {
+            lo
+        };
+        let hi = if self.frame.end == FrameBound::Value {
+            v[r].1
+        } else {
+            hi
+        };
+        (lo.min(n), hi.min(n).max(lo.min(n)))
+    }
+}
+
+impl Window {
+    /// Each row's [`FrameBound::Value`] bounds: the first row whose order
+    /// key reaches the start value, and one past the last row whose key
+    /// reaches the end value (the order is ascending or descending; rows
+    /// with a `NULL` key are never in another row's frame). `None` when
+    /// the frame has no such bound.
+    fn value_bounds(
+        &self,
+        ctx: &mut Ctx<'_>,
+        f: &WinFunc,
+        rows: &[Row],
+        okeys: &[Vec<OrdKey>],
+        ps: &[usize],
+        pe: &[usize],
+    ) -> Result<Option<Vec<(usize, usize)>>> {
+        if f.frame.start != FrameBound::Value && f.frame.end != FrameBound::Value {
+            return Ok(None);
+        }
+        let desc = self.order.first().is_some_and(|o| o.desc);
+        let key = |i: usize| okeys[i].first().unwrap_or(&OrdKey::Null);
+        let n = rows.len();
+        // The rows with a key: after the NULLs ascending, before them
+        // descending.
+        let nulls = (0..n).filter(|&i| matches!(key(i), OrdKey::Null)).count();
+        let (a, b) = if desc { (0, n - nulls) } else { (nulls, n) };
+        // The first row of a..b whose key is past `v` (`strict`) or
+        // reaches it, in the window's order.
+        let first = |v: &OrdKey, strict: bool| -> usize {
+            let mut lo = a;
+            let mut hi = b;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let c = key(mid).cmp(v);
+                let c = if desc { c.reverse() } else { c };
+                let before = if strict {
+                    c != Ordering::Greater
+                } else {
+                    c == Ordering::Less
+                };
+                if before {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let maria = ctx.maria();
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            if matches!(key(r), OrdKey::Null) {
+                out.push((ps[r], pe[r] + 1));
+                continue;
+            }
+            let mut pair = (0, 0);
+            for (k, e) in f.range.iter().enumerate() {
+                let Some(e) = e else { continue };
+                let v = OrdKey::of_in(&e.eval(ctx, &rows[r])?, e.ty(), maria);
+                // A bound past every value (an overflow) holds no row.
+                let at = if matches!(v, OrdKey::Null) {
+                    if k == 0 { b } else { a }
+                } else if k == 0 {
+                    first(&v, false)
+                } else {
+                    first(&v, true)
+                };
+                if k == 0 {
+                    pair.0 = at;
+                } else {
+                    pair.1 = at;
+                }
+            }
+            out.push(pair);
+        }
+        Ok(Some(out))
+    }
+}
+
 /// The frame of row `r` of a partition of `n` rows: rows `lo..hi`.
 fn bounds(f: &Frame, r: usize, n: usize, ps: &[usize], pe: &[usize]) -> (usize, usize) {
     let at = |b: FrameBound, end: bool| -> i64 {
         match b {
+            // (Worked out by `Span::at`.)
+            FrameBound::Value => r as i64 + i64::from(end),
             FrameBound::UnboundedPreceding => 0,
             FrameBound::UnboundedFollowing => n as i64,
             FrameBound::CurrentRow => {

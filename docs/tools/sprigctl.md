@@ -151,20 +151,7 @@ sprigctl dc undrain ams1
 
 ### cluster
 
-```sh
-sprigctl cluster register fra1-main --topology primary_replica \
-    --node db1:3306 --node db2:3306 --node db3:3306 --credentials file:/etc/sprigdb/creds/fra1-main.toml
-sprigctl cluster register -f fra1-ext1.toml --dry-run      # prechecks only
-sprigctl cluster list
-sprigctl cluster show fra1-c1                              # nodes, health, capability profile, gaps
-sprigctl cluster probe fra1-c1 --full                      # probe now and publish what changed
-sprigctl cluster set-nodes fra1-c1 --node n2=db2-new:3306 [--remove n3] [--only]
-sprigctl cluster drain fra1-c1                             # stop placing; move its shards away
-sprigctl cluster retire fra1-c1                            # a drained cluster's record; probes stop
-sprigctl cluster extract-open --key-file /etc/sprigdb/keys/extract.keys n1-t42.extract
-```
-
-`register` prechecks the cluster and fails with 39511 listing every missing item. Topologies are `single`, `primary_replica`, `galera` and `external`. See [Clusters](../operate/clusters.md) and [Failover](../operate/failover.md).
+`sprigctl cluster` registered and managed MariaDB clusters. It went with the MariaDB backend: a tenant's data lives on SprigDB's own nodes (see `sprigctl node`, `sprigctl unit` and [Data centres](../operate/data-centres.md)).
 
 ### tenant
 
@@ -372,12 +359,9 @@ Most commands run the SQL statements through a gateway (`--gateway`, or `SPRIGCT
 sprigctl graph list acme
 sprigctl graph show acme social.friends          # labels, types, indexes, shards, row counts
 sprigctl graph partition acme social.friends     # the share of relationships that cross shards
-sprigctl search list acme                        # search indexes on workers and their copies
-sprigctl search show acme shop.product_text
-sprigctl search rebuild acme shop.product_text   # a new generation, built from MariaDB
 ```
 
-The `search` commands manage the copies of search indexes on workers in the earlier MariaDB layout. On the storage engine each node builds a table's search indexes itself, with no copies on workers (the search workers were removed on 2 December 2026), so these commands list nothing for engine tenants: use `SHOW SEARCH INDEXES` and `ALTER SEARCH INDEX ... REBUILD` instead.
+`sprigctl search list|show|rebuild` managed the copies of search indexes of the earlier MariaDB layout and went with them. On the storage engine each node builds a table's search indexes itself: use `SHOW SEARCH INDEXES` and `ALTER SEARCH INDEX ... REBUILD`.
 
 See [Graphs](../data-models/graphs.md) and [Search](../data-models/search.md).
 

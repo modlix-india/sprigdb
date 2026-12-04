@@ -69,26 +69,39 @@ pub(crate) struct CollTable {
     pub db: String,
     /// The collection's name.
     pub name: String,
-    /// Its indexes a numeric condition on a field can read
+    /// Its indexes a condition on fields can read
     /// (`general::storage::coll`), each the planner's key after `_id_`.
     pub paths: Vec<PathIndex>,
 }
 
-/// A collection index the planner may read for a numeric condition on its
-/// first field (`doc->>'$.f' = 7`, `JSON_EXTRACT(doc, '$.f') > 2`, ...): an
-/// ascending index on a plain field path, neither sparse, partial, hidden,
-/// hashed, wildcard nor being built, so every document has an entry.
+/// A collection index the planner may read for conditions on its leading
+/// fields (`doc->>'$.f' = 7`, `JSON_EXTRACT(doc, '$.f') > 2`,
+/// `JSON_VALUE(doc, '$.s') = 'v'`, `.. AND doc->>'$.g' < 3`, ...): an index
+/// whose first field is a plain path other than `_id`, neither sparse,
+/// partial, hidden, wildcard nor being built, so every document has an
+/// entry. Its parts are its leading ascending or descending plain fields
+/// (a hashed field or another path ends them). Each such index is two
+/// planner keys: one whose bounds are numbers, and, unless the index has a
+/// collation, one whose bounds are strings (`<name>$text`, `utf8mb4_bin`:
+/// the planner uses it only where the path's own text compares binary).
 #[derive(Debug, Clone)]
 pub(crate) struct PathIndex {
     /// The index's number in the collection.
     pub id: u16,
     /// Unique (its entries are keyed without the `_id`).
     pub unique: bool,
-    /// Its name.
+    /// The planner key's name.
     pub name: String,
-    /// The JSON path of its first field (`$.a.b`).
-    pub path: String,
+    /// The leading fields the key binds: each its JSON path (`$.a.b`) and
+    /// whether the index orders it descending (its entry bytes
+    /// complemented).
+    pub fields: Vec<(String, bool)>,
+    /// The key's bounds are strings (`utf8mb4_bin`), not numbers.
+    pub text: bool,
 }
+
+/// The planner key name of an index's string key.
+pub(crate) const TEXT_KEY_SUFFIX: &str = "$text";
 
 /// The indexes of collection record `rec` SQL may read (see [`PathIndex`]).
 fn path_indexes(rec: &Document, db: &str, name: &str) -> Vec<PathIndex> {
@@ -105,38 +118,75 @@ fn path_indexes(rec: &Document, db: &str, name: &str) -> Vec<PathIndex> {
                     && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             })
     };
-    meta.indexes
-        .iter()
-        .filter(|i| {
-            !i.building && !i.hidden && !i.sparse && i.partial.is_none() && !i.is_wildcard()
-        })
-        .filter_map(|i| {
-            let (f, kind) = i.fields.first()?;
-            (*kind == FieldKind::Asc && f != "_id" && plain(f)).then(|| PathIndex {
+    let mut out = Vec::new();
+    for i in meta.indexes.iter().filter(|i| {
+        !i.building && !i.hidden && !i.sparse && i.partial.is_none() && !i.is_wildcard()
+    }) {
+        let fields: Vec<(String, bool)> = i
+            .fields
+            .iter()
+            .map_while(|(f, kind)| {
+                let desc = match kind {
+                    FieldKind::Asc => false,
+                    FieldKind::Desc => true,
+                    FieldKind::Hashed | FieldKind::Wildcard => return None,
+                };
+                plain(f).then(|| (format!("$.{f}"), desc))
+            })
+            .collect();
+        if fields.is_empty() || fields[0].0 == "$._id" {
+            continue;
+        }
+        out.push(PathIndex {
+            id: i.id,
+            unique: i.unique,
+            name: i.name.clone(),
+            fields: fields.clone(),
+            text: false,
+        });
+        if i.collation.is_none() {
+            out.push(PathIndex {
                 id: i.id,
                 unique: i.unique,
-                name: i.name.clone(),
-                path: format!("$.{f}"),
-            })
-        })
-        .collect()
+                name: format!("{}{TEXT_KEY_SUFFIX}", i.name),
+                fields,
+                text: true,
+            });
+        }
+    }
+    out
 }
 
 /// The table the planner sees for collection `c`: [`plan_table`]'s, with
-/// a key per [`PathIndex`] over `doc` at its path, its bounds as `DOUBLE`
-/// (`KeyId::Index(1)` is the first).
+/// a key per [`PathIndex`] over `doc` at its paths, its bounds as `DOUBLE`
+/// or as `utf8mb4_bin` strings (`KeyId::Index(1)` is the first).
 pub(crate) fn plan_table_of(c: &CollTable, db_name: &str) -> PlanTable {
+    use sprig_engine::keys::collation::Collation;
+    use sprig_engine::row::ColumnType;
     use sprig_plan::catalog::{IndexDef, IndexPart, PathPart};
     let mut t = plan_table(&c.def, db_name);
     for p in &c.paths {
-        t.indexes.push(
-            IndexDef::new(&p.name, false, vec![IndexPart::asc(DOC)]).with_paths(vec![Some(
-                PathPart {
-                    path: p.path.clone(),
-                    ty: sprig_engine::row::ColumnType::Double,
-                },
-            )]),
-        );
+        let ty = if p.text {
+            ColumnType::VarChar {
+                chars: 1 << 20,
+                collation: Collation::Utf8mb4Bin,
+            }
+        } else {
+            ColumnType::Double
+        };
+        let parts = vec![IndexPart::asc(DOC); p.fields.len()];
+        let paths = p
+            .fields
+            .iter()
+            .map(|(path, _)| {
+                Some(PathPart {
+                    path: path.clone(),
+                    ty,
+                })
+            })
+            .collect();
+        t.indexes
+            .push(IndexDef::new(&p.name, false, parts).with_paths(paths));
     }
     t
 }

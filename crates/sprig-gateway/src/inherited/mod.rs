@@ -32,7 +32,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sprig_catalog::cache::Freshness;
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::version::VersionKind;
 use sprig_catalog::{CatalogLocator, TenantCatalog};
 use sprig_common::ids::TenantId;
@@ -247,14 +246,12 @@ pub fn unavailable(what: impl std::fmt::Display) -> SprigError {
 /// The catalog's.
 pub async fn migrate(svc: &TenantServices, tenant: TenantId) -> Result<()> {
     let ep = svc.locator.writer(tenant).await?;
-    // A catalog of engine records only needs no MariaDB run.
+    // A catalog of engine records only needs no MariaDB run; any other
+    // catalog was on MariaDB, which isn't served (SE1216).
     if sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
         return Ok(());
     }
-    let mut conn = ep.pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable").with_source(e)
-    })?;
-    sprig_inherit::msg::store::migrate(&mut conn, ep.store.schema()).await
+    Err(crate::exec::no_backend())
 }
 
 /// One versioned change of `tenant`'s catalog writing module rows.

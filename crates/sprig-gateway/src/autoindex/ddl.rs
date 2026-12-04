@@ -30,13 +30,11 @@ use std::time::{Duration, Instant};
 
 use sprig_advisor::autoindex::model::{BuildReport, IndexSpec, is_auto_name};
 use sprig_catalog::ddl::{
-    DdlExecutor, DdlRequest, DdlStatement, LOWER_CASE_TABLE_NAMES, MariaExecutor, ObjectName,
-    PhysicalDdl, PhysicalObject, SchemaInfo, database_key,
+    DdlRequest, DdlStatement, LOWER_CASE_TABLE_NAMES, ObjectName, database_key,
 };
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::TenantId;
-use sprig_common::names::SchemaName;
 use sprig_common::{Result, SprigError};
 
 use crate::engine::assign::Env;
@@ -44,36 +42,6 @@ use crate::engine::ddlexec::{Hook, Outcome};
 use crate::engine::table::TableDef;
 use crate::engine::{self, catalog};
 use crate::tenant::TenantServices;
-
-/// The inner executor when the cluster's control pool can't be had: an
-/// engine table's `ALTER TABLE` needs nothing from MariaDB.
-struct NoBackend;
-
-#[async_trait::async_trait]
-impl DdlExecutor for NoBackend {
-    async fn execute(&self, _stmt: &PhysicalDdl) -> Result<()> {
-        Err(SprigError::internal(
-            "automatic indexing: no backend for this statement",
-        ))
-    }
-    async fn schema(&self, _schema: &SchemaName) -> Result<Option<SchemaInfo>> {
-        Ok(None)
-    }
-    async fn show_create(
-        &self,
-        _schema: &SchemaName,
-        _kind: ObjectKind,
-        _name: &str,
-    ) -> Result<Option<String>> {
-        Ok(None)
-    }
-    async fn objects(&self, _schema: &SchemaName) -> Result<Vec<PhysicalObject>> {
-        Ok(Vec::new())
-    }
-    async fn tenant_schemas(&self, _tenant: TenantId) -> Result<Vec<SchemaName>> {
-        Ok(Vec::new())
-    }
-}
 
 /// `names.lower_case_table_names` of the tenant whose catalog is `cat`.
 pub(crate) fn lctn(svc: &TenantServices, cat: &TenantCatalog) -> bool {
@@ -117,6 +85,24 @@ pub(crate) async fn alter(
     wait: Duration,
     online: bool,
 ) -> Result<()> {
+    alter_published(svc, tenant, db, table, clause, wait, online)
+        .await
+        .map(|_| ())
+}
+
+/// [`alter`], answering the catalog version it published (`None` when
+/// it published none): a session that made the change through it reads
+/// that version from its next statement on (SE1480).
+#[allow(clippy::too_many_arguments)] // `alter`'s, as they are
+pub(crate) async fn alter_published(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    db: &str,
+    table: &str,
+    clause: &str,
+    wait: Duration,
+    online: bool,
+) -> Result<Option<u64>> {
     let eng = engine::engine()?;
     let cat = svc.cache.get(tenant, Freshness::Latest).await?;
     let lower = lctn(svc, &cat);
@@ -152,16 +138,10 @@ pub(crate) async fn alter(
         lower_case_table_names: lower,
         wait: Some(wait),
     };
-    let maria = match svc.locator.cluster(tenant).await {
-        Ok(c) => svc.locator.ctl_pool(&c).await.ok().map(MariaExecutor::new),
-        Err(_) => None,
-    };
-    let run = async {
-        match &maria {
-            Some(m) => svc.ddl.execute(&req, &hook.over(m)).await,
-            None => svc.ddl.execute(&req, &hook.over(&NoBackend)).await,
-        }
-    };
+    // An engine table's `ALTER TABLE`: nothing reaches MariaDB (SE1215).
+    let inner = crate::tenant::ddl::EngineOnlyDdl::new();
+    let over = hook.over(&inner);
+    let run = svc.ddl.execute(&req, &over);
     let result = if online {
         engine::ddl::ONLINE_BUILD.scope((), run).await
     } else {
@@ -178,7 +158,7 @@ pub(crate) async fn alter(
         (None, false) => Outcome::Unknown,
     };
     let _ = hook.done(outcome).await;
-    result.map(|_| ())
+    result.map(|_| published)
 }
 
 /// Builds `spec` online as an automatic index; `batch` rows per backfill

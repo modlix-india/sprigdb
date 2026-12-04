@@ -146,6 +146,32 @@ fn table_text(name: &str, rel: Rel) -> String {
     )
 }
 
+/// The definition of a key table (`db<n>`, a namespace's `<ns>`) under the
+/// name `name`: what row-level security's key filter resolves policies
+/// against (`http::kv::keyfilter`, SE1430).
+pub(crate) fn key_table_def(name: &str) -> Option<Arc<table::TableDef>> {
+    table::parse(
+        ObjectId(REDIS_BASE),
+        1,
+        DbId(0),
+        &table_text(name, Rel::Keys),
+    )
+    .ok()
+}
+
+/// [`key_table_def`] typed as the new row a write check builds
+/// (`http::kv::guard`'s derived row: `(k, NULL, NULL, NULL)` for a Redis
+/// command, `(k, 'string', v, NULL)` for `Put`): `type` may be `NULL` and
+/// has collation `collation` (the session's `collation_connection`, a
+/// string literal's).
+pub(crate) fn new_row_def(name: &str, collation: &str) -> Option<Arc<table::TableDef>> {
+    let text = table_text(name, Rel::Keys).replace(
+        "`type` varchar(6) NOT NULL",
+        &format!("`type` varchar(6) CHARACTER SET utf8mb4 COLLATE {collation} DEFAULT NULL"),
+    );
+    table::parse(ObjectId(REDIS_BASE), 1, DbId(0), &text).ok()
+}
+
 /// The Redis database's number and relation of table `name` of SQL
 /// database `db_name`, when it is one of the Redis databases' tables (in
 /// `redis.logical_database`, below `redis.databases`).

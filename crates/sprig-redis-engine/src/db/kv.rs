@@ -41,6 +41,17 @@ pub struct KvEntry {
     pub expires_at_ms: Option<i64>,
 }
 
+/// A live key as [`EngineDb::key_rows`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRow {
+    /// Its type, as Redis's `TYPE` names it.
+    pub kind: &'static str,
+    /// A string's value, when asked for; else `None`.
+    pub value: Option<Bytes>,
+    /// When it expires, ms since the epoch.
+    pub expires_at_ms: Option<i64>,
+}
+
 /// A write's precondition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvPre {
@@ -511,6 +522,56 @@ impl<U: Unit> EngineDb<U> {
             .await;
             self.uids.give_back(uids, epoch);
             r
+        })
+        .await
+    }
+
+    /// The live keys of `keys` as row-level security's key filter reads
+    /// them (the row `SELECT * FROM <ns>` gives, SE1430), at the newest
+    /// committed state, in one engine batch: `None` for a key that doesn't
+    /// exist or has expired. A string's value only with `values`.
+    ///
+    /// # Errors
+    /// The engine's.
+    pub async fn key_rows(
+        &self,
+        keys: &[Vec<u8>],
+        values: bool,
+    ) -> Result<Vec<Option<KeyRow>>, SprigError> {
+        let first = keys.first().map_or(&[][..], Vec::as_slice);
+        self.kv_retry(first, || async {
+            let mut b = self.unit.begin(Vec::new()).await?;
+            let now = self.unit.now_ms();
+            let mut out = Vec::with_capacity(keys.len());
+            let mut uids = Vec::new();
+            for key in keys {
+                let Some(raw) = b.get(&self.space.meta(key))? else {
+                    out.push(None);
+                    continue;
+                };
+                let m = Meta::decode(&raw).ok_or_else(malformed)?;
+                if m.expired(now) {
+                    out.push(None);
+                    continue;
+                }
+                let kind = m.kind();
+                let value = if values && kind == crate::layout::Type::String {
+                    Some(Self::string_value(
+                        &mut self.cx(&mut b, now, &mut uids),
+                        key,
+                        &m,
+                    )?)
+                } else {
+                    None
+                };
+                out.push(Some(KeyRow {
+                    kind: kind.name(),
+                    value,
+                    expires_at_ms: m.exp,
+                }));
+            }
+            b.commit()?.durable().await?;
+            Ok(out)
         })
         .await
     }

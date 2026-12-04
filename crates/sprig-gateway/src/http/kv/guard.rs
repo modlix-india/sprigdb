@@ -31,6 +31,14 @@
 //!
 //! The Redis front end guards Redis databases (`redis.db<n>`) with the same
 //! checks, from the connection's session (`redis::rls`, SE1191).
+//!
+//! **The key filter (SE1430).** With `rls.key_filter` on (the default),
+//! each check is answered by the session's policies compiled into a
+//! [`KeyFilter`] when they compile: in memory for a policy on `k` alone,
+//! with one batch read of the keys' metadata for one on `type`,
+//! `expires_at` or `v`. Its answers are the statements' (the same texts,
+//! resolver, evaluator and row); a policy it can't compile, and a check it
+//! can't evaluate, take the statements above.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -46,6 +54,7 @@ use sprig_proto_redis::Frame;
 use sprig_sql::rls::Cmd;
 
 use super::super::sql::{Caller, SqlEngine};
+use super::keyfilter::{self, KeyFilter};
 use crate::engine::kvcat;
 use crate::redis::SqlSession;
 
@@ -221,6 +230,23 @@ pub(crate) struct Guard {
     sql: SqlSession,
     ns: Namespace,
     table: String,
+    /// The session's policies on `ns` compiled, when they compile and the
+    /// filter is on.
+    filter: Option<Arc<KeyFilter>>,
+    /// Whether a check since it was last cleared read the database (an
+    /// engine read or a statement): a pipeline's checks that read nothing
+    /// can all run before its commands.
+    pub(crate) read: bool,
+}
+
+/// What building the key filter found.
+pub(crate) enum Built {
+    /// No policy binds the session.
+    Unbound,
+    /// The policies, compiled.
+    Filter(Arc<KeyFilter>),
+    /// They don't compile, or the executor can't tell: the statements.
+    Sql,
 }
 
 /// A namespace's or Redis database's keys on the engine.
@@ -264,6 +290,20 @@ impl Guard {
             caller.tls.clone(),
         )?;
         let mut g = Self::new(sql, ns);
+        if engine
+            .tenants
+            .as_deref()
+            .is_some_and(|svc| keyfilter::enabled(svc, cat))
+        {
+            match g.build_filter().await? {
+                Built::Unbound => return Ok(None),
+                Built::Filter(f) => {
+                    g.filter = Some(f);
+                    return Ok(Some(g));
+                }
+                Built::Sql => {}
+            }
+        }
         Ok(g.binds().await?.then_some(g))
     }
 
@@ -274,15 +314,51 @@ impl Guard {
             sql,
             table: format!("{}.{}", ident(&ns.database), ident(&ns.table)),
             ns: ns.clone(),
+            filter: None,
+            read: false,
         }
     }
 
-    /// Guards `ns` from now on (the same session).
+    /// Guards `ns` from now on (the same session); its key filter is set
+    /// again ([`Guard::set_filter`]).
     pub(crate) fn target(&mut self, ns: &Namespace) {
         if self.ns.database != ns.database || self.ns.table != ns.table {
             self.table = format!("{}.{}", ident(&ns.database), ident(&ns.table));
             self.ns = ns.clone();
+            self.filter = None;
         }
+    }
+
+    /// Checks with `filter` (the session's policies on the guarded table,
+    /// compiled), or with statements (`None`).
+    pub(crate) fn set_filter(&mut self, filter: Option<Arc<KeyFilter>>) {
+        self.filter = filter;
+    }
+
+    /// The session's policies on the guarded table, compiled into a key
+    /// filter when they compile (SE1430).
+    ///
+    /// # Errors
+    /// The policy's (39364).
+    pub(crate) async fn build_filter(&mut self) -> Result<Built> {
+        let texts = match self
+            .sql
+            .row_policy_texts(&self.ns.database, &self.ns.table, keyfilter::QUAL)
+            .await
+        {
+            None => return Ok(Built::Sql),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(None)) => return Ok(Built::Unbound),
+            Some(Ok(Some(t))) => t,
+        };
+        Ok(match KeyFilter::compile(&texts) {
+            Ok(f) => Built::Filter(Arc::new(f)),
+            Err(why) => {
+                tracing::debug!(database = %self.ns.database, table = %self.ns.table, why = %why.0,
+                    "row-level security not compiled into a key filter; checks run as statements");
+                Built::Sql
+            }
+        })
     }
 
     /// Whether row-level security policies on the key table bind the
@@ -306,6 +382,10 @@ impl Guard {
     }
 
     async fn rows(&mut self, text: &str) -> Result<Vec<sprig_kv::sql::Row>> {
+        self.read = true;
+        if self.filter.is_none() {
+            keyfilter::count_fallback();
+        }
         self.sql.query(text).await.map_err(|e| sql_err(&e))
     }
 
@@ -355,20 +435,45 @@ impl Guard {
         Ok(out)
     }
 
-    /// The keys of `keys` that exist and the session may see.
+    /// The keys of `keys` that exist and the session may see. Under a
+    /// key filter of `k` alone, the keys it may see if they exist (a
+    /// missing key reads as missing either way).
     ///
     /// # Errors
-    /// The statement's.
-    pub(crate) async fn visible(&mut self, keys: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
+    /// The statement's; the engine's.
+    pub(crate) async fn visible(
+        &mut self,
+        db: &NsDb,
+        keys: &[Vec<u8>],
+    ) -> Result<HashSet<Vec<u8>>> {
+        if let Some(f) = self.filter.clone()
+            && let Some(r) = f.visible(db, keys).await
+        {
+            let (v, read) = r?;
+            self.read |= read;
+            return Ok(v);
+        }
         self.select(keys, None).await
     }
 
     /// The keys of `keys` the session may delete: visible, and the
-    /// `DELETE` policies' `USING` passes; others read as absent.
+    /// `DELETE` policies' `USING` passes; others read as absent (as for
+    /// [`Guard::visible`] under a key filter of `k` alone).
     ///
     /// # Errors
-    /// The statement's; the policy's.
-    pub(crate) async fn deletable(&mut self, keys: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
+    /// The statement's; the policy's; the engine's.
+    pub(crate) async fn deletable(
+        &mut self,
+        db: &NsDb,
+        keys: &[Vec<u8>],
+    ) -> Result<HashSet<Vec<u8>>> {
+        if let Some(f) = self.filter.clone()
+            && let Some(r) = f.deletable(db, keys).await
+        {
+            let (v, read) = r?;
+            self.read |= read;
+            return Ok(v);
+        }
         let p = self.predicate(&[Cmd::Delete], None).await?;
         self.select(keys, Some(&p)).await
     }
@@ -440,6 +545,14 @@ impl Guard {
             .collect();
         uniq.sort_unstable();
         uniq.dedup();
+        if let Some(f) = self.filter.clone()
+            && let Some(r) = f.write(db, &uniq, value).await
+        {
+            let (answer, read) = r?;
+            self.read |= read;
+            return answer.map_err(|why| refused(&self.ns, why));
+        }
+        self.read = true;
         let mut exists = Vec::new();
         let mut new = Vec::new();
         for k in uniq {
@@ -507,8 +620,14 @@ impl Guard {
         }
         match shape(&args) {
             Shape::Keyless => Ok((args, After::Nothing)),
-            Shape::ListKeys => Ok((args, After::Keys)),
-            Shape::ScanKeys => Ok((args, After::Scan)),
+            Shape::ListKeys => {
+                self.reads_after();
+                Ok((args, After::Keys))
+            }
+            Shape::ScanKeys => {
+                self.reads_after();
+                Ok((args, After::Scan))
+            }
             Shape::DbSize => {
                 let text = format!("SELECT COUNT(*) FROM {}", self.table);
                 let n = self
@@ -533,9 +652,9 @@ impl Guard {
                     return Ok((args, After::Nothing));
                 }
                 let mut ok = if delete {
-                    self.deletable(&keys).await?
+                    self.deletable(db, &keys).await?
                 } else {
-                    self.visible(&keys).await?
+                    self.visible(db, &keys).await?
                 };
                 ok.extend(keys.iter().filter(|k| written.contains(*k)).cloned());
                 for i in at {
@@ -548,12 +667,26 @@ impl Guard {
         }
     }
 
+    /// Notes a reply whose keys are checked after its command: a check
+    /// that reads the database then reads after any command run with it.
+    fn reads_after(&mut self) {
+        self.read |= self
+            .filter
+            .as_ref()
+            .is_none_or(|f| f.select_class() != keyfilter::Class::K);
+    }
+
     /// `frames` (a command's reply) with what `after` asks done.
     ///
     /// # Errors
     /// The statements'.
-    pub(crate) async fn after(&mut self, after: After, frames: Vec<Frame>) -> Result<Vec<Frame>> {
-        self.after_in(after, frames, &HashSet::new()).await
+    pub(crate) async fn after(
+        &mut self,
+        db: &NsDb,
+        after: After,
+        frames: Vec<Frame>,
+    ) -> Result<Vec<Frame>> {
+        self.after_in(db, after, frames, &HashSet::new()).await
     }
 
     /// [`Guard::after`] in a transaction: keys of `written` (see
@@ -563,6 +696,7 @@ impl Guard {
     /// The statements'.
     pub(crate) async fn after_in(
         &mut self,
+        db: &NsDb,
         after: After,
         mut frames: Vec<Frame>,
         written: &HashSet<Vec<u8>>,
@@ -589,7 +723,7 @@ impl Guard {
             })
             .collect();
         let taken = std::mem::take(list);
-        let vis = self.visible(&keys).await?;
+        let vis = self.visible(db, &keys).await?;
         let kept = taken
             .into_iter()
             .filter(|f| match f {
@@ -629,7 +763,7 @@ impl Guard {
         for _ in 0..SCAN_PAGES {
             let (entries, next) = db.kv_scan(prefix, &token, limit - out.len()).await?;
             let keys: Vec<Vec<u8>> = entries.iter().map(|e| e.key.to_vec()).collect();
-            let vis = self.visible(&keys).await?;
+            let vis = self.visible(db, &keys).await?;
             out.extend(entries.into_iter().filter(|e| vis.contains(&e.key[..])));
             match next {
                 Some(n) if out.len() < limit => token = n.to_vec(),
@@ -648,9 +782,14 @@ impl Guard {
     ///
     /// # Errors
     /// The statements'; the policy's.
-    pub(crate) async fn notify(&mut self, key: &[u8]) -> Result<bool> {
+    pub(crate) async fn notify(&mut self, db: &NsDb, key: &[u8]) -> Result<bool> {
         if key == HIDDEN {
             return Ok(false);
+        }
+        if let Some(f) = self.filter.clone()
+            && let Some(r) = f.notify(db, key).await
+        {
+            return r.map(|(seen, _)| seen);
         }
         let p = self.predicate(&[Cmd::Select], None).await?;
         let text = format!(
@@ -660,7 +799,7 @@ impl Guard {
         if !self.rows(&text).await?.is_empty() {
             return Ok(true);
         }
-        Ok(!self.visible(&[key.to_vec()]).await?.is_empty())
+        Ok(!self.select(&[key.to_vec()], None).await?.is_empty())
     }
 }
 

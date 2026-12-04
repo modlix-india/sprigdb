@@ -53,7 +53,7 @@ use crate::engine::store::Tx;
 use crate::engine::table::{ColType, TableDef};
 
 mod coll;
-mod redis;
+pub(crate) mod redis;
 
 /// Entries a scan reads per store call, at most (it starts smaller: many
 /// scans want one row).

@@ -301,6 +301,20 @@ impl SessionTxn {
         Ok(())
     }
 
+    /// An open transaction that has read and written nothing (a
+    /// `SAVEPOINT` under `autocommit = 0`): the servers have none, and
+    /// `XA START` may follow it (SE1487).
+    pub(crate) fn untouched(&self) -> bool {
+        self.tx.is_some() && !self.touched && self.xa.is_none()
+    }
+
+    /// `XA START ... RESUME` of the session's idle branch.
+    pub(crate) fn xa_resume(&mut self) {
+        if let Some(b) = self.xa.as_mut() {
+            b.phase = XaPhase::Active;
+        }
+    }
+
     /// `XA END` of the session's active branch.
     pub(crate) fn xa_end(&mut self) {
         if let Some(b) = self.xa.as_mut() {

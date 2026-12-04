@@ -667,6 +667,18 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                 if d.cols[i].generated.is_some() {
                     return Err(err(1064, "42000", "generated column default"));
                 }
+                // MySQL: `SET DEFAULT` gives a BLOB or TEXT column no
+                // default but NULL, an expression's neither (SE1481).
+                if cx.mysql && d.cols[i].ty.is_lob() && !matches!(dv, Default::Null) {
+                    return Err(err(
+                        1101,
+                        "42000",
+                        format!(
+                            "BLOB, TEXT, GEOMETRY or JSON column '{}' can't have a default value",
+                            d.cols[i].name
+                        ),
+                    ));
+                }
                 d.cols[i].default = Some(dv.clone());
             }
             Clause::DropDefault(n) => {

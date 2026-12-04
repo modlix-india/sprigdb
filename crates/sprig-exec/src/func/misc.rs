@@ -419,6 +419,46 @@ fn random_u64() -> u64 {
     h.finish()
 }
 
+/// Fills `out` from the operating system's random source (the kernel's
+/// CSPRNG, as both servers' `RANDOM_BYTES` use their TLS library's).
+fn os_random(out: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(out)
+}
+
+/// `RANDOM_BYTES(n)`: `n` random bytes, a binary string; `n` from 1 to
+/// 1024, else 1690 `length value is out of range in 'random_bytes'`. The
+/// result's length is 1024, except on MariaDB for a constant `n`: `n`
+/// itself (0 for `NULL`), as each server reports it.
+pub(crate) fn random_bytes(a: Node, env: Env<'_>) -> Node {
+    let mut len = 1024;
+    if env.maria() && (a.lit.is_some() || a.konst) {
+        let mut ctx = crate::Ctx::new(env.s);
+        if let Ok(n) = a.int_arg(&mut ctx, &[]) {
+            len = n.map_or(0, |n| u32::try_from(n.clamp(0, 1024)).unwrap_or(1024));
+        }
+    }
+    let ty = ExprType::string(len, Collation::Binary, Derivation::Coercible).nullable();
+    Node::new(ty, "random_bytes", move |ctx, row| {
+        let Some(n) = a.int_arg(ctx, row)? else {
+            return Ok(Value::Null);
+        };
+        let n = usize::try_from(n)
+            .ok()
+            .filter(|n| (1..=1024).contains(n))
+            .ok_or_else(|| SqlError::out_of_range("length", "random_bytes"))?;
+        let mut b = vec![0u8; n];
+        os_random(&mut b).map_err(|e| {
+            SqlError::new(
+                1105,
+                "HY000",
+                format!("random_bytes: no random source: {e}"),
+            )
+        })?;
+        Ok(wrap(b, true))
+    })
+}
+
 /// 16 bytes as a UUID's text.
 fn uuid_text(b: [u8; 16]) -> String {
     let h = b.iter().fold(String::with_capacity(32), |mut h, x| {

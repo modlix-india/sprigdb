@@ -942,6 +942,22 @@ impl SqlSession {
             .await
     }
 
+    /// The session's row-level security conditions on key table
+    /// `db`.`name` for the key filter (`SessionExec::row_policy_texts`,
+    /// SE1430).
+    pub(crate) async fn row_policy_texts(
+        &mut self,
+        db: &str,
+        name: &str,
+        qual: &str,
+    ) -> Option<Result<Option<crate::tenant::rls::PolicyTexts>>> {
+        let id = self.session.id;
+        let collation = self.proto.collation;
+        self.exec
+            .row_policy_texts(id, db, name, qual, collation)
+            .await
+    }
+
     /// Opens the principal's own executor session.
     pub(crate) fn open(
         sessions: &Arc<SessionTable>,

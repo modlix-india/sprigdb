@@ -581,7 +581,7 @@ impl PassSession {
     ) -> Result<Step> {
         let client = self.tenant.as_deref().is_some_and(|ts| !ts.types.internal);
         if client {
-            self.release_hier_locks().await;
+            self.release_hier_locks();
         }
         // Any text statement may change a session variable or the current
         // database: the engine path reads them again.
@@ -607,7 +607,7 @@ impl PassSession {
             got
         };
         self.eng.after_statement(got, set_id);
-        self.release_hier_locks().await;
+        self.release_hier_locks();
         r
     }
 
@@ -665,15 +665,6 @@ impl PassSession {
             if let Some(step) =
                 Box::pin(self.tenant_computed(cx, text, attrs, more, format, s, out)).await?
             {
-                return Ok(step);
-            }
-        }
-        // `ALTER TABLE` changing columns compiled validations or triggers
-        // read: refused when they would no longer compile, recompiled
-        // after it when only a type changes.
-        if sprig_logic::dependent::is_candidate(&String::from_utf8_lossy(text)) {
-            let s = status(self.status());
-            if let Some(step) = Box::pin(self.tenant_column_change(cx, text, s, out)).await? {
                 return Ok(step);
             }
         }
@@ -1139,17 +1130,18 @@ impl PassSession {
         };
         // 3306: the rules inside views and stored bodies, and 39602.
         let stored_owned;
-        let text: &Bytes = match sprig_sql::compat::stored::rewrite(text, &lex) {
-            None => text,
-            Some(Ok(t)) => {
-                stored_owned = Bytes::from(t);
-                &stored_owned
-            }
-            Some(Err(e)) => {
-                let e = SprigError::standard(e.code, e.sqlstate, e.message);
-                return self.fail(out, &e).await;
-            }
-        };
+        let text: &Bytes =
+            match sprig_sql::compat::stored::rewrite_with(text, &lex, self.rollup_dialect(text)) {
+                None => text,
+                Some(Ok(t)) => {
+                    stored_owned = Bytes::from(t);
+                    &stored_owned
+                }
+                Some(Err(e)) => {
+                    let e = SprigError::standard(e.code, e.sqlstate, e.message);
+                    return self.fail(out, &e).await;
+                }
+            };
         // Stored bodies and documents: a body writing a collection fails
         // with 39602.
         if let Some(e) = self.stored_collection_write(text, lex) {
@@ -1436,9 +1428,10 @@ impl PassSession {
         let rolled;
         let text: &Bytes = match (self.persona == Persona::MySql84)
             .then(|| {
-                sprig_sql::compat::rollup::rewrite(
+                sprig_sql::compat::rollup::rewrite_with(
                     text,
                     sprig_sql::compat::rollup::DEFAULT_MAX_COLUMNS,
+                    self.rollup_dialect(text),
                 )
             })
             .flatten()
@@ -2023,14 +2016,6 @@ impl PassSession {
         {
             // Every gateway reloads the tenant at the new auth version.
             crate::tenant::authz::objects_dropped(ts, &dropped).await;
-        }
-        // After a rename, MariaDB's grants follow the names
-        // before the client hears OK.
-        if let Some(v) = result.as_ref().ok().and_then(|o| o.version)
-            && crate::tenant::authz::renames_relations(&stmt)
-            && let Some(ts) = self.tenant.as_deref()
-        {
-            crate::tenant::authz::after_rename(ts, v).await;
         }
         // A routine without SQL SECURITY over
         // policy-protected tables applies its definer's policies; say so.
@@ -2683,11 +2668,12 @@ impl PassSession {
             Some(t) => Bytes::from(t),
             None => sql,
         };
-        let sql = match sprig_sql::compat::stored::rewrite(&sql, &lex) {
-            None => sql,
-            Some(Ok(t)) => Bytes::from(t),
-            Some(Err(e)) => return Err(SprigError::standard(e.code, e.sqlstate, e.message)),
-        };
+        let sql =
+            match sprig_sql::compat::stored::rewrite_with(&sql, &lex, self.rollup_dialect(&sql)) {
+                None => sql,
+                Some(Ok(t)) => Bytes::from(t),
+                Some(Err(e)) => return Err(SprigError::standard(e.code, e.sqlstate, e.message)),
+            };
         let sql = match self.ps_rewrite(cx, &sql) {
             None => sql,
             Some(r) => Bytes::from(r?),
@@ -2705,9 +2691,10 @@ impl PassSession {
         // 3306: `WITH ROLLUP` with `ORDER BY` and `GROUPING()`.
         let sql = match (self.persona == Persona::MySql84)
             .then(|| {
-                sprig_sql::compat::rollup::rewrite(
+                sprig_sql::compat::rollup::rewrite_with(
                     &sql,
                     sprig_sql::compat::rollup::DEFAULT_MAX_COLUMNS,
+                    self.rollup_dialect(&sql),
                 )
             })
             .flatten()

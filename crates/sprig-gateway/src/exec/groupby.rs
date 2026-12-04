@@ -56,4 +56,18 @@ impl PassSession {
             Outcome::Accept | Outcome::Need(_) => None,
         }
     }
+
+    /// The dialect the 3306 `WITH ROLLUP` rewrite reads a statement with
+    /// (`sprig_sql::compat::rollup`): the engine's, which runs what the
+    /// rewrite prints (SE1482). Under `PIPES_AS_CONCAT` a `||` is
+    /// `CONCAT()`, which the engine's dialect reads only as the engine
+    /// text spells it: such a statement keeps `sqlparser`'s MySQL dialect,
+    /// which prints `||` back as written.
+    pub(super) fn rollup_dialect(&self, text: &[u8]) -> &'static dyn sqlparser::dialect::Dialect {
+        if self.engine_modes().pipes_as_concat && text.windows(2).any(|w| w == b"||") {
+            &sqlparser::dialect::MySqlDialect {}
+        } else {
+            &sprig_plan::dialect::SprigMySql
+        }
+    }
 }

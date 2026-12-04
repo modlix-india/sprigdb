@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use bson::Document;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
 use sprig_catalog::ddl::{DdlTx, LOWER_CASE_TABLE_NAMES, database_key, object_key};
-use sprig_catalog::migrate::{MigrateOpts, Migration, Migrator, Module};
+use sprig_catalog::migrate::{Migration, Migrator, Module};
 use sprig_catalog::records::RecordTx;
 use sprig_catalog::store::{Namespace, ObjectKind, ObjectState};
 use sprig_catalog::version::{ChangeOpts, VersionKind};
@@ -54,27 +54,6 @@ pub const DOC_MODULE: Module = Module {
     name: MODULE,
     migrations: DOC_MIGRATIONS,
 };
-
-fn map_err(e: mysql_async::Error) -> SprigError {
-    match &e {
-        mysql_async::Error::Server(s) => {
-            let mut state = *b"HY000";
-            if s.state.len() == 5 {
-                state.copy_from_slice(s.state.as_bytes());
-            }
-            SprigError::backend(
-                s.code,
-                state,
-                format!(
-                    "collection catalog statement failed ({}): {}",
-                    s.code, s.message
-                ),
-            )
-        }
-        _ => SprigError::new(SprigCode::CatalogUnavailable, "catalog unavailable"),
-    }
-    .with_source(e)
-}
 
 fn mongo(e: &SprigError) -> MongoError {
     let c = match e.kind {
@@ -111,18 +90,6 @@ impl DocState {
     pub fn of(&self, db: u32) -> impl Iterator<Item = &Arc<CollMeta>> {
         self.by_db.get(&db).into_iter().flat_map(BTreeMap::values)
     }
-}
-
-/// Makes sure catalog `schema` can take the module's records (its core
-/// migrations, which create the record log).
-///
-/// # Errors
-/// The migrator's.
-pub async fn migrate(q: &mut mysql_async::Conn, schema: &str) -> Result<()> {
-    Migrator::new(&[DOC_MODULE])?
-        .run(q, schema, &MigrateOpts::existing())
-        .await?;
-    Ok(())
 }
 
 /// An object whose table still serves its collection.
@@ -287,13 +254,13 @@ impl CatalogDocs {
         }
         let ep = self.svc.locator.writer(tenant).await?;
         // A tenant whose catalog is engine records only needs no MariaDB
-        // connection for a module without MariaDB tables.
+        // connection: the module has no MariaDB tables. Any other catalog
+        // was on MariaDB, which isn't served (SE1216).
         if !Migrator::new(&[DOC_MODULE])?
             .skips(ep.store.schema())
             .await?
         {
-            let mut conn = ep.pool.get_conn().await.map_err(map_err)?;
-            migrate(&mut conn, ep.store.schema()).await?;
+            return Err(crate::exec::no_backend());
         }
         lock(&self.migrated).insert(tenant.0);
         Ok(())

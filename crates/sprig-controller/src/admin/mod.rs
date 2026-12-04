@@ -53,8 +53,6 @@ pub mod graph_admin;
 // DC drains and the latency matrix.
 pub mod dc_admin;
 pub mod logic_admin;
-// sprigctl search.
-mod search_admin;
 pub mod types;
 pub mod unit_admin;
 

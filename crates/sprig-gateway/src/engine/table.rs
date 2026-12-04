@@ -964,8 +964,9 @@ fn sql_of(toks: &[Tok]) -> String {
 /// `DEFAULT`).
 fn compile_expr(def: &TableDef, text: &str) -> std::result::Result<CExpr, String> {
     use sqlparser::parser::Parser;
+    let binary = binary_casts(text);
     let e = Parser::new(&sprig_plan::dialect::SprigMySql)
-        .try_with_sql(text)
+        .try_with_sql(&binary)
         .and_then(|mut p| p.parse_expr())
         .map_err(|_| format!("the expression {text}"))?;
     let mut c = Compiler {
@@ -984,6 +985,74 @@ fn compile_expr(def: &TableDef, text: &str) -> std::result::Result<CExpr, String
         Err(_) => exec_expr_with(def, &e, false, true, None)
             .map_err(|why| format!("the expression {text} ({why})")),
     }
+}
+
+/// `CAST(x AS CHAR CHARSET BINARY)` (and `CHAR(n) CHARSET BINARY`), as both
+/// servers print `x LIKE BINARY 'a%'` in a stored definition (Django's
+/// `startswith` in a `CHECK` or generated column), written `CAST(x AS
+/// BINARY)` / `BINARY(n)`, which the parser reads (SE1491). Quoted text is
+/// left alone.
+fn binary_casts(text: &str) -> std::borrow::Cow<'_, str> {
+    let up = text.to_ascii_uppercase();
+    if !up.contains("CHARSET") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        // Quoted text and identifiers go through whole.
+        if c == b'\'' || c == b'"' || c == b'`' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != c {
+                if b[i] == b'\\' && c != b'`' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // `AS CHAR [(n)] CHARSET BINARY`.
+        if up[i..].starts_with("AS ") && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let rest = &up[i + 3..];
+            let t = rest.trim_start();
+            if let Some(after) = t.strip_prefix("CHAR") {
+                let after_trim = after.trim_start();
+                let (len, tail) = if let Some(r) = after_trim.strip_prefix('(') {
+                    match r.find(')') {
+                        Some(k) => (Some(r[..k].trim().to_owned()), &r[k + 1..]),
+                        None => (None, after_trim),
+                    }
+                } else {
+                    (None, after_trim)
+                };
+                let tail_t = tail.trim_start();
+                if let Some(end) = tail_t.strip_prefix("CHARSET") {
+                    let end_t = end.trim_start();
+                    if let Some(z) = end_t.strip_prefix("BINARY")
+                        && !z.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        out.push_str("AS BINARY");
+                        if let Some(n) = len {
+                            out.push('(');
+                            out.push_str(&n);
+                            out.push(')');
+                        }
+                        i = up.len() - z.len();
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// `e`, a value that reads no column (`NOW() + INTERVAL 7 DAY`,
@@ -2556,6 +2625,25 @@ mod tests {
         let t = parse(ObjectId(8), 1, DbId(1), sql).unwrap();
         let flags: Vec<u16> = t.columns.iter().map(|c| c.flags).collect();
         assert_eq!(flags, vec![0x0000, 0x5023, 0x0000, 0x4004]);
+    }
+
+    /// SE1491: the servers' print of `LIKE BINARY` in a stored definition.
+    #[test]
+    fn char_charset_binary_casts_read_as_binary() {
+        assert_eq!(
+            binary_casts("`name` LIKE CAST ( 'a%' AS CHAR CHARSET BINARY )"),
+            "`name` LIKE CAST ( 'a%' AS BINARY )"
+        );
+        assert_eq!(
+            binary_casts("cast(`x` as char(4) charset binary) = 'AS CHAR CHARSET BINARY'"),
+            "cast(`x` AS BINARY(4)) = 'AS CHAR CHARSET BINARY'"
+        );
+        assert_eq!(
+            binary_casts("CAST(a AS CHAR CHARSET utf8mb4)"),
+            "CAST(a AS CHAR CHARSET utf8mb4)"
+        );
+        let sql = "CREATE TABLE `t` (\n  `name` varchar(10) DEFAULT NULL,\n  CONSTRAINT `c1` CHECK (`name` like cast('a%' as char charset binary))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        assert!(parse(ObjectId(9), 1, DbId(1), sql).is_ok());
     }
 
     #[test]

@@ -5220,3 +5220,161 @@ async fn byte_strings_stored_in_number_columns() {
     }
     let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
 }
+
+/// SE1470, SE1472 (p1-hexstore2): a byte string of any form stored into an
+/// `ENUM`, `SET`, `DATE`, `TIME` or `DATETIME` column is read as its text
+/// on both servers (`X'3230323030313032'` is the date 2020-01-02; the
+/// gateway read the bytes' number); and an `INSERT ... VALUES` or `ON
+/// DUPLICATE KEY UPDATE` value that is a scalar subquery runs (it was
+/// 39960), its byte string read as the subquery's column gives it.
+/// Answers from mysql:8.4.13 and mariadb:11.8.10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live: needs SPRIG_LIVE_GW1_MYSQL, SPRIG_LIVE_GW1_MARIADB, SPRIG_LIVE_USER, SPRIG_LIVE_PASSWORD; tools/live/README.md"]
+async fn byte_strings_into_dates_and_members_and_subquery_values() {
+    const DB: &str = "nonly_hexstore2";
+    let mut setup = connect("SPRIG_LIVE_GW1_MARIADB").await;
+    let _ = setup
+        .query_drop(format!("DROP DATABASE IF EXISTS {DB}"))
+        .await;
+    must(&mut setup, &format!("CREATE DATABASE {DB}")).await;
+    must(
+        &mut setup,
+        &format!(
+            "CREATE TABLE {DB}.t (id INT PRIMARY KEY, e ENUM('1','2','49','A',''), \
+             s SET('1','2','49','A'), d DATE, tm TIME, dt DATETIME, i INT)"
+        ),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("CREATE TABLE {DB}.src (id INT PRIMARY KEY, vb VARBINARY(20))"),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("INSERT INTO {DB}.src VALUES (1, '1'), (2, '1'), (3, '20200102')"),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("CREATE TABLE {DB}.b (id INT PRIMARY KEY, v BIT(8))"),
+    )
+    .await;
+    must(
+        &mut setup,
+        &format!("INSERT INTO {DB}.b VALUES (1, b'101')"),
+    )
+    .await;
+    for port in BOTH_PORTS {
+        let mut c = connect(port).await;
+        must(&mut c, &format!("USE {DB}")).await;
+        must(&mut c, "SET SESSION sql_mode = ''").await;
+        // (statement, column read, value, warnings), the same on both servers.
+        let cases: [(&str, &str, &str, &[u16]); 12] = [
+            ("INSERT INTO t (id, e) VALUES (1, X'31')", "e", "1", &[]),
+            ("INSERT INTO t (id, e) VALUES (1, 0x41)", "e", "A", &[]),
+            (
+                "INSERT INTO t (id, s) VALUES (1, 0x312C32)",
+                "s",
+                "1,2",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, d) VALUES (1, X'3230323030313032')",
+                "d",
+                "2020-01-02",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, d) VALUES (1, 0x31)",
+                "d",
+                "0000-00-00",
+                &[1265],
+            ),
+            (
+                "INSERT INTO t (id, tm) VALUES (1, _binary '10')",
+                "tm",
+                "00:00:10",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, dt) VALUES (1, 0x3230323030313032)",
+                "dt",
+                "2020-01-02 00:00:00",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, d) SELECT 1, vb FROM src WHERE id = 3",
+                "d",
+                "2020-01-02",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, (SELECT vb FROM src WHERE id = 1))",
+                "i",
+                "1",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, (SELECT 0x31))",
+                "i",
+                "49",
+                &[],
+            ),
+            (
+                "REPLACE INTO t (id, d) VALUES (1, (SELECT vb FROM src WHERE id = 3))",
+                "d",
+                "2020-01-02",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, i) VALUES (1, 5) ON DUPLICATE KEY UPDATE i = (SELECT vb FROM src WHERE id = 1)",
+                "i",
+                "5",
+                &[],
+            ),
+        ];
+        for (q, col, want, codes) in cases {
+            must(&mut c, "DELETE FROM t").await;
+            must(&mut c, q).await;
+            let w: Vec<(String, u16, String)> = c.query("SHOW WARNINGS").await.unwrap();
+            let got_codes: Vec<u16> = w.iter().map(|r| r.1).collect();
+            let got = one(&mut c, &format!("SELECT {col} FROM t")).await;
+            assert_eq!(
+                (got.as_str(), got_codes.as_slice()),
+                (want, codes),
+                "{port}: {q}"
+            );
+        }
+        // The upsert's subquery when the key is taken.
+        must(&mut c, "DELETE FROM t").await;
+        must(&mut c, "INSERT INTO t (id, i) VALUES (1, 7)").await;
+        must(
+            &mut c,
+            "INSERT INTO t (id, i) VALUES (1, 5) ON DUPLICATE KEY UPDATE i = (SELECT vb FROM src WHERE id = 1)",
+        )
+        .await;
+        assert_eq!(one(&mut c, "SELECT i FROM t").await, "1", "{port}");
+        // A subquery of more than one row: 1242, nothing written.
+        must(&mut c, "DELETE FROM t").await;
+        let r = c
+            .query_drop("INSERT INTO t (id, i) VALUES (1, (SELECT vb FROM src WHERE id < 3))")
+            .await;
+        assert!(
+            matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1242),
+            "{port}: {r:?}"
+        );
+        assert_eq!(one(&mut c, "SELECT COUNT(*) FROM t").await, "0", "{port}");
+        // A `BIT` column in arithmetic reads as its number (SE1473; it was
+        // 39960).
+        for (q, want) in [
+            ("SELECT v + 0 FROM b", "5"),
+            ("SELECT v * 2 FROM b", "10"),
+            ("SELECT -v FROM b", "-5"),
+            ("SELECT SUM(v + 0) FROM b", "5"),
+        ] {
+            assert_eq!(one(&mut c, q).await, want, "{port}: {q}");
+        }
+    }
+    let _ = setup.query_drop(format!("DROP DATABASE {DB}")).await;
+}

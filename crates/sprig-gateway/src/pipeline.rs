@@ -381,6 +381,25 @@ pub trait SessionExec: Send {
         None
     }
 
+    /// The session's five row-level security conditions on key table
+    /// `db`.`name` for the key filter (`http::kv::keyfilter`, SE1430), its
+    /// columns qualified with `qual`, rendered as
+    /// [`SessionExec::row_policy_predicate`] renders each, from one
+    /// snapshot (`collation`: the session's handshake collation).
+    /// `Some(Ok(None))`: no policy binds the session there. `None` when the
+    /// executor can't tell: callers take the SQL path.
+    async fn row_policy_texts(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        collation: u16,
+    ) -> Option<Result<Option<crate::tenant::rls::PolicyTexts>>> {
+        let _ = (session, db, name, qual, collation);
+        None
+    }
+
     /// Whether the tenant's logical database `name` is placed on the
     /// storage engine (`storage.placement = 'engine'`), or doesn't exist yet
     /// (a new database is the engine's). The Redis and MongoDB front ends
@@ -822,6 +841,19 @@ impl SessionExec for HookedSession {
     ) -> Option<Result<Option<String>>> {
         self.inner
             .row_policy_predicate(session, db, name, qual, using, check)
+            .await
+    }
+
+    async fn row_policy_texts(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        collation: u16,
+    ) -> Option<Result<Option<crate::tenant::rls::PolicyTexts>>> {
+        self.inner
+            .row_policy_texts(session, db, name, qual, collation)
             .await
     }
 

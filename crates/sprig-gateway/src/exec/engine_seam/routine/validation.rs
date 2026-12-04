@@ -540,6 +540,7 @@ impl PassSession {
     #[allow(clippy::too_many_lines)] // checks, the source, then one record transaction
     pub(in crate::exec) async fn logic_deploy_validation(
         &mut self,
+        cx: &mut ExecCtx<'_>,
         decl: Declaration,
         db: &str,
     ) -> Result<Vec<String>> {
@@ -665,6 +666,9 @@ impl PassSession {
                 ));
             }
         }
+        // A validation of the new row alone, rejecting with one message,
+        // can be the table's own `CHECK` (below, after the records).
+        let check_ir = check_form_ir(&decl, &def);
         let svc = Arc::clone(ts.services());
         let tenant: TenantId = ts.tenant;
         let store = LogicStore::default();
@@ -718,29 +722,6 @@ impl PassSession {
                 .await?;
         }
         let version = store.next_version(&mut *conn, module.module_id).await?;
-        let detail = "validations on engine tables run on the language runtimes in the write path";
-        store
-            .add_version(
-                &mut *conn,
-                module.module_id,
-                version,
-                &NewVersion {
-                    source: &decl.body,
-                    signature: sig_json,
-                    catalog_version: catalog.version,
-                    tier: "engine",
-                    placement: json!({
-                        "tier": "engine",
-                        "reasons": [{"code": "validation.engine", "at": "source", "detail": detail}],
-                        "route": null,
-                        "objects": [def.name.clone()],
-                        "cost": 0,
-                    }),
-                    plsql: None,
-                    created_by: user.0,
-                },
-            )
-            .await?;
         let mut binding = store
             .binding(&mut *conn, module.module_id)
             .await?
@@ -760,14 +741,84 @@ impl PassSession {
         binding.events = events.join(",");
         binding.enforcement = Some("step".to_owned());
         "active".clone_into(&mut binding.state);
-        store.put_binding(&mut *conn, &binding).await?;
+        // Always a step first: a `CHECK` replaces it only once the table
+        // has the constraint (both run meanwhile: stricter, never weaker).
+        binding.binding_id = store.put_binding(&mut *conn, &binding).await?;
+        let (check, no_check) = match check_ir
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|(f, bound)| check_form(f, bound, &events))
+        {
+            Ok((expr, message)) => (
+                Some((
+                    sprig_logic::enforce::check_name(binding.binding_id, version),
+                    expr,
+                    message,
+                )),
+                None,
+            ),
+            Err(why) => (None, Some(why)),
+        };
+        let detail = "validations on engine tables run on the language runtimes in the write path";
+        store
+            .add_version(
+                &mut *conn,
+                module.module_id,
+                version,
+                &NewVersion {
+                    source: &decl.body,
+                    signature: sig_json,
+                    catalog_version: catalog.version,
+                    tier: "engine",
+                    placement: json!({
+                        "tier": "engine",
+                        "reasons": [{"code": "validation.engine", "at": "source", "detail": detail}],
+                        "route": null,
+                        "objects": [def.name.clone()],
+                        "cost": 0,
+                        "check_message": check.as_ref().map(|c| c.2.clone()),
+                    }),
+                    plsql: None,
+                    created_by: user.0,
+                },
+            )
+            .await?;
         sprig_logic::rollout::clear(&mut *conn, module.module_id).await?;
         store
             .activate(&mut *conn, module.module_id, version, catalog.version)
             .await?;
         conn.commit().await?;
         invalidate(tenant.0);
-        let mut notes = vec![format!(
+        let mut notes = Vec::new();
+        let old_checks = lc_checks_of(&def, binding.binding_id);
+        let enforced = Box::pin(self.validation_check(
+            cx,
+            (db, &def.name, &decl.name),
+            &mut binding,
+            check.as_ref(),
+            &old_checks,
+        ))
+        .await;
+        match enforced {
+            Ok(Some(name)) => notes.push(format!(
+                "validation {} version {version} is the table's CHECK constraint {name}",
+                decl.name
+            )),
+            Ok(None) => {
+                if let Some(why) = &no_check {
+                    notes.push(format!(
+                        "validation {} version {version} has no CHECK form ({why}): it runs as a \
+                         step",
+                        decl.name
+                    ));
+                }
+            }
+            Err(e) => notes.push(format!(
+                "validation {} version {version} runs as a step: its CHECK form wasn't added ({})",
+                decl.name, e.message
+            )),
+        }
+        notes.insert(0, format!(
             "validation {} version {version} on {}.{} ({}): checked before each row is written, \
              on the {} runtime",
             decl.name,
@@ -775,7 +826,7 @@ impl PassSession {
             def.name,
             events.join(", "),
             decl.runtime.as_str()
-        )];
+        ));
         if decl.rollout.is_some() {
             notes.push(format!(
                 "SPRIG_ROLLOUT doesn't apply to validations: version {version} checks every write \
@@ -785,6 +836,142 @@ impl PassSession {
         tracing::info!(%tenant, module = module.module_id, version, table = %def.name, name = %decl.name, "validation on an engine table deployed");
         Ok(notes)
     }
+}
+
+impl PassSession {
+    /// After a validation's records committed as a step: adds its `CHECK`
+    /// form `check` (name, expression, message) to table `(db, table)`
+    /// and drops `old` (its earlier versions' constraints) in one `ALTER
+    /// TABLE`, then records the binding as `check`. Returns the new
+    /// constraint's name; `None` when there is none to add.
+    ///
+    /// # Errors
+    /// The `ALTER`'s (the validation stays a step) or the records'.
+    async fn validation_check(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        (db, table, validation): (&str, &str, &str),
+        binding: &mut sprig_logic::catalog::BindingRow,
+        check: Option<&(String, String, String)>,
+        old: &[String],
+    ) -> Result<Option<String>> {
+        if check.is_none() && old.is_empty() {
+            return Ok(None);
+        }
+        let q = |n: &str| format!("`{}`", n.replace('`', "``"));
+        let mut parts: Vec<String> = old
+            .iter()
+            .map(|n| format!("DROP CONSTRAINT {}", q(n)))
+            .collect();
+        if let Some((name, expr, _)) = check {
+            parts.push(format!("ADD CONSTRAINT {} CHECK ({expr})", q(name)));
+        }
+        let alter = format!("ALTER TABLE {}.{} {}", q(db), q(table), parts.join(", "));
+        let wire = Wire {
+            persona: self.persona,
+            caps: cx.proto.caps,
+        };
+        self.engine_db(
+            cx,
+            DbOp {
+                shape: Shape::Exec,
+                sql: alter,
+            },
+            wire,
+        )
+        .await?;
+        let Some((name, _, message)) = check else {
+            return Ok(None);
+        };
+        sprig_logic::triggers::remember_check(name, validation, message);
+        let ts = self
+            .tenant
+            .as_deref()
+            .ok_or_else(|| SprigError::internal("no tenant"))?;
+        let svc = Arc::clone(ts.services());
+        let tenant = ts.tenant;
+        let mut conn = svc.records.begin(tenant).await?;
+        binding.enforcement = Some("check".to_owned());
+        LogicStore::default()
+            .put_binding(&mut *conn, binding)
+            .await?;
+        conn.commit().await?;
+        invalidate(tenant.0);
+        Ok(Some(name.clone()))
+    }
+}
+
+/// The `CHECK` constraints of validation binding `binding` table `def`
+/// holds (`sprig_lc<binding>_v<version>`).
+pub(in crate::exec) fn lc_checks_of(def: &TableDef, binding: u64) -> Vec<String> {
+    let prefix = format!("sprig_lc{binding}_v");
+    def.checks
+        .iter()
+        .filter(|c| {
+            c.name
+                .strip_prefix(&prefix)
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// A validation's `CHECK` form: its expression (true when the row is
+/// accepted) and message. As `sprig_logic::enforce::plan_validation`
+/// (`FOR INSERT, UPDATE`, only the new row's columns, one constant
+/// message), except that a path failing at run time (39866: an argument
+/// its KIRun schema refuses, such as a `NULL`) refuses the row too, with
+/// the validation's message.
+fn check_form(
+    f: &sprig_logic::compiler::ir::Function,
+    bound: &[sprig_logic::enforce::Bound],
+    events: &[String],
+) -> std::result::Result<(String, String), String> {
+    use sprig_logic::compiler::pure::{Sql, reject_check_refusing_failures};
+    if !(events.iter().any(|e| e == "insert") && events.iter().any(|e| e == "update")) {
+        return Err("a CHECK covers INSERT and UPDATE together".into());
+    }
+    let mut row = Vec::with_capacity(bound.len());
+    for (b, p) in bound.iter().zip(&f.params) {
+        match b {
+            sprig_logic::enforce::Bound::New(c) => row.push(Some(Sql {
+                text: format!("`{}`", c.replace('`', "``")),
+                ty: p.ty,
+            })),
+            _ => return Err("it reads the row before the write or the operation".into()),
+        }
+    }
+    let (cond, message) = reject_check_refusing_failures(f, &row)?;
+    Ok((format!("NOT ({cond})"), message))
+}
+
+/// A validation's IR and its parameters' binding to `def`'s columns, for
+/// its `CHECK` form; why not when it has no compiled form.
+fn check_form_ir(
+    decl: &Declaration,
+    def: &TableDef,
+) -> std::result::Result<
+    (
+        sprig_logic::compiler::ir::Function,
+        Vec<sprig_logic::enforce::Bound>,
+    ),
+    String,
+> {
+    use sprig_logic::compiler::{Options, StaticColumns, compile, ir::Ty};
+    let mut cols = StaticColumns::new();
+    for c in &def.columns {
+        // Only the names matter here: the parameters' own types type the
+        // condition.
+        cols.add(&def.name, &c.name, Ty::Str);
+    }
+    let compiled =
+        compile(decl.runtime, &decl.body, &cols, &Options::default()).map_err(|e| e.message)?;
+    if let Some(r) = compiled.analysis.reasons.first() {
+        return Err(format!("{}: {}", r.code, r.detail));
+    }
+    let f = compiled.ir.ok_or("no compiled form")?;
+    let bound = sprig_logic::enforce::bind_row(&f, &def.name, &cols).map_err(|e| e.message)?;
+    Ok((f, bound))
 }
 
 #[cfg(test)]

@@ -531,11 +531,7 @@ impl PassSession {
             .collect();
         // The table's columns on each shard, invisible ones marked: the
         // views name them.
-        let mut probe = super::logic_bound::CtlShards {
-            list: list.clone(),
-            conns: HashMap::new(),
-            locator: Arc::clone(&svc.locator),
-        };
+        let mut probe = super::logic_bound::CtlShards { list: list.clone() };
         let mut columns: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         let mut hidden: Vec<String> = Vec::new();
         // A key-value namespace's element tables next to it, each
@@ -654,11 +650,7 @@ impl PassSession {
             plan.push((schema.clone(), stmts, triggers));
         }
         let _ = persona;
-        let mut shards = super::logic_bound::CtlShards {
-            list,
-            conns: HashMap::new(),
-            locator: Arc::clone(&svc.locator),
-        };
+        let mut shards = super::logic_bound::CtlShards { list };
         // Policies with subtree functions read
         // `__sprig_sys.__sprig_subtree_v` in MariaDB; a view naming it can't
         // be created before it exists.
@@ -686,11 +678,7 @@ impl PassSession {
         // `sprig_ctl`, never the other way round).
         let list = std::mem::take(&mut shards.list);
         drop(shards);
-        let mut shards = super::logic_bound::CtlShards {
-            list,
-            conns: HashMap::new(),
-            locator: Arc::clone(&svc.locator),
-        };
+        let mut shards = super::logic_bound::CtlShards { list };
         for (schema, _, triggers) in &plan {
             if triggers.is_empty() {
                 continue;
@@ -840,11 +828,7 @@ impl PassSession {
             .ext
             .get::<sprig_inherit::InheritState>(sprig_inherit::MODULE)
             .is_some_and(|st| st.object(object).is_some());
-        let mut shards = super::logic_bound::CtlShards {
-            list: list.clone(),
-            conns: HashMap::new(),
-            locator: Arc::clone(&ts.services().locator),
-        };
+        let mut shards = super::logic_bound::CtlShards { list: list.clone() };
         let mut complete = !list.is_empty();
         for (schema, _) in &list {
             let s = shards.session(schema).await?;
@@ -1134,6 +1118,89 @@ impl PassSession {
             Some(bit) => r.new_row_check(k, bit, qual).map(Some),
             None => sprig_sql::rls::Resolver::predicate(&r, k, cmds, qual).map(Some),
         }
+    }
+
+    /// The five conditions row-level security's key filter evaluates on
+    /// `db`.`table` (a Redis database's or namespace's key table,
+    /// `http::kv::keyfilter`, SE1430), each rendered as
+    /// [`Self::rls_row_predicate`] renders it, from one set of the
+    /// session's values at one catalog snapshot; with the expression
+    /// engine's view of the session (`collation`: its handshake's).
+    /// `Ok(None)`: no policy binds the session there.
+    ///
+    /// # Errors
+    /// The policy's (39364), the subtree binding's.
+    pub(super) async fn rls_policy_texts(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        table: &str,
+        qual: &str,
+        collation: u16,
+    ) -> Result<Option<crate::tenant::rls::PolicyTexts>> {
+        use sprig_auth::authz::rls::cmd;
+        use sprig_sql::rls::Cmd;
+        if crate::tenant::rls::is_exempt(session) {
+            return Ok(None);
+        }
+        let (lex, _) = self.lex_opts();
+        let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
+        let login;
+        let sv = if let Some(v) = self.sv() {
+            v
+        } else {
+            login = crate::session::vars::SessionVars::login(self.persona, collation, None);
+            &login
+        };
+        let get = |k: &str| sv.vars.get(k).map(String::as_str);
+        // As the engine path's statements see the session
+        // (`engine_vars_read`).
+        let seed = crate::engine::general::Seed::from_vars(
+            mysql,
+            &crate::engine::assign::Env::from_vars(mysql, get("sql_mode"), get("time_zone")),
+            |k: &str| match (k, &sv.client_sql_mode) {
+                ("sql_mode", Some(m)) if mysql => Some(m.as_str()),
+                _ => get(k),
+            },
+        );
+        let Some(ts) = self.tenant.as_deref() else {
+            return Ok(None);
+        };
+        let Some(cat) = ts.catalog().cloned() else {
+            return Ok(None);
+        };
+        if !RlsState::of(&cat).is_some_and(RlsState::any_enabled) {
+            return Ok(None);
+        }
+        let p = crate::tenant::authz::privileges(ts, &cat);
+        let Some(rls) = p.row_policies() else {
+            return Ok(None);
+        };
+        if rls.is_empty() {
+            return Ok(None);
+        }
+        let mut values = SessionValues::of(ts, &cat);
+        Box::pin(crate::tenant::rls::bind_tree(ts, &cat, &rls, &mut values)).await?;
+        let tree = values.subtree.is_some() || values.managed.is_some();
+        let lctn = ts.lower_case_table_names();
+        let none = std::collections::HashSet::new();
+        let temp = |_: Option<&str>, _: &str| false;
+        let r = Resolve::new(&cat, &rls, None, lctn, &temp, &values, lex, &none);
+        let Some(k) = sprig_sql::rls::Resolver::protected(&r, Some(db), table) else {
+            return Ok(None);
+        };
+        let using = |c: Cmd| sprig_sql::rls::Resolver::predicate(&r, k, &[c], qual);
+        Ok(Some(crate::tenant::rls::PolicyTexts {
+            select: using(Cmd::Select)?,
+            update: using(Cmd::Update)?,
+            delete: using(Cmd::Delete)?,
+            update_check: r.new_row_check(k, cmd::UPDATE, qual)?,
+            insert_check: r.new_row_check(k, cmd::INSERT, qual)?,
+            version: cat.version,
+            tree,
+            session: seed.session,
+            no_backslash_escapes: lex.no_backslash_escapes,
+        }))
     }
 
     /// The names a statement of the session may not name under its
@@ -1838,11 +1905,7 @@ impl PassSession {
                 .clone()
                 .map(|t| vec![(t, own_cluster.clone())])
                 .unwrap_or_default();
-            let mut shards = super::logic_bound::CtlShards {
-                list: list.clone(),
-                conns: HashMap::new(),
-                locator: Arc::clone(&svc.locator),
-            };
+            let mut shards = super::logic_bound::CtlShards { list: list.clone() };
             let mut ok = !list.is_empty();
             for (schema, _) in &list {
                 let r = repoint_one(

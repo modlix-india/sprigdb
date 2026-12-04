@@ -1,6 +1,5 @@
 //! `search.*` settings, registered here so
-//! every process that runs search (gateways, workers with the search
-//! role) reads the same keys. Process scope (dc and global) for now.
+//! every gateway reads the same keys. Process scope (dc and global) for now.
 
 use std::borrow::Cow;
 
@@ -26,16 +25,6 @@ macro_rules! key {
 }
 
 key!(
-    /// `search.commit_interval_ms`.
-    COMMIT_INTERVAL_MS: u64 = "search.commit_interval_ms", 500, HardBounds::range(10, 60_000),
-    "Tantivy commit period"
-);
-key!(
-    /// `search.max_lag_ms`.
-    MAX_LAG_MS: u64 = "search.max_lag_ms", 1000, HardBounds::range(10, 3_600_000),
-    "Target freshness"
-);
-key!(
     /// `search.wait_timeout_ms`.
     WAIT_TIMEOUT_MS: u64 = "search.wait_timeout_ms", 2000, HardBounds::range(0, 600_000),
     "Longest consistency wait"
@@ -56,19 +45,9 @@ key!(
     "Hits read per query"
 );
 key!(
-    /// `search.max_expansions`.
-    MAX_EXPANSIONS: u64 = "search.max_expansions", 50, HardBounds::range(1, 10_000),
-    "Terms per fuzzy or prefix term"
-);
-key!(
     /// `search.highlight_chars`.
     HIGHLIGHT_CHARS: u64 = "search.highlight_chars", 150, HardBounds::range(20, 10_000),
     "Fragment length"
-);
-key!(
-    /// `search.writer_memory_mb`.
-    WRITER_MEMORY_MB: u64 = "search.writer_memory_mb", 32, HardBounds::range(15, 4096),
-    "Tantivy writer budget per partition"
 );
 key!(
     /// `search.fulltext_ddl`.
@@ -81,17 +60,6 @@ key!(
     "Search indexes per object"
 );
 
-key!(
-    /// `search.copies`: copies of each index on workers with
-    /// the search role; 0 keeps a copy in each gateway that uses the index.
-    COPIES: u64 = "search.copies", 2, HardBounds::range(0, 8),
-    "Copies per partition, on different workers"
-);
-key!(
-    /// `search.query_timeout_ms`.
-    QUERY_TIMEOUT_MS: u64 = "search.query_timeout_ms", 5000, HardBounds::range(100, 600_000),
-    "Per partition"
-);
 key!(
     /// `search.overfetch_factor`.
     OVERFETCH_FACTOR: u64 = "search.overfetch_factor", 3, HardBounds::range(1, 100),

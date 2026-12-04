@@ -1829,6 +1829,80 @@ pub(crate) fn contains_fn(nodes: Vec<Node>, env: Env<'_>) -> Result<Node> {
     ))
 }
 
+/// `JSON_CONTAINS_PATH(doc, 'one' | 'all', path, ...)`: whether the
+/// document has a value at one (or every) path (SE1390). MySQL reads the
+/// paths in order and stops at the answer (a `NULL` or bad path after it
+/// isn't read); MariaDB reads every argument first (any `NULL` or bad path:
+/// `NULL`). A mode other than `one`/`all` (any case): MySQL 3154, MariaDB
+/// `NULL` with warning 4046.
+pub(crate) fn contains_path(nodes: Vec<Node>, env: Env<'_>) -> Result<Node> {
+    const F: &str = "json_contains_path";
+    if nodes.len() < 3 {
+        return Err(SqlError::param_count("JSON_CONTAINS_PATH"));
+    }
+    let maria = env.maria();
+    Ok(Node::new(
+        ExprType::int(1, false).nullable(),
+        F,
+        move |ctx, row| {
+            let Some(d) = doc(ctx, &nodes[0], row, maria, F, 1)? else {
+                return Ok(Value::Null);
+            };
+            let Some(mode) = text(nodes[1].eval(ctx, row)?) else {
+                return Ok(Value::Null);
+            };
+            let all = if mode.eq_ignore_ascii_case(b"all") {
+                true
+            } else if mode.eq_ignore_ascii_case(b"one") {
+                false
+            } else if maria {
+                ctx.warn(
+                    4046,
+                    format!("Argument 2 to function '{F}' must be \"one\" or \"all\"."),
+                );
+                return Ok(Value::Null);
+            } else {
+                return Err(SqlError::new(
+                    3154,
+                    "42000",
+                    format!("The oneOrAll argument to {F} may take these values: 'one' or 'all'."),
+                ));
+            };
+            let has = |p: &[Leg]| {
+                let mut found = Vec::new();
+                select(&d, p, &mut found);
+                !found.is_empty()
+            };
+            if maria {
+                let mut paths = Vec::with_capacity(nodes.len() - 2);
+                for (i, p) in nodes[2..].iter().enumerate() {
+                    let Some(p) = path(ctx, p, row, maria, F, i + 3)? else {
+                        return Ok(Value::Null);
+                    };
+                    paths.push(p);
+                }
+                let hit = if all {
+                    paths.iter().all(|p| has(p))
+                } else {
+                    paths.iter().any(|p| has(p))
+                };
+                return Ok(Value::Int(i64::from(hit)));
+            }
+            for (i, p) in nodes[2..].iter().enumerate() {
+                let Some(p) = path(ctx, p, row, maria, F, i + 3)? else {
+                    return Ok(Value::Null);
+                };
+                match (has(&p), all) {
+                    (true, false) => return Ok(Value::Int(1)),
+                    (false, true) => return Ok(Value::Int(0)),
+                    _ => {}
+                }
+            }
+            Ok(Value::Int(i64::from(all)))
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

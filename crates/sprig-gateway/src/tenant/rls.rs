@@ -37,7 +37,6 @@ use sprig_auth::authz::rls::{
 };
 use sprig_auth::authz::{Action, AuthzState, Grantee, SessionGrants, Target};
 use sprig_catalog::ddl::{database_key, object_key};
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::store::{DbState, Namespace, ObjectKind, ObjectState};
 use sprig_catalog::{ChangeOpts, Freshness, TenantCatalog, VersionKind};
 use sprig_common::ids::{DbId, ObjectId};
@@ -846,6 +845,34 @@ fn simulated() -> Option<Arc<Simulated>> {
     SIMULATED.try_with(Arc::clone).ok()
 }
 
+/// A session's row-level security conditions on a key table (a Redis
+/// database's `db<n>`, a namespace's `<ns>`), rendered once for the key
+/// filter (`http::kv::keyfilter`, SE1430): each is the text the SQL path's
+/// rewrite or write check uses, the session's values bound as literals.
+#[derive(Debug, Clone)]
+pub struct PolicyTexts {
+    /// `SELECT`'s `USING`.
+    pub select: String,
+    /// `UPDATE`'s `USING`.
+    pub update: String,
+    /// `DELETE`'s `USING`.
+    pub delete: String,
+    /// `UPDATE`'s `WITH CHECK` on the new row.
+    pub update_check: String,
+    /// `INSERT`'s `WITH CHECK` on the new row.
+    pub insert_check: String,
+    /// The catalog snapshot they were rendered at.
+    pub version: u64,
+    /// They bound `SPRIG_TENANT_IN_SUBTREE` or `SPRIG_TENANT_MANAGED`
+    /// values (a cache of a few seconds, not the catalog).
+    pub tree: bool,
+    /// The expression engine's view of the session the SQL path evaluates
+    /// them in.
+    pub session: sprig_exec::Session,
+    /// They are written for `NO_BACKSLASH_ESCAPES`.
+    pub no_backslash_escapes: bool,
+}
+
 /// The values a statement's predicates bind (the session functions).
 pub struct SessionValues {
     current_user: String,
@@ -860,11 +887,6 @@ pub struct SessionValues {
     pub subtree: Option<Arc<Vec<u64>>>,
     /// `SPRIG_TENANT_MANAGED`: the tenants the user administers.
     pub managed: Option<Arc<Vec<u64>>>,
-    /// The subtree is above `rls.inline_subtree_max`: it is read from
-    /// `__sprig_sys.__sprig_subtree_v`.
-    pub subtree_table: bool,
-    /// Likewise the managed tenants (an administrator's subtree).
-    pub managed_table: bool,
 }
 
 impl SessionValues {
@@ -897,8 +919,6 @@ impl SessionValues {
             },
             subtree: None,
             managed: None,
-            subtree_table: false,
-            managed_table: false,
         }
     }
 
@@ -949,8 +969,9 @@ impl SessionValues {
                 "attrs": self.attrs.clone().unwrap_or(serde_json::Value::Null),
                 "sub": self.subtree.as_deref().cloned().unwrap_or_default(),
                 "man": self.managed.as_deref().cloned().unwrap_or_default(),
-                "subt": u8::from(self.subtree_table),
-                "mant": u8::from(self.managed_table),
+                // The subtree is always inline now (SE1216).
+                "subt": 0,
+                "mant": 0,
             }
         });
         v.to_string()
@@ -1140,8 +1161,8 @@ impl<'a> Resolve<'a> {
             attr: &attr,
             subtree: self.values.subtree.as_deref().map(Vec::as_slice),
             managed: self.values.managed.as_deref().map(Vec::as_slice),
-            subtree_table: self.values.subtree_table,
-            managed_table: self.values.managed_table,
+            subtree_table: false,
+            managed_table: false,
             no_backslash_escapes: nbe,
         };
         let sim = simulated();
@@ -1334,114 +1355,6 @@ pub fn policy_reads(cat: &TenantCatalog, objects: &[ObjectId], lex: &LexOptions)
     out
 }
 
-/// What this process last wrote to `__sprig_sys.__sprig_subtree`, by
-/// (tenant, cluster): a hash of the subtree.
-type SubtreeApplied = std::sync::Mutex<HashMap<(u64, String), u64>>;
-
-fn subtree_applied() -> &'static SubtreeApplied {
-    static C: std::sync::OnceLock<SubtreeApplied> = std::sync::OnceLock::new();
-    C.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-/// Brings tenant `tenant`'s rows of `__sprig_sys.__sprig_subtree` on
-/// `cluster` to `tree`, when they differ from what this process last wrote:
-/// creates the table and its `PUBLIC` view if needed, then deletes the rows
-/// no longer in the tree and inserts the new ones, in one transaction.
-/// Idempotent, so gateways may sync the same tenant at once.
-///
-/// # Errors
-/// The cluster's.
-pub async fn subtree_sync(
-    svc: &super::TenantServices,
-    tenant: u64,
-    tree: &[u64],
-    cluster: &sprig_common::ids::ClusterId,
-) -> Result<()> {
-    use mysql_async::prelude::Queryable;
-    use std::hash::{Hash, Hasher};
-    let h = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        tree.hash(&mut h);
-        h.finish()
-    };
-    let key = (tenant, cluster.to_string());
-    if subtree_applied()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        == Some(&h)
-    {
-        return Ok(());
-    }
-    // The tenant's row policies read these rows inside its own writes, so
-    // a held branch can hold them: for a tenant on Sprig 2PC's relay path
-    // they change through the relay writer.
-    let pool = svc
-        .locator
-        .tenant_ctl_pool(sprig_common::ids::TenantId(tenant), cluster)
-        .await?;
-    let mut c = pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            format!("sprig_ctl on {cluster}: {e}"),
-        )
-    })?;
-    let fail = |e: mysql_async::Error| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            format!("tenant subtree on {cluster}: {e}"),
-        )
-    };
-    for q in sprig_sql::rls::subtree::setup_sql() {
-        c.query_drop(q).await.map_err(fail)?;
-    }
-    let t = format!(
-        "`{}`.`{}`",
-        sprig_sql::rls::subtree::SYS_SCHEMA,
-        sprig_sql::rls::subtree::TABLE
-    );
-    let have: Vec<u64> = c
-        .exec(
-            format!("SELECT `descendant` FROM {t} WHERE `ancestor` = ?"),
-            (tenant,),
-        )
-        .await
-        .map_err(fail)?;
-    let have: std::collections::BTreeSet<u64> = have.into_iter().collect();
-    let want: std::collections::BTreeSet<u64> = tree.iter().copied().collect();
-    let gone: Vec<u64> = have.difference(&want).copied().collect();
-    let new: Vec<u64> = want.difference(&have).copied().collect();
-    let mut tx = c
-        .start_transaction(mysql_async::TxOpts::default())
-        .await
-        .map_err(fail)?;
-    for chunk in gone.chunks(1000) {
-        let ids: Vec<String> = chunk.iter().map(u64::to_string).collect();
-        tx.query_drop(format!(
-            "DELETE FROM {t} WHERE `ancestor` = {tenant} AND `descendant` IN ({})",
-            ids.join(", ")
-        ))
-        .await
-        .map_err(fail)?;
-    }
-    for chunk in new.chunks(1000) {
-        let rows: Vec<String> = chunk.iter().map(|d| format!("({tenant}, {d})")).collect();
-        tx.query_drop(format!(
-            "INSERT IGNORE INTO {t} (`ancestor`, `descendant`) VALUES {}",
-            rows.join(", ")
-        ))
-        .await
-        .map_err(fail)?;
-    }
-    tx.commit().await.map_err(fail)?;
-    tracing::info!(tenant, %cluster, tenants = tree.len(), added = new.len(), removed = gone.len(), "tenant subtree written for row-level security");
-    subtree_applied()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, h);
-    Ok(())
-}
-
 /// Subtrees by root tenant, with when they were read.
 type SubtreeCache = std::sync::Mutex<HashMap<u64, (std::time::Instant, Arc<Vec<u64>>)>>;
 
@@ -1511,13 +1424,6 @@ async fn bind_tree_values(
     let tree = tree_binding(ts, cat).await?;
     let p = super::authz::privileges(ts, cat);
     let admin = p.unrestricted() || p.allows(Action::TenantAdmin, Target::Tenant);
-    if tree.table {
-        values.subtree = None;
-        values.subtree_table = true;
-        values.managed_table = admin;
-        values.managed = (!admin).then(|| Arc::new(Vec::new()));
-        return Ok(());
-    }
     values.managed = Some(if admin {
         Arc::clone(&tree.tree)
     } else {
@@ -1572,8 +1478,8 @@ pub async fn bind_session_functions(
         attr: &attr,
         subtree: values.subtree.as_deref().map(Vec::as_slice),
         managed: values.managed.as_deref().map(Vec::as_slice),
-        subtree_table: values.subtree_table,
-        managed_table: values.managed_table,
+        subtree_table: false,
+        managed_table: false,
         no_backslash_escapes: nbe,
     };
     expr::bind_statement(text, lex, &b)
@@ -1584,18 +1490,14 @@ pub async fn bind_session_functions(
 pub struct TreeBinding {
     /// The tenant and its descendants.
     pub tree: Arc<Vec<u64>>,
-    /// Above `rls.inline_subtree_max`: read from
-    /// `__sprig_sys.__sprig_subtree_v` (written to the tenant's clusters
-    /// now), not inlined.
-    pub table: bool,
 }
 
-/// The session tenant's subtree, written to `__sprig_sys.__sprig_subtree`
-/// on the tenant's clusters when it is above `rls.inline_subtree_max`.
+/// The session tenant's subtree, inlined into the statements that read
+/// it.
 ///
 /// # Errors
-/// The directory's; 39366 above the limit before the tenant's clusters
-/// are known.
+/// The directory's; 39366 above `rls.inline_subtree_max` (the larger
+/// subtrees went to a MariaDB table, SE1216).
 pub async fn tree_binding(ts: &TenantSession, cat: &TenantCatalog) -> Result<TreeBinding> {
     let svc = ts.services();
     let tree = subtree(svc, ts.tenant).await?;
@@ -1605,12 +1507,18 @@ pub async fn tree_binding(ts: &TenantSession, cat: &TenantCatalog) -> Result<Tre
         Some(&cat.settings),
     );
     if tree.len() as u64 <= max {
-        return Ok(TreeBinding { tree, table: false });
+        return Ok(TreeBinding { tree });
     }
-    // A large subtree goes to `__sprig_sys.__sprig_subtree` on the
-    // tenant's cluster, and the statement reads it there.
-    subtree_sync(svc, ts.tenant.0, &tree, &ts.principal.backend.cluster).await?;
-    Ok(TreeBinding { tree, table: true })
+    // A larger subtree went to `__sprig_sys.__sprig_subtree` on the
+    // tenant's MariaDB cluster, which isn't served (SE1216).
+    Err(SprigError::new(
+        SprigCode::RlsUnsupported,
+        format!(
+            "the tenant's subtree has {} tenants, above rls.inline_subtree_max ({max}): \
+             raise rls.inline_subtree_max",
+            tree.len()
+        ),
+    ))
 }
 
 // Change sinks over a table are not paused when its policies come to bind
@@ -2028,7 +1936,7 @@ pub fn definer_contexts(
         // and it manages it when it administers the tenant.
         let admin = c.everything || c.allows(Action::TenantAdmin, Target::Tenant);
         let inline = |on: bool| -> Vec<u64> {
-            tree.filter(|t| on && !t.table)
+            tree.filter(|_| on)
                 .map(|t| t.tree.to_vec())
                 .unwrap_or_default()
         };
@@ -2051,8 +1959,9 @@ pub fn definer_contexts(
                     "attrs": row.attributes.clone().unwrap_or(serde_json::Value::Null),
                     "sub": inline(true),
                     "man": inline(admin),
-                    "subt": u8::from(tree.is_some_and(|t| t.table)),
-                    "mant": u8::from(admin && tree.is_some_and(|t| t.table)),
+                    // The subtree is always inline now (SE1216).
+                    "subt": 0,
+                    "mant": 0,
                 }
             }),
         );
@@ -2071,31 +1980,6 @@ pub fn enforcement(svc: &super::TenantServices, cat: &TenantCatalog, db: DbId) -
             Some(&cat.settings),
         )
         .into_owned()
-}
-
-/// A hash of `rls.backend_enforcement` at every database with a protected
-/// table (0 without row-level security): the backend reconcile's key, so
-/// a change narrows or widens grants at once.
-#[must_use]
-pub fn enforcement_digest(svc: &super::TenantServices, cat: &TenantCatalog) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let Some(state) = RlsState::of(cat).filter(|s| s.any_enabled()) else {
-        return 0;
-    };
-    let mut dbs: Vec<DbId> = state
-        .rows()
-        .security
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.db_id)
-        .collect();
-    dbs.sort_unstable();
-    dbs.dedup();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for d in dbs {
-        (d.0, enforcement(svc, cat, d)).hash(&mut h);
-    }
-    h.finish()
 }
 
 /// Whether table `object`'s reads go through its policy view.
@@ -2225,90 +2109,6 @@ pub fn view_swap(
     }
     v.temporary = ts.temp.iter().map(|(_, n)| n.clone()).collect();
     Some(Arc::new(v))
-}
-
-/// Narrows the tenant's wanted backend grants on `cluster` for policy
-/// views (`sprig_auth::authz::rls::narrow`): reads the relations of the
-/// databases with protected tables there, as `sprig_ctl`.
-///
-/// # Errors
-/// The cluster's.
-pub async fn narrow_backend(
-    svc: &super::TenantServices,
-    cat: &TenantCatalog,
-    cluster: &sprig_common::ids::ClusterId,
-    want: &mut sprig_auth::authz::backend::BackendState,
-) -> Result<()> {
-    use mysql_async::prelude::Queryable;
-    let Some(state) = RlsState::of(cat).filter(|s| s.any_enabled()) else {
-        return Ok(());
-    };
-    let (Some(authz), Some(auth)) = (AuthzState::of(cat), TenantAuth::of(cat)) else {
-        return Ok(());
-    };
-    // Databases with a protected table whose enforcement is `views`.
-    let mut dbs: Vec<DbId> = state
-        .rows()
-        .security
-        .iter()
-        .filter(|s| s.enabled && enforcement(svc, cat, s.db_id) == "views")
-        .map(|s| s.db_id)
-        .collect();
-    dbs.sort_unstable();
-    dbs.dedup();
-    if dbs.is_empty() {
-        return Ok(());
-    }
-    let pool = svc.locator.ctl_pool(cluster).await?;
-    let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            format!("sprig_ctl on {cluster}: {e}"),
-        )
-    })?;
-    let mut physical: Vec<(String, String)> = Vec::new();
-    for d in &dbs {
-        let like = format!("t{}\\_d{}\\_%", cat.tenant, d.0);
-        let rows: Vec<(String, String)> = conn
-            .exec(
-                "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA LIKE ? UNION ALL SELECT ROUTINE_SCHEMA, ROUTINE_NAME \
-                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA LIKE ? AND ROUTINE_NAME = ?",
-                (
-                    like.as_str(),
-                    like.as_str(),
-                    sprig_sql::rls::views::CTX_FUNCTION,
-                ),
-            )
-            .await
-            .map_err(|e| {
-                SprigError::new(SprigCode::BackendUnavailable, format!("{cluster}: {e}"))
-            })?;
-        physical.extend(rows);
-    }
-    // Policy views' definers (`user@host`): they keep the table.
-    let mut definers = HashSet::new();
-    for d in &dbs {
-        let like = format!("t{}\\_d{}\\_%", cat.tenant, d.0);
-        let rows: Vec<(String, String)> = conn
-            .exec(
-                "SELECT TABLE_NAME, DEFINER FROM information_schema.VIEWS \
-                 WHERE TABLE_SCHEMA LIKE ? AND TABLE_NAME LIKE '\\_\\_sprig\\_rls%'",
-                (like.as_str(),),
-            )
-            .await
-            .map_err(|e| {
-                SprigError::new(SprigCode::BackendUnavailable, format!("{cluster}: {e}"))
-            })?;
-        for (view, definer) in rows {
-            let user = definer.split('@').next().unwrap_or_default().to_owned();
-            definers.insert((user, view.to_lowercase()));
-        }
-    }
-    drop(conn);
-    let bound = sprig_auth::authz::rls::backend_bound(cat, authz, auth);
-    sprig_auth::authz::rls::narrow(want, cat, &bound, &physical, &definers);
-    Ok(())
 }
 
 /// DDL texts of views and routines by (tenant, object, schema version).

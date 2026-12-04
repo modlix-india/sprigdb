@@ -660,7 +660,6 @@ impl TextSearch for DocSearch {
             .await
             .map_err(|e| mongo(&e))?;
         self.saw(t, v);
-        s.forget(t, old.index_id);
         Ok(true)
     }
 

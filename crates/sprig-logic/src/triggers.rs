@@ -127,9 +127,14 @@ pub fn check_constraint_of(message: &str) -> Option<String> {
 pub fn map_check_error(e: SprigError) -> SprigError {
     // 4025 (`CONSTRAINT x failed`) or, on 11.8, 3819 (`Check constraint
     // 'x' is violated`).
+    // MariaDB's answer (a backend's), or the engine's own (a validation's
+    // `CHECK` form on an engine table).
     if !matches!(
         e.kind,
         ErrorKind::Backend {
+            errno: 4025 | 3819,
+            ..
+        } | ErrorKind::Standard {
             errno: 4025 | 3819,
             ..
         }

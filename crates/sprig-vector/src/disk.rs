@@ -389,8 +389,9 @@ struct ReadPool {
     tx: Mutex<std::sync::mpsc::Sender<ReadJob>>,
 }
 
-/// Readers per index.
-const READERS: usize = 8;
+/// Readers per index: enough for the widest beam (16), so one step's
+/// reads all go out at once.
+const READERS: usize = 16;
 
 impl ReadPool {
     fn new(file: &Arc<std::fs::File>, ub: usize, read_ns: &Arc<AtomicU64>) -> Self {
@@ -992,18 +993,27 @@ pub struct SearchOpts {
     pub rerank: usize,
     /// Reads of one step run in parallel.
     pub parallel_io: bool,
+    /// Paged walks keep `beam` reads in flight and rank each block as it
+    /// arrives, instead of waiting for a whole step's reads (no step waits
+    /// for its slowest read).
+    pub pipeline: bool,
 }
 
 impl SearchOpts {
-    /// For `k` results with a list of `ef`.
+    /// For `k` results with a list of `ef`: a beam of a quarter of the
+    /// list (4 to 16) with its reads kept in flight. At 10M x 768 with a
+    /// cold cache this took the p95 at ef 64 from 21.2 ms (beam 4, a step
+    /// at a time) to 9.3 ms (SE1460).
     #[must_use]
     pub fn new(k: usize, ef: usize) -> Self {
+        let l = ef.max(k);
         Self {
-            l: ef.max(k),
-            beam: 4,
+            l,
+            beam: (l / 4).clamp(4, 16),
             max_reads: 0,
             rerank: 0,
             parallel_io: true,
+            pipeline: true,
         }
     }
 }
@@ -1017,6 +1027,25 @@ pub struct SearchStats {
     pub records: usize,
     /// Blocks read from the file (cache misses).
     pub reads: usize,
+    /// Blocks found among the pinned ones.
+    pub pinned: usize,
+}
+
+/// Blocks kept in memory for good (the static cache): the medoid's
+/// nearest hops, which every walk starts through.
+#[derive(Default)]
+struct Pinned {
+    blocks: std::collections::HashMap<u64, Arc<[u8]>>,
+    bytes: u64,
+}
+
+impl std::fmt::Debug for Pinned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pinned")
+            .field("blocks", &self.blocks.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
 }
 
 /// The read-only, shared part: the file, codes, key index, links when
@@ -1041,6 +1070,13 @@ pub struct Shared {
     readers: std::sync::OnceLock<ReadPool>,
     /// Where its memory comes from.
     mem: RwLock<Arc<dyn IndexMemory>>,
+    /// Pinned blocks (never evicted, charged with the codes).
+    pinned: RwLock<Arc<Pinned>>,
+    /// Held while memory moves to another source or pinned blocks are
+    /// charged, so a pin and a `set_memory` never charge different sources.
+    charging: Mutex<()>,
+    /// Nodes a walk compares by code at its start besides the medoid.
+    entries: RwLock<Arc<[u32]>>,
 }
 
 /// Block reads slower than this on average go in parallel.
@@ -1055,8 +1091,21 @@ impl Shared {
         read_block(&self.file, u, self.h.unit_bytes, &self.read_ns)
     }
 
+    fn pinned_now(&self) -> Arc<Pinned> {
+        Arc::clone(&self.pinned.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Block `u` if memory holds it: pinned, or in the cache.
+    fn held(&self, pin: &Pinned, u: u64, st: &mut SearchStats) -> Option<Arc<[u8]>> {
+        if let Some(b) = pin.blocks.get(&u) {
+            st.pinned += 1;
+            return Some(Arc::clone(b));
+        }
+        self.cache.get(u)
+    }
+
     fn unit(&self, u: u64, st: &mut SearchStats) -> io::Result<Arc<[u8]>> {
-        if let Some(b) = self.cache.get(u) {
+        if let Some(b) = self.held(&self.pinned_now(), u, st) {
             return Ok(b);
         }
         let b = self.read_unit_uncached(u)?;
@@ -1068,9 +1117,10 @@ impl Shared {
 
     /// The blocks of `nodes`, misses read in parallel when asked.
     fn units(&self, nodes: &[u32], par: bool, st: &mut SearchStats) -> io::Result<Vec<Arc<[u8]>>> {
+        let pin = self.pinned_now();
         let mut out: Vec<Option<Arc<[u8]>>> = nodes
             .iter()
-            .map(|n| self.cache.get(self.h.unit_of(*n).0))
+            .map(|n| self.held(&pin, self.h.unit_of(*n).0, st))
             .collect();
         let miss: Vec<usize> = (0..nodes.len()).filter(|i| out[*i].is_none()).collect();
         if par && miss.len() > 1 && self.read_ns.load(Ordering::Relaxed) > PARALLEL_READ_NS {
@@ -1104,7 +1154,12 @@ impl Shared {
             }
         } else {
             for &i in &miss {
-                out[i] = Some(self.unit(self.h.unit_of(nodes[i]).0, st)?);
+                let u = self.h.unit_of(nodes[i]).0;
+                let b = self.read_unit_uncached(u)?;
+                self.cache.counted_read();
+                st.reads += 1;
+                self.cache.put(u, Arc::clone(&b));
+                out[i] = Some(b);
             }
         }
         Ok(out.into_iter().flatten().collect())
@@ -1154,9 +1209,195 @@ impl Shared {
         Arc::clone(&self.mem.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// The medoid and the nodes within `hops` links of it, nearest hops
+    /// first, as many as `max_bytes` of blocks hold.
+    ///
+    /// # Errors
+    /// A block can't be read or is damaged.
+    fn hop_nodes(&self, hops: usize, max_bytes: u64) -> io::Result<Vec<u32>> {
+        let ub = self.h.unit_bytes as u64;
+        let most = usize::try_from(max_bytes / ub.max(1)).unwrap_or(usize::MAX);
+        let mut nodes: Vec<u32> = Vec::new();
+        if hops > 0 && self.h.n > 0 && most > 0 {
+            let mut seen = std::collections::HashSet::new();
+            let mut level = vec![self.h.medoid];
+            seen.insert(self.h.medoid);
+            nodes.push(self.h.medoid);
+            for _ in 0..hops {
+                if nodes.len() >= most {
+                    break;
+                }
+                let units: Vec<u64> = level.iter().map(|n| self.h.unit_of(*n).0).collect();
+                let blocks = self.read_many(&units)?;
+                let mut next = Vec::new();
+                for (n, b) in level.iter().zip(&blocks) {
+                    for nb in self.rec(b, *n).links() {
+                        if u64::from(nb) < self.h.n && seen.insert(nb) {
+                            next.push(nb);
+                        }
+                    }
+                }
+                nodes.extend_from_slice(&next);
+                level = next;
+            }
+            nodes.truncate(most);
+        }
+        Ok(nodes)
+    }
+
+    /// Pins the blocks of `nodes` (see [`DiskIndex::pin_hops`]); empty
+    /// unpins. Returns the bytes pinned.
+    ///
+    /// # Errors
+    /// A block can't be read or is damaged (nothing is pinned then).
+    fn pin_nodes(&self, nodes: &[u32]) -> io::Result<u64> {
+        let mut units: Vec<u64> = nodes
+            .iter()
+            .filter(|n| u64::from(**n) < self.h.n)
+            .map(|n| self.h.unit_of(*n).0)
+            .collect();
+        units.sort_unstable();
+        units.dedup();
+        let bytes = units.len() as u64 * self.h.unit_bytes as u64;
+        let blocks = self.read_many(&units)?;
+        let _charging = self.charging.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = self.memory();
+        if bytes > 0 && !m.request(bytes, Priority::Compressed) {
+            tracing::warn!(index = %self.label(), bytes, "vector index: no memory to pin its first hops");
+            return Ok(0);
+        }
+        let p = Pinned {
+            blocks: units.into_iter().zip(blocks).collect(),
+            bytes,
+        };
+        let old = std::mem::replace(
+            &mut *self.pinned.write().unwrap_or_else(PoisonError::into_inner),
+            Arc::new(p),
+        );
+        m.release(old.bytes, Priority::Compressed);
+        Ok(bytes)
+    }
+
     /// What a search needs at least: codes, key index, dead marks.
     fn compressed_bytes(&self) -> u64 {
-        (self.codes.len() + self.keys.len() * 12) as u64 + self.h.n.div_ceil(8)
+        (self.codes.len() + self.keys.len() * 12) as u64
+            + self.h.n.div_ceil(8)
+            + self.pinned_now().bytes
+    }
+
+    /// Blocks `units`, read from the file on up to [`READERS`] threads
+    /// (not through the cache).
+    fn read_many(&self, units: &[u64]) -> io::Result<Vec<Arc<[u8]>>> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let per = units.len().div_ceil(READERS);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = units
+                .chunks(per)
+                .map(|c| {
+                    sc.spawn(move || {
+                        c.iter()
+                            .map(|u| self.read_unit_uncached(*u))
+                            .collect::<io::Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(units.len());
+            for h in hs {
+                out.extend(h.join().map_err(|_| bad("a block reader panicked"))??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Ranks node `n` of block `b` by its exact distance (a result unless
+    /// dead or filtered out) and adds its links by code distance.
+    #[allow(clippy::too_many_arguments)] // the walk's state
+    fn visit(
+        &self,
+        b: &[u8],
+        n: u32,
+        q: &[f32],
+        qt: &QueryTable,
+        beam: &mut Beam,
+        seen: &mut Seen,
+        keep: Option<Keep<'_>>,
+        dead: &dyn Fn(u32) -> bool,
+        res: &mut Vec<(f32, Arc<[u8]>)>,
+    ) {
+        let r = self.rec(b, n);
+        if !dead(n) && keep.is_none_or(|f| f(r.key())) {
+            res.push((r.l2sq(q), Arc::from(r.key())));
+        }
+        for nb in r.links() {
+            if u64::from(nb) < self.h.n && seen.first(nb) {
+                let d = qt.dist(self.code(nb));
+                if beam.admits(d) {
+                    beam.push(Near { d, n: nb });
+                }
+            }
+        }
+    }
+
+    /// The paged walk with up to `w` reads in flight: the nearest
+    /// unexpanded node goes out as soon as a read comes back, and each
+    /// block is ranked as it arrives. Blocks in memory are ranked at once.
+    #[allow(clippy::too_many_arguments)] // the walk's state
+    fn walk_pipelined(
+        &self,
+        q: &[f32],
+        qt: &QueryTable,
+        beam: &mut Beam,
+        seen: &mut Seen,
+        w: usize,
+        max_reads: usize,
+        keep: Option<Keep<'_>>,
+        dead: &dyn Fn(u32) -> bool,
+        res: &mut Vec<(f32, Arc<[u8]>)>,
+        st: &mut SearchStats,
+    ) -> io::Result<()> {
+        let pin = self.pinned_now();
+        let pool = self
+            .readers
+            .get_or_init(|| ReadPool::new(&self.file, self.h.unit_bytes, &self.read_ns));
+        let (btx, brx) = std::sync::mpsc::channel();
+        let mut next: Vec<Near> = Vec::with_capacity(1);
+        let mut flying = 0usize;
+        loop {
+            while flying < w && st.records < max_reads {
+                beam.next_w(1, &mut next);
+                let Some(x) = next.first().copied() else {
+                    break;
+                };
+                st.records += 1;
+                st.expanded += 1;
+                let u = self.h.unit_of(x.n).0;
+                if let Some(b) = self.held(&pin, u, st) {
+                    self.visit(&b, x.n, q, qt, beam, seen, keep, dead, res);
+                    continue;
+                }
+                pool.tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send((u, btx.clone(), x.n as usize))
+                    .map_err(|_| bad("block readers gone"))?;
+                flying += 1;
+            }
+            if flying == 0 {
+                return Ok(());
+            }
+            let (at, got) = brx.recv().map_err(|_| bad("block readers gone"))?;
+            flying -= 1;
+            // A failed read ends the search (the readers' answers still in
+            // flight go nowhere).
+            let b = got?;
+            let n = u32::try_from(at).map_err(|_| bad("node"))?;
+            self.cache.counted_read();
+            st.reads += 1;
+            self.cache.put(self.h.unit_of(n).0, Arc::clone(&b));
+            self.visit(&b, n, q, qt, beam, seen, keep, dead, res);
+        }
     }
 
     fn links_bytes(&self) -> u64 {
@@ -1194,6 +1435,15 @@ impl Shared {
             d: qt.dist(self.code(m)),
             n: m,
         });
+        let entries = Arc::clone(&self.entries.read().unwrap_or_else(PoisonError::into_inner));
+        for &e in entries.iter() {
+            if u64::from(e) < self.h.n && seen.first(e) {
+                let d = qt.dist(self.code(e));
+                if beam.admits(d) {
+                    beam.push(Near { d, n: e });
+                }
+            }
+        }
         let links = self
             .links
             .read()
@@ -1234,6 +1484,22 @@ impl Shared {
                 }
             }
             Ok(())
+        } else if o.pipeline
+            && o.parallel_io
+            && self.read_ns.load(Ordering::Relaxed) > PARALLEL_READ_NS
+        {
+            self.walk_pipelined(
+                q,
+                &qt,
+                &mut beam,
+                &mut seen,
+                o.beam.max(1),
+                max_reads,
+                keep,
+                dead,
+                &mut res,
+                st,
+            )
         } else {
             // Paged: read the W nearest unexpanded blocks a step.
             let mut step: Vec<Near> = Vec::with_capacity(o.beam.max(1));
@@ -1253,18 +1519,7 @@ impl Shared {
                 st.records += ids.len();
                 st.expanded += ids.len();
                 for (n, b) in ids.iter().zip(&blocks) {
-                    let r = self.rec(b, *n);
-                    if !dead(*n) && keep.is_none_or(|f| f(r.key())) {
-                        res.push((r.l2sq(q), Arc::from(r.key())));
-                    }
-                    for nb in r.links() {
-                        if u64::from(nb) < self.h.n && seen.first(nb) {
-                            let d = qt.dist(self.code(nb));
-                            if beam.admits(d) {
-                                beam.push(Near { d, n: nb });
-                            }
-                        }
-                    }
+                    self.visit(b, *n, q, &qt, &mut beam, &mut seen, keep, dead, &mut res);
                 }
             }
         };
@@ -1475,6 +1730,9 @@ impl DiskIndex {
             read_ns: Arc::new(AtomicU64::new(PARALLEL_READ_NS * 2)),
             readers: std::sync::OnceLock::new(),
             mem: RwLock::new(Arc::new(Unmetered)),
+            pinned: RwLock::new(Arc::new(Pinned::default())),
+            charging: Mutex::new(()),
+            entries: RwLock::new(Arc::from(Vec::new())),
         });
         if o.resident && !s.set_resident(true) {
             return Err(bad("links section damaged"));
@@ -1494,6 +1752,7 @@ impl DiskIndex {
     /// [`Priority::HotBlocks`].
     pub fn set_memory(&self, m: Arc<dyn IndexMemory>) {
         let s = &self.s;
+        let _charging = s.charging.lock().unwrap_or_else(PoisonError::into_inner);
         let resident = self.is_resident();
         let old = std::mem::replace(
             &mut *s.mem.write().unwrap_or_else(PoisonError::into_inner),
@@ -1518,6 +1777,87 @@ impl DiskIndex {
         let w: std::sync::Weak<dyn Elastic> =
             Arc::downgrade(&(Arc::clone(&self.s) as Arc<dyn Elastic>));
         g.join(w);
+    }
+
+    /// Pins the blocks of the medoid and of the nodes within `hops` links
+    /// of it, at most `max_bytes` of them (nearest hops first): every walk
+    /// starts there, so they are read from memory. The blocks are charged
+    /// with the codes ([`Priority::Compressed`]); a no from the node pins
+    /// nothing. `hops` 0 unpins. Returns the bytes pinned.
+    ///
+    /// # Errors
+    /// A block can't be read or is damaged (nothing is pinned then).
+    pub fn pin_hops(&self, hops: usize, max_bytes: u64) -> io::Result<u64> {
+        let nodes = self.hop_nodes(hops, max_bytes)?;
+        self.pin_nodes(&nodes)
+    }
+
+    /// The medoid and the nodes within `hops` links of it, nearest hops
+    /// first, as many as `max_bytes` of blocks hold.
+    ///
+    /// # Errors
+    /// A block can't be read or is damaged.
+    pub fn hop_nodes(&self, hops: usize, max_bytes: u64) -> io::Result<Vec<u32>> {
+        self.s.hop_nodes(hops, max_bytes)
+    }
+
+    /// Pins the blocks of `nodes` (see [`DiskIndex::pin_hops`]); empty
+    /// unpins. Returns the bytes pinned.
+    ///
+    /// # Errors
+    /// A block can't be read or is damaged (nothing is pinned then).
+    pub fn pin_nodes(&self, nodes: &[u32]) -> io::Result<u64> {
+        self.s.pin_nodes(nodes)
+    }
+
+    /// [`DiskIndex::pin_hops`] on a thread of its own, so an open doesn't
+    /// wait for the reads (searches meanwhile read those blocks as before).
+    pub fn pin_hops_soon(&self, hops: usize, max_bytes: u64) {
+        let s = Arc::clone(&self.s);
+        let _ = std::thread::Builder::new()
+            .name("sprig-vec-pin".into())
+            .spawn(move || {
+                if let Err(e) = s.hop_nodes(hops, max_bytes).and_then(|n| s.pin_nodes(&n)) {
+                    tracing::warn!(index = %s.label(), error = %e, "vector index: its first hops not pinned");
+                }
+            });
+    }
+
+    /// Bytes of pinned blocks.
+    #[must_use]
+    pub fn pinned_bytes(&self) -> u64 {
+        self.s.pinned_now().bytes
+    }
+
+    /// Walks also start from `nodes` (compared by code first, the nearest
+    /// kept in the list): a spread sample brings a walk near its query in
+    /// fewer hops than the medoid alone.
+    pub fn set_entries(&self, nodes: &[u32]) {
+        let n = self.s.h.n;
+        let v: Vec<u32> = nodes
+            .iter()
+            .copied()
+            .filter(|x| u64::from(*x) < n)
+            .collect();
+        *self
+            .s
+            .entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::from(v);
+    }
+
+    /// `count` nodes spread evenly over the file (a sample for
+    /// [`DiskIndex::set_entries`]).
+    #[must_use]
+    pub fn spread(&self, count: usize) -> Vec<u32> {
+        let n = self.s.h.n;
+        if count == 0 || n == 0 {
+            return Vec::new();
+        }
+        let c = (count as u64).min(n);
+        (0..c)
+            .map(|i| u32::try_from(i * n / c + n / (2 * c)).unwrap_or(0))
+            .collect()
     }
 
     /// The shared part (for the governor and tests).
@@ -1621,12 +1961,17 @@ impl DiskIndex {
             + links
             + self.s.cache.bytes() as usize
             + self.delta.bytes()
+            + self.pinned_bytes() as usize
     }
 
     /// The memory the index needs at least (paged, no cache), bytes.
     #[must_use]
     pub fn min_bytes(&self) -> usize {
-        self.s.codes.len() + self.s.keys.len() * 12 + self.dead.len() * 8 + self.delta.bytes()
+        self.s.codes.len()
+            + self.s.keys.len() * 12
+            + self.dead.len() * 8
+            + self.delta.bytes()
+            + self.pinned_bytes() as usize
     }
 
     /// The file's size, bytes.

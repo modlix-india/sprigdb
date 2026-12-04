@@ -102,6 +102,9 @@ pub(crate) struct CollWrite {
     pub odku: Option<Odku>,
     /// Tables the same `UPDATE` or `DELETE` writes (beside the collection).
     pub tables: Vec<TableTarget>,
+    /// What each item of `select` is, for how a number column of `tables`
+    /// stores a byte string value (SE1312, SE1471).
+    pub kinds: Vec<super::expr::ItemKind>,
 }
 
 /// `ON DUPLICATE KEY UPDATE` of an `INSERT` into a collection.
@@ -674,6 +677,7 @@ fn bind_insert(
         records_info,
         odku,
         tables: Vec::new(),
+        kinds: Vec::new(),
     })
 }
 
@@ -983,6 +987,10 @@ fn bind_change(cx: &BindCtx<'_>, text: &str, opts: LexOptions) -> Result<Option<
     let Some(mut g) = super::general::bind(cx, &stmt, Some(&select), Some(lock))? else {
         return Ok(None);
     };
+    let kinds = match &stmt {
+        Statement::Query(q) => super::expr::ItemKind::of_query(q),
+        _ => Vec::new(),
+    };
     let objects: HashSet<_> = tables.iter().map(|x| x.plan.table.object).collect();
     g.lock_each = Some(
         g.tables
@@ -1006,6 +1014,7 @@ fn bind_change(cx: &BindCtx<'_>, text: &str, opts: LexOptions) -> Result<Option<
         records_info: false,
         odku: None,
         tables,
+        kinds,
     }))
 }
 
@@ -1214,9 +1223,7 @@ impl Engine {
         // The tables the statement writes too: through the single-table
         // path, as a multi-table write's.
         if !w.tables.is_empty()
-            && let Err(e) = self
-                .table_writes(w, a.tenant, &rows.rows, tx, &mut counts)
-                .await
+            && let Err(e) = self.table_writes(w, a.tenant, &rows, tx, &mut counts).await
         {
             tx.rollback_statement();
             return Err(e);
@@ -1314,14 +1321,26 @@ impl Engine {
         &self,
         w: &CollWrite,
         tenant: u64,
-        rows: &[Vec<Datum>],
+        rows: &super::general::Rows,
         tx: &mut Tx,
         counts: &mut Counts,
     ) -> Result<()> {
+        use super::expr::ItemKind;
         let mut seen: Vec<HashSet<String>> = vec![HashSet::new(); w.tables.len()];
         let mut params: Vec<Datum> = Vec::new();
-        for row in rows {
-            for (t, seen) in w.tables.iter().zip(seen.iter_mut()) {
+        // How each target's values read as byte strings: as a multi-table
+        // write's (SE1312, SE1471).
+        let how = |i: usize| {
+            let kind = w.kinds.get(i).copied().unwrap_or(ItemKind::Column);
+            kind.bytes(rows.columns.get(i).is_some_and(|c| c.ty.hex))
+        };
+        let bytes: Vec<Vec<super::expr::BytesAs>> = w
+            .tables
+            .iter()
+            .map(|t| t.values.iter().map(|&i| how(i)).collect())
+            .collect();
+        for row in &rows.rows {
+            for ((t, seen), bytes) in w.tables.iter().zip(seen.iter_mut()).zip(&bytes) {
                 let key = &row[t.keys.clone()];
                 if !seen.insert(format!("{key:?}")) {
                     continue;
@@ -1329,7 +1348,9 @@ impl Engine {
                 params.clear();
                 params.extend(t.values.iter().map(|&i| row[i].clone()));
                 params.extend(key.iter().cloned());
-                let o = self.run_part(tenant, &t.plan, &params, false, tx).await?;
+                let o = self
+                    .run_part_with(tenant, &t.plan, &params, bytes, false, tx)
+                    .await?;
                 match w.kind {
                     Kind::Update => {
                         counts.matched += 1;

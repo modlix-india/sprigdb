@@ -23,7 +23,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use sprig_catalog::CatalogLocator;
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic::deploy::Session;
 use sprig_logic::engine::bridge::{self as eb, ColKind, Column, DbBridge, DbOp, Reply};
@@ -56,32 +55,22 @@ const MAX_LOOP_ITERATIONS: u64 = 100_000;
 /// `logic.compile_max_cost`'s default.
 const COMPILE_MAX_COST: u64 = 100_000;
 
-/// A deploy's `sprig_ctl` session, or none for an engine database (whose
-/// routines get nothing on MariaDB: an empty column list, and 39960 for a
-/// statement).
-#[derive(Clone)]
-enum Ctl {
-    Shared(super::logic_bound::SharedCtl),
-    None,
-}
+/// A deploy's MariaDB session: none, since every database is the
+/// engine's (its routines get nothing on MariaDB: an empty column list,
+/// and 39960 for a statement; SE1216).
+struct NoCtl;
 
 #[async_trait]
-impl Session for Ctl {
-    async fn exec(&mut self, sql: &str) -> Result<()> {
-        match self {
-            Ctl::Shared(c) => c.exec(sql).await,
-            Ctl::None => Err(SprigError::new(
-                SprigCode::NotOnEngine,
-                "an engine database's routines have nothing on MariaDB",
-            )),
-        }
+impl Session for NoCtl {
+    async fn exec(&mut self, _sql: &str) -> Result<()> {
+        Err(SprigError::new(
+            SprigCode::NotOnEngine,
+            "an engine database's routines have nothing on MariaDB",
+        ))
     }
 
-    async fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        match self {
-            Ctl::Shared(c) => c.rows(sql).await,
-            Ctl::None => Ok(Vec::new()),
-        }
+    async fn rows(&mut self, _sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        Ok(Vec::new())
     }
 }
 
@@ -199,20 +188,21 @@ impl PassSession {
         // An engine database's code runs on the engine tier: its tables
         // aren't in MariaDB, where a compiled version would run (SE79).
         let mut decl = decl;
-        let engine_db =
-            crate::engine::catalog::of(&catalog).is_some_and(|e| e.dbs.contains(&row.db_id));
-        if engine_db {
-            if decl.tier == sprig_logic::declare::TierPref::Mariadb {
-                return Err(SprigError::new(
-                    SprigCode::LogicTierUnavailable,
-                    format!(
-                        "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where \
-                         code runs on the engine tier"
-                    ),
-                ));
-            }
-            decl.tier = sprig_logic::declare::TierPref::Engine;
+        // A database that isn't the engine's had its code on MariaDB,
+        // which isn't served (SE1216).
+        if !crate::engine::catalog::of(&catalog).is_some_and(|e| e.dbs.contains(&row.db_id)) {
+            return Err(super::no_backend());
         }
+        if decl.tier == sprig_logic::declare::TierPref::Mariadb {
+            return Err(SprigError::new(
+                SprigCode::LogicTierUnavailable,
+                format!(
+                    "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where \
+                     code runs on the engine tier"
+                ),
+            ));
+        }
+        decl.tier = sprig_logic::declare::TierPref::Engine;
         // Every shard of the database:
         // a sharded database gets the routines on each, all or nothing.
         let shard_list = shard_list(ts, &self.target.cluster, &db, &row)?;
@@ -265,44 +255,10 @@ impl PassSession {
         // the MySQL persona (its `sql_mode` tracking resets it).
         let account = sprig_auth::authz::backend::account(tenant, user);
         let definer = format!("`{}`@`%`", account.replace('`', "``"));
-        // One `sprig_ctl` connection per cluster for the whole deploy,
-        // taken after the catalog's (see `GatewayLocator`'s pool order):
-        // the routines' creator, the shards' sessions and an automatic
-        // rollback's column reader share it. The catalog connection stays
-        // held across it: the deploy records its versions there around the
-        // routines' creation, in `sprig_logic`'s one pass.
-        let mut shards = (!single_shard).then(|| super::logic_bound::CtlShards {
-            list: shard_list.clone(),
-            conns: std::collections::HashMap::new(),
-            locator: Arc::clone(&svc.locator),
-        });
-        // An engine database has no MariaDB schema: its routines need no
-        // `sprig_ctl` connection, and its columns aren't MariaDB's.
-        let shared = match shards.as_mut() {
-            _ if engine_db => Ctl::None,
-            // The first shard's: the columns are read there.
-            Some(sh) => Ctl::Shared(sh.shared(&shard_list[0].1).await?),
-            None => Ctl::Shared(super::logic_bound::SharedCtl::new(
-                svc.locator
-                    .ctl_pool(&self.target.cluster)
-                    .await?
-                    .get_conn_bounded()
-                    .await
-                    .map_err(sprig_logic::deploy::conn_err)?,
-            )),
-        };
-        let mut ctl = shared.clone();
-        // The columns are read as the deploying user sees them; an
-        // automatic rollback reads them as `sprig_ctl`.
-        let ctl_cols = if engine_db {
-            Some(Ctl::None)
-        } else {
-            auto.map(|_| shared.clone())
-        };
-        // Else the user's own session read them, which only MariaDB had.
-        let Some(mut ctl_cols) = ctl_cols else {
-            return Err(super::no_backend());
-        };
+        // No MariaDB session: the routines' creator and the columns'
+        // reader have nothing on MariaDB (an engine database).
+        let mut ctl = NoCtl;
+        let mut ctl_cols = NoCtl;
         let session: &mut dyn Session = &mut ctl_cols;
         // The wall budget a compiled version's wrapper sets for each call:
         // `logic.function_budget_ms` for the database, as the engine tier
@@ -344,13 +300,11 @@ impl PassSession {
             }),
             service::At {
                 version: fixed,
-                shards: shards
-                    .as_mut()
-                    .map(|s| s as &mut dyn sprig_logic::deploy::ShardSessions),
+                shards: None,
                 tenant: tenant.0,
                 db_name: &row.name,
                 streams,
-                no_mariadb: engine_db,
+                no_mariadb: true,
             },
         )
         .await?;
@@ -383,53 +337,16 @@ impl PassSession {
         if !single_shard {
             notes.push(format!("deployed on {} shards", shard_list.len()));
         }
-        // `SELECT db.f(args)` through a stored function, which
-        // needs `SUPER` with the binary log on: created as `sprig_ctl`
-        // with the deploying user as `DEFINER` (checked afterwards). A
-        // failure leaves `CALL` working and says why.
+        // `SELECT db.f(args)`: answered by the gateway from the records
+        // (`select_rewrite`); a staged rollout's active version keeps it.
         if outcome.staged.is_some() {
-            // The active version keeps its SELECT function during a
-            // staged rollout; CALL and every protocol follow the stage.
+            // CALL and every protocol follow the stage.
             notes.push(format!(
                 "SELECT {}(...) keeps the active version until the candidate is promoted",
                 decl.name
             ));
-        } else if engine_db && decl.kind == sprig_logic::declare::Kind::Function {
-            // Answered by the gateway from the records (`select_rewrite`).
-            notes.push(format!("SELECT {}(...) is available", decl.name));
-        } else if let Some(sql) = outcome.select_fn {
-            let plan = sprig_logic::deploy::plan_select(&schema, &decl.name, sql, &definer);
-            let r = match shards.as_mut() {
-                Some(sh) => sprig_logic::deploy::deploy_shards(sh, &plan).await,
-                None => sprig_logic::deploy::deploy(&mut ctl, &plan).await,
-            };
-            match r {
-                Ok(_) => notes.push(format!("SELECT {}(...) is available", decl.name)),
-                Err(e) => {
-                    tracing::warn!(error = %e, name = %decl.name, "the SELECT function of a logic version wasn't created");
-                    notes.push(format!(
-                        "SELECT {}(...) isn't available ({}); CALL works",
-                        decl.name, e.message
-                    ));
-                }
-            }
         } else if decl.kind == sprig_logic::declare::Kind::Function {
-            // An earlier version's SELECT function would call old code.
-            if let Some(sh) = shards.as_mut() {
-                for (s, _) in &shard_list {
-                    let plan = sprig_logic::deploy::plan_select(s, &decl.name, String::new(), "");
-                    if let Ok(c) = sprig_logic::deploy::ShardSessions::session(sh, s).await {
-                        sprig_logic::deploy::undo(c, &plan).await;
-                    }
-                }
-            } else {
-                let plan = sprig_logic::deploy::plan_select(&schema, &decl.name, String::new(), "");
-                sprig_logic::deploy::undo(&mut ctl, &plan).await;
-            }
-            notes.push(format!(
-                "SELECT {}(...) isn't available: the function writes data; use CALL",
-                decl.name
-            ));
+            notes.push(format!("SELECT {}(...) is available", decl.name));
         }
         Ok(notes)
     }

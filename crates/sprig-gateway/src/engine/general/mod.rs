@@ -362,8 +362,12 @@ fn bind_in(
     let Some(a) = names::analyze(cx, stmt, text.filter(|_| !explain), tableless)? else {
         return Ok(None);
     };
+    // A plain `EXPLAIN` reads no rows: the plan is the query's without
+    // its locking clause, as on both servers (SE1485; Django's
+    // `explain()` of a `select_for_update()`). `EXPLAIN ANALYZE` runs it.
+    let lock = lock.filter(|_| !explain || analyze_json.is_some());
     if lock.is_some() && explain {
-        return Err(not_on_engine("EXPLAIN of a locking read"));
+        return Err(not_on_engine("EXPLAIN ANALYZE of a locking read"));
     }
     let top = top_tables(&a.stmt, &a.tables);
     Ok(Some(General {

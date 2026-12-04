@@ -553,7 +553,6 @@ impl PassSession {
                     .db_id(&cat, &db)
                     .ok_or_else(|| unknown_db(&db))?;
                 let v = svc.catalog().replace(tenant, db_id, &def).await?;
-                svc.forget(tenant, def.index_id);
                 self.after_change(svc, v, Some(def)).await
             }
             SearchDdl::Drop {
@@ -575,7 +574,6 @@ impl PassSession {
                     return Err(self.denied("INDEX", &db, &old.object));
                 }
                 let v = svc.catalog().drop_index(tenant, old.index_id).await?;
-                svc.forget(tenant, old.index_id);
                 self.after_change(svc, v, None).await
             }
             SearchDdl::CreateAnalyzer {
@@ -1877,7 +1875,7 @@ impl PassSession {
             let parts: Vec<sprig_search::KeyPart> = (0..nk)
                 .map(|i| {
                     let ty = def.key_types.get(i).map_or("", String::as_str);
-                    crate::search::runtime::key_part_from_text(
+                    sprig_search::schema::key_part_from_text(
                         r[i].as_deref().unwrap_or_default(),
                         ty,
                     )

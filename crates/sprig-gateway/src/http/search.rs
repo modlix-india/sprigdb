@@ -274,7 +274,7 @@ async fn reread(
                 let parts: Vec<sprig_search::KeyPart> = (0..nk)
                     .map(|i| {
                         let ty = def.key_types.get(i).map_or("", String::as_str);
-                        crate::search::runtime::key_part_from_text(
+                        sprig_search::schema::key_part_from_text(
                             r.get(i).and_then(Option::as_deref).unwrap_or_default(),
                             ty,
                         )
@@ -342,7 +342,7 @@ async fn reread(
                 let string = col(1).as_deref() == Some(b"string".as_slice());
                 if by_key.last().is_none_or(|(x, _)| *x != k) {
                     let v = if string {
-                        sprig_search::copy::kv_value(&col(2).unwrap_or_default())
+                        sprig_search::schema::kv_value(&col(2).unwrap_or_default())
                     } else {
                         Value::Object(serde_json::Map::new())
                     };
@@ -403,7 +403,7 @@ async fn reread(
             for r in rows {
                 let k = r.first().cloned().flatten().unwrap_or_default();
                 let v = r.get(1).cloned().flatten().unwrap_or_default();
-                let value = sprig_search::copy::kv_value(&v);
+                let value = sprig_search::schema::kv_value(&v);
                 let key = match std::str::from_utf8(&k) {
                     Ok(t) => json!({"k": t}),
                     Err(_) => {

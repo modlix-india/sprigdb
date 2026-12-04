@@ -501,8 +501,6 @@ pub async fn serve(
     if let Some(r) = redis_peer {
         routes = routes.add_service(r.server());
     }
-    // Seeds of search copies on workers.
-    routes = routes.add_service(crate::search::seed::SeedService::server());
     // Tenants' catalog records in this node's engine, for the controller
     // and workers.
     routes = routes.add_service(crate::tenant::catalog_records::CatalogService::server());

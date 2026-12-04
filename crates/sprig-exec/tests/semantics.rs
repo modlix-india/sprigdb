@@ -944,3 +944,87 @@ fn json_against_a_boolean_literal() {
     assert_eq!(mysql(&bin(BinOp::Eq, js("true"), i(1))), "0");
     assert_eq!(mysql(&bin(BinOp::Eq, js("false"), Expr::Bool(false))), "1");
 }
+
+/// SE1390: `JSON_CONTAINS_PATH`, as measured on MySQL 8.4.13 and MariaDB
+/// 11.8.10: MySQL stops at the answer, MariaDB reads every argument first.
+#[test]
+fn json_contains_path_per_server() {
+    let doc = r#"{"a": 1, "b": 2, "c": {"d": 4}}"#;
+    let jcp = |d: &str, mode: Expr, paths: Vec<Expr>| {
+        let mut args = vec![s(d), mode];
+        args.extend(paths);
+        f("JSON_CONTAINS_PATH", args)
+    };
+    both(&jcp(doc, s("one"), vec![s("$.a"), s("$.e")]), "1");
+    both(&jcp(doc, s("all"), vec![s("$.a"), s("$.e")]), "0");
+    both(&jcp(doc, s("ONE"), vec![s("$.c.d")]), "1");
+    both(&jcp(r#"{"a": null}"#, s("one"), vec![s("$.a")]), "1");
+    both(&jcp("[1,[2,3]]", s("one"), vec![s("$[5]")]), "0");
+    both(&jcp(r#"{"a":[{"b":1}]}"#, s("one"), vec![s("$**.b")]), "1");
+    both(&jcp("{}", s("all"), vec![s("$.*")]), "0");
+    both(&jcp(r#"{"a":1}"#, Expr::Null, vec![s("$.a")]), "NULL");
+    // A NULL or a bad path after the answer: MySQL never reads it.
+    each(
+        &jcp(r#"{"a":1}"#, s("one"), vec![s("$.a"), Expr::Null]),
+        "NULL",
+        "1",
+    );
+    each(
+        &jcp(r#"{"a":1}"#, s("all"), vec![s("$.b"), Expr::Null]),
+        "NULL",
+        "0",
+    );
+    each(
+        &jcp(r#"{"a":1}"#, s("one"), vec![s("$.a"), s("$[")]),
+        "NULL",
+        "1",
+    );
+    each(
+        &jcp(r#"{"a":1}"#, s("one"), vec![Expr::Null, s("$.a")]),
+        "NULL",
+        "NULL",
+    );
+    // A mode other than one/all.
+    each(
+        &jcp(r#"{"a":1}"#, s("any"), vec![s("$.a")]),
+        "NULL",
+        "ERROR 3154",
+    );
+    each(
+        &jcp(r#"{"a":1"#, s("one"), vec![s("$.a")]),
+        "NULL",
+        "ERROR 3141",
+    );
+    each(
+        &f("JSON_CONTAINS_PATH", vec![s("{}"), s("one")]),
+        "ERROR 1582",
+        "ERROR 1582",
+    );
+}
+
+#[test]
+fn random_bytes_lengths_and_range() {
+    for n in [1, 16, 1024] {
+        let e = f("LENGTH", vec![f("RANDOM_BYTES", vec![i(n)])]);
+        both(&e, &n.to_string());
+    }
+    // A string or a decimal argument is read as an integer.
+    both(&f("LENGTH", vec![f("RANDOM_BYTES", vec![s("7")])]), "7");
+    both(&f("RANDOM_BYTES", vec![Expr::Null]), "NULL");
+    for n in [0, 1025, -1] {
+        both(&f("RANDOM_BYTES", vec![i(n)]), "ERROR 1690");
+    }
+    // Two calls differ.
+    let a = run(
+        &f("HEX", vec![f("RANDOM_BYTES", vec![i(16)])]),
+        Persona::MySql,
+    )
+    .0;
+    let z = run(
+        &f("HEX", vec![f("RANDOM_BYTES", vec![i(16)])]),
+        Persona::MySql,
+    )
+    .0;
+    assert_eq!(a.len(), 32);
+    assert_ne!(a, z);
+}

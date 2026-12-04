@@ -32,7 +32,9 @@ mod common;
 use std::sync::Arc;
 
 use common::world::{dec, int};
-use common::{Outcome, Spec, col, col_nn, load_mem, run_ours, run_ours_params, session, text_col};
+use common::{
+    Outcome, Spec, col, col_nn, load_mem, run_ours, run_ours_params, session, show, text_col,
+};
 use sprig_engine::keys::collation::Collation;
 use sprig_engine::row::{ColumnType, Value};
 use sprig_exec::Persona;
@@ -976,5 +978,87 @@ fn a_scalar_subquery_of_a_hex_literal_stays_one() {
         assert_eq!(rows, [want], "{persona:?}");
         let (rows, _, _) = run_bin(persona, "SELECT n FROM bk WHERE n = (SELECT 0x31)");
         assert_eq!(rows, ["49"], "{persona:?}");
+    }
+}
+
+/// SE1493: a `COLLATE` clause on the constant decides how a binary key
+/// column compares (`k = 'alice:1' COLLATE utf8mb4_general_ci` matches
+/// `ALICE:1` on both servers), so the key's bytes are no range for it: the
+/// rows are those a scan finds row by row, on both the primary key and a
+/// secondary one (answers measured on MySQL 8.4.13 and MariaDB 11.8.10).
+#[test]
+fn an_explicit_collation_is_no_range_of_a_binary_key() {
+    let vb = |name: &'static str, pk_k: bool| {
+        let mut s = Spec {
+            name,
+            cols: if pk_k {
+                vec![
+                    col_nn("k", "VARBINARY(20)", ColumnType::VarBinary { bytes: 20 }),
+                    col("v", "INT", ColumnType::int(false)),
+                ]
+            } else {
+                vec![
+                    col_nn("id", "INT", ColumnType::int(false)),
+                    col("k", "VARBINARY(20)", ColumnType::VarBinary { bytes: 20 }),
+                    col("v", "INT", ColumnType::int(false)),
+                ]
+            },
+            pk: vec![(if pk_k { "k" } else { "id" }, None, false)],
+            keys: if pk_k {
+                vec![]
+            } else {
+                vec![("k_k", false, vec![("k", None, false)])]
+            },
+            rows: Vec::new(),
+        };
+        for (i, (k, v)) in [("ALICE:1", 1), ("alice:1", 2), ("Bob", 3)]
+            .into_iter()
+            .chain((0..40).map(|i| ("zz", 100 + i)))
+            .enumerate()
+        {
+            let k = if k == "zz" {
+                format!("zz{i:02}")
+            } else {
+                k.to_owned()
+            };
+            let mut row = vec![Value::bytes(k.as_bytes()), int(v)];
+            if !pk_k {
+                row.insert(0, int(i as i64));
+            }
+            s.rows.push(row);
+        }
+        s
+    };
+    let db = load_mem("d", &[vb("pk", true), vb("sk", false)]);
+    for persona in [Persona::MariaDb, Persona::MySql] {
+        for t in ["pk", "sk"] {
+            for (cond, want) in [
+                ("k = 'alice:1' COLLATE utf8mb4_general_ci", vec!["1", "2"]),
+                (
+                    "k IN ('alice:1' COLLATE utf8mb4_general_ci, 'x')",
+                    vec!["1", "2"],
+                ),
+                ("k > 'B' COLLATE utf8mb4_general_ci AND v < 100", vec!["3"]),
+                (
+                    "k BETWEEN 'a' COLLATE utf8mb4_general_ci AND 'b'",
+                    vec!["1", "2"],
+                ),
+                ("k LIKE 'a%' COLLATE utf8mb4_general_ci", vec!["1", "2"]),
+                // Without the clause the column's bytes decide.
+                ("k = 'alice:1'", vec!["2"]),
+                ("k = 'alice:1' COLLATE utf8mb4_bin", vec!["2"]),
+            ] {
+                let sql = format!("SELECT v FROM {t} WHERE {cond} ORDER BY v");
+                let out = run_ours(&db, &session(persona), &sql, None);
+                let Outcome::Rows(rows) = &out.outcome else {
+                    panic!("{sql}: {:?}", show(&out.outcome));
+                };
+                let got: Vec<String> = rows
+                    .iter()
+                    .map(|r| String::from_utf8_lossy(r).into_owned())
+                    .collect();
+                assert_eq!(got, want, "{persona:?} {sql}");
+            }
+        }
     }
 }

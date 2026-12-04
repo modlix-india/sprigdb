@@ -488,9 +488,9 @@ impl CommandLoop {
                 let stmt = st.exec;
                 self.run_answered(Request::Fetch { stmt, rows }).await
             }
-            Command::StmtBulkExecute(raw) => {
+            Command::StmtBulkExecute(mut raw) => {
                 let id = self.stmts.resolve(persona, raw.stmt_id);
-                let Some(st) = self.stmts.map.get(&id) else {
+                let Some(st) = self.stmts.map.get_mut(&id) else {
                     return self
                         .send_err(ErrPacket::unknown_stmt_handler(
                             persona,
@@ -499,6 +499,31 @@ impl CommandLoop {
                         ))
                         .await;
                 };
+                // The rows, read with the statement's parameter types
+                // (the executor runs the statement once per row, SE1486).
+                let info = ParamInfo {
+                    count: st.params,
+                    types: st.param_types.as_deref(),
+                    long_data: &st.long_data,
+                };
+                match raw.decode_rows(&info) {
+                    Ok(rows) => {
+                        if raw.flags & sprig_proto_mysql::command::BULK_SEND_TYPES_TO_SERVER != 0 {
+                            st.param_types = Some(rows.types.clone());
+                        }
+                        raw.rows = Some(rows);
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "bad COM_STMT_BULK_EXECUTE rows");
+                        return self
+                            .send_err(ErrPacket::new(
+                                1210,
+                                *b"HY000",
+                                "Incorrect arguments to mysqld_stmt_bulk_execute",
+                            ))
+                            .await;
+                    }
+                }
                 let stmt = st.exec;
                 self.run_answered(Request::BulkExecute { stmt, raw }).await
             }
@@ -673,6 +698,12 @@ impl CommandLoop {
 
     async fn prepare(&mut self, sql: Bytes) -> Result<Flow> {
         let persona = self.proto.persona;
+        // A prepare that fails leaves no "last statement": MariaDB's
+        // `COM_STMT_EXECUTE` of id 0xFFFFFFFF right after it (a driver's
+        // pipelined prepare and execute) is refused, not run on the
+        // statement prepared before (MariaDB Connector/J read that answer
+        // as its error's and waited: SE1490).
+        self.stmts.last = None;
         if self.stmts.map.len() >= self.settings.max_prepared {
             let limit = u32::try_from(self.settings.max_prepared).unwrap_or(u32::MAX);
             return self.send_err(ErrPacket::max_prepared(persona, limit)).await;

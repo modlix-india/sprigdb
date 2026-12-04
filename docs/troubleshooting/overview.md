@@ -165,7 +165,7 @@ Collect these, and you will have what anyone needs to find the cause:
 2. The tenant, the protocol and port the client used, and the gateway it reached.
 3. `/readyz?verbose` from that gateway.
 4. The gateway log for a few minutes around the error.
-5. For data-path problems, `sprigctl tenant show <tenant>` and `sprigctl cluster show <id>` for the tenant's home cluster.
+5. For data-path problems, `sprigctl tenant show <tenant>` and `sprigctl unit list` for the nodes holding the tenant's unit.
 6. For slow statements, the `EXPLAIN FORMAT=SPRIG` output and the trace from `/debug/traces`.
 
 ## Related

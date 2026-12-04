@@ -128,11 +128,6 @@ fn bin(b: &[u8]) -> Datum {
     Datum::Bytes(Bytes::copy_from_slice(b))
 }
 
-/// The type's name, as `TYPE` answers.
-fn type_name(m: &Meta) -> Datum {
-    Datum::Str(Bytes::from_static(m.kind().name().as_bytes()))
-}
-
 /// A string's value (a chunked one put together; a missing chunk reads as
 /// zeros).
 fn string_value(inner: &Inner, sp: &Space, m: &Meta) -> Result<Option<Bytes>, SqlError> {
@@ -161,6 +156,25 @@ fn datetime(ms: i64) -> Datum {
     crate::engine::queuetable::chrono_free(ms).map_or(Datum::Null, Datum::DateTime)
 }
 
+/// The row live key `key` gives a Redis database's key table (`db<n>`,
+/// a namespace's `<ns>`): `k`, `type` (`kind`, as `TYPE` names it), `v` (a
+/// string's whole value, else `NULL`) and `expires_at`. Row-level
+/// security's key filter (`http::kv::keyfilter`, SE1430) builds its rows
+/// here too, so the two read the same row.
+pub(crate) fn key_row(
+    key: &[u8],
+    kind: &'static str,
+    value: Option<Bytes>,
+    exp: Option<i64>,
+) -> Row {
+    vec![
+        bin(key),
+        Datum::Str(Bytes::from_static(kind.as_bytes())),
+        value.map_or(Datum::Null, Datum::Bytes),
+        exp.map_or(Datum::Null, datetime),
+    ]
+}
+
 /// The rows key `key` gives table `rel`, in primary-key order.
 #[allow(clippy::too_many_lines)] // one arm per type and table
 fn rows_of(
@@ -175,12 +189,12 @@ fn rows_of(
     let mut out: Vec<Row> = Vec::new();
     match (rel, &m.body) {
         (Rel::Keys, _) => {
-            out.push(vec![
-                k,
-                type_name(m),
-                string_value(inner, sp, m)?.map_or(Datum::Null, Datum::Bytes),
-                m.exp.map_or(Datum::Null, datetime),
-            ]);
+            out.push(key_row(
+                key,
+                m.kind().name(),
+                string_value(inner, sp, m)?,
+                m.exp,
+            ));
         }
         (Rel::Hash, Body::Hash(HashBody::Inline(fields))) => {
             let mut f: Vec<&(Bytes, Bytes)> = fields.iter().collect();

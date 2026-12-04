@@ -91,9 +91,9 @@ pub struct TenantSession {
     pub rls: super::rls::RlsSession,
     long_data_max: Arc<AtomicU64>,
     watch: Option<JoinHandle<()>>,
-    /// What the backend accounts were last found reconciled for, and when
-    /// (`refresh`).
-    ensured: Option<(EnsureKey, std::time::Instant)>,
+    /// The snapshot whose `auth` and `authz` modules were last found at
+    /// their newest formats (`refresh`).
+    ensured: Option<Arc<TenantCatalog>>,
     /// Whether the tenant's cached catalog changed since the last full
     /// check, and when that check ran (`refresh`'s short path).
     follow: Option<sprig_catalog::cache::CatalogFollow>,
@@ -101,26 +101,21 @@ pub struct TenantSession {
     /// `lower_case_table_names` with the catalog and settings snapshots it
     /// was resolved against.
     lctn_memo: std::sync::Mutex<Option<(Arc<TenantCatalog>, sprig_settings::Snapshot, bool)>>,
-    /// `aliases` once the provisioning account's name is known.
-    aliases_memo:
-        std::sync::OnceLock<(sprig_common::ids::ClusterId, super::aliases::AccountAliases)>,
+    /// `aliases`, made once.
+    aliases_memo: std::sync::OnceLock<super::aliases::AccountAliases>,
 }
-
-/// How long a session trusts its last check that the tenant's backend
-/// accounts are reconciled, while nothing it can see changed.
-const ENSURE_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a session keeps its catalog snapshot without the full check
 /// while the cache reports no new load of its tenant (`refresh`): the
-/// lease, the directory's newer versions, the accounts' reconciliation and
-/// the shard maps are looked at again at least this often.
+/// lease and the directory's newer versions are looked at again at least
+/// this often.
 pub const FRESH_RECHECK: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Whether a session may keep the snapshot of `version` for its next
 /// statement without the full check: nothing new was loaded for its tenant
 /// (`changed` false), its own last change (`last_change`) is in the
-/// snapshot, the last full check reconciled the accounts (`ensured`) and
-/// is younger than [`FRESH_RECHECK`] (`age`).
+/// snapshot, the last full check found its modules current (`ensured`)
+/// and is younger than [`FRESH_RECHECK`] (`age`).
 #[must_use]
 pub fn keeps_snapshot(
     version: u64,
@@ -130,14 +125,6 @@ pub fn keeps_snapshot(
     age: Option<std::time::Duration>,
 ) -> bool {
     !changed && ensured && version >= last_change && age.is_some_and(|a| a < FRESH_RECHECK)
-}
-
-/// What a check of the backend accounts depends on that a session can see:
-/// the catalog snapshot, the etcd settings and the tenant's shard maps.
-struct EnsureKey {
-    catalog: Arc<TenantCatalog>,
-    etcd: sprig_settings::Snapshot,
-    maps: (sprig_common::ids::DcId, u64),
 }
 
 impl std::fmt::Debug for TenantSession {
@@ -248,14 +235,6 @@ impl TenantSession {
                 min_version: self.last_change,
             },
         };
-        if self.cat.is_none() {
-            // Learn the provisioning account's name, which output hides.
-            let _ = self
-                .svc
-                .locator
-                .ctl_pool(&self.principal.backend.cluster)
-                .await;
-        }
         // This gateway's acknowledgement lease lapsed (it was paused, or
         // fenced by a lookup job): a lookup state change may have gone by
         // without it, so the tenant's catalog comes from the writer first.
@@ -264,39 +243,11 @@ impl TenantSession {
         }
         let cat = self.svc.cache.get(self.tenant, fresh).await?;
         self.install(&cat);
-        // The tenant's per-user backend accounts follow the
-        // snapshot before this session uses them. Checked again when the
-        // snapshot, the settings or the tenant's maps changed, and at least
-        // every `ENSURE_AGAIN` (where the accounts log in from moves with
-        // the relays, which none of those show).
-        let maps = self.svc.locator.maps_generation(self.tenant);
-        let live = self.svc.settings.live();
-        if self.ensured.as_ref().is_some_and(|(k, at)| {
-            Arc::ptr_eq(&k.catalog, &cat)
-                && k.maps == maps
-                && live.with_snapshot(|e| Arc::ptr_eq(&k.etcd, e))
-                && sprig_common::time::poll::now().saturating_duration_since(*at) < ENSURE_AGAIN
-        }) {
-            return Ok(cat);
-        }
-        let key = EnsureKey {
-            catalog: Arc::clone(&cat),
-            etcd: live.snapshot(),
-            maps,
-        };
-        let r = self
-            .svc
-            .authz
-            .ensure(&self.svc, &cat, &self.principal.backend.cluster)
-            .await;
-        self.ensured = r.is_ok().then(|| (key, std::time::Instant::now()));
-        if let Err(e) = r {
-            // A tenant being deleted: every statement says so.
-            if e.code() == Some(sprig_common::SprigCode::TenantNotReady) {
-                tracing::debug!(tenant = %self.tenant, error = %e, "backend grants not reconciled");
-            } else {
-                tracing::warn!(tenant = %self.tenant, error = %e, "backend grants not reconciled");
-            }
+        // The tenant's `auth` and `authz` modules at their newest formats,
+        // checked once per snapshot.
+        if !self.ensured.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cat)) {
+            self.svc.authz.ensure(&self.svc, &cat).await;
+            self.ensured = Some(Arc::clone(&cat));
         }
         Ok(cat)
     }
@@ -423,38 +374,24 @@ impl TenantSession {
             .map(|s| s.to_string())
     }
 
-    /// [`Self::aliases`] without a copy once the provisioning account's
-    /// name is known (it doesn't change): every execute asks.
+    /// [`Self::aliases`] without a copy (it doesn't change): every execute
+    /// asks.
     #[must_use]
     pub fn aliases_cached(&self) -> std::borrow::Cow<'_, super::aliases::AccountAliases> {
-        let cluster = &self.principal.backend.cluster;
-        if let Some((c, a)) = self.aliases_memo.get() {
-            if c == cluster {
-                return std::borrow::Cow::Borrowed(a);
-            }
-            // The session follows its tenant to another cluster.
-            return std::borrow::Cow::Owned(self.aliases());
-        }
-        let a = self.aliases();
-        if self.svc.locator.ctl_user(cluster).is_some() {
-            let (_, a) = self.aliases_memo.get_or_init(|| (cluster.clone(), a));
-            return std::borrow::Cow::Borrowed(a);
-        }
-        std::borrow::Cow::Owned(a)
+        std::borrow::Cow::Borrowed(self.aliases_memo.get_or_init(|| self.aliases()))
     }
 
     /// Backend accounts this session's output must not show (see
     /// [`super::aliases`]).
     #[must_use]
     pub fn aliases(&self) -> super::aliases::AccountAliases {
-        let mut backend = vec![self.principal.backend.user.clone()];
-        if let Some(u) = self.svc.locator.ctl_user(&self.principal.backend.cluster)
-            && !backend.contains(&u)
-        {
-            backend.push(u);
-        }
+        let backend = &self.principal.backend.user;
         super::aliases::AccountAliases {
-            backend,
+            backend: if backend.is_empty() {
+                Vec::new()
+            } else {
+                vec![backend.clone()]
+            },
             user: self.principal.user.clone(),
         }
     }

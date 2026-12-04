@@ -140,8 +140,11 @@ pub(crate) enum Xa {
     Start {
         /// The branch.
         xid: Xid,
-        /// `JOIN` or `RESUME` (neither server takes them).
+        /// `JOIN` (neither server takes it).
         join: bool,
+        /// `RESUME`: the session's idle branch goes on (both servers;
+        /// SE1487).
+        resume: bool,
     },
     /// `XA END xid [SUSPEND [FOR MIGRATE]]`.
     End {
@@ -163,7 +166,9 @@ pub(crate) enum Xa {
     Rollback(Xid),
     /// `XA RECOVER` (without options).
     Recover,
-    /// `XA RECOVER` with an option (`FORMAT = 'SQL'`, `CONVERT XID`).
+    /// MySQL's `XA RECOVER CONVERT XID`: the data as hexadecimal.
+    RecoverConvert,
+    /// `XA RECOVER` with another option (`FORMAT = 'SQL'`).
     RecoverWith,
     /// Any other form (an identifier too long to be one, a word out of
     /// place): not read here; the server it goes to answers it.
@@ -573,7 +578,12 @@ fn xid(c: &mut Cur<'_>) -> Option<Xid> {
             let Some(Tok::Word(n)) = c.t.first() else {
                 return None;
             };
-            format = n.parse().ok()?;
+            // Decimal, or hexadecimal as the JDBC drivers write it
+            // (`XA START 0x..,0x..,0x1`; SE1487).
+            format = match n.strip_prefix("0X") {
+                Some(h) => u32::from_str_radix(h, 16).ok()?,
+                None => n.parse().ok()?,
+            };
             c.t = &c.t[1..];
         }
     }
@@ -588,8 +598,9 @@ fn xid(c: &mut Cur<'_>) -> Option<Xid> {
 fn xa(c: &mut Cur<'_>) -> Option<Xa> {
     let x = if c.word("START") || c.word("BEGIN") {
         let xid = xid(c)?;
-        let join = c.word("JOIN") || c.word("RESUME");
-        Xa::Start { xid, join }
+        let join = c.word("JOIN");
+        let resume = !join && c.word("RESUME");
+        Xa::Start { xid, join, resume }
     } else if c.word("END") {
         let xid = xid(c)?;
         let suspend = c.word("SUSPEND");
@@ -611,6 +622,8 @@ fn xa(c: &mut Cur<'_>) -> Option<Xa> {
     } else if c.word("RECOVER") {
         return Some(if c.done() {
             Xa::Recover
+        } else if c.word("CONVERT") && c.word("XID") && c.done() {
+            Xa::RecoverConvert
         } else {
             Xa::RecoverWith
         });

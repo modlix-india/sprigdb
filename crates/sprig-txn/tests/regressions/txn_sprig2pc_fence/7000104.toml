@@ -1,6 +1,0 @@
-suite = "txn_sprig2pc_fence"
-seed = 7000104
-failure = 'cluster g2: redo rows left after recovery: [RedoBranch { schema: "t1_d1_g1_s4", dtid: TxnId(18446744073709551643), gtrid: Gtrid { tenant: TenantId(1), dtid: TxnId(18446744073709551643), start_ms: 1767225601030, home: AnchorRef { db: DbId(1), group: GroupId(1), hash_point: 2305843009213693952 } }, age_seconds: 90, statements: 1, mark: None }]'
-
-[plan]
-faults = []

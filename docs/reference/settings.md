@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-616 settings in 59 groups.
+582 settings in 57 groups.
 
 ## `advisor`
 
@@ -232,23 +232,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `auto_index.replay_samples` | int | `20` | object, database, tenant, cluster, dc, global | 1 to 1000 | live | Recent statements of a pattern planned in validation |
 | `auto_index.top_n` | int | `10` | object, database, tenant, cluster, dc, global | 0 to 1000 | live | Patterns among the top N by total time qualify when they read too many rows |
 | `auto_index.window_hours` | int | `24` | object, database, tenant, cluster, dc, global | 1 to 720 | live | Workload window the triggers read |
-
-## `backend`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `backend.acquire_timeout_ms` | int | `2000` | cluster, dc, global | 1 to 600000 | live | Wait for a connection |
-| `backend.compress_cross_dc` | bool | `true` | cluster, dc, global | - | live | zlib on links to nodes in other DCs |
-| `backend.connect_timeout_ms` | int | `2000` | cluster, dc, global | 1 to 600000 | live | TCP, TLS and init |
-| `backend.health_failures_to_down` | int | `3` | cluster, dc, global | 1 to 1000 | live | Failures before Down |
-| `backend.health_interval_ms` | int | `2000` | cluster, dc, global | 50 to 600000 | live | Active checks |
-| `backend.idle_timeout_seconds` | int | `300` | cluster, dc, global | 1 to 86400 | live | Close idle connections |
-| `backend.max_conns_per_account_node` | int | `32` | cluster, dc, global | 1 to 100000 | live | Per gateway, one pool |
-| `backend.max_conns_per_node` | int | `256` | cluster, dc, global | 1 to 100000 | live | Per gateway, across a node's pools |
-| `backend.max_lifetime_seconds` | int | `3600` | cluster, dc, global | 1 to 604800 | live | Retire connections |
-| `backend.net_write_timeout_seconds` | int | `600` | cluster, dc, global | 1 to 86400 | live | Tolerates slow clients |
-| `backend.pool_mode` | text | `transaction` | cluster, dc, global | transaction, session | live | transaction or session |
-| `backend.prepared_budget_pct` | int | `50` | cluster, dc, global | 1 to 100 | live | Share of max_prepared_stmt_count for all gateways |
 
 ## `backup`
 
@@ -652,17 +635,9 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `reads.causal_scope` | text | `tenant_gateway` | cluster, dc, global | session, tenant_gateway | live | session or tenant_gateway |
 | `reads.follower_wait_ms` | int | `100` | object, database, tenant, cluster, dc, global | 0 to 60000 | live | How long a bounded read on a copy waits for the copy to catch up before it asks the leader |
-| `reads.galera_sync_wait_timeout_ms` | int | `300` | cluster, dc, global | 1 to 60000 | live | Galera sync-wait check before reading from the writer |
-| `reads.galera_unconfirmed` | text | `check` | cluster, dc, global | check, writer | live | check or writer: a Galera read whose write no polled position shows yet |
-| `reads.gtid_wait_timeout_ms` | int | `100` | object, database, tenant, cluster, dc, global | 0 to 60000 | live | Replica catch-up wait before reading from the writer |
-| `reads.max_galera_lag_ms` | int | `1000` | cluster, dc, global | 0 to 86400000 | live | A Galera node further behind gets no reads until it catches up |
-| `reads.max_replica_lag_ms` | int | `1000` | cluster, dc, global | 0 to 86400000 | live | Never read from a replica further behind |
 | `reads.nearest_max_lag_ms` | int | `5000` | object, database, tenant, cluster, dc, global | 0 to 86400000 | live | Default bound for nearest reads (and MongoDB secondary reads without maxStalenessSeconds) |
 | `reads.read_from` | text | `leader` | tenant, dc, global | leader, follower, nearest | live | leader, follower or nearest: where the tenant's SQL sessions read unless they ask otherwise (SET sprig.read_from for one session) |
-| `reads.replica_position_poll_ms` | int | `250` | cluster, dc, global | 10 to 60000 | live | Position polling |
-| `reads.routing` | text | `auto` | object, database, tenant, global | auto, writer | live | auto or writer |
 
 ## `recovery`
 
@@ -713,6 +688,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 |---|---|---|---|---|---|---|
 | `rls.backend_enforcement` | text | `views` | database, tenant, global | views, triggers, off | live | views (write checks and policy views), triggers (write checks only) or off (the gateway's rewrite alone) |
 | `rls.inline_subtree_max` | int | `1000` | tenant, dc, global | 1 to 100000 | live | Tenant ids inlined for SPRIG_TENANT_IN_SUBTREE and SPRIG_TENANT_MANAGED |
+| `rls.key_filter` | bool | `true` | tenant, dc, global | - | live | Check row-level security on Redis databases and KeyValue namespaces with the in-memory key filter (off: an SQL statement per check) |
 
 ## `routing`
 
@@ -724,20 +700,15 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
-| `search.commit_interval_ms` | int | `500` | dc, global | 10 to 60000 | live | Tantivy commit period |
-| `search.copies` | int | `2` | dc, global | 0 to 8 | live | Copies per partition, on different workers |
 | `search.default_consistency` | text | `stale_ok` | dc, global | - | live | stale_ok, own_writes or latest |
 | `search.fulltext_ddl` | text | `convert` | dc, global | - | live | MySQL FULLTEXT DDL: convert, mariadb or reject |
 | `search.highlight_chars` | int | `150` | dc, global | 20 to 10000 | live | Fragment length |
 | `search.like_acceleration` | bool | `false` | dc, global | - | live | Serve infix LIKE from SUBSTRING fields of search indexes |
-| `search.max_expansions` | int | `50` | dc, global | 1 to 10000 | live | Terms per fuzzy or prefix term |
 | `search.max_indexes_per_object` | int | `4` | dc, global | 1 to 64 | live | Search indexes per object |
 | `search.max_window` | int | `10000` | dc, global | 1 to 10000000 | live | Hits read per query |
 | `search.overfetch_factor` | int | `3` | dc, global | 1 to 100 | live | Page multiplier for residual filters and facets |
-| `search.query_timeout_ms` | int | `5000` | dc, global | 100 to 600000 | live | Per partition |
 | `search.scoring` | text | `global` | dc, global | - | live | global or local statistics |
 | `search.wait_timeout_ms` | int | `2000` | dc, global | 0 to 600000 | live | Longest consistency wait |
-| `search.writer_memory_mb` | int | `32` | dc, global | 15 to 4096 | live | Tantivy writer budget per partition |
 
 ## `sink`
 
@@ -863,21 +834,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `tls.bundles.default.key_path` | text | `` | dc, global | - | live | PEM private key of the default bundle; watched for changes |
 | `tls.caching_sha2_rsa_key` | text | `` | dc, global | - | new sessions | PEM RSA private key file (PKCS#1 or PKCS#8) for caching_sha2_password logins without TLS; the same file on every gateway of a DC; empty: each gateway generates its own at start; watched for changes |
 | `tls.min_version` | text | `1.2` | dc, global | 1.2, 1.3 | rebind | Lowest TLS version client listeners accept |
-
-## `txn`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `txn.abort_record_retention_hours` | int | `24` | global | 9 to 8760 | live | How long abort rows are kept |
-| `txn.commit_resolve_timeout_ms` | int | `5000` | tenant, dc, global | 100 to 600000 | live | Longest wait for an unknown outcome |
-| `txn.distributed_lock_wait_timeout_seconds` | int | `10` | database, tenant, dc, global | 1 to 3600 | live | Lock-wait cap with two branches |
-| `txn.max_branches` | int | `32` | tenant, global | 2 to 1024 | live | Clusters per transaction |
-| `txn.non_xa_policy` | text | `reject` | tenant, dc, global | reject, best_effort, sprig_2pc | live | A write that adds a second cluster without XA: reject (error 39440), best_effort (each cluster commits on its own) or sprig_2pc (held branches: atomic, but if a gateway dies after the commit point other writers can change those rows before the replay) |
-| `txn.phase2_wait_ms` | int | `1000` | tenant, dc, global | 0 to 600000 | live | Longest COMMIT waits for phase 2 |
-| `txn.prepare_timeout_ms` | int | `5000` | tenant, cluster, dc, global | 100 to 600000 | live | Deadline for each prepare |
-| `txn.resolver_interval_seconds` | int | `10` | dc, global | 1 to 3600 | live | Resolver scan interval |
-| `txn.resolver_min_age_seconds` | int | `30` | dc, global | 1 to 86400 | live | Prepared this long before the resolver acts |
-| `txn.sprig_2pc_path` | text | `gateway` | tenant, dc, global | gateway, relay | live | Under txn.non_xa_policy = sprig_2pc, who holds a held branch: gateway (the gateway session's own connection; if the gateway dies after the commit point, other writers can change those rows before the replay) or relay (every connection of the tenant to a Galera cluster with agent relays passes the relay writer, which keeps a lost holder's rows fenced until they are recovered; a cluster without a ready relay then refuses a second writer with 39440) |
 
 ## `types`
 

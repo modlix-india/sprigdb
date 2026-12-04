@@ -127,21 +127,6 @@ pub(crate) fn statement(req: &RunRequest) -> Result<String> {
     Ok(format!("{MARK}{} */ {j}", nonce()))
 }
 
-/// The shards a trigger's compiled routines go on: `schema` on the
-/// session's `cluster`, and none for an engine database, whose code runs in
-/// the engine tier (a compile would read its columns, and create its
-/// routines, through a MariaDB `sprig_ctl` connection).
-fn compile_shards(
-    engine_db: bool,
-    schema: Option<String>,
-    cluster: &sprig_common::ids::ClusterId,
-) -> Vec<(String, sprig_common::ids::ClusterId)> {
-    match schema {
-        Some(s) if !engine_db => vec![(s, cluster.clone())],
-        _ => Vec::new(),
-    }
-}
-
 /// A trigger on engine database `db` takes the engine tier, as an engine
 /// database's functions do; `SPRIG_TIER = 'mariadb'` can't be met (39868).
 ///
@@ -214,12 +199,13 @@ impl PassSession {
         // An engine database's trigger runs in the engine tier: its tables
         // aren't in MariaDB, where a compiled version would run (SE79,
         // SE1316).
-        let engine_db =
-            crate::engine::catalog::of(&cat).is_some_and(|e| e.dbs.contains(&row.db_id));
-        let mut decl = decl;
-        if engine_db {
-            engine_tier(&mut decl, &db)?;
+        // Any other database's trigger was compiled into MariaDB, which
+        // isn't served (SE1216).
+        if !crate::engine::catalog::of(&cat).is_some_and(|e| e.dbs.contains(&row.db_id)) {
+            return Err(super::no_backend());
         }
+        let mut decl = decl;
+        engine_tier(&mut decl, &db)?;
         let user = ts
             .principal
             .user_id
@@ -302,27 +288,6 @@ impl PassSession {
                 (r, id)
             }
         };
-        // The compiled tier's routines go on every shard of the trigger's
-        // database, through `sprig_ctl`, with the definer as `DEFINER`; an
-        // engine database has none (no compile: the engine tier).
-        let streams = sprig_logic::service::StreamList::new();
-        let shard_list = compile_shards(engine_db, ts.schema_of(Some(&db)), &self.target.cluster);
-        let single_shard = shard_list.len() == 1;
-        let mut shards = super::logic_bound::CtlShards {
-            list: shard_list,
-            conns: std::collections::HashMap::new(),
-            locator: Arc::clone(&svc.locator),
-        };
-        let account = sprig_auth::authz::backend::account(tenant, user);
-        let compile = (!shards.list.is_empty()).then(|| sprig_logic::messages::MsgCompile {
-            shards: &mut shards,
-            single_shard,
-            definer: format!("`{}`@`%`", account.replace('`', "``")),
-            db_name: &row.name,
-            streams,
-            max_loop_iterations: 100_000,
-            compile_max_cost: 100_000,
-        });
         // Taken after the chain's loads above and given back before the
         // fan-in attach below, which take catalog connections of their own
         // from the same pool (4 per cluster).
@@ -339,12 +304,13 @@ impl PassSession {
                 source_db: (source_db_row.db_id.0, &source_db_row.name),
                 object_id,
                 fanin_declarer: 0,
-                compile,
+                // An engine database's trigger compiles nothing (the
+                // engine tier).
+                compile: None,
             },
         )
         .await?;
         conn.commit().await?;
-        shards.release();
         let notes = deployed.notes();
         messages::put_index(
             svc.locator.dc_store().as_ref(),
@@ -1115,7 +1081,6 @@ impl WithNote for RunReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sprig_common::ids::ClusterId;
     use sprig_logic::declare::TierPref;
 
     fn queue_trigger(with: &str) -> Declaration {
@@ -1127,18 +1092,6 @@ export default function (ctx) {{
 $$"
         ))
         .unwrap()
-    }
-
-    #[test]
-    fn an_engine_database_compiles_on_no_shard() {
-        let c = ClusterId::new("c1").unwrap();
-        assert!(compile_shards(true, Some("t1_shop".into()), &c).is_empty());
-        assert!(compile_shards(true, None, &c).is_empty());
-        assert!(compile_shards(false, None, &c).is_empty());
-        assert_eq!(
-            compile_shards(false, Some("t1_shop".into()), &c),
-            vec![("t1_shop".to_owned(), c.clone())]
-        );
     }
 
     #[test]

@@ -263,6 +263,19 @@ pub(crate) fn collation_holds(column: Collation, ty: &ExprType) -> bool {
         && ty.coll.charset() == Charset::Utf8mb4
 }
 
+/// Whether a string of static type `ty` compares with a `BINARY`,
+/// `VARBINARY` or `BLOB` column as bytes, so its bytes can be looked up in
+/// the column's key: a binary string, or one whose collation the column's
+/// binary one overrides. A `COLLATE` clause (or an unresolved mix) is
+/// stronger: `vb = 'a' COLLATE utf8mb4_general_ci` compares under that
+/// collation on both servers, and matches `'A'` too (SE1493).
+pub(crate) fn binary_holds(ty: &ExprType) -> bool {
+    ty.kind == Kind::Str
+        && !ty.hex
+        && (ty.coll == Collation::Binary
+            || !matches!(ty.deriv, Derivation::Explicit | Derivation::None))
+}
+
 /// A string that is plainly a number: an optional minus, digits, an
 /// optional point and digits, at most 15 digits in all. Such a string
 /// means the same number whether a server reads it as a decimal (MariaDB)
@@ -347,7 +360,7 @@ pub(crate) fn key_value(column: &ColumnType, v: &Value, ty: &ExprType) -> KeyVal
         },
         ColumnType::Binary { .. } | ColumnType::VarBinary { .. } | ColumnType::Blob { .. } => {
             match v {
-                Value::Str(s) | Value::Bytes(s) if ty.kind == Kind::Str && !ty.hex => {
+                Value::Str(s) | Value::Bytes(s) if binary_holds(ty) => {
                     KeyVal::Exact(Value::Bytes(s.clone()))
                 }
                 _ => KeyVal::Unusable,
@@ -406,7 +419,7 @@ pub(crate) fn key_usable(column: &ColumnType, ty: &ExprType) -> bool {
         | ColumnType::VarChar { collation, .. }
         | ColumnType::Text { collation, .. } => collation_holds(collation, ty),
         ColumnType::Binary { .. } | ColumnType::VarBinary { .. } | ColumnType::Blob { .. } => {
-            ty.kind == Kind::Str && !ty.hex
+            binary_holds(ty)
         }
         ColumnType::Date => ty.kind == Kind::Date,
         ColumnType::DateTime { .. } => matches!(ty.kind, Kind::Date | Kind::DateTime),
@@ -579,6 +592,26 @@ mod tests {
         assert_eq!(key_value(&col, &Value::Int(1), &num()), KeyVal::Unusable);
         assert!(!key_usable(&col, &explicit));
         assert!(key_usable(&col, &lit));
+    }
+
+    /// SE1493: a `COLLATE` clause on the constant decides a binary
+    /// column's comparison, so its bytes are no key.
+    #[test]
+    fn binary_keys_yield_to_an_explicit_collation() {
+        let col = ColumnType::VarBinary { bytes: 20 };
+        let lit = ExprType::string(7, Collation::Utf8mb4GeneralCi, Derivation::Coercible);
+        assert_eq!(
+            key_value(&col, &Value::str("alice:1"), &lit),
+            KeyVal::Exact(Value::bytes(b"alice:1"))
+        );
+        let explicit = ExprType::string(7, Collation::Utf8mb4GeneralCi, Derivation::Explicit);
+        assert_eq!(
+            key_value(&col, &Value::str("alice:1"), &explicit),
+            KeyVal::Unusable
+        );
+        assert!(!key_usable(&col, &explicit));
+        let explicit_bin = ExprType::string(7, Collation::Binary, Derivation::Explicit);
+        assert!(key_usable(&col, &explicit_bin));
     }
 
     #[test]

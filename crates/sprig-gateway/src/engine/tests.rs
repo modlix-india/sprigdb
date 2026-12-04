@@ -953,14 +953,16 @@ fn control_statements_are_read() {
         p("XA START 'x'"),
         Some(Control::Xa(control::Xa::Start {
             xid: xid("x", "", 1),
-            join: false
+            join: false,
+            resume: false
         }))
     );
     assert_eq!(
         p("xa begin 0x7476, X'62', 7 JOIN"),
         Some(Control::Xa(control::Xa::Start {
             xid: xid("tv", "b", 7),
-            join: true
+            join: true,
+            resume: false
         }))
     );
     assert_eq!(
@@ -986,6 +988,19 @@ fn control_statements_are_read() {
         Some(Control::Xa(control::Xa::Rollback(xid("x", "y", 1))))
     );
     assert_eq!(p("XA RECOVER"), Some(Control::Xa(control::Xa::Recover)));
+    // SE1487: the JDBC drivers' hexadecimal format id; MySQL's CONVERT XID.
+    assert_eq!(
+        p("XA START 0x6774,0x62,0x1F"),
+        Some(Control::Xa(control::Xa::Start {
+            xid: xid("gt", "b", 31),
+            join: false,
+            resume: false
+        }))
+    );
+    assert_eq!(
+        p("XA RECOVER CONVERT XID"),
+        Some(Control::Xa(control::Xa::RecoverConvert))
+    );
     // Forms this layer doesn't read: an option, a part longer than 64
     // bytes, a missing xid.
     assert_eq!(
@@ -2232,6 +2247,7 @@ mod ddl;
 mod embedwrite;
 mod fk;
 mod hidden;
+mod kvfilter_differential;
 mod lockrows;
 mod multiwrite;
 mod online;

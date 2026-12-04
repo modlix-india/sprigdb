@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-474 metrics in 57 groups.
+446 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -115,7 +115,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_auth_auto_unlocks_total` | counter | - | sprig-auth | Accounts unlocked automatically when their temporary lock (`auth.password_lock_minutes`) expired. Unit: count. |
 | `sprig_auth_checks_total` | counter | `protocol`, `result` | sprig-gateway | Privilege checks that denied a statement; `protocol` is the front end, `result` is `deny`. Unit: count. |
 | `sprig_auth_compiles_total` | counter | - | sprig-gateway | Privilege sets compiled for sessions, on a cache miss. Unit: count. |
-| `sprig_auth_drift_corrections_total` | counter | `cluster` | sprig-gateway | Backend grant reconciliations that had to correct drift in MariaDB grants; `cluster` is the cluster. Unit: count. |
 | `sprig_auth_fast_cache_total` | counter | `result` | sprig-auth | Lookups in the login fast cache used by `caching_sha2_password` and HTTP Basic; `result` is `hit`, `miss` or `mismatch`. Misses need a full authentication, which over MySQL requires TLS. Unit: count. |
 | `sprig_auth_handoffs_total` | counter | `outcome` | sprig-auth | Logins handed to the tenant's home data centre to decide; `outcome` is `decided`, `denied`, `misrouted`, `unreachable` or `not_relayable` (a SCRAM or certificate-only login refused outside the tenant's allowed data centres). Unit: count. |
 | `sprig_auth_impersonations_total` | counter | - | sprig-gateway | Impersonation sessions started by administrators in Studio. Unit: count. |
@@ -124,23 +123,10 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_auth_logins_total` | counter | `mechanism`, `outcome`, `protocol` | sprig-auth | Login attempts; `protocol` is the front end, `mechanism` the authentication method (`jwt` for an identity provider's token over HTTP, gRPC and MongoDB), `outcome` is `ok`, `sandbox` (expired password) or the refusal reason, such as `bad_credentials`. Unit: count. |
 | `sprig_auth_mfa_total` | counter | `method`, `outcome` | sprig-gateway | Second-factor checks; `method` is the factor (such as TOTP or a recovery code), `outcome` is `ok` or `failed`. Unit: count. |
 | `sprig_auth_rate_limited_total` | counter | `scope` | sprig-auth | Logins slowed or refused for repeated failures; `scope` is `ip` (address blocked, 39300) or `account` (failure delay applied). Unit: count. |
-| `sprig_auth_reconcile_duration_seconds` | histogram | `cluster` | sprig-gateway | Time to reconcile a tenant's backend MariaDB accounts and grants on a cluster; `cluster` is the cluster. Unit: seconds. |
 | `sprig_auth_reconcile_statements_total` | counter | - | sprig-auth | Grant and account statements the reconciler ran on MariaDB to match the catalog. Unit: count. |
 | `sprig_auth_revocations_total` | counter | `reason` | sprig-auth | Sessions or tokens revoked; `reason` is why, such as a dropped or locked account. Unit: count. |
 | `sprig_auth_tokens_issued_total` | counter | `kind` | sprig-auth | SprigDB session tokens issued; `kind` is the token kind, such as access or refresh. Unit: count. |
 | `sprig_auth_verifier_backfills_total` | counter | `outcome` | sprig-auth | SCRAM password verifiers stored at login for accounts that lacked them; `outcome` is `ok` or `error`. Unit: count. |
-
-## `sprig_backend_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_backend_failures_total` | counter | `cluster`, `kind` | sprig-gateway | Failures talking to MariaDB on live traffic; `cluster` is the cluster, `kind` the failure (such as lost or connect). Enough failures mark a node down. Unit: count. |
-| `sprig_backend_node_behind` | gauge | `cluster`, `node` | sprig-gateway | Whether a replica or Galera node is too far behind to receive reads (`reads.max_replica_lag_ms`); `cluster` and `node` identify it. Unit: 0 or 1. |
-| `sprig_backend_node_up` | gauge | `cluster`, `node` | sprig-gateway | Whether the gateway considers a MariaDB node reachable; `cluster` and `node` identify it. Unit: 0 or 1. |
-| `sprig_backend_pool_connections` | gauge | `cluster`, `state` | sprig-gateway | Pooled connections from this gateway to MariaDB; `cluster` is the cluster, `state` is `idle` or `leased`. Unit: count. |
-| `sprig_backend_prepared_evictions_total` | counter | `cluster` | sprig-gateway | Server-side prepared statements closed on MariaDB to stay within the per-connection budget (`backend.prepared_budget_pct`); `cluster` is the cluster. Unit: count. |
-| `sprig_backend_replica_lag_seconds` | gauge | `cluster`, `node` | sprig-gateway | Replication lag of a replica or Galera node as the gateway measures it; `cluster` and `node` identify it. Unit: seconds. |
-| `sprig_backend_writer_changes_total` | counter | `cluster` | sprig-gateway | Times the gateway saw a cluster's writer move to another node; `cluster` is the cluster. Unit: count. |
 
 ## `sprig_backup_*`
 
@@ -578,6 +564,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_rls_feed_events_filtered_total` | counter | `protocol` | sprig-gateway | Change events withheld from a reader by row-level security; `protocol` is where they were read, such as `kafka` or `trigger`. Unit: count. |
+| `sprig_rls_key_filter_total` | counter | `outcome` | sprig-gateway | Row-level security checks of a Redis command or KeyValue call by a user a policy binds; `outcome` is `hit` (answered by the policies compiled into the in-memory key filter), `fallback` (an SQL statement, because the policies don't compile into it, such as one with a subquery) or `eval_error` (the filter couldn't evaluate a key, so an SQL statement answered). Unit: checks. |
 | `sprig_rls_merged_reads_total` | counter | - | sprig-gateway | Statements that read a table with row-level security merged with a parent's shared rows (inheritance): the policy views let the shared layers through for that statement only. Unit: count. |
 | `sprig_rls_policies_recompiled_total` | counter | - | sprig-gateway | Row-level security policies written as MongoDB filters whose stored SQL was compiled again with this build's translator, because an earlier build had stored a different rendering; rewritten on the tenant's first statement on a gateway. Unit: policies. |
 | `sprig_rls_rewrites_total` | counter | `protocol` | sprig-gateway | Statements rewritten to apply row-level security policies; `protocol` is the front end. Unit: count. |
@@ -587,16 +574,9 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_search_commits_total` | counter | - | sprig-search | Commits of search index copies on workers, which make new documents searchable. Unit: count. |
-| `sprig_search_docs_indexed_total` | counter | `op` | sprig-search | Documents applied to search index copies; `op` is `feed` (from the change feed), `stale_skipped` (an older change skipped) or `reread` (keys of an index with hash fields that a change touched, read back from MariaDB and indexed again before a commit). Unit: count. |
-| `sprig_search_gateway_copies_total` | counter | - | sprig-gateway | Searches a gateway answered from its own copy because no search worker was available. Unit: count. |
-| `sprig_search_index_lag_seconds` | gauge | `cluster` | sprig-search | How far the searchable state of the search index copies on this process trails each cluster: the wall clock minus the commit time a copy last made searchable, the largest over the copies; `cluster` is the source cluster. Unit: seconds. |
 | `sprig_search_like_total` | counter | `result` | sprig-gateway | `LIKE` conditions on a column with a search index's `SUBSTRING` field, with `search.like_acceleration` on; `result` is `narrowed` (the condition read only the rows the index found) or `scan` (it ran unchanged: no run of three characters, a row policy binds the user, or the search failed). Unit: count. |
 | `sprig_search_queries_total` | counter | `flavor`, `result` | sprig-gateway | Search queries; `flavor` is the index flavour, `result` `ok` or `error`. Unit: count. |
 | `sprig_search_query_duration_seconds` | histogram | `phase` | sprig-gateway | Duration of search queries; `phase` is `search` (the whole query at the gateway) or `copy` (one copy's part on a worker). Unit: seconds. |
-| `sprig_search_remote_queries_total` | counter | `result` | sprig-gateway | Search requests sent to worker copies; `result` is `ok` or `retried`. Unit: count. |
-| `sprig_search_seed_page_seconds` | histogram | - | sprig-gateway | Time to read one page of rows from MariaDB while seeding a search index. Unit: seconds. |
-| `sprig_search_seeds_total` | counter | `source` | sprig-search | Search index copies seeded; `source` is `mariadb` (built from the rows) or `peer` (copied from another worker's snapshot). Unit: count. |
 | `sprig_search_top_k_total` | counter | `result` | sprig-gateway | SQL statements reading the best rows of one search (`ORDER BY` its score `DESC LIMIT n`); `result` is `paged` (answered from the search's best hits, a page at a time) or `every_hit` (they read every hit, as other statements do). Unit: count. |
 | `sprig_search_window_exceeded_total` | counter | - | sprig-gateway | Searches refused with `ER_SPRIG_SEARCH_WINDOW_EXCEEDED` for reading more hits than `search.max_window`. Unit: count. |
 
@@ -701,24 +681,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_translator_rejected_total` | counter | `feature` | sprig-gateway | Statements refused by SQL translation; `feature` is the feature, such as `only_full_group_by`. Unit: count. |
 | `sprig_translator_rules_applied_total` | counter | `rule` | sprig-gateway | Translation rules applied to statements; `rule` is the rule, such as `lateral_apply`. Unit: count. |
-
-## `sprig_txn_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_txn_branch_count` | histogram | - | sprig-txn | Clusters (branches) each transaction touched at commit. Unit: branches. |
-| `sprig_txn_commit_duration_seconds` | histogram | `mode` | sprig-txn | Duration of commits; `mode` is `local`, `single_writer`, `xa_2pc`, `sprig_2pc` or `best_effort`. Unit: seconds. |
-| `sprig_txn_commits_total` | counter | `mode` | sprig-txn | Commits; `mode` is `local`, `single_writer`, `xa_2pc`, `sprig_2pc` or `best_effort`. Unit: count. |
-| `sprig_txn_held_branches` | gauge | `cluster` | sprig-txn | Held branches (under `txn.non_xa_policy = sprig_2pc`) the resolver sees on a cluster; `cluster` is the cluster. Unit: count. |
-| `sprig_txn_in_doubt_branches` | gauge | `cluster` | sprig-txn | Prepared XA branches on a cluster still waiting for their outcome; `cluster` is the cluster. They hold row locks. Unit: count. |
-| `sprig_txn_oldest_prepared_age_seconds` | gauge | `cluster` | sprig-txn | Age of the oldest prepared branch on a cluster; `cluster` is the cluster. Unit: seconds. |
-| `sprig_txn_partial_commits_total` | counter | - | sprig-txn | Best-effort commits that committed only some clusters (`ER_SPRIG_PARTIAL_COMMIT`). Unit: count. |
-| `sprig_txn_phase2_stragglers_total` | counter | - | sprig-txn | Prepared or held branches still unfinished when `COMMIT` answered (`txn.phase2_wait_ms` passed); they finish in the background. Unit: count. |
-| `sprig_txn_redo_replays_total` | counter | `result` | sprig-txn | Replays of held branches' recorded writes; `result` is `applied` or `hazard` (the replay wouldn't give the same result). Unit: count. |
-| `sprig_txn_rejected_writes_total` | counter | - | sprig-txn | Writes refused with `ER_SPRIG_CROSS_CLUSTER_WRITE_REJECTED` under `txn.non_xa_policy = reject`. Unit: count. |
-| `sprig_txn_resolutions_total` | counter | `outcome` | sprig-txn | In-doubt branches the resolver finished; `outcome` is `commit` or `rollback`. Unit: count. |
-| `sprig_txn_rollbacks_total` | counter | `reason` | sprig-txn | Distributed transactions rolled back; `reason` is `client`, `deadlock`, `lock_wait`, `prepare_failed`, `fence` or `resolver`. Unit: count. |
-| `sprig_txn_unknown_outcomes_total` | counter | - | sprig-txn | Distributed commits whose outcome is unknown because a connection was lost (`ER_SPRIG_COMMIT_OUTCOME_UNKNOWN`). Unit: count. |
 
 ## `sprig_types_*`
 

@@ -272,9 +272,20 @@ impl PassSession {
                     w.plan(&t.plan);
                 }
             }
-            Bound::InsertSelect(x) => {
-                let (g, ins) = &*x;
-                w.general(g);
+            b @ (Bound::InsertSelect(_) | Bound::InsertValues(_)) => {
+                let ins = match &b {
+                    Bound::InsertSelect(x) => {
+                        w.general(&x.0);
+                        &x.1
+                    }
+                    Bound::InsertValues(x) => {
+                        for g in &x.1 {
+                            w.general(g);
+                        }
+                        &x.0
+                    }
+                    _ => return Ok(false),
+                };
                 let Some(eng) = catalog::of(cat) else {
                     return Ok(false);
                 };

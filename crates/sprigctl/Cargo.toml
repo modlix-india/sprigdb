@@ -22,7 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 # sprigctl sink.
 sprig-sinks = { path = "../sprig-sinks" }
-sprig-cluster.workspace = true
 sprig-common.workspace = true
 # `sprigctl logic`.
 sprig-inherit = { path = "../sprig-inherit" }
@@ -32,10 +31,7 @@ sprig-controller.workspace = true
 # Recommendation ids and times.
 sprig-approvals.workspace = true
 sprig-meta.workspace = true
-sprig-provision.workspace = true
 sprig-settings.workspace = true
-# `cluster extract-open`: the extract keys.
-sprig-workload.workspace = true
 tokio.workspace = true
 toml.workspace = true
 # `ca dev-certs` (also the HTTPS Admin API test's certificates).

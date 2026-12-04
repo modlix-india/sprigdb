@@ -134,6 +134,13 @@ impl Storage for PathStore {
 }
 
 fn run(sql: &str) -> (Vec<Vec<Value>>, Vec<String>, Vec<(KeyId, Vec<KeyRange>)>) {
+    run_as(Persona::MariaDb, sql)
+}
+
+fn run_as(
+    persona: Persona,
+    sql: &str,
+) -> (Vec<Vec<Value>>, Vec<String>, Vec<(KeyId, Vec<KeyRange>)>) {
     let (mem, def) = base();
     let cat = Cat(with_paths(&def));
     let store = Arc::new(PathStore {
@@ -141,7 +148,7 @@ fn run(sql: &str) -> (Vec<Vec<Value>>, Vec<String>, Vec<(KeyId, Vec<KeyRange>)>)
         base: def,
         seen: Mutex::new(Vec::new()),
     });
-    let session = Session::new(Persona::MariaDb);
+    let session = Session::new(persona);
     let stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
     let storage: Arc<dyn Storage> = store.clone();
     let mut plan = Planner::new(&cat, storage, &session)
@@ -186,10 +193,49 @@ fn json_value_ranges_and_strings_use_their_keys() {
         matches!(&seen[0].1[0].start, std::ops::Bound::Included(v) if v == &vec![Value::Double(3.0)])
     );
     let (rows, explain, seen) =
-        run("SELECT id FROM c WHERE doc->>'$.s' IN ('v1', 'v3') ORDER BY id");
+        run("SELECT id FROM c WHERE JSON_VALUE(doc, '$.s') IN ('v1', 'v3') ORDER BY id");
     assert_eq!(explain, vec!["range:s_str"], "{explain:?}");
     assert_eq!(rows.len(), 143);
     assert_eq!(seen[0].1.len(), 2);
+}
+
+#[test]
+fn a_string_part_is_read_only_under_its_own_collation() {
+    // MySQL's `->>` is binary text: the string key.
+    let (rows, explain, seen) = run_as(
+        Persona::MySql,
+        "SELECT id FROM c WHERE doc->>'$.s' IN ('v1', 'v3') ORDER BY id",
+    );
+    assert_eq!(explain, vec!["range:s_str"], "{explain:?}");
+    assert_eq!(rows.len(), 143);
+    assert_eq!(seen[0].1.len(), 2);
+    // MariaDB's `JSON_UNQUOTE(JSON_EXTRACT(..))` (and MySQL's
+    // `JSON_VALUE`) compare in the connection's collation, which may
+    // ignore case; MySQL's `JSON_EXTRACT` compares as JSON; an explicit
+    // other collation: no string key.
+    for (persona, sql) in [
+        (
+            Persona::MariaDb,
+            "SELECT id FROM c WHERE doc->>'$.s' = 'v1'",
+        ),
+        (
+            Persona::MySql,
+            "SELECT id FROM c WHERE JSON_VALUE(doc, '$.s') = 'v1'",
+        ),
+        (
+            Persona::MySql,
+            "SELECT id FROM c WHERE JSON_EXTRACT(doc, '$.s') = 'v1'",
+        ),
+        (
+            Persona::MySql,
+            "SELECT id FROM c WHERE doc->>'$.s' = 'v1' COLLATE utf8mb4_general_ci",
+        ),
+    ] {
+        let (rows, explain, seen) = run_as(persona, sql);
+        assert_eq!(explain[0], "ALL:-", "{sql}: {explain:?}");
+        assert!(seen.is_empty(), "{sql}");
+        assert_eq!(rows.len(), 72, "{sql}");
+    }
 }
 
 #[test]

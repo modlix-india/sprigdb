@@ -53,8 +53,6 @@ serial-router-differential = { max-threads = 1 }
 serial-search = { max-threads = 1 }
 serial-sinks-db = { max-threads = 1 }
 serial-sinks-kafka = { max-threads = 1 }
-serial-txn-sprig2pc = { max-threads = 1 }
-serial-txn-live = { max-threads = 1 }
 serial-types = { max-threads = 1 }
 # The binlog scratch servers: tests change their globals
 # (log_bin_compress, binlog_row_event_fragment_threshold).
@@ -184,14 +182,6 @@ test-group = 'serial-sinks-db'
 [[profile.default.overrides]]
 filter = 'binary_id(sprig-sinks::kafka_live)'
 test-group = 'serial-sinks-kafka'
-
-[[profile.default.overrides]]
-filter = 'binary_id(sprig-txn::live_sprig2pc)'
-test-group = 'serial-txn-sprig2pc'
-
-[[profile.default.overrides]]
-filter = 'binary_id(sprig-txn::live_txn)'
-test-group = 'serial-txn-live'
 
 [[profile.default.overrides]]
 filter = 'binary_id(sprig-types::types_live)'

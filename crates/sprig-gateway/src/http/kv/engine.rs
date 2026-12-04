@@ -257,7 +257,10 @@ pub(super) async fn call(
     match rpc {
         "KeyValue.Get" => {
             if let Some(g) = guard.as_mut()
-                && !g.visible(std::slice::from_ref(&key)).await?.contains(&key)
+                && !g
+                    .visible(&db, std::slice::from_ref(&key))
+                    .await?
+                    .contains(&key)
             {
                 return Ok(json!({"found": false}));
             }
@@ -296,7 +299,7 @@ pub(super) async fn call(
         "KeyValue.Delete" => {
             if let Some(g) = guard.as_mut()
                 && !g
-                    .deletable(std::slice::from_ref(&key))
+                    .deletable(&db, std::slice::from_ref(&key))
                     .await?
                     .contains(&key)
             {
@@ -338,6 +341,7 @@ pub(super) async fn call(
                     return Ok(super::exec_reply(vec![f]));
                 }
             }
+            let guarded_db = Arc::clone(&db);
             let login = Login {
                 sql: Box::new(sql),
                 scope: t.to_string(),
@@ -356,7 +360,7 @@ pub(super) async fn call(
                 .await;
             sess.close().await;
             if let Some(g) = guard.as_mut() {
-                frames = g.after(after, frames).await?;
+                frames = g.after(&guarded_db, after, frames).await?;
             }
             Ok(super::exec_reply(frames))
         }

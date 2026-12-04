@@ -62,7 +62,7 @@ kind:
 | `dynamic` | `false` | Collections: index every string in the document |
 | `prefixes` | none | Key-value namespaces: index only keys that start with one of these texts, as `prefixes = ('product:', 'item:')` |
 
-An object may have at most `search.max_indexes_per_object` search indexes (default 4). Each partition has `search.copies` copies (default 2) on different workers.
+An object may have at most `search.max_indexes_per_object` search indexes (default 4).
 
 **Privileges:** `INDEX` on the object. The index is built with its creator's privileges.
 

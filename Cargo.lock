@@ -5774,7 +5774,6 @@ dependencies = [
  "sprig-logic",
  "sprig-meta",
  "sprig-proto-mysql",
- "sprig-provision",
  "sprig-queues",
  "sprig-residency",
  "sprig-settings",
@@ -5783,7 +5782,6 @@ dependencies = [
  "sprig-sql",
  "sprig-streams",
  "sprig-testkit",
- "sprig-txn",
  "sprig-workload",
  "tokio",
  "tokio-rustls",
@@ -6003,7 +6001,6 @@ dependencies = [
  "sprig-streams",
  "sprig-studio",
  "sprig-testkit",
- "sprig-txn",
  "sprig-types",
  "sprig-vector",
  "sprig-workload",
@@ -6048,7 +6045,6 @@ dependencies = [
  "sprig-proto-bolt",
  "sprig-settings",
  "sprig-shard",
- "sprig-txn",
  "tokio",
  "tracing",
 ]
@@ -6430,16 +6426,11 @@ dependencies = [
 name = "sprig-search"
 version = "0.0.1"
 dependencies = [
- "async-trait",
- "metrics",
  "mysql_async",
  "proptest",
  "serde",
  "serde_json",
- "sprig-binlog",
  "sprig-common",
- "sprig-feed",
- "sprig-meta",
  "sprig-settings",
  "tantivy",
  "tokio",
@@ -6642,24 +6633,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sprig-txn"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "futures",
- "metrics",
- "mysql_async",
- "sprig-catalog",
- "sprig-common",
- "sprig-meta",
- "sprig-settings",
- "sprig-shard",
- "sprig-testkit",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "sprig-types"
 version = "0.0.1"
 dependencies = [
@@ -6768,17 +6741,14 @@ dependencies = [
  "sprig-advisor",
  "sprig-approvals",
  "sprig-auth",
- "sprig-cluster",
  "sprig-common",
  "sprig-controller",
  "sprig-inherit",
  "sprig-logic",
  "sprig-logic-compile",
  "sprig-meta",
- "sprig-provision",
  "sprig-settings",
  "sprig-sinks",
- "sprig-workload",
  "tokio",
  "toml",
 ]

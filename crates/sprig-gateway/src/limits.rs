@@ -1285,6 +1285,19 @@ impl SessionExec for LimitedSession {
             .await
     }
 
+    async fn row_policy_texts(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        collation: u16,
+    ) -> Option<Result<Option<crate::tenant::rls::PolicyTexts>>> {
+        self.inner
+            .row_policy_texts(session, db, name, qual, collation)
+            .await
+    }
+
     fn engine_database(&self, name: &str) -> bool {
         self.inner.engine_database(name)
     }

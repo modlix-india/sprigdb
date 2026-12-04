@@ -56,7 +56,7 @@ pub mod sweep;
 pub mod wall;
 
 pub use backend::{Backend, Tenants};
-pub use db::{EngineDb, KvEntry, KvPre, ScriptTxn, Uids, Versions, Waiters};
+pub use db::{EngineDb, KeyRow, KvEntry, KvPre, ScriptTxn, Uids, Versions, Waiters};
 pub use engine_unit::{EngineUnit, LeaderProbe};
 pub use store::{Batch, StoreError, StoreResult, Unit};
 pub use wall::{TenantWall, Walled};

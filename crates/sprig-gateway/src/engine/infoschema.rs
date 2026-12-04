@@ -1042,7 +1042,12 @@ fn plan_def(t: &str) -> TableDef {
                     },
                 },
             };
+            // Both servers' `information_schema` text is `utf8mb3`: a query
+            // may collate it so (MySQL Connector/J's `getColumns()`:
+            // `IS_NULLABLE COLLATE utf8mb3_general_ci = 'NO'`; SE1489).
+            let mb3 = matches!(cty, ColType::VarChar { .. });
             let mut c = ColumnDef::new(name, cty);
+            c.mb3 = mb3;
             c.invisible = name.starts_with("_sprig_my_");
             if flags & 1 != 0 { c.not_null() } else { c }
         })

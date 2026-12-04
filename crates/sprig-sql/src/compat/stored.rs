@@ -124,6 +124,34 @@ const STATEMENT_AFTER: &[&[u8]] = &[
 /// 39602 for what needs the gateway while the body runs.
 #[must_use]
 pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Result<Vec<u8>, WireError>> {
+    rewrite_in(sql, *opts, &|q| {
+        super::rollup::rewrite(q, super::rollup::DEFAULT_MAX_COLUMNS)
+    })
+}
+
+/// [`rewrite`], reading the queries the `WITH ROLLUP` rewrite reprints
+/// with `dialect` (`super::rollup::rewrite_with`).
+///
+/// # Errors
+/// As [`rewrite`].
+#[must_use]
+pub fn rewrite_with(
+    sql: &[u8],
+    opts: &LexOptions,
+    dialect: &dyn sqlparser::dialect::Dialect,
+) -> Option<Result<Vec<u8>, WireError>> {
+    rewrite_in(sql, *opts, &|q| {
+        super::rollup::rewrite_with(q, super::rollup::DEFAULT_MAX_COLUMNS, dialect)
+    })
+}
+
+/// [`rewrite`] with `rollup` as the `WITH ROLLUP` rewrite of a query.
+fn rewrite_in(
+    sql: &[u8],
+    lex_opts: LexOptions,
+    rollup: &dyn Fn(&[u8]) -> Option<String>,
+) -> Option<Result<Vec<u8>, WireError>> {
+    let opts = &lex_opts;
     if opts.persona != sprig_proto_mysql::packets::Persona::MySql84 {
         return None;
     }
@@ -169,10 +197,7 @@ pub fn rewrite(sql: &[u8], opts: &LexOptions) -> Option<Result<Vec<u8>, WireErro
         if let Some(v) = super::lateral::rewrite(seg, opts) {
             out = Some(v);
         }
-        if let Some(v) = super::rollup::rewrite(
-            out.as_deref().unwrap_or(seg),
-            super::rollup::DEFAULT_MAX_COLUMNS,
-        ) {
+        if let Some(v) = rollup(out.as_deref().unwrap_or(seg)) {
             out = Some(v.into_bytes());
         }
         match out {

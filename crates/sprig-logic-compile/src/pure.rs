@@ -615,6 +615,29 @@ pub fn reject_check(
     f: &Function,
     row: &[Option<Sql>],
 ) -> std::result::Result<(String, String), String> {
+    reject_check_as(f, row, false)
+}
+
+/// [`reject_check`], where a path that fails at run time (39866: an
+/// argument its schema refuses, such as KIRun's `NULL` or out-of-range
+/// `INTEGER` checks, or no event raised) refuses the row too: the `CHECK`
+/// then refuses every row the code refuses, with the one message (39863)
+/// where the code would have failed with 39866.
+///
+/// # Errors
+/// Why there is no `CHECK` form.
+pub fn reject_check_refusing_failures(
+    f: &Function,
+    row: &[Option<Sql>],
+) -> std::result::Result<(String, String), String> {
+    reject_check_as(f, row, true)
+}
+
+fn reject_check_as(
+    f: &Function,
+    row: &[Option<Sql>],
+    refuse_failures: bool,
+) -> std::result::Result<(String, String), String> {
     let p = paths(f, row)?;
     if p.dropped_null_checks {
         return Err("arithmetic that fails on NULL".into());
@@ -643,6 +666,7 @@ pub fn reject_check(
             continue;
         }
         match &path.end {
+            End::Throw(39866, _) if refuse_failures => conds.push(path.condition()),
             End::Throw(code, _) => return Err(format!("a path raises error {code}")),
             End::Event(..) | End::Nothing => {}
         }
@@ -777,5 +801,28 @@ mod tests {
     fn literals_and_text() {
         assert_eq!(str_lit("it's \\ ok"), "_utf8mb4'it''s \\\\ ok'");
         assert_eq!(static_text(&str_lit("it's ok")).as_deref(), Some("it's ok"));
+    }
+
+    #[test]
+    fn argument_failures_can_refuse_in_the_check() {
+        // A non-null INTEGER parameter: KIRun's argument checks fail with
+        // 39866 for NULL and outside Java's int range.
+        let f = ir(r#"{"namespace": "T", "name": "QtyPositive",
+          "parameters": {"qty": {"parameterName": "qty", "schema": {"type": ["INTEGER"]}}},
+          "events": {"output": {"name": "output", "parameters": {}},
+                     "reject": {"name": "reject", "parameters": {"message": {"type": ["STRING"]}}}},
+          "steps": {
+            "bad": {"statementName": "bad", "namespace": "System", "name": "If",
+              "parameterMap": {"condition": {"c": {"type": "EXPRESSION", "expression": "Arguments.qty <= 0"}}}},
+            "no": {"statementName": "no", "namespace": "System", "name": "GenerateEvent",
+              "executeIftrue": {"Steps.bad.true": true},
+              "parameterMap": {"eventName": {"e": {"type": "VALUE", "value": "reject"}},
+                "results": {"r": {"type": "VALUE", "value": {"name": "message", "value": {"isExpression": false, "value": "qty must be positive"}}}}}}}}"#);
+        let row = [col("qty", Ty::Int)];
+        let e = reject_check(&f, &row).unwrap_err();
+        assert!(e.contains("39866"), "{e}");
+        let (cond, msg) = reject_check_refusing_failures(&f, &row).unwrap();
+        assert_eq!(msg, "qty must be positive");
+        assert!(cond.contains("`qty`") && cond.contains(" OR "), "{cond}");
     }
 }

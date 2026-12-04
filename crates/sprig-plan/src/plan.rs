@@ -1356,6 +1356,7 @@ impl<'a> Cx<'a> {
             vec: None,
         }];
         let eval = |e: &Expr| self.eval_const(e);
+        let ty_of = |e: &Expr| self.type_of(e).ok();
         // Keys of columns, then keys over values inside JSON columns (read
         // only for ranges of conditions on their paths).
         for (id, def) in table.keys().chain(table.path_keys()) {
@@ -1378,6 +1379,7 @@ impl<'a> Cx<'a> {
                 base,
                 eval: &eval,
                 paths: &def.paths,
+                ty_of: Some(&ty_of),
             };
             let trees: Vec<_> = local.iter().map(|c| ctx.tree(c)).collect();
             let tree = trees.iter().cloned().fold(None, |acc, t| ctx.and(acc, t));
@@ -1694,6 +1696,7 @@ impl<'a> Cx<'a> {
             base,
             eval: &eval,
             paths: &[],
+            ty_of: None,
         };
         let set = ctx.ranges(&ctx.tree(e)?)?;
         if set.is_empty() {
@@ -3564,9 +3567,16 @@ impl<'a> Cx<'a> {
                 WinKind::Agg(Aggregate::new(k, a, false, &self.session)?)
             }
         };
+        let mut range: [Option<Compiled>; 2] = [None, None];
+        for (slot, e) in range.iter_mut().zip(&w.range) {
+            if let Some(e) = e {
+                *slot = Some(self.compile_at(e, map)?);
+            }
+        }
         Ok(WinFunc {
             kind,
             frame: w.frame,
+            range,
             ty: w.ty,
         })
     }

@@ -468,6 +468,9 @@ pub(crate) struct WinSpec {
     pub(crate) partition: Vec<Expr>,
     pub(crate) order: Vec<(Expr, bool)>,
     pub(crate) frame: sprig_exec::ops::Frame,
+    /// A `RANGE` frame's offset bounds: the value each reaches from the
+    /// current row (`key - n`, ...; `FrameBound::Value`).
+    pub(crate) range: [Option<Expr>; 2],
     pub(crate) ty: ExprType,
 }
 
@@ -478,6 +481,7 @@ impl WinSpec {
             .iter()
             .chain(self.partition.iter())
             .chain(self.order.iter().map(|(e, _)| e))
+            .chain(self.range.iter().flatten())
     }
 
     /// The same function with `f` applied to each expression.
@@ -486,6 +490,7 @@ impl WinSpec {
             args: self.args.iter().map(f).collect(),
             partition: self.partition.iter().map(f).collect(),
             order: self.order.iter().map(|(e, d)| (f(e), *d)).collect(),
+            range: [self.range[0].as_ref().map(f), self.range[1].as_ref().map(f)],
             ..self.clone()
         }
     }
@@ -773,10 +778,14 @@ fn number(text: &str) -> Expr {
 }
 
 /// A bit literal's (`b'101'`) bytes: its bits, big-endian, in as many
-/// bytes as they need (at least one).
+/// bytes as they need; `b''` is the empty string on both servers (a `SET`
+/// stores it as the empty set, SE1470).
 fn bit_bytes(s: &str) -> Option<Vec<u8>> {
     if !s.bytes().all(|b| b == b'0' || b == b'1') {
         return None;
+    }
+    if s.is_empty() {
+        return Some(Vec::new());
     }
     let mut out = vec![0u8; s.len().div_ceil(8).max(1)];
     let n = out.len() * 8;
@@ -2191,9 +2200,18 @@ impl Cx<'_> {
                 format!("No order list in window specification for '{lower}'"),
             ));
         }
-        let frame = match &frame_ast {
-            None => sprig_exec::ops::Frame::default_for(ordered),
-            Some(f) => self.frame_of(f)?,
+        let (frame, range) = match &frame_ast {
+            None => (sprig_exec::ops::Frame::default_for(ordered), [None, None]),
+            Some(f) => {
+                let name = match over {
+                    ast::WindowType::NamedWindow(n) => n.value.clone(),
+                    ast::WindowType::WindowSpec(_) => "<unnamed window>".to_owned(),
+                };
+                let saved = x.windows.take();
+                let r = self.frame_of(f, &order_ast, &order, &name, x);
+                x.windows = saved;
+                r?
+            }
         };
         let count_ty = ExprType::int(21, !maria);
         let ty = match func {
@@ -2239,6 +2257,7 @@ impl Cx<'_> {
             partition,
             order,
             frame,
+            range,
             ty,
         });
         Ok(slot_ref(WIN_BASE + list.len() - 1, &lower, &ty))
@@ -2280,24 +2299,50 @@ impl Cx<'_> {
     }
 
     /// A frame clause: `ROWS` with row counts, or `RANGE` with
-    /// `UNBOUNDED` and `CURRENT ROW` bounds.
-    fn frame_of(&mut self, f: &ast::WindowFrame) -> Result<sprig_exec::ops::Frame> {
+    /// `UNBOUNDED`, `CURRENT ROW` and offset bounds (`n PRECEDING`, and
+    /// on MySQL `INTERVAL n unit PRECEDING` over a temporal key). An
+    /// offset bound of a `RANGE` frame comes back as the expression of the
+    /// order key's value it reaches from the current row; the window's
+    /// order is `order_ast` (as written) and `order` (resolved), `name`
+    /// its name in MySQL's errors.
+    fn frame_of(
+        &mut self,
+        f: &ast::WindowFrame,
+        order_ast: &[ast::OrderByExpr],
+        order: &[(Expr, bool)],
+        name: &str,
+        x: &mut ExprCx<'_, '_>,
+    ) -> Result<(sprig_exec::ops::Frame, [Option<Expr>; 2])> {
         use sprig_exec::ops::FrameBound as B;
         let rows = match f.units {
             ast::WindowFrameUnits::Rows => true,
             ast::WindowFrameUnits::Range => false,
             ast::WindowFrameUnits::Groups => return Err(unsupported("GROUPS frames")),
         };
+        let maria = self.maria();
+        let mut range: [Option<Expr>; 2] = [None, None];
+        let ends = [Some(&f.start_bound), f.end_bound.as_ref()];
+        for (k, b) in ends.into_iter().enumerate().filter(|_| !rows) {
+            let (e, preceding) = match b {
+                Some(ast::WindowFrameBound::Preceding(Some(e))) => (e, true),
+                Some(ast::WindowFrameBound::Following(Some(e))) => (e, false),
+                _ => continue,
+            };
+            range[k] = Some(self.range_bound(e, preceding, order_ast, order, name, maria, x)?);
+        }
         let mut bound = |b: &ast::WindowFrameBound| -> Result<B> {
             Ok(match b {
                 ast::WindowFrameBound::CurrentRow => B::CurrentRow,
                 ast::WindowFrameBound::Preceding(None) => B::UnboundedPreceding,
                 ast::WindowFrameBound::Following(None) => B::UnboundedFollowing,
+                ast::WindowFrameBound::Preceding(Some(_))
+                | ast::WindowFrameBound::Following(Some(_))
+                    if !rows =>
+                {
+                    B::Value
+                }
                 ast::WindowFrameBound::Preceding(Some(e))
                 | ast::WindowFrameBound::Following(Some(e)) => {
-                    if !rows {
-                        return Err(unsupported("RANGE frames with an offset"));
-                    }
                     let scope = Scope {
                         rels: &[],
                         star: &[],
@@ -2318,7 +2363,130 @@ impl Cx<'_> {
             Some(e) => bound(e)?,
             None => B::CurrentRow,
         };
-        Ok(sprig_exec::ops::Frame { rows, start, end })
+        Ok((sprig_exec::ops::Frame { rows, start, end }, range))
+    }
+
+    /// The value a `RANGE` frame's offset bound `e` (`PRECEDING` when
+    /// `preceding`) reaches from the current row: `key - e` or `key + e`
+    /// in the window's order (a descending order turns it round). Refused
+    /// as each server refuses it: one order key of a numeric type (MySQL:
+    /// or a temporal one with an `INTERVAL` bound), a constant offset that
+    /// isn't negative.
+    #[allow(clippy::too_many_arguments)] // the frame's parts
+    fn range_bound(
+        &mut self,
+        e: &ast::Expr,
+        preceding: bool,
+        order_ast: &[ast::OrderByExpr],
+        order: &[(Expr, bool)],
+        name: &str,
+        maria: bool,
+        x: &mut ExprCx<'_, '_>,
+    ) -> Result<Expr> {
+        let one_key = || {
+            if maria {
+                SqlError::new(
+                    4019,
+                    "HY000",
+                    "RANGE-type frame requires ORDER BY clause with single sort key",
+                )
+            } else {
+                SqlError::new(
+                    3587,
+                    "HY000",
+                    format!(
+                        "Window '{name}' with RANGE N PRECEDING/FOLLOWING frame requires exactly \
+                         one ORDER BY expression, of numeric or temporal type"
+                    ),
+                )
+            }
+        };
+        let ([key_ast], [(key, desc)]) = (order_ast, order) else {
+            return Err(one_key());
+        };
+        let interval = matches!(e, ast::Expr::Interval(_));
+        if maria && interval {
+            return Err(syntax_error());
+        }
+        use sprig_exec::types::Kind;
+        let kind = self.type_of(key)?.kind;
+        let temporal = matches!(
+            kind,
+            Kind::Date | Kind::Time | Kind::DateTime | Kind::Timestamp
+        );
+        let numeric = matches!(
+            kind,
+            Kind::Int | Kind::Decimal | Kind::Double | Kind::Float | Kind::Year | Kind::Bit
+        );
+        if maria && !numeric {
+            return Err(SqlError::new(
+                4021,
+                "HY000",
+                "Numeric datatype is required for RANGE-type frame",
+            ));
+        }
+        if !numeric && !temporal {
+            return Err(one_key());
+        }
+        if temporal && !interval {
+            return Err(SqlError::new(
+                3588,
+                "HY000",
+                format!(
+                    "Window '{name}' with RANGE frame has ORDER BY expression of datetime type. \
+                     Only INTERVAL bound value allowed."
+                ),
+            ));
+        }
+        if numeric && interval {
+            return Err(SqlError::new(
+                3589,
+                "HY000",
+                format!(
+                    "Window '{name}' with RANGE frame has ORDER BY expression of numeric type, \
+                     INTERVAL bound value not allowed."
+                ),
+            ));
+        }
+        // A constant, not negative.
+        if !interval {
+            let scope = Scope {
+                rels: &[],
+                star: &[],
+                visible: 0..0,
+                outer: None,
+            };
+            let mut cx = ExprCx::new(&scope, Clause::Where);
+            let n = self.expr(e, &mut cx)?;
+            if !exprs::is_const(&n) {
+                return Err(syntax_error());
+            }
+            let c = compile(&n, &self.session)?;
+            let mut ctx = sprig_exec::Ctx::new(&self.session);
+            let negative = match c.eval(&mut ctx, &[])? {
+                Value::Null => true,
+                Value::Int(i) => i < 0,
+                Value::Decimal(d) => d.is_negative(),
+                Value::Double(d) => d < 0.0,
+                Value::Float(f) => f < 0.0,
+                _ => false,
+            };
+            if negative {
+                return Err(syntax_error());
+            }
+        }
+        let minus = preceding != *desc;
+        let op = if minus {
+            ast::BinaryOperator::Minus
+        } else {
+            ast::BinaryOperator::Plus
+        };
+        let at = ast::Expr::BinaryOp {
+            left: Box::new(ast::Expr::Nested(Box::new(key_ast.expr.clone()))),
+            op,
+            right: Box::new(e.clone()),
+        };
+        self.expr_in(&at, x, false)
     }
 
     /// `INTERVAL n unit`: the amount and the unit as a keyword.
@@ -2809,7 +2977,7 @@ impl Cx<'_> {
     fn exists(&mut self, q: &ast::Query, negated: bool, x: &mut ExprCx<'_, '_>) -> Result<Expr> {
         let refs = self.outer_refs;
         match self.exists_shapes(q, negated, x) {
-            Err(e) if e.code == 1235 && x.applies.is_some() && !x.in_agg => {
+            Err(e) if e.code == 1235 && x.applies.is_some() => {
                 self.outer_refs = refs;
                 self.dependent(q, DepKind::Exists { negated }, None, x)
             }
@@ -2824,7 +2992,7 @@ impl Cx<'_> {
         x: &mut ExprCx<'_, '_>,
     ) -> Result<Expr> {
         if let ast::SetExpr::Select(select) = &*q.body {
-            if q.with.is_none() && q.fetch.is_none() && x.applies.is_some() && !x.in_agg {
+            if q.with.is_none() && q.fetch.is_none() && x.applies.is_some() {
                 let id = self.next_id();
                 let mut block = self.select_block(
                     select,
@@ -2895,7 +3063,7 @@ impl Cx<'_> {
     fn scalar_subquery(&mut self, q: &ast::Query, x: &mut ExprCx<'_, '_>) -> Result<Expr> {
         let refs = self.outer_refs;
         match self.scalar_shapes(q, x) {
-            Err(e) if e.code == 1235 && x.applies.is_some() && !x.in_agg => {
+            Err(e) if e.code == 1235 && x.applies.is_some() => {
                 self.outer_refs = refs;
                 self.dependent(q, DepKind::Scalar, None, x)
             }
@@ -2909,7 +3077,7 @@ impl Cx<'_> {
             // One SELECT may be tied to this block by equalities: it is
             // then computed per row of the block.
             ast::SetExpr::Select(select)
-                if q.with.is_none() && q.fetch.is_none() && x.applies.is_some() && !x.in_agg =>
+                if q.with.is_none() && q.fetch.is_none() && x.applies.is_some() =>
             {
                 let id = self.next_id();
                 let mut block = self.select_block(
@@ -3028,7 +3196,7 @@ impl Cx<'_> {
         let refs = self.outer_refs;
         let (rows, types) = match self.run_subquery(q, x, None) {
             Ok(r) => r,
-            Err(e) if e.code == 1235 && x.applies.is_some() && !x.in_agg => {
+            Err(e) if e.code == 1235 && x.applies.is_some() => {
                 self.outer_refs = refs;
                 return self.dependent(q, DepKind::In { negated }, Some(*a), x);
             }
@@ -3117,7 +3285,7 @@ impl Cx<'_> {
         let refs = self.outer_refs;
         let (rows, types) = match self.run_subquery(q, x, None) {
             Ok(r) => r,
-            Err(e) if e.code == 1235 && x.applies.is_some() && !x.in_agg => {
+            Err(e) if e.code == 1235 && x.applies.is_some() => {
                 self.outer_refs = refs;
                 return self.dependent(q, DepKind::Quantified { op, all }, Some(*a), x);
             }

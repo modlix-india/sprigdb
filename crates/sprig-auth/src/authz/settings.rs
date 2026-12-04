@@ -112,7 +112,7 @@ sprig_settings::register!(RLS_BACKEND_ENFORCEMENT);
 /// `rls.inline_subtree_max`:
 /// the most tenant ids `SPRIG_TENANT_IN_SUBTREE` and
 /// `SPRIG_TENANT_MANAGED` inline into a statement; a larger set is
-/// refused (39366) until `__sprig_subtree` exists.
+/// refused (39366: it went to a MariaDB table, which isn't served).
 pub static RLS_INLINE_SUBTREE_MAX: Setting<u64> = Setting {
     key: "rls.inline_subtree_max",
     default: 1000,
@@ -124,6 +124,24 @@ pub static RLS_INLINE_SUBTREE_MAX: Setting<u64> = Setting {
     doc: "Tenant ids inlined for SPRIG_TENANT_IN_SUBTREE and SPRIG_TENANT_MANAGED",
 };
 sprig_settings::register!(RLS_INLINE_SUBTREE_MAX);
+
+/// `rls.key_filter`: whether row-level security on Redis databases and
+/// `KeyValue` namespaces stored on the engine is checked by the key filter
+/// (the policies compiled once and evaluated in memory per key, SE1430);
+/// off, every check runs as an SQL statement in the caller's session, as
+/// before. Policies the filter can't compile (a subquery, an
+/// above-the-limit subtree) take the SQL path either way. The kill switch.
+pub static RLS_KEY_FILTER: Setting<bool> = Setting {
+    key: "rls.key_filter",
+    default: true,
+    scopes: Scopes::TREE,
+    hard: HardBounds::NONE,
+    apply: Apply::Live,
+    operator_only: false,
+    owner: 29,
+    doc: "Check row-level security on Redis databases and KeyValue namespaces with the in-memory key filter (off: an SQL statement per check)",
+};
+sprig_settings::register!(RLS_KEY_FILTER);
 
 #[cfg(test)]
 mod tests {

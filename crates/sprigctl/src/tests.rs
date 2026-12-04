@@ -14,25 +14,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sprig_cluster::health::{ClusterHealth, HealthTracker};
-use sprig_cluster::probe::{
-    ActiveProbes, FeatureFlags, NodeFacts, NodeProbe, ProbeDepth, RawCapture,
-};
-use sprig_cluster::profile::{DeriveInput, Direction, FieldChange, derive};
-use sprig_cluster::record::{
-    AdminState, Capacity, ClusterRecord, GaleraWriters, HealthSummary, NodeSpec, ProvisionerKind,
-    SecretRefs, TopologyKind, WriterWeight,
-};
-use sprig_cluster::settings::ClusterSettings;
-use sprig_common::ids::{ClusterId, DcId, NodeId};
+use sprig_common::ids::{ClusterId, DcId};
 use sprig_common::time::SystemClock;
-use sprig_controller::admin::types::{ClusterView, ProbeClusterResponse};
 use sprig_controller::admin::{AdminService, http};
 use sprig_controller::dc::{DcView, LeaderView};
 use sprig_controller::runtime::{Status, Stores};
 use sprig_meta::bootstrap::DcRecord;
 use sprig_meta::{MemStore, Tier};
-use sprig_provision::{NodeReport, PrecheckReport};
 
 use super::*;
 
@@ -94,207 +82,6 @@ fn dc_commands_parse() {
     );
 }
 
-#[test]
-fn cluster_commands_parse() {
-    let m = cli()
-        .try_get_matches_from([
-            "sprigctl",
-            "--dc",
-            "dc-a",
-            "--dry-run",
-            "cluster",
-            "register",
-            "dc-a-galera",
-            "--topology",
-            "galera",
-            "--node",
-            "127.0.0.1:13321",
-            "--node",
-            "n2=127.0.0.1:13322",
-            "--credentials",
-            "file:/tmp/c.toml",
-            "--memory-gb",
-            "16",
-        ])
-        .unwrap();
-    let (_, g) = m.subcommand().unwrap();
-    let (_, sub) = g.subcommand().unwrap();
-    let flags = register_flags(&m, sub).unwrap();
-    assert_eq!(flags.dc.as_deref(), Some("dc-a"));
-    assert_eq!(flags.nodes.len(), 2);
-    assert!(flags.dry_run);
-    let req = cluster::build(&flags).unwrap();
-    assert_eq!(req.capacity.memory_gb, Some(16));
-    for args in [
-        &["cluster", "list"][..],
-        &["cluster", "show", "dc-a-c1"],
-        &["cluster", "probe", "dc-a-c1", "--full"],
-        &["cluster", "drain", "dc-a-c1", "--yes"],
-    ] {
-        let mut full = vec!["sprigctl"];
-        full.extend_from_slice(args);
-        assert!(cli().try_get_matches_from(full).is_ok(), "{args:?}");
-    }
-    assert!(
-        cli()
-            .try_get_matches_from(["sprigctl", "cluster", "register", "--topology", "mesh"])
-            .is_err()
-    );
-    assert!(
-        cli()
-            .try_get_matches_from(["sprigctl", "cluster", "show"])
-            .is_err()
-    );
-}
-
-// --- Golden output ---------------------------------------------------------
-
-fn raw(name: &str) -> RawCapture {
-    let text = match name {
-        "single" => include_str!("../../sprig-cluster/fixtures/11.8-single.json"),
-        "primary" => include_str!("../../sprig-cluster/fixtures/11.8-primary.json"),
-        "replica" => include_str!("../../sprig-cluster/fixtures/11.8-replica.json"),
-        "galera" => include_str!("../../sprig-cluster/fixtures/11.8-galera.json"),
-        other => panic!("no fixture {other}"),
-    };
-    serde_json::from_str(text).unwrap()
-}
-
-fn active(xa: bool) -> ActiveProbes {
-    ActiveProbes {
-        sys_schema: true,
-        xa,
-        xa_detail: None,
-        features: FeatureFlags {
-            ignored_indexes: true,
-            instant_ignored_toggle: true,
-            vector: true,
-            json_schema_valid: true,
-            json_table: true,
-            vcol_index: true,
-            vcol_index_online: true,
-            oracle_routines: true,
-            oracle_routines_any_mode: true,
-            trigger_create: true,
-            ..FeatureFlags::default()
-        },
-        sql_log_bin_settable: true,
-        osu_method_settable: None,
-        binlog_dump: None,
-    }
-}
-
-fn probes(names: &[&str], xa: bool) -> Vec<NodeProbe> {
-    let mut v: Vec<NodeProbe> = names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| NodeProbe {
-            node: NodeId::new(format!("n{}", i + 1)).unwrap(),
-            depth: ProbeDepth::Deep,
-            at_unix_ms: 0,
-            took_ms: 1,
-            result: Ok(NodeFacts::parse(&raw(n))),
-            active: None,
-        })
-        .collect();
-    v[0].active = Some(active(xa));
-    v
-}
-
-fn view(
-    number: u32,
-    name: &str,
-    topology: TopologyKind,
-    ports: &[u16],
-    probes: &[NodeProbe],
-) -> ClusterView {
-    let mut profile = derive(DeriveInput {
-        topology,
-        probes,
-        declared: None,
-        previous: None,
-    });
-    profile.version = 3;
-    let report = HealthTracker::new().observe(topology, probes, &ClusterSettings::default());
-    ClusterView {
-        record: ClusterRecord {
-            cluster_id: ClusterId::new(format!("dc-a-c{number}")).unwrap(),
-            cluster_number: number,
-            name: name.into(),
-            dc_id: DcId::new("dc-a").unwrap(),
-            topology,
-            provisioner: ProvisionerKind::External,
-            admin_state: AdminState::Active,
-            nodes: ports
-                .iter()
-                .enumerate()
-                .map(|(i, p)| NodeSpec {
-                    node: NodeId::new(format!("n{}", i + 1)).unwrap(),
-                    addr: format!("127.0.0.1:{p}"),
-                    zone: None,
-                })
-                .collect(),
-            secrets: SecretRefs {
-                ctl: "file:/etc/sprigdb/creds/dev.toml#sprig_ctl".into(),
-                repl: "file:/etc/sprigdb/creds/dev.toml#sprig_repl".into(),
-            },
-            capacity: Capacity::default(),
-            galera: (topology == TopologyKind::Galera).then(|| GaleraWriters {
-                writer_epoch: 1,
-                writers: (1..=3)
-                    .map(|i| WriterWeight {
-                        node: NodeId::new(format!("n{i}")).unwrap(),
-                        weight: 1.0,
-                    })
-                    .collect(),
-            }),
-            declared: None,
-            profile_version: 3,
-            profile: Some(profile),
-            health: Some(HealthSummary {
-                state: report.health,
-                since: "2026-11-07T10:00:00Z".into(),
-            }),
-            tuning: None,
-            gaps: Vec::new(),
-            node_identities: std::collections::BTreeMap::new(),
-        },
-        mod_revision: 42,
-        health_report: Some(report),
-        tuning_plan: Vec::new(),
-    }
-}
-
-fn fleet() -> Vec<ClusterView> {
-    let mut single = view(
-        1,
-        "dc-a-single",
-        TopologyKind::SingleNode,
-        &[13301],
-        &probes(&["single"], true),
-    );
-    single.record.gaps = vec![
-        "node n1: require_secure_transport is OFF: SET GLOBAL require_secure_transport = ON".into(),
-    ];
-    vec![
-        single,
-        view(
-            2,
-            "dc-a-replication",
-            TopologyKind::PrimaryReplica,
-            &[13311, 13312, 13313],
-            &probes(&["primary", "replica", "replica"], true),
-        ),
-        view(
-            3,
-            "dc-a-galera",
-            TopologyKind::Galera,
-            &[13321, 13322, 13323],
-            &probes(&["galera", "galera", "galera"], false),
-        ),
-    ]
-}
-
 fn golden(name: &str, got: &str) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
@@ -310,82 +97,7 @@ fn golden(name: &str, got: &str) {
 }
 
 #[test]
-fn golden_cluster_output() {
-    let f = fleet();
-    assert_eq!(
-        f.iter()
-            .map(|c| c.record.health.as_ref().unwrap().state)
-            .collect::<Vec<_>>(),
-        [ClusterHealth::Healthy; 3]
-    );
-    golden("cluster-list.txt", &render::cluster_list(&f));
-    golden("cluster-show-single.txt", &render::cluster_show(&f[0]));
-    golden("cluster-show-replication.txt", &render::cluster_show(&f[1]));
-    golden("cluster-show-galera.txt", &render::cluster_show(&f[2]));
-
-    let mut off = f[1].clone();
-    let p = off.record.profile.as_mut().unwrap();
-    p.semi_sync.enabled = false;
-    p.derived.zero_loss_failover = false;
-    p.derived.expected_loss = sprig_cluster::profile::LossClass::Async;
-    off.record.profile_version = 4;
-    let probe = ProbeClusterResponse {
-        cluster: off,
-        depth: ProbeDepth::Full,
-        changes: vec![
-            FieldChange {
-                field: "derived.zero_loss_failover".into(),
-                direction: Direction::Downgrade,
-                old: "true".into(),
-                new: "false".into(),
-            },
-            FieldChange {
-                field: "semi_sync.enabled".into(),
-                direction: Direction::Downgrade,
-                old: "true".into(),
-                new: "false".into(),
-            },
-        ],
-        held: vec!["derived.xa".into()],
-    };
-    golden("cluster-probe.txt", &render::probe(&probe));
-    // The JSON face of show is the API's JSON.
-    let json = serde_json::to_value(&f[0]).unwrap();
-    assert_eq!(json["cluster_id"], "dc-a-c1");
-    assert_eq!(json["profile"]["derived"]["ryw"], "writer_only");
-}
-
-#[test]
-fn golden_precheck_and_dc_output() {
-    let failed = PrecheckReport {
-        blocking: vec![
-            "node n2: binlog_row_image is MINIMAL, needs FULL: SET GLOBAL binlog_row_image = 'FULL'".into(),
-            "sprig_repl can't read binlogs: GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO sprig_repl".into(),
-        ],
-        advisories: vec![
-            "node n1: require_secure_transport is OFF: SET GLOBAL require_secure_transport = ON".into(),
-        ],
-        nodes: vec![
-            NodeReport {
-                node: NodeId::new("n1").unwrap(),
-                addr: "127.0.0.1:13311".into(),
-                tls_cipher: Some("TLS_AES_256_GCM_SHA384".into()),
-                version: Some("11.8.9-MariaDB-ubu2404-log".into()),
-                role: Some("writer".into()),
-                error: None,
-            },
-            NodeReport {
-                node: NodeId::new("n2").unwrap(),
-                addr: "127.0.0.1:13312".into(),
-                tls_cipher: None,
-                version: None,
-                role: None,
-                error: Some("timed out".into()),
-            },
-        ],
-        ..PrecheckReport::default()
-    };
-    golden("precheck-failed.txt", &render::precheck(&failed));
+fn golden_dc_output() {
     let dcs = vec![
         DcRecord {
             dc_id: DcId::new("dc-a").unwrap(),
@@ -551,7 +263,7 @@ async fn the_client_against_the_admin_api() {
     let v: GetDcResponse = c.get("/admin/v1/dcs/ctl-t").await.unwrap();
     assert!(render::dc_show(&v).contains("leader:        none"));
     // The MariaDB cluster routes went in P3 slice 5d (`sprigctl cluster`
-    // goes in slice 17).
+    // in slice 16).
     let e = c
         .get::<ListDcsResponse>("/admin/v1/clusters")
         .await

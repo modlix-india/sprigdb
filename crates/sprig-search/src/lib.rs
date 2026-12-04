@@ -19,18 +19,15 @@
 //! - [`innodb`], SQL `MATCH ... AGAINST` as `InnoDB` serves it (word rules,
 //!   both query languages, relevance);
 //! - [`sqlscan`], `MATCH ... AGAINST` and `sprig_search()` in SQL text;
-//! - [`copy`], one copy of an index kept current from the change feed,
-//!   on a worker with the search role or in a gateway;
-//! - [`rpc`], the messages between gateways and copies;
-//! - [`placement`], the DC-tier records of indexes and their copies on
-//!   workers;
+//! - [`rpc`], a search's operations and answers;
 //! - [`settings`], the `search.*` keys;
 //! - [`ft`], [`ft_query`], [`ft_agg`]: Redis `FT.*` arguments, the
 //!   Redis Search query language and `FT.AGGREGATE`'s pipeline.
 //!
-//! The library holds no connections of its own: its host (a worker's
-//! `search_copy` job or a gateway) gives a copy the feed and the seed's
-//! rows.
+//! The library holds no connections of its own. (The MariaDB-era copies
+//! kept current from the binlog feed, `copy` and `placement`, went in P3
+//! with the gateway's copy host: search indexes are the storage engine's
+//! apply-time full-text indexes.)
 
 // Single-letter names follow Lucene and MySQL notation (q, t, f, d);
 // the parsers are long tables.
@@ -38,7 +35,6 @@
 
 pub mod analyze;
 pub mod build;
-pub mod copy;
 pub mod ddl;
 pub mod def;
 pub mod eval;
@@ -50,7 +46,6 @@ pub mod highlight;
 pub mod innodb;
 pub mod mongo_score;
 pub mod partition;
-pub mod placement;
 pub mod query;
 pub mod rpc;
 pub mod schema;

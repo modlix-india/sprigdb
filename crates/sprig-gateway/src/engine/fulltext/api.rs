@@ -44,16 +44,17 @@ use crate::engine::table::TableDef;
 pub(crate) enum Route {
     /// On an engine table: its apply-time full-text index.
     Table(Arc<TableDef>),
-    /// On the engine but not served there (the reason).
+    /// Not served (the reason).
     Refused(String),
-    /// A tenant without engine databases: the MariaDB-era copies.
-    Copies,
 }
 
 /// Where `idx` of `cat`'s tenant is served.
 pub(crate) fn route(cat: &TenantCatalog, idx: &IndexDef) -> Route {
     let Some(ec) = crate::engine::catalog::of(cat) else {
-        return Route::Copies;
+        return Route::Refused(format!(
+            "search index '{}': the tenant has no storage-engine databases",
+            idx.name
+        ));
     };
     if idx.model != Model::Table {
         return Route::Refused(format!(
@@ -309,10 +310,7 @@ impl<'a> Run<'a> {
                 .enumerate()
                 .map(|(i, v)| {
                     let ty = self.idx.key_types.get(i).map_or("", String::as_str);
-                    crate::search::runtime::key_part_from_text(
-                        &crate::engine::assign::text_of(v),
-                        ty,
-                    )
+                    sprig_search::schema::key_part_from_text(&crate::engine::assign::text_of(v), ty)
                 })
                 .collect();
             self.seen.insert(*d, (Key::of_parts(&parts), h.key));

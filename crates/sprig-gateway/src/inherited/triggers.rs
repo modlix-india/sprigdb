@@ -645,11 +645,7 @@ pub async fn ensure_run_as(
         let v = change.commit().await?;
         cat = wait_auth(svc, t, v).await?;
     }
-    // Its backend account on the member's cluster.
-    let cluster = svc.locator.cluster(t).await?;
-    if let Err(e) = svc.authz.ensure(svc, &cat, &cluster).await {
-        tracing::warn!(tenant = %t, error = %e, "sprig_inherited's backend grants not applied yet");
-    }
+    svc.authz.ensure(svc, &cat).await;
     Ok(user)
 }
 
@@ -718,10 +714,7 @@ pub async fn revoke_database_grant(
     }
     let v = change.commit().await?;
     let cat = wait_auth(svc, t, v).await?;
-    let cluster = svc.locator.cluster(t).await?;
-    if let Err(e) = svc.authz.ensure(svc, &cat, &cluster).await {
-        tracing::warn!(tenant = %t, error = %e, "sprig_inherited's backend grants not applied yet");
-    }
+    svc.authz.ensure(svc, &cat).await;
     tracing::info!(tenant = %t, db, "inherited queue sink: the database grant taken back (its queue's grant stays)");
     Ok(true)
 }

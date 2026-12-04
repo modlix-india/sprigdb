@@ -16,6 +16,7 @@
 
 mod engine;
 pub(crate) mod guard;
+pub(crate) mod keyfilter;
 
 use std::sync::{Arc, OnceLock};
 

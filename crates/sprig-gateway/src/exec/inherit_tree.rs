@@ -8,9 +8,8 @@
 //!                global ID blocks (one allocator per root tenant
 //!                in this gateway); created at first use above every
 //!                tenant's MAX(id) and AUTO_INCREMENT in the root's subtree
-//! inherit_refs   the root's catalog records (m/inherit/refs), or
-//!                t<root>_sprig.inherit_refs (created at first use) for a
-//!                root whose catalog schema is on MariaDB
+//! inherit_refs   the root's catalog records (m/inherit/refs); 39960 for a
+//!                root whose catalog schema is on MariaDB (SE1216)
 //! adopt          before a tenant statement: for each tenant on the
 //!                session's line, top first, what sprig_inherit::adopt::
 //!                wanted says is missing is created or added, as the
@@ -22,9 +21,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use mysql_async::prelude::Queryable;
 use sprig_catalog::ddl::{
-    DdlRequest, DdlStatement, MariaExecutor, ObjectName, PublishWith, Stage, Staged, database_key,
+    DdlRequest, DdlStatement, ObjectName, PublishWith, Stage, Staged, database_key,
 };
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::MariaTx;
@@ -50,32 +48,6 @@ fn q(s: &str) -> String {
     format!("`{}`", s.replace('`', "``"))
 }
 
-fn server_err(e: mysql_async::Error) -> SprigError {
-    match &e {
-        mysql_async::Error::Server(s) => {
-            let mut state = *b"HY000";
-            if s.state.len() == 5 {
-                state.copy_from_slice(s.state.as_bytes());
-            }
-            SprigError::backend(s.code, state, format!("{} ({})", s.message, s.code))
-        }
-        other => SprigError::new(SprigCode::BackendUnavailable, other.to_string()),
-    }
-    .with_source(e)
-}
-
-fn bytes_of(v: mysql_async::Value) -> Option<Vec<u8>> {
-    match v {
-        mysql_async::Value::NULL => None,
-        mysql_async::Value::Bytes(b) => Some(b),
-        mysql_async::Value::Int(i) => Some(i.to_string().into_bytes()),
-        mysql_async::Value::UInt(u) => Some(u.to_string().into_bytes()),
-        mysql_async::Value::Float(f) => Some(f.to_string().into_bytes()),
-        mysql_async::Value::Double(f) => Some(f.to_string().into_bytes()),
-        other => Some(other.as_sql(true).into_bytes()),
-    }
-}
-
 /// Runs `sql` as the provisioning account on tenant `t`'s cluster: a
 /// dropped share's clean-up of `t`'s rows, link checks locking them. For
 /// a tenant on Sprig 2PC's relay path, through the relay writer, since
@@ -90,26 +62,20 @@ pub(crate) async fn ctl_query(
     sql: &str,
     lctn: bool,
 ) -> Result<RawRows> {
-    // A tenant whose databases are all the engine's has no MariaDB to ask.
+    // A tenant whose databases are all the engine's has no MariaDB to ask;
+    // any other tenant's MariaDB cluster isn't served (SE1216).
     let cat = svc.cache.get(t, Freshness::Latest).await?;
     if all_engine(&cat) {
         return engine_ctl(&cat, sql, lctn).await;
     }
-    maria_query(svc, t, sql).await
+    Err(super::no_backend())
 }
 
-fn refs_ready() -> &'static Mutex<HashSet<u64>> {
-    static R: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Runs `op` on tree root `root`'s reference index: its catalog records
-/// when its catalog is records only (no catalog schema on MariaDB), else
-/// the `inherit_refs` table of its catalog schema, created when this
-/// gateway hasn't seen it yet.
+/// Runs `op` on tree root `root`'s reference index: its catalog records.
 ///
 /// # Errors
-/// The catalog's.
+/// The catalog's; 39960 for a root whose catalog schema is on MariaDB
+/// (not served, SE1216).
 pub(crate) async fn refs(
     svc: &TenantServices,
     root: TenantId,
@@ -134,31 +100,7 @@ pub(crate) async fn refs(
         }
         return Ok(rows);
     }
-    let table = format!("{}.`inherit_refs`", q(&schema));
-    let ready = refs_ready()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&root.0);
-    if !ready {
-        maria_query(
-            svc,
-            root,
-            &sprig_inherit::links::DDL_REFS.replace("{refs}", &table),
-        )
-        .await?;
-        // Tables made before handovers lack the index by referencing row.
-        maria_query(
-            svc,
-            root,
-            &sprig_inherit::links::DDL_REFS_BY_FROM.replace("{refs}", &table),
-        )
-        .await?;
-        refs_ready()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(root.0);
-    }
-    maria_query(svc, root, &op.sql().replace("{refs}", &table)).await
+    Err(super::no_backend())
 }
 
 /// The record-hierarchy lock of `object` (physical schema `schema`) on a
@@ -218,18 +160,6 @@ pub(crate) async fn engine_hier_lock(
         }
         Err(e) => Err(e),
     }
-}
-
-/// Runs `sql` as the provisioning account on tenant `t`'s cluster.
-async fn maria_query(svc: &TenantServices, t: TenantId, sql: &str) -> Result<RawRows> {
-    let cluster = svc.locator.cluster(t).await?;
-    let pool = svc.locator.tenant_ctl_pool(t, &cluster).await?;
-    let mut conn = pool.get_conn().await.map_err(server_err)?;
-    let rows: Vec<mysql_async::Row> = conn.query(sql).await.map_err(server_err)?;
-    Ok(rows
-        .into_iter()
-        .map(|r| r.unwrap().into_iter().map(bytes_of).collect())
-        .collect())
 }
 
 /// Whether every database of `cat`'s tenant is the engine's (a tenant
@@ -1291,8 +1221,6 @@ async fn stage(
     db: &str,
     hooks: &mut Vec<crate::engine::ddlexec::Hook>,
 ) -> Result<Stage> {
-    let cluster = svc.locator.cluster(t).await?;
-    let pool = svc.locator.ctl_pool(&cluster).await?;
     let creates = matches!(statement, DdlStatement::CreateObject { .. });
     let req = DdlRequest {
         tenant: t,
@@ -1304,7 +1232,6 @@ async fn stage(
         lower_case_table_names: lctn,
         wait: None,
     };
-    let maria = MariaExecutor::new(pool);
     let cat = svc.cache.get(t, Freshness::Latest).await?;
     if crate::engine::catalog::of(&cat).is_some()
         && let Ok(eng) = crate::engine::engine()
@@ -1337,7 +1264,11 @@ async fn stage(
         }
         return r;
     }
-    svc.ddl.stage(&req, &maria).await
+    // Without the engine: what an engine-only tenant's DDL answers
+    // (SE1213, SE1216).
+    svc.ddl
+        .stage(&req, &crate::tenant::ddl::EngineOnlyDdl::new())
+        .await
 }
 
 async fn show_create(
@@ -1395,20 +1326,12 @@ async fn migrate_for(svc: &TenantServices, t: TenantId, records: &Records) -> Re
         return Ok(());
     }
     let ep = svc.locator.writer(t).await?;
-    // A catalog of engine records only needs no MariaDB run.
+    // A catalog of engine records only needs no MariaDB run; any other
+    // catalog was on MariaDB, which isn't served (SE1216).
     if sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
         return Ok(());
     }
-    let mut conn = ep.pool.get_conn().await.map_err(|e| {
-        SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable").with_source(e)
-    })?;
-    if !records.inherit.is_empty() {
-        sprig_inherit::store::migrate(&mut conn, ep.store.schema()).await?;
-    }
-    if !records.types.is_empty() {
-        sprig_types::store::migrate(&mut conn, ep.store.schema()).await?;
-    }
-    Ok(())
+    Err(super::no_backend())
 }
 
 /// The table's key in an adoption's maps (database and table, case
@@ -1667,7 +1590,6 @@ async fn sync_staged(
     let (mut types, follow) = super::inherit_types::wanted_types(parent, &next, lctn);
     let mut followed = Vec::new();
     Box::pin(super::inherit_types::follow_discriminators(
-        svc,
         &next,
         follow,
         lctn,

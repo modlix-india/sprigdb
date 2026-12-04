@@ -445,11 +445,13 @@ pub(crate) fn time_from_str(s: &[u8]) -> Option<ReadTime> {
     let run = s[i..].iter().take_while(|b| b.is_ascii_digit()).count();
     let dated =
         (matches!(run, 1 | 2 | 4) && s.get(i + run) == Some(&b'-')) || matches!(run, 12 | 14);
-    if dated {
-        let r = datetime_from_str(s)?;
-        if !r.has_time {
-            return None;
-        }
+    // A date alone, or no date at all, reads on as below: its leading
+    // digits as `hhmmss` and the rest as other text ('2020-01-02' is
+    // 00:20:20 with 1265 on both servers, SE1470).
+    if dated
+        && let Some(r) = datetime_from_str(s)
+        && r.has_time
+    {
         let secs =
             i64::from(r.dt.hour) * 3600 + i64::from(r.dt.minute) * 60 + i64::from(r.dt.second);
         return Some(ReadTime {
@@ -464,7 +466,7 @@ pub(crate) fn time_from_str(s: &[u8]) -> Option<ReadTime> {
     if negative {
         i += 1;
     }
-    let (first, n) = digits(s, &mut i, 9)?;
+    let (first, _) = digits(s, &mut i, 9)?;
     let (mut days, mut h, mut m, mut sec) = (0u32, 0u32, 0u32, 0u32);
     let mut colons = false;
     // `D hh:mm...`: days, when a clock with a colon follows the space.
@@ -493,8 +495,10 @@ pub(crate) fn time_from_str(s: &[u8]) -> Option<ReadTime> {
         }
     }
     if !colons {
-        // Digits alone, read from the right: hhmmss.
-        if clock_after_space || n > 7 {
+        // Digits alone, read from the right: hhmmss. Eight or nine digits
+        // are hours past 838 ('20200102' is 838:59:59 with 1264 on both
+        // servers, SE1470).
+        if clock_after_space {
             return None;
         }
         h = lead / 10_000;
@@ -771,9 +775,19 @@ mod tests {
         assert_eq!(t("-0:0:0.5").as_deref(), Some("-00:00:00.500000"));
         assert_eq!(t("2024-02-29 13:14:15").as_deref(), Some("13:14:15.000000"));
         assert_eq!(t("20240229131415").as_deref(), Some("13:14:15.000000"));
-        for bad in ["abc", "", "12:60:00", "1234567", "2024-02-29"] {
+        for bad in ["abc", "", "12:60:00", "1234567"] {
             assert_eq!(t(bad), None, "{bad}");
         }
+        // A date alone: its leading digits, then other text (both servers:
+        // '2020-01-02' is 00:20:20 with 1265, SE1470).
+        assert_eq!(t("2024-02-29").as_deref(), Some("00:20:24.000000 +text"));
+        assert_eq!(t("2020-13-45").as_deref(), Some("00:20:20.000000 +text"));
+        // Eight digits: hours past the range, for the caller to clip
+        // ('20200102' is 838:59:59 with 1264).
+        assert_eq!(
+            time_from_str(b"20200102").map(|r| r.micros / 1_000_000),
+            Some(2020 * 3600 + 60 + 2)
+        );
         // Beyond the range: read, for the caller to clip.
         assert!(time_from_str(b"839:00:00").unwrap().micros > time_max(6, false));
         let n = |s: &str| time_from_number(&num_prefix(s.as_bytes())).map(|r| r.micros / 1_000_000);

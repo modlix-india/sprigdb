@@ -62,7 +62,6 @@ sprig-settings.workspace = true
 sprig-shard.workspace = true
 # The router.
 # The session's backend connection as a transaction branch.
-sprig-txn.workspace = true
 sprig-sql.workspace = true
 # Typed tables and record hierarchies.
 sprig-types = { path = "../sprig-types" }

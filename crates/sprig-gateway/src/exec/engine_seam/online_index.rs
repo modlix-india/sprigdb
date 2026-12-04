@@ -188,11 +188,24 @@ impl PassSession {
             Err(e) => return Some(Err(e)),
             Ok(step) => step,
         };
-        // An error was answered already.
-        let mut ok = held?;
+        // An error was answered already: the statement is done. (`None`
+        // here sent the caller on to run the statement a second time,
+        // and the client got a second error packet as the answer to its
+        // next statement: SE1480.)
+        let Some(mut ok) = held else {
+            return Some(Ok(step));
+        };
         let built = names.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Err(e) = finish(&svc, tenant, &db, &name.name, &built, mysql).await {
-            return Some(self.fail(out, &e).await);
+        match finish(&svc, tenant, &db, &name.name, &built, mysql).await {
+            // The session reads the indexes' public version from its next
+            // statement on: a change of the table right after it starts
+            // from it (it met 1412 when the session's catalog lagged).
+            Ok(published) => {
+                if let Some(ts) = self.tenant.as_deref_mut() {
+                    ts.changed(published);
+                }
+            }
+            Err(e) => return Some(self.fail(out, &e).await),
         }
         if status.contains(StatusFlags::MORE_RESULTS_EXISTS) {
             ok.status |= StatusFlags::MORE_RESULTS_EXISTS;
@@ -219,9 +232,9 @@ async fn finish(
     table: &str,
     built: &[String],
     mysql: bool,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     if built.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let eng = crate::engine::engine()?;
     let mut object = None;
@@ -256,7 +269,7 @@ async fn finish(
             .map(|n| format!("ALTER INDEX {} NOT IGNORED", q(n)))
             .collect::<Vec<_>>()
             .join(", ");
-        crate::autoindex::ddl::alter(svc, tenant, db, table, &clause, WAIT, false).await
+        crate::autoindex::ddl::alter_published(svc, tenant, db, table, &clause, WAIT, false).await
     }
     .await;
     if let Err(e) = &r {
@@ -416,7 +429,7 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
             match (&place, unfinished.is_empty()) {
                 (Some((db, table)), false) => {
                     match finish(&svc, tenant, db, table, &unfinished, false).await {
-                        Ok(()) => {
+                        Ok(_) => {
                             tracing::info!(%tenant, db, table, indexes = ?unfinished, "an unfinished online index build was finished");
                         }
                         Err(e) => {

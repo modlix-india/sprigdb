@@ -557,7 +557,10 @@ fn check_constraints(plan: &Plan, row: &[Datum], a: &Args<'_>) -> Result<()> {
     if !def.checks.is_empty()
         && let Some(ch) = def.failed_check(row, a, None)?
     {
-        return Err(def.check_error(ch, &String::from_utf8_lossy(&plan.db_name), a.env.mysql));
+        let e = def.check_error(ch, &String::from_utf8_lossy(&plan.db_name), a.env.mysql);
+        // A validation's `CHECK` form (`sprig_lc<b>_v<v>`) answers 39863
+        // with the validation's message, whoever wrote the row.
+        return Err(sprig_logic::triggers::map_check_error(e));
     }
     // A partitioned table: a partition takes the row (1526), one the
     // statement's `PARTITION (...)` names (1748).
@@ -748,27 +751,12 @@ impl Engine {
 
     /// Runs `plan` as a part of the statement `tx` is running (a write of
     /// one row of a multi-table write): no statement of its own, so an
-    /// error leaves the undoing to the caller.
+    /// error leaves the undoing to the caller. `param_bytes`: how each
+    /// parameter reads when a number column stores it as a byte string
+    /// ([`Args::param_bytes`], SE1312; empty: as its bytes' number).
     ///
     /// # Errors
     /// As for [`Engine::run_in`].
-    pub(crate) async fn run_part(
-        &self,
-        tenant: u64,
-        plan: &Plan,
-        params: &[Datum],
-        found_rows: bool,
-        tx: &mut Tx,
-    ) -> Result<Outcome> {
-        self.run_part_with(tenant, plan, params, &[], found_rows, tx)
-            .await
-    }
-
-    /// [`Engine::run_part`] with how each parameter reads when a number
-    /// column stores it as a byte string ([`Args::param_bytes`], SE1312).
-    ///
-    /// # Errors
-    /// As for [`Engine::run_part`].
     pub(crate) async fn run_part_with(
         &self,
         tenant: u64,
@@ -1162,6 +1150,10 @@ impl Engine {
             // over the row once the others have theirs.
             let mut computed: Vec<usize> = Vec::new();
             let mut explicit_id: Option<u64> = None;
+            // The AUTO_INCREMENT column whose value is generated: once the
+            // row's other values are in, so a row refused for one of them
+            // uses no id (both servers; SE1488).
+            let mut generated_id: Option<usize> = None;
             for (ci, v) in vals.into_iter().enumerate() {
                 let c = &def.columns[ci];
                 if c.generated.is_some() {
@@ -1179,15 +1171,8 @@ impl Engine {
                         Some(_) => false,
                     };
                 if generate {
-                    let id = self.next_autoinc(sp, def)?;
-                    if o.last_insert_id == 0 {
-                        o.last_insert_id = id;
-                    }
-                    let d = match c.ty {
-                        ColType::Int { unsigned: true, .. } => Datum::UInt(id),
-                        _ => Datum::Int(i64::try_from(id).unwrap_or(i64::MAX)),
-                    };
-                    row.push(assign::store(&mut cx, c, d)?);
+                    generated_id = Some(ci);
+                    row.push(Datum::Null);
                     continue;
                 }
                 let stored = match v {
@@ -1246,6 +1231,18 @@ impl Engine {
                     };
                 }
                 row.push(stored);
+            }
+            if let Some(ci) = generated_id {
+                let c = &def.columns[ci];
+                let id = self.next_autoinc(sp, def)?;
+                if o.last_insert_id == 0 {
+                    o.last_insert_id = id;
+                }
+                let d = match c.ty {
+                    ColType::Int { unsigned: true, .. } => Datum::UInt(id),
+                    _ => Datum::Int(i64::try_from(id).unwrap_or(i64::MAX)),
+                };
+                row[ci] = assign::store(&mut cx, c, d)?;
             }
             for ci in computed {
                 let c = &def.columns[ci];

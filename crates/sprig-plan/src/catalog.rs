@@ -93,7 +93,9 @@ impl IndexPart {
 /// The planner uses such a part for conditions on `JSON_VALUE(col, path)`,
 /// `JSON_EXTRACT(col, path)` or `col->>path` (`JSON_UNQUOTE(JSON_EXTRACT(...))`)
 /// compared with constants of the part's type `ty` (a number type for
-/// numbers, a string type for strings): it hands storage ranges of such
+/// numbers, a string type for strings, and then only when the path
+/// expression itself is a string of the part's collation, not a JSON
+/// value): it hands storage ranges of such
 /// constants, and storage returns every row whose value could compare so
 /// (more rows are fine). The condition is always checked again on the rows
 /// read. Such a key never serves an order, a lookup by an earlier table's

@@ -38,9 +38,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# Sprig 2PC under graph writes: the distributed-transaction coordinator
-# and resolver over plain connections.
-sprig-txn = { path = "../sprig-txn" }
 # The live Bolt and differential tests' client.
 sprig-proto-bolt = { path = "../sprig-proto-bolt" }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }

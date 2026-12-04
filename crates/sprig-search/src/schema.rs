@@ -630,6 +630,35 @@ pub fn date_of(s: &str) -> Option<DateTime> {
     parse_date(s)
 }
 
+/// A key part from text (a fetched row's key column), by the column's type.
+#[must_use]
+pub fn key_part_from_text(text: &[u8], ty: &str) -> KeyPart {
+    let t = ty.to_ascii_lowercase();
+    if t.contains("int") || t == "year" {
+        let s = String::from_utf8_lossy(text);
+        if let Ok(i) = s.parse::<i64>() {
+            return KeyPart::Int(i);
+        }
+        if let Ok(u) = s.parse::<u64>() {
+            return KeyPart::UInt(u);
+        }
+    }
+    if t.contains("binary") || t.contains("blob") {
+        return KeyPart::Bin(text.to_vec());
+    }
+    if t.contains("char") || t.contains("text") || t == "enum" || t == "set" {
+        return KeyPart::Str(String::from_utf8_lossy(text).into_owned());
+    }
+    KeyPart::Text(String::from_utf8_lossy(text).into_owned())
+}
+
+/// A key-value namespace value as JSON: its JSON text, else a string.
+#[must_use]
+pub fn kv_value(b: &[u8]) -> Json {
+    serde_json::from_slice(b)
+        .unwrap_or_else(|_| Json::String(String::from_utf8_lossy(b).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

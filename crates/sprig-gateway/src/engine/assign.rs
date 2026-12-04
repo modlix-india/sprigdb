@@ -294,6 +294,25 @@ pub(crate) fn store(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
     if let Some(n) = c.vector {
         return vector(cx, c, d, n);
     }
+    // A byte string, whatever its form (`0x..`, `b'..'`, `X'..'`,
+    // `_binary`, `UNHEX()`, a binary column's value), reads as its text
+    // into a date, time, `ENUM` or `SET` column on both servers (SE1470).
+    let d = match d {
+        Datum::Bytes(b)
+            if matches!(
+                c.ty,
+                ColType::Date
+                    | ColType::DateTime { .. }
+                    | ColType::Timestamp { .. }
+                    | ColType::Time { .. }
+                    | ColType::Enum { .. }
+                    | ColType::Set { .. }
+            ) =>
+        {
+            Datum::Str(b)
+        }
+        d => d,
+    };
     match c.ty {
         ColType::Int { .. } => integer(cx, c, &d, false),
         ColType::Decimal { precision, scale } => decimal(cx, c, &d, precision, scale, false),
@@ -1325,8 +1344,12 @@ fn datetime(cx: &mut Store<'_>, c: &Column, d: &Datum, fsp: u8) -> Result<DateTi
     };
     if r.garbage {
         // A date followed by other text: refused in strict mode, kept
-        // with a warning otherwise.
+        // with a warning otherwise. MySQL keeps no date written as digits
+        // alone ('20200102' then other bytes): the zero value (SE1470).
         not_temporal(cx, c, kind, &text)?;
+        if cx.env.mysql && digits_then_text(d) {
+            return Ok(DateTime::default());
+        }
     }
     // A number that is a date alone, with a fraction: MariaDB drops the
     // fraction with a note; MySQL doesn't read it as a date.
@@ -1350,6 +1373,37 @@ fn datetime(cx: &mut Store<'_>, c: &Column, d: &Datum, fsp: u8) -> Result<DateTi
         cx.note(1265, m);
     }
     Ok(v)
+}
+
+/// The number of digits `d`'s text starts with (after blanks).
+fn digit_run(d: &Datum) -> usize {
+    let (Datum::Str(s) | Datum::Json(s)) = d else {
+        return 0;
+    };
+    s.iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take_while(|b| b.is_ascii_digit())
+        .count()
+}
+
+/// Whether `d` is text whose leading digits (after blanks) are followed by
+/// a byte that is neither a digit, a blank nor punctuation: a date or time
+/// written as digits alone, then other bytes (SE1470).
+fn digits_then_text(d: &Datum) -> bool {
+    let (Datum::Str(s) | Datum::Json(s)) = d else {
+        return false;
+    };
+    let mut i = s
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(s.len());
+    let start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > start
+        && s.get(i)
+            .is_some_and(|b| !b.is_ascii_punctuation() && !b.is_ascii_whitespace())
 }
 
 fn date(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
@@ -1429,12 +1483,30 @@ fn time(cx: &mut Store<'_>, c: &Column, d: &Datum, fsp: u8) -> Result<Datum> {
             }
         }
     };
+    // MySQL stores empty or blank text as 00:00:00 with no warning
+    // (SE1470).
+    if cx.env.mysql
+        && let Datum::Str(s) = d
+        && s.iter().all(|b| b.is_ascii_whitespace() || *b == 0x0b)
+    {
+        return Ok(Datum::Time(Time::default()));
+    }
+    // MySQL: a date and time written as twelve or more digits, then other
+    // bytes, is 00:00:00 with no warning, in strict mode too (SE1470).
+    if cx.env.mysql && digits_then_text(d) && digit_run(d) >= 12 {
+        return Ok(Datum::Time(Time::default()));
+    }
     let Some(r) = r else {
         not_temporal(cx, c, "time", &text)?;
         return Ok(Datum::Time(Time::default()));
     };
     if r.garbage {
         not_temporal(cx, c, "time", &text)?;
+        // MySQL: up to seven digits then other bytes are no time
+        // (SE1470); eight or nine read on, past the range.
+        if cx.env.mysql && digits_then_text(d) && digit_run(d) <= 7 {
+            return Ok(Datum::Time(Time::default()));
+        }
     }
     let round = cx.env.round_fraction;
     let mut v = temporal::settle_time(&r, fsp, round);
@@ -1601,6 +1673,16 @@ fn member_of(c: &Column, s: &[u8]) -> Option<usize> {
         end -= 1;
     }
     let s = &s[..end];
+    // A space before trailing zero bytes (a `BINARY(n)` value's padding)
+    // is no trailing space: '1 ' padded names no member on both servers,
+    // where '1' padded names '1' (SE1470).
+    let mut z = s.len();
+    while z > 0 && s[z - 1] == 0 {
+        z -= 1;
+    }
+    if z < s.len() && z > 0 && s[z - 1] == b' ' {
+        return None;
+    }
     c.members.iter().position(|m| match c.collation {
         Some(coll) => coll.compare(m, s) == std::cmp::Ordering::Equal,
         None => m[..] == *s,
@@ -1635,7 +1717,11 @@ fn enumeration(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
     let count = c.members.len();
     let index = match d {
         Datum::Str(s) | Datum::Json(s) => {
-            let by_name = member_text(c, s).and_then(|t| member_of(c, &t));
+            // MySQL reads text that isn't in the column's character set
+            // (X'FF' into utf8mb4) as the empty string: the '' member when
+            // there is one, with no warning (SE1470).
+            let text = member_text(c, s).or_else(|| cx.env.mysql.then(Bytes::new));
+            let by_name = text.and_then(|t| member_of(c, &t));
             match by_name {
                 Some(i) => Some(i + 1),
                 // A short string of digits that names no member is an
@@ -1701,10 +1787,16 @@ fn set(cx: &mut Store<'_>, c: &Column, d: &Datum) -> Result<Datum> {
             }
             if unknown && mask == 0 && s.len() < 22 && s.iter().all(u8::is_ascii_digit) {
                 // Text that names no member and is a number: the mask.
+                // MySQL stores the empty set when it names bits past the
+                // members; MariaDB keeps the members' bits (SE1470).
                 if let Some(n) = std::str::from_utf8(s)
                     .ok()
                     .and_then(|t| t.parse::<i128>().ok())
                 {
+                    if cx.env.mysql && u64::try_from(n).unwrap_or(u64::MAX) & !all != 0 {
+                        cx.truncated(c)?;
+                        return Ok(Datum::Set(0));
+                    }
                     return from_number(cx, n);
                 }
             }
@@ -2091,6 +2183,137 @@ mod tests {
     /// SE1312: what each server stores for a byte string in a number
     /// column (mysql:8.4.13 and mariadb:11.8.10, black-box; the full
     /// table is in decisions/storage-engine.md).
+    /// SE1470: into a date, time, `ENUM` or `SET` column both servers store
+    /// a byte string of any form as they store its text (mysql:8.4.13 and
+    /// mariadb:11.8.10, black-box; every form stored what a `VARBINARY`
+    /// column's value stores).
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of measured cases
+    fn byte_strings_in_date_and_member_columns_read_as_their_text() {
+        const T: &str = "CREATE TABLE `t` (\n  `id` int(11) NOT NULL,\n  `e` enum('1','2','49','A','') DEFAULT NULL,\n  `s` set('1','2','49','A') DEFAULT NULL,\n  `d` date DEFAULT NULL,\n  `tm` time DEFAULT NULL,\n  `dt` datetime(6) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let def = super::super::table::parse(
+            sprig_common::ids::ObjectId(1),
+            1,
+            sprig_common::ids::DbId(1),
+            T,
+        )
+        .unwrap();
+        let col = |n: &str| def.columns[def.column(n).unwrap()].clone();
+        let run = |c: &str, d: Datum, mysql: bool, strict: bool| {
+            let mut conds = Vec::new();
+            let mut cx = Store {
+                env: Env {
+                    strict,
+                    mysql,
+                    ..Env::STRICT
+                },
+                db: b"hs",
+                table: "t",
+                row: 1,
+                conds: &mut conds,
+            };
+            let r = store_as(&mut cx, &col(c), d, BytesAs::Number).map_err(|e| format!("{e:?}"));
+            let codes: Vec<u16> = conds.iter().map(|c| c.code).collect();
+            (r, codes)
+        };
+        let texts: [&[u8]; 12] = [
+            b"",
+            b"1",
+            b"49",
+            b"A",
+            b"1,2",
+            b"20200102",
+            b"2020-01-02 10:30:45",
+            b"10",
+            b"10:30:45",
+            b"\n",
+            b"\xff",
+            b"2020-13-45",
+        ];
+        for c in ["e", "s", "d", "tm", "dt"] {
+            for b in texts {
+                for (mysql, strict) in [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    let bytes = run(c, Datum::Bytes(Bytes::copy_from_slice(b)), mysql, strict);
+                    let text = run(c, Datum::Str(Bytes::copy_from_slice(b)), mysql, strict);
+                    assert_eq!(bytes, text, "{c} {b:?} mysql {mysql} strict {strict}");
+                }
+            }
+        }
+        let loose =
+            |c: &str, b: &[u8]| run(c, Datum::Bytes(Bytes::copy_from_slice(b)), false, false);
+        assert_eq!(loose("e", b"1").0, Ok(Datum::Enum(1)));
+        assert_eq!(loose("s", b"1,2").0, Ok(Datum::Set(3)));
+        assert_eq!(
+            loose("d", b"20200102").0,
+            Ok(Datum::Date(Date::new(2020, 1, 2)))
+        );
+        // Measured rules (both servers unless named).
+        let text = |c: &str, b: &[u8], mysql: bool| {
+            let (r, codes) = run(c, Datum::Str(Bytes::copy_from_slice(b)), mysql, false);
+            (r.unwrap(), codes)
+        };
+        for mysql in [true, false] {
+            // '2020-01-02' into TIME: its leading digits, then other text.
+            assert_eq!(
+                text("tm", b"2020-01-02", mysql),
+                (
+                    Datum::Time(Time::from_micros(1_220_000_000).unwrap()),
+                    vec![1265]
+                )
+            );
+            // Eight digits: past the range.
+            assert_eq!(
+                text("tm", b"20200102", mysql),
+                (
+                    Datum::Time(Time::from_micros(temporal::time_max(0, mysql)).unwrap()),
+                    vec![1264]
+                )
+            );
+            // '1 ' then a BINARY(n) value's zero bytes names no member.
+            assert_eq!(text("e", b"1 \0\0", mysql), (Datum::Enum(0), vec![1265]));
+            assert_eq!(text("e", b"1\0\0", mysql), (Datum::Enum(1), vec![]));
+        }
+        // MySQL: a SET number past the members is the empty set; MariaDB
+        // keeps the members' bits.
+        assert_eq!(text("s", b"20200102", true), (Datum::Set(0), vec![1265]));
+        assert_eq!(text("s", b"20200102", false).1, vec![1265]);
+        assert_ne!(text("s", b"20200102", false).0, Datum::Set(0));
+        // MySQL: text not in the character set is the '' member (the 5th).
+        assert_eq!(text("e", b"\xff", true), (Datum::Enum(5), vec![]));
+        assert_eq!(text("e", b"\xff", false), (Datum::Enum(0), vec![1265]));
+        // MySQL: fourteen digits then other bytes into TIME: 00:00:00, no
+        // warning, strict too.
+        assert_eq!(
+            run(
+                "tm",
+                Datum::Str(Bytes::from_static(b"20200102103045\0")),
+                true,
+                true
+            ),
+            (Ok(Datum::Time(Time::default())), vec![])
+        );
+        // MySQL: blank text into TIME is 00:00:00, no warning.
+        assert_eq!(
+            text("tm", b"", true),
+            (Datum::Time(Time::default()), vec![])
+        );
+        assert_eq!(
+            text("tm", b"\n", true),
+            (Datum::Time(Time::default()), vec![])
+        );
+        // MySQL: a date written as digits alone, then other bytes, is the
+        // zero date; MariaDB keeps it.
+        assert_eq!(
+            text("d", b"20200102\0", true),
+            (Datum::Date(Date::default()), vec![1265])
+        );
+        assert_eq!(
+            text("d", b"20200102\0", false),
+            (Datum::Date(Date::new(2020, 1, 2)), vec![1265])
+        );
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)] // one table of measured cases
     fn byte_strings_in_number_columns_as_each_server_stores_them() {

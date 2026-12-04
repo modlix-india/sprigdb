@@ -1174,7 +1174,10 @@ fn default_value(p: &mut P<'_>, cs: &str) -> Result<Default, Fail> {
                 };
                 Default::Now(prec)
             }
-            e if expr::is_literal(&e) => Default::Raw(e),
+            // A constant in parentheses is an expression default on MySQL
+            // (a BLOB or TEXT column takes it, not a bare one, SE1481);
+            // `normalize_default` makes it a constant wherever that is
+            // what the server keeps.
             e => Default::Expr(e),
         });
     }
@@ -1838,6 +1841,20 @@ fn fulltext_key(k: &mut Key, cols: &[Col], cx: &Ctx) -> Result<(), Fail> {
 /// keys, `AUTO_INCREMENT` rules, defaults in each column's form.
 #[allow(clippy::too_many_lines)] // the rules in the order the servers apply them
 pub(crate) fn settle(def: &mut Def, cx: &Ctx) -> Result<(), Fail> {
+    // MySQL has no two-digit YEAR (MariaDB has; the engine doesn't serve
+    // it yet).
+    if cx.mysql
+        && def
+            .cols
+            .iter()
+            .any(|c| c.ty.base == "year" && c.ty.args == "(2)")
+    {
+        return Err(err(
+            1818,
+            "HY000",
+            "Invalid display width. Use YEAR instead.",
+        ));
+    }
     if def.cols.iter().all(|c| c.invisible) {
         return Err(if cx.mysql {
             err(
@@ -2083,6 +2100,13 @@ fn normalize_default(def: &mut Def, i: usize, cx: &Ctx) -> Result<(), Fail> {
                 return Err(invalid());
             }
         }
+        // MySQL keeps `DEFAULT ('x')` of a BLOB or TEXT (or JSON) column
+        // as an expression (SE1481); anything else keeps a parenthesised
+        // constant as a constant, as before.
+        Some(Default::Expr(e)) if expr::is_literal(e) && !(c.ty.is_lob() && cx.mysql) => {
+            let lit = literal_default(def, i, e, cx.mysql).ok_or_else(invalid)?;
+            def.cols[i].default = Some(Default::Lit(lit));
+        }
         Some(Default::Raw(e)) => {
             if c.ty.is_lob() && cx.mysql {
                 return Err(err(
@@ -2215,6 +2239,10 @@ fn hex_bytes(h: &str) -> Option<Vec<u8>> {
 }
 
 fn bin_bytes(b: &str) -> Vec<u8> {
+    // `b''` is the empty string on both servers (SE1470).
+    if b.is_empty() {
+        return Vec::new();
+    }
     let mut v: u128 = 0;
     for ch in b.chars() {
         v = v.wrapping_mul(2).wrapping_add(u128::from(ch == '1'));

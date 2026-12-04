@@ -421,7 +421,17 @@ fn memory_comes_from_the_node_and_goes_back() {
         )
         .unwrap();
         ix.set_memory(Arc::clone(&node) as Arc<dyn crate::memgov::IndexMemory>);
-        assert!(node.compressed.load(Ordering::SeqCst) > 0);
+        let c0 = node.compressed.load(Ordering::SeqCst);
+        assert!(c0 > 0);
+        // Pinned blocks are charged with the codes, and given back.
+        let pinned = ix.pin_hops(2, 1 << 20).unwrap();
+        assert!(pinned > 0);
+        assert_eq!(node.compressed.load(Ordering::SeqCst), c0 + pinned);
+        assert_eq!(ix.pin_hops(1, 1 << 20).unwrap(), ix.pinned_bytes());
+        assert_eq!(
+            node.compressed.load(Ordering::SeqCst),
+            c0 + ix.pinned_bytes()
+        );
         // The node grants no links: the index stays paged.
         assert!(!ix.set_resident(true));
         assert!(!ix.is_resident());
@@ -533,4 +543,84 @@ fn recall_holds_after_many_changes() {
     }
     let r2 = r2 / qs.len() as f64;
     assert!(r2 >= 0.95, "recall after a rebuild {r2}");
+}
+
+#[test]
+fn pinned_hops_entries_and_pipelined_reads_keep_the_answers() {
+    // One record a block (as at 768 dimensions), so every hop is a read.
+    let (n, dims) = (3_000, 900);
+    let d = Data::new(n, dims, 11);
+    let qs = Data::new(40, dims, 12);
+    let dd = dir("pin");
+    let path = dd.join("base.vg");
+    let mut o = opts(Metric::Euclidean);
+    o.codes = vec![CodeKind::Pq];
+    o.pq_m = 64;
+    build(&d, &path, &o, None).unwrap();
+    let ix = DiskIndex::open(&path, &OpenOpts::default()).unwrap();
+    assert_eq!(ix.shared().h.per_unit, 1);
+    // A step at a time, so the walk doesn't depend on which read lands first.
+    let mut step = SearchOpts::new(10, 64);
+    step.pipeline = false;
+    let walk = |q: &[f32], st: &mut SearchStats| ix.search_with(q, 10, &step, None, st).unwrap();
+    let plain: Vec<_> = (0..qs.len())
+        .map(|i| walk(qs.row(i), &mut SearchStats::default()))
+        .collect();
+    let r0 = recall(&ix, &d, &qs, Metric::Euclidean, 10, 64);
+    assert!(r0 >= 0.9, "recall {r0}");
+
+    // Pinning changes where blocks come from, never the answers.
+    let min = ix.min_bytes();
+    let bytes = ix.pin_hops(2, 1 << 30).unwrap();
+    assert!(bytes >= 4096 * 10, "{bytes}");
+    assert_eq!(ix.pinned_bytes(), bytes);
+    assert_eq!(ix.min_bytes(), min + bytes as usize);
+    ix.cache().clear();
+    let mut st = SearchStats::default();
+    assert_eq!(walk(qs.row(0), &mut st), plain[0]);
+    assert!(st.pinned >= 1, "{st:?}");
+    for (i, p) in plain.iter().enumerate() {
+        assert_eq!(&walk(qs.row(i), &mut SearchStats::default()), p);
+    }
+    // Only a few MB: the hops are capped.
+    assert!(ix.pin_hops(3, 64 * 4096).unwrap() <= 64 * 4096);
+    assert_eq!(ix.pin_hops(0, 1 << 30).unwrap(), 0);
+    assert_eq!(ix.min_bytes(), min);
+
+    // Reads kept in flight (the default; forced on here: the OS has this
+    // file cached, so reads would otherwise go a step at a time).
+    let mut so = SearchOpts::new(10, 64);
+    assert!(so.pipeline && so.beam == 16);
+    // The beam is a quarter of the list, 4 to 16.
+    assert_eq!(SearchOpts::new(10, 10).beam, 4);
+    assert_eq!(SearchOpts::new(10, 40).beam, 10);
+    assert_eq!(SearchOpts::new(1000, 1000).beam, 16);
+    so.beam = 8;
+    let mut r = 0.0;
+    for i in 0..qs.len() {
+        ix.cache().clear();
+        ix.shared().read_ns.store(u64::MAX / 4, Ordering::Relaxed);
+        let mut st = SearchStats::default();
+        let got = ix.search_with(qs.row(i), 10, &so, None, &mut st).unwrap();
+        assert!(st.reads > 0 && st.records <= 2 * 64 + 64, "{st:?}");
+        let t = truth(&d, Metric::Euclidean, qs.row(i), 10, &|_| false);
+        let got: Vec<Vec<u8>> = got.into_iter().map(|x| x.0.to_vec()).collect();
+        r += brute::recall(&t, &got);
+    }
+    let r1 = r / qs.len() as f64;
+    assert!(r1 >= r0 - 0.03, "pipelined {r1} against {r0}");
+    so.max_reads = 30;
+    ix.shared().read_ns.store(u64::MAX / 4, Ordering::Relaxed);
+    let mut st = SearchStats::default();
+    ix.search_with(qs.row(1), 10, &so, None, &mut st).unwrap();
+    assert!(st.records <= 30, "{st:?}");
+
+    // Walks that also start from a spread sample.
+    let e = ix.spread(64);
+    assert_eq!(e.len(), 64);
+    assert!(e.windows(2).all(|w| w[0] < w[1]) && u64::from(e[63]) < n as u64);
+    ix.set_entries(&e);
+    let r2 = recall(&ix, &d, &qs, Metric::Euclidean, 10, 64);
+    assert!(r2 >= r0 - 0.03, "entries {r2} against {r0}");
+    let _ = std::fs::remove_dir_all(&dd);
 }

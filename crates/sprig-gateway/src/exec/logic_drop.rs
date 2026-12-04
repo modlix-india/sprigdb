@@ -9,8 +9,8 @@
 //!   triggers) on the database, or CREATE ROUTINE
 //! functions and procedures: dependents → 39875, or CASCADE drops the
 //!   schedules that call it
-//! every shard (sprig_ctl): the routines, packages and MariaDB triggers of
-//!   every version; a validation's CHECK through the DDL path's ALTER TABLE
+//! an engine database only (its code lives in the records alone); any
+//!   other database's code was on MariaDB, which isn't served: 39960
 //! the catalog: dropped, versions retired, rollout ended, index entries
 //! ```
 //!
@@ -40,20 +40,17 @@
 //! the drop would find, as rows (`Kind`, `Name`, `Cascade`, `Detail`), so
 //! clients needn't read 39875's text.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic::catalog::ModuleRow;
 use sprig_logic::declare::Kind;
-use sprig_logic::deploy::ShardSessions;
 use sprig_logic::drop::{AlterTrigger, DropStmt, ShowDependents};
 use sprig_logic::messages::{self, MsgIndex};
 use sprig_proto_mysql::StatusFlags;
 use sprig_proto_mysql::packets::OkPacket;
 
 use super::PassSession;
-use super::logic_bound::CtlShards;
 use super::tenant::{Step, scrub_typed};
 use crate::pipeline::{ExecCtx, ResultSink};
 use crate::tenant::session::LocalWarning;
@@ -61,6 +58,44 @@ use crate::tenant::session::LocalWarning;
 /// How long after an `ENABLE` its index entry is checked again: past a
 /// running job's next check of the module (every 5 s).
 const REENABLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(7);
+
+/// `ALTER TABLE` text dropping the `CHECK` forms (`sprig_lc<b>_v<v>`) of
+/// validation binding `b` its engine table holds; `None` when it holds
+/// none.
+fn check_forms_alter(
+    catalog: &sprig_catalog::TenantCatalog,
+    db: &str,
+    b: &sprig_logic::catalog::BindingRow,
+) -> Option<String> {
+    let obj = sprig_common::ids::ObjectId(b.object_id?);
+    let table = catalog.objects.get(obj)?.name.clone();
+    let def = crate::engine::catalog::of(catalog)?
+        .tables
+        .get(&obj)?
+        .as_ref()
+        .as_ref()
+        .ok()?
+        .clone();
+    let prefix = format!("sprig_lc{}_v", b.binding_id);
+    let drops: Vec<String> = def
+        .checks
+        .iter()
+        .filter(|c| {
+            c.name
+                .strip_prefix(&prefix)
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|x| x.is_ascii_digit()))
+        })
+        .map(|c| format!("DROP CONSTRAINT `{}`", c.name.replace('`', "``")))
+        .collect();
+    (!drops.is_empty()).then(|| {
+        format!(
+            "ALTER TABLE `{}`.`{}` {}",
+            db.replace('`', "``"),
+            table.replace('`', "``"),
+            drops.join(", ")
+        )
+    })
+}
 
 impl PassSession {
     /// A `DROP` of a logic module; `None` when it names no logic module
@@ -143,7 +178,7 @@ impl PassSession {
         }
     }
 
-    #[allow(clippy::too_many_lines)] // lookup, rights, dependents, shards, catalog
+    #[allow(clippy::too_many_lines)] // lookup, rights, dependents, catalog
     async fn logic_drop(
         &mut self,
         cx: &mut ExecCtx<'_>,
@@ -234,19 +269,11 @@ impl PassSession {
             }
         }
         // An engine database's code made nothing on MariaDB (its routines
-        // and validations live in the records alone): no shard to visit.
-        let engine_db =
-            crate::engine::catalog::of(&catalog).is_some_and(|e| e.dbs.contains(&row.db_id));
-        let shard_list = if engine_db {
-            Vec::new()
-        } else {
-            super::logic::shard_list(ts, &self.target.cluster, &row.name, &row)?
-        };
-        let mut shards = CtlShards {
-            list: shard_list,
-            conns: HashMap::new(),
-            locator: Arc::clone(&svc.locator),
-        };
+        // and validations live in the records alone); any other database's
+        // was on MariaDB, which isn't served (SE1216).
+        if !crate::engine::catalog::of(&catalog).is_some_and(|e| e.dbs.contains(&row.db_id)) {
+            return Err(super::no_backend());
+        }
         let mut notes = Vec::new();
         // What uses a function or procedure.
         let mut also: Vec<ModuleRow> = Vec::new();
@@ -277,69 +304,17 @@ impl PassSession {
                 ));
             }
         }
-        // A validation's CHECK constraints go through the DDL path's ALTER
-        // TABLE, as the deploy added them.
-        let binding = store.binding(&mut *conn, m.module_id).await?;
-        let versions: Vec<u64> = store
-            .versions(&mut *conn, m.module_id)
-            .await?
-            .iter()
-            .map(|v| v.version)
-            .collect();
-        if d.kind == Kind::Validation
-            && !engine_db
-            && let Some(b) = &binding
-            && b.enforcement.as_deref() == Some("check")
-            && let Some(obj) = b.object_id
-        {
-            // The table's name, from the session's catalog snapshot.
-            let table: Option<String> = ts.catalog().and_then(|c| {
-                c.objects
-                    .get(sprig_common::ids::ObjectId(obj))
-                    .map(|o| o.name.clone())
-            });
-            if let Some(t) = table {
-                let names: Vec<String> = versions
-                    .iter()
-                    .map(|v| sprig_logic::enforce::check_name(b.binding_id, *v))
-                    .collect();
-                let alter = sprig_logic::enforce::check_alter(&row.name, &t, None, &names);
-                // The ALTER is a catalog change, which takes connections
-                // from the same pool: this one goes back meanwhile (it
-                // holds no transaction).
-                drop(conn);
-                self.drop_alter(cx, &alter).await?;
-                conn = svc.records.begin(tenant).await?;
-            }
-        }
-        // Every shard: routines, packages, MariaDB triggers.
-        let mut objects = sprig_logic::drop::routine_objects(&m, &versions);
-        if let Some(b) = &binding
-            && b.enforcement.as_deref() == Some("trigger")
-        {
-            let events: Vec<String> = ["insert", "update", "delete"]
-                .iter()
-                .map(|e| (*e).to_owned())
-                .collect();
-            for v in &versions {
-                for (n, _) in sprig_logic::enforce::trigger_names(b.binding_id, *v, &events) {
-                    objects.insert(0, ("TRIGGER".to_owned(), n));
-                }
-            }
-        }
-        for s in &also {
-            let vs: Vec<u64> = store
-                .versions(&mut *conn, s.module_id)
+        let versions = store.versions(&mut *conn, m.module_id).await?;
+        // A validation's `CHECK` forms (`sprig_lc<b>_v<v>`) its engine
+        // table holds, dropped once the records are.
+        let check_drop = if d.kind == Kind::Validation {
+            store
+                .binding(&mut *conn, m.module_id)
                 .await?
-                .iter()
-                .map(|v| v.version)
-                .collect();
-            objects.splice(0..0, sprig_logic::drop::routine_objects(s, &vs));
-        }
-        for schema in shards.schemas() {
-            let sess = shards.session(&schema).await?;
-            sprig_logic::deploy::drop_objects(sess, &schema, &objects).await?;
-        }
+                .and_then(|b| check_forms_alter(&catalog, &row.name, &b))
+        } else {
+            None
+        };
         let dc = svc.locator.dc_store();
         for s in &also {
             sprig_logic::drop::module_dropped(&mut *conn, &store, &dc, tenant, s, catalog.version)
@@ -348,6 +323,22 @@ impl PassSession {
         sprig_logic::drop::module_dropped(&mut *conn, &store, &dc, tenant, &m, catalog.version)
             .await?;
         conn.commit().await?;
+        if let Some(alter) = check_drop {
+            let wire = crate::pipeline::Wire {
+                persona: self.persona,
+                caps: cx.proto.caps,
+            };
+            let op = sprig_logic::engine::bridge::DbOp {
+                shape: sprig_logic::engine::bridge::Shape::Exec,
+                sql: alter,
+            };
+            if let Err(e) = Box::pin(self.engine_db(cx, op, wire)).await {
+                notes.push(format!(
+                    "the validation's CHECK constraint wasn't dropped: {}",
+                    e.message
+                ));
+            }
+        }
         // An after-commit trigger on an engine table holds old row versions
         // in the node's change log; its drop lets them go.
         if m.kind == "trigger" {
@@ -601,26 +592,6 @@ impl PassSession {
             sprig_logic::drop::dependents(&mut *conn, &store, row.db_id.0, &row.name, &m).await?;
         deps.sinks = sinks_using(ts.catalog(), row.db_id.0, &row.name, &m.name);
         Ok(deps.rows())
-    }
-
-    /// Runs an `ALTER TABLE` of the drop through the session, as a
-    /// client's (the DDL path).
-    async fn drop_alter(&mut self, cx: &mut ExecCtx<'_>, alter: &str) -> Result<()> {
-        let wire = crate::pipeline::Wire {
-            persona: self.persona,
-            caps: cx.proto.caps,
-        };
-        let r = self
-            .engine_db(
-                cx,
-                sprig_logic::engine::bridge::DbOp {
-                    shape: sprig_logic::engine::bridge::Shape::Exec,
-                    sql: alter.to_owned(),
-                },
-                wire,
-            )
-            .await;
-        r.map(|_| ())
     }
 }
 

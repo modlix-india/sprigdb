@@ -11,19 +11,18 @@
 //! in *internal* mode so the `_sprig_` columns pass the reserved-name
 //! check. A rewritten statement streams to the client the same way.
 //!
-//! The share views of cross-tenant edges are created as the provisioning
-//! account on the session's cluster ([`InhRunner::ctl`]).
+//! Cross-tenant edges' shares are read in process (an engine tenant's);
+//! the share views a MariaDB tenant needed answer 39960 ([`InhRunner::ctl`],
+//! SE1216).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use mysql_async::prelude::Queryable;
 use sprig_auth::authz::SessionGrants;
 use sprig_auth::authz::compile::Target as AuthTarget;
 use sprig_auth::authz::privilege::Action;
 use sprig_catalog::ddl::database_key;
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_catalog::version::VersionKind;
 use sprig_catalog::{CatalogLocator, Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, ObjectId, TenantId};
@@ -55,34 +54,12 @@ pub struct InheritSession {
 /// The record-hierarchy locks the session's transaction holds, taken by
 /// the system whatever the user's grants, released when the session's
 /// transaction ends ([`PassSession::release_hier_locks`]) or the session
-/// goes. Each is either a provisioning connection inside a transaction
-/// holding a row of `__sprig_hlock` `FOR UPDATE` (a tenant with MariaDB
-/// databases), or an engine transaction holding the exclusive lock of a
-/// key in the tenant's catalog records (a tenant whose databases are all
-/// the engine's: [`super::inherit_tree::engine_hier_lock`]).
+/// goes. Each is an engine transaction holding the exclusive lock of a
+/// key in the tenant's catalog records
+/// ([`super::inherit_tree::engine_hier_lock`]); dropping it rolls back.
 #[derive(Default)]
 pub struct HierLocks {
-    held: Vec<((u64, String, u64), HeldLock)>,
-}
-
-/// One held record-hierarchy lock.
-enum HeldLock {
-    /// A provisioning connection inside its transaction.
-    Maria(mysql_async::Conn),
-    /// An engine transaction holding the lock (dropping it rolls back).
-    Engine(Box<sprig_engine::txn::Txn>),
-}
-
-impl HeldLock {
-    async fn end(self) {
-        match self {
-            HeldLock::Maria(mut c) => {
-                let _ = c.query_drop("ROLLBACK").await;
-                let _ = c.disconnect().await;
-            }
-            HeldLock::Engine(t) => (*t).rollback(),
-        }
-    }
+    held: Vec<((u64, String, u64), Box<sprig_engine::txn::Txn>)>,
 }
 
 impl std::fmt::Debug for HierLocks {
@@ -100,11 +77,11 @@ impl HierLocks {
         self.held.is_empty()
     }
 
-    /// Ends every held lock's transaction (and closes its connection).
-    pub async fn release(&mut self) {
+    /// Ends every held lock's transaction.
+    pub fn release(&mut self) {
         let n = self.held.len();
-        for (_, h) in self.held.drain(..) {
-            h.end().await;
+        for (_, t) in self.held.drain(..) {
+            (*t).rollback();
         }
         if n > 0 {
             metrics::counter!("sprig_inherit_hierarchy_locks_released_total").increment(n as u64);
@@ -112,34 +89,17 @@ impl HierLocks {
     }
 }
 
-impl Drop for HierLocks {
-    fn drop(&mut self) {
-        // A connection dropped inside its transaction is reset when the
-        // pool takes it back; end it first where a runtime is at hand. An
-        // engine transaction rolls back when dropped.
-        let rt = tokio::runtime::Handle::try_current().ok();
-        for (_, h) in self.held.drain(..) {
-            match (h, &rt) {
-                (HeldLock::Maria(c), Some(rt)) => {
-                    rt.spawn(HeldLock::Maria(c).end());
-                }
-                (h, _) => drop(h),
-            }
-        }
-    }
-}
-
 impl PassSession {
     /// Releases the record-hierarchy locks once the session's transaction
     /// has ended.
-    pub(super) async fn release_hier_locks(&mut self) {
+    pub(super) fn release_hier_locks(&mut self) {
         if self.status().contains(StatusFlags::IN_TRANS) {
             return;
         }
         if let Some(ts) = self.tenant.as_deref_mut()
             && !ts.hier_locks.is_empty()
         {
-            ts.hier_locks.release().await;
+            ts.hier_locks.release();
         }
     }
 }
@@ -273,41 +233,13 @@ async fn copy_states(
         }
         return (out, sources);
     }
-    let cluster = ts.principal.backend.cluster.clone();
-    if let Ok(pool) = svc.locator.ctl_pool(&cluster).await
-        && let Ok(mut conn) = pool.get_conn_bounded().await
-    {
-        for s in &schemas {
-            if let Ok(rows) = sprig_inherit::copy::load_states(&mut conn, cat.tenant, s).await {
-                out.0.extend(rows);
-            }
-        }
-    }
-    // A copy appeared: accounts row-level security narrowed to single
-    // relations need SELECT on its table (rlsinherit). Also a copy seeded
-    // again: its table may have been dropped and made again (a share
-    // dropped and made again, rlsinherit4), and a reconcile while it was
-    // missing took the grants back.
-    let known = match cache.lock() {
-        Ok(mut c) => {
-            let known = c.get(&cat.tenant.0).is_some_and(|(_, _, st, _)| {
-                out.0
-                    .iter()
-                    .all(|(k, i)| st.0.get(k).is_some_and(|was| was.seeded_ms == i.seeded_ms))
-            });
-            c.insert(
-                cat.tenant.0,
-                (Instant::now(), versions, out.clone(), CopySources::new()),
-            );
-            known
-        }
-        Err(_) => true,
-    };
-    if !known && !out.0.is_empty() {
-        svc.authz.relations_changed(cat.tenant);
-        if let Err(e) = Box::pin(svc.authz.ensure(&svc, cat, &cluster)).await {
-            tracing::warn!(tenant = %cat.tenant, error = %e, "backend grants after a new copy not reconciled yet");
-        }
+    // Any other tenant's copy states were on its MariaDB cluster, which
+    // isn't served (SE1216): none.
+    if let Ok(mut c) = cache.lock() {
+        c.insert(
+            cat.tenant.0,
+            (Instant::now(), versions, out.clone(), CopySources::new()),
+        );
     }
     (out, CopySources::new())
 }
@@ -753,13 +685,10 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         let tenant = ts.tenant;
         if !self.migrated {
             let ep = svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run.
+            // A catalog of engine records only needs no MariaDB run; any
+            // other catalog was on MariaDB, which isn't served (SE1216).
             if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                let mut conn = ep.pool.get_conn_bounded().await.map_err(|e| {
-                    SprigError::new(SprigCode::CatalogUnavailable, "catalog unreachable")
-                        .with_source(e)
-                })?;
-                sprig_inherit::store::migrate(&mut conn, ep.store.schema()).await?;
+                return Err(super::no_backend());
             }
             self.migrated = true;
         }
@@ -779,39 +708,11 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         Ok(())
     }
 
-    async fn ctl(&mut self, sql: &str) -> Result<()> {
-        let Some(ts) = self.gw.sess.tenant.as_deref() else {
-            return Err(SprigError::internal("no tenant"));
-        };
-        let svc = Arc::clone(ts.services());
-        let cluster = ts.principal.backend.cluster.clone();
-        let pool = svc.locator.ctl_pool(&cluster).await?;
-        let mut conn = pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(SprigCode::BackendUnavailable, "cluster unreachable").with_source(e)
-        })?;
-        conn.query_drop(sql).await.map_err(|e| {
-            let msg = match &e {
-                mysql_async::Error::Server(s) => format!("{} ({})", s.message, s.code),
-                other => other.to_string(),
-            };
-            SprigError::new(SprigCode::BackendUnavailable, msg).with_source(e)
-        })?;
-        // Back to the pool first: the reconcile below waits for the
-        // tenant's gate and then for a slot of this same pool (4 slots), so
-        // sessions holding a slot here while its holder waits for one
-        // stopped every catalog read on the cluster (rlsinherit2).
-        drop(conn);
-        // A share view was made: accounts row-level security narrowed to
-        // single relations need SELECT on it (rlsinherit).
-        if let Some(ts) = self.gw.sess.tenant.as_deref()
-            && let Some(cat) = ts.catalog().cloned()
-        {
-            svc.authz.relations_changed(ts.tenant);
-            if let Err(e) = Box::pin(svc.authz.ensure(&svc, &cat, &cluster)).await {
-                tracing::warn!(tenant = %ts.tenant, error = %e, "backend grants after a new share view not reconciled yet");
-            }
-        }
-        Ok(())
+    async fn ctl(&mut self, _sql: &str) -> Result<()> {
+        // The share views of a tenant with MariaDB databases were made on
+        // its cluster, which isn't served (SE1216); an engine tenant's
+        // shares need none ([`Self::engine_shares`]).
+        Err(super::no_backend())
     }
 
     fn engine_shares(&self) -> bool {
@@ -963,75 +864,12 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
             .await?;
             metrics::counter!("sprig_inherit_hierarchy_locks_total").increment(1);
             if let Some(ts) = self.gw.sess.tenant.as_deref_mut() {
-                ts.hier_locks
-                    .held
-                    .push((key, HeldLock::Engine(Box::new(txn))));
+                ts.hier_locks.held.push((key, Box::new(txn)));
             }
             return Ok(());
         }
-        let cluster = svc.locator.cluster(t).await?;
-        // Its own connection: held until the transaction ends, it can't
-        // take a slot of the shared pool another holder waits for. For a
-        // tenant on Sprig 2PC's relay path it goes through the relay
-        // writer, so a lock released by a lost holder can't be taken
-        // again until that holder's held branches are replayed.
-        let mut conn = svc.locator.tenant_ctl_conn(t, &cluster).await?;
-        let (row, lock) = sprig_inherit::hier::lock_sql(schema, object);
-        let fail = |e: mysql_async::Error| match &e {
-            mysql_async::Error::Server(s) if s.code == 1205 => SprigError::standard(
-                1205,
-                *b"HY000",
-                "Lock wait timeout exceeded; another structural change of this record \
-                 hierarchy is running: try restarting transaction",
-            ),
-            mysql_async::Error::Server(s) => SprigError::new(
-                SprigCode::BackendUnavailable,
-                format!("the record hierarchy's lock: {} ({})", s.message, s.code),
-            ),
-            other => SprigError::new(
-                SprigCode::BackendUnavailable,
-                format!("the record hierarchy's lock: {other}"),
-            ),
-        };
-        conn.query_drop(format!("SET SESSION innodb_lock_wait_timeout = {wait}"))
-            .await
-            .map_err(fail)?;
-        // The row exists after the first lock of the object: try first,
-        // and make the table and the row only when missing.
-        let mut made = false;
-        loop {
-            conn.query_drop("BEGIN").await.map_err(fail)?;
-            let got: std::result::Result<Vec<u64>, _> = conn.query(lock.as_str()).await;
-            // No row, or no table, yet: made once, then taken again.
-            let missing = match &got {
-                Ok(rows) => rows.is_empty(),
-                Err(mysql_async::Error::Server(e)) => e.code == 1146,
-                Err(_) => false,
-            };
-            match got {
-                Ok(rows) if !rows.is_empty() => break,
-                _ if missing && !made => {
-                    let _ = conn.query_drop("ROLLBACK").await;
-                    conn.query_drop(sprig_inherit::hier::lock_ddl(schema))
-                        .await
-                        .map_err(fail)?;
-                    conn.query_drop(row.as_str()).await.map_err(fail)?;
-                    made = true;
-                }
-                Ok(_) => {
-                    let _ = conn.query_drop("ROLLBACK").await;
-                    return Err(SprigError::internal("the hierarchy's lock row is missing"));
-                }
-                Err(e) => {
-                    let _ = conn.query_drop("ROLLBACK").await;
-                    return Err(fail(e));
-                }
-            }
-        }
-        metrics::counter!("sprig_inherit_hierarchy_locks_total").increment(1);
-        if let Some(ts) = self.gw.sess.tenant.as_deref_mut() {
-            ts.hier_locks.held.push((key, HeldLock::Maria(conn)));
-        }
-        Ok(())
+        // Any other tenant's lock was a row on its MariaDB cluster, which
+        // isn't served (SE1216).
+        Err(super::no_backend())
     }
 }

@@ -39,22 +39,47 @@ use sqlparser::ast::{
     OrderByKind, Query, Select, SelectItem, SetExpr, Spanned, Statement, Value, VisitMut,
     VisitorMut,
 };
-use sqlparser::dialect::MySqlDialect;
+use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::parser::Parser;
 
 /// `translator.rollup_max_columns`' default.
 pub const DEFAULT_MAX_COLUMNS: usize = 8;
 
 /// The rewritten statement, or `None` when it needs none (or can't have
-/// one; see the module docs).
+/// one; see the module docs). Read with `sqlparser`'s MySQL dialect; the
+/// gateway uses [`rewrite_with`] and the engine's dialect.
 #[must_use]
 pub fn rewrite(sql: &[u8], max_columns: usize) -> Option<String> {
+    rewrite_in(sql, max_columns, &MySqlDialect {}, true)
+}
+
+/// [`rewrite`], reading the statement with `dialect`. The rewrite prints
+/// the parsed expressions back as text, so it must read them as whoever
+/// runs the result reads them: the engine's dialect for the engine
+/// (`sprig_plan::dialect::SprigMySql`, MySQL's precedence of `XOR` and
+/// `BINARY x`, SE1482). With another dialect `h LIKE BINARY 'a%' AND ...`
+/// came back as one wide `CAST(... AS BINARY)`. Only `GROUPING()` is
+/// rewritten: the engine orders a rollup itself, as MySQL does (the
+/// derived-table form lost a `HAVING` that names a select-list alias).
+#[must_use]
+pub fn rewrite_with(sql: &[u8], max_columns: usize, dialect: &dyn Dialect) -> Option<String> {
+    rewrite_in(sql, max_columns, dialect, false)
+}
+
+/// [`rewrite`] and [`rewrite_with`]; `order_only`: also the `ORDER BY`
+/// form without `GROUPING()`.
+fn rewrite_in(
+    sql: &[u8],
+    max_columns: usize,
+    dialect: &dyn Dialect,
+    order_only: bool,
+) -> Option<String> {
     if !sql.windows(6).any(|w| w.eq_ignore_ascii_case(b"ROLLUP")) {
         return None;
     }
     let text = std::str::from_utf8(sql).ok()?;
     let text = text.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let mut stmts = Parser::new(&MySqlDialect {})
+    let mut stmts = Parser::new(dialect)
         .with_recursion_limit(64)
         .try_with_sql(text)
         .ok()?
@@ -76,7 +101,7 @@ pub fn rewrite(sql: &[u8], max_columns: usize) -> Option<String> {
         return None;
     }
     let grouping = has_grouping(&q);
-    if !grouping && q.order_by.is_none() {
+    if !grouping && (q.order_by.is_none() || !order_only) {
         return None;
     }
     // The levels repeat the query: a `?` would be bound once per level.
@@ -100,7 +125,7 @@ pub fn rewrite(sql: &[u8], max_columns: usize) -> Option<String> {
     let inner = if grouping {
         let mut branches = Vec::with_capacity(keys.len() + 1);
         for level in (0..=keys.len()).rev() {
-            branches.push(branch(sel, keys, level)?);
+            branches.push(branch(sel, keys, level, dialect)?);
         }
         branches.join(" UNION ALL ")
     } else {
@@ -408,7 +433,7 @@ impl VisitorMut for Level<'_> {
 }
 
 /// The branch of rollup level `level` (grouped by the first `level` keys).
-fn branch(sel: &Select, keys: &[Expr], level: usize) -> Option<String> {
+fn branch(sel: &Select, keys: &[Expr], level: usize, dialect: &dyn Dialect) -> Option<String> {
     let shown: Vec<String> = keys.iter().map(ToString::to_string).collect();
     let mut s = sel.clone();
     s.group_by = GroupByExpr::Expressions(keys[..level].to_vec(), Vec::new());
@@ -432,7 +457,7 @@ fn branch(sel: &Select, keys: &[Expr], level: usize) -> Option<String> {
     }
     if level == 0 {
         // An empty input gives no row, as MySQL's rollup.
-        let nonempty = Parser::new(&MySqlDialect {})
+        let nonempty = Parser::new(dialect)
             .try_with_sql("COUNT(*) > 0")
             .ok()?
             .parse_expr()
@@ -515,6 +540,17 @@ mod tests {
             s.contains("NULL AS `_ru_c0`, NULL AS `_ru_c1`, 3 AS `_ru_c2`"),
             "{s}"
         );
+    }
+
+    /// SE1482: for the engine only `GROUPING()` is rewritten; it orders a
+    /// rollup itself.
+    #[test]
+    fn the_engine_orders_a_rollup_itself() {
+        let w = |s: &str| rewrite_with(s.as_bytes(), DEFAULT_MAX_COLUMNS, &MySqlDialect {});
+        assert!(
+            w("SELECT a, SUM(c) s FROM t GROUP BY a WITH ROLLUP HAVING s > 1 ORDER BY a").is_none()
+        );
+        assert!(w("SELECT a, GROUPING(a), SUM(c) FROM t GROUP BY a WITH ROLLUP").is_some());
     }
 
     #[test]

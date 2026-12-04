@@ -1196,6 +1196,11 @@ fn bit_bytes(s: &str) -> Option<Bytes> {
     if !s.bytes().all(|b| b == b'0' || b == b'1') {
         return None;
     }
+    // `b''` is the empty string on both servers, as `X''` (a `SET` stores
+    // it as the empty set, SE1470).
+    if s.is_empty() {
+        return Some(Bytes::new());
+    }
     let mut out = vec![0u8; s.len().div_ceil(8).max(1)];
     let n = out.len() * 8;
     for (i, b) in s.bytes().rev().enumerate() {

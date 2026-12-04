@@ -106,11 +106,6 @@ fn routes(app: Arc<App>) -> Router {
         )
         .route("/admin/v1/jobs", get(list_jobs))
         .route("/admin/v1/jobs/{id}", get(get_job).post(job_method))
-        .route("/admin/v1/tenants/{name}/search", get(list_search))
-        .route(
-            "/admin/v1/tenants/{name}/search/{index}",
-            get(show_search).post(post_search),
-        )
         .route("/admin/v1/tenants/{name}/graphs", get(list_graphs))
         .route("/admin/v1/tenants/{name}/graphs/{graph}", get(show_graph))
         .route("/admin/v1/tenants/{name}/logic/modules", get(logic_modules))
@@ -998,49 +993,6 @@ async fn search_decisions(
         app.svc
             .search_decisions(&name, &get("subject").unwrap_or_default(), days)
             .await
-    };
-    respond(r.await)
-}
-
-async fn list_search(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath(name): UrlPath<String>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.list_search(&name).await
-    };
-    respond(r.await)
-}
-
-async fn show_search(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath((name, index)): UrlPath<(String, String)>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        app.svc.show_search(&name, &index).await
-    };
-    respond(r.await)
-}
-
-/// `POST /admin/v1/tenants/{name}/search/{db.index}:rebuild` (`sprigctl
-/// search rebuild`).
-async fn post_search(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    UrlPath((name, index)): UrlPath<(String, String)>,
-) -> Response {
-    let r = async {
-        authorize(&app, &headers)?;
-        match index.rsplit_once(':') {
-            Some((ix, "rebuild")) => app.svc.rebuild_search(&name, ix).await,
-            _ => Err(invalid(format!(
-                "POST /admin/v1/tenants/{name}/search/{index}: expected {{db.index}}:rebuild"
-            ))),
-        }
     };
     respond(r.await)
 }

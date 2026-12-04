@@ -660,17 +660,35 @@ fn cmd_search(a: &Args) -> Res<()> {
     let t = Instant::now();
     let ix = open_of(a)?;
     let open_s = t.elapsed().as_secs_f64();
+    // The static cache: the medoid's first hops pinned (and/or the entry
+    // sample's blocks), and walks that also start from a spread sample.
+    let pin_hops: usize = a.num("pin-hops", 0)?;
+    let pin_mb: u64 = a.num("pin-mb", 64)?;
+    let n_entries: usize = a.num("entries", 0)?;
+    let mut pin: Vec<u32> = ix.hop_nodes(pin_hops, pin_mb << 20)?;
+    if n_entries > 0 {
+        let e = ix.spread(n_entries);
+        if a.get("pin-entries").unwrap_or("0") == "1" {
+            pin.extend_from_slice(&e);
+        }
+        ix.set_entries(&e);
+    }
+    let pinned = ix.pin_nodes(&pin)?;
+    let pin_s = t.elapsed().as_secs_f64() - open_s;
     let _ = ix.search(&qs[0], 10, 64, None)?;
     let first_answer_s = t.elapsed().as_secs_f64();
     let (rss1, _) = rss_mb();
     let beam: usize = a.num("beam", 4)?;
     let rerank: usize = a.num("rerank", 0)?;
     let par = a.get("parallel-io").unwrap_or("1") == "1";
+    let pipeline = a.get("pipeline").unwrap_or("0") == "1";
     let label = format!(
-        "\"codes\":\"{}\",\"mode\":\"{}\",\"cache_mb\":{}",
+        "\"codes\":\"{}\",\"mode\":\"{}\",\"cache_mb\":{},\"pin_hops\":{pin_hops},\"pinned_mb\":{:.1},\"entries\":{n_entries},\"pipeline\":{pipeline},\"tag\":\"{}\"",
         a.get("codes").unwrap_or("pq"),
         a.get("mode").unwrap_or("paged"),
-        ix.cache().capacity() >> 20
+        ix.cache().capacity() >> 20,
+        pinned as f64 / f64::from(1u32 << 20),
+        a.get("tag").unwrap_or("")
     );
     let ids = |h: Vec<(Arc<[u8]>, f32)>| h.iter().map(|x| id_of(&x.0)).collect::<Vec<u32>>();
     let evict = || {
@@ -696,6 +714,7 @@ fn cmd_search(a: &Args) -> Res<()> {
             so.beam = if k >= 1000 { beam.max(8) } else { beam };
             so.rerank = rerank;
             so.parallel_io = par;
+            so.pipeline = pipeline;
             let qn = if k >= 1000 {
                 qs.len().min(200)
             } else {
@@ -726,7 +745,7 @@ fn cmd_search(a: &Args) -> Res<()> {
     }
     let (rss2, peak) = rss_mb();
     println!(
-        "{{\"cmd\":\"search\",{label},\"phase\":\"memory\",\"n\":{},\"open_s\":{open_s:.2},\"first_answer_s\":{first_answer_s:.2},\"index_bytes\":{},\"min_bytes\":{},\"disk_bytes\":{},\"rss_before_mb\":{rss0:.0},\"rss_open_mb\":{rss1:.0},\"rss_end_mb\":{rss2:.0},\"peak_mb\":{peak:.0}}}",
+        "{{\"cmd\":\"search\",{label},\"phase\":\"memory\",\"n\":{},\"open_s\":{open_s:.2},\"pin_s\":{pin_s:.2},\"first_answer_s\":{first_answer_s:.2},\"index_bytes\":{},\"min_bytes\":{},\"disk_bytes\":{},\"rss_before_mb\":{rss0:.0},\"rss_open_mb\":{rss1:.0},\"rss_end_mb\":{rss2:.0},\"peak_mb\":{peak:.0}}}",
         data.len(),
         ix.bytes(),
         ix.min_bytes(),

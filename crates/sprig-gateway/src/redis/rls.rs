@@ -15,7 +15,10 @@
 //!                                  hidden keys read as absent, writes 39363,
 //!                                  KEYS/SCAN filtered, DBSIZE counted in SQL,
 //!                                  SORT BY/GET, RANDOMKEY, FLUSHDB 39366
-//! a pipeline                     its commands one by one (each sees the last)
+//! a pipeline                     checked first, then run as one batch, when
+//!                                  no check reads a key (a policy on k alone,
+//!                                  the key filter); else one by one, each
+//!                                  check seeing the last command's effect
 //! MULTI/EXEC                     each command checked before the transaction;
 //!                                a refused one answers its error in EXEC's
 //!                                reply and the others run (Redis's runtime
@@ -32,6 +35,11 @@
 //!                                  key is visible to it
 //! ```
 //!
+//! The checks are the API's guard's, through its key filter (SE1430): the
+//! login's policies on each database compiled once per catalog change,
+//! evaluated in memory per key (`http::kv::keyfilter`); a policy that
+//! doesn't compile runs the guard's statements.
+//!
 //! As for the API's guard, the checks and the command are separate steps:
 //! a concurrent change of a key between them, by a session a policy lets
 //! write it, is not re-checked.
@@ -39,6 +47,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -53,7 +62,8 @@ use sprig_redis::engine::{EngineDatabase, EngineGuard, EngineScript, LuaStore, W
 use super::SqlSession;
 use crate::engine::kvcat;
 use crate::frontend::TlsInfo;
-use crate::http::kv::guard::{After, Guard, HIDDEN, NsDb};
+use crate::http::kv::guard::{After, Built, Guard, HIDDEN, NsDb};
+use crate::http::kv::keyfilter::{self, KeyFilter};
 use crate::pipeline::SharedExecutor;
 use crate::session::{Principal, SessionTable};
 
@@ -102,7 +112,15 @@ struct Fast {
     /// Whether their policies bind the login, as asked since the catalog
     /// last changed (a user they don't bind, the owner, asks no more).
     binds: HashMap<u32, bool>,
+    /// The login's policies on each database that binds it, compiled since
+    /// the catalog last changed (`None`: they don't compile).
+    filters: HashMap<u32, Option<Arc<KeyFilter>>>,
+    /// `rls.key_filter`, as read at most [`SETTING_LIFE`] ago.
+    filter_on: Option<(bool, Instant)>,
 }
+
+/// How long the login keeps its reading of `rls.key_filter`.
+const SETTING_LIFE: Duration = Duration::from_secs(1);
 
 /// Which Redis databases have row-level security on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +264,7 @@ impl Core {
         f.follow = follow;
         f.on.clone_from(&on);
         f.binds.clear();
+        f.filters.clear();
         Ok(if on.is_empty() {
             On::None
         } else {
@@ -290,6 +309,51 @@ impl Core {
         Ok(b)
     }
 
+    /// Whether the key filter is on for the tenant (`rls.key_filter`).
+    fn filter_on(&self) -> bool {
+        if let Some((on, at)) = lock(&self.fast).filter_on
+            && at.elapsed() < SETTING_LIFE
+        {
+            return on;
+        }
+        let on = self
+            .svc
+            .cache
+            .cached(self.tenant)
+            .is_some_and(|cat| keyfilter::enabled(&self.svc, &cat));
+        lock(&self.fast).filter_on = Some((on, Instant::now()));
+        on
+    }
+
+    /// Sets the guard's key filter for database `n` (whose policies bind
+    /// the login): compiled on its first use since the catalog changed.
+    ///
+    /// # Errors
+    /// The policy's (39364).
+    async fn use_filter(&self, g: &mut Guard, n: u32) -> Result<()> {
+        let (home, _) = crate::engine::redistable::home();
+        g.target(&sprig_kv::Namespace::redis(&home, n));
+        if !self.filter_on() {
+            g.set_filter(None);
+            return Ok(());
+        }
+        let slot = lock(&self.fast).filters.get(&n).cloned();
+        let f = match slot {
+            Some(Some(f)) if f.live() => Some(f),
+            Some(None) => None,
+            _ => {
+                let f = match g.build_filter().await? {
+                    Built::Filter(f) => Some(f),
+                    Built::Unbound | Built::Sql => None,
+                };
+                lock(&self.fast).filters.insert(n, f.clone());
+                f
+            }
+        };
+        g.set_filter(f);
+        Ok(())
+    }
+
     /// Whether any Redis database of the tenant binds the login.
     async fn binds_any(&self, g: &mut Guard, on: &On) -> Result<bool> {
         if let On::Some(v) = on {
@@ -317,9 +381,29 @@ impl Core {
     /// Command `cmd` of database `n` as it runs for the login: `None` when
     /// it runs as sent; else the arguments it runs with and what to do with
     /// its reply. `written`: keys earlier commands of its transaction wrote
-    /// in `n`.
+    /// in `n`. With whether the check read the database (keys or rows).
     async fn check(
         &self,
+        on: &On,
+        n: u32,
+        cmd: &[Bytes],
+        written: &mut HashSet<Vec<u8>>,
+    ) -> (Result<Option<(Vec<Bytes>, After)>>, bool) {
+        let mut slot = match self.guard().await {
+            Ok(s) => s,
+            Err(e) => return (Err(e), true),
+        };
+        let Some(g) = slot.as_mut() else {
+            return (Err(SprigError::internal("no guard")), true);
+        };
+        g.read = false;
+        let r = self.check_in(g, on, n, cmd, written).await;
+        (r, g.read)
+    }
+
+    async fn check_in(
+        &self,
+        g: &mut Guard,
         on: &On,
         n: u32,
         cmd: &[Bytes],
@@ -329,10 +413,6 @@ impl Core {
             .first()
             .map(|f| String::from_utf8_lossy(f).to_ascii_lowercase())
             .unwrap_or_default();
-        let mut slot = self.guard().await?;
-        let g = slot
-            .as_mut()
-            .ok_or_else(|| SprigError::internal("no guard"))?;
         if cross_db(cmd) {
             let refused = match reaches(&name, cmd, n) {
                 None => self.binds_any(g, on).await?,
@@ -353,6 +433,7 @@ impl Core {
         if !self.binds(g, on, n).await? {
             return Ok(None);
         }
+        self.use_filter(g, n).await?;
         let db = self.db(n)?;
         g.exec_in(&db, cmd.to_vec(), written).await.map(Some)
     }
@@ -374,9 +455,10 @@ impl Core {
             let g = slot
                 .as_mut()
                 .ok_or_else(|| SprigError::internal("no guard"))?;
-            let (home, _) = crate::engine::redistable::home();
-            g.target(&sprig_kv::Namespace::redis(&home, n));
-            g.after_in(after, frames, written).await
+            // Bound: the command ran under a check.
+            self.use_filter(g, n).await?;
+            let db = self.db(n)?;
+            g.after_in(&db, after, frames, written).await
         }
         .await;
         r.unwrap_or_else(|e| vec![frame_of(&e)])
@@ -392,9 +474,10 @@ impl Core {
         if !self.binds(g, on, n).await? {
             return Ok(keys.to_vec());
         }
+        self.use_filter(g, n).await?;
         let list: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
-        let vis = g.visible(&list).await?;
         let db = self.db(n)?;
+        let vis = g.visible(&db, &list).await?;
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
             let hidden = !vis.contains(&k[..])
@@ -426,7 +509,9 @@ impl Core {
         if !self.binds(g, &on, n).await? {
             return Ok(true);
         }
-        g.notify(key).await
+        self.use_filter(g, n).await?;
+        let db = self.db(n)?;
+        g.notify(&db, key).await
     }
 }
 
@@ -493,7 +578,7 @@ impl GuardedDb {
                 continue;
             }
             let w = written.entry(cur).or_default();
-            steps.push(match self.core.check(on, cur, c, w).await {
+            steps.push(match self.core.check(on, cur, c, w).await.0 {
                 Err(e) => Step::Answered(frame_of(&e)),
                 Ok(None) => Step::Runs(c.to_vec(), After::Nothing, cur),
                 Ok(Some((_, After::Answer(f)))) => Step::Answered(f),
@@ -503,10 +588,58 @@ impl GuardedDb {
         (steps, written)
     }
 
+    /// A pipeline's commands checked first, then run as one batch (one
+    /// commit, as without a policy), when no check reads the database: the
+    /// checks of a policy on `k` alone, or of a database that doesn't bind
+    /// the login. `None` when one reads: the commands run one at a time.
+    async fn batch(&self, on: &On, cmds: &[&[Bytes]], resp3: bool) -> Option<Vec<Frame>> {
+        let mut steps = Vec::with_capacity(cmds.len());
+        for c in cmds {
+            let mut written = HashSet::new();
+            let (r, read) = self.core.check(on, self.n, c, &mut written).await;
+            if read {
+                return None;
+            }
+            steps.push(match r {
+                Err(e) => Step::Answered(frame_of(&e)),
+                Ok(None) => Step::Runs(c.to_vec(), After::Nothing, self.n),
+                Ok(Some((_, After::Answer(f)))) => Step::Answered(f),
+                Ok(Some((args, after))) => Step::Runs(args, after, self.n),
+            });
+        }
+        let run: Vec<&[Bytes]> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Runs(a, _, _) => Some(&a[..]),
+                Step::Answered(_) => None,
+            })
+            .collect();
+        let mut replies = if run.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.run(&run, resp3).await
+        }
+        .into_iter();
+        let none = HashSet::new();
+        let mut out = Vec::with_capacity(steps.len());
+        for s in steps {
+            match s {
+                Step::Answered(f) => out.push(f),
+                Step::Runs(_, after, _) => {
+                    let f = replies
+                        .next()
+                        .unwrap_or_else(|| Frame::err("ERR no reply for a pipelined command"));
+                    out.extend(self.core.after(self.n, after, vec![f], &none).await);
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// One command under the guard (a pipeline's, one at a time).
     async fn one(&self, on: &On, cmd: &[Bytes], resp3: bool) -> Vec<Frame> {
         let mut written = HashSet::new();
-        match self.core.check(on, self.n, cmd, &mut written).await {
+        match self.core.check(on, self.n, cmd, &mut written).await.0 {
             Err(e) => vec![frame_of(&e)],
             Ok(None) => self.inner.run(&[cmd], resp3).await,
             Ok(Some((_, After::Answer(f)))) => vec![f],
@@ -545,6 +678,11 @@ impl EngineDatabase for GuardedDb {
             Ok((false, on)) => on,
             Err(e) => return cmds.iter().map(|_| frame_of(&e)).collect(),
         };
+        if cmds.len() > 1
+            && let Some(out) = self.batch(&on, cmds, resp3).await
+        {
+            return out;
+        }
         let mut out = Vec::with_capacity(cmds.len());
         for c in cmds {
             out.extend(self.one(&on, c, resp3).await);

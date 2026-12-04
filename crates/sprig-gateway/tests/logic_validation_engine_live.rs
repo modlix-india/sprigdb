@@ -214,6 +214,15 @@ async fn rest(addr: &str, path: &str, body: &Value) -> (u16, Value) {
 }
 
 /// Milliseconds per row of `n` one-row inserts made by `q(i)`.
+/// `SHOW CREATE TABLE`'s text of `t`.
+async fn create_text(c: &mut Conn, t: &str) -> String {
+    must(c, &format!("SHOW CREATE TABLE {t}"))
+        .await
+        .first()
+        .and_then(|r| r.get(1).cloned().flatten())
+        .unwrap_or_default()
+}
+
 async fn per_row(c: &mut Conn, n: u32, q: impl Fn(u32) -> String) -> f64 {
     let started = Instant::now();
     for i in 0..n {
@@ -248,6 +257,7 @@ async fn validations_on_engine_tables() {
         "CREATE TABLE plain (id INT PRIMARY KEY, qty INT NOT NULL)",
         "CREATE TABLE fast_k (id INT PRIMARY KEY, qty INT NOT NULL)",
         "CREATE TABLE fast_js (id INT PRIMARY KEY, qty INT NOT NULL)",
+        "CREATE TABLE fast_c (id INT PRIMARY KEY, qty INT NOT NULL)",
     ] {
         must(&mut c, t).await;
     }
@@ -289,6 +299,13 @@ async fn validations_on_engine_tables() {
         ),
     )
     .await;
+    // A rule of the new row alone with one message is the table's CHECK.
+    let shown = create_text(&mut c, "orders").await;
+    ck.check(
+        "the KIRun rule is a CHECK constraint (sprig_lc<b>_v1)",
+        shown.matches("CONSTRAINT `sprig_lc").count() == 1 && shown.contains("_v1`"),
+        &shown,
+    );
     let r = sql(
         &mut c,
         &format!(
@@ -719,6 +736,14 @@ async fn validations_on_engine_tables() {
          $$",
     )
     .await;
+    let shown = create_text(&mut c, "orders").await;
+    // (Whether the JavaScript rule has a CHECK form of its own or stays a
+    // step, the old version's constraint must go.)
+    ck.check(
+        "the old version's CHECK is gone with the replace",
+        shown.matches("CONSTRAINT `sprig_lc").count() <= 1 && !shown.contains("_v1`"),
+        &shown,
+    );
     let r = sql(&mut c, "INSERT INTO orders VALUES (40, 7, 0, NULL)").await;
     ck.outcome("the replaced rule lets 0 in", &r, None);
     let r = sql(&mut c, "INSERT INTO orders VALUES (41, 7, 101, NULL)").await;
@@ -727,6 +752,12 @@ async fn validations_on_engine_tables() {
     ck.outcome("DROP VALIDATION", &r, None);
     let r = sql(&mut c, "INSERT INTO orders VALUES (41, 7, 101, NULL)").await;
     ck.outcome("... writes are no longer checked", &r, None);
+    let shown = create_text(&mut c, "orders").await;
+    ck.check(
+        "DROP VALIDATION drops its CHECK",
+        !shown.contains("sprig_lc"),
+        &shown,
+    );
 
     // ---- what a check costs ------------------------------------------------------
     deploy(
@@ -745,8 +776,25 @@ async fn validations_on_engine_tables() {
          $$",
     )
     .await;
+    deploy(
+        &mut ck,
+        &mut c,
+        "fast_c (KIRun, its CHECK form)",
+        &format!(
+            "CREATE VALIDATION fast_c ON fast_c FOR INSERT, UPDATE LANGUAGE kirun AS '{QTY_RULE}'"
+        ),
+    )
+    .await;
+    let r = sql(&mut c, "INSERT INTO fast_c VALUES (0, 0)").await;
+    ck.outcome(
+        "a CHECK form refuses with the rule's message",
+        &r,
+        Some((39863, "qty must be positive")),
+    );
     let n = 100;
     let plain = per_row(&mut c, n, |i| format!("INSERT INTO plain VALUES ({i}, 1)")).await;
+    let check = per_row(&mut c, n, |i| format!("INSERT INTO fast_c VALUES ({i}, 1)")).await;
+    println!("one-row inserts, ms per row ({n}): a CHECK-form validation {check:.2}");
     let kirun = per_row(&mut c, n, |i| format!("INSERT INTO fast_k VALUES ({i}, 1)")).await;
     let js = per_row(&mut c, n, |i| {
         format!("INSERT INTO fast_js VALUES ({i}, 1)")

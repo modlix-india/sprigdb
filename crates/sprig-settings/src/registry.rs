@@ -300,11 +300,6 @@ pub const MARKED: &[(&str, Mark, &str)] = &[
         "read routing doesn't step traffic onto a returning node",
     ),
     (
-        "search.max_lag_ms",
-        Mark::Unbuilt,
-        "the search copy states (stale after lag)",
-    ),
-    (
         "tenant.ancestry_cache_seconds",
         Mark::Unbuilt,
         "only the copy ancestry mode is built; reference mode would read it",

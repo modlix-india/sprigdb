@@ -194,7 +194,6 @@ impl Executor for PassThrough {
             traffic: None,
             status: status::SessionStatus::default(),
             globals_applied: false,
-            column_change_running: false,
             lex_memo: std::sync::Mutex::new(None),
             eng: engine_seam::EngineState::default(),
         })
@@ -236,10 +235,6 @@ pub struct PassSession {
     /// The tenant's `compat.global.*` defaults were given to the session:
     /// at its first request, and again after a reset.
     globals_applied: bool,
-    /// An `ALTER TABLE` whose compiled validations or triggers are
-    /// recompiled afterwards runs now: its own column check is done
-    /// (`logic_bound`).
-    column_change_running: bool,
     /// The lexer's options last worked out, with the `sql_mode` and version
     /// they came from (`lex_opts`, asked several times per statement).
     lex_memo: std::sync::Mutex<Option<tenant::LexMemo>>,
@@ -296,7 +291,7 @@ fn local_infile_disabled(persona: Persona) -> SprigError {
 
 /// What a statement only MariaDB could run answers: the 39960 a tenant
 /// with no MariaDB cluster got from its placeholder cluster (SE1214).
-pub(super) fn no_backend() -> SprigError {
+pub(crate) fn no_backend() -> SprigError {
     SprigError::new(
         sprig_common::SprigCode::NotOnEngine,
         "this statement needs MariaDB, and the tenant has no MariaDB cluster",
@@ -502,13 +497,17 @@ impl PassSession {
         Ok(ExecSummary::default())
     }
 
-    /// `COM_STMT_BULK_EXECUTE`: the engine has no bulk execute, and an
-    /// engine statement's rows never reach MariaDB.
-    fn bulk(&mut self, stmt: StmtRef) -> Result<ExecSummary> {
+    /// `COM_STMT_BULK_EXECUTE`: an engine statement once per row, as one
+    /// statement (`engine_seam/bulk.rs`, SE1486).
+    async fn bulk(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        stmt: StmtRef,
+        raw: &sprig_proto_mysql::command::BulkExecute,
+        out: &mut dyn ResultSink,
+    ) -> Result<ExecSummary> {
         if self.stmts.get_mut(stmt)?.engine.is_some() {
-            return Err(crate::engine::not_on_engine(
-                "a bulk execute (COM_STMT_BULK_EXECUTE)",
-            ));
+            return Box::pin(self.engine_bulk(cx, stmt, raw, out)).await;
         }
         Err(no_backend())
     }
@@ -673,6 +672,23 @@ impl SessionExec for PassSession {
             return Some(Err(e));
         }
         Some(Box::pin(self.rls_row_predicate(session, db, name, qual, using, check)).await)
+    }
+
+    async fn row_policy_texts(
+        &mut self,
+        session: sprig_common::ids::ConnId,
+        db: &str,
+        name: &str,
+        qual: &str,
+        collation: u16,
+    ) -> Option<Result<Option<crate::tenant::rls::PolicyTexts>>> {
+        // The key filter's conditions, at the snapshot the session's next
+        // statement reads (as `row_policy_predicate`).
+        let ts = self.tenant.as_deref_mut()?;
+        if let Err(e) = ts.refresh().await {
+            return Some(Err(e));
+        }
+        Some(Box::pin(self.rls_policy_texts(session, db, name, qual, collation)).await)
     }
 
     fn engine_database(&self, name: &str) -> bool {
@@ -1196,7 +1212,7 @@ impl PassSession {
                 }
                 Ok(ExecSummary::default())
             }
-            Request::BulkExecute { stmt, .. } => self.bulk(*stmt),
+            Request::BulkExecute { stmt, raw } => Box::pin(self.bulk(cx, *stmt, raw, out)).await,
             // `COM_FIELD_LIST` (deprecated): only MariaDB answered it.
             Request::FieldList { .. } => Err(no_backend()),
         }

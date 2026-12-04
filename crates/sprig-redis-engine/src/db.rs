@@ -32,7 +32,7 @@ mod kv;
 mod script;
 mod search;
 
-pub use kv::{KvEntry, KvPre, check_key, fresh_version, store_error, version_of};
+pub use kv::{KeyRow, KvEntry, KvPre, check_key, fresh_version, store_error, version_of};
 pub use script::ScriptTxn;
 pub use search::{TextField, TextFilter, TextHost, TextKind, set_text_host};
 

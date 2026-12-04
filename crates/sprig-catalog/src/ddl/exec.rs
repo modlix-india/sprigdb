@@ -329,13 +329,19 @@ impl DdlExecutor for RoutedExecutor {
     }
 }
 
-/// Whether an executor error left the statement's outcome unknown.
+/// Whether an executor error left the statement's outcome unknown. A
+/// statement the storage engine can't run (39960) is refused before it
+/// changes anything: a known outcome, rolled back at once like a server's
+/// error (SE1480; it was left to the reconciler, logged as unknown).
 #[must_use]
 pub fn outcome_unknown(e: &SprigError) -> bool {
     !matches!(
         e.kind,
         ErrorKind::Backend { .. } | ErrorKind::Standard { .. }
-    ) && e.code() != Some(SprigCode::BackendUnavailable)
+    ) && !matches!(
+        e.code(),
+        Some(SprigCode::BackendUnavailable | SprigCode::NotOnEngine)
+    )
 }
 
 /// The SQL keyword of a kind in `SHOW CREATE` and `DROP`.
@@ -660,5 +666,31 @@ impl DdlExecutor for MariaExecutor {
             })
             .await?;
         Ok(n.unwrap_or(0) > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SE1480: the engine's refusal is a known outcome; a lost backend
+    /// isn't refused, and an internal error stays unknown.
+    #[test]
+    fn a_refusal_is_a_known_outcome() {
+        let refused = SprigError::new(SprigCode::NotOnEngine, "functional key parts");
+        assert!(!outcome_unknown(&refused));
+        assert!(!outcome_unknown(&SprigError::standard(
+            1072,
+            *b"42000",
+            "Key column 'x' doesn't exist in table"
+        )));
+        assert!(!outcome_unknown(&SprigError::new(
+            SprigCode::BackendUnavailable,
+            "down"
+        )));
+        assert!(outcome_unknown(&SprigError::new(
+            SprigCode::Internal,
+            "bug"
+        )));
     }
 }

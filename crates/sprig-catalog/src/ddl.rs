@@ -239,7 +239,7 @@ pub fn object_key(kind: ObjectKind, name: &str, lower_case_table_names: bool) ->
 pub const DTX_TABLE: &str = "__sprig_dtx";
 
 /// `CREATE TABLE IF NOT EXISTS` of [`DTX_TABLE`] in `schema`
-/// (`sprig_txn::decision::create_table_sql` is this).
+/// (the old 2PC crate's decision table was this one).
 #[must_use]
 pub fn dtx_table_sql(schema: &str) -> String {
     format!(

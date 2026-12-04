@@ -4,7 +4,6 @@
 //!
 //! Implemented, over the Admin API, never etcd:
 //! - `sprigctl dc register|list|show`;
-//! - `sprigctl cluster register|list|show|probe|drain`;
 //! - `sprigctl tenant create|list|show|delete`: `create <name> [--under <parent>] [--cluster <id>]`
 //!   bootstraps the tenant's catalog and returns once it is active;
 //!   `delete` removes a leaf tenant (it asks for the name unless `--yes`);
@@ -49,7 +48,6 @@ mod ca;
 mod catalog;
 mod check;
 mod client;
-mod cluster;
 mod export;
 mod gateway;
 mod graph;
@@ -59,7 +57,6 @@ mod node;
 mod unit;
 // Token issuers (external tokens).
 mod issuer;
-mod search;
 // Approvals and recommendations.
 mod logic;
 mod shard;
@@ -81,15 +78,13 @@ use std::process::ExitCode;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::Serialize;
 use sprig_controller::admin::types::{
-    ClusterView, CreateTenantRequest, CreateTenantResponse, GetDcResponse, ListClustersResponse,
-    ListDcsResponse, ListTenantsResponse, ProbeClusterRequest, ProbeClusterResponse,
-    RegisterClusterResponse, RegisterDcRequest, RegisterDcResponse, TenantView,
+    CreateTenantRequest, CreateTenantResponse, GetDcResponse, ListDcsResponse, ListTenantsResponse,
+    RegisterDcRequest, RegisterDcResponse, TenantView,
 };
 use sprig_controller::dc;
 use sprig_controller::users::{CreateUserRequest, CreateUserResponse};
 
 use crate::client::{AdminClient, CallError, DEFAULT_ENDPOINT};
-use crate::cluster::RegisterFlags;
 
 /// Command groups not available in this version, and their subcommands:
 /// hidden from help (writing guide, 5.10).
@@ -273,126 +268,6 @@ fn dc_group() -> Command {
         )
 }
 
-/// `sprigctl cluster`.
-#[allow(clippy::too_many_lines)] // one subcommand each
-fn cluster_group() -> Command {
-    let id = || {
-        Arg::new("id")
-            .required(true)
-            .help("Cluster id, such as mum1-c7")
-    };
-    Command::new("cluster")
-        .about("MariaDB clusters")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        .subcommand(
-            Command::new("register")
-                .about("Check an existing MariaDB cluster and register it with SprigDB")
-                .arg(Arg::new("name").help("A name unique in the DC"))
-                .arg(
-                    Arg::new("file")
-                        .short('f')
-                        .long("file")
-                        .help("A TOML file with dc, name, topology, endpoints or nodes, credentials_ref, capacity, declared"),
-                )
-                .arg(
-                    Arg::new("topology")
-                        .long("topology")
-                        .value_parser(["galera", "primary_replica", "replication", "single", "single_node", "external"])
-                        .help("The cluster's topology"),
-                )
-                .arg(
-                    Arg::new("node")
-                        .long("node")
-                        .action(ArgAction::Append)
-                        .help("A node as [id=]host:port; repeat for each, the writer first"),
-                )
-                .arg(
-                    Arg::new("credentials")
-                        .long("credentials")
-                        .help("Credentials reference with [sprig_ctl] and [sprig_repl] tables: file:<path> or env:<name>"),
-                )
-                .arg(Arg::new("ctl-secret").long("ctl-secret").help("sprig_ctl's credential reference"))
-                .arg(Arg::new("repl-secret").long("repl-secret").help("sprig_repl's credential reference"))
-                .arg(Arg::new("declare").long("declare").help("A TOML file of [declared] facts"))
-                .arg(
-                    Arg::new("memory-gb")
-                        .long("memory-gb")
-                        .value_parser(clap::value_parser!(u64))
-                        .help("Server memory, GB (recorded; not used yet)"),
-                )
-                .arg(
-                    Arg::new("storage-gb")
-                        .long("storage-gb")
-                        .value_parser(clap::value_parser!(u64))
-                        .help("Storage, GB (for placement)"),
-                ),
-        )
-        .subcommand(Command::new("list").about("List the DC's clusters"))
-        .subcommand(
-            Command::new("show")
-                .about("Show a cluster: nodes, health, capability profile, gaps")
-                .arg(id()),
-        )
-        .subcommand(
-            Command::new("probe")
-                .about("Probe a cluster now and publish what changed")
-                .arg(id())
-                .arg(
-                    Arg::new("full")
-                        .long("full")
-                        .action(ArgAction::SetTrue)
-                        .help("Also run the XA, feature and routine probes"),
-                ),
-        )
-        .subcommand(
-            Command::new("drain")
-                .about("Stop placing on a cluster and move its shards away")
-                .arg(id()),
-        )
-        .subcommand(
-            Command::new("retire")
-                .about("Retire a drained cluster's record; probes stop")
-                .arg(id()),
-        )
-        // A registration's node addresses change (a bundle moving
-        // from one VM to three) without an alias host.
-        .subcommand(
-            Command::new("set-nodes")
-                .about("Change a cluster's node addresses: nodes named get the new address, new ids are added")
-                .arg(id())
-                .arg(
-                    Arg::new("node")
-                        .long("node")
-                        .action(ArgAction::Append)
-                        .help("A node as [id=]host:port; repeat for each"),
-                )
-                .arg(
-                    Arg::new("remove")
-                        .long("remove")
-                        .action(ArgAction::Append)
-                        .help("A node id to remove; repeat for each"),
-                )
-                .arg(
-                    Arg::new("only")
-                        .long("only")
-                        .action(ArgAction::SetTrue)
-                        .help("The --node list is the whole set, in order (the writer first)"),
-                ),
-        )
-        .subcommand(
-            Command::new("extract-open")
-                .about("Print a sealed errant extract as JSON lines (needs the workers' key file)")
-                .arg(Arg::new("file").required(true).help("The .extract file"))
-                .arg(
-                    Arg::new("key-file")
-                        .long("key-file")
-                        .required(true)
-                        .help("The workers' [recovery] extract_key_file"),
-                ),
-        )
-}
-
 #[allow(clippy::too_many_lines)] // the whole command tree, one subcommand after another
 fn cli() -> Command {
     let mut cmd = Command::new("sprigctl")
@@ -467,7 +342,6 @@ fn cli() -> Command {
                 .help("Don't ask for confirmation"),
         )
         .subcommand(dc_group())
-        .subcommand(cluster_group())
         .subcommand(tenant_group())
         .subcommand(settings::group())
         .subcommand(recommendations::group())
@@ -486,7 +360,6 @@ fn cli() -> Command {
         .subcommand(ai::group())
         .subcommand(sink::group())
         .subcommand(graph::group())
-        .subcommand(search::group())
         .subcommand(operator::login_cmd())
         .subcommand(operator::logout_cmd())
         .subcommand(operator::whoami_cmd())
@@ -540,10 +413,9 @@ fn main() -> ExitCode {
     };
     let name = sub.subcommand_name().unwrap_or_default().to_owned();
     let implemented = match group {
-        "dc" | "cluster" | "settings" | "index" | "job" | "gateway" | "unit" | "node" | "check"
-        | "advisor" | "shard" | "space" | "sink" | "graph" | "search" | "recommendations"
-        | "inherit" | "login" | "logout" | "whoami" | "operator" | "token" | "ai" | "catalog"
-        | "ca" => true,
+        "dc" | "settings" | "index" | "job" | "gateway" | "unit" | "node" | "check" | "advisor"
+        | "shard" | "space" | "sink" | "graph" | "recommendations" | "inherit" | "login"
+        | "logout" | "whoami" | "operator" | "token" | "ai" | "catalog" | "ca" => true,
         "explain" => matches!(name.as_str(), "query" | "decision"),
         "tenant" => !TENANT_LATER.contains(&name.as_str()),
         "logic" => logic::implemented(&name),
@@ -622,9 +494,6 @@ fn main() -> ExitCode {
             "graph" => graph::run(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
-            "search" => search::run(&client, sub, output(&matches))
-                .await
-                .map(|()| ExitCode::SUCCESS),
             "ca" => ca::run(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
@@ -635,7 +504,7 @@ fn main() -> ExitCode {
                 .await
                 .map(|()| ExitCode::SUCCESS),
             "shard" => shard::run(&client, sub).await.map(|()| ExitCode::SUCCESS),
-            _ => run_cluster(&client, &matches, sub).await,
+            _ => Ok(ExitCode::FAILURE),
         }
     });
     match r {
@@ -796,34 +665,7 @@ async fn run_dc(c: &AdminClient, m: &ArgMatches, group: &ArgMatches) -> Result<E
     }
 }
 
-fn read(path: &str) -> Result<String, Failed> {
-    std::fs::read_to_string(path).map_err(|e| Failed(format!("{path}: {e}")))
-}
-
-fn register_flags(m: &ArgMatches, sub: &ArgMatches) -> Result<RegisterFlags, Failed> {
-    let s = |n: &str| sub.get_one::<String>(n).cloned();
-    Ok(RegisterFlags {
-        file: s("file").map(|p| read(&p)).transpose()?,
-        declare: s("declare").map(|p| read(&p)).transpose()?,
-        name: s("name"),
-        dc: m.get_one::<String>("dc").cloned(),
-        topology: s("topology"),
-        nodes: sub
-            .get_many::<String>("node")
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect(),
-        credentials: s("credentials"),
-        ctl_secret: s("ctl-secret"),
-        repl_secret: s("repl-secret"),
-        memory_gb: sub.get_one::<u64>("memory-gb").copied(),
-        storage_gb: sub.get_one::<u64>("storage-gb").copied(),
-        dry_run: m.get_flag("dry-run"),
-    })
-}
-
-/// Asks for the cluster id (or tenant name) unless `--yes`.
+/// Asks for the tenant name unless `--yes`.
 fn confirm(m: &ArgMatches, what: &str, id: &str) -> Result<(), Failed> {
     if m.get_flag("yes") {
         return Ok(());
@@ -844,148 +686,6 @@ fn confirm(m: &ArgMatches, what: &str, id: &str) -> Result<(), Failed> {
         Ok(())
     } else {
         Err(Failed("not confirmed".into()))
-    }
-}
-
-#[allow(clippy::too_many_lines)] // one arm per subcommand
-async fn run_cluster(
-    c: &AdminClient,
-    m: &ArgMatches,
-    group: &ArgMatches,
-) -> Result<ExitCode, Failed> {
-    let out = output(m);
-    let Some((cmd, sub)) = group.subcommand() else {
-        return Ok(ExitCode::FAILURE);
-    };
-    let id = || sub.get_one::<String>("id").cloned().unwrap_or_default();
-    match cmd {
-        "register" => {
-            let req = cluster::build(&register_flags(m, sub)?)?;
-            let dry = req.dry_run;
-            let r: RegisterClusterResponse = c.post("/admin/v1/clusters", &req).await?;
-            let passed = r.precheck.passed();
-            print(out, &r, |r| {
-                let mut s = render::precheck(&r.precheck);
-                if let Some(v) = &r.cluster {
-                    s.push_str(&render::cluster_show(v));
-                } else if dry {
-                    s.push_str("dry run: nothing registered\n");
-                }
-                s
-            });
-            Ok(if passed {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            })
-        }
-        "list" => {
-            let r: ListClustersResponse = c.get("/admin/v1/clusters").await?;
-            print(out, &r, |r| render::cluster_list(&r.clusters));
-            Ok(ExitCode::SUCCESS)
-        }
-        "show" => {
-            let r: ClusterView = c.get(&format!("/admin/v1/clusters/{}", id())).await?;
-            print(out, &r, render::cluster_show);
-            Ok(ExitCode::SUCCESS)
-        }
-        "probe" => {
-            let req = ProbeClusterRequest {
-                full: sub.get_flag("full"),
-            };
-            let r: ProbeClusterResponse = c
-                .post(&format!("/admin/v1/clusters/{}:probe", id()), &req)
-                .await?;
-            print(out, &r, render::probe);
-            Ok(ExitCode::SUCCESS)
-        }
-        "drain" => {
-            let id = id();
-            if m.get_flag("dry-run") {
-                println!("would drain {id}: no new placements; its shards move away");
-                return Ok(ExitCode::SUCCESS);
-            }
-            confirm(m, "drain", &id)?;
-            let r: ClusterView = c
-                .post(
-                    &format!("/admin/v1/clusters/{id}:drain"),
-                    &serde_json::json!({}),
-                )
-                .await?;
-            print(out, &r, render::cluster_show);
-            Ok(ExitCode::SUCCESS)
-        }
-        "extract-open" => {
-            let file = sub.get_one::<String>("file").cloned().unwrap_or_default();
-            let keys = sub
-                .get_one::<String>("key-file")
-                .cloned()
-                .unwrap_or_default();
-            let fail = |e: String| Failed(e);
-            let sealed = std::fs::read(&file).map_err(|e| fail(format!("{file}: {e}")))?;
-            let ring =
-                sprig_workload::keyring::MasterKeyring::from_file(std::path::Path::new(&keys))
-                    .map_err(|e| fail(e.to_string()))?;
-            let h = sprig_cluster::failover::extract::header_of(&sealed)
-                .map_err(|e| fail(e.to_string()))?;
-            let key = ring
-                .key_for(
-                    sprig_cluster::failover::extract::PURPOSE,
-                    sprig_common::ids::TenantId(h.tenant),
-                    h.key_version,
-                )
-                .ok_or_else(|| fail(format!("no key version {} in {keys}", h.key_version)))?;
-            let (_, plain) = sprig_cluster::failover::extract::open(key.bytes(), &sealed)
-                .map_err(|e| fail(e.to_string()))?;
-            print!("{}", String::from_utf8_lossy(&plain));
-            Ok(ExitCode::SUCCESS)
-        }
-        "retire" => {
-            let id = id();
-            if m.get_flag("dry-run") {
-                println!("would retire {id}: its record becomes retired and probes stop");
-                return Ok(ExitCode::SUCCESS);
-            }
-            confirm(m, "retire", &id)?;
-            let r: ClusterView = c
-                .post(
-                    &format!("/admin/v1/clusters/{id}:retire"),
-                    &serde_json::json!({}),
-                )
-                .await?;
-            print(out, &r, render::cluster_show);
-            Ok(ExitCode::SUCCESS)
-        }
-        "set-nodes" => {
-            let id = id();
-            let list = |k: &str| -> Vec<String> {
-                sub.get_many::<String>(k)
-                    .map(|v| v.cloned().collect())
-                    .unwrap_or_default()
-            };
-            let current: ClusterView = c.get(&format!("/admin/v1/clusters/{id}")).await?;
-            let nodes = cluster::set_nodes(
-                &current.record.nodes,
-                &list("node"),
-                &list("remove"),
-                sub.get_flag("only"),
-            )?;
-            if m.get_flag("dry-run") {
-                for n in &nodes {
-                    println!("would set {}: {} = {}", id, n.node, n.addr);
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            let r: ClusterView = c
-                .post(
-                    &format!("/admin/v1/clusters/{id}:setNodes"),
-                    &serde_json::json!({ "nodes": nodes }),
-                )
-                .await?;
-            print(out, &r, render::cluster_show);
-            Ok(ExitCode::SUCCESS)
-        }
-        _ => Ok(ExitCode::FAILURE),
     }
 }
 

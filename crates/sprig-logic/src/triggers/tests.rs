@@ -435,6 +435,13 @@ fn check_failures_become_39863() {
         "Check constraint 'sprig_lc7_v2' is violated.",
     );
     assert_eq!(map_check_error(e).message, "discount above 20%");
+    // The engine's own answer for a validation's CHECK form.
+    let e = SprigError::standard(
+        4025,
+        *b"23000",
+        "CONSTRAINT `sprig_lc7_v2` failed for `shop`.`orders`",
+    );
+    assert_eq!(map_check_error(e).message, "discount above 20%");
     let other = map_check_error(SprigError::backend(
         4025,
         *b"23000",

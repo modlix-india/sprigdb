@@ -646,16 +646,10 @@ where
     ) -> Self {
         let registry = live.registry();
         // auth.authorizer only names an engine every live gateway knows.
-        // txn.commit_resolve_timeout_ms stays below
-        // txn.resolver_min_age_seconds.
         let guard: Arc<dyn sprig_settings::ValueGuard> = Arc::new(sprig_settings::AllGuards(vec![
             Arc::new(sprig_auth::authz::engine_guard::EngineGuard::new(
                 Arc::clone(&live.stores().global),
                 Arc::clone(&live.stores().dc),
-            )),
-            Arc::new(sprig_txn::settings::ResolveWindowGuard::new(
-                live.clone(),
-                live.stores().dc_id().clone(),
             )),
             // listener.tenant_sni_suffixes is a list of DNS suffixes.
             Arc::new(sprig_auth::sni::SniSuffixGuard),

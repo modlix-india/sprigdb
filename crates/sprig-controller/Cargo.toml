@@ -53,7 +53,6 @@ sprig-sinks = { path = "../sprig-sinks" }
 sprig-meta.workspace = true
 # The tenant map a move starts from.
 sprig-shard.workspace = true
-sprig-provision.workspace = true
 # Residency policies, shared with gateways and workers.
 sprig-residency.workspace = true
 sprig-settings.workspace = true
@@ -63,8 +62,6 @@ sprig-proto-mysql.workspace = true
 sprig-sql.workspace = true
 # The workload tables: bootstrap migrates them; the rollup loop.
 sprig-workload.workspace = true
-# The in-doubt transaction resolver loop (txn_resolver).
-sprig-txn.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

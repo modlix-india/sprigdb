@@ -500,3 +500,39 @@ fn pipes_as_concat_in_a_definition_is_concat() {
         "{s}"
     );
 }
+
+/// SE1481: on 3306 a BLOB or TEXT column takes a constant in parentheses
+/// (an expression default, as Django writes it) but not a bare one, and
+/// `ALTER ... SET DEFAULT` gives it none; 3307 keeps the constant.
+#[test]
+fn a_lob_takes_a_parenthesised_default_on_mysql() {
+    let my = Ctx {
+        mysql: true,
+        db_cs: ("utf8mb4".into(), "utf8mb4_0900_ai_ci".into()),
+    };
+    let sql = "CREATE TABLE b1 (id int primary key, b longblob DEFAULT ('x'), t text DEFAULT (''), \
+               i int DEFAULT (5))";
+    let Ok(Created::Def(d)) = create(sql, &my) else {
+        panic!("refused on 3306");
+    };
+    let s = render(&d);
+    assert!(s.contains("`b` longblob DEFAULT ('x')"), "{s}");
+    assert!(s.contains("`t` text DEFAULT ('')"), "{s}");
+    assert!(s.contains("`i` int(11) DEFAULT 5"), "{s}");
+    let e = alter(&d, "alter table b1 alter column b set default ('y')", &my).unwrap_err();
+    assert_eq!(e.protocol().mysql_errno, 1101, "{}", e.message);
+    assert!(alter(&d, "alter table b1 alter column b set default null", &my).is_ok());
+    let Err(e) = create(
+        "CREATE TABLE b2 (id int primary key, b blob DEFAULT 'x')",
+        &my,
+    ) else {
+        panic!("a bare constant default on a BLOB was taken on 3306");
+    };
+    assert_eq!(e.protocol().mysql_errno, 1101, "{}", e.message);
+    // 3307: the constant, as MariaDB prints it.
+    assert!(
+        shown(sql).contains("`b` longblob DEFAULT 'x'"),
+        "{}",
+        shown(sql)
+    );
+}
