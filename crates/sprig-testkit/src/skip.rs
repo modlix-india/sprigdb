@@ -18,7 +18,6 @@
 //! | [`MARIADB_REPLICATION`] | primary, then replicas | `mysql://…@127.0.0.1:13311,mysql://…@127.0.0.1:13312` |
 //! | [`MARIADB_GALERA`] | the Galera nodes | `mysql://…@127.0.0.1:13321,…` |
 //! | [`DOCKER`] | `1` when tests may run `docker compose` | `1` |
-//! | [`ENV_FILE`] | a TOML [`Env`](crate::Env) file | `deploy/compose/env.3dc.toml` |
 //! | [`TOXIPROXY`] | toxiproxy's API (profile `faults`) | `http://127.0.0.1:18474` |
 //! | [`TOXIPROXY_UPSTREAM`] | the single node as toxiproxy reaches it | `single:3306` (default) |
 //! | [`FAULTD`] | the faultd container (profile `faults`) | `sprigdb-dev-faultd-1` |
@@ -41,8 +40,6 @@ pub const MARIADB_REPLICATION: &str = "SPRIG_TEST_MARIADB_REPLICATION";
 pub const MARIADB_GALERA: &str = "SPRIG_TEST_MARIADB_GALERA";
 /// Set to `1` to allow tests that drive `docker compose` themselves.
 pub const DOCKER: &str = "SPRIG_TEST_DOCKER";
-/// Path of a TOML file describing the whole environment ([`crate::Env::load`]).
-pub const ENV_FILE: &str = "SPRIG_TEST_ENV_FILE";
 /// toxiproxy's API URL.
 pub const TOXIPROXY: &str = "SPRIG_TEST_TOXIPROXY";
 /// The single MariaDB node's address as toxiproxy sees it, inside its

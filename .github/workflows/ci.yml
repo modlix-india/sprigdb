@@ -252,13 +252,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate every profile and the three-DC layout
+      - name: Validate the testkit's profiles
         working-directory: deploy/compose
         run: |
-          for p in single replication galera all faults elle connectors; do
+          for p in faults elle; do
             docker compose --profile "$p" config --quiet
           done
-          ./3dc.sh config --quiet
 
   telemetry:
     name: S0 alert rules and dashboards

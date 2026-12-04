@@ -3,11 +3,11 @@
 //! gRPC) and 8443 (TLS: REST, gRPC with ALPN h2).
 //!
 //! Needs a gateway with HTTP listeners and a tenant whose user can log in
-//! with a password, such as deploy/compose/m07/stack.sh's:
+//! with a password, such as the engine stack's (`tools/live/run.sh gateway`
+//! runs it with HTTPS on gateway 1):
 //!
 //! ```sh
-//! deploy/compose/m07/stack.sh up
-//! export SPRIG_TEST_M7_GATEWAY=127.0.0.1:19306,127.0.0.1:19080,127.0.0.1:19443
+//! export SPRIG_TEST_M7_GATEWAY=<mysql>,<http>,<https>   # host:port each
 //! cargo test -p sprig-gateway --test http_live -- --nocapture --test-threads 1
 //! ```
 //!

@@ -1158,7 +1158,8 @@ fn keep_awake<'a>(
 /// election timeout (a long turn, a CPU-starved host) does not campaign
 /// when it resumes. The frames that waited meanwhile (its leader's
 /// heartbeats) are stepped first; it counts at most half an election
-/// timeout of the wait after them. Before, it counted up to twice the
+/// timeout of the wait, and none of it once its leader's heartbeat was
+/// among them (SE1580). Before, it counted up to twice the
 /// election timeout at once, campaigned right after hearing from its
 /// leader, and its group lost its leader on that replica (its reads
 /// failed, as the AI session's loaded VM showed).
@@ -2041,4 +2042,140 @@ fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
     c.put(4, 2, 2);
     assert_eq!(c.get(4, 2), Some(2));
     c.converged(4);
+}
+
+/// A transport that keeps the frames it is given, for tests that drive a
+/// node's turns by hand.
+#[derive(Default)]
+struct Capture(std::sync::Mutex<Vec<(NodeId, Vec<u8>)>>);
+
+impl Transport for Capture {
+    fn send(&self, to: NodeId, frame: Vec<u8>) {
+        lock(&self.0).push((to, frame));
+    }
+}
+
+impl Capture {
+    /// The acknowledgements of the frames sent to `to` since the last call.
+    fn acks_to(&self, to: NodeId) -> Vec<u64> {
+        std::mem::take(&mut *lock(&self.0))
+            .into_iter()
+            .filter(|(t, _)| *t == to)
+            .filter_map(|(_, b)| Frame::decode(&b))
+            .flat_map(|f| f.acks)
+            .collect()
+    }
+}
+
+/// Node 3, not running: a follower of `groups` (voters 1, 2, 3) whose
+/// turns the test runs itself, with the ticks it chooses.
+fn hand_driven_follower(groups: &[GroupId]) -> (Node, Arc<Capture>, tokio::runtime::Runtime) {
+    let cap = Arc::new(Capture::default());
+    let n = Node::open(NodeOptions {
+        id: 3,
+        config: fast(),
+        store: MemLogStore::new() as Arc<dyn LogStore>,
+        transport: Arc::clone(&cap) as Arc<dyn Transport>,
+        clock: Arc::new(SystemClock),
+        machines: Arc::new(KvMachine::factory()),
+        observer: None,
+        seed: 3,
+    })
+    .expect("open");
+    for g in groups {
+        n.create_group(*g, &[1, 2, 3]).expect("create");
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    rt.block_on(n.turn(Instant::now(), 0, false)).expect("turn");
+    (n, cap, rt)
+}
+
+/// Frame `seq` from node 1 (leader of the term after the first) to node 3: a heartbeat for
+/// each of `groups`.
+fn heartbeats(seq: u64, groups: &[GroupId]) -> Vec<u8> {
+    Frame {
+        from: 1,
+        to: 3,
+        seq,
+        items: groups
+            .iter()
+            .map(|g| {
+                Item::Raft(
+                    *g,
+                    0,
+                    raft_msg(MessageType::MsgHeartbeat, 1, 3, INIT_TERM + 1),
+                )
+            })
+            .collect(),
+        ..Frame::default()
+    }
+    .encode()
+}
+
+/// SE1580 (sim seed `raft_gates` 8,450,005,919): a follower whose driver was
+/// held up steps the frames that waited first, then counts the turn's
+/// ticks. Those ticks passed before it heard from its leader, so none of
+/// them count once a frame restarted its election timer. Before, a
+/// follower held up 3 ticks by a slow disk heard its leader's heartbeat,
+/// acknowledged it (the leader's lease started at that heartbeat's send)
+/// and counted the 3 ticks at once: it campaigned 7 ticks later and won
+/// while the old leader's lease still held for 113 ms, and the old leader
+/// answered a read without a write the new one had committed.
+#[test]
+fn a_held_up_follower_counts_none_of_the_wait_after_hearing_from_its_leader() {
+    let (n, _cap, rt) = hand_driven_follower(&[1]);
+    let timer = |n: &Node| {
+        let c = n.cell(1).expect("group");
+        let g = lock(&c.g);
+        (
+            g.raw.raft.leader_id,
+            g.raw.raft.term,
+            g.raw.raft.election_elapsed,
+        )
+    };
+    n.deliver(heartbeats(1, &[1]));
+    // Held up 3 ticks: the heartbeat that waited is stepped, then the ticks.
+    rt.block_on(n.turn(Instant::now(), 3, false)).expect("turn");
+    assert_eq!(
+        timer(&n),
+        (1, INIT_TERM + 1, 0),
+        "the wait counted after the heartbeat"
+    );
+    // Ticks after it count as before.
+    rt.block_on(n.turn(Instant::now(), 2, false)).expect("turn");
+    assert_eq!(timer(&n), (1, INIT_TERM + 1, 2));
+    // A turn with ticks and no frame for the group counts them all.
+    n.deliver(heartbeats(2, &[]));
+    rt.block_on(n.turn(Instant::now(), 3, false)).expect("turn");
+    assert_eq!(timer(&n), (1, INIT_TERM + 1, 5));
+}
+
+/// SE1581: a frame is acknowledged only when this replica stepped every
+/// leader message it carried. A message dropped (here: its group restores
+/// a snapshot) restarted no election timer, so the leader must not start a
+/// lease at that frame's send time from this replica's support.
+#[test]
+fn a_frame_with_a_leader_message_not_stepped_is_not_acknowledged() {
+    let (n, cap, rt) = hand_driven_follower(&[1, 2]);
+    n.deliver(heartbeats(1, &[1, 2]));
+    rt.block_on(n.turn(Instant::now(), 0, true)).expect("turn");
+    assert_eq!(cap.acks_to(1), vec![1], "stepped frames are acknowledged");
+    // Group 1 restores a snapshot: its heartbeat is dropped; group 2's
+    // response goes out, without the frame's acknowledgement.
+    lock(&n.cell(1).expect("group").g).restoring = Some((7, 7));
+    n.deliver(heartbeats(2, &[1, 2]));
+    rt.block_on(n.turn(Instant::now(), 0, true)).expect("turn");
+    let acks = cap.acks_to(1);
+    assert!(
+        !acks.contains(&2),
+        "a frame with a dropped heartbeat acknowledged: {acks:?}"
+    );
+    // Restored: acknowledged again.
+    lock(&n.cell(1).expect("group").g).restoring = None;
+    n.deliver(heartbeats(3, &[1, 2]));
+    rt.block_on(n.turn(Instant::now(), 0, true)).expect("turn");
+    assert_eq!(cap.acks_to(1), vec![3]);
 }

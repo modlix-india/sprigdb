@@ -50,7 +50,7 @@ A failing `peer` check doesn't change `/readyz` itself: the status stays 200 and
 `/metrics` exposes every metric SprigDB records, about 430 in 50 groups, all prefixed `sprig_`. [Metrics](../reference/metrics.md) lists each one with its type, labels and the component that records it.
 
 - Counters end in `_total`. Durations are in seconds.
-- The latency metrics that service-level objectives read are Prometheus histograms with buckets at 0.5, 1, 2, 5, 10, 25, 50, 100, 250 and 500 ms and 1, 2.5, 5, 10 and 30 s: `sprig_gateway_query_duration_seconds`, `sprig_gateway_overhead_seconds`, `sprig_gateway_admission_wait_seconds` and `sprig_backend_pool_wait_seconds`. Every other duration is a summary.
+- The latency metrics that service-level objectives read are Prometheus histograms with buckets at 0.5, 1, 2, 5, 10, 25, 50, 100, 250 and 500 ms and 1, 2.5, 5, 10 and 30 s: `sprig_gateway_query_duration_seconds`, `sprig_gateway_overhead_seconds` and `sprig_gateway_admission_wait_seconds`. Every other duration is a summary.
 - Labels carry ids and kinds, never SQL text or values.
 
 ### Statements and their result
@@ -80,9 +80,6 @@ To keep the number of series bounded, a tenant gets its own `tenant` label value
 | Connections | `sprig_gateway_connections` (`listener`, `state`) | Approaching `gateway.max_connections` |
 | Storage-engine nodes | `sprig_node_state`, `sprig_node_units`, `sprig_node_leaders`, `sprig_node_units_leaderless`, `sprig_node_units_under_replicated`, `sprig_node_replication_lag_entries`, `sprig_node_clock_offset_seconds` | Units with no leader or short of copies, a growing replication gap, a clock far from the others |
 | Leadership and copies | `sprig_node_sessions_moved_total`, `sprig_node_leader_transfers_total`, `sprig_node_rereplications_total`, `sprig_unit_follower_reads_total` | Sessions moved by leader changes, copies replaced after a dead node, reads served on copies |
-| Backend pools (MariaDB layout) | `sprig_backend_pool_connections`, `sprig_backend_pool_wait_seconds`, `sprig_backend_failures_total` | Pools exhausted, rising failures by `kind` |
-| Replication (MariaDB layout) | `sprig_backend_replica_lag_seconds`, `sprig_backend_node_up`, `sprig_backend_writer_changes_total` | Lag above 30 s, nodes down, unexpected writer changes |
-| Clusters (MariaDB layout) | `sprig_cluster_probe_failures_total` | Failing probes |
 | Fencing | `sprig_gateway_fenced`, `sprig_gateway_fenced_writes_total`, `sprig_gateway_permit_remaining_seconds` | A gateway fenced outside a failover |
 | Control plane | `sprig_controller_leader_changes_total`, `sprig_controller_loop_blocked`, `sprig_controller_jobs`, `sprig_meta_cache_staleness_seconds` | Leader churn, blocked loops, stuck jobs, metadata caches more than 2 s stale |
 | Certificates | `sprig_gateway_cert_expiry_seconds` (`bundle`) | Under 14 days |
@@ -139,10 +136,6 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 
 | Alert | Severity | Fires when |
 |---|---|---|
-| `SprigReplicaLagHigh` | ticket | (MariaDB layout) A replica is more than 30 s behind for 5 minutes; reads stop going to it |
-| `SprigReplicaLagCritical` | page | (MariaDB layout) A replica is more than 5 minutes behind for 5 minutes |
-| `SprigClusterNoWriter` | page | (MariaDB layout) A cluster has had no writer for 1 minute |
-| `SprigMoverStuck` | page | (MariaDB layout) A move, split, merge, rekey or tenant migration has catch-up lag over 10 minutes, or copied and applied no rows for an hour, for 15 minutes |
 | `SprigMetaPropagationSlow` | ticket | Metadata caches are more than 2 s stale for 5 minutes |
 | `SprigSinkPaused` | ticket | A worker has had a paused sink for 5 minutes. The `reason` label is `failures` (39222: the destination kept failing) or `owner_privilege` (39229: the sink's owner lost `SELECT` on its source, or `SPRIG_FAN_IN` for a fan-in sink, or was locked or dropped). `SHOW SINKS` shows which sink and why; see [Sinks](../data-models/sinks.md#retries-dead-letters-and-pausing) |
 | `AuditSpoolFilling` | ticket | An audit spool is over half full for 10 minutes |
@@ -159,7 +152,6 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | `BackupArchiveStalled` | ticket | A node's backup archive hasn't been able to upload for 15 minutes. The units it leads keep their Raft log until the upload succeeds, for up to 1 GiB or one hour. `sprigctl unit list` shows `backup (archive stalled N s)` under HELD BY |
 | `BackupArchiveGap` | page | A stalled archive passed that limit and skipped part of a unit's log: moments in the gap can't be restored. A new backup is taken as soon as the backup location answers |
 | `SprigTracesDropped` | ticket | More than 1,000 spans dropped in 15 minutes |
-| `SprigThrashing` | ticket | The balancer reverted one of its own moves in the last 6 hours |
 | `SprigUnitUnderReplicated` | page | Units have run short of copies for 15 minutes |
 | `SprigUnitLeaderless` | page | A node holds units with no known leader for 2 minutes |
 | `SprigClockOffsetHigh` | ticket | A node's clock is more than half the allowed offset from the others' for 2 minutes |
@@ -181,15 +173,13 @@ See [Approvals](../concepts/approvals.md).
 
 ## Dashboards
 
-`deploy/dashboards/` has six Grafana dashboards. Import the JSON files (Dashboards, then Import, or file provisioning) and choose your Prometheus data source in the `datasource` variable. The SLO panels use the recording rules, so load `sprig-slo.rules.yaml` first.
+`deploy/dashboards/` has four Grafana dashboards. Import the JSON files (Dashboards, then Import, or file provisioning) and choose your Prometheus data source in the `datasource` variable. The SLO panels use the recording rules, so load `sprig-slo.rules.yaml` first.
 
 | Dashboard | File | Variables | Shows |
 |---|---|---|---|
 | SprigDB fleet | `fleet.json` | `dc` | SLOs and burn rates, traffic by result and protocol, latency and overhead, the busiest tenants, gateway connections, refusals, admission waits, draining gateways, certificate expiry, metadata staleness, audit and traces |
 | SprigDB data center | `dc.json` | `dc` | Traffic, error ratio, p99 by protocol, requests by API, leader changes, reconcile time, blocked loops, jobs, catalog cache, etcd health, size and fsync |
-| SprigDB cluster | `cluster.json` | `cluster` | Health state, nodes up, semi-sync, replica lag, writer changes, GTID waits, backend pools, failures, probes, shard schemas |
 | SprigDB tenant | `tenant.json` | `tenant` | One tenant's statements, errors and latency (for tenants above the series threshold), automatic indexes, jobs per hour |
-| SprigDB data movement | `data-movement.json` | `dc` | Movement jobs, balancer moves, rows copied and applied, catch-up lag, cutover pauses, verify mismatches, DC migrations |
 | SprigDB approvals | `approvals.json` | `dc` | Waiting recommendations, decisions, time to decision, notifications, applied changes |
 
 The files are generated by `deploy/dashboards/gen.py`; `gen.py --check` fails if a file is stale or names a metric no component records.

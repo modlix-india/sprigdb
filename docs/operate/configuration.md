@@ -240,8 +240,7 @@ The repository ships working examples:
 | File | What it shows |
 |---|---|
 | `deploy/packaging/sprigdb.example.toml` | The smallest production-shaped file, installed by the packages. |
-| `deploy/compose/sprigdb.dev.toml` | A development controller in single-etcd mode, with `bootstrap = true`. Development only. |
-| `deploy/compose/sprigdb.gateway.dev.toml` | A development gateway next to it, in `catalog` login mode. Development only. |
+| `target/live-stack/controller.toml`, `gw<n>.toml` | What `tools/live/stack.sh up` writes: a development controller in single-etcd mode, with `bootstrap = true`, and gateways in `catalog` login mode. Development only. |
 
 ## Related
 

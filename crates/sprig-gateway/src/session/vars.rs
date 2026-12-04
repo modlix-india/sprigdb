@@ -336,11 +336,6 @@ pub struct SessionVars {
     /// A literal `SET sql_mode` on its way: its view and backend value,
     /// recorded when the backend reports the same value.
     pub pending_sql_mode: Option<(String, String)>,
-    /// Row-level security's policy views: the protected tables this
-    /// session's policies bind, whose views its statements read instead.
-    /// Not a variable: MariaDB's statements read through it (the MariaDB
-    /// row-level security views go in slice 11).
-    pub rls_views: Option<std::sync::Arc<sprig_sql::rls::views::ViewSwap>>,
 }
 
 /// The persona baselines.

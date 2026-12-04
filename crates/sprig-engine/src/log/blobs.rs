@@ -11,9 +11,34 @@
 //!
 //! ```text
 //! <dir>/<id, 16 hex digits>.blob   records, back to back
-//! record := "SPNB" | crc32 u32 | len u32 | 0 u32 | unit u64 | index u64 | note
+//! record := "SPNB" | crc32 u32 | len u32 | tag u32 | unit u64 | index u64 | note
 //! <dir>/<id>.sum                    a rolled file's units, each with its highest index
+//! <dir>/<id>.pool                   a file kept to be written again (its blocks are on disk)
+//! <dir>/<id>.pool.tmp               a pool file being written ahead (removed at open)
 //! ```
+//!
+//! **Files written in place** (SE1450). A sync of a file that grows waits
+//! for a file system journal commit (ext4: new blocks, a new size), which
+//! made the blob sync the slow half of a stream append (SE1240). So a file
+//! nothing needs any more is not deleted: it goes to a pool (up to
+//! [`PoolConfig::max_files`]), and the next file to write is taken from the
+//! pool, renamed to its new id and written from the start over the blocks
+//! it already has. A node also writes pool files of zeros ahead while its
+//! blob files are idle ([`PoolConfig::ahead_files`], at most
+//! [`PoolConfig::mb_per_sec`]), so a fresh node gains too.
+//!
+//! **The file tag.** A file written again still holds its earlier life's
+//! records past the new ones. Each record's head carries its file's tag
+//! (the low 32 bits of the file's id, never 0): the scan at open stops at
+//! the first record whose tag isn't the file's, so a record of an earlier
+//! life never reads as new. Ids only grow (a pool file's name keeps its
+//! last id, and the next id is past every name), so an earlier life's tag
+//! is never the new one's. Files written before tags (tag 0 in every
+//! record) are still read: a file whose first record has tag 0 is read as
+//! one, and such a file is deleted when it is freed, never pooled, so a
+//! tag 0 never meets an earlier life. A file still being read when it is
+//! freed (a fetch holding it) waits outside the pool until the reader lets
+//! go: it is rewritten only once nothing holds it open.
 //!
 //! **Durability.** The log store writes a batch's blobs before the batch,
 //! and when the batch is synced, syncs them alongside (both syncs done
@@ -40,7 +65,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -58,6 +83,12 @@ const HEAD: usize = 32;
 const REF_LEN: usize = 24;
 /// A blob file rolls past this many bytes.
 const FILE_BYTES: u64 = 64 << 20;
+/// A pool file of zeros is written this much at a time.
+const FILL_CHUNK: usize = 1 << 20;
+/// How often the pool writer looks for work.
+const FILL_TICK: Duration = Duration::from_millis(250);
+/// The blob files count as idle this long after the last note taken out.
+const IDLE_AFTER: Duration = Duration::from_secs(2);
 /// Notes shorter than this stay in the log (a reference costs 24 bytes).
 pub const MIN_NOTE: usize = 256;
 /// Locations kept for the apply step at most (the oldest go first).
@@ -82,6 +113,34 @@ pub struct BlobLoc {
     pub at: u64,
     /// Its length.
     pub len: u32,
+}
+
+/// How many files the pool keeps and writes ahead (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolConfig {
+    /// Pool files written ahead (zeros) while the blob files are idle, so
+    /// a fresh node writes in place too. 0: none written ahead.
+    pub ahead_files: usize,
+    /// Pool files kept at most, freed and written ahead together; a freed
+    /// file past it is deleted. 0: no pool (every freed file is deleted).
+    pub max_files: usize,
+    /// The pace of the writing ahead, MiB per second (0 counts as 1).
+    pub mb_per_sec: u64,
+}
+
+impl PoolConfig {
+    /// The defaults: 32 files (2 GiB) written ahead and kept at most, at
+    /// 32 MiB/s (SE1451).
+    pub const DEFAULT: PoolConfig = PoolConfig {
+        ahead_files: 32,
+        max_files: 32,
+        mb_per_sec: 32,
+    };
+}
+
+/// The tag in the head of a record of file `id` (module docs).
+fn tag_of(id: u64) -> u32 {
+    u32::try_from(id & u64::from(u32::MAX)).unwrap_or(1).max(1)
 }
 
 /// One blob file, open for reading.
@@ -133,6 +192,21 @@ struct Summary {
     this_run: bool,
     /// When this process finished writing it.
     sealed: Option<Instant>,
+    /// Its records carry tags, so it may go to the pool when freed (a
+    /// file written before tags is deleted instead).
+    tagged: bool,
+}
+
+/// The pool (module docs).
+#[derive(Debug, Default)]
+struct Pool {
+    /// The pool files' ids (their names), with their sizes.
+    files: Vec<(u64, u64)>,
+    /// Freed files a reader still holds: pooled (or deleted) once it lets
+    /// go.
+    draining: Vec<Arc<BlobFile>>,
+    /// A pool file is being written ahead.
+    filling: bool,
 }
 
 /// Locations of notes taken out or put back, by (unit, index): the entry's
@@ -155,6 +229,22 @@ pub struct NoteBlobs {
     /// The newest file found at open and where its whole, checked records
     /// end: past that, a crash cut its unsynced tail.
     tail: Option<(u64, u64)>,
+    /// The next file's id: past every blob and pool file's name.
+    next_id: Mutex<u64>,
+    pool: Mutex<Pool>,
+    pool_cfg: Mutex<PoolConfig>,
+    /// The pool writer runs.
+    filler: AtomicBool,
+    /// Files taken from the pool (figures, tests).
+    reused: AtomicU64,
+    /// When a note was last taken out, in ms from `epoch`.
+    last_take: AtomicU64,
+    epoch: Instant,
+    /// A file rolls past this many bytes, and pool files are written this
+    /// long ([`FILE_BYTES`]; tests shrink it).
+    roll_bytes: u64,
+    /// The pool writer waits this long after the last note ([`IDLE_AFTER`]).
+    idle_after: Duration,
     /// Tests: called at the start of every sync of a blob file.
     #[cfg(test)]
     sync_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -186,6 +276,14 @@ fn sum_name(id: u64) -> String {
     format!("{id:016x}.sum")
 }
 
+fn pool_name(id: u64) -> String {
+    format!("{id:016x}.pool")
+}
+
+fn pool_tmp_name(id: u64) -> String {
+    format!("{id:016x}.pool.tmp")
+}
+
 fn parse_id(name: &str, ext: &str) -> Option<u64> {
     name.strip_suffix(ext)
         .filter(|n| n.len() == 16)
@@ -208,19 +306,63 @@ fn corrupt(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// The units and highest indexes of a file's records, read from their
-/// heads (up to the first malformed or incomplete one), and where its whole
-/// records end; with `check`, a record must also match its checksum.
-fn scan(f: &File, check: bool) -> io::Result<(BTreeMap<u64, u64>, u64)> {
+/// The page size the writes below keep to.
+const PAGE: u64 = 4096;
+
+/// Writes `buf` at `at` one page (or the part of one) at a time.
+///
+/// On Linux with large folios (ext4 since 6.x; the build and OCI VMs run
+/// 7.0), the page cache keeps a range written by one large write as one
+/// large folio, and a later small write into it dirties the whole folio:
+/// its sync writes all of it again. A pool file written in 1 MiB pieces
+/// made every 16 KiB write and sync of the file's next life write 1 MiB
+/// (SE1452). Written a page at a time, a blob file's cached pages stay
+/// single pages, in this life and the next.
+fn write_paged(f: &File, buf: &[u8], at: u64) -> io::Result<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let pos = at + done as u64;
+        let room = usize::try_from(PAGE - pos % PAGE).unwrap_or(1);
+        let n = room.min(buf.len() - done);
+        f.write_all_at(&buf[done..done + n], pos)?;
+        done += n;
+    }
+    Ok(())
+}
+
+/// What [`scan`] found in a file.
+struct Scanned {
+    /// Per unit, the highest entry index.
+    units: BTreeMap<u64, u64>,
+    /// Where its whole records end.
+    end: u64,
+    /// Its records carry tags (not a file written before tags).
+    tagged: bool,
+}
+
+/// The units and highest indexes of the records of file `id`, read from
+/// their heads up to the first malformed or incomplete one or the first of
+/// an earlier life (another tag, module docs), and where they end; with
+/// `check`, a record must also match its checksum.
+fn scan(f: &File, id: u64, check: bool) -> io::Result<Scanned> {
     let size = f.metadata()?.len();
     let mut units = BTreeMap::new();
     let mut pos = 0u64;
     let mut h = [0u8; HEAD];
     let mut body = Vec::new();
+    // The first record says whether the file has tags: 0 (written before
+    // tags) or the file's own; any other is an earlier life's.
+    let mut want = None;
     while pos + HEAD as u64 <= size {
         f.read_exact_at(&mut h, pos)?;
         if &h[..4] != MAGIC {
             break;
+        }
+        let tag = u32_at(&h, 12);
+        match want {
+            None if tag == 0 || tag == tag_of(id) => want = Some(tag),
+            Some(w) if w == tag => {}
+            _ => break,
         }
         let len = u64::from(u32_at(&h, 8));
         if pos + HEAD as u64 + len > size {
@@ -237,7 +379,21 @@ fn scan(f: &File, check: bool) -> io::Result<(BTreeMap<u64, u64>, u64)> {
         *e = (*e).max(u64_at(&h, 24));
         pos += HEAD as u64 + len;
     }
-    Ok((units, pos))
+    Ok(Scanned {
+        units,
+        end: pos,
+        tagged: want != Some(0),
+    })
+}
+
+/// Whether a file's first record carries tags (a file without records
+/// counts as tagged: it holds nothing of its own to misread).
+fn first_tagged(f: &File) -> bool {
+    let mut h = [0u8; HEAD];
+    if f.read_exact_at(&mut h, 0).is_err() || &h[..4] != MAGIC {
+        return true;
+    }
+    u32_at(&h, 12) != 0
 }
 
 fn read_sum(path: &Path) -> Option<BTreeMap<u64, u64>> {
@@ -252,14 +408,22 @@ fn read_sum(path: &Path) -> Option<BTreeMap<u64, u64>> {
     )
 }
 
-fn write_sum(path: &Path, units: &BTreeMap<u64, u64>) -> io::Result<()> {
+fn write_sum(path: &Path, units: &BTreeMap<u64, u64>, sync: bool) -> io::Result<()> {
     let mut b = Vec::with_capacity(units.len() * 16);
     for (u, i) in units {
         b.extend_from_slice(&u.to_le_bytes());
         b.extend_from_slice(&i.to_le_bytes());
     }
     let tmp = path.with_extension("sum.tmp");
-    fs::write(&tmp, &b)?;
+    {
+        let mut f = File::create(&tmp)?;
+        io::Write::write_all(&mut f, &b)?;
+        if sync {
+            // A summary that lost its bytes in a power cut would read as a
+            // file holding no unit's entries (SE1450).
+            f.sync_data()?;
+        }
+    }
     fs::rename(&tmp, path)
 }
 
@@ -282,32 +446,41 @@ impl NoteBlobs {
         let mut files = BTreeMap::new();
         let mut sums = BTreeMap::new();
         let mut sum_files = BTreeSet::new();
+        let mut pool = Pool::default();
+        let mut last_id = 0u64;
         for e in fs::read_dir(&dir)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some(id) = parse_id(&name, ".blob") {
                 let f = File::open(e.path())?;
                 files.insert(id, Arc::new(BlobFile { id, file: f }));
+                last_id = last_id.max(id);
             } else if let Some(id) = parse_id(&name, ".sum") {
                 sum_files.insert(id);
+            } else if let Some(id) = parse_id(&name, ".pool") {
+                pool.files.push((id, e.metadata().map_or(0, |m| m.len())));
+                last_id = last_id.max(id);
+            } else if parse_id(&name, ".pool.tmp").is_some() {
+                // Written ahead when the node stopped: started again.
+                let _ = fs::remove_file(e.path());
             }
         }
         let newest = files.keys().next_back().copied();
         let mut tail = None;
         for (id, f) in &files {
-            let units = if Some(*id) == newest {
+            let (units, tagged) = if Some(*id) == newest {
                 // The file being written at a crash: every record checked.
-                let (u, end) = scan(&f.file, true)?;
-                tail = Some((*id, end));
-                u
+                let s = scan(&f.file, *id, true)?;
+                tail = Some((*id, s.end));
+                (s.units, s.tagged)
+            } else if let Some(u) = sum_files
+                .contains(id)
+                .then(|| read_sum(&dir.join(sum_name(*id))))
+                .flatten()
+            {
+                (u, first_tagged(&f.file))
             } else {
-                match sum_files
-                    .contains(id)
-                    .then(|| read_sum(&dir.join(sum_name(*id))))
-                    .flatten()
-                {
-                    Some(u) => u,
-                    None => scan(&f.file, false)?.0,
-                }
+                let s = scan(&f.file, *id, false)?;
+                (s.units, s.tagged)
             };
             sums.insert(
                 *id,
@@ -315,12 +488,14 @@ impl NoteBlobs {
                     units,
                     this_run: false,
                     sealed: None,
+                    tagged,
                 },
             );
         }
         for id in sum_files.difference(&files.keys().copied().collect()) {
             let _ = fs::remove_file(dir.join(sum_name(*id)));
         }
+        let epoch = Instant::now();
         Ok(Arc::new(NoteBlobs {
             dir,
             sync,
@@ -334,9 +509,55 @@ impl NoteBlobs {
             next_collect: Mutex::new(None),
             grace: Mutex::new(SEALED_GRACE),
             tail,
+            next_id: Mutex::new(last_id + 1),
+            pool: Mutex::new(pool),
+            pool_cfg: Mutex::new(PoolConfig {
+                ahead_files: 0,
+                ..PoolConfig::DEFAULT
+            }),
+            filler: AtomicBool::new(false),
+            reused: AtomicU64::new(0),
+            last_take: AtomicU64::new(0),
+            epoch,
+            roll_bytes: FILE_BYTES,
+            idle_after: IDLE_AFTER,
             #[cfg(test)]
             sync_hook: Mutex::new(None),
         }))
+    }
+
+    /// Sets how many files the pool keeps and writes ahead (module docs);
+    /// with files to write ahead, starts the pool writer, a thread that
+    /// writes them while no note has been taken out for a while. Until
+    /// called: freed files are kept up to the default ceiling, none is
+    /// written ahead.
+    pub fn set_pool(self: &Arc<Self>, cfg: PoolConfig) {
+        *lock(&self.pool_cfg) = cfg;
+        if cfg.ahead_files > 0 && !self.filler.swap(true, Ordering::AcqRel) {
+            let w = Arc::downgrade(self);
+            let dir = self.dir.clone();
+            let spawned = std::thread::Builder::new()
+                .name("sprig-blob-pool".into())
+                .spawn(move || fill_pool(&w, &dir));
+            if let Err(e) = spawned {
+                self.filler.store(false, Ordering::Release);
+                tracing::warn!(error = %e, "note blobs: the pool writer didn't start");
+            }
+        }
+    }
+
+    /// The pool's files (tests, figures): how many, and their bytes.
+    #[must_use]
+    pub fn pool_files(&self) -> (usize, u64) {
+        let p = lock(&self.pool);
+        (p.files.len(), p.files.iter().map(|(_, n)| n).sum())
+    }
+
+    /// Files taken from the pool to be written again since open (figures,
+    /// tests).
+    #[must_use]
+    pub fn reused_files(&self) -> u64 {
+        self.reused.load(Ordering::Relaxed)
     }
 
     /// Whether new notes are taken out.
@@ -368,24 +589,39 @@ impl NoteBlobs {
             .is_some_and(|w| w.strong_count() > 0)
     }
 
-    /// A new file to write, after the highest id there is.
+    /// A new id, past every file's.
+    fn take_id(&self) -> u64 {
+        let mut n = lock(&self.next_id);
+        let id = *n;
+        *n += 1;
+        id
+    }
+
+    /// A new file to write, after the highest id there is: a pool file
+    /// renamed to it when there is one (written in place), else a new one.
     fn new_active(&self) -> io::Result<Active> {
-        let id = self
-            .files
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .next_back()
-            .map_or(1, |i| i + 1);
+        let id = self.take_id();
         let path = self.dir.join(blob_name(id));
         let mut o = OpenOptions::new();
-        o.read(true).write(true).create(true).truncate(true);
+        o.read(true).write(true).create(true);
         #[cfg(target_os = "macos")]
         if self.sync == SyncMode::Full && !super::syncs_simulated() {
             use std::os::unix::fs::OpenOptionsExt;
             o.custom_flags(O_DSYNC);
         }
-        let w = o.open(&path)?;
+        let pooled = lock(&self.pool).files.pop();
+        let w = match pooled {
+            // Its earlier life's records stay past the new ones; their
+            // tags end the scan at open (module docs).
+            Some((p, _)) if fs::rename(self.dir.join(pool_name(p)), &path).is_ok() => {
+                self.reused.fetch_add(1, Ordering::Relaxed);
+                match o.open(&path) {
+                    Ok(f) => f,
+                    Err(_) => o.truncate(true).open(&path)?,
+                }
+            }
+            _ => o.truncate(true).open(&path)?,
+        };
         if self.sync == SyncMode::Full
             && let Ok(d) = File::open(&self.dir)
         {
@@ -402,6 +638,7 @@ impl NoteBlobs {
                 units: BTreeMap::new(),
                 this_run: true,
                 sealed: None,
+                tagged: true,
             },
         );
         Ok(Active {
@@ -432,7 +669,7 @@ impl NoteBlobs {
     /// Writes `a`'s pending records, synced when asked.
     fn write_pending(&self, a: &mut Active, sync: bool) -> io::Result<()> {
         if !a.pending.is_empty() {
-            a.file.file.write_all_at(&a.pending, a.len)?;
+            write_paged(&a.file.file, &a.pending, a.len)?;
             super::fs::note_write();
             a.len += a.pending.len() as u64;
             a.pending.clear();
@@ -450,7 +687,11 @@ impl NoteBlobs {
         self.write_pending(a, true)?;
         if let Some(s) = lock(&self.sums).get_mut(&a.file.id) {
             s.sealed = Some(Instant::now());
-            let _ = write_sum(&self.dir.join(sum_name(a.file.id)), &s.units);
+            let _ = write_sum(
+                &self.dir.join(sum_name(a.file.id)),
+                &s.units,
+                self.sync == SyncMode::Full && !super::syncs_simulated(),
+            );
         }
         *a = self.new_active()?;
         Ok(())
@@ -481,6 +722,7 @@ impl NoteBlobs {
         if !ops.iter().any(|(c, _, b)| pick(*c, b)) {
             return Ok(None);
         }
+        self.last_take.store(self.since_epoch(), Ordering::Relaxed);
         let mut guard = lock(&self.active);
         if guard.is_none() {
             *guard = Some(self.new_active()?);
@@ -500,7 +742,7 @@ impl NoteBlobs {
             if pick(code, body) {
                 let need = (HEAD + body.len()) as u64;
                 if a.len + a.pending.len() as u64 > 0
-                    && a.len + a.pending.len() as u64 + need > FILE_BYTES
+                    && a.len + a.pending.len() as u64 + need > self.roll_bytes
                 {
                     self.roll(a)?;
                 }
@@ -511,7 +753,8 @@ impl NoteBlobs {
                 a.pending.extend_from_slice(MAGIC);
                 a.pending.extend_from_slice(&crc.to_le_bytes());
                 a.pending.extend_from_slice(&len.to_le_bytes());
-                a.pending.extend_from_slice(&0u32.to_le_bytes());
+                a.pending
+                    .extend_from_slice(&tag_of(a.file.id).to_le_bytes());
                 a.pending.extend_from_slice(&unit.to_le_bytes());
                 a.pending.extend_from_slice(&index.to_le_bytes());
                 a.pending.extend_from_slice(body);
@@ -709,9 +952,10 @@ impl NoteBlobs {
         got
     }
 
-    /// Removes the blob files nothing needs any more (see the module docs).
-    /// `held(unit)` is the first index the log still holds of `unit`.
-    /// Runs at most every ten seconds; returns the files removed.
+    /// Removes the blob files nothing needs any more (see the module docs):
+    /// to the pool, or deleted. `held(unit)` is the first index the log
+    /// still holds of `unit`. Runs at most every ten seconds; returns the
+    /// files removed.
     pub fn collect(&self, held: &dyn Fn(u64) -> Option<u64>) -> usize {
         {
             let mut next = lock(&self.next_collect);
@@ -720,6 +964,18 @@ impl NoteBlobs {
                 return 0;
             }
             *next = Some(now + COLLECT_EVERY);
+        }
+        // Files freed earlier whose last reader has let go.
+        let ready: Vec<Arc<BlobFile>> = {
+            let mut p = lock(&self.pool);
+            let (ready, held) = std::mem::take(&mut p.draining)
+                .into_iter()
+                .partition(|f| Arc::strong_count(f) == 1);
+            p.draining = held;
+            ready
+        };
+        for f in ready {
+            self.to_pool(f);
         }
         let active = lock(&self.active).as_ref().map(|a| a.file.id);
         let grace = *lock(&self.grace);
@@ -751,24 +1007,134 @@ impl NoteBlobs {
             if keep {
                 continue;
             }
-            lock(&self.sums).remove(&id);
-            self.files
+            let tagged = lock(&self.sums).remove(&id).is_some_and(|s| s.tagged);
+            let file = self
+                .files
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&id);
-            let _ = fs::remove_file(self.dir.join(blob_name(id)));
             let _ = fs::remove_file(self.dir.join(sum_name(id)));
+            match file {
+                // A reader (a fetch) still holds it: rewriting it now would
+                // change the bytes under the reader. Pooled once it lets go.
+                Some(f) if tagged && Arc::strong_count(&f) > 1 => lock(&self.pool).draining.push(f),
+                Some(f) if tagged => self.to_pool(f),
+                _ => {
+                    let _ = fs::remove_file(self.dir.join(blob_name(id)));
+                }
+            }
             gone += 1;
         }
         gone
     }
 
-    /// Bytes in blob files (tests, figures).
+    /// Puts a freed file nothing holds open any more in the pool, or
+    /// deletes it when the pool is full or the file too small to be worth
+    /// writing again.
+    fn to_pool(&self, file: Arc<BlobFile>) {
+        let id = file.id;
+        let size = file.file.metadata().map_or(0, |m| m.len());
+        drop(file);
+        let max = lock(&self.pool_cfg).max_files;
+        let path = self.dir.join(blob_name(id));
+        let mut p = lock(&self.pool);
+        if p.files.len() < max
+            && size >= self.roll_bytes / 2
+            && fs::rename(&path, self.dir.join(pool_name(id))).is_ok()
+        {
+            p.files.push((id, size));
+        } else {
+            drop(p);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    /// Milliseconds since `epoch`.
+    fn since_epoch(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// No note has been taken out for a while (the pool writer's turn).
+    fn idle(&self) -> bool {
+        let last = self.last_take.load(Ordering::Relaxed);
+        let idle_ms = u64::try_from(self.idle_after.as_millis()).unwrap_or(u64::MAX);
+        last == 0 || self.since_epoch().saturating_sub(last) >= idle_ms
+    }
+
+    /// The pool file to write ahead next, if the pool wants one: its id,
+    /// reserved, and the file opened.
+    fn start_fill(&self) -> Option<(u64, File)> {
+        let cfg = *lock(&self.pool_cfg);
+        {
+            let mut p = lock(&self.pool);
+            if p.filling || p.files.len() >= cfg.ahead_files.min(cfg.max_files) {
+                return None;
+            }
+            p.filling = true;
+        }
+        let id = self.take_id();
+        match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(self.dir.join(pool_tmp_name(id)))
+        {
+            Ok(f) => Some((id, f)),
+            Err(e) => {
+                lock(&self.pool).filling = false;
+                tracing::warn!(error = %e, "note blobs: a pool file couldn't be created");
+                None
+            }
+        }
+    }
+
+    /// Finishes pool file `id`, written ahead to `len` bytes: synced, then
+    /// named a pool file.
+    fn end_fill(&self, id: u64, f: &File, len: u64) -> io::Result<()> {
+        let r = (|| {
+            if self.sync == SyncMode::Full && !super::syncs_simulated() {
+                f.sync_data()?;
+            }
+            fs::rename(
+                self.dir.join(pool_tmp_name(id)),
+                self.dir.join(pool_name(id)),
+            )
+        })();
+        let mut p = lock(&self.pool);
+        p.filling = false;
+        match r {
+            Ok(()) => {
+                p.files.push((id, len));
+                Ok(())
+            }
+            Err(e) => {
+                drop(p);
+                let _ = fs::remove_file(self.dir.join(pool_tmp_name(id)));
+                Err(e)
+            }
+        }
+    }
+
+    /// Drops pool file `id`, part written (the blobs went away, or a write
+    /// failed).
+    fn abandon_fill(&self, id: u64) {
+        let _ = fs::remove_file(self.dir.join(pool_tmp_name(id)));
+        lock(&self.pool).filling = false;
+    }
+
+    /// Bytes in blob files and their summaries (tests, figures); not the
+    /// pool's ([`NoteBlobs::pool_files`]). A file written again counts
+    /// whole, earlier life included.
     #[must_use]
     pub fn disk_bytes(&self) -> u64 {
         fs::read_dir(&self.dir)
             .map(|rd| {
                 rd.flatten()
+                    .filter(|e| {
+                        let n = e.file_name();
+                        let n = n.to_string_lossy();
+                        n.ends_with(".blob") || n.ends_with(".sum")
+                    })
                     .filter_map(|e| e.metadata().ok())
                     .map(|m| m.len())
                     .sum()
@@ -787,6 +1153,72 @@ impl NoteBlobs {
             .collect()
     }
 }
+
+/// The pool writer (a thread of its own, [`NoteBlobs::set_pool`]): while
+/// no note has been taken out for a while, writes pool files of zeros, a
+/// piece at a time at the configured pace, until the pool holds its
+/// files to write ahead. Pauses (keeping the part written) while notes are
+/// taken out; ends when the blobs go away.
+fn fill_pool(w: &Weak<NoteBlobs>, dir: &Path) {
+    let zeros = vec![0u8; FILL_CHUNK];
+    let mut cur: Option<(u64, File, u64)> = None;
+    let mut paced = Instant::now();
+    loop {
+        let Some(b) = w.upgrade() else {
+            if let Some((id, ..)) = cur {
+                let _ = fs::remove_file(dir.join(pool_tmp_name(id)));
+            }
+            return;
+        };
+        let cfg = *lock(&b.pool_cfg);
+        let can = cfg.ahead_files > 0 && b.takes() && b.idle();
+        if !can {
+            drop(b);
+            std::thread::sleep(FILL_TICK);
+            continue;
+        }
+        if cur.is_none() {
+            cur = b.start_fill().map(|(id, f)| (id, f, 0));
+            paced = Instant::now();
+            if cur.is_none() {
+                drop(b);
+                std::thread::sleep(FILL_TICK);
+                continue;
+            }
+        }
+        let Some((id, f, len)) = cur.as_mut() else {
+            continue;
+        };
+        let n = usize::try_from(b.roll_bytes - *len).map_or(FILL_CHUNK, |l| l.min(FILL_CHUNK));
+        if let Err(e) = write_paged(f, &zeros[..n], *len) {
+            tracing::warn!(error = %e, "note blobs: writing a pool file ahead failed");
+            b.abandon_fill(*id);
+            cur = None;
+            drop(b);
+            std::thread::sleep(FILL_TICK * 20);
+            continue;
+        }
+        *len += n as u64;
+        if *len >= b.roll_bytes {
+            let (id, f, len) = (*id, &*f, *len);
+            if let Err(e) = b.end_fill(id, f, len) {
+                tracing::warn!(error = %e, "note blobs: a pool file written ahead couldn't be kept");
+            }
+            cur = None;
+        }
+        drop(b);
+        // The pace: the next piece no sooner than the bytes so far allow.
+        let per_sec = cfg.mb_per_sec.max(1) << 20;
+        let due = Duration::from_micros(n as u64 * 1_000_000 / per_sec);
+        std::thread::sleep(due.saturating_sub(paced.elapsed()));
+        paced = Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+mod reuse_tests;
 
 #[cfg(test)]
 mod tests {

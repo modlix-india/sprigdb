@@ -95,7 +95,7 @@ use sprig_meta::Tier;
 pub use clock::SimClock;
 pub use faults::{Clocks, FaultKind, FaultPlan, PlannedFault, SimFaults};
 pub use meta::SimEtcd;
-pub use net::{Endpoint, NetError, NodeState, SimNet};
+pub use net::{Changes, Endpoint, NetError, NodeState, SimNet};
 pub use rng::SimRng;
 pub use trace::Trace;
 
@@ -331,9 +331,7 @@ impl World {
             let mut changes = net.changes();
             loop {
                 while net.state(&node) == NodeState::Crashed {
-                    if changes.changed().await.is_err() {
-                        return;
-                    }
+                    changes.changed().await;
                 }
                 let incarnation = net.incarnation(&node);
                 world.record(format!("node {node} start #{incarnation}"));
@@ -348,9 +346,7 @@ impl World {
                     async move {
                         let mut ch = net.changes();
                         while net.state(&node) != NodeState::Crashed {
-                            if ch.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
+                            ch.changed().await;
                         }
                     }
                 };

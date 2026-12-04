@@ -29,7 +29,7 @@
 //! ```
 //!
 //! Tenants `acme` and `globex`, each with `app` (password `sprig-dev-app`)
-//! holding everything in its tenant (gateway-dev.sh). Skipped without
+//! holding everything in its tenant (`tools/live/stack.sh tenant`). Skipped without
 //! `AF2_MYSQL`.
 
 #![allow(

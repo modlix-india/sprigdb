@@ -12,17 +12,10 @@ publish.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 mysql_async.workspace = true
-sprig-binlog.workspace = true
-sprig-catalog.workspace = true
 sprig-common.workspace = true
 sprig-meta.workspace = true
-# The feed handoff in the mover's simulation.
-sprig-feed.workspace = true
-# The after-commit trigger runner under the mover simulation.
-sprig-logic = { path = "../sprig-logic" }
-# The stream sequencer under the mover simulation.
+# The replicated stream segments (tests/repl_streams.rs).
 sprig-streams = { path = "../sprig-streams" }
-sprig-shard.workspace = true
 # The many-node Raft simulator runs the real driver (and its toy state
 # machine) over simulated disks, clocks and networks.
 sprig-raft.workspace = true

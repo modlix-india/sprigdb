@@ -197,8 +197,8 @@ impl MetaStore for SimMeta {
                 tokio::select! {
                     biased;
                     () = tx.closed() => return,
-                    r = changes.changed() => {
-                        if r.is_err() || !net.reachable(&me, &etcd) {
+                    () = changes.changed() => {
+                        if !net.reachable(&me, &etcd) {
                             net.trace().record(format!("etcd watch of {me} broken"));
                             let _ = tx.send(Err(unavailable("watch", &me, "stream broken"))).await;
                             return;

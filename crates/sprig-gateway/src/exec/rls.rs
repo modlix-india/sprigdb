@@ -41,14 +41,13 @@ use bytes::Bytes;
 use sprig_auth::authz::rls::{RlsState, RlsStore};
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::{ChangeOpts, VersionKind};
-use sprig_common::ids::{ClusterId, ObjectId};
+use sprig_common::ids::ObjectId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_logic::deploy::ShardSessions;
 use sprig_proto_mysql::StatusFlags;
 use sprig_proto_mysql::packets::OkPacket;
 use sprig_sql::lex::{self, LexOptions, TokenKind, ident_value};
 use sprig_sql::rls::stmt::PolicyStmt;
-use sprig_sql::rls::triggers::{CONTEXT_VAR, TriggerPolicy, TriggerSpec, drops};
+use sprig_sql::rls::triggers::CONTEXT_VAR;
 use sprig_sql::rls::{inject, unsupported};
 
 use super::PassSession;
@@ -92,8 +91,8 @@ fn words(text: &[u8], lex_opts: &LexOptions) -> Vec<(TokenKind, String)> {
 }
 
 /// What [`PassSession::rls_refused_names`] finds: the names a statement may
-/// not name, the tainted views and code among them, and the code pointed at
-/// the policy views.
+/// not name, the tainted views and code among them, and the code
+/// `rls.backend_enforcement = views` covers.
 type RefusedNames = (
     Vec<String>,
     std::collections::HashSet<String>,
@@ -289,16 +288,6 @@ fn class(w: &[(TokenKind, String)]) -> Class {
     }
 }
 
-/// Write checks seen on every shard: (tenant, object, catalog version,
-/// policy version). A regroup, split or move that lost a table's triggers
-/// comes with a new catalog version, so the next write looks again.
-type Verified = std::sync::Mutex<std::collections::HashSet<(u64, u64, u64, u64)>>;
-
-fn verified() -> &'static Verified {
-    static V: std::sync::OnceLock<Verified> = std::sync::OnceLock::new();
-    V.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
 fn reserved_var() -> SprigError {
     SprigError::new(
         SprigCode::ReservedName,
@@ -375,11 +364,6 @@ impl PassSession {
                 // Change sinks over the table aren't paused when its
                 // policies come to bind their owners: their workers filter each batch for the owner.
                 let deployed = Box::pin(self.deploy_checks(object)).await;
-                if deployed.is_ok() {
-                    // Stored code over the table reads its policy view
-                    // from now on, whoever calls it.
-                    Box::pin(self.rls_wire_code()).await;
-                }
                 if let Err(e) = deployed {
                     tracing::warn!(error = %e, "row-level security write checks not deployed");
                     if let Some(ts) = self.tenant.as_deref_mut() {
@@ -404,13 +388,11 @@ impl PassSession {
         }))
     }
 
-    /// Deploys `object`'s write checks on every shard of its table (or
-    /// drops them when security is off) and records the version.
-    #[allow(clippy::too_many_lines)] // one step per check, in order
+    /// Records that `object`'s write checks are current: an engine table,
+    /// a MongoDB collection and a key-value namespace check their policies
+    /// themselves (only the table's invisible columns are noted). Any other
+    /// table would be MariaDB's (none since SE445): 39960.
     pub(super) async fn deploy_checks(&mut self, object: ObjectId) -> Result<()> {
-        let persona = self.persona;
-        let own_cluster = crate::tenant::locator::engine_only_cluster();
-        let (lex_opts, _) = self.lex_opts();
         let Some(ts) = self.tenant.as_deref_mut() else {
             return Err(SprigError::internal("no tenant"));
         };
@@ -426,15 +408,6 @@ impl PassSession {
             .get(object)
             .cloned()
             .ok_or_else(|| SprigError::internal("the policy's table is gone"))?;
-        let db = cat
-            .databases
-            .get(obj.db_id)
-            .cloned()
-            .ok_or_else(|| SprigError::internal("the policy's database is gone"))?;
-        let user = ts
-            .principal
-            .user_id
-            .ok_or_else(|| SprigError::internal("no user"))?;
         let tenant = ts.tenant;
         let svc = Arc::clone(ts.services());
         // A table of the storage engine has no MariaDB table to put views
@@ -491,265 +464,32 @@ impl PassSession {
                 }
             };
         }
-        // An inheritable table's rows are layer rows: overrides and hide
-        // markers are checked as updates and deletes.
-        let layered = cat
-            .ext
-            .get::<sprig_inherit::InheritState>(sprig_inherit::MODULE)
-            .is_some_and(|st| st.object(object).is_some());
-        let template = ts.schema_of(Some(&db.name));
-        let list: Vec<(String, ClusterId)> = template
-            .clone()
-            .map(|t| vec![(t, own_cluster.clone())])
-            .ok_or_else(|| SprigError::internal("the table has no shard this gateway can find"))?;
-        // Where a policy subquery's table lives: its database's schema.
-        let table_schema = |d: &str, t: &str, here: &str| -> Option<String> {
-            // The subtree view is the cluster's own.
-            if d.eq_ignore_ascii_case(sprig_sql::rls::subtree::SYS_SCHEMA) {
-                return Some(sprig_sql::rls::subtree::SYS_SCHEMA.to_owned());
-            }
-            let _ = (t, here);
-            ts.schema_of(Some(d))
-        };
-        // Triggers and the policy view run as a user who reads and writes
-        // the table itself: the changing user when it can.
-        let definer_user = crate::tenant::rls::view_definer(&cat, object, user);
-        let definer_account = sprig_auth::authz::backend::account(tenant, definer_user);
-        let definer = format!("`{}`@`%`", definer_account.replace('`', "``"));
-        let enforcement = crate::tenant::rls::enforcement(&svc, &cat, obj.db_id);
-        let views = enforcement == "views";
-        let policies: Vec<_> = state.policies_of(object).cloned().collect();
-        let tp: Vec<TriggerPolicy<'_>> = policies
-            .iter()
-            .map(|p| TriggerPolicy {
-                id: p.policy_id,
-                restrictive: p.restrictive,
-                commands: p.commands,
-                using: p.using_expr.as_deref(),
-                check: p.check_expr.as_deref(),
-            })
-            .collect();
-        // The table's columns on each shard, invisible ones marked: the
-        // views name them.
-        let mut probe = super::logic_bound::CtlShards { list: list.clone() };
-        let mut columns: HashMap<String, Vec<(String, bool)>> = HashMap::new();
-        let mut hidden: Vec<String> = Vec::new();
-        // A key-value namespace's element tables next to it, each
-        // with its columns, per shard.
-        let mut element_cols: HashMap<String, Vec<(String, Vec<(String, bool)>)>> = HashMap::new();
-        let mut element_hidden: Vec<(String, Vec<String>)> = Vec::new();
-        for (schema, _) in &list {
-            let s = probe.session(schema).await?;
-            let cols = table_columns(s, schema, &obj.name).await?;
-            for (c, inv) in &cols {
-                let l = c.to_lowercase();
-                if *inv && !hidden.contains(&l) {
-                    hidden.push(l);
-                }
-            }
-            columns.insert(schema.clone(), cols);
-            for e in sprig_sql::rls::triggers::kv_element_tables(&obj.name) {
-                let ec = table_columns(s, schema, &e).await?;
-                if ec.is_empty() {
-                    continue;
-                }
-                let inv: Vec<String> = ec
-                    .iter()
-                    .filter(|(_, i)| *i)
-                    .map(|(c, _)| c.to_lowercase())
-                    .collect();
-                match element_hidden.iter_mut().find(|(n, _)| *n == e) {
-                    Some((_, h)) => {
-                        for c in inv {
-                            if !h.contains(&c) {
-                                h.push(c);
-                            }
-                        }
-                    }
-                    None => element_hidden.push((e.clone(), inv)),
-                }
-                element_cols
-                    .entry(schema.clone())
-                    .or_default()
-                    .push((e, ec));
-            }
-        }
-        drop(probe);
-        crate::tenant::rls::hidden_set(tenant.0, object.0, hidden);
-        // Per shard: the views and the context function, then (after the
-        // change topic's view) the triggers, whose label marks the
-        // deployment's format: written last, a labelled trigger means
-        // every other part was written before it.
-        let mut plan: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
-        for (schema, _) in &list {
-            // `off`: the gateway's rewrite alone, nothing in MariaDB.
-            if !sec.enabled || enforcement == "off" {
-                let mut d = drops(schema, object.0);
-                d.push(sprig_sql::rls::views::view_drop(
-                    schema, &obj.name, object.0,
-                ));
-                d.push(sprig_sql::rls::views::hidden_view_drop(
-                    schema, &obj.name, object.0,
-                ));
-                d.extend(element_view_drops(schema, &obj.name, object.0));
-                plan.push((schema.clone(), d, Vec::new()));
-                continue;
-            }
-            let here = schema.clone();
-            let db_name = db.name.clone();
-            let physical = |e: &str| -> Result<String> {
-                sprig_sql::rls::expr::map_table_schemas(e, &lex_opts, &|d, t| {
-                    table_schema(d.unwrap_or(&db_name), t, &here)
-                })
-            };
-            let spec = TriggerSpec {
-                schema,
-                table: &obj.name,
-                object: object.0,
-                tenant: tenant.0,
-                definer: &definer,
-                policies: &tp,
-                lex: lex_opts,
-                physical: &physical,
-            };
-            let triggers = spec.statements_for(layered)?;
-            let mut stmts = Vec::new();
-            if views {
-                // The context function, its caller's right to run it, then
-                // the views.
-                let v = spec.view_statements(
-                    &definer,
-                    columns.get(schema).map(Vec::as_slice).unwrap_or_default(),
-                )?;
-                stmts.push(v.function);
-                stmts.push(format!(
-                    "GRANT EXECUTE ON FUNCTION {}.{} TO '{}'@'%'",
-                    sprig_sql::rls::quote(schema),
-                    sprig_sql::rls::quote(sprig_sql::rls::views::CTX_FUNCTION),
-                    definer_account
-                ));
-                stmts.extend(v.views);
-                // The element tables' views, after the context
-                // function.
-                for (e, ec) in element_cols
-                    .get(schema)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                {
-                    stmts.extend(spec.element_view_statements(&definer, e, ec)?);
-                }
-            } else {
-                stmts.push(sprig_sql::rls::views::view_drop(
-                    schema, &obj.name, object.0,
-                ));
-                stmts.push(sprig_sql::rls::views::hidden_view_drop(
-                    schema, &obj.name, object.0,
-                ));
-                stmts.extend(element_view_drops(schema, &obj.name, object.0));
-            }
-            plan.push((schema.clone(), stmts, triggers));
-        }
-        let _ = persona;
-        let mut shards = super::logic_bound::CtlShards { list };
-        // Policies with subtree functions read
-        // `__sprig_sys.__sprig_subtree_v` in MariaDB; a view naming it can't
-        // be created before it exists.
-        let subtree = tp.iter().any(|p| {
-            [p.using, p.check]
-                .into_iter()
-                .flatten()
-                .any(|e| e.to_ascii_uppercase().contains("SPRIG_TENANT_"))
-        });
-        for (schema, stmts, _) in &plan {
-            let s = shards.session(schema).await?;
-            if subtree {
-                for q in sprig_sql::rls::subtree::setup_sql() {
-                    s.exec(&q).await?;
-                }
-            }
-            // The trigger texts are unqualified (see `TriggerSpec`).
-            s.exec(&format!("USE {}", sprig_sql::rls::quote(schema)))
-                .await?;
-            for q in stmts {
-                s.exec(q).await?;
-            }
-        }
-        // Back before the catalog change below (catalog before
-        // `sprig_ctl`, never the other way round).
-        let list = std::mem::take(&mut shards.list);
-        drop(shards);
-        let mut shards = super::logic_bound::CtlShards { list };
-        for (schema, _, triggers) in &plan {
-            if triggers.is_empty() {
-                continue;
-            }
-            let s = shards.session(schema).await?;
-            s.exec(&format!("USE {}", sprig_sql::rls::quote(schema)))
-                .await?;
-            for q in triggers {
-                s.exec(q).await?;
-            }
-        }
-        drop(shards);
-        verified()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        crate::tenant::rls::elements_set(
-            tenant.0,
-            object.0,
-            if views && sec.enabled {
-                element_hidden
-            } else {
-                Vec::new()
-            },
-        );
-        // Record the deployed version (another auth change).
-        let mut change = svc
-            .auth
-            .change_with(tenant, VersionKind::Auth, ChangeOpts::default())
-            .await?;
-        let r = {
-            let q = change.tx().records();
-            RlsStore::new()
-                .checks_deployed(q, object, sec.changed_version)
-                .await
-        };
-        match r {
-            Ok(()) => {
-                let v = change.commit().await?;
-                if let Some(ts) = self.tenant.as_deref_mut() {
-                    crate::tenant::rls::await_auth(ts, v).await;
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let _ = change.rollback().await;
-                let _ = svc.auth.settle(tenant, VersionKind::Auth).await;
-                Err(e)
-            }
-        }
+        // Any other table would be MariaDB's: there are none since every
+        // database is the engine's (SE445), and its views and triggers went
+        // with the MariaDB backend.
+        Err(super::no_backend())
     }
 
-    /// Whether `object`'s triggers are on every shard of its table now
-    /// (cached per catalog and policy version); redeploys them if not.
+    /// Whether `object`'s write checks are in place: an engine table, a
+    /// MongoDB collection and a key-value namespace check their policies
+    /// themselves, so there is nothing to verify. Any other table would be
+    /// MariaDB's (none since SE445): 39960.
     ///
     /// # Errors
-    /// The deployment's.
-    #[allow(clippy::too_many_lines)] // one step per check, in order
-    pub(super) async fn ensure_checks(&mut self, object: ObjectId) -> Result<()> {
-        let own_cluster = crate::tenant::locator::engine_only_cluster();
+    /// 39960 for a table that isn't the engine's.
+    pub(super) fn ensure_checks(&self, object: ObjectId) -> Result<()> {
         let Some(ts) = self.tenant.as_deref() else {
             return Ok(());
         };
         let Some(cat) = ts.catalog().cloned() else {
             return Ok(());
         };
-        let Some(sec) = RlsState::of(&cat).and_then(|s| s.security(object).copied()) else {
+        if RlsState::of(&cat)
+            .and_then(|s| s.security(object))
+            .is_none()
+        {
             return Ok(());
-        };
-        // An engine table, a MongoDB collection or a key-value namespace:
-        // nothing in MariaDB to verify (see `deploy_checks`).
+        }
         if crate::engine::catalog::of(&cat).is_some_and(|e| e.tables.contains_key(&object))
             || cat.objects.get(object).is_some_and(|o| {
                 matches!(
@@ -761,294 +501,7 @@ impl PassSession {
         {
             return Ok(());
         }
-        let (Some(obj), Some(db)) = (
-            cat.objects.get(object).cloned(),
-            cat.objects
-                .get(object)
-                .and_then(|o| cat.databases.get(o.db_id))
-                .cloned(),
-        ) else {
-            return Ok(());
-        };
-        let template = ts.schema_of(Some(&db.name));
-        let list: Vec<(String, ClusterId)> = template
-            .clone()
-            .map(|t| vec![(t, own_cluster.clone())])
-            .unwrap_or_default();
-        // The shard list is in the key: a split or move needn't change the
-        // catalog version, and the mover copies triggers but not views.
-        // So is `rls.backend_enforcement`: a global value changes
-        // without a catalog version, and every change applies at once.
-        let enforcement = crate::tenant::rls::enforcement(ts.services(), &cat, obj.db_id);
-        let shards_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            list.iter()
-                .map(|(s, c)| (s, c.to_string()))
-                .collect::<Vec<_>>()
-                .hash(&mut h);
-            enforcement.hash(&mut h);
-            h.finish()
-        };
-        let key = (
-            ts.tenant.0,
-            object.0,
-            cat.version ^ shards_hash,
-            sec.changed_version,
-        );
-        if verified()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key)
-        {
-            return Ok(());
-        }
-        let names = sprig_sql::rls::triggers::names(object.0);
-        let views = enforcement == "views" && sec.enabled;
-        let triggers = enforcement != "off" && sec.enabled;
-        let view = sprig_sql::rls::views::view_name(&obj.name, object.0);
-        let hview = sprig_sql::rls::views::hidden_view_name(&obj.name, object.0);
-        // A key-value namespace's element tables and their views.
-        let element_tables = sprig_sql::rls::triggers::kv_element_tables(&obj.name);
-        let element_views: Vec<(String, String)> = element_tables
-            .iter()
-            .map(|e| {
-                (
-                    sprig_sql::rls::views::view_name(e, object.0),
-                    sprig_sql::rls::views::hidden_view_name(e, object.0),
-                )
-            })
-            .collect();
-        let mut element_hidden: Vec<(String, Vec<String>)> = Vec::new();
-        let mut hidden: Vec<String> = Vec::new();
-        // An inheritable table's views must let the layers of merged views
-        // through (the context's "m"): views from before that term are
-        // stale.
-        let inheritable = cat
-            .ext
-            .get::<sprig_inherit::InheritState>(sprig_inherit::MODULE)
-            .is_some_and(|st| st.object(object).is_some());
-        let mut shards = super::logic_bound::CtlShards { list: list.clone() };
-        let mut complete = !list.is_empty();
-        for (schema, _) in &list {
-            let s = shards.session(schema).await?;
-            let q = |x: &str| sprig_sql::rls::sql_string(x, false);
-            // The triggers, and (views) the views' columns against the
-            // table's: a column added, dropped or renamed since makes a view
-            // stale (the first names the visible columns, the second
-            // all of them, and exists only when some are invisible).
-            let cols = |name: &str, filter: &str| {
-                format!(
-                    "(SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION SEPARATOR '\\n') \
-                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {}{filter})",
-                    q(name),
-                    s = q(schema),
-                )
-            };
-            // Then, per element table: its visible, all and
-            // invisible columns, and its two views' columns.
-            let mut extra = String::new();
-            for (e, (ev, ehv)) in element_tables.iter().zip(&element_views) {
-                for c in [
-                    cols(e, " AND EXTRA NOT LIKE '%INVISIBLE%'"),
-                    cols(e, ""),
-                    cols(e, " AND EXTRA LIKE '%INVISIBLE%'"),
-                    cols(ev, ""),
-                    cols(ehv, ""),
-                ] {
-                    extra.push_str(", ");
-                    extra.push_str(&c);
-                }
-            }
-            // Then whether the insert trigger checks layer rows by their
-            // state, and last whether the visible-columns view has
-            // the merged-layer term.
-            extra.push_str(&format!(
-                ", (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {s} \
-                 AND TRIGGER_NAME = {} AND ACTION_STATEMENT LIKE '%`\\_sprig\\_state`%')",
-                q(&names[0]),
-                s = q(schema),
-            ));
-            extra.push_str(&format!(
-                ", (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = {s} AND \
-                 TABLE_NAME = {} AND VIEW_DEFINITION LIKE {})",
-                q(&view),
-                q(&format!(
-                    "%'$.{}'%",
-                    sprig_sql::rls::triggers::MERGED_LAYERS_KEY
-                )),
-                s = q(schema),
-            ));
-            // Then how many triggers carry this build's format label: a
-            // deployment of an older format is redeployed whole.
-            extra.push_str(&format!(
-                ", (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {s} \
-                 AND TRIGGER_NAME IN ({}, {}, {}) AND ACTION_STATEMENT LIKE {})",
-                q(&names[0]),
-                q(&names[1]),
-                q(&names[2]),
-                q(&format!(
-                    "%{}:%",
-                    sprig_sql::rls::triggers::format_label().replace('_', "\\_")
-                )),
-                s = q(schema),
-            ));
-            let rows = s
-                .rows(&format!(
-                    "SELECT (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {s} \
-                     AND TRIGGER_NAME IN ({}, {}, {})), {}, {}, {}, {}, {}{extra}",
-                    q(&names[0]),
-                    q(&names[1]),
-                    q(&names[2]),
-                    cols(&obj.name, " AND EXTRA NOT LIKE '%INVISIBLE%'"),
-                    cols(&obj.name, ""),
-                    cols(&obj.name, " AND EXTRA LIKE '%INVISIBLE%'"),
-                    cols(&view, ""),
-                    cols(&hview, ""),
-                    s = q(schema),
-                ))
-                .await?;
-            let cell = |i: usize| -> Option<String> {
-                rows.first().and_then(|r| r.get(i).cloned().flatten())
-            };
-            let count = cell(0).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let triggers_ok = if triggers {
-                count == 3
-            } else {
-                count == 0 || !sec.enabled
-            };
-            let (visible, all, invisible) = (cell(1), cell(2), cell(3));
-            for c in invisible.iter().flat_map(|v| v.split('\n')) {
-                let l = c.to_lowercase();
-                if !hidden.contains(&l) {
-                    hidden.push(l);
-                }
-            }
-            let views_ok = if views {
-                visible.is_some()
-                    && cell(4) == visible
-                    && if invisible.is_some() {
-                        cell(5) == all
-                    } else {
-                        cell(5).is_none()
-                    }
-            } else {
-                // Views off: views left from before must go.
-                cell(4).is_none() && cell(5).is_none()
-            };
-            // An element table here has its views when the key table
-            // does; views of element tables that aren't here must go.
-            let mut elements_ok = true;
-            for (j, e) in element_tables.iter().enumerate() {
-                let b = 6 + j * 5;
-                let (ev, eall, einv) = (cell(b), cell(b + 1), cell(b + 2));
-                let (vv, hv) = (cell(b + 3), cell(b + 4));
-                let ok = if views && ev.is_some() {
-                    vv == ev
-                        && if einv.is_some() {
-                            hv == eall
-                        } else {
-                            hv.is_none()
-                        }
-                } else {
-                    vv.is_none() && hv.is_none()
-                };
-                elements_ok &= ok;
-                if views && ev.is_some() {
-                    let inv: Vec<String> = einv
-                        .iter()
-                        .flat_map(|v| v.split('\n'))
-                        .map(str::to_lowercase)
-                        .collect();
-                    match element_hidden.iter_mut().find(|(n, _)| n == e) {
-                        Some((_, h)) => {
-                            for c in inv {
-                                if !h.contains(&c) {
-                                    h.push(c);
-                                }
-                            }
-                        }
-                        None => element_hidden.push((e.clone(), inv)),
-                    }
-                }
-            }
-            let layer_checks = cell(6 + element_tables.len() * 5)
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let merged_term = cell(7 + element_tables.len() * 5)
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let formatted = cell(8 + element_tables.len() * 5)
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            // Triggers made by older builds check an override as an insert,
-            // or render the policies in an older format.
-            let triggers_ok =
-                triggers_ok && (!triggers || (inheritable == (layer_checks > 0) && formatted == 3));
-            let views_ok = views_ok && elements_ok && (!views || !inheritable || merged_term > 0);
-            if !triggers_ok || !views_ok {
-                complete = false;
-                break;
-            }
-        }
-        // Stale policy views: a regroup, split or move left the table
-        // in other schemas of these clusters; views of it elsewhere read
-        // nothing valid and hold grants, so they go.
-        let mut clusters: Vec<&str> = Vec::new();
-        for (schema, c) in &list {
-            if clusters.iter().any(|x| *x == c.as_str()) {
-                continue;
-            }
-            clusters.push(c.as_str());
-            let s = shards.session(schema).await?;
-            let q = |x: &str| sprig_sql::rls::sql_string(x, false);
-            let mut names_in = format!("{}, {}", q(&view), q(&hview));
-            for (ev, ehv) in &element_views {
-                names_in.push_str(&format!(", {}, {}", q(ev), q(ehv)));
-            }
-            let stale = s
-                .rows(&format!(
-                    "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEWS \
-                     WHERE TABLE_SCHEMA LIKE {} AND TABLE_NAME IN ({names_in})",
-                    q(&format!("t{}\\_d{}\\_%", ts.tenant.0, obj.db_id.0)),
-                ))
-                .await?;
-            for r in stale {
-                let (Some(sch), Some(name)) =
-                    (r.first().cloned().flatten(), r.get(1).cloned().flatten())
-                else {
-                    continue;
-                };
-                if list.iter().any(|(x, _)| *x == sch) {
-                    continue;
-                }
-                tracing::info!(object = object.0, schema = %sch, view = %name, "stale row-level security policy view dropped");
-                s.exec(&format!(
-                    "DROP VIEW IF EXISTS {}.{}",
-                    sprig_sql::rls::quote(&sch),
-                    sprig_sql::rls::quote(&name)
-                ))
-                .await?;
-            }
-        }
-        drop(shards);
-        crate::tenant::rls::hidden_set(ts.tenant.0, object.0, hidden);
-        if complete {
-            crate::tenant::rls::elements_set(ts.tenant.0, object.0, element_hidden);
-        }
-        if !complete {
-            tracing::info!(
-                object = object.0,
-                "row-level security checks missing on a shard: redeploying"
-            );
-            Box::pin(self.deploy_checks(object)).await?;
-            return Ok(());
-        }
-        verified()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key);
-        Ok(())
+        Err(super::no_backend())
     }
 
     /// The session's policy predicate on table `db.table` for `cmds`, its
@@ -1205,9 +658,8 @@ impl PassSession {
 
     /// The names a statement of the session may not name under its
     /// row-level security: the protected tables that bind it, and views and
-    /// stored code over them that aren't pointed at the policy views (also
-    /// returned on their own), and the code pointed at the policy views.
-    /// Pointing fixable code is done here, as for any statement.
+    /// stored code over them (also returned on their own), and among those
+    /// the code `rls.backend_enforcement = views` covers.
     async fn rls_refused_names(
         &mut self,
         cat: &Arc<sprig_catalog::TenantCatalog>,
@@ -1222,10 +674,10 @@ impl PassSession {
             .filter_map(|o| cat.objects.get(*o))
             .map(|o| o.name.to_lowercase())
             .collect();
-        let mut tainted = crate::tenant::rls::tainted(ts, cat, &names).await?;
-        // Under policy views, views and stored code reading protected
-        // tables read the views instead, and then apply the session's
-        // policies in MariaDB; dynamic SQL stays refused.
+        let tainted = crate::tenant::rls::tainted(ts, cat, &names).await?;
+        // Views and stored code reading protected tables under
+        // `rls.backend_enforcement = views` (MariaDB pointed them at the
+        // policy views; none are pointed since SE445, so they stay refused).
         let svc2 = Arc::clone(ts.services());
         let fixable: Vec<crate::tenant::rls::TaintedCode> = tainted
             .code
@@ -1243,10 +695,6 @@ impl PassSession {
             })
             .cloned()
             .collect();
-        if !fixable.is_empty() {
-            let pointed = Box::pin(self.repoint(cat, &fixable)).await;
-            tainted.without(&pointed);
-        }
         let tainted = tainted.names;
         names.extend(tainted.iter().cloned());
         Ok((names, tainted, fixable))
@@ -1264,11 +712,6 @@ impl PassSession {
         text: &Bytes,
         lex_opts: &LexOptions,
     ) -> Result<Option<Bytes>> {
-        if let Some(bs) = self.sv_mut()
-            && bs.rls_views.is_some()
-        {
-            bs.rls_views = None;
-        }
         // Stored policies and deployed checks from older builds (once per
         // tenant and auth version).
         Box::pin(self.rls_refresh()).await;
@@ -1368,16 +811,9 @@ impl PassSession {
             }
             None => context,
         };
-        // Policy views: the bound tables' views replace them in
-        // every statement sent, internal exempt sessions included (their
-        // context's bypass lets the view show every row).
-        let swap = crate::tenant::rls::view_swap(ts, &cat, &rls);
-        {
-            let bs = self.sv_init(cx);
-            bs.user_vars
-                .insert(CONTEXT_VAR.to_owned(), VarValue::Text(context.into_bytes()));
-            bs.rls_views.clone_from(&swap);
-        }
+        self.sv_init(cx)
+            .user_vars
+            .insert(CONTEXT_VAR.to_owned(), VarValue::Text(context.into_bytes()));
         if rls.is_empty() {
             return Ok(None);
         }
@@ -1540,12 +976,7 @@ impl PassSession {
                 &tainted,
             )
             .with_merged_layers(internal);
-            let inj = match inject(src, lex_opts, &r) {
-                Ok(i) => i,
-                // Say why stored code over a protected table is refused when
-                // pointing it at the policy views failed.
-                Err(e) => return Err(with_repoint_reason(e, ts.tenant.0, &tainted)),
-            };
+            let inj = inject(src, lex_opts, &r)?;
             let Some(inj) = inj else {
                 return Ok(same(text));
             };
@@ -1612,33 +1043,6 @@ impl PassSession {
             return Ok(None);
         };
         ts.rls.covered = covered.clone();
-        // Reads through policy views: each view must be on every shard
-        // and match the table's columns (checked once per catalog
-        // version).
-        // Every bound table is checked (once per version and
-        // `rls.backend_enforcement` value), so views appear or go as the
-        // setting changes, whether the session reads them or not.
-        let _ = &swap;
-        if !needs_checks {
-            let viewed: Vec<ObjectId> = covered
-                .iter()
-                .filter(|o| rls.tables.get(o).is_some_and(|x| x.checks_deployed))
-                .copied()
-                .collect();
-            for o in viewed {
-                if let Err(e) = Box::pin(self.ensure_checks(o)).await {
-                    tracing::warn!(error = %e, "row-level security policy view not verified");
-                }
-            }
-            // A table found without a view since: read it directly.
-            let now = self
-                .tenant
-                .as_deref()
-                .and_then(|ts| crate::tenant::rls::view_swap(ts, &cat, &rls));
-            if let Some(bs) = self.sv_mut() {
-                bs.rls_views = now;
-            }
-        }
         if needs_checks {
             let bound: Vec<ObjectId> = covered
                 .iter()
@@ -1646,23 +1050,12 @@ impl PassSession {
                 .copied()
                 .collect();
             for o in bound {
-                if let Err(e) = Box::pin(self.ensure_checks(o)).await {
+                if let Err(e) = self.ensure_checks(o) {
                     tracing::warn!(error = %e, "row-level security write checks not verified");
                     return Err(unsupported(
                         "writing a protected table whose MariaDB checks can't be verified",
                     ));
                 }
-            }
-        }
-        if needs_checks {
-            // The checks may have found invisible columns: the
-            // swap reads the all-columns view for statements naming them.
-            let now = self
-                .tenant
-                .as_deref()
-                .and_then(|ts| crate::tenant::rls::view_swap(ts, &cat, &rls));
-            if let Some(bs) = self.sv_mut() {
-                bs.rls_views = now;
             }
         }
         if needs_checks && !stale.is_empty() {
@@ -1680,266 +1073,6 @@ impl PassSession {
         }
         metrics::counter!("sprig_rls_rewrites_total", "protocol" => "mysql").increment(1);
         Ok(Some(Bytes::from(inj.sql.into_bytes())))
-    }
-}
-
-/// `DROP VIEW IF EXISTS` for the policy views of key table `table`'s
-/// key-value element tables in `schema`.
-fn element_view_drops(schema: &str, table: &str, object: u64) -> Vec<String> {
-    sprig_sql::rls::triggers::kv_element_tables(table)
-        .iter()
-        .flat_map(|e| {
-            [
-                sprig_sql::rls::views::view_drop(schema, e, object),
-                sprig_sql::rls::views::hidden_view_drop(schema, e, object),
-            ]
-        })
-        .collect()
-}
-
-/// Table `table`'s columns in `schema`, in order, `true` for invisible
-/// ones (what the policy views name).
-async fn table_columns(
-    s: &mut (dyn sprig_logic::deploy::Session + 'static),
-    schema: &str,
-    table: &str,
-) -> Result<Vec<(String, bool)>> {
-    let rows = s
-        .rows(&format!(
-            "SELECT COLUMN_NAME, EXTRA LIKE '%INVISIBLE%' FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
-            sprig_sql::rls::sql_string(schema, false),
-            sprig_sql::rls::sql_string(table, false),
-        ))
-        .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| {
-            let name = r.first().cloned().flatten()?;
-            let inv = r.get(1).cloned().flatten().is_some_and(|v| v == "1");
-            Some((name, inv))
-        })
-        .collect())
-}
-
-/// Code already pointed at the policy views: (tenant, object, schema
-/// version, protected set).
-type Repointed = std::sync::Mutex<std::collections::HashSet<(u64, u64, u64, u64)>>;
-
-/// Why pointing stored code at the policy views last failed, by (tenant,
-/// lower-case name).
-fn repoint_errors() -> &'static std::sync::Mutex<HashMap<(u64, String), String>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, String), String>>> =
-        std::sync::OnceLock::new();
-    R.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-/// `e` (a refusal of stored code over a protected table) with the reason
-/// the code wasn't pointed at the policy views, when one is known.
-fn with_repoint_reason(
-    e: SprigError,
-    tenant: u64,
-    tainted: &std::collections::HashSet<String>,
-) -> SprigError {
-    if e.code() != Some(SprigCode::RlsUnsupported) || tainted.is_empty() {
-        return e;
-    }
-    let reasons: Vec<String> = {
-        let m = repoint_errors()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tainted
-            .iter()
-            .filter_map(|n| m.get(&(tenant, n.clone())).map(|r| format!("{n}: {r}")))
-            .collect()
-    };
-    if reasons.is_empty() {
-        return e;
-    }
-    SprigError::new(
-        SprigCode::RlsUnsupported,
-        format!(
-            "{} (stored code wasn't pointed at the policy views: {})",
-            e.message,
-            reasons.join("; ")
-        ),
-    )
-}
-
-fn repointed() -> &'static Repointed {
-    static R: std::sync::OnceLock<Repointed> = std::sync::OnceLock::new();
-    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-/// `CREATE ...` as `CREATE OR REPLACE ...`.
-fn or_replace(text: &str) -> Option<String> {
-    let t = text.trim_start();
-    t.get(..6).filter(|h| h.eq_ignore_ascii_case("CREATE"))?;
-    let after = &t[6..];
-    if after
-        .trim_start()
-        .to_ascii_uppercase()
-        .starts_with("OR REPLACE")
-    {
-        return Some(t.to_owned());
-    }
-    Some(format!("CREATE OR REPLACE{after}"))
-}
-
-impl PassSession {
-    /// Points `code` at the policy views on every shard schema holding it:
-    /// `SHOW CREATE`, [`sprig_sql::rls::views::swap`], `CREATE OR REPLACE`
-    /// as `sprig_ctl`, keeping definer, `sql_mode` and character
-    /// set. The objects that read no protected table unfiltered now.
-    pub(super) async fn repoint(
-        &mut self,
-        cat: &Arc<sprig_catalog::TenantCatalog>,
-        code: &[crate::tenant::rls::TaintedCode],
-    ) -> std::collections::HashSet<ObjectId> {
-        use std::hash::{Hash, Hasher};
-        let mut safe = std::collections::HashSet::new();
-        let own_cluster = crate::tenant::locator::engine_only_cluster();
-        let Some(state) = RlsState::of(cat) else {
-            return safe;
-        };
-        // Which key-value element tables have policy views is known
-        // after a check of each protected table's shards on this gateway
-        // (the key-value layer's SQL views read element tables).
-        let unknown: Vec<ObjectId> = match self.tenant.as_deref() {
-            Some(ts) => state
-                .rows()
-                .security
-                .iter()
-                .filter(|x| x.enabled && x.checks_version > 0)
-                .filter(|x| crate::tenant::rls::views_on(ts.services(), cat, x.object_id))
-                .filter(|x| crate::tenant::rls::elements_of(ts.tenant.0, x.object_id.0).is_none())
-                .map(|x| x.object_id)
-                .collect(),
-            None => return safe,
-        };
-        for o in unknown {
-            if let Err(e) = Box::pin(self.ensure_checks(o)).await {
-                tracing::warn!(object = o.0, error = %e, "row-level security policy view not verified");
-            }
-        }
-        let Some(ts) = self.tenant.as_deref() else {
-            return safe;
-        };
-        let svc = Arc::clone(ts.services());
-        let tenant = ts.tenant.0;
-        // Protected tables: (db, lower name) → view, or no view yet.
-        let mut views: HashMap<(u32, String), String> = HashMap::new();
-        let mut no_view: std::collections::HashSet<(u32, String)> =
-            std::collections::HashSet::new();
-        let mut hidden: HashMap<String, (String, Vec<String>)> = HashMap::new();
-        for sec in state.rows().security.iter().filter(|x| x.enabled) {
-            let Some(o) = cat.objects.get(sec.object_id) else {
-                continue;
-            };
-            let k = (o.db_id.0, o.name.to_lowercase());
-            if sec.checks_version > 0 && crate::tenant::rls::views_on(&svc, cat, sec.object_id) {
-                let view = sprig_sql::rls::views::view_name(&o.name, sec.object_id.0);
-                if let Some(cols) = crate::tenant::rls::hidden_of(tenant, sec.object_id.0) {
-                    hidden.insert(
-                        view.clone(),
-                        (
-                            sprig_sql::rls::views::hidden_view_name(&o.name, sec.object_id.0),
-                            cols.to_vec(),
-                        ),
-                    );
-                }
-                views.insert(k, view);
-                for (e, cols) in crate::tenant::rls::elements_of(tenant, sec.object_id.0)
-                    .iter()
-                    .flat_map(|x| x.iter())
-                {
-                    let ev = sprig_sql::rls::views::view_name(e, sec.object_id.0);
-                    if !cols.is_empty() {
-                        hidden.insert(
-                            ev.clone(),
-                            (
-                                sprig_sql::rls::views::hidden_view_name(e, sec.object_id.0),
-                                cols.clone(),
-                            ),
-                        );
-                    }
-                    views.insert((o.db_id.0, e.to_lowercase()), ev);
-                }
-            } else {
-                no_view.insert(k);
-            }
-        }
-        let set_hash = {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            let mut v: Vec<_> = views.keys().collect();
-            v.sort();
-            v.hash(&mut h);
-            let mut n: Vec<_> = no_view.iter().collect();
-            n.sort();
-            n.hash(&mut h);
-            let mut x: Vec<_> = hidden.iter().collect();
-            x.sort();
-            x.hash(&mut h);
-            h.finish()
-        };
-        let db_of = |schema: &str| -> Option<u32> {
-            let rest = schema.strip_prefix(&format!("t{tenant}_d"))?;
-            let end = rest.find('_')?;
-            rest[..end].parse().ok()
-        };
-        for c in code {
-            let key = (tenant, c.object.0, c.schema_version, set_hash);
-            if repointed()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&key)
-            {
-                safe.insert(c.object);
-                continue;
-            }
-            let Some(db) = cat.databases.get(c.db) else {
-                continue;
-            };
-            let template = ts.schema_of(Some(&db.name));
-            let list: Vec<(String, ClusterId)> = template
-                .clone()
-                .map(|t| vec![(t, own_cluster.clone())])
-                .unwrap_or_default();
-            let mut shards = super::logic_bound::CtlShards { list: list.clone() };
-            let mut ok = !list.is_empty();
-            for (schema, _) in &list {
-                let r = repoint_one(
-                    &mut shards,
-                    schema,
-                    c,
-                    &CodeViews {
-                        views: &views,
-                        hidden: &hidden,
-                        no_view: &no_view,
-                    },
-                    &db_of,
-                    tenant,
-                )
-                .await;
-                if let Err(e) = r {
-                    tracing::warn!(object = c.object.0, %schema, error = %e, "stored code not pointed at the policy views: refused to bound sessions");
-                    repoint_errors()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert((tenant, c.name.to_lowercase()), format!("{schema}: {e}"));
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                repointed()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(key);
-                safe.insert(c.object);
-            }
-        }
-        safe
     }
 }
 
@@ -2093,7 +1226,7 @@ impl PassSession {
                 .map(|s| s.object_id)
                 .collect();
             for o in deployed {
-                if let Err(e) = Box::pin(self.ensure_checks(o)).await {
+                if let Err(e) = self.ensure_checks(o) {
                     tracing::warn!(object = o.0, error = %e, "row-level security checks not verified");
                     failed = Some(e);
                 }
@@ -2101,209 +1234,6 @@ impl PassSession {
         }
         failed.map_or(Ok(()), Err)
     }
-
-    /// Points the tenant's stored code over tables with policy views at
-    /// those views now, after stored code was created or a table's
-    /// policies changed: a definer routine a bound user creates otherwise
-    /// waits for a bound session's statement, and other callers get 1142
-    /// meanwhile (the definer's account can't read the table itself). A
-    /// failure is logged; the code then stays refused to bound sessions.
-    pub(super) async fn rls_wire_code(&mut self) {
-        let Some(ts) = self.tenant.as_deref_mut() else {
-            return;
-        };
-        let Ok(cat) = ts.refresh().await else {
-            return;
-        };
-        let Some(state) = RlsState::of(&cat).filter(|s| s.any_enabled()) else {
-            return;
-        };
-        let svc = Arc::clone(ts.services());
-        let names: Vec<String> = state
-            .rows()
-            .security
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && s.checks_version > 0
-                    && crate::tenant::rls::views_on(&svc, &cat, s.object_id)
-            })
-            .filter_map(|s| cat.objects.get(s.object_id))
-            .map(|o| o.name.to_lowercase())
-            .collect();
-        if names.is_empty() {
-            return;
-        }
-        let tainted = match crate::tenant::rls::tainted(ts, &cat, &names).await {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, "stored code over protected tables not read");
-                return;
-            }
-        };
-        let fixable: Vec<crate::tenant::rls::TaintedCode> = tainted
-            .code
-            .iter()
-            .filter(|c| {
-                !c.dynamic
-                    && matches!(
-                        c.kind,
-                        ObjectKind::View
-                            | ObjectKind::Procedure
-                            | ObjectKind::Function
-                            | ObjectKind::Trigger
-                    )
-                    && crate::tenant::rls::enforcement(&svc, &cat, c.db) == "views"
-            })
-            .cloned()
-            .collect();
-        if !fixable.is_empty() {
-            let _ = Box::pin(self.repoint(&cat, &fixable)).await;
-        }
-    }
-}
-
-/// The policy views stored code reads instead of protected tables.
-struct CodeViews<'a> {
-    /// (db, lower-case table) → its policy view.
-    views: &'a HashMap<(u32, String), String>,
-    /// Policy view → all-columns view and invisible columns.
-    hidden: &'a HashMap<String, (String, Vec<String>)>,
-    /// Protected tables without a view yet.
-    no_view: &'a std::collections::HashSet<(u32, String)>,
-}
-
-struct CodeLookup<'a> {
-    v: &'a CodeViews<'a>,
-    schema: &'a str,
-    db_of: &'a (dyn Fn(&str) -> Option<u32> + Sync),
-    missing: std::cell::Cell<bool>,
-}
-
-impl sprig_sql::rls::views::Lookup for CodeLookup<'_> {
-    fn view(&self, sch: Option<&str>, t: &str) -> Option<String> {
-        let db = (self.db_of)(sch.unwrap_or(self.schema))?;
-        let k = (db, t.to_lowercase());
-        if self.v.no_view.contains(&k) {
-            self.missing.set(true);
-        }
-        self.v.views.get(&k).cloned()
-    }
-
-    fn hidden(&self, view: &str) -> Option<(String, Vec<String>)> {
-        self.v.hidden.get(view).cloned()
-    }
-}
-
-/// [`sprig_sql::rls::views::swap`] of stored code in `schema`; 39366 if it
-/// names a protected table that has no policy view yet.
-fn swap_code(
-    text: &str,
-    lex: LexOptions,
-    schema: &str,
-    v: &CodeViews<'_>,
-    db_of: &(dyn Fn(&str) -> Option<u32> + Sync),
-) -> Result<Option<String>> {
-    let lookup = CodeLookup {
-        v,
-        schema,
-        db_of,
-        missing: std::cell::Cell::new(false),
-    };
-    let new = sprig_sql::rls::views::swap(text, &lex, &lookup, &std::collections::HashSet::new())?;
-    if lookup.missing.get() {
-        return Err(unsupported(
-            "stored code over a protected table without its policy view",
-        ));
-    }
-    Ok(new)
-}
-
-async fn repoint_one(
-    shards: &mut super::logic_bound::CtlShards,
-    schema: &str,
-    c: &crate::tenant::rls::TaintedCode,
-    v: &CodeViews<'_>,
-    db_of: &(dyn Fn(&str) -> Option<u32> + Sync),
-    tenant: u64,
-) -> Result<()> {
-    let (kind, col, mode_col, cs_col, coll_col) = match c.kind {
-        ObjectKind::View => ("VIEW", 1, None, 2, 3),
-        ObjectKind::Procedure => ("PROCEDURE", 2, Some(1), 3, 4),
-        ObjectKind::Function => ("FUNCTION", 2, Some(1), 3, 4),
-        ObjectKind::Trigger => ("TRIGGER", 2, Some(1), 3, 4),
-        _ => {
-            return Err(unsupported(
-                "this kind of stored code over a protected table",
-            ));
-        }
-    };
-    let q = sprig_sql::rls::quote;
-    let s = shards.session(schema).await?;
-    let rows = match s
-        .rows(&format!("SHOW CREATE {kind} {}.{}", q(schema), q(&c.name)))
-        .await
-    {
-        Ok(r) => r,
-        // Not in this schema (code lives where it was created).
-        Err(e) if matches!(e.protocol().mysql_errno, 1146 | 1305 | 1360 | 1347 | 1049) => {
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
-    let Some(row) = rows.first() else {
-        return Ok(());
-    };
-    let cell = |i: usize| row.get(i).cloned().flatten();
-    let text = cell(col).ok_or_else(|| unsupported("stored code without its text"))?;
-    let mode = mode_col.and_then(cell).unwrap_or_default();
-    let up = mode.to_ascii_uppercase();
-    let lex = LexOptions {
-        ansi_quotes: up.contains("ANSI_QUOTES"),
-        no_backslash_escapes: up.contains("NO_BACKSLASH_ESCAPES"),
-        ..LexOptions::mariadb()
-    };
-    // A definer routine is wrapped to run under its definer's
-    // policies; its text as written is the starting point every time.
-    let base = sprig_sql::rls::definer::unwrap(&text);
-    let swapped = swap_code(&base, lex, schema, v, db_of)?;
-    let new = if matches!(c.kind, ObjectKind::Procedure | ObjectKind::Function) {
-        let from = swapped.as_deref().unwrap_or(&base);
-        match sprig_sql::rls::definer::wrap(from, &lex)? {
-            Some(w) => {
-                crate::tenant::rls::definer_note(tenant, &w.account);
-                Some(w.text)
-            }
-            None => swapped,
-        }
-    } else {
-        swapped
-    };
-    let Some(new) = new.filter(|n| *n != text) else {
-        return Ok(());
-    };
-    let new = or_replace(&new).ok_or_else(|| unsupported("stored code text"))?;
-    let cs = cell(cs_col).unwrap_or_else(|| "utf8mb4".into());
-    let collation = cell(coll_col);
-    let names = match collation {
-        Some(c) => format!("SET NAMES {cs} COLLATE {c}"),
-        None => format!("SET NAMES {cs}"),
-    };
-    s.exec(&names).await?;
-    if mode_col.is_some() {
-        s.exec(&format!(
-            "SET SESSION sql_mode = {}",
-            sprig_sql::rls::sql_string(&mode, false)
-        ))
-        .await?;
-    }
-    s.exec(&format!("USE {}", q(schema))).await?;
-    let r = s.exec(&new).await;
-    let _ = s.exec("SET SESSION sql_mode = DEFAULT").await;
-    let _ = s.exec("SET NAMES utf8mb4").await;
-    r?;
-    tracing::info!(object = c.object.0, %schema, kind, "stored code pointed at the policy views");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2312,19 +1242,6 @@ mod tests {
 
     fn c(s: &str) -> Class {
         class(&words(s.as_bytes(), &LexOptions::mariadb()))
-    }
-
-    #[test]
-    fn stored_code_is_recreated_in_place() {
-        assert_eq!(
-            or_replace("CREATE DEFINER=`t1_u2`@`%` PROCEDURE p() SELECT 1").as_deref(),
-            Some("CREATE OR REPLACE DEFINER=`t1_u2`@`%` PROCEDURE p() SELECT 1")
-        );
-        assert_eq!(
-            or_replace("create or replace view v as select 1").as_deref(),
-            Some("create or replace view v as select 1")
-        );
-        assert_eq!(or_replace("SELECT 1"), None);
     }
 
     #[test]

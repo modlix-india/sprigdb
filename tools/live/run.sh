@@ -41,6 +41,18 @@
 #                 gateway 1) may be set to override. Needs Docker, curl, jq, openssl and
 #                 the stack's binaries.
 #
+#   gateway       sprig-gateway's live tests of engine behaviour that ran on the MariaDB
+#                 Compose stack before (SE1501): logins and TLS, change feeds, logic,
+#                 triggers, inheritance, SQL over HTTP, search through SQL, traces (the
+#                 GATEWAY_TESTS list below) on one gateway with a worker, tenants acme
+#                 and globex (login app, password sprig-dev-app) and the child tenants the
+#                 inheritance tests read. Needs curl, jq and the stack's binaries.
+#   gateway3      the same for the tests that need two gateways (a Studio cursor
+#                 forwarded over the peer service; a drained gateway) on three gateways.
+#   soak          soak_live: listeners rebind under load while certificates rotate (copies
+#                 of the dev certificate and a second one from the dev CA), TLS modes and
+#                 live settings flip; SPRIG_SOAK_SECONDS long (default 600). Needs openssl.
+#
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release), and
 # stack.sh's SPRIG_LIVE_* variables. LIVE_PREFIX names this run's containers
@@ -55,6 +67,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 HERE=$ROOT/tools/live
 STACK=$HERE/stack.sh
 REF=${SPRIG_LIVE_REF_PORT:-45500}
+B_PORT=${SPRIG_LIVE_PORT:-45000}
 if [[ -z ${LIVE_PREFIX:-} ]]; then
     case ${SPRIG_LIVE_NAME:-} in
     *-live-etcd) LIVE_PREFIX=${SPRIG_LIVE_NAME%-etcd} ;;
@@ -195,6 +208,98 @@ kafka_fixtures() { # the users, grants, streams and records of tests/live.rs, in
     export SPRIG_KAFKA_FANIN_TOPIC=__t.$member.$db.$fan SPRIG_KAFKA_FANIN_COUNT=5
     export SPRIG_KAFKA_FANIN_HIDDEN=__t.$member.krown.$own
 }
+# ---- gateway, gateway3, soak: sprig-gateway's ported live tests (SE1501) ----
+GW_PW=sprig-dev-app
+# Binaries whose every ignored test passes on the engine stack.
+GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live syntax_error_live trace_live
+    search_sql_paths_live logic_follow_live logic_live inherit_change_streams_live inherit_dropdb_live
+    inherit_newshare_live http_live m03_live)
+gw_sql() { # gw_sql <statement>: as acme.app through gateway 1's HTTP listener
+    http_sql acme.app "$GW_PW" "$1"
+}
+gw_redis_touch() { # AUTH and SET as acme.app through gateway 1's Redis port: its Redis database exists after
+    local p
+    p=$("$STACK" port 1 redis)
+    exec 7<>"/dev/tcp/127.0.0.1/$p" || die "gateway 1's Redis port didn't answer"
+    printf '*3\r\n$4\r\nAUTH\r\n$8\r\nacme.app\r\n$%d\r\n%s\r\n*3\r\n$3\r\nSET\r\n$7\r\nlive:k1\r\n$1\r\nv\r\n' \
+        ${#GW_PW} "$GW_PW" >&7
+    timeout 5 head -c 64 <&7 >/dev/null 2>&1 || true
+    exec 7>&-
+}
+gw_fixtures() { # gw_fixtures <gateways>: tenants, settings and objects the ported tests read
+    local t
+    for t in acme globex m7a icsa rwsa bf10sys r9fetsys; do "$STACK" tenant "$t" "$GW_PW" >/dev/null; done
+    "$STACK" tenant icsb "$GW_PW" icsa >/dev/null
+    "$STACK" tenant bf11kid "$GW_PW" acme >/dev/null
+    for t in bf10ca bf10cb; do "$STACK" tenant "$t" "$GW_PW" bf10sys >/dev/null; done
+    for t in r9fetca r9fetcb r9fetcc; do "$STACK" tenant "$t" "$GW_PW" r9fetsys >/dev/null; done
+    GW_DIR=$(mktemp -d)
+    printf '#!/usr/bin/env bash\nexec %q setdc "$@"\n' "$STACK" >"$GW_DIR/setdc.sh"
+    printf '#!/usr/bin/env bash\nexec %q ctl "$@"\n' "$STACK" >"$GW_DIR/ctl.sh"
+    printf '#!/usr/bin/env bash\nexec %q tenant "$1" %q r9fetsys\n' "$STACK" "$GW_PW" >"$GW_DIR/child.sh"
+    chmod +x "$GW_DIR"/*.sh
+    "$STACK" setdc api.stream.heartbeat_seconds 1
+    "$STACK" setdc sink.internal_destinations '["127.0.0.0/8"]'
+    # sink_test_live's webhook receiver and its closed port, on acme's allowlist.
+    "$STACK" ctl settings set sink.destination_allowlist \
+        "[\"127.0.0.1:$((B_PORT + 176))\", \"127.0.0.1:$((B_PORT + 177))\"]" \
+        --scope tenant:acme --reason "tools/live gateway" --yes >/dev/null
+    gw_sql "GRANT SPRIG_SINK_ADMIN ON *.* TO app"
+    gw_sql "CREATE DATABASE IF NOT EXISTS gwbig"
+    gw_redis_touch
+    [[ $1 == 1 ]] || return 0
+    # HTTPS on gateway 1 (the stack leaves it off), for the REST and gRPC tests over TLS.
+    "$STACK" setdc listener.https.bind "\"127.0.0.1:$((B_PORT + 108))\""
+    "$STACK" setdc listener.https.enabled true
+    sleep 3
+}
+gw_env() { # the variables of the ported tests, on gateway 1 (gateway 2 where two are needed)
+    local h=127.0.0.1 st=${SPRIG_LIVE_STATE:-$ROOT/target/live-stack}
+    local sql=$h:$("$STACK" port 1 mysql) mdb=$h:$("$STACK" port 1 mariadb) http=$h:$("$STACK" port 1 http)
+    local mongo=$h:$("$STACK" port 1 mongo) redis=$h:$("$STACK" port 1 redis) amqp=$h:$("$STACK" port 1 amqp)
+    local murl="mongodb://acme.app:$GW_PW@$mongo/?authSource=admin&directConnection=true"
+    local tele=http://$h:$("$STACK" port 1 readyz) acme_id
+    acme_id=$(awk '$1 == "acme" {print $2}' "$st/tenants" | tail -1)
+    export SPRIG_TEST_WIREUP_PORT=${sql#*:} SPRIG_TEST_WIREUP_SET=$GW_DIR/setdc.sh SPRIG_TEST_WIREUP_PASSWORD=$GW_PW
+    export SPRIG_TEST_POINT_SQL=$sql SPRIG_TEST_POINT_MONGO=$mongo SPRIG_TEST_POINT_TENANT=acme
+    export SPRIG_TEST_FC_SQL=mysql://acme.app:$GW_PW@$sql SPRIG_TEST_FC_HTTP=$http SPRIG_TEST_FC_LOGIN=acme.app:$GW_PW SPRIG_TEST_FC_MONGO=$murl
+    export SPRIG_TEST_SET_PASSWORD=${sql#*:},${mdb#*:} SPRIG_TEST_SET_PASSWORD_LOGIN=acme.app:$GW_PW
+    export SPRIG_TEST_FX_URL=mysql://acme.app:$GW_PW@$sql
+    export SPRIG_TEST_SYNTAX=$sql,$http,acme.app,$GW_PW
+    export SPRIG_TEST_OPS_TRACE=$sql,$tele,acme.app,$GW_PW
+    export SPRIG_TEST_SQLS_SQL=$sql SPRIG_TEST_SQLS_TENANT=acme SPRIG_TEST_SQLS_SETTING=$GW_DIR/setdc.sh SPRIG_TEST_SQLS_BACKEND=engine
+    export SPRIG_TEST_LOGIC_GATEWAY=$sql,$http SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=$GW_PW
+    export SPRIG_TEST_LOGIC_AMQP=$amqp SPRIG_TEST_LOGIC_TENANT=$acme_id
+    export SPRIG_TEST_TRIGGERS_GATEWAY=$sql SPRIG_TEST_TRIGGERS_AMQP=$amqp SPRIG_TEST_TRIGGERS_TENANT=$acme_id
+    export SPRIG_TEST_TRIGGERS_WORKER_PIDFILE=$st/worker.pid SPRIG_TEST_TRIGGERS_WORKER_START="$STACK start worker"
+    export SPRIG_TEST_ICS_SQL=$sql SPRIG_TEST_ICS_HTTP=$http SPRIG_TEST_ICS_TENANTS=icsa,icsb
+    export SPRIG_TEST_INHDROP_GATEWAY=$sql SPRIG_TEST_INHDROP_SYSTEM=bf10sys SPRIG_TEST_INHDROP_MEMBERS=bf10ca,bf10cb
+    export SPRIG_TEST_NEWSHARE_GATEWAY=$sql SPRIG_TEST_NEWSHARE_PARENT=acme SPRIG_TEST_NEWSHARE_CHILD=bf11kid
+    export SPRIG_TEST_M03_GATEWAY=$sql,$mdb
+    export SPRIG_TEST_M7_GATEWAY=$sql,$http,$h:$((B_PORT + 108)) SPRIG_TEST_M7_USER=acme.app SPRIG_TEST_M7_PASSWORD=$GW_PW
+    export SPRIG_TEST_SINKTEST_GATEWAY=$sql SPRIG_TEST_SINKTEST_TENANT=acme SPRIG_TEST_SINKTEST_AMQP=$amqp SPRIG_TEST_SINKTEST_HTTP=$http
+    export SPRIG_TEST_SINKTEST_HOOK_PORT=$((B_PORT + 176)) SPRIG_TEST_SINKTEST_CLOSED=$h:$((B_PORT + 177))
+    export SPRIG_TEST_PROCESSLIST_SECRETS=$sql SPRIG_TEST_PROCESSLIST_USER=acme.app SPRIG_TEST_PROCESSLIST_PASSWORD=$GW_PW
+    export SPRIG_TEST_LARGE_GATEWAY=mysql://acme.app:$GW_PW@$sql/gwbig
+    export SPRIG_TEST_RLS_SQL=$sql SPRIG_TEST_RLS_HTTP=$http SPRIG_TEST_RLS_MONGO=$mongo SPRIG_TEST_RLS_REDIS=$redis
+    export SPRIG_TEST_RLS_TENANT=acme SPRIG_TEST_RLS_TENANT_ID=$acme_id SPRIG_TEST_RLS_ADMIN_PW=$GW_PW
+    export SPRIG_TEST_RLS_SETTING=$GW_DIR/setdc.sh SPRIG_TEST_RLS_CTL=$GW_DIR/ctl.sh SPRIG_TEST_RLS=$sql,$mdb
+    export SPRIG_TEST_INHERIT_GATEWAY=$sql SPRIG_TEST_INHERIT_SYSTEM=r9fetsys SPRIG_TEST_INHERIT_MEMBERS=r9fetca,r9fetcb,r9fetcc
+    export SPRIG_TEST_INHERIT_LATE=r9fetcd SPRIG_TEST_INHERIT_CREATE=$GW_DIR/child.sh SPRIG_TEST_INHERIT_AMQP=$amqp
+    export SPRIG_TEST_INHERIT_WORKER_PIDFILE=$st/worker.pid SPRIG_TEST_INHERIT_WORKER_START="$STACK start worker"
+}
+soak_certs() { # soak_certs <dir>: the dev certificate (a) and a second one from the dev CA (b), a as current
+    local c=$1 g=$ROOT/deploy/compose/gateway-certs
+    mkdir -p "$c"
+    cp "$g/server.pem" "$c/server-a.pem"
+    cp "$g/server-key.pem" "$c/server-a-key.pem"
+    (cd "$c" && openssl req -new -newkey rsa:2048 -nodes -keyout server-b-key.pem -out b.csr -subj /CN=localhost \
+        >/dev/null 2>&1 && printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:host.docker.internal\n' >b.ext &&
+        openssl x509 -req -in b.csr -CA "$g/ca.pem" -CAkey "$g/ca-key.pem" -CAcreateserial -out server-b.pem \
+            -days 30 -extfile b.ext >/dev/null 2>&1) || die "the soak's second certificate wasn't made"
+    cp "$c/server-a.pem" "$c/server.pem"
+    cp "$c/server-a-key.pem" "$c/server-key.pem"
+}
 cleanup() {
     [[ $KEEP == 1 ]] && return
     docker rm -f "$REDIS_REF" "$MONGO_REF" >/dev/null 2>&1 || true
@@ -291,6 +396,49 @@ suite() {
             grep -qE "(^|\.\.\. )$line\$" "$log" || die "OffsetFetch didn't print \"$line\" (the SQL commit)"
         done
         rm -f "$log"
+        ;;
+    gateway)
+        STACK_STARTED=1
+        SPRIG_LIVE_WORKER=1 "$STACK" up 1
+        gw_fixtures 1
+        gw_env
+        tests sprig-gateway "${GATEWAY_TESTS[@]}"
+        ;;
+    gateway3)
+        STACK_STARTED=1
+        # Three nodes replicate over plain TCP: a test stack only.
+        export SPRIGDB_ENGINE_INSECURE_CLUSTER=true
+        SPRIG_LIVE_WORKER=1 "$STACK" up 3
+        gw_fixtures 3
+        gw_env
+        local h=127.0.0.1
+        export SPRIG_TEST_CF_SQL=$h:$("$STACK" port 1 mysql) SPRIG_TEST_CF_HTTP_A=$h:$("$STACK" port 1 http)
+        export SPRIG_TEST_CF_HTTP_B=$h:$("$STACK" port 2 http) SPRIG_TEST_CF_TELEMETRY_B=$h:$("$STACK" port 2 readyz)
+        export SPRIG_TEST_CF_ADMIN=127.0.0.1:$((B_PORT + 80)) SPRIG_TEST_CF_TENANT=acme
+        export SPRIG_TEST_CF_USER=app SPRIG_TEST_CF_PASSWORD=$GW_PW
+        export SPRIG_TEST_M7_DRAIN=$h:$("$STACK" port 1 mysql),$h:$("$STACK" port 1 http),$h:$("$STACK" port 1 readyz),$h:$("$STACK" port 2 mysql),$h:$("$STACK" port 2 http),$h:$("$STACK" port 2 readyz)
+        tests sprig-gateway studio_cursor_forward_live
+        # Last: the drained gateway 1 exits.
+        tests sprig-gateway drain_live
+        ;;
+    soak)
+        need_cmd openssl
+        STACK_STARTED=1
+        "$STACK" up 1
+        "$STACK" tenant m7a "$GW_PW" >/dev/null
+        local c h=127.0.0.1
+        c=$(mktemp -d)
+        soak_certs "$c"
+        "$STACK" setdc tls.bundles.default.cert_path "\"$c/server.pem\""
+        "$STACK" setdc tls.bundles.default.key_path "\"$c/server-key.pem\""
+        "$STACK" setdc listener.https.bind "\"127.0.0.1:$((B_PORT + 108))\""
+        "$STACK" setdc listener.https.enabled true
+        sleep 3
+        local st
+        st=${SPRIG_LIVE_STATE:-$ROOT/target/live-stack}
+        export SPRIG_TEST_M7_SOAK=$h:$("$STACK" port 1 mysql),$h:$("$STACK" port 1 http),$h:$((B_PORT + 108))
+        export SPRIG_SOAK_CERTS=$c SPRIG_SOAK_PID=$(cat "$st/gw1.pid") SPRIG_SOAK_SECONDS=${SPRIG_SOAK_SECONDS:-600}
+        tests sprig-gateway soak_live -- --nocapture
         ;;
     *) die "unknown suite $1 (run.sh list)" ;;
     esac

@@ -2067,22 +2067,6 @@ impl PassSession {
                         );
                     }
                 }
-                // Stored code over tables with policy views reads those views
-                // from its creation on, whoever calls it first.
-                if outcome.version.is_some()
-                    && matches!(
-                        &stmt,
-                        DdlStatement::CreateObject {
-                            kind: sprig_catalog::store::ObjectKind::View
-                                | sprig_catalog::store::ObjectKind::Procedure
-                                | sprig_catalog::store::ObjectKind::Function
-                                | sprig_catalog::store::ObjectKind::Trigger,
-                            ..
-                        }
-                    )
-                {
-                    Box::pin(self.rls_wire_code()).await;
-                }
                 // Dropping the current database leaves the session without
                 // one, as on MySQL.
                 if let DdlStatement::DropDatabase { name, .. } = &stmt

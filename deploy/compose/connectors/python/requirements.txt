@@ -1,6 +1,0 @@
-PyMySQL==1.2.3
-cryptography==46.0.3
-mysqlclient==2.3.0
-SQLAlchemy==2.0.44
-greenlet==3.2.4
-typing_extensions==4.15.0

@@ -898,7 +898,7 @@ async fn raw_handshake_refusals() {
 /// password works like the real servers'.
 ///
 /// `SPRIG_TEST_LOGIN_MATRIX=127.0.0.1:24356,127.0.0.1:24357` (the two
-/// personas' listeners; `gateway-dev.sh` tenants acme and globex), and
+/// personas' listeners; `tools/live/stack.sh` tenants acme and globex), and
 /// optionally `SPRIG_TEST_LOGIN_NOPW` naming a login whose password is
 /// empty. Each case uses its own connection and the failures stay under
 /// `auth.ip_failures_per_minute` per run of one listener.

@@ -5,16 +5,12 @@
   "search.exclude": {
     "**/target": true,
     "**/node_modules": true,
-    "studio/dist": true,
-    "deploy/compose/.gateway-dev": true,
-    "deploy/compose/m07/.state": true
+    "studio/dist": true
   },
   "files.watcherExclude": {
     "**/target/**": true,
     "**/node_modules/**": true,
-    "studio/dist/**": true,
-    "deploy/compose/.gateway-dev/**": true,
-    "deploy/compose/m07/.state/**": true
+    "studio/dist/**": true
   },
   "search.followSymlinks": false,
   "rust-analyzer.files.excludeDirs": ["target", "studio/node_modules"],

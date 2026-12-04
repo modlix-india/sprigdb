@@ -348,7 +348,9 @@ impl RaftConfig {
     /// check twice with no responses stepped in between. Half the shortest
     /// election timeout: one turn never starts an election or a step-down
     /// by itself, and a leader slowed to a turn per few ticks still sends
-    /// a heartbeat every turn.
+    /// a heartbeat every turn. A replica whose election timer those frames
+    /// restarted (its leader's message, a vote it granted) counts none of
+    /// the turn's ticks: they passed before it heard (SE1580).
     #[must_use]
     pub fn max_turn_ticks(&self) -> u32 {
         u32::try_from(self.election_ticks / 2)

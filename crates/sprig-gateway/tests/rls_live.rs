@@ -18,8 +18,8 @@
 //! `EXPLAIN`.
 //!
 //! ```sh
-//! source target/agent-rls/env.sh && deploy/compose/gateway-dev.sh up
-//! export SPRIG_TEST_RLS=127.0.0.1:27306,127.0.0.1:27307   # both personas
+//! tools/live/stack.sh up && tools/live/stack.sh tenant acme sprig-dev-app
+//! export SPRIG_TEST_RLS=127.0.0.1:45106,127.0.0.1:45107   # both personas
 //! cargo test -p sprig-gateway --test rls_live -- --nocapture --test-threads 1
 //! ```
 //!

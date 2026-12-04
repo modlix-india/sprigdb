@@ -48,7 +48,19 @@ tools/live/run.sh mongo            # + the stack and a reference MongoDB 7.0.48 
 tools/live/run.sh elle             # three gateways, placement on: Elle list-append on both SQL ports (SE1106)
 tools/live/run.sh isolation        # three gateways, tenants isoa and isob: no physical name leaks, object settings on every gateway, grants and revokes across gateways
 tools/live/run.sh kafka            # + the stack and its Kafka port: sprig-proto-kafka's 8 live tests (SPRIG_LIVE_GATEWAYS=3: three gateways)
+tools/live/run.sh gateway          # one gateway and a worker: sprig-gateway's live tests that ran on the MariaDB Compose stack before (SE1501)
+tools/live/run.sh gateway3         # three gateways: the ones that need a second gateway (a forwarded Studio cursor, a drain)
+tools/live/run.sh soak             # soak_live for SPRIG_SOAK_SECONDS (default 600): rebinds, certificate rotation, live settings under load
 ```
+
+The `gateway` suites make what those tests expected of a private
+deployment: tenants `acme` and `globex` (login `app`, password
+`sprig-dev-app`) and the child tenants the inheritance tests read, `app`
+holding `SPRIG_SINK_ADMIN`, the database `gwbig`, acme's Redis database (a
+first Redis command), `sink.internal_destinations` covering loopback,
+`api.stream.heartbeat_seconds = 1`, and HTTPS on gateway 1 (`B`+108). The
+binaries they run are `GATEWAY_TESTS` in `run.sh`; `tools/live/stack.sh
+setdc` is the dc-setting command the tests call.
 
 The `kafka` suite makes what those tests read before it runs them: TLS
 (optional) on the Kafka port, a database, a user with a retained second
@@ -105,8 +117,10 @@ cargo test -p <crate> --test <file> -- --ignored <test name>
 
 CI's MariaDB jobs `integration`, `three-dc`, `connectors`, `m03` and `m04`
 were removed with the MariaDB backend, and `studio-e2e` runs on this stack
-(`studio-e2e.sh`). The tests that check engine behaviour are being ported
-to suites here; the ones that need MariaDB go with its code.
+(`studio-e2e.sh`). sprig-gateway's tests that checked engine behaviour on
+the old Compose stack run in the `gateway`, `gateway3` and `soak` suites
+(SE1501); the ones that needed MariaDB itself were deleted. Those that
+still fail on the engine are listed in SE1501 with what they hit.
 
 Some tests are not marked, on purpose: child processes that a kill test
 starts through the test harness (`*_child`), tools that run through the

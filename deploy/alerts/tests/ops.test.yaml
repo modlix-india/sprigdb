@@ -1,87 +1,9 @@
-# promtool test rules: replication lag, stuck data movement, the audit
-# pipeline, certificates, etcd, backups, thrashing and paused sinks.
+# promtool test rules: the audit pipeline, certificates, etcd, backups,
+# paused sinks and the storage engine's nodes.
 rule_files:
   - ../sprig-ops.rules.yaml
 evaluation_interval: 1m
 tests:
-  - interval: 1m
-    input_series:
-      - series: 'sprig_backend_replica_lag_seconds{cluster="dc-a-c2",node="n2",instance="gw-1"}'
-        values: '45x30'
-      - series: 'sprig_backend_replica_lag_seconds{cluster="dc-a-c2",node="n3",instance="gw-1"}'
-        values: '0x30'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: SprigReplicaLagHigh
-        exp_alerts:
-          - exp_labels: { severity: ticket, cluster: dc-a-c2, node: n2 }
-            exp_annotations:
-              summary: A replica is more than 30 s behind; reads leave it
-              runbook: "Reads already avoid this replica. Check the replica's replication threads and errors (SHOW REPLICA STATUS), its disk and network, and long transactions on the writer; sprigctl cluster show <cluster> lists each node's lag"
-      - eval_time: 10m
-        alertname: SprigReplicaLagCritical
-        exp_alerts: []
-
-  - interval: 1m
-    input_series:
-      - series: 'sprig_backend_replica_lag_seconds{cluster="dc-a-c2",node="n2",instance="gw-1"}'
-        values: '400x30'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: SprigReplicaLagCritical
-        exp_alerts:
-          - exp_labels: { severity: page, cluster: dc-a-c2, node: n2 }
-            exp_annotations:
-              summary: A replica is more than 5 minutes behind
-              runbook: "Check the replica's replication threads and errors (SHOW REPLICA STATUS), its disk and network, and long transactions on the writer; sprigctl cluster show <cluster> lists each node's lag; if it can't catch up, rebuild it with sprigctl cluster rebuild"
-
-  # A move in catch-up whose lag stays above 10 minutes.
-  - interval: 1m
-    input_series:
-      - series: 'sprig_mover_catchup_lag_seconds{instance="worker-1"}'
-        values: '900x40'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: SprigMoverStuck
-        exp_alerts: []
-      - eval_time: 30m
-        alertname: SprigMoverStuck
-        exp_alerts:
-          - exp_labels: { severity: page }
-            exp_annotations:
-              summary: Data movement is stuck
-              runbook: "sprigctl job list and sprigctl job show <id> show the job and its phase; check the source's binlog retention, the target's disk and the worker's logs; sprigctl job cancel <id> gives a job up before its cutover"
-
-  # A running move that copied and applied nothing for an hour.
-  - interval: 1m
-    input_series:
-      - series: 'sprig_controller_jobs{kind="move_shard",state="running"}'
-        values: '1x120'
-      - series: 'sprig_mover_copy_rows_total{instance="worker-1"}'
-        values: '500x120'
-    alert_rule_test:
-      - eval_time: 90m
-        alertname: SprigMoverStuck
-        exp_alerts:
-          - exp_labels: { severity: page }
-            exp_annotations:
-              summary: Data movement is stuck
-              runbook: "sprigctl job list and sprigctl job show <id> show the job and its phase; check the source's binlog retention, the target's disk and the worker's logs; sprigctl job cancel <id> gives a job up before its cutover"
-
-  # The same move making progress: quiet.
-  - interval: 1m
-    input_series:
-      - series: 'sprig_controller_jobs{kind="move_shard",state="running"}'
-        values: '1x120'
-      - series: 'sprig_mover_copy_rows_total{instance="worker-1"}'
-        values: '0+100x120'
-      - series: 'sprig_mover_catchup_lag_seconds{instance="worker-1"}'
-        values: '2x120'
-    alert_rule_test:
-      - eval_time: 90m
-        alertname: SprigMoverStuck
-        exp_alerts: []
-
   - interval: 1m
     input_series:
       - series: 'sprig_audit_spool_bytes{instance="gw-1"}'
@@ -115,8 +37,6 @@ tests:
         values: '864000x120'
       - series: 'etcd_server_has_leader{instance="etcd-1"}'
         values: '0x10'
-      - series: 'sprig_balancer_moves_reverted_total{instance="ctl-1",after_recovery="false"}'
-        values: '0 0 1 1 1'
     alert_rule_test:
       - eval_time: 70m
         alertname: CertificateExpiring
@@ -135,13 +55,6 @@ tests:
             exp_annotations:
               summary: An etcd member has no leader
               runbook: "etcd lost quorum: restart or replace members; never force a new etcd cluster while a majority might still be alive"
-      - eval_time: 4m
-        alertname: SprigThrashing
-        exp_alerts:
-          - exp_labels: { severity: ticket, instance: ctl-1, after_recovery: "false" }
-            exp_annotations:
-              summary: An automatic loop is undoing its own decisions
-              runbook: "sprigctl explain decision shows the reverted actions and their evidence; set the loop to recommend or off at the narrowest scope (for example balancer.mode) until its inputs settle"
 
   # etcd database size. etcd-1 is large and mostly free space;
   # etcd-2 grows 4 MiB an hour (69,905 bytes a minute) without compaction;

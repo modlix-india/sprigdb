@@ -4,9 +4,8 @@
 //! answers and privileges.
 //!
 //! ```sh
-//! deploy/compose/gateway-dev.sh up     # catalog mode, tenant acme
-//! # plus listener.http.* (plain HTTP) and listener.mongo.* bound and enabled
-//! export SPRIG_TEST_LANG_GATEWAY=127.0.0.1:13306,127.0.0.1:8080,127.0.0.1:27018  # mysql, http, mongo
+//! tools/live/stack.sh up && tools/live/stack.sh tenant acme sprig-dev-app
+//! export SPRIG_TEST_LANG_GATEWAY=127.0.0.1:45106,127.0.0.1:45101,127.0.0.1:45104  # mysql, http, mongo
 //! cargo test -p sprig-gateway --test language_live -- --nocapture --test-threads 1
 //! ```
 //!

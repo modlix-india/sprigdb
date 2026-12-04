@@ -3,11 +3,12 @@
 //! carries the request) finishes its in-flight work, while new requests go
 //! to the other gateway.
 //!
+//! `tools/live/run.sh gateway3` runs it on the engine stack; by hand:
+//!
 //! ```sh
-//! deploy/compose/m07/stack.sh up      # gateways m7-gw-1 and m7-gw-2
 //! export SPRIG_TEST_M7_DRAIN=127.0.0.1:19306,127.0.0.1:19080,127.0.0.1:19190,127.0.0.1:19316,127.0.0.1:19090,127.0.0.1:19191
 //! cargo test -p sprig-gateway --test drain_live -- --nocapture
-//! deploy/compose/m07/stack.sh gateway 1 start    # the drained gateway exits
+//! tools/live/stack.sh start gw1     # the drained gateway exits
 //! ```
 //!
 //! The variable lists gateway 1's MySQL, HTTP and telemetry addresses, then

@@ -16,17 +16,18 @@
 //!
 //! #[test]
 //! #[ignore = "live: needs SPRIG_TEST_DOCKER; tools/live/README.md"]
-//! fn three_dcs_come_up() {
+//! fn hello_comes_up() {
 //!     require_env!(skip::DOCKER);
-//!     let stack = ComposeProject::three_dc().up().unwrap();
-//!     let addr = stack.port("mum1-db-1", 3306).unwrap();
-//!     assert!(addr.ends_with(":34106"));
+//!     let stack = ComposeProject::new("crates/sprig-testkit/tests/fixtures/hello.yaml")
+//!         .up()
+//!         .unwrap();
+//!     assert_eq!(stack.ps().unwrap().len(), 1);
 //! }   // `down -v` here
 //! ```
 //!
-//! Compose files with fixed host ports (both files in `deploy/compose/`)
-//! can run once per machine at a time, so give such a project a fixed name
-//! and don't run two tests on it in parallel.
+//! Compose files with fixed host ports (`deploy/compose/compose.yaml`'s
+//! toxiproxy) can run once per machine at a time, so give such a project a
+//! fixed name and don't run two tests on it in parallel.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -36,12 +37,8 @@ use std::time::Duration;
 
 use sprig_common::{Result, SprigError};
 
-use crate::env::workspace_root;
 use crate::skip;
-use crate::util::{Retry, unique_name};
-
-/// The project name of the three-DC layout.
-pub const THREE_DC_PROJECT: &str = "sprigdb-3dc";
+use crate::util::{Retry, unique_name, workspace_root};
 
 /// `deploy/compose/` in this workspace.
 #[must_use]
@@ -86,13 +83,6 @@ impl ComposeProject {
             vars: Vec::new(),
             wait_timeout: Duration::from_secs(300),
         }
-    }
-
-    /// The three-DC layout, `deploy/compose/compose.3dc.yaml`, under its
-    /// fixed project name [`THREE_DC_PROJECT`].
-    #[must_use]
-    pub fn three_dc() -> Self {
-        Self::new(compose_dir().join("compose.3dc.yaml")).name(THREE_DC_PROJECT)
     }
 
     /// Adds another Compose file, merged over the earlier ones.
@@ -464,8 +454,8 @@ mod tests {
     fn command_carries_project_files_and_profiles() {
         let p = ComposeProject::new("deploy/compose/compose.yaml")
             .name("p1")
-            .profile("single")
-            .var("MARIADB_IMAGE", "mariadb:12.3");
+            .profile("faults")
+            .var("TOXIPROXY_IMAGE", "ghcr.io/shopify/toxiproxy:2.12.0");
         let c = p.command();
         let args: Vec<String> = c
             .get_args()
@@ -473,8 +463,8 @@ mod tests {
             .collect();
         assert_eq!(&args[..3], ["compose", "-p", "p1"]);
         assert!(args[4].ends_with("deploy/compose/compose.yaml"));
-        assert_eq!(&args[5..], ["--profile", "single"]);
-        assert!(c.get_envs().any(|(k, _)| k == "MARIADB_IMAGE"));
+        assert_eq!(&args[5..], ["--profile", "faults"]);
+        assert!(c.get_envs().any(|(k, _)| k == "TOXIPROXY_IMAGE"));
     }
 
     #[test]
@@ -482,6 +472,5 @@ mod tests {
         let a = ComposeProject::new("x.yaml");
         let b = ComposeProject::new("x.yaml");
         assert_ne!(a.project_name(), b.project_name());
-        assert_eq!(ComposeProject::three_dc().project_name(), THREE_DC_PROJECT);
     }
 }

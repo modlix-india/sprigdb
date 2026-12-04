@@ -1,52 +1,9 @@
-# SprigDB operational alerts: replication lag, stuck data movement, metadata propagation,
-# the audit pipeline, certificates, etcd, cluster health, stream sequencers
-# and thrashing.
+# SprigDB operational alerts: metadata propagation, sinks, the audit pipeline,
+# certificates, etcd, backups, traces and the storage engine's nodes.
 # Tested with `promtool test rules` (deploy/alerts/test.sh).
 groups:
-  - name: sprig-replication
+  - name: sprig-metadata
     rules:
-      - alert: SprigReplicaLagHigh
-        expr: max by (cluster, node) (sprig_backend_replica_lag_seconds) > 30
-        for: 5m
-        labels: { severity: ticket }
-        annotations:
-          summary: A replica is more than 30 s behind; reads leave it
-          runbook: "Reads already avoid this replica. Check the replica's replication threads and errors (SHOW REPLICA STATUS), its disk and network, and long transactions on the writer; sprigctl cluster show <cluster> lists each node's lag"
-      - alert: SprigReplicaLagCritical
-        expr: max by (cluster, node) (sprig_backend_replica_lag_seconds) > 300
-        for: 5m
-        labels: { severity: page }
-        annotations:
-          summary: A replica is more than 5 minutes behind
-          runbook: "Check the replica's replication threads and errors (SHOW REPLICA STATUS), its disk and network, and long transactions on the writer; sprigctl cluster show <cluster> lists each node's lag; if it can't catch up, rebuild it with sprigctl cluster rebuild"
-      - alert: SprigClusterNoWriter
-        expr: max by (cluster) (sprig_cluster_health_state) == 2
-        for: 1m
-        labels: { severity: page }
-        annotations:
-          summary: A cluster has no writer
-          runbook: "sprigctl cluster show <cluster> gives the reason. Primary and replicas: SprigDB promotes a replica unless failover is blocked (data-loss limit or manual mode). Galera: quorum is lost; restore nodes, or bootstrap the node with the highest seqno only once the others are certainly down"
-
-  - name: sprig-movement
-    rules:
-      # A move, split, merge or migration that stopped making progress:
-      # catch-up lag stays high, or jobs run but no row was copied or
-      # applied for an hour.
-      - alert: SprigMoverStuck
-        expr: |
-          max(sprig_mover_catchup_lag_seconds) > 600
-          or
-          (
-            sum(sprig_controller_jobs{kind=~"move_shard|split_shard|merge_shards|rekey|tenant_migration", state="running"}) > 0
-            and on ()
-            ((sum(increase(sprig_mover_copy_rows_total[1h])) or vector(0))
-              + (sum(increase(sprig_mover_apply_rows_total[1h])) or vector(0))) == 0
-          )
-        for: 15m
-        labels: { severity: page }
-        annotations:
-          summary: Data movement is stuck
-          runbook: "sprigctl job list and sprigctl job show <id> show the job and its phase; check the source's binlog retention, the target's disk and the worker's logs; sprigctl job cancel <id> gives a job up before its cutover"
       - alert: SprigMetaPropagationSlow
         expr: max(sprig_meta_cache_staleness_seconds) > 2
         for: 5m
@@ -172,19 +129,6 @@ groups:
           summary: Trace spans are being dropped (collector down or too slow)
           runbook: "The trace collector is down or too slow: check telemetry.otlp_endpoint and the collector"
 
-  - name: sprig-thrash
-    rules:
-      # The balancer counts the moves it undoes. DC migrations and
-      # split/merge don't count theirs yet, so they can't be alerted on.
-      - alert: SprigThrashing
-        expr: |
-          increase(sprig_balancer_moves_reverted_total[6h]) > 0
-        labels: { severity: ticket }
-        annotations:
-          summary: An automatic loop is undoing its own decisions
-          runbook: "sprigctl explain decision shows the reverted actions and their evidence; set the loop to recommend or off at the narrowest scope (for example balancer.mode) until its inputs settle"
-
-  # Storage engine nodes (N1): copies, leaders, clocks.
   - name: sprig-nodes
     rules:
       # A unit led on some node has a voter on a dead or removed node: its

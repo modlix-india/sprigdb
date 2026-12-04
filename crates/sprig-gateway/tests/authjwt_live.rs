@@ -30,8 +30,8 @@
 //! cargo test -p sprig-gateway --test authjwt_live -- --nocapture --test-threads 1
 //! ```
 //!
-//! Tenant `acme` with `app` (password `sprig-dev-app`), as gateway-dev.sh
-//! makes it. Skipped without `AJ_MYSQL`.
+//! Tenant `acme` with `app` (password `sprig-dev-app`), as `tools/live/stack.sh
+//! tenant acme sprig-dev-app` makes it. Skipped without `AJ_MYSQL`.
 
 #![allow(
     clippy::unwrap_used,

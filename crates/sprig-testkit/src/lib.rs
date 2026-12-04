@@ -4,9 +4,6 @@
 //!
 //! Modules:
 //!
-//! - [`env`](mod@env): [`Env`], a description of a test environment (data centers,
-//!   MariaDB clusters with their topology and endpoints, etcd tiers), read
-//!   from `SPRIG_TEST_*` variables or a TOML file;
 //! - [`skip`]: the `SPRIG_TEST_*` convention and [`require_env!`], which
 //!   fails a live test run without its environment (live tests are
 //!   `#[ignore]`d, so plain runs list them as skipped);
@@ -41,13 +38,10 @@
 //! ```
 
 pub mod compose;
-pub mod connectors;
-pub mod env;
 pub mod faults;
 pub mod sim;
 pub mod skip;
 pub mod util;
 
 pub use compose::{ComposeProject, ComposeStack};
-pub use env::{ClusterEnv, DcEnv, Env, Link, Topology};
-pub use util::{Retry, TempDir, unique_ident, unique_name};
+pub use util::{Retry, TempDir, unique_ident, unique_name, workspace_root};

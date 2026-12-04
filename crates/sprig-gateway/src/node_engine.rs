@@ -47,6 +47,16 @@
 //!   the stream's segments refer to the same bytes instead of copying them
 //!   (default `true`; `false` writes the batch into both, as before; blobs
 //!   already written are still read).
+//! - `SPRIGDB_ENGINE_BLOB_POOL_FILES`, `SPRIGDB_ENGINE_BLOB_POOL_MAX_FILES`,
+//!   `SPRIGDB_ENGINE_BLOB_POOL_MB_S`: a note blob file (64 MiB) that no log
+//!   entry or segment needs any more is kept in a pool and written again in
+//!   place, so the syncs of a stream append don't wait for a file system
+//!   journal commit (SE1450). The node writes `..._FILES` pool files of
+//!   zeros ahead while no stream append has come for 2 s, at most
+//!   `..._MB_S` MiB/s, so a fresh node gains too (default 32, about
+//!   2 GiB; `0` writes none ahead); the pool keeps at most `..._MAX_FILES`
+//!   files, freed and written ahead together (default 32, about 2 GiB;
+//!   `0`: freed files are deleted, as before). Default pace 32 MiB/s.
 //! - `SPRIGDB_ENGINE_STREAM_COMPRESS`: a stream batch that arrives
 //!   uncompressed goes into the log LZ4-compressed when that makes it an
 //!   eighth smaller (default `true`; `false` stores it as it arrives).
@@ -145,6 +155,12 @@ pub const RAFT_APPLY_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_APPLY_THREAD";
 pub const RAFT_RESTORE_THREAD_VAR: &str = "SPRIGDB_ENGINE_RAFT_RESTORE_THREAD";
 /// The variable that turns writing stream appends once off (`false`).
 pub const STREAM_WRITE_ONCE_VAR: &str = "SPRIGDB_ENGINE_STREAM_WRITE_ONCE";
+/// Note blob pool files written ahead while idle (SE1450).
+pub const BLOB_POOL_FILES_VAR: &str = "SPRIGDB_ENGINE_BLOB_POOL_FILES";
+/// Note blob pool files kept at most (SE1450).
+pub const BLOB_POOL_MAX_FILES_VAR: &str = "SPRIGDB_ENGINE_BLOB_POOL_MAX_FILES";
+/// The pace of writing note blob pool files ahead, MiB/s (SE1450).
+pub const BLOB_POOL_MB_S_VAR: &str = "SPRIGDB_ENGINE_BLOB_POOL_MB_S";
 /// The variable that turns LZ4 on uncompressed stream batches off
 /// (`false`).
 pub const STREAM_COMPRESS_VAR: &str = "SPRIGDB_ENGINE_STREAM_COMPRESS";
@@ -764,6 +780,22 @@ pub const SIM_SYNC_SERIAL_VAR: &str = "SPRIGDB_ENGINE_SIM_SYNC_SERIAL";
 /// is a full flush of the whole drive (`F_FULLFSYNC`), so overlapping them
 /// gains nothing there (measured 10% slower); everywhere else, and with
 /// simulated syncs, [`sprig_raft::logstore::SYNC_PIPELINE`].
+/// The note blob pool's settings ([`BLOB_POOL_FILES_VAR`] and the two
+/// beside it); a value that isn't a number keeps the default.
+fn blob_pool_from_env() -> sprig_engine::log::blobs::PoolConfig {
+    let d = sprig_engine::log::blobs::PoolConfig::DEFAULT;
+    let num = |var: &str| -> Option<u64> { std::env::var(var).ok()?.trim().parse().ok() };
+    sprig_engine::log::blobs::PoolConfig {
+        ahead_files: num(BLOB_POOL_FILES_VAR)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(d.ahead_files),
+        max_files: num(BLOB_POOL_MAX_FILES_VAR)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(d.max_files),
+        mb_per_sec: num(BLOB_POOL_MB_S_VAR).unwrap_or(d.mb_per_sec),
+    }
+}
+
 fn default_sync_pipeline() -> usize {
     if cfg!(target_os = "macos") && !sprig_engine::log::syncs_simulated() {
         0
@@ -1294,6 +1326,7 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
         write_once,
     )
     .map_err(|e| raft_err(format!("note blobs in {}: {e}", notes_dir.display())))?;
+    blobs.set_pool(blob_pool_from_env());
     store.set_note_blobs(Arc::clone(&blobs));
     let _ = NOTE_BLOBS.set(blobs);
     let placed = placement_from_env();

@@ -17,7 +17,7 @@
 //! `sni.localhost`, whose names resolve to the loopback address on macOS
 //! and with systemd-resolved), `SPRIG_TEST_WIREUP_PASSWORD` (the `app`
 //! users' password, default `sprig-dev-app`). The deployment's tenants are
-//! `acme` and `globex`, each with the user `app` (gateway-dev.sh).
+//! `acme` and `globex`, each with the user `app` (`tools/live/stack.sh tenant`).
 
 #![allow(
     clippy::unwrap_used,

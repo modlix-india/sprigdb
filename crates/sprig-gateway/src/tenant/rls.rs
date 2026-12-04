@@ -1807,58 +1807,13 @@ pub fn hidden_of(tenant: u64, object: u64) -> Option<Arc<Vec<String>>> {
         .cloned()
 }
 
-/// Key-value element tables with policy views, by (tenant, key table's
-/// object): each element table's name and its invisible columns (lower
-/// case), as the last check of the key table's shards found them.
-type Elements = std::sync::Mutex<HashMap<(u64, u64), ElementViews>>;
-
-/// [`elements_of`]: (element table, its invisible columns).
-pub type ElementViews = Arc<Vec<(String, Vec<String>)>>;
-
-fn elements() -> &'static Elements {
-    static V: std::sync::OnceLock<Elements> = std::sync::OnceLock::new();
-    V.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-/// Records key table `object`'s element tables that have policy views
-/// (none: an empty list, so [`elements_of`] tells a table checked from
-/// one not checked yet).
-pub fn elements_set(tenant: u64, object: u64, tables: Vec<(String, Vec<String>)>) {
-    elements()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((tenant, object), Arc::new(tables));
-}
-
-/// Key table `object`'s element tables with policy views (see
-/// [`elements_set`]); `None` until a check of its shards on this gateway.
-pub fn elements_of(tenant: u64, object: u64) -> Option<ElementViews> {
-    elements()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(tenant, object))
-        .cloned()
-}
-
-/// Accounts (`t42_u7`) defining wrapped definer routines, by tenant: the
-/// catalog version they were last looked up at, and the accounts (those
-/// repoint wrapped since are added at once).
+/// Accounts (`t42_u7`) defining engine definer routines, by tenant: the
+/// catalog version they were last looked up at, and the accounts.
 type Definers = std::sync::Mutex<HashMap<u64, (u64, std::collections::BTreeSet<String>)>>;
 
 fn definers() -> &'static Definers {
     static V: std::sync::OnceLock<Definers> = std::sync::OnceLock::new();
     V.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-/// Notes that `account` defines a wrapped definer routine of `tenant`.
-pub fn definer_note(tenant: u64, account: &str) {
-    definers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(tenant)
-        .or_insert((0, std::collections::BTreeSet::new()))
-        .1
-        .insert(account.to_owned());
 }
 
 /// The accounts defining `SQL SECURITY DEFINER` routines of a tenant
@@ -1995,122 +1950,6 @@ pub fn views_on(svc: &super::TenantServices, cat: &TenantCatalog, object: Object
         .is_some_and(|o| enforcement(svc, cat, o.db_id) == "views")
 }
 
-/// The user whose account defines `object`'s policy view: it must read
-/// and write the table itself (unbound by its policies) and call the
-/// context function. `prefer` (the user changing the policies) when it
-/// qualifies, else the live user with the lowest id that does, else
-/// `prefer` (reads through the view then fail closed, 1142).
-#[must_use]
-pub fn view_definer(
-    cat: &TenantCatalog,
-    object: ObjectId,
-    prefer: sprig_common::ids::UserId,
-) -> sprig_common::ids::UserId {
-    use sprig_auth::authz::CompiledPrivileges;
-    let (Some(state), Some(auth)) = (AuthzState::of(cat), TenantAuth::of(cat)) else {
-        return prefer;
-    };
-    let Some(obj) = cat.objects.get(object) else {
-        return prefer;
-    };
-    let Some(db) = cat.databases.get(obj.db_id) else {
-        return prefer;
-    };
-    let fits = |u: sprig_common::ids::UserId| {
-        let roles = state.granted_roles(u);
-        let c = CompiledPrivileges::compile(state, u, &roles);
-        if c.everything {
-            return true;
-        }
-        let t = Target::Object {
-            db_key: &db.name_key,
-            db: obj.db_id,
-            object,
-        };
-        let r = sprig_auth::authz::rls::compile(cat, &c, u);
-        [
-            Action::Select,
-            Action::Insert,
-            Action::Update,
-            Action::Delete,
-        ]
-        .iter()
-        .all(|a| c.allows(*a, t))
-            && !r.tables.contains_key(&object)
-    };
-    if fits(prefer) {
-        return prefer;
-    }
-    let mut ids: Vec<_> = auth.users().map(|u| u.row.user_id).collect();
-    ids.sort_unstable();
-    ids.into_iter().find(|u| fits(*u)).unwrap_or(prefer)
-}
-
-/// The views a bound session's statements read instead of its protected
-/// tables: tables that bind it, whose checks (triggers and views) are
-/// deployed, with `rls.backend_enforcement = views`. `None` when there
-/// are none.
-#[must_use]
-pub fn view_swap(
-    ts: &TenantSession,
-    cat: &TenantCatalog,
-    rls: &SessionRls,
-) -> Option<Arc<sprig_sql::rls::views::ViewSwap>> {
-    let svc = ts.services();
-    let mut v = sprig_sql::rls::views::ViewSwap {
-        tenant: ts.tenant.0,
-        ..Default::default()
-    };
-    for t in rls.tables.values() {
-        if !t.checks_deployed || !views_on(svc, cat, t.object) {
-            continue;
-        }
-        let Some(o) = cat.objects.get(t.object) else {
-            continue;
-        };
-        let view = sprig_sql::rls::views::view_name(&o.name, t.object.0);
-        if let Some(cols) = hidden_of(ts.tenant.0, t.object.0) {
-            v.hidden.insert(
-                view.clone(),
-                (
-                    sprig_sql::rls::views::hidden_view_name(&o.name, t.object.0),
-                    cols.to_vec(),
-                ),
-            );
-        }
-        v.tables
-            .entry(o.db_id.0)
-            .or_default()
-            .insert(o.name.to_lowercase(), view);
-        // A key-value namespace's element tables read their own
-        // policy views, which apply the key table's policies.
-        for (e, cols) in elements_of(ts.tenant.0, t.object.0)
-            .iter()
-            .flat_map(|x| x.iter())
-        {
-            let ev = sprig_sql::rls::views::view_name(e, t.object.0);
-            if !cols.is_empty() {
-                v.hidden.insert(
-                    ev.clone(),
-                    (
-                        sprig_sql::rls::views::hidden_view_name(e, t.object.0),
-                        cols.clone(),
-                    ),
-                );
-            }
-            v.tables
-                .entry(o.db_id.0)
-                .or_default()
-                .insert(e.to_lowercase(), ev);
-        }
-    }
-    if v.tables.is_empty() {
-        return None;
-    }
-    v.temporary = ts.temp.iter().map(|(_, n)| n.clone()).collect();
-    Some(Arc::new(v))
-}
-
 /// DDL texts of views and routines by (tenant, object, schema version).
 type DdlCache = std::sync::Mutex<HashMap<(u64, u64, u64), Arc<str>>>;
 
@@ -2146,31 +1985,6 @@ pub struct Tainted {
     pub names: HashSet<String>,
     /// The code objects among them.
     pub code: Vec<TaintedCode>,
-    words: Vec<(String, Option<HashSet<String>>)>,
-    triggers: Vec<(String, Option<String>)>,
-}
-
-impl Tainted {
-    /// The names again, after the code in `safe` was pointed at the policy
-    /// views: only what still reaches a protected table unfiltered (code
-    /// not in `safe`, and what names it) stays.
-    pub fn without(&mut self, safe: &HashSet<ObjectId>) {
-        let seeds: HashSet<String> = self
-            .code
-            .iter()
-            .filter(|c| !safe.contains(&c.object))
-            .map(|c| c.name.to_lowercase())
-            .collect();
-        let mut out = closure(&self.words, seeds);
-        for (t, parent) in &self.triggers {
-            if out.contains(t)
-                && let Some(p) = parent
-            {
-                out.insert(p.clone());
-            }
-        }
-        self.names = out;
-    }
 }
 
 /// The names in `bodies` that reach `bad` (transitively).
@@ -2347,8 +2161,6 @@ pub async fn tainted(
     Ok(Tainted {
         names: out,
         code: tainted_code,
-        words: bodies,
-        triggers,
     })
 }
 

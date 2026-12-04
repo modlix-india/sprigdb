@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generates SprigDB's Grafana dashboards and checks them.
 
-    deploy/dashboards/gen.py          # write fleet.json, dc.json, cluster.json,
-                                      # tenant.json, data-movement.json
+    deploy/dashboards/gen.py          # write fleet.json, dc.json, tenant.json,
+                                      # approvals.json
     deploy/dashboards/gen.py --check  # fail if a file is stale, or if a
                                       # dashboard or alert rule names a
                                       # sprig_* metric no crate emits
@@ -237,43 +237,6 @@ def dc():
     return b
 
 
-def cluster():
-    b = Board("sprig-cluster", "SprigDB cluster", "One MariaDB cluster: health, nodes, lag, pools.",
-              [("cluster", "label_values(sprig_backend_node_up, cluster)", False)])
-    sel = 'cluster="$cluster"'
-    b.row("Health")
-    b.panel("Health state", [(f'max(sprig_cluster_health_state{{{sel}}})', "state")], kind="stat", w=6, h=5,
-            description="0 healthy, 1 degraded, 2 no writer, 3 unknown.",
-            thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1},
-                        {"color": "red", "value": 2}])
-    b.panel("Nodes up", [(f'min by (node) (sprig_backend_node_up{{{sel}}})', "{{node}}")], kind="stat", w=6, h=5)
-    b.panel("Semi-sync", [(f'max(sprig_cluster_semi_sync_status{{{sel}}})', "active")], kind="stat", w=6, h=5)
-    b.panel("Disk full (placement)", [(f'max(sprig_balancer_cluster_full_ratio{{{sel}}})', "full")],
-            unit="percentunit", kind="stat", w=6, h=5, thresholds=GREEN_RED(0.8))
-    b.row("Replication and routing")
-    b.panel("Replica lag", [(f'max by (node) (sprig_backend_replica_lag_seconds{{{sel}}})', "{{node}}")],
-            unit="s", w=12, thresholds=GREEN_RED(30))
-    b.panel("Writer changes and GTID wait timeouts", [
-        (f'sum(increase(sprig_backend_writer_changes_total{{{sel}}}[1h]))', "writer changes"),
-        (f'sum(rate(sprig_backend_gtid_wait_timeouts_total{{{sel}}}[5m]))', "GTID wait timeouts/s"),
-    ], w=12)
-    b.row("Pools")
-    b.panel("Pool connections", [(f'sum by (state) (sprig_backend_pool_connections{{{sel}}})', "{{state}}")])
-    b.panel("Pool wait p99", [(
-        f'histogram_quantile(0.99, sum by (le) (rate(sprig_backend_pool_wait_seconds_bucket{{{sel}}}[5m])))', "p99")],
-        unit="s")
-    b.panel("Backend failures", [(f'sum by (kind) (rate(sprig_backend_failures_total{{{sel}}}[5m]))', "{{kind}}")],
-            unit="ops")
-    b.panel("State syncs", [(f'sum by (kind) (rate(sprig_backend_state_syncs_total{{{sel}}}[5m]))', "{{kind}}")],
-            unit="ops")
-    b.panel("Probe duration and failures", [
-        (f'max(sprig_cluster_probe_duration_seconds{{{sel},quantile="0.99"}})', "probe p99 (s)"),
-        (f'sum(rate(sprig_cluster_probe_failures_total{{{sel}}}[5m]))', "failures/s"),
-    ])
-    b.panel("Shard schemas", [(f'max(sprig_balancer_shard_schemas{{{sel}}})', "schemas")])
-    return b
-
-
 def tenant():
     b = Board("sprig-tenant", "SprigDB tenant",
               "One busy tenant (above telemetry.tenant_series_min_rps): its statements, latency, indexes.",
@@ -299,47 +262,6 @@ def tenant():
         ('sum by (reason) (increase(sprig_advisor_autoindex_drops_total[1d]))', "drops {{reason}}"),
     ], w=12)
     b.panel("Jobs per tenant per hour (max)", [('max(sprig_controller_tenant_jobs_per_hour_max)', "max")], w=12)
-    return b
-
-
-def movement():
-    b = Board("sprig-data-movement", "SprigDB data movement",
-              "Shard moves, splits and DC migrations: progress, catch-up, cutover pauses, throttling.",
-              [DC_VAR])
-    sel = 'dc=~"$dc"'
-    b.row("Jobs")
-    b.panel("Movement jobs by state", [(
-        f'sum by (kind, state) (sprig_controller_jobs{{{sel},kind=~"move_shard|split_shard|merge_shards|rekey|tenant_migration"}})',
-        "{{kind}} {{state}}")], w=12)
-    b.panel("Balancer moves", [
-        (f'sum(increase(sprig_balancer_moves_total{{{sel}}}[1h]))', "moves/h"),
-        (f'sum(increase(sprig_balancer_moves_reverted_total{{{sel}}}[6h]))', "reverted/6h"),
-    ], w=12)
-    b.row("Copy and catch-up")
-    b.panel("Rows copied and applied", [
-        (f'sum(rate(sprig_mover_copy_rows_total{{{sel}}}[5m]))', "copied/s"),
-        (f'sum(rate(sprig_mover_apply_rows_total{{{sel}}}[5m]))', "applied/s"),
-    ], unit="ops")
-    b.panel("Catch-up lag", [(f'max(sprig_mover_catchup_lag_seconds{{{sel}}})', "lag")], unit="s",
-            thresholds=GREEN_RED(600))
-    b.panel("Throttled", [(f'sum(rate(sprig_mover_throttled_milliseconds_total{{{sel}}}[5m])) / 1000', "throttled s/s")],
-            unit="percentunit")
-    b.row("Cutover")
-    b.panel("Cutover pause p99", [(
-        f'histogram_quantile(0.99, sum by (le) (rate(sprig_mover_cutover_hold_seconds_bucket{{{sel}}}[1h])))', "p99")],
-        unit="s", thresholds=GREEN_RED(5))
-    b.panel("Cutovers", [(f'sum by (outcome) (increase(sprig_mover_cutovers_total{{{sel}}}[1h]))', "{{outcome}}")])
-    b.panel("Errors, retries, verify mismatches", [
-        (f'sum by (code) (increase(sprig_mover_errors_total{{{sel}}}[1h]))', "error {{code}}"),
-        (f'sum(increase(sprig_mover_chunk_retries_total{{{sel}}}[1h]))', "chunk retries"),
-        (f'sum(increase(sprig_mover_verify_mismatches_total{{{sel}}}[1h]))', "verify mismatches"),
-    ])
-    b.row("DC migrations")
-    b.panel("Migration write pause", [(
-        f'max(sprig_controller_migration_write_pause_seconds{{{sel}}})', "pause")], unit="s", w=12,
-        thresholds=GREEN_RED(5))
-    b.panel("Migrations", [(
-        f'sum by (result) (increase(sprig_controller_migrations_total{{{sel}}}[1d]))', "{{result}}")], w=12)
     return b
 
 
@@ -381,9 +303,7 @@ BOARDS = {
     "approvals.json": approvals,
     "fleet.json": fleet,
     "dc.json": dc,
-    "cluster.json": cluster,
     "tenant.json": tenant,
-    "data-movement.json": movement,
 }
 
 

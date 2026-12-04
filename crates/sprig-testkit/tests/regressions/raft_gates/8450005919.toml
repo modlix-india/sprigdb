@@ -1,0 +1,31 @@
+suite = "raft_gates"
+seed = 8450005919
+failure = "SE1580: group 2 leases overlap (n1 term 12 believed until 26.337 s, n3 term 13 from 26.213 s): n3, held up 3 ticks by its slow disk, stepped n1's heartbeat, acknowledged it and counted the 3 ticks after it; it won term 13 while n1's lease still held, and n1 answered a read without n3's committed write"
+
+[[plan.faults]]
+at_ms = 12947
+kind = "kill"
+node = "n2"
+
+[[plan.faults]]
+at_ms = 12969
+kind = "pause"
+node = "n1"
+for_ms = 218
+
+[[plan.faults]]
+at_ms = 17753
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 19520
+kind = "kill"
+node = "n1"
+
+[[plan.faults]]
+at_ms = 21897
+kind = "partition"
+a = ["n2"]
+b = ["n1", "n3", "n4", "n5"]
+for_ms = 3915

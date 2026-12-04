@@ -6,13 +6,16 @@
 # gateways every tenant's unit is replicated over Raft. No MariaDB.
 #
 #   tools/live/stack.sh up [N]                 start etcd, the controller and N gateways (default 1)
-#   tools/live/stack.sh tenant <name> [pw]     create tenant <name> and its login <name>.app
-#                                              (password pw, default sprig-live-app)
+#   tools/live/stack.sh tenant <name> [pw] [parent]  create tenant <name> (a child of parent, if
+#                                              given) and its login <name>.app (password pw,
+#                                              default sprig-live-app)
 #   tools/live/stack.sh env [tenant] [pw]      print the stack's addresses as VAR=value lines
 #   tools/live/stack.sh start|stop|kill gwN    one gateway (or worker): start, stop (SIGTERM), kill -9
 #   tools/live/stack.sh status | down | purge  down stops the processes and etcd; purge also
 #                                              deletes the state directory
 #   tools/live/stack.sh ctl <sprigctl args>    sprigctl against this stack's controller
+#   tools/live/stack.sh setdc <key> <json>|-   a dc-scope setting written as the stack writes its own
+#                                              (a JSON value; - deletes it)
 #
 # Variables:
 #   SPRIG_LIVE_BIN    directory holding sprigdb and sprigctl (default target/debug;
@@ -32,6 +35,8 @@
 #   LIVE_PREFIX       prefix of this stack's container names (default sprig-live-$USER),
 #                     so two agents' stacks on one machine don't share or remove one etcd
 #   SPRIG_LIVE_RAFT_SYNC_PIPELINE  passed to the gateways as SPRIGDB_ENGINE_RAFT_SYNC_PIPELINE
+#   SPRIG_LIVE_BLOB_POOL_FILES     passed as SPRIGDB_ENGINE_BLOB_POOL_FILES (default 2 here, 128 MiB
+#                                  per gateway, not the product's 32: dev stacks are many and idle)
 #   SPRIG_LIVE_PLACEMENT  `on`: each tenant's unit only on the nodes its descriptor
 #                     names (SPRIGDB_ENGINE_PLACEMENT); default: every node holds every unit
 #   SPRIG_LIVE_BACKUP_DIR  one backup location (<dir>/store) and key file (<dir>/backup.key)
@@ -82,6 +87,10 @@ etcd_put() {
 record() { jq -cn --argjson v "$1" '{v: 1, value: $v, set_by: "op:live-stack", reason: "local live-test stack"}'; }
 set_dc() { etcd_put "/sprig/dc/dc-a/settings/$1" "$(record "$2")"; }
 set_global() { etcd_put "/sprig/g/settings/$1" "$(record "$2")"; }
+unset_dc() {
+    curl -fsS -X POST "$ETCD/v3/kv/deleterange" \
+        -d "$(jq -cn --arg k "$(b64 "/sprig/dc/dc-a/settings/$1")" '{key: $k}')" >/dev/null
+}
 
 pid_of() { cat "$S/$1.pid" 2>/dev/null || true; }
 running() {
@@ -132,7 +141,6 @@ deployment_id = "sprig-live"
 [gateway]
 login_mode = "catalog"
 advertise_addr = "127.0.0.1"
-backends_file = "$ROOT/deploy/compose/gateway-backends.dev.toml"
 workload_key_file = "$ROOT/deploy/compose/workload-keys.dev"
 [gateway.listen_override]
 peer = "127.0.0.1:$(port "$i" peer)"
@@ -173,6 +181,7 @@ start() {
         [[ -n ${SPRIG_LIVE_PLACEMENT:-} ]] && extra+=("SPRIGDB_ENGINE_PLACEMENT=$SPRIG_LIVE_PLACEMENT")
         [[ -n ${SPRIG_LIVE_RAFT_SYNC_PIPELINE:-} ]] &&
             extra+=("SPRIGDB_ENGINE_RAFT_SYNC_PIPELINE=$SPRIG_LIVE_RAFT_SYNC_PIPELINE")
+        extra+=("SPRIGDB_ENGINE_BLOB_POOL_FILES=${SPRIG_LIVE_BLOB_POOL_FILES:-2}")
         if [[ -n ${SPRIG_LIVE_BACKUP_DIR:-} ]]; then
             # One backup location and key for every gateway, as a replicated
             # engine needs (SE762).
@@ -275,8 +284,8 @@ up() {
 }
 
 tenant() {
-    local t=${1:?tenant name} pw=${2:-sprig-live-app} id
-    ctl tenant create "$t" --yes >/dev/null 2>&1 || true
+    local t=${1:?tenant name} pw=${2:-sprig-live-app} parent=${3:-} id
+    ctl tenant create "$t" ${parent:+--under "$parent"} --yes >/dev/null 2>&1 || true
     id=$(ctl -o json tenant show "$t" | jq -r '.tenant_id // .id')
     if ((id < ID_BASE || id > ID_BASE + 99999)); then die "tenant $t has id $id, outside $ID_BASE..+99999"; fi
     for _ in $(seq 1 20); do
@@ -338,5 +347,8 @@ purge)
     ;;
 ctl) ctl "$@" ;;
 port) port "$@" ;;
-*) die "unknown command $cmd (up, tenant, env, start, stop, kill, status, down, purge, ctl, port)" ;;
+setdc)
+    if [[ ${2:-} == - ]]; then unset_dc "${1:?key}"; else set_dc "${1:?key}" "${2:?json value}"; fi
+    ;;
+*) die "unknown command $cmd (up, tenant, env, start, stop, kill, status, down, purge, ctl, port, setdc)" ;;
 esac

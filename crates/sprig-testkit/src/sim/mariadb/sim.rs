@@ -134,11 +134,7 @@ impl SimMariaDb {
             };
             tokio::select! {
                 biased;
-                r = changes.changed() => {
-                    if r.is_err() {
-                        return;
-                    }
-                }
+                () = changes.changed() => {}
                 () = self.inner.kick.notified() => {}
                 () = sleep => {}
             }

@@ -8,10 +8,11 @@
 //! so one partition cuts every kind of traffic between its sides.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 
 use super::rng::SimRng;
 use super::trace::Trace;
@@ -133,11 +134,52 @@ impl NetState {
     }
 }
 
+/// The network's change counter and the tasks waiting on it.
+///
+/// Not a `tokio::sync::watch` channel: a watch spreads its waiters over
+/// eight notifiers, each picked from tokio's thread-local random generator,
+/// which only `--cfg tokio_unstable` seeds. A fault (one change) then woke
+/// the waiting tasks (paused senders' messages, supervisors, clients) in a
+/// different order from run to run, so messages due in the same
+/// millisecond were delivered in a different order and a seed's trace
+/// differed between runs (SE1582). A `Notify` wakes its waiters in the order
+/// they started waiting.
+#[derive(Debug, Default)]
+struct Bell {
+    version: AtomicU64,
+    notify: Notify,
+}
+
+/// A receiver of the network's changes ([`SimNet::changes`]).
+#[derive(Debug)]
+pub struct Changes {
+    bell: Arc<Bell>,
+    seen: u64,
+}
+
+impl Changes {
+    /// Waits until the network changed after this receiver was made or
+    /// last returned. Cancel-safe.
+    pub async fn changed(&mut self) {
+        loop {
+            let notified = self.bell.notify.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            let v = self.bell.version.load(Ordering::SeqCst);
+            if v != self.seen {
+                self.seen = v;
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// The simulated network. Clones share one network.
 #[derive(Debug, Clone)]
 pub struct SimNet {
     state: Arc<Mutex<NetState>>,
-    changed: Arc<watch::Sender<u64>>,
+    changed: Arc<Bell>,
     rng: SimRng,
     trace: Trace,
 }
@@ -148,7 +190,7 @@ impl SimNet {
     pub fn new(rng: SimRng, trace: Trace) -> Self {
         Self {
             state: Arc::new(Mutex::new(NetState::default())),
-            changed: Arc::new(watch::channel(0).0),
+            changed: Arc::new(Bell::default()),
             rng,
             trace,
         }
@@ -159,14 +201,18 @@ impl SimNet {
     }
 
     fn bump(&self) {
-        self.changed.send_modify(|v| *v += 1);
+        self.changed.version.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify.notify_waiters();
     }
 
     /// A receiver that changes whenever partitions, links or node states
     /// change.
     #[must_use]
-    pub fn changes(&self) -> watch::Receiver<u64> {
-        self.changed.subscribe()
+    pub fn changes(&self) -> Changes {
+        Changes {
+            seen: self.changed.version.load(Ordering::SeqCst),
+            bell: Arc::clone(&self.changed),
+        }
     }
 
     /// The trace this network records to.
@@ -371,9 +417,7 @@ impl SimNet {
     pub async fn wait_running(&self, n: &Node) {
         let mut rx = self.changes();
         while self.state(n) != NodeState::Running {
-            if rx.changed().await.is_err() {
-                return;
-            }
+            rx.changed().await;
         }
     }
 

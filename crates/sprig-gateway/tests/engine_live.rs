@@ -19,7 +19,7 @@
 //! cargo test -p sprig-gateway --test engine_live -- --nocapture
 //! ```
 //!
-//! Logs in as `acme.app` (gateway-dev.sh's tenant), over TLS, or as
+//! Logs in as `acme.app` (`tools/live/stack.sh tenant acme`), over TLS, or as
 //! `SPRIG_TEST_ENGINE_USER` / `SPRIG_TEST_ENGINE_PASSWORD` when set. The
 //! tenant may be engine-only (no MariaDB cluster, `tools/live/stack.sh`):
 //!

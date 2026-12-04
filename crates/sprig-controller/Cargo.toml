@@ -10,17 +10,10 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-# Automatic document indexes' doc_indexes rows: their BSON key pattern and
-# the document field-column slugs.
-bson = "=2.15.0"
-sprig-doc = { path = "../sprig-doc" }
 axum.workspace = true
 futures.workspace = true
 gethostname.workspace = true
-# Clients of the internal failover services (permits, observers).
-http-body-util.workspace = true
 hyper.workspace = true
-hyper-util.workspace = true
 metrics.workspace = true
 mysql_async.workspace = true
 serde.workspace = true
@@ -43,8 +36,6 @@ sprig-feed.workspace = true
 sprig-logic = { path = "../sprig-logic" }
 # The copy worker's subscriptions and the spaces API.
 sprig-inherit = { path = "../sprig-inherit" }
-# The stream sequencer jobs.
-sprig-streams = { path = "../sprig-streams" }
 # The `mq` catalog module a member under a
 # FOR EACH TENANT exchange or queue gets at creation.
 sprig-queues = { path = "../sprig-queues" }
@@ -56,10 +47,6 @@ sprig-shard.workspace = true
 # Residency policies, shared with gateways and workers.
 sprig-residency.workspace = true
 sprig-settings.workspace = true
-# The SQL rewriter and the persona's lexer: validation replays sampled
-# statements in the shards' physical names.
-sprig-proto-mysql.workspace = true
-sprig-sql.workspace = true
 # The workload tables: bootstrap migrates them; the rollup loop.
 sprig-workload.workspace = true
 tokio.workspace = true
@@ -72,12 +59,7 @@ rcgen.workspace = true
 # The approval webhook tests: an HTTPS receiver in process.
 rustls.workspace = true
 tokio-rustls.workspace = true
-# tests/live_split.rs builds a cluster access by hand.
-sprig-binlog.workspace = true
-tracing-subscriber.workspace = true
 sprig-meta = { workspace = true, features = ["conformance"] }
-# The DC failover simulation (tests/sim_dc_failover.rs).
-sprig-testkit.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

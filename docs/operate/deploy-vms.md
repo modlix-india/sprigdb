@@ -34,6 +34,9 @@ Environment=SPRIGDB_ENGINE_RAFT_TLS_DIR=/etc/sprigdb/raft-tls
 | `SPRIGDB_ENGINE_RAFT_TLS_DIR` | unset | `ca.pem`, `node.pem` and `node-key.pem` for mutual TLS between nodes; the certificate names the node `node-<raft id>`. `sprigctl ca dev-certs` makes development ones |
 | `SPRIGDB_ENGINE_RAFT_TLS_ISSUED` | unset | `on`: the node makes its own key and gets a 30-day certificate from the controller's internal CA (`sprigctl ca init`), renewed without a restart |
 | `SPRIGDB_ENGINE_INSECURE_CLUSTER` | unset | `true` lets a replicated node start without Raft TLS: development and tests only |
+| `SPRIGDB_ENGINE_BLOB_POOL_FILES` | `32` | Files of 64 MiB (2 GiB at the default) the node writes ahead, while no stream append has come for 2 seconds, so stream appends write over blocks already on disk; their syncs then don't wait for the file system's journal. `0` writes none ahead |
+| `SPRIGDB_ENGINE_BLOB_POOL_MAX_FILES` | `32` | Stream blob files kept for writing again at most: freed ones and those written ahead (2 GiB at the default). `0` deletes freed files |
+| `SPRIGDB_ENGINE_BLOB_POOL_MB_S` | `32` | How fast the node writes those files ahead, in MiB per second |
 
 Run one node or three and more. Give the nodes local NVMe disks, and run NTP on every host. See [Clusters and data centres](../concepts/clusters-and-data-centres.md#nodes) for how nodes replicate, and [Clusters](clusters.md) for draining, removing and upgrading them.
 

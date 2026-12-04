@@ -14,15 +14,12 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::{Namespace, ObjectKind};
-use sprig_common::ids::ClusterId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic::catalog::BindingRow;
 use sprig_logic::declare::{Declaration, Kind};
-use sprig_logic::deploy::{Session, ShardSessions};
 use sprig_logic::service;
 use sprig_logic::{LogicStore, enforce};
 use sprig_proto_mysql::StatusFlags;
@@ -33,23 +30,6 @@ use super::PassSession;
 use super::tenant::{Step, scrub_typed};
 use crate::pipeline::{ExecCtx, ResultSink, RowFormat};
 use crate::tenant::session::LocalWarning;
-
-/// The MariaDB shards a deploy reached: none can be reached now (no
-/// MariaDB cluster is served, SE1216), so each session answers 39960.
-pub(super) struct CtlShards {
-    pub(super) list: Vec<(String, ClusterId)>,
-}
-
-#[async_trait]
-impl ShardSessions for CtlShards {
-    fn schemas(&self) -> Vec<String> {
-        self.list.iter().map(|(s, _)| s.clone()).collect()
-    }
-
-    async fn session<'a>(&'a mut self, _schema: &str) -> Result<&'a mut (dyn Session + 'static)> {
-        Err(super::no_backend())
-    }
-}
 
 impl PassSession {
     /// Answers a bound declaration's outcome: OK with its notes, or the

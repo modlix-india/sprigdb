@@ -9,6 +9,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sprig_common::{Result, SprigError};
 
+/// The workspace root, from this crate's manifest directory.
+#[must_use]
+pub fn workspace_root() -> PathBuf {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    here.parent()
+        .and_then(Path::parent)
+        .unwrap_or(here)
+        .to_path_buf()
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A suffix unique within this process and very likely across processes:

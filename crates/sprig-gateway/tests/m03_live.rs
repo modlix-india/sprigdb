@@ -1,11 +1,10 @@
 //! Tenants through a running gateway in catalog mode: two tenants on
 //! one cluster, logical names, DDL through the catalog and settings in SQL.
-//! Start the gateway first (catalog mode creates the tenants acme and
-//! globex, users acme.app and globex.app):
+//! `tools/live/run.sh gateway` runs it on the engine stack (tenants acme and
+//! globex, users acme.app and globex.app); by hand:
 //!
 //! ```sh
-//! deploy/compose/gateway-dev.sh up
-//! export SPRIG_TEST_M03_GATEWAY=127.0.0.1:13306,127.0.0.1:13307   # mysql, mariadb persona
+//! export SPRIG_TEST_M03_GATEWAY=127.0.0.1:45106,127.0.0.1:45107   # mysql, mariadb persona
 //! cargo test -p sprig-gateway --test m03_live -- --nocapture --test-threads 1
 //! ```
 //!
@@ -224,7 +223,7 @@ async fn ddl_happy_paths_and_refusals() {
         .await
         .unwrap_err();
     assert_eq!(errno(&e), 39050);
-    // gateway-dev.sh's app is the tenant's administrator (ALL PRIVILEGES
+    // The stack's app is the tenant's administrator (ALL PRIVILEGES
     // WITH GRANT OPTION), so it may create users.
     a.query_drop("CREATE USER m03_bob IDENTIFIED BY 'sprig-dev-app'")
         .await
@@ -255,9 +254,10 @@ async fn settings_at_object_scope_apply_live_and_bounds_hold() {
     };
     let addr = &eps[0];
     let db = unique_ident("m03set");
-    // An int setting with object scope (reads.max_replica_lag_ms, used
-    // before, is cluster-scoped now): default 100, hard bounds 0 to 60000.
-    let key = "reads.gtid_wait_timeout_ms";
+    // An int setting with object scope (reads.gtid_wait_timeout_ms, used
+    // before, went with the MariaDB read routing): default 5, hard bounds 0
+    // to 60000.
+    let key = "auto_index.build_pause_ms";
     let mut a = conn(addr, A, None).await;
     let mut observer = conn(addr, A, None).await;
     a.query_drop(format!("CREATE DATABASE {db}")).await.unwrap();
@@ -271,7 +271,7 @@ async fn settings_at_object_scope_apply_live_and_bounds_hold() {
          WHERE TABLE_SCHEMA = '{db}' AND TABLE_NAME = 'hot' AND SETTING_NAME = '{key}'"
     );
     let start = Instant::now();
-    while strings(&mut observer, &read).await != ["100|default"] {
+    while strings(&mut observer, &read).await != ["5|default"] {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "the table didn't reach the observer"

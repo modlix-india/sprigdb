@@ -58,11 +58,11 @@ Two tests fail when the pages fall behind the code:
 Examples marked ```` ```sql test ```` (with ```` ```text output ```` for the expected result, and ```` ```sql test-error ```` for statements that must fail) run against a real gateway:
 
 ```sh
-deploy/compose/gateway-dev.sh up
-docs/tests/run-examples.py            # every page; or name pages
+tools/live/stack.sh up && tools/live/stack.sh tenant acme
+SPRIG_PORT=45106 SPRIG_USER=acme.app SPRIG_PASSWORD=sprig-live-app docs/tests/run-examples.py   # every page; or name pages
 ```
 
-By default the runner logs in to the MariaDB development stack's gateway (`127.0.0.1:13306` as `acme.app`). To run the examples on the engine-only stack of the [Quick start](get-started/quick-start.md), set its address and login: `SPRIG_PORT=45106 SPRIG_USER=acme.app SPRIG_PASSWORD=sprig-live-app docs/tests/run-examples.py`.
+The runner logs in to the engine-only stack of the [Quick start](get-started/quick-start.md) with those variables (without them, it tries `127.0.0.1:13306` as `acme.app`, the address of the development stack that went with the MariaDB backend).
 
 
 The docs pack is these pages cut into chunks, each with its exact identifiers (error codes, error names, SQLSTATEs, setting keys) and an embedding from a small local model, BAAI/bge-small-en-v1.5. It lets Studio, the assistants and users search the docs offline. Building it twice from the same pages and model gives the same bytes.

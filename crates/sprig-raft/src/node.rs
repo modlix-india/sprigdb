@@ -436,6 +436,12 @@ struct Group {
     /// has left, and installing it would bring back a replica that
     /// forgot what it acknowledged, perhaps as a voter. Refused (SE1104).
     removed_at: u64,
+    /// The turn ([`NodeStats::turns`]) in which a message stepped here
+    /// restarted this replica's election timer (its leader's append,
+    /// heartbeat or snapshot; a vote it granted). That turn's ticks are
+    /// time that passed before the message was stepped, so they don't count
+    /// for this replica (SE1580).
+    timer_turn: u64,
 }
 
 /// Whether a replica created again after its removal at `removed_at` drops
@@ -1285,6 +1291,7 @@ impl Node {
                 deferred: Vec::new(),
                 draining: false,
                 removed_at: 0,
+                timer_turn: 0,
             }),
             progress: Arc::new(Progress::default()),
             restore_gate: Mutex::new(()),
@@ -1325,6 +1332,15 @@ impl Node {
     fn mark_dirty(&self, group: GroupId) {
         lock(&self.inner.inbox).dirty.insert(group);
         self.inner.wake.notify_one();
+    }
+
+    /// After a message was stepped into `g`: a replica that isn't leading
+    /// and whose election timer the message restarted heard it at this
+    /// turn's time, after every tick the turn counts (SE1580).
+    fn note_timer_restart(&self, g: &mut Group) {
+        if g.raw.raft.state != StateRole::Leader && g.raw.raft.election_elapsed == 0 {
+            g.timer_turn = self.inner.counters.turns.load(Ordering::Relaxed);
+        }
     }
 
     fn wake_group(&self, g: &mut Group) {
@@ -3459,6 +3475,10 @@ impl Node {
         let grace =
             now.saturating_duration_since(self.inner.started) < self.inner.cfg.min_election();
         let mut responded = Vec::new();
+        // A leader message of the frame this replica didn't step (dropped,
+        // or held for a restore off the driver) restarted no election
+        // timer here: the frame is then not acknowledged (SE1581).
+        let mut unstepped = false;
         for it in frame.items {
             match it {
                 Item::SnapChunk {
@@ -3551,6 +3571,7 @@ impl Node {
                             id,
                             "raft: a snapshot arrived without its whole file; dropped"
                         );
+                        unstepped = true;
                         continue;
                     }
                     if grace
@@ -3562,6 +3583,7 @@ impl Node {
                         continue;
                     }
                     let Some(cell) = self.cell_or_create(gid, &m, sender_applied) else {
+                        unstepped |= leader_msg(t);
                         continue;
                     };
                     let mut g = lock(&cell.g);
@@ -3570,9 +3592,11 @@ impl Node {
                     // Raft state must stay the one the restore was checked
                     // against. The leader sends again what it misses.
                     if g.restoring.is_some() {
+                        unstepped |= leader_msg(t);
                         continue;
                     }
                     if t == MessageType::MsgSnapshot && self.refuses_stale_snapshot(&g, &m) {
+                        unstepped = true;
                         continue;
                     }
                     if matches!(
@@ -3583,6 +3607,7 @@ impl Node {
                         continue;
                     }
                     if t == MessageType::MsgSnapshot && self.start_restore(&cell, &mut g, &m) {
+                        unstepped = true;
                         continue;
                     }
                     let response = matches!(
@@ -3619,6 +3644,7 @@ impl Node {
                     }
                     self.repair_stale(&mut g, gid, &mut m, out);
                     let _ = g.raw.step(m);
+                    self.note_timer_restart(&mut g);
                     self.check_role(&mut g);
                     // A trailing response must not wake a group its leader
                     // just quiesced; anything else does.
@@ -3661,6 +3687,12 @@ impl Node {
                     }
                 }
             }
+        }
+        if unstepped
+            && frame.seq != 0
+            && let Some(p) = lock(&self.inner.peers).get_mut(&frame.from)
+        {
+            p.acks.retain(|s| *s != frame.seq);
         }
         if frame.ack_epoch == self.inner.epoch && !frame.acks.is_empty() {
             for gid in responded {
@@ -3897,6 +3929,7 @@ impl Node {
         ctrl: &mut BTreeMap<NodeId, Vec<Item>>,
     ) {
         let alive = self.alive_peers();
+        let turn = self.inner.counters.turns.load(Ordering::Relaxed);
         let active: Vec<GroupId> = lock(&self.inner.active).iter().copied().collect();
         bump(
             &self.inner.counters.group_ticks,
@@ -3917,7 +3950,16 @@ impl Node {
             if g.restoring.is_some() {
                 continue;
             }
-            for _ in 0..ticks {
+            // The turn's ticks passed before its frames were stepped (they
+            // are stepped first: RaftConfig::max_turn_ticks). A replica that
+            // heard from its leader in those frames (or granted a vote)
+            // heard it now: counting the ticks after that would shorten the
+            // election timeout it owes the leader's lease by up to
+            // max_turn_ticks ticks, and it could vote while the lease it
+            // supported still held (SE1580).
+            let heard_now = g.raw.raft.state != StateRole::Leader && g.timer_turn == turn;
+            let counted = if heard_now { 0 } else { ticks };
+            for _ in 0..counted {
                 g.raw.tick();
             }
             self.check_role(&mut g);
@@ -4693,6 +4735,7 @@ impl Node {
         }
         g.prerestored = Some((r.id, r.index));
         let _ = g.raw.step(r.msg);
+        self.note_timer_restart(&mut g);
         self.check_role(&mut g);
         self.wake_group(&mut g);
         dirty.insert(gid);

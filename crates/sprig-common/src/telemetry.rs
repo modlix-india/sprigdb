@@ -103,7 +103,7 @@ pub fn install_metrics() -> Result<PrometheusHandle> {
 }
 
 /// Bucket bounds of the SLI histograms, in seconds: they include 0.002
-/// (the gateway-overhead SLO) and the cutover-pause range.
+/// (the gateway-overhead SLO).
 pub const SLI_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
@@ -115,8 +115,6 @@ pub const SLI_HISTOGRAMS: &[&str] = &[
     "sprig_gateway_query_duration_seconds",
     "sprig_gateway_overhead_seconds",
     "sprig_gateway_admission_wait_seconds",
-    "sprig_backend_pool_wait_seconds",
-    "sprig_mover_cutover_hold_seconds",
 ];
 
 fn builder() -> Result<PrometheusBuilder> {

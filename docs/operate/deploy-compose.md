@@ -9,19 +9,16 @@ sidebar:
 
 SprigDB stores its data in its own storage engine, so a deployment is SprigDB's own processes plus etcd. There is no Compose file for storage-engine nodes yet. On one machine, run them with `tools/live/stack.sh`, below.
 
-The two Compose setups in the repository deploy SprigDB's earlier MariaDB-based layout:
+The Compose setup in the repository, the **VM bundle** in `deploy/compose-vm/`, deploys SprigDB's earlier MariaDB-based layout: a TLS-everywhere data centre in containers, with MariaDB as its storage. (The MariaDB development stack that `deploy/compose/` held, with `gateway-dev.sh` and the three-DC layout, is gone with the MariaDB backend. `deploy/compose/` now holds the client harnesses of the heavy test suites and the test kit's fault-injection and Elle containers.)
 
-- the **MariaDB development stack** in `deploy/compose/`, which SprigDB's tests still use for their reference servers and for tenants on MariaDB clusters;
-- the **VM bundle** in `deploy/compose-vm/`, a TLS-everywhere data centre in containers, with MariaDB as its storage.
-
-| | Engine-only stack | MariaDB development stack | VM bundle |
-|---|---|---|---|
-| Directory | `tools/live/` | `deploy/compose/` | `deploy/compose-vm/` |
-| Runs in containers | etcd | etcd, MariaDB (one topology per profile) | etcd, MariaDB, controller, worker, gateway, Prometheus, Envoy |
-| SprigDB processes | on the host, started by `stack.sh` | on the host, started by `gateway-dev.sh` | in the `sprigdb` image |
-| Where data lives | each gateway's engine directory | MariaDB and the gateway's engine | MariaDB |
-| Ports | loopback only, 45xxx | loopback only, 13xxx | the product defaults (3306, 3307, 8443, ...) |
-| Fit for | trying SprigDB, development, the live test suites | SprigDB's own MariaDB-era tests | the earlier layout only |
+| | Engine-only stack | VM bundle |
+|---|---|---|
+| Directory | `tools/live/` | `deploy/compose-vm/` |
+| Runs in containers | etcd | etcd, MariaDB, controller, worker, gateway, Prometheus, Envoy |
+| SprigDB processes | on the host, started by `stack.sh` | in the `sprigdb` image |
+| Where data lives | each gateway's engine directory | MariaDB |
+| Ports | loopback only, 45xxx | the product defaults (3306, 3307, 8443, ...) |
+| Fit for | trying SprigDB, development, the live test suites | the earlier layout only |
 
 ## Engine-only stack
 
@@ -31,9 +28,11 @@ The two Compose setups in the repository deploy SprigDB's earlier MariaDB-based 
 cargo build -p sprigdb -p sprigctl          # target/debug/sprigdb, sprigctl
 tools/live/stack.sh up 3                    # etcd, the controller, gateways 1 to 3
 tools/live/stack.sh tenant acme             # tenant acme, login acme.app / sprig-live-app
+tools/live/stack.sh tenant shop pw-1 acme   # tenant shop, a child of acme, login shop.app / pw-1
 tools/live/stack.sh env acme                # every address, as VAR=value lines
 tools/live/stack.sh stop gw2                # stop one gateway (start, kill for kill -9)
 tools/live/stack.sh ctl node list           # sprigctl against this stack's controller
+tools/live/stack.sh setdc api.stream.heartbeat_seconds 1   # a dc-scope setting (JSON value; - deletes it)
 tools/live/stack.sh down                    # stop; purge also deletes target/live-stack
 ```
 
@@ -57,149 +56,7 @@ So gateway 1's MySQL port is 45106. Tenant ids start at `B` × 1,000,000.
 
 The stack reads the development certificate in `deploy/compose/gateway-certs/` (see the [Quick start](../get-started/quick-start.md) for making it), sets the MySQL, MariaDB, Redis, MongoDB and Bolt listeners to TLS `optional` (HTTP, Kafka and AMQP without TLS), turns on the Redis, HTTP, MongoDB, Kafka, AMQP and Bolt listeners (HTTPS and AMQPS stay off), and turns self-fencing off. Its passwords and certificates are for development only.
 
-## MariaDB development stack
-
-The rest of this section describes the earlier layout. Use it only for SprigDB's own tests that need MariaDB.
-
-### Start MariaDB and etcd
-
-`deploy/compose/compose.yaml` runs one simulated data centre: a single-member etcd that serves as both the DC tier and the global tier, and MariaDB in three topologies. Pick the topologies with a profile:
-
-```sh
-cd deploy/compose
-docker compose --profile single up -d --wait        # etcd + one node
-docker compose --profile replication up -d --wait   # etcd + primary + 2 replicas, semi-sync AFTER_SYNC
-docker compose --profile galera up -d --wait        # etcd + 3-node Galera
-docker compose --profile all up -d --wait           # everything above
-docker compose --profile all down -v                # stop and delete the data
-```
-
-| Profile | Services | Host ports (127.0.0.1) |
-|---|---|---|
-| (always) | `etcd` | 2379 |
-| `single` | `single` | 13301 |
-| `replication` | `primary`, `replica-1`, `replica-2` | 13311, 13312, 13313 |
-| `galera` | `galera-1`, `galera-2`, `galera-3` | 13321, 13322, 13323 |
-| `all` | all of the above | |
-| `faults` | `toxiproxy` (API on 18474, proxies on 13400–13419) and `faultd` | test tooling |
-| `elle` | `elle`, a history checker (build only) | test tooling |
-| `connectors` | one client image per driver (Java, Go, Node.js, Python, PHP, the MySQL and MariaDB command-line clients, Hibernate, Prisma, sysbench) | test tooling |
-
-Every port is bound to 127.0.0.1 and kept away from 3306 and 3307, which a gateway would use.
-
-Each node starts with the binlog and durability settings SprigDB requires (`deploy/compose/mariadb/binlog.cnf`: row-based binlog with full row images and metadata, GTID strict mode, `sync_binlog = 1`, seven days of binlog). The replication profile adds semi-synchronous replication that waits `AFTER_SYNC`, so a failover never loses an acknowledged commit. The development nodes leave `read_only` and `require_secure_transport` off, which production nodes don't.
-
-You can change the stack with environment variables:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `MARIADB_IMAGE` | `mariadb:11.8` | MariaDB image; `mariadb:12.3` is the other supported version |
-| `ETCD_IMAGE` | `quay.io/coreos/etcd:v3.6.5` | etcd image |
-| `MARIADB_MEM_LIMIT` | `1536m` | Memory cap of each MariaDB container |
-| `MARIADB_SINGLE_MEM_LIMIT` | `2560m` | Memory cap of the `single` node, which holds the many-tenant tests |
-| `COMPOSE_PROJECT_NAME` | `sprigdb-dev` | Compose project name (set in `.env`) |
-
-The root password is in `deploy/compose/.env` (`sprig-dev-root`). It is for local development only; never reuse it.
-
-etcd keeps one hour of revisions (`--auto-compaction-mode=periodic`, `--auto-compaction-retention=1h`); without that its database grows with every write.
-
-### Run a controller, a worker and a gateway
-
-`deploy/compose/gateway-dev.sh` builds `sprigdb` and `sprigctl` and runs a controller, a worker and a gateway on the host against the stack. It needs the `all` profile running, plus `curl`, `jq` and `openssl`.
-
-```sh
-deploy/compose/gateway-dev.sh up            # build, start, register clusters, configure listeners
-deploy/compose/gateway-dev.sh status
-deploy/compose/gateway-dev.sh restart       # restart the processes, keeping the tenants
-deploy/compose/gateway-dev.sh tls required  # or optional, or off; applies live
-deploy/compose/gateway-dev.sh down          # stop, and undo what up wrote to etcd
-```
-
-`up` does the following, in order:
-
-1. Starts a controller with `deploy/compose/sprigdb.dev.toml`. On an empty etcd the controller bootstraps the deployment (`deployment_id = "sprigdb-dev"`, data centre `dc-a`).
-2. Waits for a DC leader, then registers the three Compose clusters: `dc-a-single` as `dc-a-c1`, `dc-a-repl` as `dc-a-c2` and `dc-a-galera` as `dc-a-c3`.
-3. Starts a worker (node id `wkr-1`), which runs moves and other background jobs.
-4. Makes a development CA and server certificate in `deploy/compose/gateway-certs/` (once, with `openssl`).
-5. Writes listener and test settings at DC scope (below).
-6. Starts the gateway with `deploy/compose/sprigdb.gateway.dev.toml` and waits for `/readyz`.
-7. In the default login mode, creates the tenants `acme` and `globex`, each with a user `app`.
-
-| Endpoint | Address |
-|---|---|
-| MySQL persona | 127.0.0.1:13306 |
-| MariaDB persona | 127.0.0.1:13307 |
-| Admin API (controller) | http://127.0.0.1:7480 |
-| Controller telemetry | 127.0.0.1:9180 |
-| Worker telemetry | 127.0.0.1:9185 |
-| Gateway telemetry | 127.0.0.1:9190 |
-
-Log in as `acme.app` or `globex.app` with the development-only password `sprig-dev-app`:
-
-```sh
-mysql -h 127.0.0.1 -P 13306 -u acme.app -psprig-dev-app \
-      --ssl-mode=VERIFY_IDENTITY --ssl-ca=deploy/compose/gateway-certs/ca.pem
-```
-
-The settings `up` writes, and `down` removes:
-
-| Setting | Value | Why |
-|---|---|---|
-| `listener.mysql.bind`, `listener.mariadb.bind` | `127.0.0.1:13306`, `127.0.0.1:13307` | Development ports |
-| `listener.mysql.tls`, `listener.mariadb.tls` | `optional` (`SPRIG_GATEWAY_TLS`) | Plaintext clients such as sysbench must log in too |
-| `tls.bundles.default.cert_path`, `key_path` | the development certificate | |
-| `listener.http.enabled`, `listener.https.enabled` | `false` | Port 8080 is often taken on development machines |
-| `workload.flush_seconds` | `10` | Workload statistics reach the catalog within seconds |
-| `failover.self_fence` | `false` | `restart` stops the controller; with self-fencing on, the gateway would refuse writes with 39501 while it is away. `SPRIG_GATEWAY_SELF_FENCE=keep` leaves the default (`true`) |
-
-Variables `up` reads:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `SPRIG_GATEWAY_LOGIN_MODE` | `catalog` | `catalog`: tenants with their own databases (`acme.app`). `accounts_file`: the fixed logins `app`, `app_repl` and `app_galera` of `gateway-accounts.dev.toml`, straight onto the three clusters |
-| `SPRIG_GATEWAY_TLS` | `optional` | TLS mode of both listeners: `required`, `optional` or `off` |
-| `SPRIG_GATEWAY_PROFILE` | `debug` | `release` builds and runs release binaries, for latency and benchmark numbers |
-| `CARGO_TARGET_DIR` | `target` | Where the binaries are built |
-| `SPRIG_GATEWAY_SKIP_CLUSTERS` | none | Comma-separated cluster names not to register, or `down` to skip every cluster with a node that refuses connections |
-| `SPRIG_TENANT_ID_BASE` | none on the shared etcd | Sets `tenant.id_min` and `tenant.id_max` (base + 99,999), so instances sharing MariaDB servers never hand out the same tenant id; `none` sets no range |
-| `SPRIG_GATEWAY_DELETE_WAIT` | `300` | Seconds `down` waits for each tenant's deletion |
-
-To run a second instance beside the first (for example against your own etcd), set `SPRIG_GATEWAY_DEV_STATE`, `SPRIG_ETCD`, `SPRIG_GATEWAY_MYSQL_PORT`, `SPRIG_GATEWAY_MARIADB_PORT`, `SPRIG_ADMIN_PORT`, `SPRIG_CTL_TELEMETRY_PORT`, `SPRIG_GW_TELEMETRY_PORT` and `SPRIG_WK_TELEMETRY_PORT` for `up`. `up` records them in the state directory, so `status` and `down` need only `SPRIG_GATEWAY_DEV_STATE`.
-
-Processes, logs (`controller.log`, `worker.log`, `gateway.log`) and what `up` created are in `deploy/compose/.gateway-dev/`. Re-running `up` leaves running processes alone, so after a code change run `down`, then `up`.
-
-### Turn on Studio and the other listeners
-
-`gateway-dev.sh` leaves the HTTP listener off. Studio's end-to-end tests run on the engine-only stack instead: `tools/live/studio-e2e.sh up` starts it with the HTTP listener at 127.0.0.1:18080 (TLS off; browsers treat loopback as a secure context) and AMQP at 127.0.0.1:18682, and `tools/live/studio-e2e.sh setup` adds the sample data and named operators. Then open <http://127.0.0.1:18080/studio> and sign in as `acme.app`. See [Studio](../tools/studio.md).
-
-To turn on other listeners yourself, set their settings at DC scope, binding before enabling:
-
-```sh
-sprigctl settings set listener.mongo.bind 127.0.0.1:17017 --scope dc:dc-a
-sprigctl settings set listener.mongo.enabled true --scope dc:dc-a
-```
-
-### Three data centres on one machine
-
-`deploy/compose/compose.3dc.yaml` simulates three data centres. Each has its own etcd (its DC tier) and one MariaDB cluster in a different topology, and one global etcd member per DC forms the global tier. A `netem` service delays traffic between the DCs' subnets. Always run it through `3dc.sh`, which uses its own project name (`sprigdb-3dc`) so it never touches the single-DC project:
-
-```sh
-cd deploy/compose
-./3dc.sh up -d --build --wait     # the first run builds the netem image
-./3dc.sh latency                  # ping matrix between the DCs
-./3dc.sh ps                       # any other arguments go to docker compose
-./3dc.sh down -v                  # stop and delete the data
-```
-
-| DC | Subnet | Cluster | Host ports: DC etcd, global etcd, MariaDB |
-|---|---|---|---|
-| `mum1` | 10.10.1.0/24 | `mum1-c1`: primary + 2 replicas, semi-sync `AFTER_SYNC` | 34179, 34180, 34106–34108 |
-| `fra1` | 10.10.2.0/24 | `fra1-c1`: 3-node Galera | 34279, 34280, 34206–34208 |
-| `iad1` | 10.10.3.0/24 | `iad1-c1`: single node | 34379, 34380, 34306 |
-
-One-way delays are 30 ms between mum1 and fra1, 80 ms between mum1 and iad1 and 60 ms between fra1 and iad1, so a ping shows 60, 160 and 120 ms. Change them with `SPRIG3DC_DELAY_MUM1_FRA1_MS`, `SPRIG3DC_DELAY_MUM1_IAD1_MS` and `SPRIG3DC_DELAY_FRA1_IAD1_MS`, and add jitter with `SPRIG3DC_JITTER_MS`. Traffic from the host through published ports isn't delayed. The bridge name and subnet are fixed, so only one copy runs per Docker host; it can run beside the single-DC stack.
-
-The layout holds etcd and MariaDB only. Run controllers and gateways on the host, one set per DC, each with its DC's etcd in `[meta] dc_seeds` and the three global members in `[meta] global_seeds` (see [Configuration](configuration.md)). `deploy/compose/env.3dc.toml` describes the layout for the integration tests.
+Studio's end-to-end tests run on this stack: `tools/live/studio-e2e.sh up` starts it with the HTTP listener at 127.0.0.1:18080 (TLS off; browsers treat loopback as a secure context) and AMQP at 127.0.0.1:18682, and `tools/live/studio-e2e.sh setup` adds the sample data and named operators. Then open <http://127.0.0.1:18080/studio> and sign in as `acme.app`. See [Studio](../tools/studio.md).
 
 For building from source, running single roles and the tests, see [Developing SprigDB](development.md).
 
@@ -381,7 +238,7 @@ Every container logs to Docker's `json-file` driver, rotated at `SPRIG_LOG_MAX_S
 
 ## Development or production
 
-Use the engine-only stack and the MariaDB development stack only for development and tests: their passwords are fixed and public, self-fencing is off, etcd is one plaintext member, and the SprigDB processes run from your build directory, with no supervisor.
+Use the engine-only stack only for development and tests: its passwords are fixed and public, self-fencing is off, etcd is one plaintext member, and the SprigDB processes run from your build directory, with no supervisor.
 
 There is no production Compose deployment of storage-engine nodes yet. The VM bundle's production checklist (`deploy/compose-vm/GO-LIVE.md`) is for the earlier MariaDB layout.
 

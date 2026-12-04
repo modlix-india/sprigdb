@@ -10,16 +10,21 @@
 //! memory once a minute, so a long run shows leaks or drift.
 //!
 //! ```sh
-//! deploy/compose/m07/stack.sh up
-//! export SPRIG_TEST_M7_SOAK=127.0.0.1:19306,127.0.0.1:19080,127.0.0.1:19443
-//! export SPRIG_SOAK_CERTS=$PWD/deploy/compose/m07/.state/certs
-//! export SPRIG_SOAK_PID=$(cat deploy/compose/m07/.state/gateway-1.pid)
-//! export SPRIG_SOAK_SECONDS=600        # 259200 for the 72-hour soak
-//! cargo test --release -p sprig-gateway --test soak_live -- --nocapture
+//! SPRIG_SOAK_SECONDS=600 tools/live/run.sh soak    # 259200 for the 72-hour soak
+//! ```
+//!
+//! sets these up on the engine stack (`SPRIG_LIVE_BIN` pointing at a release
+//! build for the long soak); by hand:
+//!
+//! ```sh
+//! export SPRIG_TEST_M7_SOAK=<mysql>,<http>,<https>   # host:port each
+//! export SPRIG_SOAK_CERTS=<a directory with server-a.pem, server-b.pem and their -key.pem>
+//! export SPRIG_SOAK_PID=<the gateway's pid>
+//! cargo test --release -p sprig-gateway --test soak_live -- --ignored --nocapture
 //! ```
 //!
 //! The changes go through the Admin API on the gateway (dc scope of the
-//! gateway's DC: use a DC of its own, as the m07 stack does). Login
+//! gateway's DC: use a stack of its own, as `run.sh soak` does). Login
 //! `m7a.app` / `sprig-dev-app`. Heavy: take the shared lock first.
 
 #![allow(
@@ -613,7 +618,7 @@ async fn listeners_certificates_and_settings_change_under_load() {
         let _ = t.await;
     }
     let _ = changes.await;
-    // Put the changed settings back to the m07 stack's values.
+    // Put the changed settings back to the stack's values.
     for (k, v) in [
         ("gateway.relay_buffer_kb", serde_json::json!(256)),
         ("listener.mysql.tls", serde_json::json!("optional")),

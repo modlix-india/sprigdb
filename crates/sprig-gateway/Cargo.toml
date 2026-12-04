@@ -47,7 +47,6 @@ sprig-logic = { path = "../sprig-logic" }
 # MongoDB's server-side JavaScript: `sprig_logic_js::mongo`.
 sprig-logic-js.workspace = true
 sprig-catalog.workspace = true
-sprig-cluster.workspace = true
 sprig-common.workspace = true
 # Docs search: the pack's tables, fusion and settings; the query embedding
 # model, run on a small rayon pool of its own.

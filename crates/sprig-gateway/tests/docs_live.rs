@@ -3,8 +3,8 @@
 //!
 //! Needs a gateway with this build's docs module, the docs pack loaded on
 //! its clusters (`cargo test -p sprig-controller --test docs_loader_live`
-//! loads it), and a tenant user, such as deploy/compose/gateway-dev.sh's
-//! `acme.app`:
+//! loads it), and a tenant user, such as the engine stack's `acme.app`
+//! (`tools/live/stack.sh tenant acme sprig-dev-app`):
 //!
 //! ```sh
 //! export SPRIG_TEST_DOCS_GATEWAY=127.0.0.1:13306,127.0.0.1:25080
