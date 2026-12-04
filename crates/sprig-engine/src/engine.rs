@@ -558,6 +558,9 @@ struct Inner {
     /// Whether the cross-unit resolver thread runs
     /// ([`Engine::start_cross_resolver`]).
     cross_resolver: std::sync::atomic::AtomicBool,
+    /// Snapshot reads of shards led elsewhere: the switch and the reader
+    /// (`txn::remote`, seam S3).
+    remote: txn::remote::RemoteSlot,
 }
 
 impl Drop for Inner {
@@ -791,6 +794,7 @@ impl Engine {
                 stop,
                 checkpointer: Mutex::new(None),
                 cross_resolver: std::sync::atomic::AtomicBool::new(false),
+                remote: txn::remote::RemoteSlot::default(),
                 cfg,
             }),
         };
@@ -1179,6 +1183,11 @@ impl Engine {
     #[must_use]
     pub fn txn_shared(&self) -> &txn::TxnShared {
         &self.inner.txn
+    }
+
+    /// The remote-read switch and reader (`txn::remote`).
+    pub(crate) fn remote_slot(&self) -> &txn::remote::RemoteSlot {
+        &self.inner.remote
     }
 
     /// Sets the oldest timestamp any reader may still need.

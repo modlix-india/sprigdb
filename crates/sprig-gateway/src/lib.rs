@@ -115,6 +115,7 @@ pub mod stream_peer;
 pub(crate) mod table_changes;
 pub mod tenant;
 pub mod tls;
+pub mod unit_peer;
 // Workers' runs of triggers on streams and queues.
 pub(crate) mod engine_schedules;
 pub(crate) mod led;

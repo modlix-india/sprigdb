@@ -494,12 +494,39 @@ const READ_CHUNK: usize = 16 * 1024;
 /// arriving: about a second for 64 MiB in a debug build, every other task
 /// on that thread waiting. A read into a large buffer takes at most one
 /// TLS record's worth (through a scratch buffer allocated on first use).
+///
+/// It also keeps the client's `net_read_timeout` and `net_write_timeout`
+/// (SE1570): a write the client doesn't take within the write limit, or a
+/// read that waits longer than the read limit while a packet is half read
+/// or a command is running (`LOAD DATA LOCAL INFILE`'s file), fails with
+/// `TimedOut`, and the connection ends, as both servers end it. A limit of
+/// zero is none (the default for other front ends).
 pub struct Paced<S> {
     inner: S,
     since_yield: usize,
     scratch: Vec<u8>,
+    /// The limits, in milliseconds (0: none), and whether reads are armed
+    /// whatever the framing says.
+    net: NetLimits,
+    read_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// The MySQL framing seen so far: bytes still due of the current
+    /// packet, and the bytes of a header being read.
+    need: usize,
+    hdr: [u8; 7],
+    hdr_len: usize,
+    /// Headers are the compressed protocol's 7 bytes.
+    compressed: bool,
     #[cfg(test)]
     yields: usize,
+}
+
+/// A [`Paced`] stream's network limits (SE1570).
+#[derive(Debug, Default)]
+pub struct NetLimits {
+    read_ms: AtomicU64,
+    write_ms: AtomicU64,
+    busy: std::sync::atomic::AtomicBool,
 }
 
 impl<S> Paced<S> {
@@ -509,8 +536,69 @@ impl<S> Paced<S> {
             inner,
             since_yield: 0,
             scratch: Vec::new(),
+            net: NetLimits::default(),
+            read_timer: None,
+            write_timer: None,
+            need: 0,
+            hdr: [0; 7],
+            hdr_len: 0,
+            compressed: false,
             #[cfg(test)]
             yields: 0,
+        }
+    }
+
+    /// The client's `net_read_timeout` and `net_write_timeout` (`None`:
+    /// no limit).
+    pub fn set_net_timeouts(&self, read: Option<Duration>, write: Option<Duration>) {
+        let ms = |d: Option<Duration>| {
+            d.map_or(0, |d| {
+                u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+            })
+        };
+        self.net.read_ms.store(ms(read), Ordering::Relaxed);
+        self.net.write_ms.store(ms(write), Ordering::Relaxed);
+    }
+
+    /// A command is running: a read waiting for the client (a file of
+    /// `LOAD DATA LOCAL INFILE`) is held to the read limit.
+    pub fn set_busy(&self, busy: bool) {
+        self.net.busy.store(busy, Ordering::Relaxed);
+    }
+
+    /// The MySQL compressed protocol's headers (7 bytes).
+    pub fn set_compressed(&mut self, on: bool) {
+        self.compressed = on;
+    }
+
+    /// Follows the packet framing of bytes read.
+    fn track(&mut self, mut bytes: &[u8]) {
+        let hlen = if self.compressed { 7 } else { 4 };
+        while !bytes.is_empty() {
+            if self.need > 0 {
+                let n = self.need.min(bytes.len());
+                self.need -= n;
+                bytes = &bytes[n..];
+            } else {
+                self.hdr[self.hdr_len] = bytes[0];
+                self.hdr_len += 1;
+                bytes = &bytes[1..];
+                if self.hdr_len == hlen {
+                    self.need = usize::from(self.hdr[0])
+                        | usize::from(self.hdr[1]) << 8
+                        | usize::from(self.hdr[2]) << 16;
+                    self.hdr_len = 0;
+                }
+            }
+        }
+    }
+
+    /// A read is held to the limit: mid-packet, or a command is running.
+    fn read_limit(&self) -> u64 {
+        if self.need > 0 || self.hdr_len > 0 || self.net.busy.load(Ordering::Relaxed) {
+            self.net.read_ms.load(Ordering::Relaxed)
+        } else {
+            0
         }
     }
 
@@ -522,6 +610,31 @@ impl<S> Paced<S> {
     /// The stream, mutably.
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.inner
+    }
+}
+
+/// A stalled read or write against its limit: `Ready(err)` once the limit
+/// passed, else `Pending` (the timer wakes the task). `ms` 0: no limit.
+fn stalled(
+    timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    ms: u64,
+    cx: &mut Context<'_>,
+    what: &str,
+) -> Poll<io::Error> {
+    if ms == 0 {
+        *timer = None;
+        return Poll::Pending;
+    }
+    let t = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+    match t.as_mut().poll(cx) {
+        Poll::Ready(()) => {
+            *timer = None;
+            Poll::Ready(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the client's {what} passed"),
+            ))
+        }
+        Poll::Pending => Poll::Pending,
     }
 }
 
@@ -541,8 +654,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Paced<S> {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
+        let before = buf.filled().len();
         let r = if buf.remaining() <= READ_CHUNK {
-            let before = buf.filled().len();
             let r = Pin::new(&mut me.inner).poll_read(cx, buf);
             me.since_yield += buf.filled().len() - before;
             r
@@ -560,7 +673,36 @@ impl<S: AsyncRead + Unpin> AsyncRead for Paced<S> {
         };
         if r.is_pending() {
             me.since_yield = 0;
+            let ms = me.read_limit();
+            return match stalled(&mut me.read_timer, ms, cx, "net_read_timeout") {
+                Poll::Ready(e) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            };
         }
+        me.read_timer = None;
+        if me.net.read_ms.load(Ordering::Relaxed) > 0 {
+            let got = buf.filled()[before..].to_vec();
+            me.track(&got);
+        }
+        r
+    }
+}
+
+impl<S> Paced<S> {
+    /// After a write call: a stall is held to the write limit.
+    fn write_poll<T>(
+        &mut self,
+        r: Poll<io::Result<T>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<T>> {
+        if r.is_pending() {
+            let ms = self.net.write_ms.load(Ordering::Relaxed);
+            return match stalled(&mut self.write_timer, ms, cx, "net_write_timeout") {
+                Poll::Ready(e) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        self.write_timer = None;
         r
     }
 }
@@ -571,11 +713,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let me = self.get_mut();
+        let r = Pin::new(&mut me.inner).poll_write(cx, buf);
+        me.write_poll(r, cx)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let me = self.get_mut();
+        let r = Pin::new(&mut me.inner).poll_flush(cx);
+        me.write_poll(r, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -587,7 +733,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        let me = self.get_mut();
+        let r = Pin::new(&mut me.inner).poll_write_vectored(cx, bufs);
+        me.write_poll(r, cx)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -900,6 +1048,45 @@ mod tests {
         p.read_to_end(&mut all).await.unwrap();
         assert_eq!(all, data);
         assert!(p.yields >= data.len() / PACE_BYTES, "{} yields", p.yields);
+    }
+
+    /// SE1570: a write the client doesn't take fails once the write limit
+    /// passes; a half-read packet fails at the read limit; an idle
+    /// connection between packets doesn't.
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::many_single_char_names)] // two ends of three pipes
+    async fn net_limits_end_stalled_reads_and_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A small pipe nobody reads: the write stalls.
+        let (_a, b) = tokio::io::duplex(64);
+        let mut p = Paced::new(b);
+        p.set_net_timeouts(Some(Duration::from_secs(30)), Some(Duration::from_secs(60)));
+        let e = p.write_all(&[0u8; 4096]).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // Half a packet arrives (header says 100 bytes, 10 come).
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        let mut p = Paced::new(b);
+        p.set_net_timeouts(Some(Duration::from_secs(30)), Some(Duration::from_secs(60)));
+        a.write_all(&[100, 0, 0, 0]).await.unwrap();
+        a.write_all(&[7u8; 10]).await.unwrap();
+        let mut got = vec![0u8; 14];
+        p.read_exact(&mut got).await.unwrap();
+        let mut more = [0u8; 1];
+        let e = p.read(&mut more).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // Whole packets, then silence: no limit applies (wait_timeout's).
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        let mut p = Paced::new(b);
+        p.set_net_timeouts(Some(Duration::from_secs(30)), Some(Duration::from_secs(60)));
+        a.write_all(&[1, 0, 0, 0, 9]).await.unwrap();
+        let mut got = vec![0u8; 5];
+        p.read_exact(&mut got).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(120), p.read(&mut more)).await;
+        assert!(r.is_err(), "an idle read between packets has no limit");
+        // While a command runs, the same read is held to the limit.
+        p.set_busy(true);
+        let e = p.read(&mut more).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

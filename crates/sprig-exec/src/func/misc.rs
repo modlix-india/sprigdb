@@ -731,6 +731,13 @@ pub trait Sleeper: Send + Sync + std::fmt::Debug {
     /// Waits `d`; `true` when the wait was cut short (`SLEEP` then gives 1,
     /// as both servers do), `false` after the whole wait (0).
     fn sleep(&self, d: std::time::Duration) -> bool;
+
+    /// After a wait cut short: the statement's error instead of 1, when
+    /// its server fails the statement there (MariaDB's 1969 once its
+    /// `max_statement_time` passes; SE1562).
+    fn cut_error(&self) -> Option<SqlError> {
+        None
+    }
 }
 
 /// `SLEEP(n)`: 0 after waiting `n` seconds, 1 when the wait was
@@ -748,9 +755,11 @@ pub(crate) fn sleep(a: Node) -> Node {
         let Some(s) = ctx.session.info.sleeper.clone() else {
             return Err(SqlError::unsupported("SLEEP here"));
         };
-        Ok(Value::Int(i64::from(
-            s.sleep(std::time::Duration::from_secs_f64(secs)),
-        )))
+        let cut = s.sleep(std::time::Duration::from_secs_f64(secs));
+        if cut && let Some(e) = s.cut_error() {
+            return Err(e);
+        }
+        Ok(Value::Int(i64::from(cut)))
     })
 }
 

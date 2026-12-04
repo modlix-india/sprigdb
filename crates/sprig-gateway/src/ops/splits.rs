@@ -13,7 +13,9 @@
 //!     cutover on each source, under its fence (writes into the span
 //!     wait for the cutover's commit, then go to the new shards)
 //!   start the new shards' Raft groups here (they follow the descriptor
-//!   their source follows, and are led on its home)
+//!   their source follows, and are led on its home; with
+//!   SPRIGDB_ENGINE_SHARD_LEADERS=spread, spread over its voters once
+//!   born, SE1600)
 //!   with SPRIGDB_ENGINE_SHARD_PLACEMENT=own (S1b), once cut over: each new
 //!   shard gets a descriptor of its own (a copy of its source's), and a
 //!   retired shard source loses its own; from then on re-replication, read
@@ -817,6 +819,31 @@ fn ddl_busy(tenant: u64, tables: &[u32]) -> Result<()> {
 fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
     spec.validate()?;
     ddl_busy(spec.tenant, tables)?;
+    // SE1600: with shard leaders spread a source shard may be led by
+    // another of the tenant's voters. On the tenant's home its leadership
+    // is asked here (a source of a building job prefers the home, so it
+    // stays), and the request is retried.
+    let away: Vec<UnitId> = spec
+        .source_units()
+        .into_iter()
+        .filter(|u| e.leader_epoch(*u) == 0)
+        .collect();
+    if !away.is_empty()
+        && node_engine::shard_leaders::mode() == node_engine::shard_leaders::ShardLeaders::Spread
+        && e.leader_epoch(UnitId(spec.tenant)) > 0
+    {
+        for u in &away {
+            node_engine::shard_leaders::ask_leadership(u.0);
+        }
+        return Err(SprigError::new(
+            SprigCode::ShardMoved,
+            format!(
+                "source shards {:?} are led on other nodes (shard leaders spread); their \
+                 leadership is moving here; retry in a few seconds",
+                away.iter().map(|u| u.0).collect::<Vec<_>>()
+            ),
+        ));
+    }
     for u in spec.source_units() {
         if e.leader_epoch(u) == 0 {
             return Err(SprigError::new(

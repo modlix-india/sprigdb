@@ -67,6 +67,10 @@ impl SessionSource for TenantSessions<'_> {
             })
             .collect()
     }
+
+    fn innodb_status(&self) -> Option<String> {
+        Some(crate::deadlock::innodb_status(self.tenant.0))
+    }
 }
 
 /// Backend account names of the tenant (`t42_u7`) as the user names

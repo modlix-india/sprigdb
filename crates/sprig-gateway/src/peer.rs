@@ -509,6 +509,8 @@ pub async fn serve(
     // SQL stream appends into partition groups this node leads (SE981).
     routes = routes.add_service(crate::stream_peer::StreamPeerService::server());
     routes = routes.add_service(crate::deadlock::DeadlockService::server());
+    // Reads of units this node leads at another node's read timestamp (S3).
+    routes = routes.add_service(crate::unit_peer::UnitPeerService::server());
     let routes = routes.prepare();
     tracing::info!(bind = %local, mtls = acceptor.is_some(), "peer service listening");
     let task = tokio::spawn(async move {

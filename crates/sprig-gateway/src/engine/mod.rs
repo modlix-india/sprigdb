@@ -387,10 +387,14 @@ impl Engine {
     }
 
     /// The next `AUTO_INCREMENT` value of `def`, reserved.
-    fn next_autoinc(&self, sp: &Space, def: &TableDef) -> Result<u64> {
+    /// `step`: the session's `auto_increment_increment` and
+    /// `auto_increment_offset`: the id is the first at or past the counter
+    /// that is the offset plus a multiple of the increment (an offset past
+    /// the increment is read as 1, as both servers do; SE1566).
+    fn next_autoinc(&self, sp: &Space, def: &TableDef, step: (u16, u16)) -> Result<u64> {
         let mut m = self.autoinc.lock().unwrap_or_else(PoisonError::into_inner);
         let c = self.autoinc_of(&mut m, sp, def)?;
-        let id = c.next;
+        let id = stepped(c.next, step);
         c.next = id.saturating_add(1);
         Ok(id)
     }
@@ -786,3 +790,34 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+/// The first id at or past `next` that `auto_increment_increment` and
+/// `auto_increment_offset` (`step`) allow (SE1566).
+fn stepped(next: u64, step: (u16, u16)) -> u64 {
+    let (inc, off) = (u64::from(step.0.max(1)), u64::from(step.1.max(1)));
+    if inc == 1 {
+        return next;
+    }
+    let off = if off > inc { 1 } else { off };
+    if next <= off {
+        return off;
+    }
+    let k = (next - off).div_ceil(inc);
+    off.saturating_add(k.saturating_mul(inc))
+}
+
+#[cfg(test)]
+mod stepped_tests {
+    #[test]
+    fn auto_increment_steps() {
+        use super::stepped;
+        assert_eq!(stepped(7, (1, 1)), 7);
+        assert_eq!(stepped(1, (2, 1)), 1);
+        assert_eq!(stepped(2, (2, 1)), 3);
+        assert_eq!(stepped(4, (2, 1)), 5);
+        assert_eq!(stepped(1, (10, 5)), 5);
+        assert_eq!(stepped(6, (10, 5)), 15);
+        // An offset past the increment counts as 1.
+        assert_eq!(stepped(2, (3, 7)), 4);
+    }
+}

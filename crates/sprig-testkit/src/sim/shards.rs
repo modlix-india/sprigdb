@@ -9,25 +9,49 @@
 //! whichever node leads each source: `Build`, the copy in slices, then the
 //! fenced `Cutover`, resuming from the source's replicated state after any
 //! leadership change or a crash of its own (it forgets its place at
-//! random). Clients route each write by their own copy of the shard map,
-//! learn a split only from the refusal a retired span gives, and retry
-//! there.
+//! random). A background task moves leaderships (often those of the
+//! running job's sources, so some land between a cutover's proposal and
+//! its apply).
 //!
-//! Invariants, checked once everything is healed and every replica of
-//! every unit has the same checksum:
+//! Clients write rows two ways: by their own copy of the shard map (a
+//! router: it learns a split only from the refusal a retired span gives,
+//! and retries there), or by the row's logical key under shard 0, which
+//! the engine's transaction layer places (SE586, the SQL backend's path).
+//! They also claim values of a unique index (logical keys, kind `UNIQUE`):
+//! an entry placed by the hash of its own key (SE582), written only if a
+//! current read finds the value free, and sometimes released (deleted). Readers take one read view on a node
+//! (most often the tenant's leader) and scan the table's rows and the
+//! unique index by their logical ranges (every shard of the node's map,
+//! merged back), and read one row by its logical key, while splits, merges
+//! and cutovers run; the driver reads so on every node with each cutover's
+//! fence closed and again once its leader applied it.
+//!
+//! Invariants, checked while the run goes (6, 7) and once everything is
+//! healed and every replica of every unit has the same checksum:
 //!
 //! 1. Every row's final value is its last acknowledged one (or a later
 //!    write whose outcome was unknown), it is in the shard the final map
 //!    routes its hash to, and in no other serving shard.
 //! 2. No write reached a retired span after its cutover: every version in
 //!    it is at or below the cutover's timestamp.
-//! 3. At its cutover, each target held exactly the source's rows of its
-//!    hash range: read at the cutover's timestamp, target and source agree
-//!    row by row.
+//! 3. At its cutover, each target held exactly the source's entries (rows
+//!    and index entries) of its hash range: read at the cutover's
+//!    timestamp, target and source agree entry by entry.
 //! 4. Every unit's replicas converge (equal checksums), and every serving
 //!    shard's unit is whole on every replica.
 //! 5. Jobs end retired on every source, or never started; a target holds
 //!    nothing unless its job cut over.
+//! 6. Reads see one owner per entry: a scan never returns a row or a
+//!    unique value twice, nor a value nobody tried to write there; on a
+//!    node leading every unit of its map it returns every row; a point
+//!    read there finds its row.
+//! 7. A unique value is never acknowledged to two claims without a
+//!    release between them (by commit timestamp), across splits and
+//!    merges.
+//! 8. Each unique value's entry ends in the shard its own key's hash
+//!    routes to (not its row's), in no other, holding what its last
+//!    acknowledged claim or release left (or a later unknown one's), so a
+//!    release's delete marker crossed every split too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -41,8 +65,8 @@ use sprig_engine::keys::{self, KeyPrefix, KeyRange, kind};
 use sprig_engine::log::{Durability, SimDisk, SyncMode};
 use sprig_engine::shards::{self, Phase, SplitCmd, SplitSpec, Target};
 use sprig_engine::store::{Cf, IterOpts};
-use sprig_engine::txn::TxnOptions;
 use sprig_engine::txn::hlc::CommonClock;
+use sprig_engine::txn::{Dir, ReadMode, TxnOptions};
 use sprig_engine::{Engine, EngineClock, EngineConfig, StoreKind, UnitId};
 use sprig_raft::{EngineNode, EngineNodeOptions, MemLogStore, NodeId, RaftConfig, Transport};
 
@@ -77,6 +101,17 @@ pub struct ShardSimConfig {
     /// replicated units waits on the calling thread, which the simulator's
     /// single thread can't afford (its waits run on real time).
     pub two_rows: f64,
+    /// Share of row writes made by the row's logical key (placed by the
+    /// engine) instead of the client's own map.
+    pub logical: f64,
+    /// Values of the unique index clients claim (0: no claims).
+    pub uniques: u64,
+    /// Share of client operations that claim a unique value.
+    pub claims: f64,
+    /// Reader tasks.
+    pub readers: u64,
+    /// Leadership transfers in the background.
+    pub transfers: bool,
     /// Raft timings.
     pub raft: RaftConfig,
 }
@@ -91,6 +126,11 @@ impl Default for ShardSimConfig {
             faults: 6,
             chunk_bytes: 700,
             two_rows: 0.0,
+            logical: 0.5,
+            uniques: 96,
+            claims: 0.25,
+            readers: 2,
+            transfers: true,
             raft: RaftConfig {
                 static_voters: vec![1, 2, 3],
                 ..RaftConfig::default()
@@ -114,6 +154,54 @@ pub struct ShardRunStats {
     pub chunks: u64,
     /// Times the driver forgot its place.
     pub driver_crashes: u64,
+    /// Row writes made by logical key (acknowledged or not).
+    pub logical_writes: u64,
+    /// Unique claims acknowledged.
+    pub claims: u64,
+    /// Unique releases (deletes) acknowledged.
+    pub releases: u64,
+    /// Read views taken (scans and a point read each).
+    pub reads: u64,
+    /// Of them, on a node leading every unit of its map (every row
+    /// checked present).
+    pub full_reads: u64,
+    /// Of them, taken while a cutover was on its way on that node.
+    pub reads_at_cutover: u64,
+    /// Leadership transfers asked for.
+    pub transfers: u64,
+}
+
+impl ShardRunStats {
+    /// Adds `s` to these totals.
+    pub fn add(&mut self, s: &ShardRunStats) {
+        self.acked += s.acked;
+        self.failed += s.failed;
+        self.rerouted += s.rerouted;
+        self.jobs_done += s.jobs_done;
+        self.chunks += s.chunks;
+        self.driver_crashes += s.driver_crashes;
+        self.logical_writes += s.logical_writes;
+        self.claims += s.claims;
+        self.releases += s.releases;
+        self.reads += s.reads;
+        self.full_reads += s.full_reads;
+        self.reads_at_cutover += s.reads_at_cutover;
+        self.transfers += s.transfers;
+    }
+}
+
+/// An entry key of the moving table: `kind`/`index` then `suffix`.
+fn entry_key(shard: u32, kind: u8, index: u16, suffix: &[u8]) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant: TENANT,
+        shard,
+        object: OBJECT,
+        kind,
+        index,
+    }
+    .to_vec();
+    k.extend_from_slice(suffix);
+    k
 }
 
 fn row_key(shard: u32, object: u32, id: u64) -> Vec<u8> {
@@ -127,6 +215,34 @@ fn row_key(shard: u32, object: u32, id: u64) -> Vec<u8> {
     .to_vec();
     k.extend_from_slice(&id.to_be_bytes());
     k
+}
+
+/// The unique index's key bytes for value `u` (after the prefix).
+fn uniq_suffix(u: u64) -> Vec<u8> {
+    let mut s = b"u".to_vec();
+    s.extend_from_slice(&u.to_be_bytes());
+    s
+}
+
+/// The unique index's entry of `u` under `shard`.
+fn uniq_key(shard: u32, u: u64) -> Vec<u8> {
+    entry_key(shard, kind::UNIQUE, 1, &uniq_suffix(u))
+}
+
+/// Every entry of one kind and index of the table under `shard`.
+fn kind_range(shard: u32, kind: u8, index: u16) -> KeyRange {
+    KeyRange::prefix(&entry_key(shard, kind, index, &[]))
+}
+
+/// What [`values_at`] keys an entry by: the key after `tenant | shard`,
+/// so a row and its copy under another shard agree.
+fn tail(kind: u8, index: u16, suffix: &[u8]) -> Vec<u8> {
+    entry_key(0, kind, index, suffix)[12..].to_vec()
+}
+
+/// The routing hash of a [`tail`]: of its bytes after the prefix.
+fn tail_hash(t: &[u8]) -> u64 {
+    shards::route_hash(t.get(keys::PREFIX_LEN - 12..).unwrap_or_default())
 }
 
 fn unit_of(shard: u32) -> UnitId {
@@ -183,7 +299,10 @@ impl Map {
     }
 
     fn route(&self, id: u64) -> u32 {
-        let h = shards::route_hash(&id.to_be_bytes());
+        self.route_hash(shards::route_hash(&id.to_be_bytes()))
+    }
+
+    fn route_hash(&self, h: u64) -> u32 {
         let i = self.0.partition_point(|(lo, _)| *lo <= h).saturating_sub(1);
         self.0[i].1
     }
@@ -273,6 +392,50 @@ impl RowLog {
     }
 }
 
+/// A claim (`owner` set) or a release (`None`) of a unique value that may
+/// have taken effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaimOp {
+    /// Its commit timestamp (0: unknown, it may sit anywhere).
+    cts: u64,
+    /// The owner it wrote, or `None` for a release (a delete).
+    owner: Option<String>,
+    /// Acknowledged, else its outcome is unknown.
+    acked: bool,
+}
+
+/// The states a unique value may end in, given its operations: the last
+/// acknowledged one's, or any later (or unplaced) unknown one's; with no
+/// acknowledged one, absent or any unknown one's.
+fn claim_ends(ops: &[ClaimOp]) -> Vec<Option<String>> {
+    let last = ops.iter().filter(|o| o.acked).max_by_key(|o| o.cts);
+    let floor = last.map_or(0, |o| o.cts);
+    let mut out = vec![last.and_then(|o| o.owner.clone())];
+    out.extend(
+        ops.iter()
+            .filter(|o| !o.acked && (o.cts == 0 || o.cts > floor))
+            .map(|o| o.owner.clone()),
+    );
+    out
+}
+
+/// Two acknowledged claims of one value with no release that may sit
+/// between them (invariant 7), if any.
+fn double_claim(ops: &[ClaimOp]) -> Option<(ClaimOp, ClaimOp)> {
+    let mut claims: Vec<&ClaimOp> = ops
+        .iter()
+        .filter(|o| o.acked && o.owner.is_some())
+        .collect();
+    claims.sort_by_key(|o| o.cts);
+    claims.windows(2).find_map(|w| {
+        let released = ops.iter().any(|r| {
+            r.owner.is_none()
+                && ((!r.acked && r.cts == 0) || (w[0].cts < r.cts && r.cts < w[1].cts))
+        });
+        (!released).then(|| (w[0].clone(), w[1].clone()))
+    })
+}
+
 /// A simulated cluster splitting one tenant's table.
 pub struct ShardCluster {
     world: World,
@@ -280,6 +443,15 @@ pub struct ShardCluster {
     members: Vec<Arc<Member>>,
     stats: Mutex<ShardRunStats>,
     rows: Mutex<BTreeMap<u64, RowLog>>,
+    /// Every value any client tried to give a row, before its commit (a
+    /// reader may see a commit before its client hears of it).
+    tried: Mutex<BTreeMap<u64, BTreeSet<String>>>,
+    /// Unique claims and releases by value.
+    claims: Mutex<BTreeMap<u64, Vec<ClaimOp>>>,
+    /// Every owner any client tried to claim a unique value for.
+    tried_claims: Mutex<BTreeMap<u64, BTreeSet<String>>>,
+    /// The units of the job the driver is running (the transfers' bias).
+    driving: Mutex<Vec<UnitId>>,
 }
 
 impl std::fmt::Debug for ShardCluster {
@@ -294,7 +466,7 @@ fn visible(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Every key of `range` as of `at` (newest version at or below it), by the
-/// key's bytes after its prefix; deleted keys left out.
+/// key after `tenant | shard` (see [`tail`]); deleted keys left out.
 fn values_at(e: &Engine, range: &KeyRange, at: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut it = e.store().iter(Cf::Data, IterOpts::range(range));
@@ -309,7 +481,7 @@ fn values_at(e: &Engine, range: &KeyRange, at: u64) -> BTreeMap<Vec<u8>, Vec<u8>
         {
             decided = Some(logical.to_vec());
             if let Some(v) = visible(it.value()) {
-                out.insert(logical[keys::PREFIX_LEN..].to_vec(), v);
+                out.insert(logical[12..].to_vec(), v);
             }
         }
         it.next();
@@ -382,6 +554,10 @@ impl ShardCluster {
             members,
             stats: Mutex::new(ShardRunStats::default()),
             rows: Mutex::new(BTreeMap::new()),
+            tried: Mutex::new(BTreeMap::new()),
+            claims: Mutex::new(BTreeMap::new()),
+            tried_claims: Mutex::new(BTreeMap::new()),
+            driving: Mutex::new(Vec::new()),
         });
         for m in &c.members {
             c.spawn_member(m);
@@ -553,6 +729,21 @@ impl ShardCluster {
                     }),
             );
         }
+        for rid in 0..self.cfg.readers {
+            let me = Arc::clone(self);
+            tasks.push(
+                self.world
+                    .spawn(&format!("shards reader {rid}"), async move {
+                        me.reader(deadline).await;
+                    }),
+            );
+        }
+        if self.cfg.transfers {
+            let me = Arc::clone(self);
+            tasks.push(self.world.spawn("shards transfers", async move {
+                me.transfers(deadline).await;
+            }));
+        }
         let me = Arc::clone(self);
         tasks.push(
             self.world
@@ -563,6 +754,320 @@ impl ShardCluster {
         }
     }
 
+    /// Every unit a run may use: the tenant's, then the jobs' targets.
+    fn all_units() -> Vec<UnitId> {
+        std::iter::once(UnitId(TENANT))
+            .chain([2u32, 3, 4, 5, 6].into_iter().map(unit_of))
+            .collect()
+    }
+
+    /// Where a logical key with routing hash `h` goes: the shard the
+    /// tenant's leader's map routes it to (shard 0 before any split), and
+    /// the leader of that shard's unit.
+    fn logical_leader(&self, h: u64) -> Option<(u32, UnitId, Engine)> {
+        let (_, home) = self.leader(UnitId(TENANT))?;
+        let shard = home.object_map(TENANT, OBJECT).map_or(0, |m| m.route(h));
+        let unit = unit_of(shard);
+        if let Some((_, e)) = self.leader(unit) {
+            Some((shard, unit, e))
+        } else {
+            self.kick(unit);
+            None
+        }
+    }
+
+    /// Claims unique value `u` for a new owner: a current read of its
+    /// entry, then the entry if the value is free (logical keys, placed by
+    /// the engine). A value held already is sometimes released instead (its
+    /// entry deleted), so delete markers cross splits too.
+    async fn claim(&self, cid: u64, seq: u64, rng: &SimRng) {
+        let u = rng.below(self.cfg.uniques.max(1));
+        let suffix = uniq_suffix(u);
+        let Some((shard, _, eng)) = self.logical_leader(shards::route_hash(&suffix)) else {
+            return;
+        };
+        let owner = format!("c{cid}u{seq}");
+        lock(&self.tried_claims)
+            .entry(u)
+            .or_default()
+            .insert(owner.clone());
+        let release = rng.chance(0.4);
+        let mut cts = 0u64;
+        // What the transaction wrote: the owner, or `None` for a release.
+        let mut wrote: Option<Option<String>> = None;
+        let res = async {
+            let mut txn = eng.begin(TxnOptions::default())?;
+            let key = uniq_key(0, u);
+            if txn.read_current(&key)?.is_some() {
+                if !release {
+                    txn.rollback();
+                    return Ok(());
+                }
+                txn.delete(key)?;
+                wrote = Some(None);
+            } else {
+                txn.put(key, owner.as_bytes().to_vec())?;
+                wrote = Some(Some(owner.clone()));
+            }
+            let ticket = txn.commit()?;
+            cts = ticket.cts().0;
+            ticket.wait_async().await
+        }
+        .await;
+        let Some(wrote) = wrote else {
+            if res.is_err() {
+                lock(&self.stats).failed += 1;
+            }
+            return;
+        };
+        let acked = match &res {
+            Ok(()) => {
+                let mut st = lock(&self.stats);
+                if wrote.is_some() {
+                    st.claims += 1;
+                } else {
+                    st.releases += 1;
+                }
+                true
+            }
+            Err(err) => {
+                lock(&self.stats).failed += 1;
+                if !(err.code() == Some(SprigCode::CommitOutcomeUnknown)
+                    || (cts != 0 && err.code() != Some(SprigCode::ShardMoved)))
+                {
+                    return;
+                }
+                false
+            }
+        };
+        self.world.record(format!(
+            "shards: unique {u} shard {shard} {} {} cts {cts}",
+            wrote.as_deref().unwrap_or("released"),
+            if acked { "ok" } else { "unknown" }
+        ));
+        lock(&self.claims).entry(u).or_default().push(ClaimOp {
+            cts,
+            owner: wrote,
+            acked,
+        });
+    }
+
+    /// Takes read views while the jobs run and checks what they see (6).
+    async fn reader(&self, deadline: tokio::time::Instant) {
+        let rng = self.world.rng().fork();
+        while tokio::time::Instant::now() < deadline {
+            // Read often while a cutover is on its way somewhere: its fence
+            // lasts a few milliseconds.
+            let driving = lock(&self.driving).clone();
+            let fenced = (1..=self.cfg.nodes)
+                .filter_map(|id| self.engine(id))
+                .any(|e| driving.iter().any(|u| e.cutover_pending(*u)));
+            let pause = if fenced {
+                rng.duration(Duration::from_millis(1), Duration::from_millis(3))
+            } else {
+                rng.duration(Duration::from_millis(20), Duration::from_millis(120))
+            };
+            tokio::time::sleep(pause).await;
+            let id = if rng.chance(0.7) {
+                self.leader(UnitId(TENANT)).map(|(id, _)| id)
+            } else {
+                Some(1 + rng.below(self.cfg.nodes))
+            };
+            let Some(id) = id else { continue };
+            let Some(e) = self.engine(id) else { continue };
+            self.read_once(id, &e, &rng);
+        }
+    }
+
+    /// One read view on node `id`: both scans and a point read. Nothing in
+    /// here waits on the simulation, so no apply runs in between.
+    #[allow(clippy::too_many_lines)]
+    fn read_once(&self, id: NodeId, e: &Engine, rng: &SimRng) {
+        let units: Vec<UnitId> = std::iter::once(UnitId(TENANT))
+            .chain(
+                e.object_map(TENANT, OBJECT)
+                    .map(|m| m.shards())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| *s != 0)
+                    .map(unit_of),
+            )
+            .collect();
+        let leads_all = || units.iter().all(|u| e.leader_epoch(*u) > 0);
+        let full_before = leads_all();
+        let at_cutover = units.iter().any(|u| e.cutover_pending(*u));
+        let pid = rng.below(self.cfg.rows);
+        let res = (|| {
+            let mut t = e.begin(TxnOptions::default())?;
+            let rows = t.scan(
+                &kind_range(0, kind::PRIMARY, 0),
+                Dir::Forward,
+                usize::try_from(self.cfg.rows).unwrap_or(usize::MAX) * 2 + 8,
+                ReadMode::Snapshot,
+            )?;
+            let uniq = t.scan(
+                &kind_range(0, kind::UNIQUE, 1),
+                Dir::Forward,
+                usize::try_from(self.cfg.uniques).unwrap_or(usize::MAX) * 2 + 8,
+                ReadMode::Snapshot,
+            )?;
+            let point = t.get_snapshot(&row_key(0, OBJECT, pid))?;
+            t.rollback();
+            Ok::<_, sprig_common::SprigError>((rows, uniq, point))
+        })();
+        let Ok((rows, uniq, point)) = res else { return };
+        let full = full_before && leads_all();
+        {
+            let mut st = lock(&self.stats);
+            st.reads += 1;
+            st.full_reads += u64::from(full);
+            st.reads_at_cutover += u64::from(at_cutover);
+        }
+        let row_prefix = entry_key(0, kind::PRIMARY, 0, &[]);
+        let uniq_prefix = entry_key(0, kind::UNIQUE, 1, &[]);
+        let tried = lock(&self.tried).clone();
+        let ok_value = |rid: u64, v: &[u8]| {
+            v == b"init"
+                || tried
+                    .get(&rid)
+                    .is_some_and(|s| s.contains(String::from_utf8_lossy(v).as_ref()))
+        };
+        let mut seen = BTreeSet::new();
+        for (k, v) in &rows {
+            let rid = k
+                .strip_prefix(row_prefix.as_slice())
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_be_bytes);
+            let Some(rid) = rid.filter(|r| *r < self.cfg.rows) else {
+                self.world.fail(format!(
+                    "shards: a scan on n{id} returned a key outside the table: {}",
+                    hex(k)
+                ));
+                return;
+            };
+            if !seen.insert(rid) {
+                self.world.fail(format!(
+                    "shards: a scan on n{id} returned row {rid} twice (map {:?})",
+                    e.object_map(TENANT, OBJECT).map(|m| m.shards())
+                ));
+                return;
+            }
+            if !ok_value(rid, v) {
+                self.world.fail(format!(
+                    "shards: a scan on n{id} read row {rid} as {:?}, which no client wrote",
+                    String::from_utf8_lossy(v)
+                ));
+                return;
+            }
+        }
+        if full && seen.len() as u64 != self.cfg.rows {
+            self.world.fail(format!(
+                "shards: a scan on n{id}, leading every unit of its map {:?}, saw {} rows of {}{}",
+                e.object_map(TENANT, OBJECT).map(|m| m.shards()),
+                seen.len(),
+                self.cfg.rows,
+                if at_cutover {
+                    " (a cutover on its way)"
+                } else {
+                    ""
+                }
+            ));
+            return;
+        }
+        match &point {
+            Some(v) if !ok_value(pid, v) => {
+                self.world.fail(format!(
+                    "shards: a point read on n{id} read row {pid} as {:?}, which no client wrote",
+                    String::from_utf8_lossy(v)
+                ));
+                return;
+            }
+            None if full => {
+                self.world.fail(format!(
+                    "shards: a point read on n{id}, leading every unit of its map, found no row {pid}"
+                ));
+                return;
+            }
+            _ => {}
+        }
+        let tried_claims = lock(&self.tried_claims).clone();
+        let mut seen = BTreeSet::new();
+        for (k, v) in &uniq {
+            let u = k
+                .strip_prefix(uniq_prefix.as_slice())
+                .and_then(|s| s.strip_prefix(b"u"))
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_be_bytes);
+            let Some(u) = u else {
+                self.world.fail(format!(
+                    "shards: a scan of the unique index on n{id} returned {}",
+                    hex(k)
+                ));
+                return;
+            };
+            if !seen.insert(u) {
+                self.world.fail(format!(
+                    "shards: a scan of the unique index on n{id} returned value {u} twice"
+                ));
+                return;
+            }
+            let owner = String::from_utf8_lossy(v);
+            if !tried_claims
+                .get(&u)
+                .is_some_and(|s| s.contains(owner.as_ref()))
+            {
+                self.world.fail(format!(
+                    "shards: a scan of the unique index on n{id} read value {u} as {owner:?}, which no claim wrote"
+                ));
+                return;
+            }
+        }
+    }
+
+    /// One read view on every running node (see [`Self::read_once`]).
+    fn read_everywhere(&self, rng: &SimRng) {
+        for id in 1..=self.cfg.nodes {
+            if let Some(e) = self.engine(id) {
+                self.read_once(id, &e, rng);
+            }
+        }
+    }
+
+    /// Moves leaderships around while the jobs run, half the time one of
+    /// the running job's sources.
+    async fn transfers(&self, deadline: tokio::time::Instant) {
+        let rng = self.world.rng().fork();
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(rng.duration(Duration::from_millis(300), Duration::from_secs(3)))
+                .await;
+            let mut units = lock(&self.driving).clone();
+            if units.is_empty() || rng.chance(0.5) {
+                units = Self::all_units();
+            }
+            let unit = *rng.pick(&units);
+            let Some((from, _)) = self.leader(unit) else {
+                continue;
+            };
+            let to: Vec<NodeId> = (1..=self.cfg.nodes)
+                .filter(|id| *id != from && self.engine(*id).is_some())
+                .collect();
+            if to.is_empty() {
+                continue;
+            }
+            let to = *rng.pick(&to);
+            if let Some((_, en)) = self.member(from)
+                && en.node().transfer_leader(unit.0, to).is_ok()
+            {
+                lock(&self.stats).transfers += 1;
+                self.world.record(format!(
+                    "shards: leadership of u{:#x} n{from} -> n{to}",
+                    unit.0
+                ));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn client(&self, cid: u64, deadline: tokio::time::Instant) {
         let rng = self.world.rng().fork();
         let mut map = Map::start();
@@ -570,22 +1075,45 @@ impl ShardCluster {
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(rng.duration(Duration::from_millis(5), Duration::from_millis(40)))
                 .await;
-            let id = rng.below(self.cfg.rows);
-            let shard = map.route(id);
-            let unit = unit_of(shard);
-            let Some((_, e)) = self.leader(unit) else {
-                if shard != 0 {
-                    self.kick(unit);
-                }
+            if self.cfg.uniques > 0 && rng.chance(self.cfg.claims) {
+                n += 1;
+                self.claim(cid, n, &rng).await;
                 continue;
+            }
+            let id = rng.below(self.cfg.rows);
+            // By logical key (the engine places it), or by this client's map.
+            let logical = rng.chance(self.cfg.logical);
+            let (shard, unit, e) = if logical {
+                match self.logical_leader(shards::route_hash(&id.to_be_bytes())) {
+                    Some(x) => x,
+                    None => continue,
+                }
+            } else {
+                let shard = map.route(id);
+                let unit = unit_of(shard);
+                let Some((_, e)) = self.leader(unit) else {
+                    if shard != 0 {
+                        self.kick(unit);
+                    }
+                    continue;
+                };
+                (shard, unit, e)
             };
             n += 1;
             let value = format!("c{cid}n{n}");
+            if logical {
+                lock(&self.stats).logical_writes += 1;
+            }
+            lock(&self.tried)
+                .entry(id)
+                .or_default()
+                .insert(value.clone());
+            let key_shard = if logical { 0 } else { shard };
             // Sometimes a second row in the same transaction, in a shard this
             // node also leads: a commit across units once the table is split
             // (prepare records on the sources while they cut over).
             let mut second: Option<(u64, u32)> = None;
-            if self.cfg.two_rows > 0.0 && rng.chance(self.cfg.two_rows) {
+            if !logical && self.cfg.two_rows > 0.0 && rng.chance(self.cfg.two_rows) {
                 for _ in 0..8 {
                     let id2 = rng.below(self.cfg.rows);
                     let s2 = map.route(id2);
@@ -599,7 +1127,7 @@ impl ShardCluster {
             let mut cts = 0u64;
             let res = async {
                 let mut t = e.begin(TxnOptions::default())?;
-                t.put(row_key(shard, OBJECT, id), value.as_bytes().to_vec())?;
+                t.put(row_key(key_shard, OBJECT, id), value.as_bytes().to_vec())?;
                 if let Some((id2, s2)) = second {
                     t.put(row_key(s2, OBJECT, id2), value.as_bytes().to_vec())?;
                 }
@@ -612,9 +1140,10 @@ impl ShardCluster {
             for id in &ids {
                 let id = *id;
                 lock(&self.rows).entry(id).or_default().hist.push(format!(
-                    "{:.3}-{:.3} {value} shard {shard} cts {cts} {}",
+                    "{:.3}-{:.3} {value} shard {shard}{} cts {cts} {}",
                     started.as_secs_f64(),
                     self.world.elapsed().as_secs_f64(),
+                    if logical { " (logical)" } else { "" },
                     match &res {
                         Ok(()) => "ok".to_owned(),
                         Err(e) => format!("{:?} {}", e.code(), e.message),
@@ -669,7 +1198,10 @@ impl ShardCluster {
         let rng = self.world.rng().fork();
         tokio::time::sleep(rng.duration(Duration::from_millis(200), Duration::from_secs(2))).await;
         for spec in jobs() {
-            if !self.run_job(&spec, &rng, deadline).await {
+            *lock(&self.driving) = spec.source_units();
+            let done = self.run_job(&spec, &rng, deadline).await;
+            lock(&self.driving).clear();
+            if !done {
                 return;
             }
             lock(&self.stats).jobs_done += 1;
@@ -796,11 +1328,16 @@ impl ShardCluster {
                     Durability::Strict,
                 ) {
                     Ok(t) => {
+                        // Read on every node with the fence closed, then
+                        // again once the leader applied the cutover (the
+                        // followers may not have yet).
+                        self.read_everywhere(rng);
                         if t.wait_applied_async().await.is_err() {
                             // Lost to a leadership change: let writes in
                             // again; the next pass tries anew.
                             e.lift_cutover_fence(unit);
                         }
+                        self.read_everywhere(rng);
                     }
                     Err(err) => {
                         self.world.record(format!(
@@ -821,9 +1358,7 @@ impl ShardCluster {
     #[allow(clippy::too_many_lines)]
     pub async fn check(self: &Arc<Self>) -> Result<ShardRunStats, super::SimError> {
         self.world.heal_all().await;
-        let all_units: Vec<UnitId> = std::iter::once(UnitId(TENANT))
-            .chain([2u32, 3, 4, 5, 6].into_iter().map(unit_of))
-            .collect();
+        let all_units = Self::all_units();
         // A write on each unit's leader brings every replica to the same
         // applied index; then checksums must agree.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
@@ -944,6 +1479,16 @@ impl ShardCluster {
             }
         }
         self.world.record(format!("shards: final map {:?}", map.0));
+        // (7) no unique value acknowledged to two claims at once.
+        for (u, ops) in lock(&self.claims).iter() {
+            if let Some((a, b)) = double_claim(ops) {
+                return Err(format!(
+                    "shards: unique value {u} acknowledged to {:?} (cts {}) and then to {:?} (cts {}) with no release between",
+                    a.owner, a.cts, b.owner, b.cts
+                )
+                .into());
+            }
+        }
         for &id in &ids {
             let Some(e) = self.engine(id) else { continue };
             // (4) every serving shard's unit is whole here.
@@ -965,16 +1510,16 @@ impl ShardCluster {
             }
             let rows = lock(&self.rows).clone();
             for (rid, log) in &rows {
-                let suffix = rid.to_be_bytes().to_vec();
+                let row_tail = tail(kind::PRIMARY, 0, &rid.to_be_bytes());
                 let want = map.route(*rid);
                 for (s, vals) in &held {
                     let got = vals
-                        .get(&suffix)
+                        .get(&row_tail)
                         .map(|v| String::from_utf8_lossy(v).into_owned());
                     if *s == want {
                         let ok = got.as_deref().is_some_and(|v| log.may_end_as(v));
                         if !ok {
-                            let mut tail: Vec<&String> = log
+                            let mut recent: Vec<&String> = log
                                 .hist
                                 .iter()
                                 .rev()
@@ -982,7 +1527,7 @@ impl ShardCluster {
                                 .take(4)
                                 .collect();
                             if let Some(g) = &got {
-                                tail.extend(
+                                recent.extend(
                                     log.hist.iter().filter(|h| h.contains(&format!(" {g} "))),
                                 );
                             }
@@ -1007,7 +1552,7 @@ impl ShardCluster {
                                 }
                             }
                             return Err(format!(
-                                "shards: row {rid} on n{id} in shard {s} is {got:?}; last acknowledged {:?}, unknown after it {:?}; latest writes {tail:?}; versions {versions:?}; jobs {:?}",
+                                "shards: row {rid} on n{id} in shard {s} is {got:?}; last acknowledged {:?}, unknown after it {:?}; latest writes {recent:?}; versions {versions:?}; jobs {:?}",
                                 log.acked, log.maybe, cut.iter().map(|(sp, s, t)| (sp.job, *s, *t)).collect::<Vec<_>>()
                             )
                             .into());
@@ -1020,11 +1565,55 @@ impl ShardCluster {
                     }
                 }
             }
+            // (8) each unique value's entry in the shard its own key's hash
+            // routes to, and only there, holding its acknowledged claim.
+            let claims = lock(&self.claims).clone();
+            let uniq_head = tail(kind::UNIQUE, 1, b"u");
+            let mut found: BTreeMap<u64, (u32, String)> = BTreeMap::new();
+            for s in &serving {
+                for (k, v) in values_at(&e, &kind_range(*s, kind::UNIQUE, 1), u64::MAX) {
+                    let u = k
+                        .strip_prefix(uniq_head.as_slice())
+                        .and_then(|x| <[u8; 8]>::try_from(x).ok())
+                        .map(u64::from_be_bytes);
+                    let Some(u) = u else {
+                        return Err(format!(
+                            "shards: n{id} holds a unique entry {} in shard {s}",
+                            hex(&k)
+                        )
+                        .into());
+                    };
+                    let want = map.route_hash(shards::route_hash(&uniq_suffix(u)));
+                    if *s != want {
+                        return Err(format!(
+                            "shards: unique value {u} on n{id} is in shard {s}; its key routes to {want}"
+                        )
+                        .into());
+                    }
+                    let owner = String::from_utf8_lossy(&v).into_owned();
+                    if let Some((s0, _)) = found.insert(u, (*s, owner)) {
+                        return Err(format!(
+                            "shards: unique value {u} on n{id} is in shards {s0} and {s}"
+                        )
+                        .into());
+                    }
+                }
+            }
+            let values: BTreeSet<u64> = found.keys().chain(claims.keys()).copied().collect();
+            for u in values {
+                let ops = claims.get(&u).cloned().unwrap_or_default();
+                let got = found.get(&u).map(|(_, o)| o.clone());
+                if !claim_ends(&ops).contains(&got) {
+                    return Err(format!(
+                        "shards: unique value {u} on n{id} ends as {got:?}; its claims and releases {ops:?}"
+                    )
+                    .into());
+                }
+            }
             // The object that never moved is still in shard 0, and only there.
             let stay = values_at(&e, &keys::object_range(TENANT, 0, STAY), u64::MAX);
-            if stay.get(1u64.to_be_bytes().as_slice()).map(Vec::as_slice)
-                != Some(b"stays".as_slice())
-            {
+            let stay_tail = row_key(0, STAY, 1)[12..].to_vec();
+            if stay.get(&stay_tail).map(Vec::as_slice) != Some(b"stays".as_slice()) {
                 return Err(format!("shards: the unmoved object on n{id} holds {stay:?}").into());
             }
             // Each node's own cutover timestamps: a node's clock bound
@@ -1063,7 +1652,7 @@ impl ShardCluster {
                 for t in &spec.targets {
                     let after = values_at(&e, &keys::shard_range(TENANT, t.shard), last);
                     for (k, v) in &before {
-                        let h = shards::route_hash(k);
+                        let h = tail_hash(k);
                         if spec.route(h) != t.shard {
                             continue;
                         }
@@ -1077,9 +1666,7 @@ impl ShardCluster {
                     }
                     if spec.sources.len() == 1 {
                         for k in after.keys() {
-                            if spec.route(shards::route_hash(k)) == t.shard
-                                && !before.contains_key(k)
-                            {
+                            if spec.route(tail_hash(k)) == t.shard && !before.contains_key(k) {
                                 return Err(format!(
                                     "shards: job {} on n{id}: target {} at the cutover holds a row the source didn't",
                                     spec.job, t.shard
@@ -1126,4 +1713,47 @@ pub async fn body(world: World, plan: FaultPlan, cfg: ShardSimConfig) -> SimResu
     let s = c.check().await?;
     world.record(format!("stats {s:?}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::{ClaimOp, claim_ends, double_claim};
+
+    fn op(cts: u64, owner: Option<&str>, acked: bool) -> ClaimOp {
+        ClaimOp {
+            cts,
+            owner: owner.map(str::to_owned),
+            acked,
+        }
+    }
+
+    #[test]
+    fn a_value_ends_as_its_last_acknowledged_operation_or_a_later_unknown_one() {
+        let a = Some("a".to_owned());
+        assert_eq!(claim_ends(&[]), vec![None]);
+        assert_eq!(claim_ends(&[op(5, Some("a"), true)]), vec![a.clone()]);
+        let ends = claim_ends(&[
+            op(5, Some("a"), true),
+            op(7, None, true),
+            op(6, Some("b"), false),
+            op(9, Some("c"), false),
+            op(0, Some("d"), false),
+        ]);
+        assert_eq!(ends, vec![None, Some("c".to_owned()), Some("d".to_owned())]);
+    }
+
+    #[test]
+    fn two_claims_need_a_release_between_them() {
+        let two = [op(5, Some("a"), true), op(8, Some("b"), true)];
+        assert!(double_claim(&two).is_some());
+        let mut released = two.to_vec();
+        released.push(op(6, None, false));
+        assert!(double_claim(&released).is_none());
+        let mut late = two.to_vec();
+        late.push(op(9, None, true));
+        assert!(double_claim(&late).is_some());
+        let mut unplaced = two.to_vec();
+        unplaced.push(op(0, None, false));
+        assert!(double_claim(&unplaced).is_none());
+    }
 }

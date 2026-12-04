@@ -79,6 +79,10 @@ pub(crate) struct Stmt {
     /// Tenant sessions: the plan of a statement on an engine database
     /// (`engine_seam`); never prepared on a backend.
     pub engine: Option<Box<super::engine_seam::EnginePrepared>>,
+    /// Tenant sessions: `SET STATEMENT ... FOR` prepared (3307), or 3306's
+    /// `SET_VAR` hints: the `SET` each execute runs first, its variables
+    /// put back afterwards (SE1560).
+    pub scoped: Option<Bytes>,
 }
 
 impl Stmt {
@@ -102,6 +106,7 @@ impl Stmt {
             dup_table: None,
             com: None,
             engine: None,
+            scoped: None,
             sql,
         }
     }

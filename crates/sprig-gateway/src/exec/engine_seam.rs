@@ -89,6 +89,8 @@ mod partition;
 // What a statement reads, from the engine's own parse and bind.
 mod relations;
 mod routine;
+// `SET STATEMENT ... FOR`, 3306's SET_VAR hints, `sql_select_limit` (SE1560, SE1561).
+pub(super) mod scoped;
 mod setvars;
 /// `PREPARE`, `EXECUTE` and `DEALLOCATE PREPARE` as statements.
 mod sqlprep;
@@ -1081,9 +1083,22 @@ impl PassSession {
             .clone()
             .map(|h| h as Arc<dyn sprig_exec::UserVars>);
         // `SLEEP(n)` inside a query: interruptible, off the workers (SE1371).
+        // MySQL's limit is for a `SELECT` only (SE1562).
+        let limited = !v.mysql
+            || self.eng.entry.as_deref().is_none_or(|t| {
+                let t = String::from_utf8_lossy(&t[..t.len().min(16)]).to_ascii_uppercase();
+                let t = t.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+                t.starts_with("SELECT") || t.starts_with("WITH")
+            });
         info.sleeper = Some(Arc::new(sleep::EngineSleeper {
             handle: Arc::clone(cx.session.handle()),
-            deadline: v.time_limit.map(|d| std::time::Instant::now() + d),
+            deadline: v
+                .time_limit
+                .filter(|_| limited)
+                .map(|d| std::time::Instant::now() + d),
+            maria: !v.mysql,
+            cut: std::sync::atomic::AtomicBool::new(false),
+            late: std::sync::atomic::AtomicBool::new(false),
         }) as Arc<dyn sprig_exec::Sleeper>);
         // MariaDB's sequences, read through the session's catalog.
         info.sequences = None;
@@ -1124,6 +1139,7 @@ impl PassSession {
         String::from_utf8(text.to_vec()).ok()
     }
 
+    #[allow(clippy::too_many_lines)] // the session's values, one by one
     fn engine_vars_read(&mut self, cx: &ExecCtx<'_>) -> SessVars {
         let handshake = cx.proto.collation;
         if let Some(v) = &self.eng.vars
@@ -1190,6 +1206,14 @@ impl PassSession {
                     no_fk_checks: off(get("foreign_key_checks")),
                     conn_latin1: get("character_set_connection")
                         .is_some_and(|c| c.trim().eq_ignore_ascii_case("latin1")),
+                    auto_inc: (
+                        get("auto_increment_increment")
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(1),
+                        get("auto_increment_offset")
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(1),
+                    ),
                     ..crate::engine::assign::Env::from_vars(
                         persona == sprig_proto_mysql::Persona::MySql84,
                         get("sql_mode"),
@@ -1341,6 +1365,135 @@ impl PassSession {
             })
             .any(crate::engine::general::names_unqualified_table)
             .then(|| SprigError::standard(1046, *b"3D000", "No database selected"))
+    }
+
+    /// `sql_safe_updates = ON` (SE1563): an `UPDATE` or `DELETE` of one
+    /// engine table that reads it whole, without a key, is both servers'
+    /// 1175 (MySQL takes one with a `LIMIT`, MariaDB doesn't); one through
+    /// a join, a subquery or on a collection is refused (39960) rather
+    /// than run unchecked.
+    fn safe_updates(&self, b: &Bound, text: &[u8]) -> Result<()> {
+        let on = self
+            .sv()
+            .and_then(|v| v.vars.get("sql_safe_updates"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("ON"));
+        if !on {
+            return Ok(());
+        }
+        let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
+        match b {
+            Bound::Engine(p)
+                if matches!(p.op, Op::Update { .. } | Op::Delete)
+                    && matches!(p.access, plan::Access::Full)
+                    && (!mysql || p.limit.is_none()) =>
+            {
+                Err(SprigError::standard(
+                    1175,
+                    *b"HY000",
+                    if mysql {
+                        "You are using safe update mode and you tried to update a table without \
+                         a WHERE that uses a KEY column. "
+                    } else {
+                        "You are using safe update mode and you tried to update a table without \
+                         a WHERE that uses a KEY column"
+                    },
+                ))
+            }
+            Bound::Write(_) => Err(not_on_engine(
+                "an UPDATE or DELETE through a join or a subquery with sql_safe_updates = ON",
+            )),
+            Bound::CollWrite(_) => {
+                let t = String::from_utf8_lossy(&text[..text.len().min(16)]).to_ascii_uppercase();
+                if t.trim_start().starts_with("UPDATE") || t.trim_start().starts_with("DELETE") {
+                    Err(not_on_engine(
+                        "an UPDATE or DELETE of a collection with sql_safe_updates = ON",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// 3306: the client's `INSERT` or `REPLACE` with `RETURNING` outside
+    /// parentheses: MySQL's 1064 quoting from `RETURNING` (SE1564).
+    fn mysql_returning_text(&self) -> Option<SprigError> {
+        let client = self.eng.entry.as_deref()?;
+        if !client
+            .windows(9)
+            .any(|w| w.eq_ignore_ascii_case(b"RETURNING"))
+        {
+            return None;
+        }
+        let toks = sprig_sql::lex::lex(client, &self.lex_opts().0).ok()?;
+        let sig: Vec<_> = toks.iter().filter(|t| !t.kind.is_trivia()).collect();
+        let word = |t: &sprig_sql::lex::Token, w: &[u8]| {
+            t.kind == sprig_sql::lex::TokenKind::Word && t.bytes(client).eq_ignore_ascii_case(w)
+        };
+        let first = sig.first()?;
+        if !(word(first, b"INSERT") || word(first, b"REPLACE")) {
+            return None;
+        }
+        let mut depth = 0i32;
+        for (i, t) in sig.iter().enumerate() {
+            // `SET returning = 1`: a column of that name on MySQL.
+            let assigned = sig
+                .get(i + 1)
+                .is_some_and(|n| n.bytes(client) == b"=" || n.bytes(client) == b",");
+            match t.bytes(client) {
+                b"(" if t.kind == sprig_sql::lex::TokenKind::Punct => depth += 1,
+                b")" if t.kind == sprig_sql::lex::TokenKind::Punct => depth -= 1,
+                _ if depth == 0 && !assigned && word(t, b"RETURNING") => {
+                    let near: String = String::from_utf8_lossy(&client[t.start as usize..])
+                        .trim_end_matches(';')
+                        .chars()
+                        .take(80)
+                        .collect();
+                    return Some(SprigError::standard(
+                        1064,
+                        *b"42000",
+                        format!(
+                            "You have an error in your SQL syntax; check the manual that corresponds \
+                             to your MySQL server version for the right syntax to use near '{near}' at \
+                             line 1"
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// 3306: `INSERT ... RETURNING` is MySQL's syntax error (SE1564),
+    /// quoting the client's text.
+    fn mysql_returning(&self, b: &Bound, text: &[u8]) -> Result<()> {
+        if self.persona != sprig_proto_mysql::Persona::MySql84 {
+            return Ok(());
+        }
+        let returns = match b {
+            Bound::Engine(p) => {
+                matches!(&p.op, Op::Insert { returning, .. } if !returning.is_empty())
+            }
+            Bound::InsertSelect(x) => x.1.returning.is_some(),
+            _ => false,
+        };
+        if !returns {
+            return Ok(());
+        }
+        let client = self.eng.entry.as_deref().unwrap_or(text);
+        let t = String::from_utf8_lossy(client);
+        let at = t.to_ascii_uppercase().rfind("RETURNING").unwrap_or(0);
+        let near: String = t[at..].chars().take(80).collect();
+        Err(SprigError::standard(
+            1064,
+            *b"42000",
+            format!(
+                "You have an error in your SQL syntax; check the manual that corresponds to your \
+                 MySQL server version for the right syntax to use near '{near}' at line 1"
+            ),
+        ))
     }
 
     /// Binds `text`: a plan when it is one engine table's statement.
@@ -1973,7 +2126,7 @@ impl PassSession {
 
     /// The column definitions of a `SELECT` plan.
     fn engine_columns(plan: &Plan, results: Results) -> Vec<ColumnDef> {
-        let Op::Select { out } = &plan.op else {
+        let Some(out) = plan.answer_cols() else {
             return Vec::new();
         };
         out.iter()
@@ -2800,7 +2953,18 @@ impl PassSession {
         out: &mut dyn ResultSink,
     ) -> Result<()> {
         self.engine_diag(&o.conds);
-        if !plan.is_select() {
+        if let Some(n) = plan
+            .answer_cols()
+            .filter(|_| !plan.is_select())
+            .map(<[_]>::len)
+        {
+            // `INSERT ... RETURNING` (SE1564): the rows written, and the
+            // id it generated for `LAST_INSERT_ID()`.
+            debug_assert!(o.rows.iter().all(|r| r.len() == n));
+            if o.last_insert_id != 0 {
+                self.eng.last_insert_id = o.last_insert_id;
+            }
+        } else if !plan.is_select() {
             // A write that read the whole table says so, as the servers do.
             let mut ok = OkPacket::new(if o.no_index {
                 status | StatusFlags::NO_INDEX_USED
@@ -2823,7 +2987,7 @@ impl PassSession {
             return out.ok(ok).await;
         }
         out.begin_rows(columns, format).await?;
-        let Op::Select { out: cols } = &plan.op else {
+        let Some(cols) = plan.answer_cols() else {
             return Ok(());
         };
         match format {
@@ -3156,6 +3320,13 @@ impl PassSession {
                 .await
                 .map(Some);
         }
+        // 3306: `INSERT ... RETURNING` is MySQL's syntax error, whatever the
+        // list holds (SE1564).
+        if self.persona == sprig_proto_mysql::Persona::MySql84
+            && let Some(e) = self.mysql_returning_text()
+        {
+            return self.fail(out, &e).await.map(Some);
+        }
         // A text sent before in the same context reuses its plan.
         let lex = self.reading_lex();
         // `INSERT ... SELECT`: whether its query read a table without a key.
@@ -3169,6 +3340,14 @@ impl PassSession {
             }
             b
         };
+        // `sql_safe_updates` (SE1563); `RETURNING` is MariaDB's (SE1564).
+        if let Ok(b) = &bound
+            && let Err(e) = self
+                .safe_updates(b, sql)
+                .and_then(|()| self.mysql_returning(b, sql))
+        {
+            return self.fail(out, &e).await.map(Some);
+        }
         let plan = match bound {
             Ok(Bound::Engine(p)) => p,
             Ok(Bound::General(g)) => {
@@ -3179,6 +3358,12 @@ impl PassSession {
                     if let Err(e) = crate::engine::Engine::general_describe(&g, &sv.general)
                         && e.code() == Some(sprig_common::SprigCode::NotOnEngine)
                     {
+                        // With no MariaDB, what the engine can't run is
+                        // refused as such ("character set utf16"), not as
+                        // "needs MariaDB" (SE1567).
+                        if sessvars::all_engine(cat) {
+                            return self.fail(out, &e).await.map(Some);
+                        }
                         return Ok(None);
                     }
                 }

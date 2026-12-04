@@ -712,6 +712,14 @@ impl TxnShared {
             }
             return Ok(done);
         }
+        // SE1600: a write into one shard whose leadership is elsewhere (shard
+        // leaders spread) on the node leading its tenant's own unit (where
+        // the tenant's sessions run) asks for the shard's leadership, as
+        // SE142 does for a commit across units: the proposal below fails as
+        // retryable meanwhile, and the retry commits here.
+        if let Some(&u) = parts.keys().next() {
+            ask_lead_of_shard(path, u);
+        }
         // A read of another unit's pending version must be durable first,
         // unless the log makes entries durable in order across units.
         if let Some(&u) = parts.keys().next()
@@ -1002,6 +1010,19 @@ impl TxnShared {
         let (q, cv) = &*self.held;
         lock_or_recover(q).push_back((ticket, txn));
         cv.notify_one();
+    }
+}
+
+/// A one-unit commit into `unit`: when it is a shard's unit led elsewhere
+/// and this node leads the shard's tenant's own unit, asks for the shard's
+/// leadership (SE1600; SE142's rule for one unit). Shard units only, so
+/// other commits pay one bit test.
+fn ask_lead_of_shard(path: &dyn CommitPath, unit: u64) {
+    if let Some((tenant, _)) = crate::shards::shard_of_unit(crate::log::UnitId(unit))
+        && path.leader_epoch_of(unit) == 0
+        && path.leader_epoch_of(crate::Engine::unit_of_tenant(tenant).0) > 0
+    {
+        path.request_lead(unit);
     }
 }
 

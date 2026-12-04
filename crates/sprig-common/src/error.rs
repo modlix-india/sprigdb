@@ -257,6 +257,11 @@ sprig_codes! {
     /// DML in a moved schema, a table without a primary key, or DDL during
     /// a cutover.
     MoveUnsupported = 39137, "ER_SPRIG_MOVE_UNSUPPORTED", "SprigMoveUnsupported", SQLSTATE_GENERAL, false;
+    /// The peer broke the SprigDB native protocol on port 54726 (a bad
+    /// preface, a malformed frame or body, an unknown frame kind, a frame
+    /// over `native.max_frame_bytes`); the connection is closed.
+    /// 39151-39159 are reserved for the native protocol's later codes.
+    NativeProtocol = 39150, "ER_SPRIG_NATIVE_PROTOCOL", "SprigNativeProtocol", SQLSTATE_CONNECTION, false;
     /// No cluster can take the placement (including tenant bootstrap's
     /// placement).
     PlacementUnavailable = 39120, "ER_SPRIG_PLACEMENT_UNAVAILABLE", "SprigPlacementUnavailable", SQLSTATE_GENERAL, true;
@@ -1367,6 +1372,7 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
         | SprigCode::MqUnroutable
         | SprigCode::AmqpFrameError
         | SprigCode::AmqpProtocolHeader
+        | SprigCode::NativeProtocol
         | SprigCode::DocIdTooLong
         | SprigCode::DocTooDeep
         | SprigCode::DocInvalid

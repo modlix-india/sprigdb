@@ -372,8 +372,63 @@ impl PassSession {
         s
     }
 
-    #[allow(clippy::too_many_lines)] // the execute path, deferred and on the engine
+    /// An execute: a prepared `SET STATEMENT`'s variables set around it,
+    /// and `sql_select_limit`, `sql_notes` and session tracking on its
+    /// answer (SE1560, SE1561, SE1563).
     async fn execute(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        stmt: StmtRef,
+        raw: &sprig_proto_mysql::command::StmtExecute,
+        params: &sprig_proto_mysql::command::ExecuteParams,
+        out: &mut dyn ResultSink,
+    ) -> Result<ExecSummary> {
+        let (scoped, text) = match self.stmts.get_mut(stmt) {
+            Ok(s) => (
+                s.scoped.clone(),
+                s.logical.clone().or_else(|| s.deferred.clone()),
+            ),
+            Err(_) => (None, None),
+        };
+        let saved = match scoped {
+            Some(set) => match Box::pin(self.scoped_enter(cx, &set, out)).await? {
+                Ok(saved) => Some(saved),
+                Err(step) => {
+                    return Ok(ExecSummary {
+                        status: step.status,
+                        ..ExecSummary::default()
+                    });
+                }
+            },
+            None => None,
+        };
+        let lex = self.lex_opts().0;
+        let limit = self.select_limit().filter(|_| {
+            text.as_deref()
+                .is_some_and(|t| engine_seam::scoped::limited(t, lex))
+        });
+        let notes_off = self.notes_off();
+        let track = self.tracking();
+        let r = if limit.is_some() || notes_off || track.is_some() {
+            let mut cs =
+                engine_seam::scoped::ClientSink::new(out, limit, notes_off).with_track(track);
+            let r = Box::pin(self.execute_one(cx, stmt, raw, params, &mut cs)).await;
+            let notes = if notes_off { self.drop_notes() } else { 0 };
+            match cs.release(notes).await {
+                Ok(()) => r,
+                Err(e) => Err(e),
+            }
+        } else {
+            Box::pin(self.execute_one(cx, stmt, raw, params, out)).await
+        };
+        if let Some(saved) = saved {
+            self.scoped_leave(cx, saved);
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_lines)] // the execute path, deferred and on the engine
+    async fn execute_one(
         &mut self,
         cx: &mut ExecCtx<'_>,
         stmt: StmtRef,
@@ -516,6 +571,20 @@ impl SessionExec for PassSession {
         let v = self.sv()?.gateway_vars.get("wait_timeout")?;
         let secs: u64 = v.trim().parse().ok()?;
         (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
+    fn net_timeouts(&self) -> (Option<Duration>, Option<Duration>) {
+        // The client's own values, else both servers' defaults (30 s to
+        // read, 60 s to write), enforced on the connection (SE1570).
+        let get = |name: &str, default: u64| {
+            let secs = self
+                .sv()
+                .and_then(|v| v.gateway_vars.get(name))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default);
+            (secs > 0).then(|| Duration::from_secs(secs))
+        };
+        (get("net_read_timeout", 30), get("net_write_timeout", 60))
     }
 
     async fn execute(
@@ -841,6 +910,15 @@ impl PassSession {
         // yet: 3306 answers MySQL's default `sql_mode`.
         let login_mode = (vars.is_none() && self.persona == Persona::MySql84)
             .then(|| sprig_sql::compat::sqlmode::MYSQL84_DEFAULT.render());
+        // 3306 keeps MySQL's own `max_execution_time` (milliseconds; SE1562),
+        // read here as the seconds `with_session` takes.
+        let mysql_limit = (self.persona == Persona::MySql84)
+            .then(|| {
+                vars.and_then(|v| v.vars.get("max_execution_time"))
+                    .and_then(|ms| ms.trim().parse::<u64>().ok())
+                    .map(|ms| format!("{}.{:03}", ms / 1000, ms % 1000))
+            })
+            .flatten();
         sprig_sql::compat::vars::PersonaVars::new(
             self.persona,
             self.settings.persona_version(self.persona),
@@ -848,7 +926,9 @@ impl PassSession {
         .with_session(
             vars.and_then(|v| v.client_sql_mode.as_deref())
                 .or(login_mode.as_deref()),
-            vars.and_then(|v| v.vars.get("max_statement_time").map(String::as_str)),
+            mysql_limit.as_deref().or_else(|| {
+                vars.and_then(|v| v.vars.get("max_statement_time").map(String::as_str))
+            }),
         )
         .with_max_allowed_packet(self.packet_limit)
         .with_max_connections(self.tenant_max_connections())

@@ -57,21 +57,34 @@ fn civil(days: u64) -> (u64, u64, u64) {
     (yoe + era * 400 + u64::from(m <= 2), m, d)
 }
 
+impl DeadlockReport {
+    /// The tenant of the key the first member waited for (a key starts
+    /// with its tenant's id); `None` for a key too short to name one.
+    #[must_use]
+    pub fn tenant(&self) -> Option<u64> {
+        let k = self.members.first()?.waits_for_key.get(..8)?;
+        Some(u64::from_be_bytes(k.try_into().ok()?))
+    }
+}
+
+/// `at` as `YYYY-MM-DD HH:MM:SS UTC`, the time stamp of the engine status's
+/// sections.
+#[must_use]
+pub fn utc_stamp(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (y, mo, d) = civil(secs / 86_400);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{mo:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 impl fmt::Display for DeadlockReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secs = self
-            .at
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let (y, mo, d) = civil(secs / 86_400);
-        let rem = secs % 86_400;
-        writeln!(
-            f,
-            "{y:04}-{mo:02}-{d:02} {:02}:{:02}:{:02} UTC",
-            rem / 3600,
-            rem % 3600 / 60,
-            rem % 60
-        )?;
+        writeln!(f, "{}", utc_stamp(self.at))?;
         for (i, m) in self.members.iter().enumerate() {
             let n = i + 1;
             writeln!(f, "*** ({n}) TRANSACTION:")?;

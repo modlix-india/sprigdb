@@ -74,6 +74,12 @@ impl JobKind {
             JobKind::Rewrite => "rewrite",
         }
     }
+
+    /// Whether the job builds indexes (their entries are written before
+    /// they are public).
+    pub(crate) fn adds(self) -> bool {
+        matches!(self, JobKind::AddIndex | JobKind::AddUnique)
+    }
 }
 
 /// Where a job's change stands (F1's states; the reverse order for drops).
@@ -163,6 +169,21 @@ impl DdlJob {
         }
     }
 
+    /// A new job dropping indexes `indexes` of table `object` (SE1664),
+    /// `columns`: whether a `DROP COLUMN` takes them. It starts as the
+    /// indexes leave `public` for `write_only`.
+    pub(crate) fn drop_indexes(object: u32, indexes: &[String], columns: bool) -> Self {
+        let mut j = Self::add_indexes(object, &[], false);
+        j.kind = if columns {
+            JobKind::DropColumn
+        } else {
+            JobKind::DropIndex
+        };
+        j.state = JobState::WriteOnly;
+        j.indexes = indexes.to_vec();
+        j
+    }
+
     /// The record's value.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut v = MAGIC.to_vec();
@@ -224,6 +245,27 @@ impl Engine {
         )
         .await?;
         tx.finish().await
+    }
+
+    /// Records new job `job`: `false` when the table has a job already.
+    ///
+    /// # Errors
+    /// The store's.
+    pub(crate) async fn put_new_ddl_job(&self, tenant: u64, job: &DdlJob) -> Result<bool> {
+        let k = Bytes::from(keys::online_mark(tenant, job.object));
+        let mut tx = self.begin(TxnOptions::default())?;
+        if tx
+            .lock_key(&k, LockMode::Exclusive)
+            .await?
+            .flatten()
+            .is_some()
+        {
+            tx.rollback();
+            return Ok(false);
+        }
+        tx.put(k, Bytes::from(job.encode())).await?;
+        tx.finish().await?;
+        Ok(true)
     }
 
     /// Takes `job` over for this process if its record is still the one

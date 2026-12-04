@@ -208,8 +208,10 @@ impl CommandLoop {
         let mut codec = PacketCodec::new(l.proto.max_packet);
         // Compression starts after the auth OK packet.
         codec.set_framing(l.proto.framing);
-        let mut framed =
-            Framed::with_capacity(crate::offload::Paced::new(l.stream), codec, WRITE_CAPACITY);
+        let mut paced = crate::offload::Paced::new(l.stream);
+        // `net_read_timeout` follows the packets as they are framed (SE1570).
+        paced.set_compressed(l.proto.framing.is_compressed());
+        let mut framed = Framed::with_capacity(paced, codec, WRITE_CAPACITY);
         framed.set_backpressure_boundary(settings.relay_buffer.max(WRITE_CAPACITY));
         // 3306's performance_schema.session_connect_attrs.
         session.connect_attrs = l.attrs;
@@ -249,6 +251,12 @@ impl CommandLoop {
     async fn serve(&mut self) -> Result<()> {
         loop {
             self.framed.codec_mut().reset_seq();
+            // The client's `net_read_timeout` and `net_write_timeout`, as
+            // the last statement left them; between commands only a
+            // half-read packet is held to the read limit (SE1570).
+            let (read, write) = self.exec.net_timeouts();
+            self.framed.get_ref().set_net_timeouts(read, write);
+            self.framed.get_ref().set_busy(false);
             // A drain closes an idle session (outside a transaction) at once,
             // silently: an unsolicited ERR packet is read out of turn by most
             // clients ("Packets out of sync"), so the client sees the closed connection on its next
@@ -354,6 +362,7 @@ impl CommandLoop {
                 }
             };
             self.count_command(command_name(&cmd));
+            self.framed.get_ref().set_busy(true);
             let flow = self.command(cmd).await?;
             super::sink::flush(&mut self.framed).await?;
             if flow == Flow::Close {

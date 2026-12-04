@@ -194,6 +194,16 @@ fn read_alter(p: &mut P<'_>, cs: &str) -> Result<Vec<Clause>, Fail> {
             }
         } else if skip_algorithm_lock(p)? {
             out.push(Clause::Nothing);
+        } else if (p.is("ADD") || p.is("DROP")) && p.is_at(1, "SYSTEM") && p.is_at(2, "VERSIONING")
+        {
+            // MariaDB's system versioning: the engine keeps no row history
+            // (SE1565); MySQL's syntax error at SYSTEM.
+            if p.mysql {
+                return Err(Fail::Syntax(p.i + 1));
+            }
+            return Err(Fail::Err(crate::engine::not_on_engine(
+                "system-versioned tables (ADD SYSTEM VERSIONING): the engine keeps no row history",
+            )));
         } else if p.eat("ADD") {
             if p.eat("COLUMN") {
                 let ine = if_not_exists(p)?;
@@ -775,6 +785,15 @@ fn run(d: &mut Def, clauses: Vec<Clause>, cx: &Ctx) -> Result<(), Fail> {
                     if ig {
                         continue;
                     }
+                }
+                // A drop's second step (SE1664): an index in `write_only`
+                // (ignored, kept by writes) moves on to `delete_only`.
+                if ig
+                    && d.keys[i].ignored
+                    && crate::engine::ddl::DROP_STATES.try_with(|()| ()).is_ok()
+                {
+                    super::set_delete_only(&mut d.keys[i], true);
+                    continue;
                 }
                 d.keys[i].ignored = ig;
             }

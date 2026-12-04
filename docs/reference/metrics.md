@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-449 metrics in 55 groups.
+452 metrics in 56 groups.
 
 ## `sprig_advisor_*`
 
@@ -634,6 +634,13 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_sink_tasks` | gauge | `state` | sprig-sinks | Sink tasks running on this worker; `state` is `running`. Unit: count. |
 | `sprig_sink_transform_failures_total` | counter | - | sprig-sinks | Records whose sink transform failed; they go to the dead-letter stream. Unit: count. |
 
+## `sprig_snapshot_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_snapshot_read_wait_seconds` | histogram | - | sprig-gateway | Time a read at another node's timestamp (`UnitPeer.Get` / `Scan`, on the unit's leader) waited before reading: the leader's lease or majority confirmed, commits across units an earlier leader left prepared finished, and commits at or below the read timestamp published. Unit: seconds. |
+| `sprig_snapshot_remote_reads_total` | counter | `outcome` | sprig-gateway | Snapshot reads of a shard led on another node that a transaction coordinated here sent to the shard's leader (`replication.global_snapshot`), by `outcome`: `remote` (the leader answered), `here` (the shard turned out to be led here), `rerouted` (looked up again after a moved or unknown leader or a lost call), `failed` (no answer within 5 s, or a refusal). Unit: calls. |
+
 ## `sprig_sql_*`
 
 | Metric | Type | Labels | Recorded by | Description |
@@ -698,6 +705,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_unit_follower_reads_total` | counter | `served` | sprig-gateway | Reads served on this node's copies of tenant units (reader sessions), by how they were let through: `served` is `local` (at once: the copy held the session's token and was fresh within the bound), `waited` (after a short wait for the copy to catch up) or `barrier` (after the leader confirmed its commits). Unit: count. |
 | `sprig_unit_move_seconds` | histogram | - | sprig-gateway | Time from a replica move being asked for to its descriptor written as done, on the unit's leader. Unit: seconds. |
 | `sprig_unit_moves_total` | counter | `result` | sprig-gateway | Planned replica moves of engine units this node finished as the unit's leader; `result` is `done` or `abandoned`. Unit: count. |
+| `sprig_unit_peer_reads_total` | counter | `outcome` | sprig-gateway | Reads at a timestamp this node served or refused for transactions coordinated on other nodes (`UnitPeer`), by `outcome`: `rows`, `uncertain` (a version inside the read's uncertainty window), `not_led` (this node doesn't lead the unit), `denied` (outside the tenant's scope) or `refused` (another error, such as commits at or below the timestamp not finished within 5 s). Unit: calls. |
 | `sprig_unit_shipped_reads_total` | counter | `protocol`, `result` | sprig-gateway | Reads a session on a tenant's leader sent to a copy (`READ_FROM(follower)`, `SET sprig.read_from = follower`, `reads.read_from`, MongoDB `secondary` read preferences), by protocol and `result`: `ok` (the copy answered), `fallback` (the copy couldn't, so the leader answered) or `unavailable` (no copy reachable; the leader answered). Unit: count. |
 
 ## `sprig_vector_*`

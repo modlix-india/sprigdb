@@ -52,6 +52,7 @@ pub mod gc;
 pub mod hlc;
 pub mod mvcc;
 pub mod overlay;
+pub mod remote;
 mod shared;
 pub mod testing;
 mod transaction;
@@ -64,6 +65,7 @@ use sprig_common::Result;
 
 pub use durable::DurableTicket;
 pub use hlc::Ts;
+pub use remote::{ReadAt, ReadOutcome, RemoteRead, ScanPage, ScanReq, Uncertain, UnitReader};
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
 pub(crate) use shared::cross::prepared_write_keys;
 pub use shared::cross::{CrossFault, CrossFaults, CrossStage};
@@ -386,6 +388,18 @@ pub trait CommitPath: Send + Sync {
     fn recovered_max_ts(&self) -> Option<Ts> {
         None
     }
+    /// Whether snapshot reads of units led elsewhere may go to their
+    /// leaders ([`remote`], `replication.global_snapshot`): asked once when
+    /// a transaction begins.
+    fn remote_reads(&self) -> bool {
+        false
+    }
+    /// The reader for a snapshot read of `unit` on its leader elsewhere;
+    /// `None` reads here ([`remote`]). Asked once per unit and read view.
+    fn remote_reader(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitReader>> {
+        let _ = unit;
+        None
+    }
 }
 
 impl CommitPath for Engine {
@@ -499,6 +513,14 @@ impl CommitPath for Engine {
 
     fn follower_read(&self, unit: u64) -> Result<Option<Ts>> {
         Engine::follower_read(self, UnitId(unit))
+    }
+
+    fn remote_reads(&self) -> bool {
+        self.global_snapshot()
+    }
+
+    fn remote_reader(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitReader>> {
+        self.remote_reader_for(unit)
     }
 
     fn request_lead(&self, unit: u64) {

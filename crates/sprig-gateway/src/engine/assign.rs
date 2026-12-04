@@ -71,6 +71,9 @@ pub(crate) struct Env {
     /// `latin1` strings, so a binary column takes their `latin1` bytes
     /// (SE1014).
     pub conn_latin1: bool,
+    /// `auto_increment_increment` and `auto_increment_offset` (1 and 1 by
+    /// default; SE1566).
+    pub auto_inc: (u16, u16),
 }
 
 impl Env {
@@ -89,6 +92,7 @@ impl Env {
         last_insert_id: 0,
         conn: 0,
         conn_latin1: false,
+        auto_inc: (1, 1),
     };
 
     /// The session's rules from its `sql_mode` (as the backend spells it;
@@ -109,6 +113,7 @@ impl Env {
             last_insert_id: 0,
             conn: 0,
             conn_latin1: false,
+            auto_inc: (1, 1),
         };
         if let Some(m) = sql_mode {
             let has = |f: &str| m.split(',').any(|x| x.trim().eq_ignore_ascii_case(f));

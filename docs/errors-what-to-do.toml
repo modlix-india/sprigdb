@@ -1167,6 +1167,10 @@ what_to_do = "Retry the write: it is safe to retry. If it keeps happening, look 
 meaning = "A document is nested more than 32 levels deep, MariaDB's JSON limit. MongoDB clients see `codeName` `SprigDocTooDeep`."
 what_to_do = "Flatten the document so it nests 32 levels or fewer. A retry won't help."
 
+[ER_SPRIG_NATIVE_PROTOCOL]
+meaning = "A client of the SprigDB native protocol (the `native` listener, port 54726 by default) sent bytes that break the protocol: a connection that doesn't start with the protocol's preface, a malformed frame or message, an unknown frame kind, a compressed frame without a negotiated codec, or a frame larger than `native.max_frame_bytes` (16 MiB). The gateway closes the connection; statements already finished on it stay done."
+what_to_do = "Check that the client is a SprigDB native driver of a supported version and that it connects to the native port, not to a MySQL, MongoDB or HTTP port (and the reverse). If a driver sends this on large statements or results, raise `native.max_frame_bytes` or report it with the driver's name and version from the gateway log."
+
 [ER_SPRIG_PACKET_TOO_SMALL]
 meaning = "Reserved: this release doesn't return it. It is kept for a MongoDB message too short to hold its header."
 what_to_do = "Nothing: no client sees this code in this release."

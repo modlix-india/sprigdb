@@ -71,6 +71,14 @@ tokio::task_local! {
     pub(crate) static USER_ONLINE: Arc<std::sync::Mutex<Vec<String>>>;
 }
 
+tokio::task_local! {
+    /// Set while a drop moves indexes out through F1's states (SE1664):
+    /// `ALTER INDEX k IGNORED` on an index already ignored (in
+    /// `write_only`) moves it on to `delete_only` (writes delete its
+    /// entries and add none) instead of doing nothing.
+    pub(crate) static DROP_STATES: ();
+}
+
 /// Whether `name` is one of the user's online-built indexes of this task.
 fn user_online(name: &str) -> bool {
     USER_ONLINE
@@ -1744,9 +1752,11 @@ impl Engine {
     /// # Errors
     /// The store's.
     pub(crate) fn online_marks(&self, tenant: u64) -> Result<Vec<OnlineMark>> {
+        // Index builds only: a drop's job (SE1664) has nothing to write.
         Ok(self
             .ddl_jobs(tenant)?
             .into_iter()
+            .filter(|j| j.kind.adds())
             .map(|j| (j.object, j.owner, j.indexes))
             .collect())
     }

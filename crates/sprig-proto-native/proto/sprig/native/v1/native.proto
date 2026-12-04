@@ -1,0 +1,262 @@
+// The SprigDB native protocol, version 1: the control messages.
+//
+// Every frame is a 12-byte header plus a body (crates/sprig-proto-native,
+// `frame`). The bodies of the control frames are these messages; result rows
+// travel as row format v1 (`rows`), not as protobuf.
+//
+// The messages change only by adding fields. Removed fields become
+// `reserved`.
+
+syntax = "proto3";
+
+package sprig.native.v1;
+
+// ---------------------------------------------------------------------------
+// Connection set-up (channel 0)
+// ---------------------------------------------------------------------------
+
+// Kind 1, client to server, right after the preface.
+message Hello {
+  // Lowest and highest protocol versions the client speaks.
+  uint32 min_version = 1;
+  uint32 max_version = 2;
+  // Body codecs the client accepts, in its order of preference: "lz4",
+  // "zstd".
+  repeated string compression = 3;
+  // For the process list and metrics: "sprig-driver-rust", "0.1.0".
+  string driver_name = 4;
+  string driver_version = 5;
+  // Free-form connection attributes (application name, host), as MySQL's
+  // connection attributes.
+  map<string, string> attributes = 6;
+}
+
+// Kind 2, server to client.
+message Welcome {
+  uint32 version = 1;
+  // The chosen codec, or empty for none.
+  string compression = 2;
+  string server_version = 3;
+  // Login mechanisms offered: "SCRAM-SHA-256", "BEARER", "EXTERNAL".
+  repeated string mechanisms = 4;
+  // The connection's id, as SHOW PROCESSLIST and KILL name its sessions'
+  // node slot.
+  uint64 connection_id = 5;
+  // Limits the server applies to this connection.
+  uint32 max_frame_bytes = 6;
+  uint32 max_channels = 7;
+  uint32 max_pipelined = 8;
+  uint32 initial_window_bytes = 9;
+}
+
+// Kind 3, client to server: the first login message.
+message AuthStart {
+  // "SCRAM-SHA-256", "BEARER" (an OIDC token or an API key) or "EXTERNAL"
+  // (the TLS client certificate).
+  string mechanism = 1;
+  // `tenant.user`, or `user` when the listener's SNI names the tenant. Empty
+  // for EXTERNAL.
+  string login = 2;
+  // SCRAM: the client-first-message. BEARER: the token. EXTERNAL: empty.
+  bytes payload = 3;
+}
+
+// Kind 4, server to client: a challenge (SCRAM's server-first-message).
+message AuthChallenge {
+  bytes payload = 1;
+}
+
+// Kind 5, client to server: the answer to a challenge (SCRAM's
+// client-final-message).
+message AuthResponse {
+  bytes payload = 1;
+}
+
+// Kind 6, server to client: the login succeeded.
+message AuthOk {
+  // SCRAM: the server-final-message, which the client checks.
+  bytes payload = 1;
+  string tenant = 2;
+  string user = 3;
+  string host = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+// Kind 7, client to server. On channel 0 it opens or closes a channel; on a
+// channel it runs a statement in that channel's session.
+message Request {
+  oneof body {
+    OpenChannel open_channel = 1;
+    CloseChannel close_channel = 2;
+    SqlRequest sql = 3;
+  }
+  // Read options, for any statement.
+  ReadOptions read = 10;
+  // Result limits; 0 = the server's default.
+  uint64 max_rows = 11;
+  uint64 max_bytes = 12;
+  // Milliseconds from receipt; 0 = none.
+  uint32 deadline_ms = 13;
+  // W3C traceparent, optional.
+  string traceparent = 14;
+}
+
+message OpenChannel {
+  // The channel id the client chose: 1..max_channels, not open.
+  uint32 channel = 1;
+  // Current database, as USE; empty for none.
+  string database = 2;
+  // Data-inheritance space, as USE SPACE; empty for the user's home space.
+  string space = 3;
+}
+
+message CloseChannel {
+  uint32 channel = 1;
+}
+
+message ReadOptions {
+  // An HLC timestamp for AS OF reads; 0 = now.
+  uint64 as_of = 1;
+  // "leader" (the default), "nearest", "follower".
+  string route = 2;
+  // A read-your-writes token from an earlier Done.
+  bytes ryw_token = 3;
+}
+
+message SqlRequest {
+  oneof op {
+    // Run the text, with parameters if `params` is set.
+    string query = 1;
+    // Prepare the text; Done carries the statement id and the parameter and
+    // result columns come in a ResultHeader first.
+    string prepare = 2;
+    // Run a prepared statement.
+    uint32 execute = 3;
+    // Drop a prepared statement.
+    uint32 close = 4;
+  }
+  // Parameters as one row of row format v1, typed by `param_types`.
+  repeated ColumnType param_types = 5;
+  bytes params = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+// The wire type of a column in row format v1. The numbers are the bytes the
+// row coder uses (`rows::WireType`).
+enum ColumnType {
+  COLUMN_TYPE_UNSPECIFIED = 0;
+  COLUMN_TYPE_INT8 = 1;
+  COLUMN_TYPE_INT16 = 2;
+  COLUMN_TYPE_INT32 = 3;
+  COLUMN_TYPE_INT64 = 4;
+  COLUMN_TYPE_UINT8 = 5;
+  COLUMN_TYPE_UINT16 = 6;
+  COLUMN_TYPE_UINT32 = 7;
+  COLUMN_TYPE_UINT64 = 8;
+  COLUMN_TYPE_FLOAT32 = 9;
+  COLUMN_TYPE_FLOAT64 = 10;
+  COLUMN_TYPE_DECIMAL = 11;
+  COLUMN_TYPE_DATE = 12;
+  COLUMN_TYPE_TIME = 13;
+  COLUMN_TYPE_DATETIME = 14;
+  COLUMN_TYPE_TIMESTAMP = 15;
+  COLUMN_TYPE_YEAR = 16;
+  COLUMN_TYPE_STRING = 17;
+  COLUMN_TYPE_BYTES = 18;
+  COLUMN_TYPE_JSON = 19;
+  COLUMN_TYPE_BIT = 20;
+  COLUMN_TYPE_DOCUMENT = 21;
+  COLUMN_TYPE_VECTOR = 22;
+  COLUMN_TYPE_GEOMETRY = 23;
+}
+
+message Column {
+  // The name as the statement wrote it (alias or column name).
+  string name = 1;
+  // The column's own name, table and database; empty for expressions.
+  string original_name = 2;
+  string table = 3;
+  string database = 4;
+  ColumnType type = 5;
+  // The SQL type as SHOW COLUMNS writes it: "decimal(10,2)", "varchar(64)".
+  string sql_type = 6;
+  // DECIMAL scale, fractional-second digits for temporal types.
+  uint32 scale = 7;
+  // The collation's name for strings ("utf8mb4_0900_ai_ci"), empty otherwise.
+  string collation = 8;
+  bool nullable = 9;
+  bool primary_key = 10;
+  bool auto_increment = 11;
+}
+
+// Kind 8, server to client: the columns of a result, before its RowBatch
+// frames. For a prepared statement, also the parameters.
+message ResultHeader {
+  repeated Column columns = 1;
+  repeated Column params = 2;
+}
+
+// Kind 10, server to client: a request finished.
+message Done {
+  uint64 affected_rows = 1;
+  uint64 last_insert_id = 2;
+  uint32 warnings = 3;
+  // The statement id from a prepare.
+  uint32 statement_id = 4;
+  // The session's read-your-writes token after the request.
+  bytes ryw_token = 5;
+  // The commit timestamp (HLC) of a statement that committed; 0 otherwise.
+  uint64 commit_ts = 6;
+  // The request was cancelled before it finished.
+  bool cancelled = 7;
+  // The session is inside a transaction after the request.
+  bool in_transaction = 8;
+  // More results follow for the same request (multi-statement text).
+  bool more_results = 9;
+}
+
+// Kind 11, server to client: a request failed, or (on channel 0) the
+// connection is being closed.
+message Error {
+  // MySQL's number where one exists, else the ER_SPRIG_* number.
+  uint32 code = 1;
+  string name = 2;
+  string sqlstate = 3;
+  string message = 4;
+  bool retryable = 5;
+  uint32 retry_after_ms = 6;
+  // For 39110 and 39502: the node leading the unit, as host:port of its
+  // native listener, when known.
+  string leader = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Flow control and connection management
+// ---------------------------------------------------------------------------
+
+// Kind 12, client to server: cancel the request named in the frame header.
+message Cancel {}
+
+// Kind 13, client to server: more window for the result of the request named
+// in the frame header.
+message Credit {
+  uint32 bytes = 1;
+}
+
+// Kinds 14 and 15: Ping and Pong carry the same opaque value back.
+message Ping {
+  uint64 value = 1;
+}
+
+// Kind 16, either side: the connection is closing. Requests above
+// `last_request` on each channel were not processed.
+message Goaway {
+  Error reason = 1;
+  uint32 last_request = 2;
+}

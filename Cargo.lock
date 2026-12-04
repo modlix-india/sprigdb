@@ -6290,6 +6290,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sprig-proto-native"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "lz4_flex",
+ "proptest",
+ "prost",
+ "sprig-common",
+ "thiserror 2.0.21",
+ "tonic-prost-build",
+ "zstd 0.13.4",
+]
+
+[[package]]
 name = "sprig-proto-redis"
 version = "0.0.1"
 dependencies = [

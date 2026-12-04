@@ -113,12 +113,13 @@ CREATE INDEX sprig_auto_customer ON orders (customer_id);
 | `SHOW VARIABLES` | The persona's values (below) |
 | `SHOW WARNINGS`, `SHOW ERRORS` | Messages with logical names; SprigDB's own notes and warnings (`39xxx`) appear here |
 | `SHOW GRANTS` | SprigDB's grants; see [Tenants and accounts](tenants-and-accounts.md#show-grants) |
-| `SHOW ENGINE …`, `SHOW BINARY LOGS`, `SHOW BINLOG EVENTS`, `SHOW MASTER STATUS`, `SHOW BINLOG STATUS`, `SHOW REPLICA STATUS`, `SHOW SLAVE STATUS`, `SHOW SLAVE HOSTS`, `SHOW REPLICAS` and other server-wide statements | Refused with 1227 |
+| `SHOW ENGINE INNODB STATUS` | One row (`Type` `InnoDB`, `Name` empty, `Status`) in the servers' frame. `Status` has your tenant's last deadlock in the node's lock table (`LATEST DETECTED DEADLOCK`, keys in hex), its last deadlock across nodes as the node saw it (`LATEST DETECTED DEADLOCK ACROSS NODES`) and the `TRANSACTIONS` heading; InnoDB's own sections (semaphores, buffer pool, log) have no counterpart and are left out |
+| Other `SHOW ENGINE …`, `SHOW BINARY LOGS`, `SHOW BINLOG EVENTS`, `SHOW MASTER STATUS`, `SHOW BINLOG STATUS`, `SHOW REPLICA STATUS`, `SHOW SLAVE STATUS`, `SHOW SLAVE HOSTS`, `SHOW REPLICAS` and other server-wide statements | Refused with 1227 |
 | Anything else (`SHOW COLLATION`, `SHOW CHARACTER SET`, `SHOW ENGINES`, …) | Answered as the port's server answers it where the storage engine supports the statement; otherwise 39960 `ER_SPRIG_NOT_ON_ENGINE` |
 
 ```sql test-error
 -- server-wide: 1227
-SHOW ENGINE INNODB STATUS;
+SHOW ENGINE INNODB MUTEX;
 ```
 
 ### SHOW statements SprigDB adds

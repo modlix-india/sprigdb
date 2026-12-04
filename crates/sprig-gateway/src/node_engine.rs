@@ -77,6 +77,11 @@
 //!   loses its own. `tenant` (the default): new shards follow their
 //!   tenant's descriptor and are led on its home, as before (SE584). Any
 //!   node honours descriptors it finds either way.
+//! - `SPRIGDB_ENGINE_SHARD_LEADERS`: where a sharded table's shard units are
+//!   led: `home` (the default) on the tenant's home, `spread` over the
+//!   tenant's own voters (SE1600; module `shard_leaders`, with its damping,
+//!   `SPRIGDB_ENGINE_SHARD_LEADER_HOLD_MS`). Every replica must use the same
+//!   value.
 //! - `SPRIGDB_ENGINE_FAILURE_DOMAIN`: this node's failure domain (rack or
 //!   zone) for placement: a unit's voters sit in distinct domains. Unset:
 //!   a domain of its own.
@@ -134,6 +139,8 @@ use sprig_common::time::SystemClock;
 use sprig_common::{Result, SprigError};
 use sprig_engine::log::{Durability, SyncMode};
 use sprig_engine::{Engine, EngineConfig, StoreKind};
+
+pub mod shard_leaders;
 
 /// The variable naming the engine's directory.
 pub const DIR_VAR: &str = "SPRIGDB_ENGINE_DIR";
@@ -1098,14 +1105,24 @@ fn preferred(all: &[u64], unit: u64) -> Option<u64> {
 }
 
 fn preferred_any(all: &[u64], unit: u64) -> Option<u64> {
+    // SE1600: with `SPRIGDB_ENGINE_SHARD_LEADERS=spread` a shard's unit is
+    // led as partition groups are, spread over the voters of the
+    // descriptor it follows (its tenant's, or its own with S1b).
+    let spread = shard_leaders::spreads(unit);
     if let Some(dir) = unit_directory() {
         let d = descriptor_of(&dir, unit)?;
-        if sprig_streams::seg::group_of_unit(unit).is_some() {
+        if spread || sprig_streams::seg::group_of_unit(unit).is_some() {
             let mut voters = d.voters;
             voters.sort_unstable();
+            if spread {
+                return shard_leaders::spread_leader(&voters, unit);
+            }
             return preferred_leader(&voters, unit);
         }
         return Some(d.home);
+    }
+    if spread {
+        return shard_leaders::spread_leader(all, unit);
     }
     preferred_leader(all, unit)
 }
@@ -1451,8 +1468,17 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
     let mut voters: Vec<u64> = r.peers.iter().map(|(p, _)| *p).collect();
     voters.sort_unstable();
     let prefer = voters.clone();
+    let mover = node.node().clone();
     node.prefer_leaders(
-        Arc::new(move |u: sprig_engine::UnitId| preferred(&prefer, u.0)),
+        // A spread shard lost to a write elsewhere is asked back only after
+        // its hold (SE1600's damping against SE142).
+        Arc::new(move |u: sprig_engine::UnitId| {
+            shard_leaders::for_mover(preferred(&prefer, u.0), mover.id(), u.0, || {
+                mover
+                    .status(u.0)
+                    .map_or((false, 0), |s| (s.is_leader, s.term))
+            })
+        }),
         std::time::Duration::from_millis(500),
         std::time::Duration::from_secs(10),
     )
@@ -1781,9 +1807,14 @@ pub const UNITS_PATH: &str = "/admin/v1/engine/units";
 
 /// The units this node holds a replica of, with their membership and
 /// leader as this node knows them: `{"node": id, "placed": bool,
-/// "units": [{"unit", "home", "voters", "learners", "leader", "leading", "term",
-/// "committed", "applied", "log"}], "stats": {"role_changes", "late_ticks",
-/// "max_turn_ms", "turns", "syncs"}}` (the driver's counters since start).
+/// "shard_leaders": "home"|"spread", "shard_leader_losses": n,
+/// "units": [{"unit", "home", "preferred", "hold_ms", "voters", "learners",
+/// "leader", "leading", "term", "committed", "applied", "log"}], "stats":
+/// {"role_changes", "late_ticks", "max_turn_ms", "turns", "syncs"}}` (the
+/// driver's counters since start). `preferred` is the node the unit's
+/// leadership should be on now (none: wherever it is); `hold_ms` the time
+/// left before this node asks back a spread shard it lost (SE1600);
+/// `shard_leader_losses` how many it lost so since it started.
 /// `log` is the unit's [`UnitLog`] here: where it is trimmed to, its bytes,
 /// every observer floor and the one holding it (SE1151).
 /// On a one-node engine, `{"node": null}`.
@@ -1807,6 +1838,8 @@ pub fn units_report() -> serde_json::Value {
             serde_json::json!({
                 "unit": st.group,
                 "home": home,
+                "preferred": preferred(&raft.voters, st.group),
+                "hold_ms": shard_leaders::hold_left_ms(st.group),
                 "voters": st.voters,
                 "learners": st.learners,
                 "leader": st.leader,
@@ -1823,6 +1856,8 @@ pub fn units_report() -> serde_json::Value {
     serde_json::json!({
         "node": node.id(),
         "placed": raft.placed,
+        "shard_leaders": shard_leaders::mode().as_str(),
+        "shard_leader_losses": shard_leaders::losses(),
         "units": units,
         "stats": {
             "role_changes": st.role_changes,

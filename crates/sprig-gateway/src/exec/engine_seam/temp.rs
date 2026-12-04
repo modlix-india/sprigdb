@@ -627,6 +627,12 @@ impl PassSession {
             .ok()
             .and_then(|mut v| (v.len() == 1).then(|| v.remove(0)));
         let Some(Statement::CreateTable(ct)) = parsed else {
+            // `WITH SYSTEM VERSIONING` reads as a query's `WITH`: MariaDB's
+            // system-versioned tables, which the engine doesn't keep;
+            // MySQL's syntax error (SE1565).
+            if let Some(e) = versioning_refusal(&sql, mysql) {
+                return Err(e);
+            }
             return Err(not_on_engine(
                 "this form of CREATE TEMPORARY TABLE ... SELECT",
             ));
@@ -960,6 +966,42 @@ fn temp_engine(text: &str, mysql: bool) -> Result<Option<(std::ops::Range<usize>
         i += 1;
     }
     Ok(None)
+}
+
+/// A `CREATE TABLE` with MariaDB's system versioning (`WITH SYSTEM
+/// VERSIONING`, `PERIOD FOR SYSTEM_TIME`, `AS ROW START`): refused as
+/// what it is on 3307 (the engine keeps no row history), MySQL's 1064 at
+/// its first word on 3306 (SE1565). `None` for another statement.
+pub(super) fn versioning_refusal(sql: &str, mysql: bool) -> Option<SprigError> {
+    let up = sql.to_ascii_uppercase();
+    let at = [
+        "SYSTEM VERSIONING",
+        "PERIOD FOR SYSTEM_TIME",
+        "AS ROW START",
+        "AS ROW END",
+    ]
+    .iter()
+    .filter_map(|k| up.find(k).map(|i| (i, *k)))
+    .min()?;
+    if !mysql {
+        return Some(not_on_engine(
+            "system-versioned tables (WITH SYSTEM VERSIONING): the engine keeps no row history",
+        ));
+    }
+    // MySQL quotes from the word it couldn't read.
+    let from = match at.1 {
+        "AS ROW START" | "AS ROW END" => at.0 + 3,
+        _ => at.0,
+    };
+    let near: String = sql[from..].chars().take(80).collect();
+    Some(SprigError::standard(
+        1064,
+        *b"42000",
+        format!(
+            "You have an error in your SQL syntax; check the manual that corresponds to your MySQL \
+             server version for the right syntax to use near '{near}' at line 1"
+        ),
+    ))
 }
 
 #[cfg(test)]

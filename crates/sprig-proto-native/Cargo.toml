@@ -1,0 +1,26 @@
+[package]
+name = "sprig-proto-native"
+description = "SprigDB: the SprigDB native protocol (frames, messages, row format v1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+lz4_flex.workspace = true
+prost.workspace = true
+sprig-common.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# Code generation is checked in (src/gen/); tests/codegen.rs regenerates it
+# with protoc and compares, so building the workspace needs no protoc.
+tonic-prost-build.workspace = true
+
+[lints]
+workspace = true

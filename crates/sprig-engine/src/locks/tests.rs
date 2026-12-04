@@ -1044,3 +1044,33 @@ fn local_waits_are_reported_too_once_a_transaction_is_distributed() {
         ]
     );
 }
+
+/// SE1571: each tenant's latest deadlock is kept apart (the tenant of the
+/// key its first member waited for), so one tenant's status never shows
+/// another's.
+#[test]
+fn each_tenant_keeps_its_own_latest_deadlock() {
+    let t = table();
+    let tk = |tenant: u64, k: &str| {
+        let mut b = tenant.to_be_bytes().to_vec();
+        b.extend_from_slice(k.as_bytes());
+        Bytes::from(b)
+    };
+    let xk = |txn, k: &Bytes| t.acquire(txn, &w(), k, LockMode::Exclusive, true, true);
+    let (a1, a2) = (tk(7, "a"), tk(7, "b"));
+    assert!(granted(&xk(1, &a1)));
+    assert!(granted(&xk(2, &a2)));
+    let Acquire::Wait(first) = xk(1, &a2) else {
+        panic!("1 waits for 2");
+    };
+    assert!(matches!(xk(2, &a1), Acquire::Deadlock));
+    assert_eq!(t.latest_deadlock_of(7).map(|r| r.victim), Some(2));
+    assert!(t.latest_deadlock_of(8).is_none());
+    assert_eq!(t.latest_deadlock().and_then(|r| r.tenant()), Some(7));
+    t.release_all(2);
+    assert_eq!(
+        first.wait_blocking(Some(Duration::from_secs(1))),
+        WaitOutcome::Granted
+    );
+    t.release_all(1);
+}

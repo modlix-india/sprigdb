@@ -22,6 +22,10 @@ impl SessionSource for Sessions {
             ..ProcessRow::default()
         }]
     }
+
+    fn innodb_status(&self) -> Option<String> {
+        Some("\nEND OF INNODB MONITOR OUTPUT\n".into())
+    }
 }
 
 fn plan_on(sql: &str, persona: Persona) -> Result<Plan, NameError> {
@@ -181,6 +185,17 @@ fn refused_and_local_shows() {
         a => panic!("{a:?}"),
     };
     assert_eq!(a.columns.len(), 8);
+    // SE1571: the tenant's engine status, one row as both servers send it.
+    let a = local("SHOW ENGINE INNODB STATUS");
+    let names: Vec<_> = a.columns.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["Type", "Name", "Status"]);
+    assert_eq!(
+        a.columns.iter().map(|c| c.length).collect::<Vec<_>>(),
+        [40, 2048, 40]
+    );
+    assert_eq!(cells(&a)[0][0].as_deref(), Some("InnoDB"));
+    let e = plan_on("SHOW ENGINE INNODB MUTEX", Persona::MySql84).unwrap_err();
+    assert_eq!(e.errno(), 1227);
 }
 
 #[test]

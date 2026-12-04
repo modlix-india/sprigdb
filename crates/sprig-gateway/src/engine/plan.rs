@@ -304,6 +304,9 @@ pub(crate) enum Op {
         rows: Vec<Vec<Option<CExpr>>>,
         /// What happens to a row whose key is taken.
         on_dup: OnDup,
+        /// MariaDB's `RETURNING` columns: each row written comes back
+        /// (empty: an OK; SE1564).
+        returning: Vec<OutCol>,
     },
     /// An `UPDATE`.
     Update { sets: Vec<(usize, CExpr)> },
@@ -382,6 +385,16 @@ impl Plan {
     /// Whether the statement returns rows.
     pub(crate) fn is_select(&self) -> bool {
         matches!(self.op, Op::Select { .. })
+    }
+
+    /// The columns of the rows the statement answers: a `SELECT`'s, or an
+    /// `INSERT ... RETURNING`'s (SE1564); `None` for an OK.
+    pub(crate) fn answer_cols(&self) -> Option<&[OutCol]> {
+        match &self.op {
+            Op::Select { out } => Some(out),
+            Op::Insert { returning, .. } if !returning.is_empty() => Some(returning),
+            _ => None,
+        }
     }
 }
 
@@ -1634,6 +1647,58 @@ pub(crate) fn mark_binary_text(p: &mut Plan, how: impl Fn(usize) -> super::expr:
     }
 }
 
+/// MariaDB's `RETURNING` list of an `INSERT` (SE1564): columns of the
+/// table (`*`, `t.*`, `c`, `t.c`, `c AS x`); an expression is refused.
+fn returning_cols(def: &TableDef, items: &[SelectItem]) -> Result<Vec<OutCol>> {
+    let mut out = Vec::new();
+    let col = |e: &Expr| -> Result<usize> {
+        let name = match e {
+            Expr::Identifier(i) => i,
+            Expr::CompoundIdentifier(p) if !p.is_empty() => &p[p.len() - 1],
+            _ => return Err(not_on_engine("INSERT ... RETURNING with an expression")),
+        };
+        def.column(&name.value)
+            .ok_or_else(|| super::expr::unknown_column(&name.value, "RETURNING"))
+    };
+    for it in items {
+        match it {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                for (ci, c) in def.columns.iter().enumerate() {
+                    if !c.invisible {
+                        out.push(OutCol {
+                            col: ci,
+                            name: Bytes::from(c.name.clone()),
+                            star: true,
+                        });
+                    }
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                let ci = col(e)?;
+                let name = match e {
+                    Expr::Identifier(i) => i.value.clone(),
+                    Expr::CompoundIdentifier(p) => p[p.len() - 1].value.clone(),
+                    _ => def.columns[ci].name.clone(),
+                };
+                out.push(OutCol {
+                    col: ci,
+                    name: Bytes::from(name),
+                    star: false,
+                });
+            }
+            SelectItem::ExprWithAlias { expr, alias } => out.push(OutCol {
+                col: col(expr)?,
+                name: Bytes::from(alias.value.clone()),
+                star: false,
+            }),
+            SelectItem::ExprWithAliases { .. } => {
+                return Err(not_on_engine("this RETURNING list"));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_lines)] // the forms, the columns, the rows
 fn bind_insert(
     cx: &BindCtx<'_>,
@@ -1655,9 +1720,18 @@ fn bind_insert(
         }
         Resolved::Engine(def, db) => (def, db),
     };
-    if ins.returning.is_some() || ins.partitioned.is_some() || (ins.ignore && ins.on.is_some()) {
+    if ins.partitioned.is_some() || (ins.ignore && ins.on.is_some()) {
         return Err(not_on_engine("this INSERT form"));
     }
+    if ins.returning.is_some() && ins.on.is_some() {
+        return Err(not_on_engine(
+            "INSERT ... ON DUPLICATE KEY UPDATE ... RETURNING",
+        ));
+    }
+    let returning = match &ins.returning {
+        None => Vec::new(),
+        Some(items) => returning_cols(&def, items)?,
+    };
     let dup_sets = match &ins.on {
         None => None,
         Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(sets)) => Some(sets),
@@ -1812,7 +1886,12 @@ fn bind_insert(
         db,
         name,
         None,
-        Op::Insert { cols, rows, on_dup },
+        Op::Insert {
+            cols,
+            rows,
+            on_dup,
+            returning,
+        },
         None,
         false,
         None,

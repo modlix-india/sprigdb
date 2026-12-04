@@ -10,9 +10,11 @@
 //! | `SET SESSION TRANSACTION ISOLATION LEVEL ... \| READ ONLY \| READ WRITE` | the two variables above |
 //! | `SET [SESSION] sql_mode = '...' \| DEFAULT` | 3306: MySQL 8.4's rules (the client's view, and the backend value); 3307: MariaDB's names, a combination mode with the members it sets, as MariaDB shows them (`ORACLE`, `MSSQL`, `MAXDB` refused: 39960; SE1171); a bad name: 1231; `DEFAULT`: the server's default, a new session's value |
 //! | `SET [SESSION] time_zone = 'SYSTEM' \| '+HH:MM'` (-12:00 to +14:00) | as the servers show it |
-//! | `SET sql_select_limit = DEFAULT` | as is |
+//! | `SET sql_select_limit = n \| DEFAULT` (SE1561) | as is; a string, fraction, `NULL` or word: 1232; `-n`: 0 with 1292 |
+//! | `SET auto_increment_increment \| auto_increment_offset = n \| DEFAULT` (SE1566) | as is (1 to 65535, else the nearest with 1292): the engine's `AUTO_INCREMENT` step |
+//! | `SET sql_auto_is_null = 1`, `sql_quote_show_create = 0`, `session_track_state_change = ON`, `session_track_transaction_info = STATE \| CHARACTERISTICS`, `NAMES cs COLLATE c` of a collation the engine lacks (SE1563) | refused (39960), nothing set |
 //! | `SET wait_timeout \| interactive_timeout \| net_read_timeout \| net_write_timeout \| lock_wait_timeout = n \| DEFAULT` | the gateway's own (backend connections keep theirs); `lock_wait_timeout` is how long engine DDL waits for the tables' users (SE1180) |
-//! | `SET group_concat_max_len = n`, `max_execution_time = n` (3306), `max_statement_time = x` (3307) | as is |
+//! | `SET group_concat_max_len = n`, `max_execution_time = n \| DEFAULT` (3306), `max_statement_time = x \| DEFAULT` (3307) | as is (SE1562); the other port's variable: 1193 |
 //! | `SET default_week_format = 0..7 \| DEFAULT`, `div_precision_increment = 0..30 \| DEFAULT` (SE1377) | as is |
 //! | `SET max_recursive_iterations = n \| DEFAULT` (3307; 3306's `cte_max_recursion_depth` arrives under this name) | as is (`WITH RECURSIVE`'s limit) |
 //! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
@@ -325,6 +327,41 @@ const READ_ONLY: &[&str] = &["transaction_read_only", "tx_read_only"];
 /// `innodb_lock_wait_timeout`'s range on both servers.
 const LOCK_WAIT_MAX: u64 = 1_073_741_824;
 
+/// `sql_select_limit`'s default (no limit) on both servers.
+pub(super) const SELECT_LIMIT_MAX: &str = "18446744073709551615";
+
+/// What MariaDB keeps for a `sql_select_limit` past the largest value
+/// (observed on mariadb:11.8); MySQL refuses it with 1232.
+const OVERFLOW: &str = "9223372036854775807";
+
+/// The persona whose server alone has `var` (`Some(true)`: MySQL's).
+fn persona_only(var: &str) -> Option<bool> {
+    match var {
+        "max_execution_time" => Some(true),
+        "max_statement_time" => Some(false),
+        _ => None,
+    }
+}
+
+/// A negative whole number for `name` (`SET v = -n`): the value kept and
+/// the 1292 warning, as each server answers; `None` for a variable that
+/// doesn't take one this way.
+fn negative(name: &str, written: &str) -> Option<Assign> {
+    let (var, value, warn): (&'static str, &str, bool) = match name {
+        "sql_select_limit" => ("sql_select_limit", "0", true),
+        "max_execution_time" => ("max_execution_time", "0", true),
+        "max_statement_time" => ("max_statement_time", "0.000000", true),
+        "auto_increment_increment" => ("auto_increment_increment", "1", true),
+        "auto_increment_offset" => ("auto_increment_offset", "1", true),
+        _ => return None,
+    };
+    Some(Assign::Truncated {
+        var,
+        value: value.to_owned(),
+        written: warn.then(|| format!("-{written}")),
+    })
+}
+
 /// One assignment the gateway keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Assign {
@@ -405,6 +442,22 @@ pub(super) enum Assign {
         var: &'static str,
         /// The value as written.
         value: String,
+    },
+    /// A value of the wrong type (a string, a fraction, `NULL` or a word
+    /// for a whole number): both servers' 1232 (SE1561).
+    BadType(&'static str),
+    /// A value whose behaviour the engine doesn't have: refused (39960)
+    /// rather than kept and ignored (SE1563).
+    Unsupported(String),
+    /// A value out of the variable's range, kept as the nearest one it
+    /// takes, with the server's 1292 warning when it gives one (SE1561).
+    Truncated {
+        /// The variable, as reported.
+        var: &'static str,
+        /// The value kept.
+        value: String,
+        /// The value as written, for the warning (`None`: no warning).
+        written: Option<String>,
     },
 }
 
@@ -517,28 +570,26 @@ pub(super) fn parse(sql: &[u8], opts: LexOptions) -> Option<Vec<Assign>> {
             return None;
         }
         let value = t.get(i + 1)?;
-        i += 2;
-        // A negative number for `block_encryption_mode` (two tokens): the
-        // servers' 1231 naming it (ER-923).
-        if name == "block_encryption_mode"
-            && value.kind == TokenKind::Op
+        // `-n` for a variable that keeps its nearest value (SE1561).
+        let minus = value.kind == TokenKind::Op
             && value.bytes(sql) == b"-"
-            && t.get(i).is_some_and(|n| n.kind == TokenKind::Number)
-        {
-            let digits = String::from_utf8_lossy(t[i].bytes(sql)).into_owned();
-            i += 1;
-            out.push(Assign::BlockMode {
-                written: format!("-{digits}"),
-                number: true,
-            });
-            match t.get(i) {
-                None => return Some(out),
-                Some(c) if c.kind == TokenKind::Punct && c.bytes(sql) == b"," => i += 1,
-                Some(_) => return None,
+            && t.get(i + 2).is_some_and(|n| n.kind == TokenKind::Number);
+        let a = if minus {
+            let n = String::from_utf8_lossy(t[i + 2].bytes(sql)).into_owned();
+            i += 3;
+            // `block_encryption_mode`: the servers' 1231 naming it (ER-923).
+            if name == "block_encryption_mode" {
+                Assign::BlockMode {
+                    written: format!("-{n}"),
+                    number: true,
+                }
+            } else {
+                negative(&name, &n)?
             }
-            continue;
-        }
-        let a = assignment(&name, value, sql, opts)?;
+        } else {
+            i += 2;
+            assignment(&name, value, sql, opts)?
+        };
         if plain_sysvar && a.transactional() {
             return None;
         }
@@ -580,9 +631,26 @@ fn target(t: &[Token], sql: &[u8], i: &mut usize) -> Option<(String, bool)> {
 #[allow(clippy::too_many_lines)] // one arm per variable
 fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option<Assign> {
     if let Some(n) = SWITCHES.iter().find(|s| **s == name) {
+        let v = switch(value, sql)?;
+        // What the engine doesn't do (SE1563): refused, never kept and
+        // ignored. The other value is each server's default.
+        match (*n, v) {
+            ("sql_auto_is_null", "ON") => {
+                return Some(Assign::Unsupported(
+                    "sql_auto_is_null = 1 (`auto_increment_column IS NULL` finding the last inserted row)"
+                        .to_owned(),
+                ));
+            }
+            ("sql_quote_show_create", "OFF") => {
+                return Some(Assign::Unsupported(
+                    "sql_quote_show_create = 0 (SHOW CREATE without quoted names)".to_owned(),
+                ));
+            }
+            _ => {}
+        }
         return Some(Assign::Var {
             names: vec![*n],
-            value: switch(value, sql)?.to_owned(),
+            value: v.to_owned(),
         });
     }
     if ISOLATION.contains(&name) {
@@ -655,10 +723,45 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
             value: time_zone(&v)?,
         });
     }
-    if name == "sql_select_limit" && word(value, sql).as_deref() == Some("default") {
-        return Some(Assign::Var {
-            names: vec!["sql_select_limit"],
-            value: "18446744073709551615".to_owned(),
+    // The rows a top-level `SELECT` or `SHOW` returns at most (SE1561):
+    // a whole number, `DEFAULT` the largest; anything else 1232, as both
+    // servers answer.
+    if name == "sql_select_limit" {
+        if word(value, sql).as_deref() == Some("default") {
+            return Some(Assign::Var {
+                names: vec!["sql_select_limit"],
+                value: SELECT_LIMIT_MAX.to_owned(),
+            });
+        }
+        if value.kind != TokenKind::Number {
+            return Some(Assign::BadType("sql_select_limit"));
+        }
+        let text = std::str::from_utf8(value.bytes(sql)).ok()?;
+        return Some(match text.parse::<u64>() {
+            Ok(n) => Assign::Var {
+                names: vec!["sql_select_limit"],
+                value: n.to_string(),
+            },
+            // Past the largest: MariaDB keeps the largest signed value,
+            // MySQL refuses it (`select_limit_overflow`).
+            Err(_) if text.bytes().all(|b| b.is_ascii_digit()) => Assign::Truncated {
+                var: "sql_select_limit",
+                value: OVERFLOW.to_owned(),
+                written: Some(text.to_owned()),
+            },
+            // `@@sql_select_limit` read back (a DOUBLE past the largest
+            // whole number): the default, as both servers keep it.
+            Err(_)
+                if text
+                    .parse::<f64>()
+                    .is_ok_and(|f| f >= 1.844_674_407_370_955e19) =>
+            {
+                Assign::Var {
+                    names: vec!["sql_select_limit"],
+                    value: SELECT_LIMIT_MAX.to_owned(),
+                }
+            }
+            Err(_) => Assign::BadType("sql_select_limit"),
         });
     }
     let number = || -> Option<u64> {
@@ -674,6 +777,39 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
         return Some(Assign::Gateway {
             name: n,
             value: v.to_string(),
+        });
+    }
+    // The engine's `AUTO_INCREMENT` step (SE1566): 1 to 65535, a value
+    // outside kept as the nearest with both servers' 1292.
+    if let Some(var) = ["auto_increment_increment", "auto_increment_offset"]
+        .into_iter()
+        .find(|v| *v == name)
+    {
+        if word(value, sql).as_deref() == Some("default") {
+            return Some(Assign::Var {
+                names: vec![var],
+                value: "1".to_owned(),
+            });
+        }
+        if value.kind != TokenKind::Number {
+            return Some(Assign::BadType(var));
+        }
+        let text = std::str::from_utf8(value.bytes(sql)).ok()?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(Assign::BadType(var));
+        }
+        let n = text.parse::<u64>().unwrap_or(u64::MAX);
+        return Some(if (1..=65_535).contains(&n) {
+            Assign::Var {
+                names: vec![var],
+                value: n.to_string(),
+            }
+        } else {
+            Assign::Truncated {
+                var,
+                value: if n == 0 { "1" } else { "65535" }.to_owned(),
+                written: Some(text.to_owned()),
+            }
         });
     }
     if name == "group_concat_max_len" {
@@ -716,24 +852,63 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
             value,
         });
     }
+    // The statement time limits (SE1562): MySQL's milliseconds for a
+    // `SELECT`, MariaDB's seconds for any statement. `DEFAULT` is no
+    // limit; a string, `NULL` or a word is 1232 (a fraction too, for
+    // MySQL's whole milliseconds).
     if name == "max_execution_time" {
-        return Some(Assign::PersonaVar {
-            name: "max_execution_time",
-            value: number().filter(|v| u32::try_from(*v).is_ok())?.to_string(),
-            mysql: true,
-        });
+        if word(value, sql).as_deref() == Some("default") {
+            return Some(Assign::PersonaVar {
+                name: "max_execution_time",
+                value: "0".to_owned(),
+                mysql: true,
+            });
+        }
+        if value.kind != TokenKind::Number {
+            return Some(Assign::BadType("max_execution_time"));
+        }
+        let text = std::str::from_utf8(value.bytes(sql)).ok()?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(Assign::BadType("max_execution_time"));
+        }
+        // Past 4294967295: the largest, with MySQL's 1292.
+        return Some(
+            match text
+                .parse::<u64>()
+                .ok()
+                .filter(|v| u32::try_from(*v).is_ok())
+            {
+                Some(v) => Assign::PersonaVar {
+                    name: "max_execution_time",
+                    value: v.to_string(),
+                    mysql: true,
+                },
+                None => Assign::Truncated {
+                    var: "max_execution_time",
+                    value: u32::MAX.to_string(),
+                    written: Some(text.to_owned()),
+                },
+            },
+        );
     }
     if name == "max_statement_time" {
+        if word(value, sql).as_deref() == Some("default") {
+            return Some(Assign::PersonaVar {
+                name: "max_statement_time",
+                value: "0.000000".to_owned(),
+                mysql: false,
+            });
+        }
         if value.kind != TokenKind::Number {
-            return None;
+            return Some(Assign::BadType("max_statement_time"));
         }
         let v: f64 = std::str::from_utf8(value.bytes(sql)).ok()?.parse().ok()?;
-        if !(0.0..=31_536_000.0).contains(&v) {
-            return None;
+        if !v.is_finite() {
+            return Some(Assign::BadType("max_statement_time"));
         }
         return Some(Assign::PersonaVar {
             name: "max_statement_time",
-            value: format!("{v:.6}"),
+            value: format!("{:.6}", v.min(31_536_000.0)),
             mysql: false,
         });
     }
@@ -831,8 +1006,20 @@ fn session_track(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Opt
     if value.kind == TokenKind::Word && up == "DEFAULT" {
         return Some(Assign::GatewayDefault(var));
     }
+    // What the gateway's tracking doesn't report (SE1563): refused, not
+    // kept and ignored.
+    let unsupported = |why: &str| Assign::Unsupported(why.to_owned());
     Some(match var {
-        "session_track_schema" | "session_track_state_change" => match (value.kind, up.as_str()) {
+        "session_track_state_change" => match (value.kind, up.as_str()) {
+            (TokenKind::Number, "1") | (TokenKind::Word | TokenKind::String, "ON" | "TRUE") => {
+                unsupported("session_track_state_change = ON")
+            }
+            (TokenKind::Number, "0") | (TokenKind::Word | TokenKind::String, "OFF" | "FALSE") => {
+                kept("OFF")
+            }
+            _ => bad(),
+        },
+        "session_track_schema" => match (value.kind, up.as_str()) {
             (TokenKind::Number, "1") | (TokenKind::Word | TokenKind::String, "ON" | "TRUE") => {
                 kept("ON")
             }
@@ -844,16 +1031,18 @@ fn session_track(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Opt
         "session_track_transaction_info" => match (value.kind, up.as_str()) {
             (TokenKind::Number, "0") | (TokenKind::Word | TokenKind::String, "OFF") => kept("OFF"),
             (TokenKind::Number, "1") | (TokenKind::Word | TokenKind::String, "STATE") => {
-                kept("STATE")
+                unsupported("session_track_transaction_info = STATE")
             }
             (TokenKind::Number, "2") | (TokenKind::Word | TokenKind::String, "CHARACTERISTICS") => {
-                kept("CHARACTERISTICS")
+                unsupported("session_track_transaction_info = CHARACTERISTICS")
             }
             _ => bad(),
         },
-        // A list of variable names (or `*`), as written.
+        // A list of variable names (or `*`), as written; one name may be
+        // a bare word (MariaDB Connector/J's `sessionVariables`).
         _ => match value.kind {
             TokenKind::String => kept(&text),
+            TokenKind::Word if up != "NULL" => kept(&text),
             _ => return None,
         },
     })
@@ -907,7 +1096,19 @@ fn names(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
     let collation = match t.get(1..) {
         Some([]) | None => None,
         Some([k, c]) if word(k, sql).as_deref() == Some("collate") => {
-            let (name, of) = crate::engine::define::collation(&text(c)?)?;
+            let written = text(c)?;
+            // A collation the servers have that the engine doesn't: refused
+            // as such (SE1563), not a syntax error.
+            let missing = || {
+                let w = written.to_ascii_lowercase();
+                crate::engine::infoschema_static::CCSA
+                    .iter()
+                    .any(|r| r.0 == w && r.1 == charset)
+                    .then(|| Assign::Unsupported(format!("collation {w}")))
+            };
+            let Some((name, of)) = crate::engine::define::collation(&written) else {
+                return missing();
+            };
             if of != charset {
                 return None;
             }
@@ -1309,11 +1510,51 @@ impl PassSession {
                 Literal::Set(a, users) => (a, users),
             },
         };
+        let on_mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
+        // A variable only the other server has: its 1193 (SE1562).
+        if let Some(var) = assigns.iter().find_map(|a| match a {
+            Assign::PersonaVar { name, mysql, .. } if *mysql != on_mysql => Some(*name),
+            Assign::BadType(v) | Assign::Truncated { var: v, .. }
+                if persona_only(v).is_some_and(|m| m != on_mysql) =>
+            {
+                Some(*v)
+            }
+            _ => None,
+        }) {
+            let e = sprig_common::SprigError::standard(
+                1193,
+                *b"HY000",
+                format!("Unknown system variable '{var}'"),
+            );
+            return self.fail(out, &e).await.map(Some);
+        }
+        // A value the engine can't honour: refused, nothing set (SE1563).
+        if let Some(why) = assigns.iter().find_map(|a| match a {
+            Assign::Unsupported(why) => Some(why.as_str()),
+            _ => None,
+        }) {
+            let e = crate::engine::not_on_engine(why);
+            return self.fail(out, &e).await.map(Some);
+        }
         // A value a variable doesn't take: nothing is set.
         if let Some(Assign::Bad { var, value }) =
             assigns.iter().find(|a| matches!(a, Assign::Bad { .. }))
         {
             let e = bad_value(var, value);
+            return self.fail(out, &e).await.map(Some);
+        }
+        // A value of the wrong type (MySQL also refuses a `sql_select_limit`
+        // past the largest): 1232, nothing set (SE1561).
+        if let Some(var) = assigns.iter().find_map(|a| match a {
+            Assign::BadType(v) => Some(*v),
+            Assign::Truncated { var, value, .. } if on_mysql && value == OVERFLOW => Some(*var),
+            _ => None,
+        }) {
+            let e = sprig_common::SprigError::standard(
+                1232,
+                *b"42000",
+                format!("Incorrect argument type to variable '{var}'"),
+            );
             return self.fail(out, &e).await.map(Some);
         }
         // The session's isolation level and access mode may change inside a
@@ -1340,7 +1581,6 @@ impl PassSession {
             }
         }
         // Each persona's own variables, and `sql_mode` as each reads it.
-        let on_mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
         if on_mysql && assigns.contains(&Assign::LockWait(Some(0))) {
             return Ok(None);
         }
@@ -1368,7 +1608,6 @@ impl PassSession {
                     };
                     engine = Some(e);
                 }
-                Assign::PersonaVar { mysql, .. } if *mysql != on_mysql => return Ok(None),
                 Assign::BlockMode { written, number } => {
                     let persona = if on_mysql {
                         sprig_exec::Persona::MySql
@@ -1508,9 +1747,13 @@ impl PassSession {
                         }
                         for (n, v) in set {
                             bs.vars.insert(n.to_owned(), v.clone());
+                            // `NULL` is reported as an empty value, as both
+                            // servers do (MariaDB Connector/J closes a
+                            // connection told `NULL`; SE1563).
+                            let reported = if v == "NULL" { String::new() } else { v };
                             changes.push(SessionChange::SystemVariable {
                                 name: Bytes::from_static(n.as_bytes()),
-                                value: Bytes::from(v),
+                                value: Bytes::from(reported),
                             });
                         }
                     }
@@ -1561,6 +1804,13 @@ impl PassSession {
                     Assign::PersonaVar { name, value, .. } => {
                         bs.vars.insert((*name).to_owned(), value.clone());
                     }
+                    Assign::Truncated { var, value, .. } => {
+                        bs.vars.insert((*var).to_owned(), value.clone());
+                        changes.push(SessionChange::SystemVariable {
+                            name: Bytes::from_static(var.as_bytes()),
+                            value: Bytes::from(value.clone()),
+                        });
+                    }
                     Assign::Engine(_) => {
                         let v = engine.unwrap_or("InnoDB");
                         bs.vars
@@ -1582,7 +1832,9 @@ impl PassSession {
                     Assign::SqlMode(_)
                     | Assign::SqlModeDefault
                     | Assign::LockWait(_)
-                    | Assign::Bad { .. } => {}
+                    | Assign::Bad { .. }
+                    | Assign::BadType(_)
+                    | Assign::Unsupported(_) => {}
                 }
             }
         }
@@ -1629,6 +1881,37 @@ impl PassSession {
         }
         let mut ok = OkPacket::new(status);
         ok.set_session_changes(&changes);
+        // A value kept as its nearest: the server's 1292 (SE1561).
+        let warned: Vec<_> = assigns
+            .iter()
+            .filter_map(|a| match a {
+                // MariaDB's overflow warning for a `sql_select_limit` past
+                // the largest (observed on mariadb:11.8).
+                Assign::Truncated {
+                    written: Some(w),
+                    value,
+                    ..
+                } if value == OVERFLOW => Some(super::diag::warning(
+                    "Warning",
+                    1916,
+                    format!("Got overflow when converting '{w}' to INT. Value truncated"),
+                )),
+                Assign::Truncated {
+                    var,
+                    written: Some(w),
+                    ..
+                } => Some(super::diag::warning(
+                    "Warning",
+                    1292,
+                    format!("Truncated incorrect {var} value: '{w}'"),
+                )),
+                _ => None,
+            })
+            .collect();
+        if !warned.is_empty() {
+            ok.warnings = u16::try_from(warned.len()).unwrap_or(u16::MAX);
+            self.diag_set(warned, 0);
+        }
         out.ok(ok).await?;
         Ok(Some(Step {
             errored: false,
@@ -1985,6 +2268,58 @@ mod tests {
     /// SE1173, SE1174: `NAMES` and `CHARACTER SET` anywhere in a list, and
     /// the session tracking variables.
     #[test]
+    fn limits_and_steps() {
+        // SE1561, SE1562, SE1566.
+        assert_eq!(
+            p("SET sql_select_limit = 2"),
+            Some(vec![var(&["sql_select_limit"], "2")])
+        );
+        assert_eq!(
+            p("SET sql_select_limit = '2'"),
+            Some(vec![Assign::BadType("sql_select_limit")])
+        );
+        assert_eq!(
+            p("SET sql_select_limit = -1"),
+            Some(vec![Assign::Truncated {
+                var: "sql_select_limit",
+                value: "0".into(),
+                written: Some("-1".into())
+            }])
+        );
+        assert_eq!(
+            p("SET max_statement_time = DEFAULT"),
+            Some(vec![Assign::PersonaVar {
+                name: "max_statement_time",
+                value: "0.000000".into(),
+                mysql: false
+            }])
+        );
+        assert_eq!(
+            p("SET max_execution_time = 1.5"),
+            Some(vec![Assign::BadType("max_execution_time")])
+        );
+        assert_eq!(
+            p("SET auto_increment_increment = 70000"),
+            Some(vec![Assign::Truncated {
+                var: "auto_increment_increment",
+                value: "65535".into(),
+                written: Some("70000".into())
+            }])
+        );
+        assert_eq!(
+            p("SET sql_auto_is_null = 1"),
+            Some(vec![Assign::Unsupported(
+                "sql_auto_is_null = 1 (`auto_increment_column IS NULL` finding the last inserted row)"
+                    .into()
+            )])
+        );
+        assert_eq!(
+            p("SET sql_auto_is_null = 0"),
+            Some(vec![var(&["sql_auto_is_null"], "OFF")])
+        );
+    }
+
+    #[test]
     fn lists_with_names_and_tracking() {
         let names = Assign::Names {
             charset: "utf8mb4",
@@ -2022,16 +2357,33 @@ mod tests {
         assert_eq!(
             p(
                 "SET autocommit=1, session_track_schema=1, session_track_state_change = OFF, \
-               session_track_transaction_info = 2, \
+               session_track_transaction_info = 0, \
                session_track_system_variables = 'autocommit,time_zone'"
             ),
             Some(vec![
                 var(&["autocommit"], "ON"),
                 g("session_track_schema", "ON"),
                 g("session_track_state_change", "OFF"),
-                g("session_track_transaction_info", "CHARACTERISTICS"),
+                g("session_track_transaction_info", "OFF"),
                 g("session_track_system_variables", "autocommit,time_zone"),
             ])
+        );
+        // What the gateway's tracking doesn't report: refused (SE1563).
+        assert_eq!(
+            p("SET session_track_transaction_info = 2"),
+            Some(vec![Assign::Unsupported(
+                "session_track_transaction_info = CHARACTERISTICS".into()
+            )])
+        );
+        assert_eq!(
+            p("SET session_track_state_change = ON"),
+            Some(vec![Assign::Unsupported(
+                "session_track_state_change = ON".into()
+            )])
+        );
+        assert_eq!(
+            p("SET session_track_system_variables = connect_timeout"),
+            Some(vec![g("session_track_system_variables", "connect_timeout")])
         );
         assert_eq!(
             p("SET session_track_schema = 'bogus'"),

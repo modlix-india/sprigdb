@@ -96,6 +96,14 @@ pub(super) struct EngineSleeper {
     pub(super) handle: std::sync::Arc<crate::session::SessionHandle>,
     /// When the statement's time limit passes, if it has one.
     pub(super) deadline: Option<std::time::Instant>,
+    /// The MariaDB port: a wait the time limit ended fails the statement
+    /// with 1969 (MySQL's `SLEEP` gives 1 and the statement goes on).
+    pub(super) maria: bool,
+    /// The time limit ended a wait.
+    pub(super) cut: std::sync::atomic::AtomicBool,
+    /// A wait began after the limit had passed: MySQL's statement is
+    /// already interrupted there (3024 at its next row).
+    pub(super) late: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for EngineSleeper {
@@ -108,6 +116,14 @@ impl std::fmt::Debug for EngineSleeper {
 
 impl sprig_exec::Sleeper for EngineSleeper {
     fn sleep(&self, d: Duration) -> bool {
+        if self
+            .deadline
+            .is_some_and(|x| std::time::Instant::now() >= x)
+        {
+            self.late.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cut.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
         let wait = || {
             let end = std::time::Instant::now() + d;
             loop {
@@ -116,6 +132,7 @@ impl sprig_exec::Sleeper for EngineSleeper {
                 }
                 let now = std::time::Instant::now();
                 if self.deadline.is_some_and(|x| now >= x) {
+                    self.cut.store(true, std::sync::atomic::Ordering::Relaxed);
                     return true;
                 }
                 if now >= end {
@@ -135,6 +152,25 @@ impl sprig_exec::Sleeper for EngineSleeper {
             _ => wait(),
         }
     }
+
+    fn cut_error(&self) -> Option<sprig_exec::SqlError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.maria && self.cut.load(Relaxed) {
+            let e = sprig_engine::txn::errors::statement_timeout_mariadb();
+            return Some(sprig_exec::SqlError::new(1969, "70100", e.message));
+        }
+        // MySQL: the `SLEEP` the limit cut gives 1; the statement fails at
+        // its next row (here: the next `SLEEP`), as MySQL's 3024.
+        if !self.maria && self.late.load(Relaxed) {
+            let e = sprig_engine::txn::errors::statement_timeout_mysql();
+            return Some(sprig_exec::SqlError::new(
+                e.protocol().mysql_errno,
+                "HY000",
+                e.message,
+            ));
+        }
+        None
+    }
 }
 
 impl PassSession {
@@ -152,11 +188,17 @@ impl PassSession {
         let sv = self.engine_vars(cx);
         let handle = std::sync::Arc::clone(cx.session.handle());
         let limit = sv.time_limit.unwrap_or(Duration::MAX);
-        let interrupted = tokio::select! {
-            () = tokio::time::sleep(wait) => false,
-            () = handle.flags().query_killed() => true,
-            () = tokio::time::sleep(limit) => true,
+        let (interrupted, timed_out) = tokio::select! {
+            () = tokio::time::sleep(wait) => (false, false),
+            () = handle.flags().query_killed() => (true, false),
+            () = tokio::time::sleep(limit) => (true, true),
         };
+        // MariaDB fails the statement once its `max_statement_time`
+        // passes (1969); MySQL's `SLEEP` gives 1 (SE1562).
+        if timed_out && !sv.mysql {
+            let e = sprig_engine::txn::errors::statement_timeout_mariadb();
+            return self.fail(out, &e).await;
+        }
         let columns = [int_column(name, false)];
         out.begin_rows(&columns, RowFormat::Text).await?;
         let v: &[u8] = if interrupted { b"1" } else { b"0" };

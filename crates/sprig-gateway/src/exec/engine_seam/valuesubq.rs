@@ -120,7 +120,10 @@ fn put_values(p: &mut Plan, vals: &[(Datum, BytesAs)]) {
             },
         )
     };
-    if let Op::Insert { cols, rows, on_dup } = &mut p.op {
+    if let Op::Insert {
+        cols, rows, on_dup, ..
+    } = &mut p.op
+    {
         for row in rows {
             for (pos, x) in row.iter_mut().enumerate() {
                 if let Some(x) = x {

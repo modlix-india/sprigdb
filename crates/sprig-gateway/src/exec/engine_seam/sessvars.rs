@@ -1578,7 +1578,11 @@ impl PassSession {
         if step.is_none() {
             return Ok(None);
         }
-        if let Some(e) = cap.error {
+        // MariaDB's `DO SLEEP(n)` past `max_statement_time` answers OK
+        // (observed on mariadb:11.8; SE1562).
+        if let Some(e) = cap.error
+            && e.protocol().mysql_errno != 1969
+        {
             return self.fail(out, &e).await.map(Some);
         }
         let sv = self.engine_vars(cx);

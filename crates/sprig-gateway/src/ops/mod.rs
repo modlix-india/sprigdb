@@ -90,5 +90,6 @@ pub fn start(id: u64, dc: &Arc<dyn sprig_meta::MetaStore>, stop: sprig_common::C
     drain::start(stop.clone());
     clock::start(Arc::clone(dc), stop.clone());
     splits::start(stop.clone());
+    crate::unit_peer::start(stop.clone());
     report::start(stop);
 }

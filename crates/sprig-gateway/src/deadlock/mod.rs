@@ -363,9 +363,97 @@ async fn resolve_all(me: u64, locks: &sprig_engine::locks::LockTable) {
                 members = c.cycle.len(),
                 "deadlock across nodes: aborting the youngest member"
             );
+            remember_cross_node(tenant, cross_node_text(&c, std::time::SystemTime::now()));
             abort(me, tenant, &c, locks).await;
         }
     }
+}
+
+/// The last deadlock across nodes each tenant had, as this node saw it
+/// (the tenant's home finds and resolves it; a node told to abort the
+/// victim knows only the victim): the `LATEST DETECTED DEADLOCK ACROSS
+/// NODES` section of the tenant's `SHOW ENGINE INNODB STATUS` (SE1571).
+fn cross_node_seen() -> &'static Mutex<HashMap<u64, String>> {
+    static S: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_cross_node(tenant: u64, text: String) {
+    cross_node_seen()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(tenant, text);
+}
+
+fn txn_name(g: &GlobalTxn) -> String {
+    format!("node {} transaction {}", g.node, g.id)
+}
+
+/// The section's text for a cycle the home resolved.
+fn cross_node_text(c: &Candidate, at: std::time::SystemTime) -> String {
+    use std::fmt::Write as _;
+    let mut t = sprig_engine::locks::utc_stamp(at);
+    for (i, e) in c.cycle.iter().enumerate() {
+        let _ = write!(
+            t,
+            "\n*** ({}) {} WAITS FOR {} (lock wait on node {})",
+            i + 1,
+            txn_name(&e.waiter),
+            txn_name(&e.holder),
+            e.node
+        );
+    }
+    let pos = c
+        .cycle
+        .iter()
+        .position(|e| e.waiter == c.victim)
+        .map_or(0, |p| p + 1);
+    let _ = write!(
+        t,
+        "\n*** WE ROLL BACK TRANSACTION ({pos}): {}",
+        txn_name(&c.victim)
+    );
+    t
+}
+
+/// The `Status` text of `tenant`'s `SHOW ENGINE INNODB STATUS`: the
+/// servers' frame and section headings, with the sections the engine
+/// keeps: the tenant's last deadlock in this node's lock table, its last
+/// deadlock across nodes, and its transactions' count. Sections about
+/// InnoDB's own machinery (semaphores, buffer pool, log) have no
+/// counterpart and are left out.
+#[must_use]
+pub fn innodb_status(tenant: u64) -> String {
+    let now = std::time::SystemTime::now();
+    let bar = "=====================================";
+    let mut s = format!(
+        "\n{bar}\n{} INNODB MONITOR OUTPUT\n{bar}\n",
+        sprig_engine::locks::utc_stamp(now)
+    );
+    let section = |s: &mut String, title: &str, body: &str| {
+        use std::fmt::Write as _;
+        let rule = "-".repeat(title.len());
+        let _ = writeln!(s, "{rule}\n{title}\n{rule}\n{body}");
+    };
+    let local = locks().and_then(|l| l.latest_deadlock_of(tenant));
+    if let Some(r) = local {
+        section(&mut s, "LATEST DETECTED DEADLOCK", &r.to_string());
+    }
+    let cross = cross_node_seen()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&tenant)
+        .cloned();
+    if let Some(c) = cross {
+        section(&mut s, "LATEST DETECTED DEADLOCK ACROSS NODES", &c);
+    }
+    section(
+        &mut s,
+        "TRANSACTIONS",
+        "LIST OF TRANSACTIONS FOR EACH SESSION:",
+    );
+    s.push_str("----------------------------\nEND OF INNODB MONITOR OUTPUT\n============================\n");
+    s
 }
 
 /// `DeadlockPeer` on the peer listener.
@@ -423,6 +511,16 @@ impl DeadlockPeer for DeadlockService {
             (Some(v), Some(l)) => {
                 let a = l.abort_cross_node(&v);
                 count_abort(a);
+                if !matches!(a, CrossAbort::NotHere) && !home_here(r.tenant_id) {
+                    remember_cross_node(
+                        r.tenant_id,
+                        format!(
+                            "{}\n*** WE ROLL BACK TRANSACTION {} (the cycle was found by the tenant's home node)",
+                            sprig_engine::locks::utc_stamp(std::time::SystemTime::now()),
+                            txn_name(&v)
+                        ),
+                    );
+                }
                 match a {
                     CrossAbort::WaitEnded => "wait_ended",
                     CrossAbort::Doomed => "doomed",
@@ -440,6 +538,56 @@ impl DeadlockPeer for DeadlockService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_status_names_the_last_cross_node_deadlock() {
+        let g = |node, id| GlobalTxn {
+            node,
+            id,
+            start: Ts(id),
+        };
+        let c = Candidate {
+            cycle: vec![
+                CycleEdge {
+                    node: 1,
+                    waiter: g(1, 5),
+                    holder: g(2, 9),
+                    since_ms: 0,
+                },
+                CycleEdge {
+                    node: 2,
+                    waiter: g(2, 9),
+                    holder: g(1, 5),
+                    since_ms: 0,
+                },
+            ],
+            victim: g(2, 9),
+        };
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(20_777 * 86_400 + 3723);
+        let t = cross_node_text(&c, at);
+        assert_eq!(
+            t,
+            "2026-11-20 01:02:03 UTC\n\
+             *** (1) node 1 transaction 5 WAITS FOR node 2 transaction 9 (lock wait on node 1)\n\
+             *** (2) node 2 transaction 9 WAITS FOR node 1 transaction 5 (lock wait on node 2)\n\
+             *** WE ROLL BACK TRANSACTION (2): node 2 transaction 9"
+        );
+        remember_cross_node(u64::MAX - 7, t);
+        let s = innodb_status(u64::MAX - 7);
+        assert!(
+            s.starts_with("\n=====================================\n"),
+            "{s}"
+        );
+        assert!(s.contains(" INNODB MONITOR OUTPUT\n"), "{s}");
+        assert!(
+            s.contains("LATEST DETECTED DEADLOCK ACROSS NODES\n-------------------------------------\n2026-11-20"),
+            "{s}"
+        );
+        assert!(s.contains("\nTRANSACTIONS\n------------\n"), "{s}");
+        assert!(s.ends_with("END OF INNODB MONITOR OUTPUT\n============================\n"));
+        // Another tenant sees none of it.
+        assert!(!innodb_status(u64::MAX - 8).contains("ACROSS NODES"));
+    }
 
     #[test]
     fn identities_and_edges_round_trip_the_wire() {

@@ -192,7 +192,8 @@ Clients that don't support MySQL 4.1 authentication get 1251.
 | Query attributes | 3306 | |
 | Session state tracking, `CLIENT_DEPRECATE_EOF` | yes | |
 | Connection attributes | yes | Kept up to `gateway.max_connect_attrs_bytes`; never used to pick a tenant |
-| Binary log replication, `SHOW BINARY LOGS`, `SHOW MASTER STATUS`, `SHOW REPLICA STATUS`, `SHOW ENGINE` | no | 1227 |
+| Binary log replication, `SHOW BINARY LOGS`, `SHOW MASTER STATUS`, `SHOW REPLICA STATUS`, `SHOW ENGINE` other than `SHOW ENGINE INNODB STATUS` | no | 1227 |
+| `SHOW ENGINE INNODB STATUS` | yes | Your tenant's last deadlocks (this node's and across nodes); see [SHOW statements](../sql/information-schema.md) |
 
 ### Session variables
 
@@ -321,6 +322,8 @@ functional_index
 functional_index_2
 PRIMARY
 ```
+
+The planner doesn't use a functional index yet: a query on the indexed expression reads the table. To have a lookup use an index now, index a generated column and name that column in the query.
 
 A value the index's expression can't convert fails as on MySQL, with 3751 (or 3752 for a value out of range), naming the index:
 

@@ -448,6 +448,10 @@ impl SessionExec for ObservedSession {
         self.inner.idle_timeout()
     }
 
+    fn net_timeouts(&self) -> (Option<std::time::Duration>, Option<std::time::Duration>) {
+        self.inner.net_timeouts()
+    }
+
     fn set_internal(&mut self, on: bool) {
         self.internal = on;
         self.inner.set_internal(on);

@@ -418,3 +418,115 @@ async fn an_embedded_columns_fill_isnt_a_change_and_its_hidden_columns_are_left_
     );
     assert!(embedding_hidden("_SPRIG_EMB_x_src") && !embedding_hidden("_sprig_live"));
 }
+
+impl Bed {
+    /// `ALTER TABLE items ...` (`sql`) whose result is definition `new`:
+    /// staged, then published and applied as the catalog would.
+    async fn alter_items(&mut self, sql: &str, new: &str) {
+        let d0 = match &*self.names.0["items"] {
+            Ok(d) => Arc::clone(d),
+            Err(e) => panic!("{e}"),
+        };
+        let d1 = table::parse(ObjectId(10), d0.version + 1, DB, new).unwrap();
+        let a = crate::engine::alter::read(sql).expect("an ALTER TABLE");
+        let sess = crate::engine::ddl::Session {
+            env: crate::engine::assign::Env::STRICT,
+            wait: Duration::from_millis(500),
+            db: "shop".into(),
+            conn: 7,
+            account: ("root".into(), "%".into()),
+        };
+        let staged = self
+            .eng
+            .alter_stage(TENANT.0, &d0, &d1, &a, &sess)
+            .await
+            .unwrap();
+        self.names
+            .0
+            .insert("items".into(), Arc::new(Ok(Arc::clone(&d1))));
+        self.eng.alter_apply(staged, &d1).await.unwrap();
+    }
+
+    async fn row_gen(&self) -> u16 {
+        let d = match &*self.names.0["items"] {
+            Ok(d) => Arc::clone(d),
+            Err(e) => panic!("{e}"),
+        };
+        self.eng.space(TENANT.0, &d).await.unwrap().layout.row_gen
+    }
+}
+
+/// Changes committed before a definition change that copies every row
+/// into a new row generation (a column retyped to another family), read
+/// after it as a trigger, sink or feed behind the change reads them: each
+/// is still one event, with the values the row had, and the copies aren't
+/// changes. They were left out ("no longer decodes"): an after-commit
+/// trigger lost the rows written just before `ALTER TABLE ... MODIFY`
+/// (SE1780).
+#[tokio::test]
+async fn changes_from_before_a_rewrite_read_after_it_are_events() {
+    let mut b = bed("rewrite");
+    b.sql("INSERT INTO items VALUES (1, 'one', 1.50, NULL), (2, 'two', 2.25, NULL)")
+        .await;
+    b.sql("UPDATE items SET name = 'uno' WHERE id = 1").await;
+    b.alter_items(
+        "ALTER TABLE items MODIFY price DOUBLE",
+        &ITEMS.replace("`price` decimal(30,2)", "`price` double"),
+    )
+    .await;
+    let g1 = b.row_gen().await;
+    assert_ne!(g1, 0, "the change copies the rows");
+    b.sql("INSERT INTO items VALUES (3, 'three', 3.5, NULL)")
+        .await;
+    // Two rewrites behind: the first generation's layout is still found.
+    b.alter_items(
+        "ALTER TABLE items MODIFY price VARCHAR(20)",
+        &ITEMS.replace("`price` decimal(30,2)", "`price` varchar(20)"),
+    )
+    .await;
+    assert_ne!(b.row_gen().await, g1, "the second change copies the rows");
+    b.sql("INSERT INTO items VALUES (4, 'four', 'x4', NULL)")
+        .await;
+    b.sql("DELETE FROM items WHERE id = 2").await;
+    let (ev, _) = b.events(None, 0, 6, "rw").await;
+    let got: Vec<(&str, J)> = ev.iter().map(|e| (e.op, e.key.clone())).collect();
+    assert_eq!(
+        got,
+        [
+            ("c", json!({"id": 1})),
+            ("c", json!({"id": 2})),
+            ("u", json!({"id": 1})),
+            ("c", json!({"id": 3})),
+            ("c", json!({"id": 4})),
+            ("d", json!({"id": 2})),
+        ],
+        "{ev:#?}"
+    );
+    // The values the row had: a DECIMAL then, a DOUBLE then, text now.
+    assert_eq!(
+        ev[0].after,
+        Some(json!({"id": 1, "name": "one", "price": 1.5, "raw": null}))
+    );
+    assert_eq!(
+        ev[2].before,
+        Some(json!({"id": 1, "name": "one", "price": 1.5, "raw": null}))
+    );
+    assert_eq!(
+        ev[2].after,
+        Some(json!({"id": 1, "name": "uno", "price": 1.5, "raw": null}))
+    );
+    assert_eq!(
+        ev[3].after,
+        Some(json!({"id": 3, "name": "three", "price": 3.5, "raw": null}))
+    );
+    assert_eq!(
+        ev[4].after,
+        Some(json!({"id": 4, "name": "four", "price": "x4", "raw": null}))
+    );
+    // The delete is of today's generation (the copy's row): its image as
+    // the second change stored it.
+    assert_eq!(
+        ev[5].before,
+        Some(json!({"id": 2, "name": "two", "price": "2.25", "raw": null}))
+    );
+}

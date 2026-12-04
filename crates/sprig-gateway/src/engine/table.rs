@@ -1048,6 +1048,25 @@ fn binary_casts(text: &str) -> std::borrow::Cow<'_, str> {
                         i = up.len() - z.len();
                         continue;
                     }
+                    // `CHARSET utf8mb4` (or `utf8mb3`): MySQL's own spelling
+                    // of a functional key part's cast (`CAST(s AS CHAR(2))`
+                    // is stored as `CAST(s AS CHAR(2) CHARSET utf8mb4)`); the
+                    // engine's text is UTF-8, so the cast without it.
+                    let cs = ["UTF8MB4", "UTF8MB3", "UTF8"]
+                        .into_iter()
+                        .find_map(|n| end_t.strip_prefix(n));
+                    if let Some(z) = cs
+                        && !z.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        out.push_str("AS CHAR");
+                        if let Some(n) = len {
+                            out.push('(');
+                            out.push_str(&n);
+                            out.push(')');
+                        }
+                        i = up.len() - z.len();
+                        continue;
+                    }
                 }
             }
         }
@@ -2655,9 +2674,23 @@ mod tests {
             binary_casts("cast(`x` as char(4) charset binary) = 'AS CHAR CHARSET BINARY'"),
             "cast(`x` AS BINARY(4)) = 'AS CHAR CHARSET BINARY'"
         );
+        // MySQL's print of a functional key part's cast: the engine's
+        // text is UTF-8 already.
         assert_eq!(
             binary_casts("CAST(a AS CHAR CHARSET utf8mb4)"),
-            "CAST(a AS CHAR CHARSET utf8mb4)"
+            "CAST(a AS CHAR)"
+        );
+        assert_eq!(
+            binary_casts("CAST ( `s` AS CHAR ( 2 ) CHARSET UTF8MB4 )"),
+            "CAST ( `s` AS CHAR(2) )"
+        );
+        assert_eq!(
+            binary_casts("CAST(a AS CHAR(2) CHARSET latin1)"),
+            "CAST(a AS CHAR(2) CHARSET latin1)"
+        );
+        assert_eq!(
+            binary_casts("CAST(a AS CHAR CHARSET utf8mb4x)"),
+            "CAST(a AS CHAR CHARSET utf8mb4x)"
         );
         let sql = "CREATE TABLE `t` (\n  `name` varchar(10) DEFAULT NULL,\n  CONSTRAINT `c1` CHECK (`name` like cast('a%' as char charset binary))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
         assert!(parse(ObjectId(9), 1, DbId(1), sql).is_ok());

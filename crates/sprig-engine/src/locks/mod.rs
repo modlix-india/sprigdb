@@ -55,7 +55,7 @@ pub use bytes::Bytes;
 use gaps::GapSet;
 pub use gaps::Pos;
 pub use global::{GlobalTxn, WaitEdge};
-pub use report::{DeadlockMember, DeadlockReport};
+pub use report::{DeadlockMember, DeadlockReport, utc_stamp};
 pub use wait::{LockWait, WaitOutcome};
 use wait::{Slot, SlotState};
 
@@ -392,6 +392,10 @@ struct State {
     gaps: HashMap<Bytes, IdMap<GapSet>>,
     inserters: Vec<InsertWaiter>,
     last_deadlock: Option<DeadlockReport>,
+    /// Each tenant's latest deadlock (the tenant of the key its first
+    /// member waited for), for that tenant's engine status (SE1571): one
+    /// tenant never sees another's.
+    last_by_tenant: HashMap<u64, DeadlockReport>,
     /// Doomed transactions: their next lock request, wait or commit fails
     /// with 1213 ([`Doom`]).
     doomed: IdMap<Doom>,
@@ -1065,7 +1069,11 @@ impl LockTable {
                     .max()
                     .unwrap_or(requester)
             };
-            st.last_deadlock = Some(Self::describe(st, &cycle, victim));
+            let report = Self::describe(st, &cycle, victim);
+            if let Some(tenant) = report.tenant() {
+                st.last_by_tenant.insert(tenant, report.clone());
+            }
+            st.last_deadlock = Some(report);
             if victim == requester {
                 return true;
             }
@@ -1121,6 +1129,13 @@ impl LockTable {
     #[must_use]
     pub fn latest_deadlock(&self) -> Option<DeadlockReport> {
         self.lock().last_deadlock.clone()
+    }
+
+    /// The most recent deadlock among `tenant`'s keys (SE1571): what that
+    /// tenant's `SHOW ENGINE INNODB STATUS` shows.
+    #[must_use]
+    pub fn latest_deadlock_of(&self, tenant: u64) -> Option<DeadlockReport> {
+        self.lock().last_by_tenant.get(&tenant).cloned()
     }
 
     /// The transactions `t`'s pending request waits for.

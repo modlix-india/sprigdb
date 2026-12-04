@@ -6,7 +6,7 @@
 #                                     as skipped), the generated reference
 #                                     pages, cargo deny, Compose files, alert
 #                                     rules and dashboards, Studio's checks
-#   S1  pull requests, main, weekly   simulations, 200 seeds per suite
+#   S1  pull requests, main, weekly   simulations, 200 seeds per suite (weekly: 8 shards x 625)
 #       and on demand                 (5,000 weekly), tokio's RNG seeded; a
 #                                     short fuzz run of every target
 #   S1  on demand and weekly          the live suites on the engine-only
@@ -382,12 +382,19 @@ jobs:
       github.event_name == 'schedule' ||
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The weekly run splits its 5,000 seeds per suite into 8 shards of 625
+    # (each shard draws its own random seed base). sim_split alone takes
+    # ~8.6 s a seed, so one 5,000-seed job would run ~12 h (SE1702).
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ github.event_name == 'schedule' && fromJSON('[1,2,3,4,5,6,7,8]') || fromJSON('[1]') }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 360 || 90 }}
     env:
       # tokio_unstable lets the harness seed tokio's own random choices
       # (select! order), so a trace mismatch on rerun fails the run.
       RUSTFLAGS: --cfg tokio_unstable -D warnings
-      SPRIG_SIM_SEEDS: ${{ github.event_name == 'schedule' && '5000' || '200' }}
+      SPRIG_SIM_SEEDS: ${{ github.event_name == 'schedule' && '625' || '200' }}
       SPRIG_TEST_LOG_DIR: ${{ github.workspace }}/target/test-logs
     steps:
       - uses: actions/checkout@v4
@@ -408,6 +415,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: sim-regressions
+          name: sim-regressions-${{ matrix.shard }}
           path: target/test-logs
           if-no-files-found: ignore

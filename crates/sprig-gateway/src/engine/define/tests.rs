@@ -567,3 +567,30 @@ fn a_keys_delete_only_state_reads_from_stored_text_only() {
     .unwrap();
     assert!(td.indexes[0].delete_only && td.indexes[0].ignored);
 }
+
+#[test]
+fn a_drop_moves_a_write_only_key_to_delete_only() {
+    let stored = "CREATE TABLE `s1` (\n  `id` int(11) NOT NULL,\n  `b` int(11) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `k` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+    let d = super::parse_stored(stored).unwrap();
+    // public -> write_only, as any `ALTER INDEX k IGNORED`.
+    let d1 = alter(&d, "alter table s1 alter index k ignored", &cx()).unwrap();
+    let k1 = &d1.keys[d1.key("k").unwrap()];
+    assert!(k1.ignored && !super::delete_only(k1));
+    // Outside a drop, `IGNORED` again changes nothing.
+    let same = alter(&d1, "alter table s1 alter index k ignored", &cx()).unwrap();
+    assert!(!super::delete_only(&same.keys[same.key("k").unwrap()]));
+    // A drop's second step (SE1664): write_only -> delete_only, printed
+    // with the engine's own state.
+    let d2 = crate::engine::ddl::DROP_STATES.sync_scope((), || {
+        alter(&d1, "alter table s1 alter index k ignored", &cx()).unwrap()
+    });
+    let k2 = &d2.keys[d2.key("k").unwrap()];
+    assert!(k2.ignored && super::delete_only(k2));
+    assert!(render(&d2).contains("IGNORED `sprig_state`='delete_only'"));
+    // A public key isn't moved two states at once.
+    let d3 = crate::engine::ddl::DROP_STATES.sync_scope((), || {
+        alter(&d, "alter table s1 alter index k ignored", &cx()).unwrap()
+    });
+    let k3 = &d3.keys[d3.key("k").unwrap()];
+    assert!(k3.ignored && !super::delete_only(k3));
+}

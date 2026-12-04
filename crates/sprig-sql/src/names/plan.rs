@@ -30,7 +30,7 @@ use super::rewrite::{
 };
 use super::show::{
     SessionSource, ShowInfo, ShowKind, classify, database_names, databases_column, show_databases,
-    show_processlist,
+    show_engine_status, show_processlist,
 };
 use crate::lex::{self, Token, TokenKind, ident_value};
 
@@ -483,6 +483,18 @@ fn create_like(text: &[u8], tokens: &[Token]) -> Option<Action> {
     })
 }
 
+/// `SHOW ENGINE INNODB STATUS`: the tenant's engine status, from the
+/// gateway (SE1571).
+fn engine_status(ctx: &PlanCtx<'_>) -> Result<LocalAnswer, NameError> {
+    let status = ctx
+        .sessions
+        .and_then(SessionSource::innodb_status)
+        .ok_or_else(|| {
+            NameError::Unsupported("SHOW ENGINE INNODB STATUS without the gateway's engine".into())
+        })?;
+    Ok(show_engine_status(&status))
+}
+
 fn plan_show(
     mut text: Vec<u8>,
     tokens: &[Token],
@@ -512,6 +524,7 @@ fn plan_show(
             })?;
             Action::Local(show_processlist(&sessions.processes(), info.full, persona))
         }
+        ShowKind::EngineInnodbStatus => Action::Local(engine_status(ctx)?),
         ShowKind::Denied => {
             return Err(NameError::Refused {
                 errno: 1227,

@@ -1,0 +1,871 @@
+//! Reads at a timestamp on a unit's leader (`Engine::read_at_keys`,
+//! `Engine::read_at_scan`) and a transaction routing a shard's snapshot
+//! reads through a [`UnitReader`] (seam S3).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::*;
+use crate::config::{EngineConfig, StoreKind};
+use crate::keys::{KeyPrefix, kind};
+use crate::log::SyncMode;
+use crate::testutil::TempDir;
+use crate::txn::{CrossFault, CrossStage, ReadMode};
+use crate::{Engine, Ts};
+
+const TENANT: u64 = 7;
+
+fn open_with(dir: &TempDir, replicated: bool) -> Engine {
+    let mut c = EngineConfig::new(dir.path());
+    c.store = StoreKind::Mem;
+    c.checkpoint_interval = Duration::ZERO;
+    c.log.sync = SyncMode::Off;
+    c.budget.engine_mb = 64;
+    c.replicated = replicated;
+    Engine::open(c).unwrap()
+}
+
+fn open(dir: &TempDir) -> Engine {
+    open_with(dir, false)
+}
+
+/// A physical key of `TENANT`'s table 1 in shard `shard` (2 and up: a unit
+/// of its own).
+fn key_in(tenant: u64, shard: u32, s: &str) -> Vec<u8> {
+    let mut k = KeyPrefix {
+        tenant,
+        shard,
+        object: 1,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    k.extend_from_slice(s.as_bytes());
+    k
+}
+
+fn key(s: &str) -> Vec<u8> {
+    key_in(TENANT, 2, s)
+}
+
+fn shard_unit() -> u64 {
+    crate::shards::shard_unit(TENANT, 2).unwrap().0
+}
+
+fn shard_range() -> KeyRange {
+    crate::keys::shard_range(TENANT, 2)
+}
+
+fn put(e: &Engine, rows: &[(&[u8], Option<&str>)]) {
+    let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+    for (k, v) in rows {
+        match v {
+            Some(v) => t
+                .put(k.to_vec(), Bytes::copy_from_slice(v.as_bytes()))
+                .unwrap(),
+            None => t.delete(k.to_vec()).unwrap(),
+        }
+    }
+    t.commit().unwrap().wait().unwrap();
+}
+
+fn at(rts: Ts) -> ReadAt {
+    ReadAt {
+        unit: shard_unit(),
+        tenant: TENANT,
+        txn: 1,
+        isolation: Isolation::RepeatableRead,
+        rts,
+        uncertainty_limit: Ts(0),
+        observed: Ts(0),
+    }
+}
+
+fn rows<T: std::fmt::Debug>(r: RemoteRead<T>) -> T {
+    match r.outcome {
+        ReadOutcome::Rows(x) => x,
+        ReadOutcome::Uncertain(u) => panic!("uncertain at {}", u.ts.0),
+    }
+}
+
+fn b(s: &str) -> Bytes {
+    Bytes::copy_from_slice(s.as_bytes())
+}
+
+fn scan_all(e: &Engine, at: &ReadAt, reverse: bool, limit: usize) -> (Vec<(Bytes, Bytes)>, usize) {
+    let range = shard_range();
+    let mut out = Vec::new();
+    let mut resume: Option<Bytes> = None;
+    let mut pages = 0;
+    loop {
+        let req = ScanReq {
+            range: &range,
+            reverse,
+            limit,
+            resume_after: resume.as_deref(),
+            keys_only: false,
+        };
+        let page = rows(e.read_at_scan(at, &req).unwrap());
+        pages += 1;
+        out.extend(page.rows);
+        if !page.more {
+            return (out, pages);
+        }
+        resume = page.resume;
+    }
+}
+
+#[test]
+fn a_read_sees_the_unit_as_of_its_timestamp() {
+    let dir = TempDir::new("readat-ts");
+    let e = open(&dir);
+    put(&e, &[(&key("a"), Some("1")), (&key("b"), Some("1"))]);
+    let ts1 = e.txn_shared().visible_ts();
+    put(
+        &e,
+        &[
+            (&key("a"), Some("2")),
+            (&key("b"), None),
+            (&key("c"), Some("2")),
+        ],
+    );
+    let ts2 = e.txn_shared().visible_ts();
+    assert!(ts2 > ts1);
+
+    let ka = key("a");
+    let kb = key("b");
+    let kc = key("c");
+    let ks: Vec<&[u8]> = vec![&ka, &kb, &kc];
+    assert_eq!(
+        rows(e.read_at_keys(&at(ts1), &ks).unwrap()),
+        vec![Some(b("1")), Some(b("1")), None]
+    );
+    assert_eq!(
+        rows(e.read_at_keys(&at(ts2), &ks).unwrap()),
+        vec![Some(b("2")), None, Some(b("2"))]
+    );
+    let (old, _) = scan_all(&e, &at(ts1), false, 0);
+    assert_eq!(
+        old,
+        vec![
+            (Bytes::from(ka.clone()), b("1")),
+            (Bytes::from(kb.clone()), b("1"))
+        ]
+    );
+    let (new, _) = scan_all(&e, &at(ts2), true, 0);
+    assert_eq!(
+        new,
+        vec![(Bytes::from(kc), b("2")), (Bytes::from(ka), b("2"))]
+    );
+}
+
+#[test]
+fn scans_page_in_key_order_both_ways() {
+    let dir = TempDir::new("readat-page");
+    let e = open(&dir);
+    let ks: Vec<Vec<u8>> = (0..10).map(|i| key(&format!("k{i:02}"))).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> =
+        ks.iter().map(|k| (k.as_slice(), Some("v"))).collect();
+    put(&e, &rows_in);
+    let rts = e.txn_shared().visible_ts();
+    let (fwd, pages) = scan_all(&e, &at(rts), false, 3);
+    assert_eq!(pages, 4, "3 + 3 + 3 + 1");
+    assert_eq!(fwd.iter().map(|(k, _)| k.to_vec()).collect::<Vec<_>>(), ks);
+    let (rev, _) = scan_all(&e, &at(rts), true, 4);
+    let mut want = ks.clone();
+    want.reverse();
+    assert_eq!(
+        rev.iter().map(|(k, _)| k.to_vec()).collect::<Vec<_>>(),
+        want
+    );
+    // Keys only.
+    let range = shard_range();
+    let page = rows(
+        e.read_at_scan(
+            &at(rts),
+            &ScanReq {
+                range: &range,
+                reverse: false,
+                limit: 2,
+                resume_after: None,
+                keys_only: true,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(page.rows.len(), 2);
+    assert!(page.rows.iter().all(|(_, v)| v.is_empty()));
+    assert!(page.more);
+    assert_eq!(page.resume.as_deref(), Some(ks[1].as_slice()));
+}
+
+#[test]
+fn a_version_inside_the_window_answers_uncertain() {
+    let dir = TempDir::new("readat-unc");
+    let e = open(&dir);
+    put(&e, &[(&key("a"), Some("1")), (&key("b"), Some("1"))]);
+    let ts1 = e.txn_shared().visible_ts();
+    put(&e, &[(&key("a"), Some("2"))]);
+    let ts2 = e.txn_shared().visible_ts();
+    put(&e, &[(&key("b"), None)]);
+    let ts3 = e.txn_shared().visible_ts();
+    let ka = key("a");
+    let kb = key("b");
+
+    // A window that holds the second commit only.
+    let mut w = at(ts1);
+    w.uncertainty_limit = ts2;
+    match e.read_at_keys(&w, &[&ka]).unwrap().outcome {
+        ReadOutcome::Uncertain(u) => {
+            assert_eq!(u.ts, ts2);
+            assert_eq!(u.key, ka);
+        }
+        ReadOutcome::Rows(r) => panic!("expected uncertain, got {r:?}"),
+    }
+    // The other key has nothing in that window.
+    assert_eq!(
+        rows(e.read_at_keys(&w, &[&kb]).unwrap()),
+        vec![Some(b("1"))]
+    );
+    // A delete inside the window is uncertain too, and the newest wins.
+    w.uncertainty_limit = ts3;
+    match e.read_at_keys(&w, &[&ka, &kb]).unwrap().outcome {
+        ReadOutcome::Uncertain(u) => assert_eq!(u.ts, ts3),
+        ReadOutcome::Rows(r) => panic!("expected uncertain, got {r:?}"),
+    }
+    let range = shard_range();
+    let req = ScanReq {
+        range: &range,
+        reverse: false,
+        limit: 0,
+        resume_after: None,
+        keys_only: false,
+    };
+    match e.read_at_scan(&w, &req).unwrap().outcome {
+        ReadOutcome::Uncertain(u) => assert_eq!(u.ts, ts3),
+        ReadOutcome::Rows(r) => panic!("expected uncertain, got {r:?}"),
+    }
+    // A limit at or below rts is no window.
+    w.uncertainty_limit = ts1;
+    assert_eq!(rows(e.read_at_scan(&w, &req).unwrap()).rows.len(), 2);
+    // The typed error a coordinator gets.
+    let err = uncertain_error(Uncertain { ts: ts2, key: ka });
+    assert_eq!(crate::txn::errors::errno(&err), Some(1213));
+    assert_eq!(uncertain_of(&err).map(|u| u.ts), Some(ts2));
+    assert!(uncertain_of(&crate::txn::errors::deadlock()).is_none());
+}
+
+#[test]
+fn the_timestamp_cache_puts_later_commits_above_the_read() {
+    let dir = TempDir::new("readat-cache");
+    let e = open(&dir);
+    let ahead = Ts::from_parts(e.txn_shared().hlc.physical_ms() + 5_000, 0);
+    let ka = key("a");
+    let r = e.read_at_keys(&at(ahead), &[&ka]).unwrap();
+    assert!(
+        r.observed >= ahead,
+        "the observed timestamp covers the read"
+    );
+    assert_eq!(rows(r), vec![None]);
+    let mut t = e.begin(TxnOptions::mariadb()).unwrap();
+    t.put(ka.clone(), b("1")).unwrap();
+    let cts = t.commit().unwrap().cts();
+    assert!(cts > ahead, "a commit after the read is above it");
+    // And a read at that timestamp never sees the commit.
+    assert_eq!(
+        rows(e.read_at_keys(&at(ahead), &[&ka]).unwrap()),
+        vec![None]
+    );
+}
+
+#[test]
+fn a_read_waits_for_a_commit_in_flight_at_or_below_its_timestamp() {
+    let dir = TempDir::new("readat-wait");
+    let e = open(&dir);
+    // A commit across units held after its commit point took its
+    // timestamp, before it is published.
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let reached = Mutex::new(reached_tx);
+    let go = Mutex::new(go_rx);
+    let held = AtomicBool::new(false);
+    e.txn_shared()
+        .set_cross_unit_faults(Some(Arc::new(move |s| {
+            if s == CrossStage::CommitPoint && !held.swap(true, Ordering::AcqRel) {
+                let _ = reached.lock().unwrap().send(());
+                let _ = go.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+            CrossFault::Go
+        })));
+    let ka = key("a");
+    let other = key_in(TENANT + 1, 0, "b");
+    let writer = {
+        let e = e.clone();
+        let (ka, other) = (ka.clone(), other.clone());
+        std::thread::spawn(move || put(&e, &[(&ka, Some("1")), (&other, Some("1"))]))
+    };
+    reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let rts = e.txn_shared().now();
+    let done = Arc::new(AtomicUsize::new(0));
+    let reader = {
+        let e = e.clone();
+        let ka = ka.clone();
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let r = e.read_at_keys(&at(rts), &[&ka]).unwrap();
+            done.store(1, Ordering::Release);
+            r
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        done.load(Ordering::Acquire),
+        0,
+        "the read waits for the commit"
+    );
+    go_tx.send(()).unwrap();
+    let r = reader.join().unwrap();
+    writer.join().unwrap();
+    e.txn_shared().set_cross_unit_faults(None);
+    assert!(
+        r.waited >= Duration::from_millis(100),
+        "waited {:?}",
+        r.waited
+    );
+    assert_eq!(rows(r), vec![Some(b("1"))], "and then sees it");
+}
+
+#[test]
+fn a_node_that_does_not_lead_the_unit_refuses() {
+    let dir = TempDir::new("readat-led");
+    let e = open_with(&dir, true);
+    let ka = key("a");
+    let err = e
+        .read_at_keys(&at(e.txn_shared().visible_ts()), &[&ka])
+        .unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved));
+    assert!(err.retryable);
+    // Led here: served (nothing written yet).
+    let _ = e.lead(UnitId(shard_unit()));
+    let r = e
+        .read_at_keys(&at(e.txn_shared().visible_ts()), &[&ka])
+        .unwrap();
+    assert_eq!(rows(r), vec![None]);
+}
+
+#[test]
+fn routing_needs_the_switch_a_reader_and_a_shard_led_elsewhere() {
+    struct Never;
+    impl UnitReader for Never {
+        fn get(&self, _: &ReadAt, _: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            unreachable!()
+        }
+        fn scan(&self, _: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            unreachable!()
+        }
+    }
+    let dir = TempDir::new("readat-route");
+    let e = open_with(&dir, true);
+    let shard = shard_unit();
+    assert!(e.remote_reader_for(shard).is_none(), "off by default");
+    e.set_global_snapshot(true);
+    assert!(e.remote_reader_for(shard).is_none(), "no reader");
+    e.set_unit_reader(Some(Arc::new(Never)));
+    assert!(e.remote_reader_for(shard).is_some());
+    assert!(
+        e.remote_reader_for(TENANT).is_none(),
+        "a tenant's own unit reads here"
+    );
+    let _ = e.lead(UnitId(shard));
+    assert!(e.remote_reader_for(shard).is_none(), "led here");
+    e.set_global_snapshot(false);
+    assert!(!e.global_snapshot());
+    // A one-node engine never routes.
+    let dir1 = TempDir::new("readat-route1");
+    let one = open(&dir1);
+    one.set_global_snapshot(true);
+    one.set_unit_reader(Some(Arc::new(Never)));
+    assert!(one.remote_reader_for(shard).is_none());
+}
+
+#[test]
+fn the_tenant_wall_holds() {
+    let a = at(Ts(1));
+    let mine = key("a");
+    let theirs = key_in(TENANT + 1, 2, "a");
+    let other_shard = key_in(TENANT, 3, "a");
+    assert!(check_scope(&a, &[&mine], None).is_ok());
+    assert!(check_scope(&a, &[&theirs], None).is_err());
+    assert!(check_scope(&a, &[&other_shard], None).is_err());
+    let mut wrong = a;
+    wrong.tenant = TENANT + 1;
+    assert!(
+        check_scope(&wrong, &[&theirs], None).is_err(),
+        "not that tenant's unit"
+    );
+    let mut own = a;
+    own.unit = TENANT;
+    assert!(check_scope(&own, &[&key_in(TENANT, 0, "x")], None).is_ok());
+    own.unit = TENANT + 1;
+    assert!(check_scope(&own, &[], None).is_err());
+    let r = shard_range();
+    assert!(check_scope(&a, &[], Some(&r)).is_ok());
+    let open_end = KeyRange {
+        start: r.start.clone(),
+        end: None,
+    };
+    assert!(check_scope(&a, &[], Some(&open_end)).is_err());
+    let wide = KeyRange::new(
+        r.start.clone(),
+        crate::keys::shard_range(TENANT, 3).end.unwrap(),
+    );
+    assert!(check_scope(&a, &[], Some(&wide)).is_err());
+    // The engine refuses too.
+    let dir = TempDir::new("readat-wall");
+    let e = open(&dir);
+    let err = e.read_at_keys(&a, &[&theirs]).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::RemoteAccessDenied));
+}
+
+#[test]
+fn the_view_is_registered_and_old_timestamps_are_refused() {
+    let dir = TempDir::new("readat-gc");
+    let e = open(&dir);
+    put(&e, &[(&key("a"), Some("1"))]);
+    let old = e.txn_shared().visible_ts();
+    put(&e, &[(&key("a"), Some("2"))]);
+    let later_ms = e.txn_shared().hlc.physical_ms() + 1_000_000;
+    let t = e.read_at_txn(&at(old)).unwrap();
+    assert_eq!(
+        e.txn_shared().gc_watermark(later_ms),
+        old,
+        "GC keeps what the read needs"
+    );
+    drop(t);
+    assert!(e.txn_shared().gc_watermark(later_ms) > old);
+    e.set_gc_watermark(e.txn_shared().visible_ts());
+    let ka = key("a");
+    let err = e.read_at_keys(&at(old), &[&ka]).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved));
+    assert!(err.retryable);
+}
+
+#[test]
+fn begin_at_reads_one_timestamp_keeps_it_and_refuses_writes_and_locks() {
+    let dir = TempDir::new("beginat");
+    let e = open(&dir);
+    let ka = key("a");
+    put(&e, &[(&ka, Some("1"))]);
+    let ts = e.txn_shared().visible_ts();
+    put(&e, &[(&ka, Some("2"))]);
+    let later_ms = e.txn_shared().hlc.physical_ms() + 1_000_000;
+    let mut t = e
+        .begin_at(
+            TxnOptions {
+                isolation: Isolation::ReadCommitted,
+                ..TxnOptions::mariadb()
+            },
+            ts,
+        )
+        .unwrap();
+    assert_eq!(t.read_view(), Some(ts));
+    assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("1")));
+    // READ COMMITTED reads as REPEATABLE READ: statements keep the view.
+    t.begin_statement();
+    put(&e, &[(&ka, Some("3"))]);
+    assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("1")));
+    let rows = t
+        .scan(&shard_range(), Dir::Forward, 10, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(rows, vec![(ka.clone(), b("1"))]);
+    assert_eq!(
+        e.txn_shared().gc_watermark(later_ms),
+        ts,
+        "GC keeps the view"
+    );
+    let errno = |r: Result<()>| crate::txn::errors::errno(&r.unwrap_err());
+    assert_eq!(errno(t.put(ka.clone(), b("x"))), Some(1792));
+    assert_eq!(errno(t.delete(ka.clone())), Some(1792));
+    assert_eq!(errno(t.add_note(b"n".to_vec())), Some(1792));
+    let locked = t.get(&ka, ReadMode::ForUpdate).map(|_| ());
+    assert_eq!(errno(locked), Some(1792));
+    let locked = t
+        .scan(&shard_range(), Dir::Forward, 10, ReadMode::ForShare)
+        .map(|_| ());
+    assert_eq!(errno(locked), Some(1792));
+    t.rollback();
+    assert!(
+        e.txn_shared().gc_watermark(later_ms) > ts,
+        "released at the end"
+    );
+    // Below the versions kept: refused, retryable.
+    e.set_gc_watermark(e.txn_shared().visible_ts());
+    let err = e.begin_at(TxnOptions::mariadb(), ts).unwrap_err();
+    assert_eq!(err.code(), Some(SprigCode::ShardMoved));
+    assert!(err.retryable);
+}
+
+// ----- a transaction reading a shard through a UnitReader ----------------
+
+/// Engine `B` serving reads as a remote leader would.
+struct Direct {
+    leader: Engine,
+    calls: AtomicUsize,
+}
+
+impl UnitReader for Direct {
+    fn get(&self, at: &ReadAt, keys: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.leader.read_at_keys(at, keys)
+    }
+    fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.leader.read_at_scan(at, req)
+    }
+}
+
+/// Engine `A` as a coordinator whose shard units are led elsewhere: every
+/// call goes to `A`, except that shard units' snapshot reads go to the
+/// reader.
+struct Routed {
+    local: Engine,
+    reader: Arc<Direct>,
+    on: AtomicBool,
+}
+
+impl CommitPath for Routed {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        CommitPath::store(&self.local)
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.local.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose(&self.local, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.local)
+    }
+    fn unit_id(&self) -> u64 {
+        CommitPath::unit_id(&self.local)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.local, key)
+    }
+    fn notes_unit(&self) -> u64 {
+        CommitPath::notes_unit(&self.local)
+    }
+    fn propose_many(
+        &self,
+        parts: Vec<(u64, Vec<u8>)>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<Vec<crate::txn::DurableTicket>> {
+        CommitPath::propose_many(&self.local, parts, durability)
+    }
+    fn propose_led(
+        &self,
+        unit: u64,
+        epoch: u64,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose_led(&self.local, unit, epoch, payload, durability)
+    }
+    fn applied_index_of(&self, unit: u64) -> u64 {
+        CommitPath::applied_index_of(&self.local, unit)
+    }
+    fn durable_in_order(&self) -> bool {
+        CommitPath::durable_in_order(&self.local)
+    }
+    fn settle(&self, ticket: &crate::txn::DurableTicket) -> Result<()> {
+        CommitPath::settle(&self.local, ticket)
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn follower_read(&self, unit: u64) -> Result<Option<Ts>> {
+        CommitPath::follower_read(&self.local, unit)
+    }
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        CommitPath::place_key(&self.local, key)
+    }
+    fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        CommitPath::place_range(&self.local, range)
+    }
+    fn remote_reads(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        crate::shards::shard_of_unit(UnitId(unit))
+            .map(|_| Arc::clone(&self.reader) as Arc<dyn UnitReader>)
+    }
+}
+
+#[test]
+fn a_transaction_reads_a_shard_led_elsewhere_through_the_reader() {
+    let da = TempDir::new("readat-a");
+    let db = TempDir::new("readat-b");
+    let a = open(&da);
+    let leader = open(&db);
+    let ks: Vec<Vec<u8>> = (0..6).map(|i| key(&format!("r{i}"))).collect();
+    let rows_in: Vec<(&[u8], Option<&str>)> =
+        ks.iter().map(|k| (k.as_slice(), Some("b"))).collect();
+    put(&leader, &rows_in);
+    // The coordinator's clock is ahead of the leader's commits (step 3's
+    // uncertainty window covers a coordinator behind them).
+    a.txn_shared().observe(leader.txn_shared().now());
+    let reader = Arc::new(Direct {
+        leader: leader.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let path = Arc::new(Routed {
+        local: a.clone(),
+        reader: Arc::clone(&reader),
+        on: AtomicBool::new(true),
+    });
+    let p: Arc<dyn CommitPath> = path.clone();
+
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    assert_eq!(t.get_snapshot(&ks[0]).unwrap(), Some(b("b")));
+    let refs: Vec<&[u8]> = ks.iter().map(Vec::as_slice).collect();
+    assert_eq!(t.get_snapshot_many(&refs).unwrap(), vec![Some(b("b")); 6]);
+    let all = t
+        .scan(&shard_range(), Dir::Forward, usize::MAX, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(all.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), ks);
+    let last2 = t
+        .scan(&shard_range(), Dir::Reverse, 2, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(last2.len(), 2);
+    assert_eq!(last2[0].0, ks[5]);
+    // The transaction's own writes win, in point reads and scans.
+    t.put(ks[1].clone(), b("mine")).unwrap();
+    t.delete(ks[2].clone()).unwrap();
+    assert_eq!(t.get_snapshot(&ks[1]).unwrap(), Some(b("mine")));
+    let merged = t
+        .scan(&shard_range(), Dir::Forward, usize::MAX, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(merged.len(), 5);
+    assert_eq!(merged[1], (ks[1].clone(), b("mine")));
+    // One view: a commit on the leader after the view opened stays unseen
+    // (the leader observed the view's timestamp, so it commits above it).
+    put(&leader, &[(&ks[3], Some("later"))]);
+    assert_eq!(t.get_snapshot(&ks[3]).unwrap(), Some(b("b")));
+    let calls = reader.calls.load(Ordering::Relaxed);
+    assert!(calls >= 5, "{calls}");
+    t.rollback();
+
+    // A's own store holds none of it.
+    let mut local = a.begin(TxnOptions::mariadb()).unwrap();
+    assert_eq!(local.get_snapshot(&ks[0]).unwrap(), None);
+
+    // Locking reads and SERIALIZABLE keep reading here (SE142 until S2).
+    let before = reader.calls.load(Ordering::Relaxed);
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    let locked = t
+        .scan(
+            &shard_range(),
+            Dir::Forward,
+            usize::MAX,
+            ReadMode::ForUpdate,
+        )
+        .unwrap();
+    assert!(locked.is_empty());
+    t.rollback();
+    let mut t = Txn::begin_on(
+        Arc::clone(&p),
+        TxnOptions {
+            isolation: Isolation::Serializable,
+            ..TxnOptions::mariadb()
+        },
+    );
+    assert_eq!(t.get_snapshot(&ks[0]).unwrap(), None);
+    t.rollback();
+    // With the switch off, nothing routes.
+    path.on.store(false, Ordering::Relaxed);
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+    assert_eq!(t.get_snapshot(&ks[0]).unwrap(), None);
+    t.rollback();
+    assert_eq!(reader.calls.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn an_uncertain_remote_read_is_a_typed_error() {
+    struct Unsure;
+    impl UnitReader for Unsure {
+        fn get(&self, at: &ReadAt, _: &[&[u8]]) -> Result<RemoteRead<Vec<Option<Bytes>>>> {
+            Ok(RemoteRead {
+                outcome: ReadOutcome::Uncertain(Uncertain {
+                    ts: Ts(at.rts.0 + 5),
+                    key: Vec::new(),
+                }),
+                observed: Ts(at.rts.0 + 9),
+                waited: Duration::ZERO,
+            })
+        }
+        fn scan(&self, at: &ReadAt, _: &ScanReq<'_>) -> Result<RemoteRead<ScanPage>> {
+            Ok(RemoteRead {
+                outcome: ReadOutcome::Uncertain(Uncertain {
+                    ts: Ts(at.rts.0 + 7),
+                    key: Vec::new(),
+                }),
+                observed: at.rts,
+                waited: Duration::ZERO,
+            })
+        }
+    }
+    let da = TempDir::new("readat-unsure");
+    let a = open(&da);
+    let path: Arc<dyn CommitPath> = Arc::new(RoutedTo {
+        local: a,
+        reader: Arc::new(Unsure),
+    });
+    let mut t = Txn::begin_on(path, TxnOptions::mariadb());
+    let rts = t.read_ts();
+    let err = t.get_snapshot(&key("a")).unwrap_err();
+    assert_eq!(uncertain_of(&err).map(|u| u.ts), Some(Ts(rts.0 + 5)));
+    let err = t
+        .scan(&shard_range(), Dir::Forward, 10, ReadMode::Snapshot)
+        .unwrap_err();
+    assert_eq!(uncertain_of(&err).map(|u| u.ts), Some(Ts(rts.0 + 7)));
+    assert_eq!(
+        t.remote[0].observed,
+        Ts(rts.0 + 9),
+        "observed timestamps are kept"
+    );
+}
+
+/// [`Routed`] with any reader.
+struct RoutedTo {
+    local: Engine,
+    reader: Arc<dyn UnitReader>,
+}
+
+impl CommitPath for RoutedTo {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        CommitPath::store(&self.local)
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.local.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose(&self.local, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.local)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.local, key)
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn remote_reads(&self) -> bool {
+        true
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        crate::shards::shard_of_unit(UnitId(unit)).map(|_| Arc::clone(&self.reader))
+    }
+}
+
+/// Engine `A` leading the shard (epoch 1) until a test steps it down
+/// (epoch 0); then the shard's snapshot reads go to the reader.
+struct SteppedDown {
+    local: Engine,
+    reader: Arc<Direct>,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl CommitPath for SteppedDown {
+    fn store(&self) -> &dyn crate::store::SortedStore {
+        CommitPath::store(&self.local)
+    }
+    fn shared(&self) -> &crate::txn::TxnShared {
+        self.local.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<crate::log::Durability>,
+    ) -> Result<crate::txn::DurableTicket> {
+        CommitPath::propose(&self.local, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.local)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.local, key)
+    }
+    fn leader_epoch_of(&self, unit: u64) -> u64 {
+        if crate::shards::shard_of_unit(UnitId(unit)).is_some() {
+            self.epoch.load(Ordering::Acquire)
+        } else {
+            1
+        }
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn remote_reads(&self) -> bool {
+        true
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        (crate::shards::shard_of_unit(UnitId(unit)).is_some()
+            && self.epoch.load(Ordering::Acquire) == 0)
+            .then(|| Arc::clone(&self.reader) as Arc<dyn UnitReader>)
+    }
+}
+
+#[test]
+fn a_shard_read_here_goes_to_the_leader_once_this_node_steps_down() {
+    let da = TempDir::new("readat-step-a");
+    let db = TempDir::new("readat-step-b");
+    let a = open(&da);
+    let leader = open(&db);
+    let ka = key("a");
+    // Different values on purpose, to tell where a read was served.
+    put(&a, &[(&ka, Some("here"))]);
+    put(&leader, &[(&ka, Some("leader"))]);
+    a.txn_shared().observe(leader.txn_shared().now());
+    let reader = Arc::new(Direct {
+        leader: leader.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let path = Arc::new(SteppedDown {
+        local: a.clone(),
+        reader: Arc::clone(&reader),
+        epoch: std::sync::atomic::AtomicU64::new(1),
+    });
+    let p: Arc<dyn CommitPath> = path.clone();
+    let mut t = Txn::begin_on(p, TxnOptions::mariadb());
+    assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("here")));
+    let rows = t
+        .scan(&shard_range(), Dir::Forward, 10, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(rows, vec![(ka.clone(), b("here"))]);
+    assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
+    // This node steps down: the same view's next reads go to the leader.
+    path.epoch.store(0, Ordering::Release);
+    assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("leader")));
+    assert_eq!(
+        t.get_snapshot_many(&[&ka]).unwrap(),
+        vec![Some(b("leader"))]
+    );
+    let rows = t
+        .scan(&shard_range(), Dir::Forward, 10, ReadMode::Snapshot)
+        .unwrap();
+    assert_eq!(rows, vec![(ka.clone(), b("leader"))]);
+    assert!(reader.calls.load(Ordering::Relaxed) >= 3);
+}

@@ -1368,10 +1368,7 @@ pub(crate) fn charset_name(c: Charset) -> &'static str {
 }
 
 fn column(c: &ColumnRef, env: Env<'_>) -> Node {
-    let ty = ExprType {
-        mb3: c.mb3,
-        ..ExprType::of_column(&c.ty, c.nullable)
-    };
+    let ty = ExprType::of_column_mb3(&c.ty, c.nullable, c.mb3);
     let slot = c.slot;
     let text = format!("`{}`", c.name);
     let _ = env;

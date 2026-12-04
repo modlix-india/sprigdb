@@ -711,6 +711,103 @@ fn a_commit_across_units_led_by_different_nodes() {
     assert!(e.leader_epoch(ua) > 0 && e.leader_epoch(ub) > 0);
 }
 
+/// SE1600: shard leaders spread. A shard led by another node than its
+/// tenant's unit: the tenant's leader (where its sessions run) reads it as
+/// a follower, exactly; a one-shard write there asks for the shard's
+/// leadership and is refused once, then commits; a node leading neither
+/// only refuses.
+#[test]
+fn a_one_shard_write_moves_the_shards_leadership_to_its_tenants_leader() {
+    let c = Cluster::new("shard-pull");
+    let tenant = TENANT + 20;
+    let ut = Engine::unit_of_tenant(tenant);
+    let us = sprig_engine::shards::shard_unit(tenant, 2).unwrap();
+    c.replicas[&1].node.start_unit(ut, &VOTERS).unwrap();
+    c.replicas[&2].node.start_unit(us, &VOTERS).unwrap();
+    let lt = c.leader(ut);
+    until("the shard led by another node", || {
+        let ls = c.leader(us);
+        if ls != lt {
+            return Some(());
+        }
+        let to = VOTERS.into_iter().find(|id| *id != lt).unwrap();
+        let _ = c.replicas[&ls].node.node().transfer_leader(us.0, to);
+        std::thread::sleep(Duration::from_millis(20));
+        None
+    });
+    let ls = c.leader(us);
+    let mut ks = KeyPrefix {
+        tenant,
+        shard: 2,
+        object: 1,
+        kind: kind::PRIMARY,
+        index: 0,
+    }
+    .to_vec();
+    ks.extend_from_slice(&1u64.to_be_bytes());
+    assert_eq!(sprig_engine::unit_of_key(&ks), us);
+    // Written on the shard's leader, read on the tenant's: a follower read
+    // that sees it.
+    c.put(us, &ks, b"v1");
+    until("the tenant's leader reads the shard", || {
+        (c.try_get(lt, &ks).ok()?.as_deref() == Some(&b"v1"[..])).then_some(())
+    });
+    // One transaction there reading the shard first, then the tenant's own
+    // unit: it sees the newest commit to the tenant's unit (its view isn't
+    // the shard's older applied timestamp).
+    let kt = key(tenant, 1);
+    c.put(ut, &kt, b"t1");
+    let mut t = c.replicas[&lt].engine.begin(TxnOptions::default()).unwrap();
+    assert_eq!(t.get_snapshot(&ks).unwrap().as_deref(), Some(&b"v1"[..]));
+    assert_eq!(
+        t.get_snapshot(&kt).unwrap().as_deref(),
+        Some(&b"t1"[..]),
+        "a read of the tenant's unit after a followed shard missed this node's own commit"
+    );
+    drop(t);
+    // A node that leads neither unit only refuses: nothing moves.
+    let other = VOTERS
+        .into_iter()
+        .find(|id| *id != lt && *id != ls)
+        .unwrap();
+    let mut t = c.replicas[&other]
+        .engine
+        .begin(TxnOptions::default())
+        .unwrap();
+    t.put(ks.clone(), Bytes::from_static(b"x")).unwrap();
+    assert!(t.commit().is_err());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.leader(us), ls, "a node leading neither pulls nothing");
+    // On the tenant's leader: refused (retryable) while the shard's
+    // leadership moves here, then committed.
+    let e = &c.replicas[&lt].engine;
+    let mut tries = 0;
+    until("the one-shard commit on the tenant's leader", || {
+        tries += 1;
+        let mut t = e.begin(TxnOptions::default()).unwrap();
+        t.put(ks.clone(), Bytes::from_static(b"v2")).unwrap();
+        match t.commit() {
+            Ok(c) => c.wait().ok(),
+            Err(err) => {
+                assert_eq!(
+                    err.code(),
+                    Some(sprig_common::SprigCode::ShardMoved),
+                    "{err}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }
+        }
+    });
+    assert!(tries > 1, "the first try is refused");
+    assert!(e.leader_epoch(us) > 0, "the shard is led here now");
+    for id in VOTERS {
+        until("the write on every replica", || {
+            (c.try_get(id, &ks).ok()?.as_deref() == Some(&b"v2"[..])).then_some(())
+        });
+    }
+}
+
 #[test]
 fn a_follower_current_read_under_a_write_lock_sees_the_latest_commit() {
     // The pattern of a Redis command: READ COMMITTED, the key locked, then

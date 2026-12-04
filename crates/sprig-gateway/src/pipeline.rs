@@ -341,6 +341,14 @@ pub trait SessionExec: Send {
         None
     }
 
+    /// The client's `net_read_timeout` and `net_write_timeout` (SE1570):
+    /// how long the front end waits for the rest of a packet (or a running
+    /// command's data) and for the client to take what it writes, before it
+    /// ends the connection. `None`: no limit.
+    fn net_timeouts(&self) -> (Option<std::time::Duration>, Option<std::time::Duration>) {
+        (None, None)
+    }
+
     /// Internal mode for the statements of a gateway layer that names its
     /// own reserved objects: the document engine runs its SQL (`_sprig_p_`
     /// field columns, `__sprig_doc_meta`) through the user's session this
@@ -813,6 +821,10 @@ impl SessionExec for HookedSession {
 
     fn idle_timeout(&self) -> Option<std::time::Duration> {
         self.inner.idle_timeout()
+    }
+
+    fn net_timeouts(&self) -> (Option<std::time::Duration>, Option<std::time::Duration>) {
+        self.inner.net_timeouts()
     }
 
     fn set_internal(&mut self, on: bool) {

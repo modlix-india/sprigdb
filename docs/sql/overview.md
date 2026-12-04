@@ -150,7 +150,7 @@ When the gateway holds the statements, two results differ from MariaDB's: a sele
 
 ### Accounts
 
-Accounts belong to your tenant and are named without the tenant prefix inside SQL; you log in as `tenant.user`. Server-wide privileges (`SUPER`, `FILE`, replication) are dropped with a warning, and server-wide `SHOW` statements (`SHOW ENGINE`, `SHOW BINARY LOGS`, replica status) fail with 1227. See [Tenants and accounts](tenants-and-accounts.md).
+Accounts belong to your tenant and are named without the tenant prefix inside SQL; you log in as `tenant.user`. Server-wide privileges (`SUPER`, `FILE`, replication) are dropped with a warning, and server-wide `SHOW` statements (`SHOW BINARY LOGS`, replica status, `SHOW ENGINE` other than `SHOW ENGINE INNODB STATUS`, which shows your tenant's last deadlocks) fail with 1227. See [Tenants and accounts](tenants-and-accounts.md).
 
 ### SET GLOBAL sets the tenant's defaults
 

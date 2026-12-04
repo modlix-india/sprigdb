@@ -4,19 +4,15 @@
 //! | Client text (3306) | Sent to MariaDB |
 //! |---|---|
 //! | `SET [SESSION] sql_mode = 'v'` (a string, a number or `DEFAULT`) | the backend value of `v` ([`super::sqlmode`]); 1231 when MySQL 8.4 refuses `v` |
-//! | `SET [SESSION] max_execution_time = n` | `max_statement_time = n / 1000` |
+//! | `SET [SESSION] max_execution_time = n` | as is (the engine keeps MySQL's milliseconds, for `SELECT` only; SE1562); a fraction: 1232 |
 //! | `SET [SESSION] cte_max_recursion_depth = n` | `max_recursive_iterations = n` |
-//! | `SELECT /*+ MAX_EXECUTION_TIME(n) */ ...` | `SET STATEMENT max_statement_time = n / 1000 FOR SELECT ...` |
-//! | `/*+ SET_VAR(v = x) */` after the statement's first word | `SET STATEMENT v = x FOR ...` |
+//! | `SELECT /*+ MAX_EXECUTION_TIME(n) */ ...` | `SET STATEMENT max_execution_time = n FOR SELECT ...`, the hint out of the statement |
+//! | `/*+ SET_VAR(v = x) */` after the statement's first word | `SET STATEMENT v = x FOR ...`, the hint out of the statement |
 //!
-//! Assignments whose value is an expression pass unchanged: MariaDB
-//! evaluates them, and the gateway reads the client's view back from the
-//! value it reports ([`super::sqlmode::from_mariadb`]). `GLOBAL`
-//! assignments pass unchanged too (tenants can't make them).
-//!
-//! MySQL's `max_execution_time` limits only `SELECT`; MariaDB's
-//! `max_statement_time` limits every statement. A session that sets it
-//! therefore also bounds its writes (a documented difference).
+//! The gateway runs a `SET STATEMENT` as the variables set for the one
+//! statement (SE1560). Assignments whose value is an expression pass
+//! unchanged. `GLOBAL` assignments pass unchanged too (tenants can't make
+//! them).
 
 use super::errmap::WireError;
 use super::sqlmode::{self, MYSQL84_DEFAULT, Mode};
@@ -36,15 +32,6 @@ pub enum SetRewrite {
     },
     /// The statement fails with this error; nothing is sent.
     Refused(WireError),
-}
-
-/// `ms` milliseconds as MariaDB's seconds, `1.5` for 1500.
-fn seconds(ms: u64) -> String {
-    if ms.is_multiple_of(1000) {
-        (ms / 1000).to_string()
-    } else {
-        format!("{}.{:03}", ms / 1000, ms % 1000)
-    }
 }
 
 fn sig(tokens: &[Token]) -> Vec<Token> {
@@ -221,25 +208,15 @@ pub fn rewrite_set(sql: &[u8], opts: &LexOptions) -> Option<SetRewrite> {
                         }
                     }
                 }
-                Some("max_execution_time") => {
-                    let value = match v.kind {
-                        TokenKind::Number => {
-                            let s = std::str::from_utf8(vtext).ok()?;
-                            if s.contains(['.', 'e', 'E']) {
-                                return Some(SetRewrite::Refused(WireError::new(
-                                    1232,
-                                    *b"42000",
-                                    "Incorrect argument type to variable 'max_execution_time'",
-                                )));
-                            }
-                            seconds(s.parse::<u64>().ok()?.min(u64::from(u32::MAX)))
-                        }
-                        TokenKind::Word if vtext.eq_ignore_ascii_case(b"DEFAULT") => "0".to_owned(),
-                        _ => return None,
-                    };
-                    let name_end = t[i - 1].end as usize;
-                    edits.push((start..name_end, "SESSION max_statement_time".to_owned()));
-                    edits.push((v.start as usize..v.end as usize, value));
+                Some("max_execution_time") if v.kind == TokenKind::Number => {
+                    let s = std::str::from_utf8(vtext).ok()?;
+                    if s.contains(['.', 'e', 'E']) {
+                        return Some(SetRewrite::Refused(WireError::new(
+                            1232,
+                            *b"42000",
+                            "Incorrect argument type to variable 'max_execution_time'",
+                        )));
+                    }
                 }
                 // MySQL's name for MariaDB's `max_recursive_iterations`
                 // (both default to 1000): mysql2's suite sets it before a
@@ -275,10 +252,6 @@ pub fn rewrite_set(sql: &[u8], opts: &LexOptions) -> Option<SetRewrite> {
                     }
                 }
                 i += 1;
-            }
-            if name.as_deref() == Some("max_execution_time") {
-                // An expression for a variable MariaDB lacks: refused as
-                // MariaDB would refuse it, so leave it.
             }
         }
         match t.get(i) {
@@ -332,18 +305,19 @@ pub fn rewrite_hints(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
     let body = hint.bytes(sql);
     let body = String::from_utf8_lossy(&body[3..body.len().saturating_sub(2)]).into_owned();
     let mut sets: Vec<String> = Vec::new();
-    let mut rest = body.as_str();
-    while let Some(open) = rest.find('(') {
-        let name = rest[..open]
-            .trim()
-            .rsplit(char::is_whitespace)
-            .next()?
-            .to_owned();
-        let close = rest[open..].find(')')? + open;
-        let arg = rest[open + 1..close].trim();
+    // The hint's text without the items taken (byte ranges in `body`).
+    let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    while let Some(open) = body[at..].find('(').map(|o| o + at) {
+        let head = body[at..open].trim_end();
+        let name = head.rsplit(char::is_whitespace).next()?.to_owned();
+        let name_start = at + head.len() - name.len();
+        let close = body[open..].find(')')? + open;
+        let arg = body[open + 1..close].trim();
+        let before = sets.len();
         if name.eq_ignore_ascii_case("MAX_EXECUTION_TIME") && is_select {
             let ms: u64 = arg.parse().ok()?;
-            sets.push(format!("max_statement_time={}", seconds(ms)));
+            sets.push(format!("max_execution_time={ms}"));
         } else if name.eq_ignore_ascii_case("SET_VAR")
             && let Some((v, x)) = arg.split_once('=')
         {
@@ -356,24 +330,33 @@ pub fn rewrite_hints(sql: &[u8], opts: &LexOptions) -> Option<Vec<u8>> {
                     })
             };
             if simple(&v) && simple(x) && !NO_SET_VAR.contains(&v.as_str()) {
-                if v == "max_execution_time" {
-                    let ms: u64 = x.parse().ok()?;
-                    sets.push(format!("max_statement_time={}", seconds(ms)));
-                } else if v == "sql_mode" {
-                    let m = sqlmode::parse_mysql(x.trim_matches('\'')).ok()?;
-                    sets.push(format!("sql_mode='{}'", m.backend()));
-                } else {
-                    sets.push(format!("{v}={x}"));
-                }
+                sets.push(format!("{v}={x}"));
             }
         }
-        rest = &rest[close + 1..];
+        if sets.len() > before {
+            taken.push(name_start..close + 1);
+        }
+        at = close + 1;
     }
     if sets.is_empty() {
         return None;
     }
+    let mut kept = String::new();
+    let mut from = 0;
+    for r in &taken {
+        kept.push_str(&body[from..r.start]);
+        from = r.end;
+    }
+    kept.push_str(&body[from..]);
     let mut out = format!("SET STATEMENT {} FOR ", sets.join(", ")).into_bytes();
-    out.extend_from_slice(&sql[verb.start as usize..]);
+    let (hs, he) = (hint.start as usize, hint.end as usize);
+    out.extend_from_slice(&sql[verb.start as usize..hs]);
+    if !kept.trim().is_empty() {
+        out.extend_from_slice(b"/*+ ");
+        out.extend_from_slice(kept.trim().as_bytes());
+        out.extend_from_slice(b" */");
+    }
+    out.extend_from_slice(&sql[he..]);
     Some(out)
 }
 
@@ -789,19 +772,17 @@ mod tests {
     }
 
     #[test]
-    fn max_execution_time_is_mariadbs_seconds() {
-        assert_eq!(
-            text(set("SET max_execution_time = 1500")),
-            "SET SESSION max_statement_time = 1.500"
-        );
+    fn max_execution_time_stays_mysqls() {
+        // SE1562: the engine keeps MySQL's milliseconds.
+        assert_eq!(set("SET max_execution_time = 1500"), None);
         assert_eq!(
             text(set("SET SESSION max_execution_time=2000, sql_mode=''")),
-            "SET SESSION max_statement_time=2, sql_mode='TIME_ROUND_FRACTIONAL'"
+            "SET SESSION max_execution_time=2000, sql_mode='TIME_ROUND_FRACTIONAL'"
         );
-        assert_eq!(
-            text(set("SET @@max_execution_time = 0")),
-            "SET SESSION max_statement_time = 0"
-        );
+        assert!(matches!(
+            set("SET max_execution_time = 1.5"),
+            Some(SetRewrite::Refused(_))
+        ));
     }
 
     #[test]
@@ -810,15 +791,15 @@ mod tests {
         let r = |s: &str| rewrite_hints(s.as_bytes(), &o).map(|v| String::from_utf8(v).unwrap());
         assert_eq!(
             r("SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t").as_deref(),
-            Some(
-                "SET STATEMENT max_statement_time=1 FOR SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t"
-            )
+            Some("SET STATEMENT max_execution_time=1000 FOR SELECT  * FROM t")
         );
         assert_eq!(
             r("UPDATE /*+ SET_VAR(sort_buffer_size = 16777216) */ t SET a = 1").as_deref(),
-            Some(
-                "SET STATEMENT sort_buffer_size=16777216 FOR UPDATE /*+ SET_VAR(sort_buffer_size = 16777216) */ t SET a = 1"
-            )
+            Some("SET STATEMENT sort_buffer_size=16777216 FOR UPDATE  t SET a = 1")
+        );
+        assert_eq!(
+            r("SELECT /*+ BKA(t) SET_VAR(sql_mode='ANSI') NO_ICP(t) */ * FROM t").as_deref(),
+            Some("SET STATEMENT sql_mode='ANSI' FOR SELECT /*+ BKA(t)  NO_ICP(t) */ * FROM t")
         );
         assert_eq!(r("UPDATE /*+ MAX_EXECUTION_TIME(5) */ t SET a = 1"), None);
         assert_eq!(r("SELECT /*+ BKA(t) */ * FROM t"), None);

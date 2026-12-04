@@ -278,6 +278,19 @@ fn mysql_only_set(text: &[u8], lex: LexOptions) -> bool {
         }) {
             return false;
         }
+        // With `gtid_mode` OFF no GTID is ever reported, so every value
+        // MySQL takes is honoured; another is not taken here (SE1563).
+        if n == "session_track_gtids" {
+            let v = String::from_utf8_lossy(t[i + 2].bytes(text))
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_ascii_uppercase();
+            if !matches!(
+                v.as_str(),
+                "OFF" | "OWN_GTID" | "ALL_GTIDS" | "0" | "1" | "2" | "DEFAULT"
+            ) {
+                return false;
+            }
+        }
         i += 3;
         match t.get(i) {
             None => return true,
@@ -579,6 +592,21 @@ impl PassSession {
         format: RowFormat,
         out: &mut dyn ResultSink,
     ) -> Result<Step> {
+        // `SET STATEMENT ... FOR s` (3307) and 3306's `SET_VAR` hints: the
+        // variables set for `s` alone (SE1560).
+        if let Some(sc) = self.scoped_split(text) {
+            let sc = match sc {
+                Ok(sc) => sc,
+                Err(e) => return self.fail(out, &e).await,
+            };
+            let saved = match Box::pin(self.scoped_enter(cx, &sc.set, out)).await? {
+                Ok(saved) => saved,
+                Err(step) => return Ok(step),
+            };
+            let r = Box::pin(self.tenant_text(cx, &sc.inner, attrs, more, format, out)).await;
+            self.scoped_leave(cx, saved);
+            return r;
+        }
         let client = self.tenant.as_deref().is_some_and(|ts| !ts.types.internal);
         if client {
             self.release_hier_locks();
@@ -598,7 +626,26 @@ impl PassSession {
         // and `FOUND_ROWS()` afterwards.
         let conn = u64::from(cx.session.id.0);
         let mut counted = super::engine_seam::diag::CountSink::new(out, conn);
-        let r = Box::pin(self.tenant_text_one(cx, text, attrs, more, format, &mut counted)).await;
+        // `sql_select_limit` on a top-level `SELECT` or `SHOW` (SE1561), and
+        // `sql_notes = 0` and session tracking (SE1563).
+        let limit = self
+            .select_limit()
+            .filter(|_| super::engine_seam::scoped::limited(text, self.lex_opts().0));
+        let notes_off = self.notes_off();
+        let track = self.tracking();
+        let r = if limit.is_some() || notes_off || track.is_some() {
+            let mut cs =
+                super::engine_seam::scoped::ClientSink::new(&mut counted, limit, notes_off)
+                    .with_track(track);
+            let r = Box::pin(self.tenant_text_one(cx, text, attrs, more, format, &mut cs)).await;
+            let notes = if notes_off { self.drop_notes() } else { 0 };
+            match cs.release(notes).await {
+                Ok(()) => r,
+                Err(e) => Err(e),
+            }
+        } else {
+            Box::pin(self.tenant_text_one(cx, text, attrs, more, format, &mut counted)).await
+        };
         let (got, set_id) = counted.finish();
         self.fast_leave(saved);
         let got = if r.is_err() {
@@ -2510,6 +2557,18 @@ impl PassSession {
         cx: &mut ExecCtx<'_>,
         sql: Bytes,
     ) -> Result<ExecSummary> {
+        // `SET STATEMENT ... FOR s` (3307) and 3306's `SET_VAR` hints: `s`
+        // prepared, the `SET` run around each execute (SE1560).
+        if let Some(sc) = self.scoped_split(&sql) {
+            let sc = sc?;
+            let summary = Box::pin(self.tenant_prepare(cx, sc.inner)).await?;
+            if let Some(meta) = &summary.prepared
+                && let Ok(s) = self.stmts.get_mut(meta.stmt)
+            {
+                s.scoped = Some(sc.set);
+            }
+            return Ok(summary);
+        }
         let (lex, ignore_space) = self.lex_opts();
         let charset = cx.proto.collation;
         let client_text = sql.clone();

@@ -16,6 +16,7 @@ use super::durable::DurableTicket;
 use super::errors;
 use super::hlc::Ts;
 use super::mvcc::{self, VersionScan};
+use super::remote::{ReadAt, ReadOutcome, RemoteRead, RemoteScan, RemoteUnit};
 use super::write_set::{Mark, WriteSet};
 use super::{CommitPath, Dir, Isolation, Persona, ReadMode, TxnOptions, TxnShared};
 use crate::Engine;
@@ -385,7 +386,14 @@ fn range_between(lo: &Pos, hi: &Pos) -> Option<KeyRange> {
     Some(KeyRange { start, end })
 }
 
+/// A key's newest version at a view, with its timestamp (`None`: no
+/// version; a `None` value: a delete).
+pub(crate) type VersionAt = Option<(Ts, Option<Bytes>)>;
+
 /// One transaction on one unit.
+// Independent per-transaction flags (follower reads, remote reads, pinned,
+// block-cache fill).
+#[allow(clippy::struct_excessive_bools)]
 pub struct Txn {
     pub(super) path: Arc<dyn CommitPath>,
     pub(super) id: TxnId,
@@ -426,6 +434,20 @@ pub struct Txn {
     /// Units this read view has already caught up on (see
     /// [`Txn::follow`]).
     followed: Vec<u64>,
+    /// Whether snapshot reads of shards led on other nodes go to their
+    /// leaders (`super::remote`, S3): the engine's switch when the
+    /// transaction began, on a replicated engine, below SERIALIZABLE.
+    remote_on: bool,
+    /// Units this read view reads on their leaders elsewhere.
+    pub(super) remote: Vec<RemoteUnit>,
+    /// Units this read view found it reads here (with `remote_on`), with
+    /// this node's leader epoch of each then: a unit whose epoch changed
+    /// is asked again (a node that stepped down dropped the unit's pending
+    /// versions, so its copy may lack commits the view must see).
+    local_units: Vec<(u64, u64)>,
+    /// A read-only transaction pinned at one timestamp
+    /// (`Engine::begin_at`): writes and locks are refused.
+    pinned: bool,
     /// The write set's bytes held from the engine's transaction pool, in
     /// [`CHARGE_CHUNK`] steps (SE446).
     charge: Option<crate::budget::Permit>,
@@ -597,6 +619,7 @@ impl Txn {
         path.shared().recover_once(&*path);
         let id = path.shared().next_txn_id();
         let follows = path.follows();
+        let remote_on = follows && opts.isolation != Isolation::Serializable && path.remote_reads();
         let mut t = Self {
             path,
             id,
@@ -616,6 +639,10 @@ impl Txn {
             stmt_notes: 0,
             follows,
             followed: Vec::new(),
+            remote_on,
+            remote: Vec::new(),
+            local_units: Vec::new(),
+            pinned: false,
             charge: None,
             admitted_seq: 0,
             locks_made: 0,
@@ -704,6 +731,19 @@ impl Txn {
                 _ => None,
             },
         }
+    }
+
+    /// 1792 for a write or a lock in a transaction pinned at a timestamp
+    /// (`Engine::begin_at`).
+    fn ensure_writable(&self) -> Result<()> {
+        if self.pinned {
+            return Err(SprigError::standard(
+                1792,
+                *b"25006",
+                "Cannot execute statement in a READ ONLY transaction.",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_active(&self) -> Result<()> {
@@ -997,6 +1037,8 @@ impl Txn {
 
     fn close_view(&mut self) {
         self.followed.clear();
+        self.remote.clear();
+        self.local_units.clear();
         if let Some(ts) = self.view.take() {
             self.path.shared().close_view(self.id, ts);
         }
@@ -1021,9 +1063,18 @@ impl Txn {
         let ts = self.path.follower_read(unit)?;
         let first = self.followed.is_empty();
         self.followed.push(unit);
-        let Some(ts) = ts else {
+        let Some(mut ts) = ts else {
             return Ok(());
         };
+        // SE1600: on the node leading the unit's tenant (where the tenant's
+        // sessions run), a shard led elsewhere (shard leaders spread) takes
+        // no writes but this node's until S2, so the view also covers what
+        // this node made visible: at the shard's applied timestamp alone it
+        // would miss this node's newer commits to its other units.
+        let tenant = Engine::unit_of_tenant(crate::shards::unit_tenant(crate::log::UnitId(unit)));
+        if tenant.0 != unit && self.path.leader_epoch_of(tenant.0) > 0 {
+            ts = ts.max(self.shared().visible_ts());
+        }
         match self.view {
             None => self.view = Some(self.shared().open_view_at(self.id, ts)),
             Some(v) if v < ts && first && self.writes.is_empty() => {
@@ -1033,6 +1084,91 @@ impl Txn {
             Some(_) => {}
         }
         Ok(())
+    }
+
+    /// With remote reads on: the index in `remote` of `key`'s unit when this
+    /// view reads it on its leader elsewhere (asked once per unit and view).
+    fn remote_of(&mut self, key: &[u8]) -> Option<usize> {
+        if !self.remote_on {
+            return None;
+        }
+        let unit = self.path.unit_of(key);
+        if let Some(i) = self.remote.iter().position(|r| r.unit == unit) {
+            return Some(i);
+        }
+        let epoch = self.path.leader_epoch_of(unit);
+        if let Some(p) = self.local_units.iter().position(|(u, _)| *u == unit) {
+            if self.local_units[p].1 == epoch {
+                return None;
+            }
+            self.local_units.swap_remove(p);
+        }
+        if let Some(reader) = self.path.remote_reader(unit) {
+            self.remote.push(RemoteUnit {
+                unit,
+                reader,
+                observed: Ts(0),
+            });
+            Some(self.remote.len() - 1)
+        } else {
+            self.local_units.push((unit, epoch));
+            None
+        }
+    }
+
+    /// With remote reads on: whether `key`'s unit, read here, changed
+    /// leader epoch since this view found it local (the read just made may
+    /// have missed versions the node dropped at a step-down: read again).
+    fn local_moved(&self, key: &[u8]) -> bool {
+        if !self.remote_on {
+            return false;
+        }
+        let unit = self.path.unit_of(key);
+        self.local_units
+            .iter()
+            .find(|(u, _)| *u == unit)
+            .is_some_and(|(_, e)| *e != self.path.leader_epoch_of(unit))
+    }
+
+    /// The read of `remote[i]`'s unit at `rts`. Step 3 of M12 adds the
+    /// view's uncertainty limit (0 until then).
+    fn read_at_of(&self, i: usize, rts: Ts) -> ReadAt {
+        let unit = self.remote[i].unit;
+        ReadAt {
+            unit,
+            tenant: crate::shards::unit_tenant(crate::log::UnitId(unit)),
+            txn: self.id,
+            isolation: self.opts.isolation,
+            rts,
+            uncertainty_limit: Ts(0),
+            observed: self.remote[i].observed,
+        }
+    }
+
+    /// A remote read's rows; an uncertainty conflict as its typed error
+    /// (`super::remote::uncertain_error`).
+    fn remote_rows<T>(&mut self, i: usize, r: RemoteRead<T>) -> Result<T> {
+        let u = &mut self.remote[i];
+        u.observed = u.observed.max(r.observed);
+        match r.outcome {
+            ReadOutcome::Rows(rows) => Ok(rows),
+            ReadOutcome::Uncertain(x) => Err(super::remote::uncertain_error(x)),
+        }
+    }
+
+    /// Snapshot reads of `keys` (all of `remote[i]`'s unit) on its leader.
+    fn get_remote(&mut self, i: usize, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let rts = self.read_ts();
+        let reader = Arc::clone(&self.remote[i].reader);
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(super::remote::MAX_GET_KEYS) {
+            let at = self.read_at_of(i, rts);
+            let r = reader.get(&at, chunk)?;
+            let mut rows = self.remote_rows(i, r)?;
+            rows.resize(chunk.len(), None);
+            out.extend(rows);
+        }
+        Ok(out)
     }
 
     fn note_pending(&mut self, ticket: &DurableTicket) {
@@ -1075,6 +1211,22 @@ impl Txn {
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
         }
+        if !self.remote_on {
+            return self.get_local(key);
+        }
+        loop {
+            if let Some(i) = self.remote_of(key) {
+                return Ok(self.get_remote(i, &[key])?.pop().flatten());
+            }
+            let v = self.get_local(key)?;
+            if !self.local_moved(key) {
+                return Ok(v);
+            }
+        }
+    }
+
+    /// [`Txn::get_snapshot`] of a physical key from this node's state.
+    fn get_local(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
         self.follow(key)?;
         let rts = self.read_ts();
         if !self.shared().overlay.is_empty() {
@@ -1100,12 +1252,27 @@ impl Txn {
         self.ensure_active()?;
         let mut out: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut rest: Vec<usize> = Vec::with_capacity(keys.len());
+        // With remote reads on: (index in `remote`, key indexes).
+        let mut remote: Vec<(usize, Vec<usize>)> = Vec::new();
         for (i, key) in keys.iter().enumerate() {
             if let Some(v) = self.writes.get(key) {
                 out[i].clone_from(v);
+            } else if self.remote_on
+                && let Some(r) = self.remote_of(key)
+            {
+                match remote.iter_mut().find(|(x, _)| *x == r) {
+                    Some((_, idx)) => idx.push(i),
+                    None => remote.push((r, vec![i])),
+                }
             } else {
                 self.follow(key)?;
                 rest.push(i);
+            }
+        }
+        for (r, idx) in remote {
+            let ks: Vec<&[u8]> = idx.iter().map(|&i| keys[i]).collect();
+            for (i, v) in idx.into_iter().zip(self.get_remote(r, &ks)?) {
+                out[i] = v;
             }
         }
         if rest.is_empty() {
@@ -1128,8 +1295,19 @@ impl Txn {
         rest.sort_by(|a, b| keys[*a].cmp(keys[*b]));
         let sorted: Vec<&[u8]> = rest.iter().map(|&i| keys[i]).collect();
         let got = mvcc::read_many_at(self.store(), &sorted, rts)?;
-        for (i, v) in rest.into_iter().zip(got) {
+        for (i, v) in rest.iter().copied().zip(got) {
             out[i] = v.and_then(|v| v.value);
+        }
+        if self.remote_on {
+            // Read here, but the unit's leadership changed meanwhile: again.
+            let moved: Vec<usize> = rest
+                .iter()
+                .copied()
+                .filter(|&i| self.local_moved(keys[i]))
+                .collect();
+            for i in moved {
+                out[i] = self.get_snapshot(keys[i])?;
+            }
         }
         Ok(out)
     }
@@ -1173,7 +1351,11 @@ impl Txn {
     ) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let rows = match LockRequest::for_mode(mode) {
             None => {
-                self.follow(&range.start)?;
+                // A range of a unit read on its leader elsewhere needs no
+                // catching up here.
+                if !(self.remote_on && self.remote_of(&range.start).is_some()) {
+                    self.follow(&range.start)?;
+                }
                 let rts = self.read_ts();
                 self.scan_at(range, dir, limit, rts)?
             }
@@ -1282,6 +1464,7 @@ impl Txn {
 
     /// [`Txn::scan_rows`], through `ext`'s store cursor when given (a multi
     /// scan retargeted to `range`, [`Txn::scan_many`]).
+    #[allow(clippy::too_many_lines)]
     fn scan_rows_on(
         &mut self,
         range: &KeyRange,
@@ -1295,8 +1478,30 @@ impl Txn {
         if range.end.as_ref().is_some_and(|e| *e <= range.start) {
             return Ok((Vec::new(), true));
         }
-        self.follow(&range.start)?;
-        let mut pending = self.shared().overlay.range_at(range, at);
+        // A snapshot scan of a shard led elsewhere reads on its leader
+        // (`super::remote`); current and locking reads stay here (SE142).
+        let routable =
+            self.remote_on && ext.is_none() && !want_dead && at != Ts::MAX && range.end.is_some();
+        let remote = if routable {
+            self.remote_of(&range.start)
+        } else {
+            None
+        };
+        let mut remote_scan = remote.map(|i| {
+            RemoteScan::new(
+                Arc::clone(&self.remote[i].reader),
+                self.read_at_of(i, at),
+                range.clone(),
+                dir,
+                limit,
+            )
+        });
+        let mut pending = if remote_scan.is_some() {
+            Vec::new()
+        } else {
+            self.follow(&range.start)?;
+            self.shared().overlay.range_at(range, at)
+        };
         if dir == Dir::Reverse {
             pending.reverse();
         }
@@ -1323,6 +1528,8 @@ impl Txn {
             let mut local;
             let store: &mut dyn Visible = if let Some(v) = ext {
                 v
+            } else if let Some(r) = remote_scan.as_mut() {
+                r
             } else {
                 local =
                     VersionScan::new_filling(self.path.store(), range, dir, at, self.fill_cache);
@@ -1384,7 +1591,97 @@ impl Txn {
         if dep.index() > 0 {
             self.note_pending(&dep);
         }
+        if let (Some(i), Some(r)) = (remote, remote_scan) {
+            let u = &mut self.remote[i];
+            u.observed = u.observed.max(r.observed);
+        } else if routable && self.local_moved(&range.start) {
+            // Read here, but the unit's leadership changed meanwhile: again.
+            return self.scan_rows_on(range, dir, limit, at, want_dead, None);
+        }
         Ok((out, exhausted))
+    }
+
+    // ----- reads at a timestamp for another node (`super::remote`) -------
+
+    /// A read-only transaction whose view is registered at `at` until it
+    /// ends and that reads only this node's state (no follower reads, no
+    /// remote reads); writes and locks are refused (1792). One view for
+    /// the whole transaction (READ COMMITTED is read as REPEATABLE READ).
+    /// `Engine::begin_at`, and the serving side of `Engine::read_at_keys` /
+    /// `read_at_scan`.
+    pub(crate) fn begin_read_at(path: Arc<dyn CommitPath>, mut opts: TxnOptions, at: Ts) -> Txn {
+        opts.read_only = true;
+        if opts.isolation == Isolation::ReadCommitted {
+            opts.isolation = Isolation::RepeatableRead;
+        }
+        let mut t = Self::begin_on(path, opts);
+        t.follows = false;
+        t.remote_on = false;
+        t.pinned = true;
+        if let Some(v) = t.view.take() {
+            t.shared().close_view(t.id, v);
+        }
+        t.view = Some(t.shared().open_view_at(t.id, at));
+        t
+    }
+
+    /// The newest version at the view of each of `keys` (pending ones
+    /// first), with its timestamp, in the order given.
+    pub(crate) fn versions_at(&mut self, keys: &[&[u8]]) -> Result<Vec<VersionAt>> {
+        self.ensure_active()?;
+        let rts = self.read_ts();
+        let mut out: Vec<VersionAt> = vec![None; keys.len()];
+        let mut pending: Vec<VersionAt> = vec![None; keys.len()];
+        if !self.shared().overlay.is_empty() {
+            self.shared().prune(&*self.path);
+            for (i, k) in keys.iter().enumerate() {
+                if let Some(p) = self.shared().overlay.read_at(k, rts) {
+                    self.note_pending(&p.ticket);
+                    pending[i] = Some((p.ts, p.value));
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|a, b| keys[*a].cmp(keys[*b]));
+        let sorted: Vec<&[u8]> = order.iter().map(|&i| keys[i]).collect();
+        let got = mvcc::read_many_at(self.store(), &sorted, rts)?;
+        for (i, v) in order.into_iter().zip(got) {
+            out[i] = v.map(|v| (v.ts, v.value));
+        }
+        for (o, p) in out.iter_mut().zip(pending) {
+            if let Some((pts, pv)) = p
+                && o.as_ref().is_none_or(|(ts, _)| pts > *ts)
+            {
+                *o = Some((pts, pv));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` live keys of `range` at the view, in `dir` order, with
+    /// each key's newest version's timestamp; with `dead`, keys whose
+    /// newest version is a delete too (not counted). The flag: the range
+    /// ran out.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_versions(
+        &mut self,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        dead: bool,
+    ) -> Result<(Vec<(Bytes, Option<Ts>, Option<Bytes>)>, bool)> {
+        let at = self.read_ts();
+        let (rows, exhausted) = self.scan_rows(range, dir, limit, at, dead)?;
+        Ok((
+            rows.into_iter().map(|r| (r.key, r.ts, r.value)).collect(),
+            exhausted,
+        ))
+    }
+
+    /// The pending versions this transaction read (see `note_pending`),
+    /// handed to the caller.
+    pub(crate) fn take_dep(&mut self) -> DurableTicket {
+        std::mem::take(&mut self.dep)
     }
 
     /// The newest version of `key` for a current read: this transaction's
@@ -1627,6 +1924,7 @@ impl Txn {
         wait: Wait,
         how: How,
     ) -> Result<Option<Grant>> {
+        self.ensure_writable()?;
         self.sync_weight();
         let got = self.shared().locks.acquire(
             self.id,
@@ -1669,6 +1967,7 @@ impl Txn {
     /// Takes a record lock only if nobody is in the way. `None`: it would
     /// have to wait.
     fn try_acquire(&mut self, key: &Bytes, mode: LockMode) -> Result<Option<Grant>> {
+        self.ensure_writable()?;
         self.sync_weight();
         let got = self
             .shared()
@@ -1717,6 +2016,7 @@ impl Txn {
 
     /// Takes a gap lock over `[lo, hi)`; see [`LockTable::gap_acquire`].
     fn gap(&mut self, lo: &Pos, hi: &Pos, reverse: bool, stop: bool) -> Result<Option<Bytes>> {
+        self.ensure_writable()?;
         match self
             .shared()
             .locks
@@ -1739,6 +2039,7 @@ impl Txn {
         let placed = self.phys_bytes(key);
         let key = &placed;
         self.ensure_active()?;
+        self.ensure_writable()?;
         self.check_interrupt()?;
         // A writer that already committed past the view fails at once,
         // without waiting.
@@ -1855,6 +2156,7 @@ impl Txn {
     /// 1206 with the whole transaction rolled back.
     pub fn lock_gap(&mut self, range: &KeyRange) -> Result<()> {
         self.ensure_active()?;
+        self.ensure_writable()?;
         if !self.gap_locks() {
             return Ok(());
         }
@@ -2042,6 +2344,7 @@ impl Txn {
         how: How,
     ) -> Result<Vec<(Bytes, Bytes)>> {
         self.ensure_active()?;
+        self.ensure_writable()?;
         self.check_interrupt()?;
         let gaps = self.gap_locks();
         let semi = semi_consistent && keep.is_some() && self.semi_consistent_allowed();
@@ -2289,6 +2592,7 @@ impl Txn {
         let placed = self.phys_bytes(key);
         let key = &placed;
         self.ensure_active()?;
+        self.ensure_writable()?;
         let wait = if il.wait == Wait::SkipLocked {
             Wait::NoWait
         } else {
@@ -2429,6 +2733,7 @@ impl Txn {
     fn write_entry(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
         let key = self.path.place_key(&key).map_or(key, Bytes::from);
         self.ensure_active()?;
+        self.ensure_writable()?;
         if self.admitted_seq != self.stmt_seq {
             self.admit_write()?;
             self.admitted_seq = self.stmt_seq;
@@ -2512,6 +2817,7 @@ impl Txn {
     /// The transaction is not active.
     pub fn add_note(&mut self, note: Vec<u8>) -> Result<()> {
         self.ensure_active()?;
+        self.ensure_writable()?;
         self.notes.push(Extra::Note(None, note));
         Ok(())
     }
@@ -2524,6 +2830,7 @@ impl Txn {
     /// The transaction is not active.
     pub fn add_note_for_tenant(&mut self, tenant: u64, note: Vec<u8>) -> Result<()> {
         self.ensure_active()?;
+        self.ensure_writable()?;
         self.notes.push(Extra::Note(Some(tenant), note));
         Ok(())
     }
@@ -2556,6 +2863,7 @@ impl Txn {
     /// The transaction is not active.
     pub fn add_plain_put(&mut self, cf: Cf, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
         self.ensure_active()?;
+        self.ensure_writable()?;
         self.notes.push(Extra::Put(cf, key, value));
         Ok(())
     }
@@ -2567,6 +2875,7 @@ impl Txn {
     /// The transaction is not active.
     pub fn add_plain_delete(&mut self, cf: Cf, key: Vec<u8>) -> Result<()> {
         self.ensure_active()?;
+        self.ensure_writable()?;
         self.notes.push(Extra::Delete(cf, key));
         Ok(())
     }
@@ -2701,7 +3010,7 @@ impl Txn {
 /// A store scan's next visible version ([`VersionScan`]), as a trait so a
 /// scan made for one range and a multi scan lent by the caller
 /// ([`Txn::scan_many`]) are used alike.
-trait Visible {
+pub(super) trait Visible {
     fn next_visible(&mut self) -> Result<Option<(Bytes, super::mvcc::Version)>>;
 }
 

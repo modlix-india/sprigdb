@@ -27,7 +27,13 @@
 //!
 //! Rows a table rewrite copies into a new row generation (a definition
 //! change that can't read old rows through) are not changes: only records
-//! of the table's current generation become events.
+//! of the generation the table had when they were written become events.
+//! A change committed before a rewrite and read after it (a trigger, sink
+//! or feed behind the change) is read with its generation's last layout
+//! (the layout record's versions, walked back) and shown in today's
+//! columns with the values the row had then: a retyped column with its
+//! type then, an added column with its missing value, a dropped one left
+//! out ([`Then`]). Such a change was lost before (SE1780).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -318,7 +324,7 @@ pub(crate) async fn read_from(
             let Some(w) = tables.get(&r.object) else {
                 continue;
             };
-            if let Some(ev) = event(eng, tenant, w, &r).await? {
+            if let Some(ev) = event_in(eng, Some(log), tenant, w, &r).await? {
                 events.push(ev);
             }
         }
@@ -429,22 +435,52 @@ pub(crate) fn gen_at(log: &ChangeLog, tenant: u64, object: u32, at: u64) -> Resu
         .map_or(0, |l| l.row_gen))
 }
 
-/// The event of `r`, `None` when its row doesn't decode with the table's
-/// current definition (logged).
+/// The event of `r`, `None` when its row doesn't decode (logged): with the
+/// table's current definition, or a row generation the table has since
+/// rewritten with that generation's last layout ([`Then`]).
 pub(crate) async fn event(
     eng: &crate::engine::Engine,
     tenant: u64,
     w: &Watched,
     r: &Raw,
 ) -> Result<Option<Event>> {
-    let def = &w.def;
-    let sp = eng.space(tenant, def).await?;
+    let log = crate::changelog::changes();
+    event_in(eng, log.as_ref(), tenant, w, r).await
+}
+
+/// [`event`] reading older layouts through `log`'s engine.
+async fn event_in(
+    eng: &crate::engine::Engine,
+    log: Option<&ChangeLog>,
+    tenant: u64,
+    w: &Watched,
+    r: &Raw,
+) -> Result<Option<Event>> {
+    let today = &w.def;
+    let sp = eng.space(tenant, today).await?;
     let key = &r.change.key;
-    let row = |raw: &[u8]| -> Result<Vec<Datum>> {
-        crate::engine::row::decode(def, &sp, key, &Bytes::copy_from_slice(raw))
+    // A row of a generation the table has since rewritten (a definition
+    // change that copied every row) carries a column list today's layout
+    // no longer has: read with the last layout of its own generation.
+    let generation = r
+        .change
+        .prefix()
+        .map_or(sp.layout.row_gen, |(p, _)| p.index);
+    let then = if generation == sp.layout.row_gen {
+        None
+    } else {
+        Then::of(log, tenant, today, &sp, generation)?
     };
-    // A row of a generation the table has since rewritten may not decode
-    // with today's definition: it is left out, not a failed read.
+    let def = then.as_ref().map_or(today, |t| &t.def);
+    let row = |raw: &[u8]| -> Result<Vec<Datum>> {
+        let raw = Bytes::copy_from_slice(raw);
+        match &then {
+            Some(t) => t.row(today, key, &raw),
+            None => crate::engine::row::decode(today, &sp, key, &raw),
+        }
+    };
+    // A row that doesn't decode (its generation's layout is gone) is left
+    // out, not a failed read.
     let (before, after) = match (
         r.before.as_deref().map(row).transpose(),
         r.change.value.as_deref().map(row).transpose(),
@@ -505,6 +541,178 @@ pub(crate) async fn event(
         envelope,
         pos: r.change.pos(),
     }))
+}
+
+/// The most versions of a layout record walked back to find a generation's
+/// last one (each definition change writes two or three).
+const LAYOUT_WALK: usize = 64;
+
+/// How changes of an older row generation read: rows a later definition
+/// change copied into a new generation, committed before the copy and read
+/// after it (a trigger, sink or feed behind the change). Each shows today's
+/// columns with the values the row had: a column kept with its type then
+/// (a `BIGINT` that is a `DOUBLE` today still reads as the integer it was),
+/// one added since with its missing value; one dropped since is left out.
+#[derive(Debug)]
+struct Then {
+    /// The generation's last layout: its last column list and the older
+    /// lists its rows carry.
+    layout: crate::engine::layout::Layout,
+    /// Per column of today's definition: its place in that last list
+    /// (`None`: added since).
+    from: Vec<Option<usize>>,
+    /// Per column of today's definition: its missing value.
+    missing: Vec<Datum>,
+    /// Per column of today's definition: an `ENUM` or `SET` whose members
+    /// changed since, so the value is shown by number.
+    renumbered: Vec<bool>,
+    /// Today's definition with each kept column's type, nullability and
+    /// collation then.
+    def: Arc<TableDef>,
+}
+
+/// The [`Then`]s worked out, by (tenant, object, generation, today's
+/// definition version): a reader behind a rewrite meets many rows of it.
+type ThenCache = HashMap<(u64, u32, u16, u64), Arc<Then>>;
+
+fn thens() -> &'static Mutex<ThenCache> {
+    static C: OnceLock<Mutex<ThenCache>> = OnceLock::new();
+    C.get_or_init(Mutex::default)
+}
+
+impl Then {
+    /// How table `today`'s rows of generation `generation` read; `None` when no
+    /// layout of that generation is kept (its rows are then left out).
+    ///
+    /// # Errors
+    /// The store's.
+    fn of(
+        log: Option<&ChangeLog>,
+        tenant: u64,
+        today: &TableDef,
+        sp: &crate::engine::keys::Space,
+        generation: u16,
+    ) -> Result<Option<Arc<Self>>> {
+        let Ok(object) = u32::try_from(today.object.0) else {
+            return Ok(None);
+        };
+        let ck = (tenant, object, generation, today.version);
+        if let Some(t) = thens()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ck)
+        {
+            return Ok(Some(Arc::clone(t)));
+        }
+        let t = match log {
+            Some(log) => layout_of_gen(log, tenant, object, generation)?
+                .map(|rec| Self::from_record(&rec, today, sp))
+                .transpose()?
+                .map(Arc::new),
+            None => None,
+        };
+        if let Some(t) = &t {
+            let mut m = thens().lock().unwrap_or_else(PoisonError::into_inner);
+            if m.len() >= 256 {
+                m.clear();
+            }
+            m.insert(ck, Arc::clone(t));
+        }
+        Ok(t)
+    }
+
+    fn from_record(
+        rec: &crate::engine::layout::LayoutRecord,
+        today: &TableDef,
+        sp: &crate::engine::keys::Space,
+    ) -> Result<Self> {
+        let cur = sp.layout.current.columns();
+        let mut def = today.clone();
+        let mut from = Vec::with_capacity(cur.len());
+        let mut renumbered = Vec::with_capacity(cur.len());
+        for (j, c) in cur.iter().enumerate() {
+            let i = rec.current.cols.iter().position(|o| o.id == c.id);
+            let mut re = false;
+            if let (Some(i), Some(col)) = (i, def.columns.get_mut(j)) {
+                let o = &rec.current.cols[i];
+                re = o.members != crate::engine::layout::members_print(col);
+                col.ty = o.ty;
+                col.nullable = o.nullable;
+                if let Some(coll) = o.ty.collation() {
+                    col.collation = Some(coll);
+                }
+            }
+            from.push(i);
+            renumbered.push(re);
+        }
+        Ok(Self {
+            layout: rec.layout(0)?,
+            from,
+            missing: cur.iter().map(|c| c.default.clone()).collect(),
+            renumbered,
+            def: Arc::new(def),
+        })
+    }
+
+    /// A stored row of the generation as today's columns (see [`Then`]).
+    ///
+    /// # Errors
+    /// The row doesn't decode with the generation's layout.
+    fn row(&self, today: &TableDef, key: &[u8], raw: &Bytes) -> Result<Vec<Datum>> {
+        let old = self.layout.decode(raw)?;
+        let mut row = Vec::with_capacity(self.from.len() + 1);
+        for (j, i) in self.from.iter().enumerate() {
+            row.push(match i {
+                Some(i) => match old.get(*i).cloned().unwrap_or(Datum::Null) {
+                    Datum::Enum(n) if self.renumbered[j] => Datum::UInt(u64::from(n)),
+                    Datum::Set(n) if self.renumbered[j] => Datum::UInt(n),
+                    v => v,
+                },
+                None => self.missing.get(j).cloned().unwrap_or(Datum::Null),
+            });
+        }
+        if today.hidden {
+            row.push(crate::engine::row::hidden_of(key)?);
+        }
+        Ok(row)
+    }
+}
+
+/// The last layout record of row generation `generation` of table `object`, from
+/// the record's versions walked back from the newest: a rewrite first
+/// writes the record with its pending change (still the old generation),
+/// and switches the generation in a later write. `None` when no version of
+/// that generation is kept.
+///
+/// # Errors
+/// The store's.
+fn layout_of_gen(
+    log: &ChangeLog,
+    tenant: u64,
+    object: u32,
+    generation: u16,
+) -> Result<Option<crate::engine::layout::LayoutRecord>> {
+    let key = crate::engine::keys::layout_key(tenant, object);
+    let store = log.engine().store();
+    let mut at = sprig_engine::Ts::MAX;
+    for _ in 0..LAYOUT_WALK {
+        let Some(v) = sprig_engine::txn::mvcc::read_at(store.as_ref(), &key, at)? else {
+            return Ok(None);
+        };
+        if let Some(rec) = v
+            .value
+            .as_deref()
+            .and_then(crate::engine::layout::LayoutRecord::decode)
+            && rec.row_gen == generation
+        {
+            return Ok(Some(rec));
+        }
+        let Some(before) = v.ts.0.checked_sub(1) else {
+            return Ok(None);
+        };
+        at = sprig_engine::Ts(before);
+    }
+    Ok(None)
 }
 
 /// A row as a JSON object of its columns, an embedded column's hidden

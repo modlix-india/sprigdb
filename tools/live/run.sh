@@ -219,7 +219,7 @@ GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live s
     inherit_newshare_live http_live m03_live
     logic_lua_live logic_js_features_live logic_trigger_rollback_live trigger_toggle_live
     rls_change_streams_live triggers_live inherit_live processlist_secrets_live language_live
-    logic_validation_engine_live sql_prepare_scope_live)
+    logic_validation_engine_live sql_prepare_scope_live logic_column_change_live)
 # Also ported, out of the list while they are timing-sensitive on a loaded build VM: authjwt_live
 # (a just-in-time account's first HTTP login can meet 1044 before its role reaches the gateway) and
 # logic_db_call_live (a 1.1 MB JavaScript string can pass logic.function_budget_ms: 1317). Run them

@@ -26,6 +26,12 @@
 //!
 //! Needs a worker (after-commit triggers run there). Works in the database
 //! `lcc_live`, dropped afterwards.
+//!
+//! A second test (`lcc_stress`) counts an after-commit trigger's runs while
+//! writers insert and update the whole time the column is retyped six
+//! times (each change copies every row into a new generation): every
+//! committed insert and update runs exactly once (SE1780: the changes
+//! committed just before a copy and read after it were lost).
 
 #![allow(
     clippy::unwrap_used,
@@ -400,6 +406,220 @@ $$",
     let _ = sql(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
     println!(
         "column change under logic: {} checks, {} failed",
+        ck.n,
+        ck.failed.len()
+    );
+    assert!(ck.failed.is_empty(), "{:#?}", ck.failed);
+}
+
+/// Inserts `(id, id)` into `s` from id `first` until `stop`, and every
+/// fourth row updates the row before it. The ids inserted and updated.
+async fn counted_writer(mut c: Conn, first: i64, stop: Arc<AtomicBool>) -> (Vec<i64>, Vec<i64>) {
+    let (mut ins, mut upd) = (Vec::new(), Vec::new());
+    let mut id = first;
+    while !stop.load(Ordering::Relaxed) {
+        if c.query_drop(format!("INSERT INTO s (id, qty) VALUES ({id}, {id})"))
+            .await
+            .is_ok()
+        {
+            ins.push(id);
+        }
+        if id % 4 == 0 && ins.contains(&(id - 1)) {
+            let r = c
+                .query_drop(format!("UPDATE s SET qty = qty + 1 WHERE id = {}", id - 1))
+                .await;
+            if r.is_ok() && c.affected_rows() == 1 {
+                upd.push(id - 1);
+            }
+        }
+        id += 1;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let _ = c.disconnect().await;
+    (ins, upd)
+}
+
+async fn connect_to(db: Option<&str>) -> Option<Conn> {
+    let addr = std::env::var("SPRIG_TEST_LCC_GATEWAY").ok()?;
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let opts = OptsBuilder::default()
+        .ip_or_hostname(host)
+        .tcp_port(port.parse().unwrap())
+        .user(Some(
+            std::env::var("SPRIG_TEST_LCC_USER").unwrap_or_else(|_| "sf13t.app".into()),
+        ))
+        .pass(Some(
+            std::env::var("SPRIG_TEST_LCC_PASSWORD").unwrap_or_else(|_| "sprig-dev-app".into()),
+        ))
+        .db_name(db)
+        .ssl_opts(Some(
+            SslOpts::default().with_danger_accept_invalid_certs(true),
+        ));
+    Some(Conn::new(opts).await.unwrap())
+}
+
+#[ignore = "live: needs SPRIG_TEST_LCC_GATEWAY; tools/live/README.md"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_committed_row_runs_its_after_commit_trigger_once_across_retypes() {
+    const SDB: &str = "lcc_stress";
+    let Some(mut setup) = connect_to(None).await else {
+        panic!("live test run without its environment: see tools/live/README.md");
+    };
+    must(&mut setup, &format!("DROP DATABASE IF EXISTS {SDB}")).await;
+    must(&mut setup, &format!("CREATE DATABASE {SDB}")).await;
+    drop(setup);
+    let mut c = connect_to(Some(SDB)).await.unwrap();
+    let mut ck = Checks {
+        n: 0,
+        failed: Vec::new(),
+    };
+    must(
+        &mut c,
+        "CREATE TABLE s (id INT PRIMARY KEY, qty BIGINT NOT NULL)",
+    )
+    .await;
+    must(
+        &mut c,
+        "CREATE TABLE runs (n INT AUTO_INCREMENT PRIMARY KEY, rid INT NOT NULL, op VARCHAR(10) NOT NULL)",
+    )
+    .await;
+    must(
+        &mut c,
+        "CREATE TRIGGER count_runs AFTER COMMIT ON s FOR INSERT, UPDATE LANGUAGE javascript AS $$
+export default function (row, old, op) {
+  db.exec('INSERT INTO runs (rid, op) VALUES (?, ?)', [row.id, op]);
+}
+$$",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Two writers the whole time; the column retyped six times, each a
+    // copy of every row (another type family each time).
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut ws = Vec::new();
+    for k in 1..=2 {
+        ws.push(tokio::spawn(counted_writer(
+            connect_to(Some(SDB)).await.unwrap(),
+            k * 100_000,
+            Arc::clone(&stop),
+        )));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut altered = Vec::new();
+    for ty in [
+        "DOUBLE",
+        "DECIMAL(30,4)",
+        "VARCHAR(40)",
+        "BIGINT",
+        "DOUBLE",
+        "BIGINT",
+    ] {
+        let r = sql(&mut c, &format!("ALTER TABLE s MODIFY qty {ty} NOT NULL")).await;
+        altered.push((ty, r.map(|_| ())));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    let (mut ins, mut upd) = (Vec::new(), Vec::new());
+    for w in ws {
+        let (i, u) = w.await.unwrap();
+        ins.extend(i);
+        upd.extend(u);
+    }
+    eprintln!(
+        "     {} inserts and {} updates committed around 6 retypes",
+        ins.len(),
+        upd.len()
+    );
+    ck.ok(
+        "every retype ran under the writers and the trigger",
+        altered.iter().all(|(_, r)| r.is_ok()),
+        || format!("{altered:?}"),
+    );
+    let gen_copies = one(&mut c, "SELECT COUNT(*) FROM s").await;
+    ck.ok(
+        "the table holds every row inserted",
+        gen_copies == ins.len().to_string(),
+        || format!("{gen_copies} of {}", ins.len()),
+    );
+
+    // Every run in, or 180 s.
+    let want = ins.len() + upd.len();
+    let t = Instant::now();
+    let mut got = 0usize;
+    while t.elapsed() < Duration::from_secs(180) {
+        got = one(&mut c, "SELECT COUNT(*) FROM runs")
+            .await
+            .parse()
+            .unwrap_or(0);
+        if got >= want {
+            // A moment more: a run beyond the expected count would show.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            got = one(&mut c, "SELECT COUNT(*) FROM runs")
+                .await
+                .parse()
+                .unwrap_or(0);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eprintln!(
+        "     {got} runs of {want} after {} ms",
+        t.elapsed().as_millis()
+    );
+    let mut ran = Vec::new();
+    for op in ["insert", "update"] {
+        let ids: Vec<i64> = must(
+            &mut c,
+            &format!("SELECT rid FROM runs WHERE op = '{op}' ORDER BY rid"),
+        )
+        .await
+        .into_iter()
+        .filter_map(|r| r.first().cloned().flatten()?.parse().ok())
+        .collect();
+        ran.push(ids);
+    }
+    let (ins_runs, upd_runs) = (&ran[0], &ran[1]);
+    let missing = |all: &[i64], runs: &[i64]| -> Vec<i64> {
+        all.iter().filter(|x| !runs.contains(x)).copied().collect()
+    };
+    let twice = |runs: &[i64]| -> Vec<i64> {
+        let mut v: Vec<i64> = runs
+            .windows(2)
+            .filter(|w| w[0] == w[1])
+            .map(|w| w[0])
+            .collect();
+        v.dedup();
+        v
+    };
+    let (mi, mu) = (missing(&ins, ins_runs), missing(&upd, upd_runs));
+    ck.ok(
+        "LOST RUNS: every committed insert ran the trigger",
+        mi.is_empty(),
+        || format!("{} of {} missing: {mi:?}", mi.len(), ins.len()),
+    );
+    ck.ok(
+        "LOST RUNS: every committed update ran the trigger",
+        mu.is_empty(),
+        || format!("{} of {} missing: {mu:?}", mu.len(), upd.len()),
+    );
+    let (ti, tu) = (twice(ins_runs), twice(upd_runs));
+    ck.ok(
+        "no change ran twice",
+        ti.is_empty() && tu.is_empty(),
+        || format!("inserts {ti:?} updates {tu:?}"),
+    );
+    ck.ok(
+        "no run of a change that wasn't committed",
+        got == want,
+        || format!("{got} runs for {want} changes"),
+    );
+
+    let _ = sql(&mut c, "DROP TRIGGER count_runs").await;
+    let _ = sql(&mut c, &format!("DROP DATABASE IF EXISTS {SDB}")).await;
+    println!(
+        "after-commit runs across retypes: {} checks, {} failed",
         ck.n,
         ck.failed.len()
     );

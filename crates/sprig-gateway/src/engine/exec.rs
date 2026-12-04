@@ -681,6 +681,32 @@ fn store_cx<'a>(plan: &'a Plan, env: Env, conds: &'a mut Vec<Condition>) -> Stor
 
 /// The count an `UPDATE`'s and a multi-row `INSERT`'s info text reports
 /// as "Warnings": every condition, notes included, as on the servers.
+/// A value the hidden column of a functional key part (3306) can't take:
+/// MySQL's 3751 (3752 out of range) naming the index, at the row (SE1568).
+/// Any other column's error is as it was.
+fn fx_error(def: &TableDef, ci: usize, e: SprigError, row: usize, a: &Args<'_>) -> SprigError {
+    if !a.env.mysql || !sprig_sql::compat::fxindex::is_fx_column(&def.columns[ci].name) {
+        return e;
+    }
+    let out_of_range = match e.protocol().mysql_errno {
+        1264 | 1690 => true,
+        1265 | 1292 | 1366 | 1406 => false,
+        _ => return e,
+    };
+    let Some(index) = def.indexes.iter().find(|ix| ix.cols.contains(&ci)) else {
+        return e;
+    };
+    let w = sprig_sql::compat::mysqlddl::functional_index_value(
+        &index.name,
+        &sprig_sql::compat::mysqlddl::FxValueError {
+            column: def.columns[ci].name.clone(),
+            row: u64::try_from(row.max(1)).unwrap_or(1),
+            out_of_range,
+        },
+    );
+    SprigError::standard(w.code, w.sqlstate, w.message)
+}
+
 pub(crate) fn warning_count(conds: &[Condition]) -> usize {
     conds.len()
 }
@@ -912,9 +938,9 @@ impl Engine {
                 o.held = answer.held;
                 o
             }
-            Op::Insert { cols, rows, on_dup } => {
-                Box::pin(self.insert(sp, tx, plan, a, cols, rows, on_dup, found_rows)).await?
-            }
+            Op::Insert {
+                cols, rows, on_dup, ..
+            } => Box::pin(self.insert(sp, tx, plan, a, cols, rows, on_dup, found_rows)).await?,
             Op::Update { sets } => {
                 // The embedded-column runner's write sets only its column
                 // and hash (crate::exec::embed_ddl::write).
@@ -1069,8 +1095,11 @@ impl Engine {
         for &ci in &def.generated_cols {
             let c = &def.columns[ci];
             if let Some(g) = &c.generated {
-                let v = expr::eval(&g.expr, &new, a)?;
-                new[ci] = assign::store(&mut cx, c, v)?;
+                let row_no = cx.row;
+                let v =
+                    expr::eval(&g.expr, &new, a).map_err(|e| fx_error(def, ci, e, row_no, a))?;
+                new[ci] =
+                    assign::store(&mut cx, c, v).map_err(|e| fx_error(def, ci, e, row_no, a))?;
             }
         }
         if new != old && !w.embed_write {
@@ -1268,7 +1297,7 @@ impl Engine {
             }
             if let Some(ci) = generated_id {
                 let c = &def.columns[ci];
-                let id = self.next_autoinc(sp, def)?;
+                let id = self.next_autoinc(sp, def, a.env.auto_inc)?;
                 if o.last_insert_id == 0 {
                     o.last_insert_id = id;
                 }
@@ -1285,8 +1314,10 @@ impl Engine {
                     (None, Some(ColDefault::Expr(d))) => &d.expr,
                     _ => continue,
                 };
-                let v = expr::eval(e, &row, a)?;
-                row[ci] = assign::store(&mut cx, c, v)?;
+                let row_no = cx.row;
+                let v = expr::eval(e, &row, a).map_err(|e| fx_error(def, ci, e, row_no, a))?;
+                row[ci] =
+                    assign::store(&mut cx, c, v).map_err(|e| fx_error(def, ci, e, row_no, a))?;
             }
             check_new_row(plan, &row, a)?;
             check_constraints(plan, &row, a)?;
@@ -1381,6 +1412,13 @@ impl Engine {
             if let Some(g) = plan.fks.as_deref().filter(|_| !a.env.no_fk_checks) {
                 self.fk_parents(sp.tenant, tx, g, def.object, &row, None)
                     .await?;
+            }
+            // `RETURNING`: the row as written (SE1564).
+            if let Op::Insert { returning, .. } = &plan.op
+                && !returning.is_empty()
+            {
+                o.rows
+                    .push(returning.iter().map(|oc| row[oc.col].clone()).collect());
             }
             o.affected += 1;
             if let Some(id) = explicit_id {

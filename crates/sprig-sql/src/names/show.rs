@@ -82,6 +82,9 @@ pub enum ShowKind {
     Errors,
     /// `SHOW GRANTS` (forwarded, its output scrubbed).
     Grants,
+    /// `SHOW ENGINE INNODB STATUS`: the tenant's own engine status, from
+    /// the gateway (SE1571).
+    EngineInnodbStatus,
     /// A statement that fails with 1227.
     Denied,
     /// Anything else: forwarded and scrubbed.
@@ -289,6 +292,8 @@ pub fn classify(sql: &[u8], tokens: &[Token], no_backslash_escapes: bool) -> Opt
         info.kind = ShowKind::Errors;
     } else if w(j, "GRANTS") {
         info.kind = ShowKind::Grants;
+    } else if w(j, "ENGINE") && w(j + 1, "INNODB") && w(j + 2, "STATUS") {
+        info.kind = ShowKind::EngineInnodbStatus;
     } else if denied(&tk, j) {
         info.kind = ShowKind::Denied;
     }
@@ -519,6 +524,30 @@ pub trait SessionSource: Send + Sync {
     /// Every session of the tenant the user may see (all of them with
     /// `PROCESS`, otherwise the user's own).
     fn processes(&self) -> Vec<ProcessRow>;
+
+    /// The `Status` text of `SHOW ENGINE INNODB STATUS` for the tenant;
+    /// `None` where the gateway has no engine to ask.
+    fn innodb_status(&self) -> Option<String> {
+        None
+    }
+}
+
+/// `SHOW ENGINE INNODB STATUS`'s one row, with the columns both servers
+/// send (`Type`, `Name`, `Status`; lengths 40, 2048 and 40).
+#[must_use]
+pub fn show_engine_status(status: &str) -> LocalAnswer {
+    LocalAnswer {
+        columns: vec![
+            col("Type", VARCHAR, 40, NOT_NULL),
+            col("Name", VARCHAR, 2048, NOT_NULL),
+            col("Status", VARCHAR, 40, NOT_NULL),
+        ],
+        rows: vec![vec![
+            Some(Bytes::from_static(b"InnoDB")),
+            Some(Bytes::new()),
+            Some(Bytes::from(status.to_owned())),
+        ]],
+    }
 }
 
 /// `SHOW [FULL] PROCESSLIST`, from the gateway's sessions. Without `FULL`,
@@ -658,8 +687,13 @@ mod tests {
             ShowKind::PackageStatus
         );
         assert_eq!(info("SHOW COUNT(*) WARNINGS").kind, ShowKind::Warnings);
+        assert_eq!(
+            info("show engine innodb status").kind,
+            ShowKind::EngineInnodbStatus
+        );
         for d in [
-            "SHOW ENGINE INNODB STATUS",
+            "SHOW ENGINE INNODB MUTEX",
+            "SHOW ENGINE PERFORMANCE_SCHEMA STATUS",
             "SHOW BINARY LOGS",
             "SHOW MASTER STATUS",
             "SHOW BINLOG STATUS",

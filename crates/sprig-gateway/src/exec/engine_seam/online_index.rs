@@ -31,6 +31,17 @@
 //! entries before it makes the index public. A full-text or spatial index, and any other change in the
 //! same statement, take the usual path (the change holds the table while
 //! it writes the entries).
+//!
+//! A statement that only drops (`DROP INDEX k ON t`, `ALTER TABLE t DROP
+//! INDEX k, DROP [COLUMN] c, ...`) moves the indexes it removes (those it
+//! names, and those whose every column it drops) out through F1's states
+//! first (SE1664): `ALTER INDEX k IGNORED` (`write_only`: no plan reads
+//! them, writes keep them), then `delete_only` (writes delete their entries
+//! and add none), each one catalog version every node serving the tenant
+//! holds before the next; then the statement runs as usual. The table's job
+//! record (`drop_index` / `drop_column`) names them meanwhile: drops roll
+//! forward, so a drop a stopped gateway left is finished by whoever takes
+//! the job over. A statement that fails puts the indexes back as they were.
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -113,6 +124,7 @@ impl PassSession {
     /// `None` for any other statement; one that makes indexes of an
     /// unfinished online build public first writes their entries (then
     /// `None`: it runs as usual).
+    #[allow(clippy::too_many_lines)]
     pub(in crate::exec) async fn engine_online_index(
         &mut self,
         cx: &mut ExecCtx<'_>,
@@ -122,7 +134,9 @@ impl PassSession {
         out: &mut dyn ResultSink,
     ) -> Option<Result<Step>> {
         // The statement itself comes back here while it runs.
-        if crate::engine::ddl::USER_ONLINE.try_with(|_| ()).is_ok() {
+        if crate::engine::ddl::USER_ONLINE.try_with(|_| ()).is_ok()
+            || crate::engine::ddl::DROP_STATES.try_with(|()| ()).is_ok()
+        {
             return None;
         }
         let DdlTarget::AlterObject {
@@ -135,7 +149,12 @@ impl PassSession {
         };
         let sql = std::str::from_utf8(text).ok()?;
         let adds = crate::engine::alter::adds_indexes_only(sql);
-        let public = if adds {
+        let drops = if adds {
+            None
+        } else {
+            crate::engine::alter::drops_only(sql)
+        };
+        let public = if adds || drops.is_some() {
             Vec::new()
         } else {
             crate::engine::alter::made_public(sql)?
@@ -157,6 +176,16 @@ impl PassSession {
         let mysql = self.persona == sprig_proto_mysql::Persona::MySql84;
         let ts = self.tenant.as_deref()?;
         let (svc, tenant) = (Arc::clone(ts.services()), ts.tenant);
+        if let Some((indexes, columns)) = drops {
+            let staged = match drop_states(&svc, tenant, &db, &name.name, &indexes, &columns).await
+            {
+                Ok(Some(s)) => s,
+                // Nothing to move out: the statement runs as usual.
+                Ok(None) => return None,
+                Err(e) => return Some(self.fail(out, &e).await),
+            };
+            return Some(self.drop_staged(cx, text, status, out, staged).await);
+        }
         if !adds {
             return match resume_named(&svc, tenant, &db, &name.name, &public, mysql).await {
                 Ok(()) => None,
@@ -220,6 +249,351 @@ impl PassSession {
             status: Some(st),
         }))
     }
+}
+
+/// A drop whose indexes are in `delete_only` (SE1664): what the statement
+/// still has to do, and how to put things back if it fails.
+struct Staged {
+    svc: Arc<TenantServices>,
+    tenant: TenantId,
+    db: String,
+    table: String,
+    object: u32,
+    /// The indexes moved out.
+    indexes: Vec<String>,
+    /// Those of them that were public before.
+    were_public: Vec<String>,
+}
+
+impl PassSession {
+    /// Runs drop statement `text` once its indexes are in `delete_only`
+    /// (`staged`): the indexes go, and the job's record with them. A
+    /// statement that fails (a column a foreign key needs, say) puts the
+    /// indexes back as they were, through `write_only`.
+    async fn drop_staged(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        text: &[u8],
+        status: StatusFlags,
+        out: &mut dyn ResultSink,
+        st: Staged,
+    ) -> Result<Step> {
+        let text = Bytes::copy_from_slice(text);
+        let (ran, held) = {
+            let mut hold = HoldOk {
+                inner: &mut *out,
+                ok: None,
+            };
+            let ran = crate::engine::ddl::DROP_STATES
+                .scope(
+                    (),
+                    Box::pin(self.tenant_text(
+                        cx,
+                        &text,
+                        &QueryAttrs::default(),
+                        false,
+                        RowFormat::Text,
+                        &mut hold,
+                    )),
+                )
+                .await;
+            (ran, hold.ok.take())
+        };
+        let eng = crate::engine::engine()?;
+        let (step, mut ok) = match (ran, held) {
+            // Not answered (the connection, the store): the job stays, and
+            // whoever takes it over finishes the drop.
+            (Err(e), _) => return Err(e),
+            (Ok(step), None) => {
+                // The statement answered its error: the indexes come back.
+                if let Err(e) = undrop(&st).await {
+                    tracing::warn!(tenant = %st.tenant, db = %st.db, table = %st.table, error = %e, "a failed drop's indexes weren't put back");
+                }
+                if let Err(e) = eng.unmark_online(st.tenant.0, st.object).await {
+                    tracing::warn!(tenant = %st.tenant, error = %e, "a drop's job record wasn't removed");
+                }
+                return Ok(step);
+            }
+            (Ok(step), Some(ok)) => (step, ok),
+        };
+        if let Err(e) = eng.unmark_online(st.tenant.0, st.object).await {
+            tracing::warn!(tenant = %st.tenant, error = %e, "a drop's job record wasn't removed");
+        }
+        if status.contains(StatusFlags::MORE_RESULTS_EXISTS) {
+            ok.status |= StatusFlags::MORE_RESULTS_EXISTS;
+        }
+        let s = ok.status;
+        out.ok(ok).await?;
+        Ok(Step {
+            errored: step.errored,
+            status: Some(s),
+        })
+    }
+}
+
+/// A drop's first steps (SE1664): the indexes `indexes` names, and those
+/// whose every column `columns` drops, leave `public` for `write_only`
+/// (`ALTER INDEX k IGNORED`: no plan reads them, writes keep them), then
+/// for `delete_only` (writes delete their entries and add none), each one
+/// catalog version every node serving the tenant holds before the next.
+/// The table's job record (`drop_index` / `drop_column`) names them, so a
+/// drop a stopped gateway left is finished by whoever takes it over: drops
+/// only roll forward. `None` when there's nothing to move (no such index,
+/// or the table has another job in flight: the statement then runs as
+/// before).
+async fn drop_states(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    db: &str,
+    table: &str,
+    indexes: &[String],
+    columns: &[String],
+) -> Result<Option<Staged>> {
+    let cat = svc.cache.get(tenant, Freshness::Latest).await?;
+    let Some(def) = crate::autoindex::ddl::table_def(svc, &cat, db, table) else {
+        return Ok(None);
+    };
+    let Ok(object) = crate::engine::object_of(&def) else {
+        return Ok(None);
+    };
+    let gone = |ci: &usize| {
+        def.columns
+            .get(*ci)
+            .is_some_and(|c| columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+    };
+    let moving: Vec<&crate::engine::table::Index> = def
+        .indexes
+        .iter()
+        .filter(|x| !x.delete_only)
+        .filter(|x| {
+            indexes.iter().any(|n| n.eq_ignore_ascii_case(&x.name))
+                || (!x.cols.is_empty() && x.cols.iter().all(gone))
+        })
+        .collect();
+    if moving.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<String> = moving.iter().map(|x| x.name.clone()).collect();
+    let were_public: Vec<String> = moving
+        .iter()
+        .filter(|x| !x.ignored)
+        .map(|x| x.name.clone())
+        .collect();
+    let eng = crate::engine::engine()?;
+    let job = crate::engine::ddljob::DdlJob::drop_indexes(object, &names, !columns.is_empty());
+    if !eng.put_new_ddl_job(tenant.0, &job).await? {
+        return Ok(None);
+    }
+    let staged = Staged {
+        svc: Arc::clone(svc),
+        tenant,
+        db: db.to_owned(),
+        table: table.to_owned(),
+        object,
+        indexes: names,
+        were_public,
+    };
+    if let Err(e) = to_delete_only(&staged).await {
+        // Nothing dropped yet: the indexes come back, and the job goes.
+        if let Err(e2) = undrop(&staged).await {
+            tracing::warn!(%tenant, db, table, error = %e2, "a drop's indexes weren't put back");
+        }
+        if let Err(e2) = eng.unmark_online(tenant.0, object).await {
+            tracing::warn!(%tenant, error = %e2, "a drop's job record wasn't removed");
+        }
+        return Err(e);
+    }
+    Ok(Some(staged))
+}
+
+/// `public` → `write_only` → `delete_only` for a drop's indexes, each step
+/// held behind the barrier; the job's state follows.
+async fn to_delete_only(st: &Staged) -> Result<()> {
+    let (svc, tenant) = (&st.svc, st.tenant);
+    let eng = crate::engine::engine()?;
+    let clause = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| format!("ALTER INDEX {} IGNORED", q(n)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !st.were_public.is_empty() {
+        let v = crate::autoindex::ddl::alter_published(
+            svc,
+            tenant,
+            &st.db,
+            &st.table,
+            &clause(&st.were_public),
+            WAIT,
+            false,
+        )
+        .await?;
+        if let Some(v) = v {
+            svc.catalog.hold(tenant, v).await?;
+        }
+    }
+    let v = crate::engine::ddl::DROP_STATES
+        .scope(
+            (),
+            crate::autoindex::ddl::alter_published(
+                svc,
+                tenant,
+                &st.db,
+                &st.table,
+                &clause(&st.indexes),
+                WAIT,
+                false,
+            ),
+        )
+        .await?;
+    if let Some(v) = v {
+        svc.catalog.hold(tenant, v).await?;
+    }
+    if let Some(mut job) = eng.ddl_job(tenant.0, st.object)? {
+        job.state = crate::engine::ddljob::JobState::DeleteOnly;
+        eng.put_ddl_job(tenant.0, &job).await?;
+    }
+    Ok(())
+}
+
+/// Puts a drop's indexes back (the statement failed): `delete_only` →
+/// `write_only` (`ALTER INDEX k IGNORED` on a `delete_only` index, held
+/// behind the barrier), then those that were public are made public
+/// again. An index the drop never reached is left as it is.
+async fn undrop(st: &Staged) -> Result<()> {
+    let (svc, tenant) = (&st.svc, st.tenant);
+    let cat = svc.cache.get(tenant, Freshness::Latest).await?;
+    let Some(def) = crate::autoindex::ddl::table_def(svc, &cat, &st.db, &st.table) else {
+        return Ok(());
+    };
+    let deleting: Vec<String> = st
+        .indexes
+        .iter()
+        .filter(|n| {
+            def.indexes
+                .iter()
+                .any(|x| x.delete_only && x.name.eq_ignore_ascii_case(n))
+        })
+        .cloned()
+        .collect();
+    if !deleting.is_empty() {
+        let clause = deleting
+            .iter()
+            .map(|n| format!("ALTER INDEX {} IGNORED", q(n)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let v = crate::autoindex::ddl::alter_published(
+            svc, tenant, &st.db, &st.table, &clause, WAIT, false,
+        )
+        .await?;
+        if let Some(v) = v {
+            svc.catalog.hold(tenant, v).await?;
+        }
+    }
+    let back: Vec<&String> = st
+        .were_public
+        .iter()
+        .filter(|n| def.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(n)))
+        .collect();
+    if back.is_empty() {
+        return Ok(());
+    }
+    let clause = back
+        .iter()
+        .map(|n| format!("ALTER INDEX {} NOT IGNORED", q(n)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::autoindex::ddl::alter_published(svc, tenant, &st.db, &st.table, &clause, WAIT, false)
+        .await
+        .map(|_| ())
+}
+
+/// A taken-over drop job of table `object` (`place`: its database and
+/// name, `None` once the table went): finished, then its record goes. A
+/// failure leaves the record (its heartbeat stops), and the next take-over
+/// tries again.
+async fn roll_drop_forward(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    object: u32,
+    place: Option<&(String, String)>,
+    names: &[String],
+) {
+    if let Some((db, table)) = place {
+        match finish_drop(svc, tenant, db, table, names).await {
+            Ok(()) => {
+                tracing::info!(%tenant, db, table, indexes = ?names, "an unfinished drop was finished");
+            }
+            Err(e) => {
+                tracing::warn!(%tenant, db, table, error = %e, "an unfinished drop failed; it is tried again later");
+                return;
+            }
+        }
+    }
+    match crate::engine::engine() {
+        Ok(eng) => {
+            if let Err(e) = eng.unmark_online(tenant.0, object).await {
+                tracing::warn!(%tenant, object, error = %e, "a drop's job record wasn't removed");
+            }
+        }
+        Err(e) => tracing::warn!(%tenant, object, error = %e, "a drop's job record wasn't removed"),
+    }
+}
+
+/// Finishes a drop a stopped gateway left (SE1664): indexes `names` of
+/// `db`.`table` that are still there reach `delete_only` (an earlier
+/// step may not have run), then go.
+async fn finish_drop(
+    svc: &Arc<TenantServices>,
+    tenant: TenantId,
+    db: &str,
+    table: &str,
+    names: &[String],
+) -> Result<()> {
+    let cat = svc.cache.get(tenant, Freshness::Latest).await?;
+    let Some(def) = crate::autoindex::ddl::table_def(svc, &cat, db, table) else {
+        return Ok(());
+    };
+    let Ok(object) = crate::engine::object_of(&def) else {
+        return Ok(());
+    };
+    let there: Vec<&crate::engine::table::Index> = def
+        .indexes
+        .iter()
+        .filter(|x| names.iter().any(|n| n.eq_ignore_ascii_case(&x.name)))
+        .collect();
+    if there.is_empty() {
+        return Ok(());
+    }
+    let st = Staged {
+        svc: Arc::clone(svc),
+        tenant,
+        db: db.to_owned(),
+        table: table.to_owned(),
+        object,
+        indexes: there
+            .iter()
+            .filter(|x| !x.delete_only)
+            .map(|x| x.name.clone())
+            .collect(),
+        were_public: there
+            .iter()
+            .filter(|x| !x.ignored)
+            .map(|x| x.name.clone())
+            .collect(),
+    };
+    if !st.indexes.is_empty() {
+        to_delete_only(&st).await?;
+    }
+    let clause = there
+        .iter()
+        .map(|x| format!("DROP INDEX {}", q(&x.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::autoindex::ddl::alter_published(svc, tenant, db, table, &clause, WAIT, false)
+        .await
+        .map(|_| ())
 }
 
 /// F1's second step for indexes `names` of `db`.`table` (SE1661): those
@@ -512,6 +886,11 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
                     tracing::warn!(%tenant, object, error = %e, "an online schema change job wasn't taken over");
                     continue;
                 }
+            }
+            // A drop rolls forward (SE1664): what it still names goes.
+            if !job.kind.adds() {
+                roll_drop_forward(&svc, tenant, object, place.as_ref(), &names).await;
+                continue;
             }
             let unfinished = match &place {
                 Some((db, table)) => {

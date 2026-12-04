@@ -1,0 +1,80 @@
+//! The control messages (`proto/sprig/native/v1/native.proto`).
+//!
+//! The Rust code in `src/gen/` is generated: change the `.proto` file and run
+//! `SPRIG_NATIVE_REGEN=1 cargo test -p sprig-proto-native --test codegen`.
+
+#[allow(
+    missing_docs,
+    unreachable_pub,
+    clippy::pedantic,
+    clippy::all,
+    rust_2018_idioms
+)]
+mod generated {
+    include!("gen/sprig.native.v1.rs");
+}
+
+pub use generated::*;
+
+use crate::ProtocolError;
+use crate::rows::WireType;
+
+impl ColumnType {
+    /// The row coder's type for this column type.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::BadRows`] for `UNSPECIFIED`.
+    pub fn wire(self) -> Result<WireType, ProtocolError> {
+        let n = u8::try_from(self as i32).unwrap_or(0);
+        WireType::from_u8(n)
+    }
+
+    /// The column type for a row coder type.
+    #[must_use]
+    pub fn from_wire(t: WireType) -> Self {
+        Self::try_from(i32::from(t.as_u8())).unwrap_or(Self::Unspecified)
+    }
+}
+
+/// The row coder's types for a list of protobuf enum values, as
+/// `SqlRequest.param_types` carries them.
+///
+/// # Errors
+///
+/// [`ProtocolError::BadRows`] for a value that isn't a known column type.
+pub fn wire_types(values: &[i32]) -> Result<Vec<WireType>, ProtocolError> {
+    values
+        .iter()
+        .map(|v| {
+            ColumnType::try_from(*v)
+                .map_err(|_| ProtocolError::BadRows(format!("unknown column type {v}")))?
+                .wire()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_types_match_wire_types_one_to_one() {
+        for n in 1..=23u8 {
+            let w = WireType::from_u8(n).unwrap();
+            let c = ColumnType::from_wire(w);
+            assert_ne!(c, ColumnType::Unspecified, "{n}");
+            assert_eq!(c.wire().unwrap(), w);
+        }
+        assert!(ColumnType::Unspecified.wire().is_err());
+        assert!(WireType::from_u8(24).is_err());
+    }
+
+    #[test]
+    fn param_types_decode() {
+        let t = wire_types(&[ColumnType::Int64 as i32, ColumnType::String as i32]).unwrap();
+        assert_eq!(t, vec![WireType::Int64, WireType::String]);
+        assert!(wire_types(&[99]).is_err());
+        assert!(wire_types(&[0]).is_err());
+    }
+}

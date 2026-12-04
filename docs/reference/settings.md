@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-570 settings in 56 groups.
+571 settings in 56 groups.
 
 ## `advisor`
 
@@ -656,6 +656,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `replication.dead_node_minutes` | float | `5` | dc, global (operator only) | 0 to 10080 | live | Minutes a node may be gone before its units are re-replicated elsewhere |
+| `replication.global_snapshot` | bool | `false` | dc, global (operator only) | - | live | Snapshot reads of a shard led on another node are served by that node at the transaction's read timestamp (UnitPeer); off: they read this node's copy after a read barrier |
 | `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
 

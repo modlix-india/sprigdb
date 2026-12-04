@@ -370,6 +370,15 @@ impl ExprType {
     /// The type an expression has when it reads a column of `ty`.
     #[must_use]
     pub fn of_column(ty: &ColumnType, nullable: bool) -> Self {
+        Self::of_column_mb3(ty, nullable, false)
+    }
+
+    /// [`Self::of_column`] of a column whose character set may be
+    /// `utf8mb3` (`mb3`): its widest character is 3 bytes, which a `TEXT`'s
+    /// length follows (SE1569).
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one arm per column type
+    pub fn of_column_mb3(ty: &ColumnType, nullable: bool, mb3: bool) -> Self {
         let t = match *ty {
             ColumnType::Int { bytes, unsigned } => {
                 let (len, prec) = match (bytes, unsigned) {
@@ -429,9 +438,23 @@ impl ExprType {
                 Self::string(chars, collation, Derivation::Implicit)
             }
             ColumnType::Text { size, collation } => {
+                // What both servers' functions read a TEXT column as
+                // (SE1569, observed on mysql:8.4 and mariadb:11.8 through
+                // CONCAT, UPPER, SUBSTRING and CAST): a TINYTEXT as 255
+                // characters, a longer one as its byte length times its
+                // character set's widest character (a utf8mb4 TEXT: 262,140).
                 let bytes = lob_bytes(size);
-                let mb = mb_max_len(collation);
-                Self::string(bytes / mb, collation, Derivation::Implicit)
+                let mb = if mb3 && mb_max_len(collation) == 4 {
+                    3
+                } else {
+                    mb_max_len(collation)
+                };
+                let chars = if size == LobSize::Tiny {
+                    bytes
+                } else {
+                    bytes.saturating_mul(mb)
+                };
+                Self::string(chars, collation, Derivation::Implicit)
             }
             ColumnType::Binary { bytes } => {
                 Self::string(u32::from(bytes), Collation::Binary, Derivation::Implicit)
@@ -455,6 +478,7 @@ impl ExprType {
         };
         Self {
             column: true,
+            mb3,
             ascii: t.fbt.is_some() || (t.kind == Kind::Str && t.coll.charset() == Charset::Ascii),
             ..t.with_null(nullable)
         }
@@ -1010,6 +1034,51 @@ pub(crate) fn illegal_mix(items: &[Dtc], op: &str) -> SqlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_column_reads_as_the_servers_read_it() {
+        // SE1569: observed on mysql:8.4 and mariadb:11.8 (CONCAT, UPPER,
+        // SUBSTRING): TINYTEXT 255 characters, longer ones bytes x widest.
+        let t = |size, coll, mb3| {
+            ExprType::of_column_mb3(
+                &ColumnType::Text {
+                    size,
+                    collation: coll,
+                },
+                true,
+                mb3,
+            )
+            .len
+        };
+        assert_eq!(t(LobSize::Tiny, Collation::Utf8mb4GeneralCi, false), 255);
+        assert_eq!(
+            t(LobSize::Normal, Collation::Utf8mb4GeneralCi, false),
+            262_140
+        );
+        assert_eq!(
+            t(LobSize::Normal, Collation::Utf8mb4GeneralCi, true),
+            196_605
+        );
+        assert_eq!(
+            t(LobSize::Normal, Collation::Latin1SwedishCi, false),
+            65_535
+        );
+        assert_eq!(
+            t(LobSize::Long, Collation::Utf8mb4GeneralCi, false),
+            u32::MAX
+        );
+        assert!(
+            ExprType::of_column_mb3(
+                &ColumnType::Text {
+                    size: LobSize::Normal,
+                    collation: Collation::Utf8mb4GeneralCi
+                },
+                true,
+                true
+            )
+            .mb3
+        );
+    }
 
     fn dtc(coll: Collation, deriv: Derivation) -> Dtc {
         Dtc::new(coll, deriv)

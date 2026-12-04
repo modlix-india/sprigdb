@@ -445,6 +445,30 @@ pub(crate) fn made_public(text: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The indexes and columns `text` drops when that is all it does: `ALTER
+/// TABLE t DROP INDEX k, DROP [COLUMN] c, ...` or `DROP INDEX k ON t`
+/// (names lower case), with no `ALGORITHM = COPY` or `LOCK = SHARED |
+/// EXCLUSIVE`. A drop moves the indexes it removes out through F1's states
+/// first (SE1664).
+pub(crate) fn drops_only(text: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let a = read(text)?;
+    if a.specs.is_empty()
+        || a.algorithm.as_deref() == Some("COPY")
+        || matches!(a.lock.as_deref(), Some("SHARED" | "EXCLUSIVE"))
+    {
+        return None;
+    }
+    let (mut indexes, mut columns) = (Vec::new(), Vec::new());
+    for s in a.specs {
+        match s {
+            Spec::DropIndex(n) => indexes.push(n),
+            Spec::DropColumn(n) => columns.push(n),
+            _ => return None,
+        }
+    }
+    Some((indexes, columns))
+}
+
 /// The `ALGORITHM` and `LOCK` options at the end of `CREATE INDEX` and
 /// `DROP INDEX`.
 fn index_options(t: &[Tok], a: &mut Alter) {
@@ -1024,6 +1048,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn key_changes_and_clauses_are_read() {
         assert!(adds_indexes_only(
             "ALTER TABLE t ADD INDEX k (a, b), ADD KEY (c(4) DESC)"
@@ -1063,6 +1088,24 @@ mod tests {
             Some(vec!["k".to_owned(), "k2".to_owned()])
         );
         assert_eq!(made_public("ALTER TABLE t ALTER INDEX k IGNORED"), None);
+        // What a drop removes (SE1664).
+        assert_eq!(
+            drops_only("ALTER TABLE t DROP INDEX `K`, DROP COLUMN b, DROP c"),
+            Some((vec!["k".to_owned()], vec!["b".to_owned(), "c".to_owned()]))
+        );
+        assert_eq!(
+            drops_only("DROP INDEX k ON t"),
+            Some((vec!["k".to_owned()], Vec::new()))
+        );
+        assert_eq!(
+            drops_only("ALTER TABLE t DROP INDEX k, ADD INDEX (b)"),
+            None
+        );
+        assert_eq!(drops_only("ALTER TABLE t DROP PRIMARY KEY"), None);
+        assert_eq!(
+            drops_only("ALTER TABLE t DROP INDEX k, LOCK = EXCLUSIVE"),
+            None
+        );
         assert_eq!(
             made_public("ALTER TABLE t ALTER INDEX k NOT IGNORED, ADD INDEX (b)"),
             None
