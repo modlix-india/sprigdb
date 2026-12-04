@@ -481,17 +481,19 @@ fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value
         return Err(bad(format!("'ways' must be 2 to {MAX_WAYS}")));
     }
     let job = now_ms();
+    let tables: Vec<u32>;
     let spec = if let Some(shard) = body.get("shard").and_then(Value::as_u64) {
         // A shard of a sharded table splits again.
         let shard = u32::try_from(shard).map_err(|_| bad("'shard' is too large"))?;
-        let (lo, hi) = shard0_objects(e, tenant)
+        let (object, lo, hi) = shard0_objects(e, tenant)
             .into_iter()
-            .filter_map(|(o, _)| e.object_map(tenant, o))
-            .find_map(|m| {
+            .filter_map(|(o, _)| Some((o, e.object_map(tenant, o)?)))
+            .find_map(|(o, m)| {
                 let i = m.ranges.iter().position(|(_, s)| *s == shard)?;
-                Some((m.ranges[i].0, m.ranges.get(i + 1).map(|r| r.0)))
+                Some((o, m.ranges[i].0, m.ranges.get(i + 1).map(|r| r.0)))
             })
             .ok_or_else(|| bad(format!("shard {shard} serves no table here")))?;
+        tables = vec![object];
         let ids = fresh_shards(e, tenant, ways);
         SplitSpec {
             job,
@@ -537,6 +539,7 @@ fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value
                 "that table is sharded already: split one of its shards",
             ));
         }
+        tables = vec![object];
         let ids = fresh_shards(e, tenant, ways);
         SplitSpec {
             job,
@@ -550,7 +553,7 @@ fn split(e: &Engine, tenant: u64, body: &Value, models: &Models) -> Result<Value
                 .collect(),
         }
     };
-    start_job(e, &spec)
+    start_job(e, &spec, &tables)
 }
 
 fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
@@ -567,15 +570,15 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
     let [a, b] = want.as_slice() else {
         return Err(bad("'shards' must name two neighbouring shards"));
     };
-    let (lo, ok) = shard0_objects(e, tenant)
+    let (object, lo, ok) = shard0_objects(e, tenant)
         .into_iter()
-        .filter_map(|(o, _)| e.object_map(tenant, o))
-        .find_map(|m| {
+        .filter_map(|(o, _)| Some((o, e.object_map(tenant, o)?)))
+        .find_map(|(o, m)| {
             let i = m.ranges.iter().position(|(_, s)| s == a || s == b)?;
             let next = m.ranges.get(i + 1)?;
             let pair =
                 (m.ranges[i].1 == *a && next.1 == *b) || (m.ranges[i].1 == *b && next.1 == *a);
-            Some((m.ranges[i].0, pair))
+            Some((o, m.ranges[i].0, pair))
         })
         .ok_or_else(|| bad("those shards serve no table here"))?;
     if !ok {
@@ -592,11 +595,36 @@ fn merge(e: &Engine, tenant: u64, body: &Value) -> Result<Value> {
         objects: Vec::new(),
         targets: vec![Target { lo, shard: id }],
     };
-    start_job(e, &spec)
+    start_job(e, &spec, &[object])
 }
 
-fn start_job(e: &Engine, spec: &SplitSpec) -> Result<Value> {
+/// 39470 when one of `tables` of `tenant` has an online schema change in
+/// flight (SE1660): a split or merge waits for it; the change, for its
+/// part, waits for a split building over its table.
+fn ddl_busy(tenant: u64, tables: &[u32]) -> Result<()> {
+    let Ok(g) = crate::engine::engine() else {
+        return Ok(());
+    };
+    if let Some(j) = g
+        .ddl_jobs(tenant)?
+        .into_iter()
+        .find(|j| tables.contains(&j.object))
+    {
+        return Err(SprigError::new(
+            SprigCode::ShardBusy,
+            format!(
+                "an online schema change of that table ({}, job {}) is running; retry the split after it",
+                j.kind.name(),
+                j.job
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn start_job(e: &Engine, spec: &SplitSpec, tables: &[u32]) -> Result<Value> {
     spec.validate()?;
+    ddl_busy(spec.tenant, tables)?;
     for u in spec.source_units() {
         if e.leader_epoch(u) == 0 {
             return Err(SprigError::new(
@@ -614,6 +642,20 @@ fn start_job(e: &Engine, spec: &SplitSpec) -> Result<Value> {
     for u in spec.source_units() {
         e.propose_split(u, &SplitCmd::Build(spec.clone()), Durability::Strict)?
             .wait_applied()?;
+    }
+    // A change that started between the check and the build: it records
+    // its job before it looks for splits, so one of the two sees the
+    // other. The split gives way.
+    if let Err(busy) = ddl_busy(spec.tenant, tables) {
+        for u in spec.source_units() {
+            if let Err(e2) = e
+                .propose_split(u, &SplitCmd::Abort { job: spec.job }, Durability::Strict)
+                .and_then(|t| t.wait_applied())
+            {
+                tracing::warn!(job = spec.job, unit = u.0, error = %e2, "split: a job given way to a schema change wasn't aborted; the next leader aborts or finishes it");
+            }
+        }
+        return Err(busy);
     }
     tracing::info!(job = spec.job, tenant = spec.tenant, sources = ?spec.sources, targets = ?spec.targets, "split: a job started");
     Ok(json!({

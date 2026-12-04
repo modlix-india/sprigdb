@@ -1,6 +1,9 @@
 //! Row-level security on collections, live: policies made with `sprigCreatePolicy` bind every
 //! MongoDB read and write of a bound user, SQL over the collection's
-//! table, and change streams.
+//! table, and change streams. A change stream filters each change by the
+//! watcher's `SELECT` policies, whether a policy was made from MongoDB or
+//! written in SQL (docs/security/row-level-security.md, "Across
+//! protocols").
 //!
 //! The administrator (`<tenant>.app`) creates users `rlsm_alice` and
 //! `rlsm_bob`, collection `notes` with 20 documents (owners alternate,
@@ -23,11 +26,13 @@
 //! documents to `{deleted: {$ne: true}}` and hid every document from
 //! `{active: true}`.
 //!
+//! Run by `tools/live/run.sh gateway`, or by hand:
+//!
 //! ```sh
 //! export SPRIG_TEST_RLS_SQL=127.0.0.1:33306
 //! export SPRIG_TEST_RLS_MONGO=127.0.0.1:33737
 //! export SPRIG_TEST_RLS_TENANT=acme
-//! cargo test -p sprig-gateway --test rls_mongo_live -- --nocapture
+//! cargo test -p sprig-gateway --test rls_mongo_live -- --ignored --nocapture
 //! ```
 
 #![allow(
@@ -469,7 +474,8 @@ async fn row_level_security_on_collections() {
         "Insert:201".to_owned(),
     ];
     ck.ok("change stream events", seen == want, || format!("{seen:?}"));
-    // A collection with a policy written in SQL can't be streamed.
+    // A collection with a policy written in SQL streams too, each change
+    // filtered by it. (The earlier MariaDB layout's feed refused it, 39366.)
     admin_sql
         .query_drop(format!(
             "CREATE POLICY sqlonly ON {DB}.refs USING (JSON_VALUE(doc, '$.note') < 5)"
@@ -480,16 +486,39 @@ async fn row_level_security_on_collections() {
         .query_drop(format!("ALTER TABLE {DB}.refs ENABLE ROW LEVEL SECURITY"))
         .await
         .unwrap();
-    let e = alice
+    let refs = alice
         .database(DB)
         .collection::<Document>("refs")
         .watch()
         .await;
-    ck.ok(
-        "SQL-only policies: stream refused",
-        e.as_ref().is_err_and(|e| code_of(e) == 39366),
-        || format!("{:?}", e.as_ref().err()),
-    );
+    match refs {
+        Ok(mut refs) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), refs.next_if_any()).await;
+            let rc = adb.collection::<Document>("refs");
+            for (id, note) in [(21i64, 2i64), (22, 9), (23, 1)] {
+                rc.insert_one(doc! {"_id": id, "note": note}).await.unwrap();
+            }
+            let seen = collect_events(&mut refs, 3, 12).await;
+            // What alice's find shows of the same documents, for the report.
+            let found: Vec<Document> = alice
+                .database(DB)
+                .collection::<Document>("refs")
+                .find(doc! {"_id": {"$gte": 21}})
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            ck.ok(
+                "SQL-only policies: the stream shows the changes they allow",
+                seen == ["Insert:21", "Insert:23"],
+                || format!("{seen:?}; alice's find: {:?}", ids(&found)),
+            );
+        }
+        Err(e) => ck.ok("SQL-only policies: the stream opens", false, || {
+            format!("{e}")
+        }),
+    }
     // A policy change reaches a stream that is already open. The
     // restrictive `small` (n < 15) hides 203 when the stream opens; once it
     // is dropped, the gateway ends the stream with a resumable error, the
@@ -710,12 +739,10 @@ async fn boolean_policies(
 
 /// `startAtOperationTime`: a stream opened from a cluster time gets the
 /// changes made since then that the watcher may see, and none from
-/// before; an operation time older than the feed time index is 286, and
-/// a second resume option 40674.
-///
-/// The controller writes the time index every 10 s; the stream starts at
-/// its position 30 s or more before the time, so the deployment must have
-/// run for a minute.
+/// before; a time before any change the tenant's change log holds reads
+/// from the log's start (the stack's log keeps everything: 286 needs a
+/// time older than the change log keeps, seven days or 1 GiB;
+/// docs/concepts/change-feed.md), and a second resume option is 40674.
 #[ignore = "live: needs SPRIG_TEST_RLS_SQL, SPRIG_TEST_RLS_MONGO; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn change_stream_starts_at_an_operation_time() {
@@ -798,6 +825,8 @@ async fn change_stream_starts_at_an_operation_time() {
         }
         Err(e) => ck.ok("stream from the time opens", false, || format!("{e}")),
     }
+    // (The earlier MariaDB layout answered 286 for a time older than its
+    // feed's time index; the engine reads its change log from the start.)
     let old = ac
         .watch()
         .start_at_operation_time(mongodb::bson::Timestamp {
@@ -805,11 +834,19 @@ async fn change_stream_starts_at_an_operation_time() {
             increment: 0,
         })
         .await;
-    ck.ok(
-        "a time older than the index: 286",
-        old.as_ref().is_err_and(|e| code_of(e) == 286),
-        || format!("{:?}", old.as_ref().err()),
-    );
+    match old {
+        Ok(mut old) => {
+            let ev = collect_events(&mut old, 1, 12).await;
+            ck.ok(
+                "a time before the tenant's changes: the stream starts with alice's first insert",
+                ev == ["Insert:1"],
+                || format!("{ev:?}"),
+            );
+        }
+        Err(e) => ck.ok("a time before the tenant's changes opens", false, || {
+            format!("{e}")
+        }),
+    }
     let both = alice
         .database(ATDB)
         .run_command(doc! {"aggregate": "notes", "cursor": {},

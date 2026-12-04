@@ -538,6 +538,10 @@ impl PassSession {
         // comes from a variable or an expression, so it meets it here
         // (SE1304: a 10,000-link text aborted the gateway at EXECUTE).
         crate::limits::too_deep(text)?;
+        // `GET DIAGNOSTICS` reads the area when it runs (SE1764).
+        if super::diag::parse_get_diagnostics(text).is_some() {
+            return Ok(());
+        }
         if !matches!(read(text, opts, self.persona), Ok(None)) {
             return Err(SprigError::standard(
                 1295,
@@ -551,13 +555,71 @@ impl PassSession {
         if let Some(e) = self.no_database(current, &reading) {
             return Err(e);
         }
-        if let super::Bound::Elsewhere { .. } = self.engine_bind(cat, current, &reading)?
+        let bound = match self.engine_bind(cat, current, &reading) {
+            // A publish into a stream or a queue (`INSERT INTO <stream>`):
+            // the stream layer's, as the client's statement is at `EXECUTE`
+            // (SE1768).
+            Err(e)
+                if e.code() == Some(sprig_common::SprigCode::NotOnEngine)
+                    && self.stream_insert(cat, current, &reading) =>
+            {
+                return Ok(());
+            }
+            b => b?,
+        };
+        if let super::Bound::Elsewhere { .. } = bound
             && !statement_word(text, opts)
         {
             let at = text.len() - text.trim_ascii_start().len();
             return Err(near(self.persona, text, at));
         }
         Ok(())
+    }
+
+    /// Whether `text` is an `INSERT` into a stream or a queue of an engine
+    /// database.
+    fn stream_insert(&self, cat: &TenantCatalog, current: Option<DbId>, text: &[u8]) -> bool {
+        use crate::engine::plan::Names as _;
+        use sqlparser::ast::{ObjectNamePart, Statement, TableObject};
+        let Ok(t) = std::str::from_utf8(text) else {
+            return false;
+        };
+        let Ok(mut stmts) =
+            sqlparser::parser::Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t)
+        else {
+            return false;
+        };
+        let (Some(Statement::Insert(ins)), true) = (stmts.pop(), stmts.is_empty()) else {
+            return false;
+        };
+        let TableObject::TableName(name) = &ins.table else {
+            return false;
+        };
+        let parts: Vec<&str> = name
+            .0
+            .iter()
+            .filter_map(|p| match p {
+                ObjectNamePart::Identifier(i) => Some(i.value.as_str()),
+                ObjectNamePart::Function(_) => None,
+            })
+            .collect();
+        let Some(eng) = crate::engine::catalog::of(cat) else {
+            return false;
+        };
+        let names = crate::engine::plan::CatalogNames {
+            cat,
+            eng,
+            lower_case: self
+                .tenant
+                .as_deref()
+                .is_some_and(crate::tenant::session::TenantSession::lower_case_table_names),
+        };
+        let (db, table) = match parts.as_slice() {
+            [t] => (current, *t),
+            [d, t] => (names.db_by_name(d), *t),
+            _ => return false,
+        };
+        db.is_some_and(|db| names.stream(db, table).is_some())
     }
 
     /// The OK that answers `PREPARE` (`info` "Statement prepared") or
@@ -779,6 +841,10 @@ impl PassSession {
         // The arguments written in add to the text's depth.
         if let Err(e) = crate::limits::too_deep(&run) {
             return self.fail(out, &e).await.map(Some);
+        }
+        // `GET DIAGNOSTICS` reads the area this `EXECUTE` found (SE1764).
+        if let Some(get) = super::diag::parse_get_diagnostics(&run) {
+            return self.diag_get_found(cx, &get, more, out).await.map(Some);
         }
         let attrs = QueryAttrs::default();
         // The text runs in the database current when it was prepared, as on

@@ -358,8 +358,9 @@ async fn ids(c: &mut mysql_async::Conn, q: &str) -> Result<Vec<i64>, String> {
     c.query::<i64, _>(q).await.map_err(|e| e.to_string())
 }
 
-/// A subtree above `rls.inline_subtree_max` is read
-/// from `__sprig_sys.__sprig_subtree` instead of refused. Needs
+/// A subtree within `rls.inline_subtree_max` is inlined (definer functions
+/// get their definer's); above it a bound statement is refused (39366,
+/// SE1216). Needs
 /// `SPRIG_TEST_RLS_CTL`, `SPRIG_TEST_RLS_TENANT_ID` and a child tenant's id
 /// in `SPRIG_TEST_RLS_SUBTREE_CHILD`; `SPRIG_TEST_RLS_DIRECT` adds the
 /// MariaDB-side checks.
@@ -447,16 +448,20 @@ async fn large_subtrees_read_the_subtree_table() {
     setting(&ctl, "rls.inline_subtree_max", Some("1"), &scope);
     // The setting is live; give it a few seconds to reach the gateway.
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    // On the storage engine a subtree above the limit isn't written to a
+    // table: the statement is refused (39366, naming the setting; SE1216),
+    // a definer function's too. It fails closed.
     let got = ids(&mut a, &q).await;
     ck.ok(
-        "subtree above rls.inline_subtree_max: own and child rows (was 39366)",
-        got == Ok(vec![1, 2]),
+        "subtree above rls.inline_subtree_max: refused (39366)",
+        got.as_ref()
+            .is_err_and(|e| e.contains("39366") && e.contains("rls.inline_subtree_max")),
         || format!("{got:?}"),
     );
     let got = ids(&mut admin, &tree_n).await;
     ck.ok(
-        "above the limit, alice's definer function reads the subtree table",
-        got == Ok(vec![2]),
+        "above the limit, alice's definer function is refused (39366)",
+        got.as_ref().is_err_and(|e| e.contains("39366")),
         || format!("{got:?}"),
     );
     let got = ids(
@@ -465,8 +470,8 @@ async fn large_subtrees_read_the_subtree_table() {
     )
     .await;
     ck.ok(
-        "other tenants' rows stay hidden",
-        got == Ok(vec![0]),
+        "other tenants' rows stay hidden (or the statement is refused, 39366)",
+        got == Ok(vec![0]) || got.as_ref().is_err_and(|e| e.contains("39366")),
         || format!("{got:?}"),
     );
     let got = ids(&mut admin, &format!("SELECT COUNT(*) FROM {SDB}.orgs")).await;

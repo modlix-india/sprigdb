@@ -278,6 +278,10 @@ enum Bound {
     /// `INSERT ... SELECT` into an engine table: the query (the planner's)
     /// runs first, then its rows are inserted.
     InsertSelect(Box<(crate::engine::general::General, sqlparser::ast::Insert)>),
+    /// `INSERT ... SELECT` from `information_schema` into an engine table:
+    /// the query is the gateway's answer (`engine_infoschema`), run first,
+    /// then its rows are inserted (SE1763).
+    InsertInfoschema(Box<(String, sqlparser::ast::Insert)>),
     /// `INSERT ... VALUES` (or `ON DUPLICATE KEY UPDATE`) with scalar
     /// subqueries for values, `?` in their places: the subqueries (the
     /// planner's) run first (SE1472).
@@ -771,6 +775,128 @@ impl PassSession {
         Some((self.eng.temps.overlay(&cat), current))
     }
 
+    /// `e` as the servers answer it when it is 1146 for a table the session
+    /// has no privilege on at any level (the table, its database, every
+    /// database): 1142, for the statement's command (SE1775).
+    fn missing_denied(
+        &self,
+        cat: &TenantCatalog,
+        current: Option<DbId>,
+        sql: &[u8],
+        e: SprigError,
+    ) -> SprigError {
+        if e.protocol().mysql_errno != 1146 {
+            return e;
+        }
+        let Some((db, table)) = e
+            .message
+            .strip_prefix("Table '")
+            .and_then(|m| m.strip_suffix("' doesn't exist"))
+            .and_then(|m| m.split_once('.'))
+            .map(|(d, t)| (d.to_owned(), t.to_owned()))
+        else {
+            return e;
+        };
+        let _ = current;
+        let Some(ts) = self.tenant.as_deref() else {
+            return e;
+        };
+        let p = crate::tenant::authz::privileges(ts, cat);
+        if p.unrestricted() {
+            return e;
+        }
+        let Some(cp) = p.as_any().downcast_ref::<CompiledPrivileges>() else {
+            return e;
+        };
+        let lctn = ts.lower_case_table_names();
+        let db_key = database_key(&db, lctn);
+        let name_key =
+            sprig_catalog::ddl::object_key(sprig_catalog::store::ObjectKind::Table, &table, lctn);
+        let held = cp.actions_on(Target::Named {
+            db_key: &db_key,
+            name_key: &name_key,
+        });
+        let first = std::str::from_utf8(sql)
+            .ok()
+            .and_then(|t| t.split_whitespace().next())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_default();
+        let action = match first.as_str() {
+            "INSERT" | "REPLACE" => Action::Insert,
+            "UPDATE" => Action::Update,
+            "DELETE" => Action::Delete,
+            _ => Action::Select,
+        };
+        if held.has(action) {
+            return e;
+        }
+        sprig_auth::authz::account_sql::table_denied(
+            self.persona,
+            action.command(),
+            &ts.principal.user,
+            &ts.principal.client_ip.to_string(),
+            &db,
+            &table,
+        )
+    }
+
+    /// `INSERT ... SELECT` from `information_schema`: the gateway's answer
+    /// to the query `x.0` (as a `SELECT` of it would get), then the insert
+    /// of its rows, as text, into `x.1`'s table (SE1763).
+    async fn insert_infoschema_rows(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        cat: &Arc<TenantCatalog>,
+        current: Option<DbId>,
+        x: (String, sqlparser::ast::Insert),
+    ) -> Result<Box<Plan>> {
+        let (text, ins) = x;
+        let facts = self.session_facts(cx);
+        let answer = match Box::pin(self.engine_show_with(text.as_bytes(), Some(&facts))).await {
+            Some(a) => a?,
+            None => {
+                return Err(not_on_engine(
+                    "INSERT ... SELECT of this information_schema query",
+                ));
+            }
+        };
+        let width = answer.defs.len();
+        let mut rows = Vec::with_capacity(answer.rows.len());
+        for row in &answer.rows {
+            let vals = sprig_proto_mysql::resultset::decode_text_row(row, width)
+                .map_err(|_| SprigError::internal("engine: an information_schema answer row"))?;
+            rows.push(
+                vals.iter()
+                    .map(|v| match v {
+                        Some(b) => Datum::Str(Bytes::copy_from_slice(b)),
+                        None => Datum::Null,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let Some(eng) = catalog::of(cat) else {
+            return Err(not_on_engine("INSERT ... SELECT"));
+        };
+        let names = CatalogNames {
+            cat,
+            eng,
+            lower_case: self
+                .tenant
+                .as_deref()
+                .is_some_and(crate::tenant::session::TenantSession::lower_case_table_names),
+        };
+        let bcx = BindCtx {
+            tenant: cat.tenant,
+            names: &names,
+            current,
+            backslash: true, // the engine's text is default-mode SQL (engine_text)
+        };
+        let Some(p) = plan::bind_insert_rows(&bcx, &ins, &rows, width)? else {
+            return Err(not_on_engine("INSERT ... SELECT"));
+        };
+        Ok(Box::new(p))
+    }
+
     /// `INSERT ... SELECT`: runs the query `x.0` (checked as a `SELECT`)
     /// and gives the insert of its rows into `x.1`'s table.
     async fn insert_select_rows(
@@ -938,6 +1064,8 @@ impl PassSession {
         if let Some(ts) = self.tenant.as_deref() {
             info.user = format!("{}@{}", ts.principal.user, ts.principal.client_ip);
             info.current_user = format!("{}@{}", ts.principal.user, ts.principal.host);
+            // The session's active roles (SE1767).
+            info.current_role = crate::tenant::authz::current_role(ts, self.persona);
             // Bound by row-level security: the policy's predicate is
             // checked before anything the client wrote (SE1762).
             v.general.ordered_conditions = ts.catalog().is_some_and(|cat| {
@@ -1428,10 +1556,18 @@ impl PassSession {
                     return Err(e);
                 };
                 let query = Statement::Query(src);
-                return match crate::engine::general::bind_view(&cx, &query, None)? {
-                    Some(g) => Ok(Bound::InsertSelect(Box::new((g, ins)))),
-                    None => Err(e),
-                };
+                if let Some(g) = crate::engine::general::bind_view(&cx, &query, None)? {
+                    return Ok(Bound::InsertSelect(Box::new((g, ins))));
+                }
+                // A query of `information_schema`: the gateway answers it
+                // (SE1763).
+                let text = query.to_string();
+                if crate::engine::infoschema::reads_tables(&text)
+                    || crate::engine::infoschema::reads_extra(&text)
+                {
+                    return Ok(Bound::InsertInfoschema(Box::new((text, ins))));
+                }
+                return Err(e);
             }
             // `INSERT ... VALUES` with scalar subqueries for values: they
             // are the planner's (SE1472).
@@ -1942,6 +2078,27 @@ impl PassSession {
             }
             Ok(())
         };
+        // A `*` names every column: a missing column privilege under it
+        // is the table's 1142 on both servers (SE1773).
+        if let Op::Select { out } = &plan.op
+            && !table_level.has(Action::Select)
+            && out.iter().any(|o| {
+                o.star
+                    && !cp
+                        .columns
+                        .get(&(def.object, def.columns[o.col].name.to_lowercase()))
+                        .is_some_and(|a| a.has(Action::Select))
+            })
+        {
+            return Err(sprig_auth::authz::account_sql::table_denied(
+                self.persona,
+                Action::Select.command(),
+                &ts.principal.user,
+                &client_host,
+                &String::from_utf8_lossy(&plan.db_name),
+                &def.name,
+            ));
+        }
         match &plan.op {
             Op::Select { .. } | Op::Delete => need(Action::Select, &plan.read)?,
             Op::Insert { .. } => need(Action::Insert, &plan.written)?,
@@ -2909,6 +3066,12 @@ impl PassSession {
         {
             return Ok(Some(step));
         }
+        // MariaDB's `BEGIN NOT ATOMIC ... END` (SE1765).
+        if let Some(r) =
+            Box::pin(self.engine_sql_block(cx, logical.unwrap_or(sql), more, format, out)).await
+        {
+            return r.map(Some);
+        }
         // `LOAD DATA LOCAL INFILE` into an engine table.
         if let Some(step) =
             Box::pin(self.engine_load_data(cx, cat, current, sql, more, out)).await?
@@ -3050,6 +3213,15 @@ impl PassSession {
                     Err(e) => return self.fail(out, &e).await.map(Some),
                 }
             }
+            Ok(Bound::InsertInfoschema(x)) => {
+                match Box::pin(self.insert_infoschema_rows(cx, cat, current, *x)).await {
+                    Ok(p) => {
+                        from_select = Some(false);
+                        p
+                    }
+                    Err(e) => return self.fail(out, &e).await.map(Some),
+                }
+            }
             Ok(Bound::Elsewhere { tables }) => {
                 if !self.eng.txn.is_open() {
                     let Some(e) = self.xa_held_refusal().filter(|_| tables) else {
@@ -3096,7 +3268,13 @@ impl PassSession {
                 }
                 return Ok(None);
             }
-            Err(e) => return self.fail(out, &e).await.map(Some),
+            Err(e) => {
+                // A table that doesn't exist, named by a session with no
+                // privilege on that name: the servers deny it first (1142,
+                // SE1775), so a missing table isn't told from a hidden one.
+                let e = self.missing_denied(cat, current, sql, e);
+                return self.fail(out, &e).await.map(Some);
+            }
         };
         let mut plan = plan;
         match self.engine_row_check(cx, cat, &plan).await {
@@ -3327,7 +3505,7 @@ impl PassSession {
                 .map(Some);
             }
             Bound::Elsewhere { .. } => return Ok(None),
-            Bound::InsertSelect(_) => {
+            Bound::InsertSelect(_) | Bound::InsertInfoschema(_) => {
                 return Err(not_on_engine("INSERT ... SELECT as a prepared statement"));
             }
             Bound::InsertValues(_) => {

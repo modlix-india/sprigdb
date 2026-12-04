@@ -21,16 +21,17 @@
 //! ```
 //!
 //! A backfill or publish that fails drops the new indexes and answers its
-//! error. A gateway that dies in between leaves `IGNORED` indexes that
-//! writes keep, and the mark: the next process of the same node finishes
-//! the build when the tenant's first engine statement arrives
-//! ([`resume_once`]), and on any node `ALTER TABLE t ALTER INDEX k NOT
-//! IGNORED` (or `VISIBLE`) writes the missing entries before it makes the
-//! index public. A full-text or spatial index, and any other change in the
+//! error, unless the failure is a leadership move: then the build is left
+//! to the next leader (N2P-9). A gateway that dies in between leaves
+//! `IGNORED` indexes that writes keep, and the table's job record
+//! (`engine::ddljob`), whose heartbeat stops: the node leading the tenant
+//! takes it over once it has been quiet for 30 s, at a tenant statement
+//! ([`resume_once`], at most every 30 s per tenant), and on any node `ALTER
+//! TABLE t ALTER INDEX k NOT IGNORED` (or `VISIBLE`) writes the missing
+//! entries before it makes the index public. A full-text or spatial index, and any other change in the
 //! same statement, take the usual path (the change holds the table while
 //! it writes the entries).
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -238,11 +239,30 @@ async fn finish(
     }
     let eng = crate::engine::engine()?;
     let mut object = None;
+    // The job's heartbeat while it runs (SE1660): a quiet job is taken
+    // over by the node leading the tenant.
+    let beat = std::sync::Arc::new(tokio::sync::Notify::new());
     let r = async {
         let cat = svc.cache.get(tenant, Freshness::Latest).await?;
         let def = crate::autoindex::ddl::table_def(svc, &cat, db, table)
             .ok_or_else(|| SprigError::internal(format!("table {db}.{table} went")))?;
         object = crate::engine::object_of(&def).ok();
+        if let Some(o) = object {
+            let stop = Arc::clone(&beat);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = stop.notified() => return,
+                        () = tokio::time::sleep(crate::engine::ddljob::BEAT) => {}
+                    }
+                    match eng.beat_ddl_job(tenant.0, o).await {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(e) => tracing::debug!(%tenant, object = o, error = %e, "online build heartbeat not written"),
+                    }
+                }
+            });
+        }
         let cache = svc.cache.clone();
         let (d, t) = (db.to_owned(), table.to_owned());
         let svc2 = Arc::clone(svc);
@@ -272,6 +292,16 @@ async fn finish(
         crate::autoindex::ddl::alter_published(svc, tenant, db, table, &clause, WAIT, false).await
     }
     .await;
+    beat.notify_one();
+    if r.is_err()
+        && let Some(o) = object
+        && crate::node_engine::table_led_elsewhere(tenant.0, o)
+    {
+        // A leadership move: the job's record stays, and the next leader
+        // carries the build on (N2P-9: moves aren't excluded).
+        tracing::info!(%tenant, db, table, "online index build stopped by a leadership move; the next leader finishes it");
+        return r;
+    }
     if let Err(e) = &r {
         tracing::warn!(%tenant, db, table, error = %e, "online index build failed; its indexes are dropped");
         let clause = built
@@ -356,41 +386,57 @@ async fn resume_named(
         .collect();
     if rest.is_empty() {
         eng.unmark_online(tenant.0, object).await
+    } else if let Some(mut job) = eng.ddl_job(tenant.0, object)? {
+        job.indexes = rest.iter().map(|s| (*s).to_owned()).collect();
+        eng.put_ddl_job(tenant.0, &job).await
     } else {
-        eng.mark_online(tenant.0, object, &rest).await
+        Ok(())
     }
 }
 
-/// Once per tenant and process (the tenant's first engine statement):
-/// the online builds an earlier process of this node left unfinished are
-/// finished in the background (their indexes' entries written, then made
-/// public), and marks naming no unfinished index go.
+/// How often a tenant's statements look for online builds to take over.
+const RESUME_EVERY: Duration = Duration::from_secs(30);
+
+/// At a tenant's engine statement, at most every 30 s per tenant and
+/// process: the online builds whose owner went quiet (an earlier process
+/// of this node, or a node that no longer leads the tenant: SE1660) are
+/// taken over and finished in the background (their indexes' entries
+/// written, then made public), and records naming no unfinished index go.
 pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalog) {
-    static DONE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<u64, std::time::Instant>>> =
+        OnceLock::new();
     let tenant = cat.tenant;
-    if !DONE
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(tenant.0)
     {
-        return;
+        let mut seen = SEEN
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        if seen
+            .get(&tenant.0)
+            .is_some_and(|t| now.duration_since(*t) < RESUME_EVERY)
+        {
+            return;
+        }
+        seen.insert(tenant.0, now);
     }
     let Ok(eng) = crate::engine::engine() else {
         return;
     };
-    let marks = match eng.online_marks(tenant.0) {
+    let jobs = match eng.ddl_jobs(tenant.0) {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!(%tenant, error = %e, "online build marks not read");
+            tracing::warn!(%tenant, error = %e, "online schema change jobs not read");
             return;
         }
     };
+    let now = crate::engine::ddljob::now_ms();
     let mut work = Vec::new();
-    for (object, owner, names) in marks {
-        if !crate::engine::temp::orphaned(&owner) {
+    for job in jobs {
+        if !job.abandoned(now) {
             continue;
         }
+        let (object, names) = (job.object, job.indexes.clone());
         let row = cat.objects.iter().find(|o| {
             u64::from(object) == o.object_id.0
                 && o.kind == sprig_catalog::ObjectKind::Table
@@ -398,14 +444,23 @@ pub(in crate::exec) fn resume_once(svc: &Arc<TenantServices>, cat: &TenantCatalo
         });
         let place =
             row.and_then(|o| Some((cat.databases.get(o.db_id)?.name.clone(), o.name.clone())));
-        work.push((object, place, names));
+        work.push((job, object, place, names));
     }
     if work.is_empty() {
         return;
     }
     let svc = Arc::clone(svc);
     tokio::spawn(async move {
-        for (object, place, names) in work {
+        for (job, object, place, names) in work {
+            // Taken over only if no other node took it first.
+            match eng.adopt_ddl_job(tenant.0, &job).await {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%tenant, object, error = %e, "an online schema change job wasn't taken over");
+                    continue;
+                }
+            }
             let unfinished = match &place {
                 Some((db, table)) => {
                     let cat = svc.cache.get(tenant, Freshness::Latest).await;

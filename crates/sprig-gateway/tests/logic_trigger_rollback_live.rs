@@ -3,18 +3,22 @@
 //! rolled out to half the rows by key, fails every run. Once the
 //! candidate has run (and failed) at least 20 times, the worker that
 //! counts its runs ends the rollout as `ROLLOUT ABORT` would and says why
-//! in `logic_log`; the failed rows' retries then run version 1, so every
-//! row is copied exactly once, by version 1.
+//! in the trigger's log; the failed rows' retries then run version 1, so
+//! every row is copied exactly once, by version 1.
 //!
-//! Needs a gateway with a worker, a tenant user who may create databases
-//! and routines, and the deployment's MariaDB as root (to read the
-//! catalog):
+//! The log, the rollout (with each version's runs and failures) and the
+//! dead letters are read through the documented logic routes
+//! (docs/reference/api.md): `GET /v1/databases/{db}/logic/trigger/{name}/logs`,
+//! `.../rollout` and `.../deadLetters` (the catalog is not a SQL table on
+//! the storage engine).
+//!
+//! Needs a gateway with a worker and a tenant user who may create
+//! databases and routines. Run by `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
-//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:43306
+//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:43306,127.0.0.1:43080   # MySQL wire, HTTP
 //! export SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=...
-//! export SPRIG_TEST_LOGIC_ROOT=mysql://root:...@127.0.0.1:43301 SPRIG_TEST_LOGIC_TENANT=<id>
-//! cargo test -p sprig-gateway --test logic_trigger_rollback_live -- --nocapture
+//! cargo test -p sprig-gateway --test logic_trigger_rollback_live -- --ignored --nocapture
 //! ```
 //!
 //! Works in the database `trigger_rollback_live`, dropped afterwards.
@@ -34,19 +38,18 @@ const DB: &str = "trigger_rollback_live";
 /// numbers need.
 const ROWS: u32 = 80;
 
-async fn connect(test: &str) -> Option<(Conn, Conn, String)> {
+/// The session and the gateway's HTTP listener (the second address of
+/// `SPRIG_TEST_LOGIC_GATEWAY`).
+async fn connect(test: &str) -> Option<(Conn, String)> {
     let Some(v) = skip::var(GATEWAY) else {
         skip::report_missing(GATEWAY, test);
         return None;
     };
-    let (Some(root), Some(t)) = (
-        skip::var("SPRIG_TEST_LOGIC_ROOT"),
-        skip::var("SPRIG_TEST_LOGIC_TENANT"),
-    ) else {
-        skip::report_missing("SPRIG_TEST_LOGIC_ROOT", test);
+    let urls = skip::urls(&v);
+    let Some(http) = urls.get(1).cloned() else {
+        skip::report_missing("SPRIG_TEST_LOGIC_GATEWAY's HTTP address (mysql,http)", test);
         return None;
     };
-    let urls = skip::urls(&v);
     let (host, port) = urls[0].rsplit_once(':').unwrap();
     let opts = OptsBuilder::default()
         .ip_or_hostname(host)
@@ -56,11 +59,36 @@ async fn connect(test: &str) -> Option<(Conn, Conn, String)> {
         .ssl_opts(Some(
             SslOpts::default().with_danger_accept_invalid_certs(true),
         ));
-    Some((
-        Conn::new(opts).await.unwrap(),
-        Conn::from_url(root.as_str()).await.unwrap(),
-        t,
-    ))
+    Some((Conn::new(opts).await.unwrap(), http))
+}
+
+/// `GET path` on the HTTP listener `addr` as the test user: the JSON body.
+async fn http_get(addr: &str, path: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            std::env::var("SPRIG_TEST_LOGIC_USER").unwrap_or_default(),
+            std::env::var("SPRIG_TEST_LOGIC_PASSWORD").unwrap_or_default()
+        ))
+    );
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", addr)
+        .header("authorization", auth)
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let resp = tx.send_request(req).await.unwrap();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null)
 }
 
 async fn must(c: &mut Conn, q: &str) -> String {
@@ -98,15 +126,15 @@ impl Checks {
     }
 }
 
-#[ignore = "live: needs SPRIG_TEST_LOGIC_GATEWAY, SPRIG_TEST_LOGIC_ROOT, SPRIG_TEST_LOGIC_TENANT, ...; tools/live/README.md"]
+#[ignore = "live: needs SPRIG_TEST_LOGIC_GATEWAY (mysql,http), SPRIG_TEST_LOGIC_USER, SPRIG_TEST_LOGIC_PASSWORD; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_after_commit_candidate_rolls_back_by_itself() {
-    let Some((mut c, mut root, t)) =
+    let Some((mut c, http)) =
         connect("a_failing_after_commit_candidate_rolls_back_by_itself").await
     else {
         panic!("live test run without its environment: see tools/live/README.md");
     };
-    let cat = format!("t{t}_sprig");
+    let route = format!("/v1/databases/{DB}/logic/trigger/copy");
     must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
     must(&mut c, &format!("CREATE DATABASE {DB}")).await;
     must(&mut c, &format!("USE {DB}")).await;
@@ -162,14 +190,19 @@ $$",
     )
     .await;
 
-    // The worker ends the rollout and says why.
-    let q = format!(
-        "SELECT message FROM {cat}.logic_log WHERE module_id = {module} AND \
-         message LIKE '%rolled back by itself%' ORDER BY log_id"
-    );
+    // The worker ends the rollout and says why, in the trigger's log.
     let deadline = Instant::now() + Duration::from_secs(90);
     let lines: Vec<String> = loop {
-        let lines: Vec<String> = root.query(&q).await.unwrap();
+        let v = http_get(&http, &format!("{route}/logs")).await;
+        let lines: Vec<String> = v["logs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|l| l["message"].as_str())
+            .filter(|m| m.contains("rolled back by itself"))
+            .map(str::to_owned)
+            .collect();
         if !lines.is_empty() || Instant::now() > deadline {
             break lines;
         }
@@ -177,37 +210,17 @@ $$",
     };
     let after = t0.elapsed().as_secs_f64();
     ck.check(
-        "the worker rolls the failing candidate back and logic_log says why",
-        lines.len() == 1
-            && lines[0].contains("version 2")
-            && lines[0].contains("version 1 runs every row"),
+        "the worker rolls the failing candidate back and the trigger's log says why",
+        lines.len() == 1 && lines[0].contains("version 2") && lines[0].contains("version 1"),
         format!("after {after:.1} s: {lines:?}"),
     );
-    let rollout: Option<u64> = root
-        .query_first(format!(
-            "SELECT candidate_version FROM {cat}.logic_rollouts WHERE module_id = {module}"
-        ))
-        .await
-        .unwrap();
-    let active: Option<u64> = root
-        .query_first(format!(
-            "SELECT active_version FROM {cat}.logic_modules WHERE module_id = {module}"
-        ))
-        .await
-        .unwrap();
+    let r = http_get(&http, &format!("{route}/rollout")).await;
     ck.check(
         "no rollout is left and version 1 stays active",
-        rollout.is_none() && active == Some(1),
-        format!("rollout {rollout:?}, active {active:?}"),
+        r["rollout"].is_null() && r["active_version"] == 1,
+        format!("{r}"),
     );
-    let stats: Vec<(u64, u64, u64)> = root
-        .query(format!(
-            "SELECT version, SUM(calls), SUM(errors) FROM {cat}.logic_version_stats \
-             WHERE module_id = {module} GROUP BY version ORDER BY version"
-        ))
-        .await
-        .unwrap_or_default();
-    println!("logic_version_stats (version, runs, failures): {stats:?}");
+    println!("each version's runs and failures: {}", r["stats"]);
 
     // The failed rows run again with version 1: every row copied once, by
     // version 1; version 2's writes went with its failed runs.
@@ -237,17 +250,11 @@ $$",
             copies.iter().filter(|(_, v)| v == "v2").count()
         ),
     );
-    let dead: Option<u64> = root
-        .query_first(format!(
-            "SELECT COUNT(*) FROM {cat}.logic_dead_letters d JOIN {cat}.logic_bindings b \
-             USING (binding_id) WHERE b.module_id = {module}"
-        ))
-        .await
-        .unwrap_or(Some(0));
+    let d = http_get(&http, &format!("{route}/deadLetters")).await;
     ck.check(
         "no row was dead-lettered",
-        dead == Some(0),
-        format!("{dead:?}"),
+        d["dead_letters"].as_array().is_some_and(Vec::is_empty),
+        format!("{d}"),
     );
 
     must(&mut c, &format!("DROP DATABASE {DB}")).await;

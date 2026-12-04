@@ -1,18 +1,29 @@
-//! Compiled `db.call` and `db.publish` through a live gateway, in every
-//! place they compile: functions and procedures (each compared with the
-//! same body in the engine tier), a validation, an after-commit trigger;
-//! a callee mid-rollout; `EXECUTE` and table rights; the check on
-//! redeploying a callee; and a timing of compiled against engine-tier
-//! calls. Sink transforms have no `db` (39219), so neither applies there.
+//! `db.call` and `db.publish` through a live gateway, in every place they
+//! run: functions and procedures (the default placement compared with the
+//! same body under `SPRIG_TIER = 'engine'`), a validation, an after-commit
+//! trigger; a stream's largest record and a compacted stream's key; a
+//! callee mid-rollout; `EXECUTE` and table rights (`SQL SECURITY DEFINER`
+//! code is refused at deploy, 39862, as the engine tier can't run it); a
+//! callee's new version
+//! reaching its callers at once. Sink transforms have no `db` (39219), so
+//! neither applies there.
+//!
+//! On SprigDB's storage engine every version runs in the engine tier (the
+//! deploy notes say `tier engine`), so `db.call` runs `CALL` through the
+//! caller's session and a validation is checked before each row is written
+//! (docs/data-models/logic.md). What was particular to code compiled into
+//! MariaDB in the earlier layout isn't checked: the refusal of a callee
+//! redeploy that compiled callers no longer fit (39875), and compiled calls
+//! being faster.
 //!
 //! Needs a gateway with workers (triggers and stream sequencers run in a
 //! worker) and a tenant user who may create databases, routines, streams
-//! and users:
+//! and users. Run by `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
 //! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:47306
 //! export SPRIG_TEST_LOGIC_USER=r7dcacme.app SPRIG_TEST_LOGIC_PASSWORD=...
-//! cargo test -p sprig-gateway --test logic_db_call_live -- --nocapture --test-threads 1
+//! cargo test -p sprig-gateway --test logic_db_call_live -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! Works in the database `r7dc_live` and the users `r7dc_u1`, `r7dc_u2`,
@@ -23,7 +34,6 @@
     clippy::expect_used,
     clippy::too_many_lines,
     clippy::many_single_char_names,
-    clippy::cast_precision_loss,
     missing_docs
 )]
 
@@ -46,6 +56,11 @@ fn user() -> (String, String) {
 }
 
 async fn connect_as(test: &str, who: Option<(&str, &str)>) -> Option<Conn> {
+    connect_in(test, who, who.map(|_| DB)).await
+}
+
+/// As [`connect_as`], with `db` as the session's database.
+async fn connect_in(test: &str, who: Option<(&str, &str)>, db: Option<&str>) -> Option<Conn> {
     let Some(v) = skip::var(GATEWAY) else {
         skip::report_missing(GATEWAY, test);
         return None;
@@ -66,7 +81,7 @@ async fn connect_as(test: &str, who: Option<(&str, &str)>) -> Option<Conn> {
         .tcp_port(port.parse().unwrap())
         .user(Some(u))
         .pass(Some(p))
-        .db_name(who.map(|_| DB))
+        .db_name(db)
         .ssl_opts(Some(
             SslOpts::default().with_danger_accept_invalid_certs(true),
         ));
@@ -135,8 +150,8 @@ impl Checks {
     }
 }
 
-/// The row of a call with its values sorted (column order differs
-/// between a compiled and an engine-tier wrapper only by name).
+/// The row of a call with its values sorted (the column order of an
+/// object's fields isn't fixed).
 fn sorted(r: Result<Rows, (u16, String)>) -> Result<Rows, u16> {
     r.map(|rows| {
         rows.into_iter()
@@ -149,8 +164,8 @@ fn sorted(r: Result<Rows, (u16, String)>) -> Result<Rows, u16> {
     .map_err(|(n, _)| n)
 }
 
-/// The caller's body; `{src}` tells the compiled and engine copies apart
-/// in `audit`, `{s}` is the stream it publishes to.
+/// The caller's body; `{src}` tells the two copies apart in `audit`, `{s}`
+/// is the stream it publishes to.
 const CALLER: &str = "export default function (x) {
   const p = db.call('price', x);
   let took = -1;
@@ -174,8 +189,8 @@ const CALLER: &str = "export default function (x) {
 
 #[ignore = "live: needs SPRIG_TEST_LOGIC_GATEWAY, SPRIG_TEST_LOGIC_USER, SPRIG_TEST_LOGIC_PASSWORD; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compiled_calls_and_publishes_run_the_same_everywhere() {
-    let Some(mut c) = connect_as("compiled_calls_and_publishes", None).await else {
+async fn db_calls_and_publishes_run_the_same_everywhere() {
+    let Some(mut c) = connect_as("db_calls_and_publishes", None).await else {
         panic!("live test run without its environment: see tools/live/README.md");
     };
     let started = Instant::now();
@@ -228,13 +243,13 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
         let r = sql(&mut c, q).await;
         let n = notes(&mut c).await;
         ck.check(
-            &format!("callee compiles: {}", &q[..30]),
-            r.is_ok() && n.contains("mariadb"),
+            &format!("callee deploys, tier engine: {}", &q[..30]),
+            r.is_ok() && n.contains("tier engine"),
             format!("{r:?} / {n}"),
         );
     }
 
-    // ---- callers: compiled and engine tier --------------------------------------
+    // ---- callers: the default placement and SPRIG_TIER = 'engine' --------------------
     let body_c = CALLER.replace("{src}", "c").replace("{s}", "ev_c");
     let body_e = CALLER.replace("{src}", "e").replace("{s}", "ev_e");
     let r = sql(
@@ -244,8 +259,8 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
     .await;
     let n = notes(&mut c).await;
     ck.check(
-        "a procedure with db.call and db.publish compiles into MariaDB",
-        r.is_ok() && n.contains("mariadb"),
+        "a procedure with db.call and db.publish deploys, tier engine",
+        r.is_ok() && n.contains("tier engine"),
         format!("{r:?} / {n}"),
     );
     let r = sql(
@@ -281,11 +296,11 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
         if a == b && stock_c == stock_e {
             same += 1;
         } else {
-            println!("  differ: x = {x}: compiled {a:?} {stock_c:?}, engine {b:?} {stock_e:?}");
+            println!("  differ: x = {x}: auto {a:?} {stock_c:?}, engine {b:?} {stock_e:?}");
         }
     }
     ck.check(
-        "compiled and engine-tier callers answer the same and leave the same stock",
+        "both callers answer the same and leave the same stock",
         same == calls.len(),
         format!("{same} of {}", calls.len()),
     );
@@ -323,14 +338,11 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
     );
 
     // ---- a size limit and a compacted stream ----------------------------------
-    must(
-        &mut c,
-        &format!("ALTER DATABASE {DB} SPRIG SET (stream.max_message_bytes = 100)"),
-    )
-    .await;
+    // The stream's largest record is 1 MiB by default (its Kafka topic config
+    // `max.message.bytes`; docs/data-models/streams.md). (The earlier MariaDB
+    // layout's `stream.max_message_bytes` setting isn't one on the engine.)
     let pubs = "export default function (n) {
-      let v = '';
-      for (let k = 0; k < n; k++) v = v + '0123456789';
+      const v = '0123456789'.repeat(n);
       let out = '';
       try { db.publish('latest_s', null, 'v'); } catch (e) { out = out + 'nokey;'; }
       try { db.publish('ev_c', 'k', v); out = out + 'sent;'; } catch (e) { out = out + 'big;'; }
@@ -348,23 +360,32 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
         ),
     )
     .await;
-    // The record is key and value together: 1 + n0 bytes, so 9 fits and
-    // 10 is one byte over in both tiers.
-    for n in [2, 6, 9, 10, 11] {
+    // The record is key and value together: 1 + n0 bytes, so 100,000 tens
+    // fit and 110,000 are over in both.
+    for n in [2, 100_000, 110_000] {
         let a = sorted(sql(&mut c, &format!("CALL pubs_c({n})")).await);
         let b = sorted(sql(&mut c, &format!("CALL pubs_e({n})")).await);
-        println!("  {n}0 bytes: compiled {a:?}, engine {b:?}");
+        println!("  {n}0 bytes: auto {a:?}, engine {b:?}");
         ck.check(
-            &format!("a {n}0-byte value: the same answer in both tiers"),
+            &format!("a {n}0-byte value: the same answer from both"),
             a == b,
             format!("{a:?} / {b:?}"),
         );
     }
     for tier in ["c", "e"] {
-        let r = sql(&mut c, &format!("CALL pubs_{tier}(10)")).await;
+        let r = sql(&mut c, &format!("CALL pubs_{tier}(110000)")).await;
         ck.check(
-            &format!("a publish above stream.max_message_bytes is caught as 39944 ({tier})"),
+            &format!(
+                "a publish above the stream's largest record (39944) and a keyless one on a \
+                 compacted stream (39955) are caught ({tier})"
+            ),
             format!("{r:?}").contains("big;") && format!("{r:?}").contains("nokey;"),
+            format!("{r:?}"),
+        );
+        let r = sql(&mut c, &format!("CALL pubs_{tier}(100000)")).await;
+        ck.check(
+            &format!("a publish within it is sent ({tier})"),
+            format!("{r:?}").contains("sent;"),
             format!("{r:?}"),
         );
     }
@@ -411,7 +432,7 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
     }
     println!("  candidate picked per user: {versions:?}");
     ck.check(
-        "mid-rollout, each user's compiled call reaches the version its own CALL gets",
+        "mid-rollout, each user's db.call reaches the version its own CALL gets",
         agree == USERS.len(),
         format!("{agree} of {}", USERS.len()),
     );
@@ -435,33 +456,16 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
         };
         let through = must(&mut uc, "CALL via(7)").await;
         ck.check(
-            &format!("after ROLLOUT {stage} the compiled call follows ({want})"),
+            &format!("after ROLLOUT {stage} the db.call follows ({want})"),
             through[0].iter().flatten().any(|v| v == want),
             format!("{through:?}"),
         );
     }
 
-    // ---- redeploying a callee that compiled code calls -------------------------
-    let r = sql(
-        &mut c,
-        "CREATE OR REPLACE FUNCTION price(id INT, extra INT) LANGUAGE javascript AS $$ return { price: id }; $$",
-    )
-    .await;
-    ck.check(
-        "a callee taking other parameters is refused (39875) naming its compiled callers",
-        matches!(&r, Err((39875, m)) if m.contains("calls_c") && m.contains("via")),
-        format!("{r:?}"),
-    );
-    let r = sql(
-        &mut c,
-        "CREATE OR REPLACE FUNCTION price(id INT) LANGUAGE javascript WITH (SPRIG_TIER = 'engine') AS $$ return { price: id, stock: 0, cheap: false }; $$",
-    )
-    .await;
-    ck.check(
-        "a callee moving to the engine tier is refused (39875)",
-        matches!(&r, Err((39875, _))),
-        format!("{r:?}"),
-    );
+    // ---- redeploying a callee ---------------------------------------------------
+    // (Refusing a redeploy that compiled callers no longer fit, 39875, was
+    // the earlier MariaDB layout's: a db.call on the engine finds the callee
+    // when it runs.)
     let r = sql(
         &mut c,
         "CREATE OR REPLACE FUNCTION price(id INT) LANGUAGE javascript AS $$
@@ -473,7 +477,7 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
     .await;
     let through = must(&mut c, "CALL via(7)").await;
     ck.check(
-        "the same signature deploys, and the compiled caller gets the new version at once",
+        "a new version deploys, and its caller gets it at once",
         r.is_ok() && through[0].iter().flatten().any(|v| v == "401"),
         format!("{r:?} / {through:?}"),
     );
@@ -494,34 +498,41 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
         "CREATE FUNCTION via_e(x INT) LANGUAGE javascript WITH (SPRIG_TIER = 'engine') AS $$ const r = db.call('price', x); return { p: r.fields.price }; $$",
     )
     .await;
-    must(
+    // The engine tier can't run SQL SECURITY DEFINER code: refused at deploy
+    // (docs/data-models/logic.md, "Two tiers"; the earlier MariaDB layout
+    // compiled it).
+    let r = sql(
         &mut c,
         "CREATE FUNCTION via_d(x INT) SQL SECURITY DEFINER LANGUAGE javascript AS $$ const r = db.call('price', x); return { p: r.fields.price }; $$",
     )
     .await;
+    ck.check(
+        "a SQL SECURITY DEFINER function is refused at deploy (39862)",
+        matches!(&r, Err((39862, _))),
+        format!("{r:?}"),
+    );
     // Rights are checked when the session's grants refresh.
     tokio::time::sleep(Duration::from_secs(2)).await;
     if let Some(mut u1) = connect_as("rights", Some((USERS[1], USER_PASS))).await {
         let a = sql(&mut u1, "CALL via(7)").await.map_err(|e| e.0);
         let b = sql(&mut u1, "CALL via_e(7)").await.map_err(|e| e.0);
         ck.check(
-            "a caller without SELECT: the invoker's callee is refused in both tiers alike",
+            "a caller without SELECT: the invoker's callee is refused by both callers alike",
             a.is_err() && a.as_ref().err() == b.as_ref().err(),
-            format!("compiled {a:?} / engine {b:?}"),
-        );
-        let d = sql(&mut u1, "CALL via_d(7)").await;
-        ck.check(
-            "a SQL SECURITY DEFINER caller calls with its definer's rights",
-            d.as_ref()
-                .is_ok_and(|rows| rows[0].iter().flatten().any(|v| v == "401")),
-            format!("{d:?}"),
+            format!("auto {a:?} / engine {b:?}"),
         );
     }
-    if let Some(mut u2) = connect_as("rights", Some((USERS[2], USER_PASS))).await {
-        let a = sql(&mut u2, "CALL via(7)").await.map_err(|e| e.0);
-        let b = sql(&mut u2, "CALL via_e(7)").await.map_err(|e| e.0);
+    // Without any privilege on the database, the session can't make it its
+    // database (1044, as on MySQL): the calls name it.
+    if let Some(mut u2) = connect_in("rights", Some((USERS[2], USER_PASS)), None).await {
+        let a = sql(&mut u2, &format!("CALL {DB}.via(7)"))
+            .await
+            .map_err(|e| e.0);
+        let b = sql(&mut u2, &format!("CALL {DB}.via_e(7)"))
+            .await
+            .map_err(|e| e.0);
         ck.check(
-            "a caller without EXECUTE is refused (1370) in both tiers",
+            "a caller without EXECUTE is refused (1370) by both callers",
             a == Err(1370) && b == Err(1370),
             format!("{a:?} / {b:?}"),
         );
@@ -540,8 +551,8 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
     .await;
     let n = notes(&mut c).await;
     ck.check(
-        "a validation calling other code compiles (BEFORE triggers)",
-        r.is_ok() && n.contains("trigger"),
+        "a validation calling other code deploys, checked before each row is written",
+        r.is_ok() && n.contains("checked before each row is written"),
         format!("{r:?} / {n}"),
     );
     for (q, want) in [
@@ -595,8 +606,8 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
     .await;
     let n = notes(&mut c).await;
     ck.check(
-        "an after-commit trigger with db.call and db.publish compiles",
-        r.is_ok() && n.contains("mariadb"),
+        "an after-commit trigger with db.call and db.publish deploys, tier engine",
+        r.is_ok() && n.contains("tier engine") && n.contains("after-commit trigger"),
         format!("{r:?} / {n}"),
     );
     for id in 20..24 {
@@ -615,59 +626,8 @@ async fn compiled_calls_and_publishes_run_the_same_everywhere() {
         format!("{t:?} / {a:?}"),
     );
 
-    // ---- timing ---------------------------------------------------------------------
-    // Callers making 3 and 20 calls of `check`, compiled and in the engine
-    // tier, each called 200 times over one connection, twice.
-    for n in [3, 20] {
-        for (suffix, tier) in [("", ""), ("_e", " WITH (SPRIG_TIER = 'engine')")] {
-            must(
-                &mut c,
-                &format!(
-                    "CREATE FUNCTION sum{n}{suffix}(x INT) LANGUAGE javascript{tier} AS $$
-                       let s = 0;
-                       for (let k = 0; k < {n}; k++) {{ const r = db.call('check', x + k); s += r.fields.v; }}
-                       return {{ s }};
-                     $$"
-                ),
-            )
-            .await;
-        }
-    }
-    let mut timing: Vec<(String, f64)> = Vec::new();
-    for f in ["sum3", "sum3_e", "sum20", "sum20_e"]
-        .iter()
-        .cycle()
-        .take(8)
-    {
-        let n = 200;
-        let t0 = Instant::now();
-        for i in 0..n {
-            must(&mut c, &format!("CALL {f}({})", 1 + i % 50)).await;
-        }
-        timing.push((
-            (*f).to_owned(),
-            t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n),
-        ));
-    }
-    let best = |name: &str| {
-        timing
-            .iter()
-            .filter(|(f, _)| f == name)
-            .map(|(_, t)| *t)
-            .fold(f64::MAX, f64::min)
-    };
-    for n in [3, 20] {
-        let (a, b) = (best(&format!("sum{n}")), best(&format!("sum{n}_e")));
-        println!(
-            "  timing: {n} nested calls per CALL: compiled {a:.3} ms, engine tier {b:.3} ms ({:.1}x)",
-            b / a
-        );
-        ck.check(
-            &format!("a compiled caller making {n} calls is faster than the engine tier's"),
-            a < b,
-            format!("{a} vs {b}"),
-        );
-    }
+    // (The earlier MariaDB layout's timing of compiled callers against the
+    // engine tier's has no counterpart: every caller runs in the engine.)
 
     for u in USERS {
         let _ = sql(&mut c, &format!("DROP USER IF EXISTS '{u}'@'%'")).await;

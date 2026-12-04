@@ -174,6 +174,55 @@ pub(in crate::exec) fn kept<I: IntoIterator<Item = LocalWarning>>(
     (v, extra)
 }
 
+/// `GET [CURRENT | STACKED] DIAGNOSTICS ...` read from a statement's text.
+#[derive(Debug)]
+pub(in crate::exec) struct GetDiagnostics {
+    stacked: bool,
+    condition: Option<String>,
+    items: Vec<crate::engine::routine::parse::DiagItem>,
+}
+
+/// The statement as `GET DIAGNOSTICS`, read with stored code's parser;
+/// `None` for any other statement (or one it can't read: the usual path
+/// answers it).
+pub(in crate::exec) fn parse_get_diagnostics(text: &[u8]) -> Option<GetDiagnostics> {
+    use crate::engine::routine::parse::{P, Stmt};
+    let toks = tokens(text)?;
+    if !is_word(toks.first(), text, "GET") {
+        return None;
+    }
+    let t = std::str::from_utf8(text).ok()?;
+    let t = t.trim_end().trim_end_matches(';');
+    match P::new(t).ok()?.statement(true).ok()? {
+        Stmt::Diagnostics {
+            stacked,
+            condition,
+            items,
+        } => Some(GetDiagnostics {
+            stacked,
+            condition,
+            items,
+        }),
+        _ => None,
+    }
+}
+
+/// A kept condition's SQLSTATE: the area keeps codes and texts, so the
+/// common codes are mapped here; other errors read `HY000`, warnings and
+/// notes `01000`.
+fn condition_state(c: &LocalWarning) -> &'static str {
+    match c.code {
+        1146 | 1109 => "42S02",
+        1054 => "42S22",
+        1062 | 1451 | 1452 | 1048 | 4025 | 3819 => "23000",
+        1049 | 1064 | 1142 | 1044 | 1227 => "42000",
+        1050 => "42S01",
+        1265 | 1366 => "01000",
+        _ if c.level == "Error" => "HY000",
+        _ => "01000",
+    }
+}
+
 /// A diagnostic `SHOW`, read from the statement's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::exec) struct DiagShow {
@@ -581,10 +630,146 @@ impl PassSession {
             }
             return self.diag_send(&ans, more, format, out).await.map(Some);
         }
+        // `GET [CURRENT] DIAGNOSTICS` outside stored code (SE1764): read
+        // from the area the statement found, into user variables; the area
+        // stays as it was (both servers).
+        if let (Some(area), Some(get)) = (&previous, parse_get_diagnostics(original)) {
+            let r = self.diag_get(cx, area, extra, &get);
+            self.diag_restore(previous);
+            if let Err(e) = r {
+                return self.fail(out, &e).await.map(Some);
+            }
+            let mut s = self.status() | self.engine_txn_flags();
+            if more {
+                s |= StatusFlags::MORE_RESULTS_EXISTS;
+            }
+            out.ok(OkPacket::new(s)).await?;
+            return Ok(Some(Step {
+                errored: false,
+                status: Some(s),
+            }));
+        }
         if uses_no_table(original) {
             self.eng.diag.set_keep(Keep::IfMaria);
         }
         Ok(None)
+    }
+
+    /// `GET DIAGNOSTICS` run by `EXECUTE`: read from the area the
+    /// `EXECUTE` found, which stays as it was (SE1764).
+    pub(in crate::exec) async fn diag_get_found(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        get: &GetDiagnostics,
+        more: bool,
+        out: &mut dyn ResultSink,
+    ) -> Result<Step> {
+        let area = self.eng.diag.found.clone();
+        let extra = self.eng.diag.found_extra;
+        let r = self.diag_get(cx, area.as_deref().unwrap_or(&[]), extra, get);
+        self.diag_restore(area);
+        if let Err(e) = r {
+            return self.fail(out, &e).await;
+        }
+        let mut s = self.status() | self.engine_txn_flags();
+        if more {
+            s |= StatusFlags::MORE_RESULTS_EXISTS;
+        }
+        out.ok(OkPacket::new(s)).await?;
+        Ok(Step {
+            errored: false,
+            status: Some(s),
+        })
+    }
+
+    /// `GET DIAGNOSTICS` outside stored code: its items, read from `area`
+    /// (`extra` more conditions beyond its list), into the session's user
+    /// variables.
+    ///
+    /// # Errors
+    /// 1887 for `STACKED` (no handler is running), 1327 for a target that
+    /// isn't a user variable, 1758 for a condition number outside the
+    /// area.
+    fn diag_get(
+        &mut self,
+        cx: &ExecCtx<'_>,
+        area: &[LocalWarning],
+        extra: usize,
+        get: &GetDiagnostics,
+    ) -> Result<()> {
+        use crate::engine::routine::parse::Target;
+        use crate::session::vars::VarValue;
+        if get.stacked {
+            return Err(SprigError::standard(
+                1887,
+                *b"0Z002",
+                "GET STACKED DIAGNOSTICS when handler not active",
+            ));
+        }
+        let mut sets: Vec<(String, VarValue)> = Vec::with_capacity(get.items.len());
+        for item in &get.items {
+            match &item.target {
+                Target::User(u) => sets.push((u.to_lowercase(), VarValue::Null)),
+                Target::Local(l) => {
+                    return Err(SprigError::standard(
+                        1327,
+                        *b"42000",
+                        format!("Undeclared variable: {l}"),
+                    ));
+                }
+            }
+        }
+        let cond = match get.condition.as_deref().map(str::trim) {
+            None => None,
+            Some(n) => {
+                let number = if let Some(v) = n.strip_prefix('@') {
+                    let name = v.trim_matches(['`', '\'', '"']).to_lowercase();
+                    match self.sv_init(cx).user_vars.get(&name) {
+                        Some(VarValue::Integer(t) | VarValue::Decimal(t)) => t.parse::<f64>().ok(),
+                        Some(VarValue::Text(b) | VarValue::Collated(b, _)) => {
+                            String::from_utf8_lossy(b).trim().parse::<f64>().ok()
+                        }
+                        _ => None,
+                    }
+                } else {
+                    n.parse::<f64>().ok()
+                };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let at = number.filter(|x| *x >= 1.0).map(|x| x.round() as usize);
+                match at.and_then(|i| area.get(i - 1)) {
+                    Some(c) => Some(c),
+                    None => {
+                        return Err(SprigError::standard(
+                            1758,
+                            *b"35000",
+                            "Invalid condition number",
+                        ));
+                    }
+                }
+            }
+        };
+        let row_count = self.eng.row_count;
+        for (item, set) in get.items.iter().zip(sets.iter_mut()) {
+            set.1 = match (cond, item.item.as_str()) {
+                (None, "NUMBER") => VarValue::Integer((area.len() + extra).to_string()),
+                (None, "ROW_COUNT") => VarValue::Integer(row_count.to_string()),
+                (Some(c), "RETURNED_SQLSTATE") => {
+                    VarValue::Text(condition_state(c).as_bytes().to_vec())
+                }
+                (Some(c), "MESSAGE_TEXT") => VarValue::Text(c.message.clone().into_bytes()),
+                (Some(c), "MYSQL_ERRNO") => VarValue::Integer(c.code.to_string()),
+                (Some(_), "CLASS_ORIGIN" | "SUBCLASS_ORIGIN") => {
+                    VarValue::Text(b"ISO 9075".to_vec())
+                }
+                (Some(_), _) => VarValue::Text(Vec::new()),
+                (None, _) => VarValue::Null,
+            };
+        }
+        let vars = self.sv_init(cx);
+        for (name, v) in sets {
+            vars.user_vars.insert(name, v);
+        }
+        Ok(())
     }
 
     /// The results character set (its id and bytes per character) of

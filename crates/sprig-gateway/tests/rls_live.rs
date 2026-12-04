@@ -944,16 +944,28 @@ async fn row_level_security_suite() {
         );
         drop(d);
     }
-    // Search: the copy is seeded while the creator is bound (FORCE), so
-    // only the internal exemption lets it hold every
-    // row; each user's search then sees exactly its visible rows.
+    // Search: the full-text index holds every row (the manager creates it
+    // while the table isn't forced: DDL of a protected table is refused to
+    // a session its policies bind); each user's search then sees exactly
+    // its visible rows.
+    let ft = admin_db
+        .query_drop("CREATE FULLTEXT INDEX ft_secret ON docs (secret)")
+        .await;
+    // Forced, the manager is bound: the same DDL is refused (39366).
     admin_db
         .query_drop("ALTER TABLE docs FORCE ROW LEVEL SECURITY")
         .await
         .unwrap();
-    let ft = admin_db
-        .query_drop("CREATE FULLTEXT INDEX ft_secret ON docs (secret)")
+    let forced = admin_db
+        .query_drop("CREATE FULLTEXT INDEX ft_forced ON docs (owner)")
         .await;
+    ck.ok(
+        "DDL refused to a bound manager",
+        forced
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("39366")),
+        || format!("{forced:?}"),
+    );
     admin_db
         .query_drop("ALTER TABLE docs NO FORCE ROW LEVEL SECURITY")
         .await
@@ -1029,9 +1041,10 @@ async fn row_level_security_suite() {
         || format!("{got:?}"),
     );
     drop(c);
-    // Views and stored code over the protected table: under policy
-    // views they read the views, so a bound user sees its own rows;
-    // dynamic SQL stays refused.
+    // Views and stored code over the protected table: a stored routine's
+    // statements apply the policies of whoever it runs as, so a bound user
+    // sees its own rows through an invoker routine; a view (expanded past
+    // the rewrite) and dynamic SQL stay refused to bound sessions.
     let sharded = std::env::var("SPRIG_TEST_RLS_SHARDED").is_ok();
     let view = admin_db
         .query_drop("CREATE VIEW v_docs AS SELECT * FROM docs")
@@ -1061,17 +1074,21 @@ async fn row_level_security_suite() {
     let want = visible("rls_alice", false);
     if view.is_ok() {
         let got = ids(&mut a, "SELECT id FROM v_docs").await;
-        ck.ok("view filtered", got == Ok(want.clone()), || {
-            format!("{got:?}")
-        });
+        ck.ok(
+            "view refused to a bound user (39366)",
+            got.as_ref().is_err_and(|e| e.contains("39366")),
+            || format!("{got:?}"),
+        );
         let got = ids(
             &mut a,
             "SELECT v.id FROM v_docs v JOIN notes n ON n.doc_id = v.id",
         )
         .await;
-        ck.ok("view joined", got == Ok(want.clone()), || {
-            format!("{got:?}")
-        });
+        ck.ok(
+            "view joined: refused (39366)",
+            got.as_ref().is_err_and(|e| e.contains("39366")),
+            || format!("{got:?}"),
+        );
         let sc = one(&mut admin_db, "SHOW CREATE VIEW v_docs").await;
         let shown = sc.as_ref().ok().cloned().flatten().unwrap_or_default();
         ck.ok("view text as written", !shown.contains("__sprig"), || {

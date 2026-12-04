@@ -47,6 +47,8 @@
 #                 GATEWAY_TESTS list below) on one gateway with a worker, tenants acme
 #                 and globex (login app, password sprig-dev-app) and the child tenants the
 #                 inheritance tests read. Needs curl, jq and the stack's binaries.
+#   rls           the row-level security tests (RLS_TESTS below: SQL, definer routines,
+#                 Redis keys, search) on the gateway suite's stack and fixtures.
 #   gateway3      the same for the tests that need two gateways (a Studio cursor
 #                 forwarded over the peer service; a drained gateway) on three gateways.
 #   soak          soak_live: listeners rebind under load while certificates rotate (copies
@@ -54,7 +56,8 @@
 #                 live settings flip; SPRIG_SOAK_SECONDS long (default 600). Needs openssl.
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
-# 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release), and
+# 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release),
+# LIVE_TESTS (the gateway suite's test binaries instead of its list), and
 # stack.sh's SPRIG_LIVE_* variables. LIVE_PREFIX names this run's containers
 # (<prefix>-redis-ref, <prefix>-mongo-ref, and stack.sh's <prefix>-etcd), so two
 # agents' runs on one machine don't remove each other's; it defaults to
@@ -213,7 +216,18 @@ GW_PW=sprig-dev-app
 # Binaries whose every ignored test passes on the engine stack.
 GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live syntax_error_live trace_live
     search_sql_paths_live logic_follow_live logic_live inherit_change_streams_live inherit_dropdb_live
-    inherit_newshare_live http_live m03_live)
+    inherit_newshare_live http_live m03_live
+    logic_lua_live logic_js_features_live logic_trigger_rollback_live trigger_toggle_live
+    rls_change_streams_live triggers_live inherit_live processlist_secrets_live language_live
+    logic_validation_engine_live sql_prepare_scope_live)
+# Also ported, out of the list while they are timing-sensitive on a loaded build VM: authjwt_live
+# (a just-in-time account's first HTTP login can meet 1044 before its role reaches the gateway) and
+# logic_db_call_live (a 1.1 MB JavaScript string can pass logic.function_budget_ms: 1317). Run them
+# with LIVE_TESTS.
+# The row-level security tests (the `rls` suite), on the gateway suite's stack. (rls_search_live,
+# rls_search_expand_live and rls_search_paths_live wait on Redis FT.* under row policies, which the
+# engine refuses (39366) or lacks: SE1501's list.)
+RLS_TESTS=(rls_live rls_definer_live rls_kv_live)
 gw_sql() { # gw_sql <statement>: as acme.app through gateway 1's HTTP listener
     http_sql acme.app "$GW_PW" "$1"
 }
@@ -240,12 +254,17 @@ gw_fixtures() { # gw_fixtures <gateways>: tenants, settings and objects the port
     chmod +x "$GW_DIR"/*.sh
     "$STACK" setdc api.stream.heartbeat_seconds 1
     "$STACK" setdc sink.internal_destinations '["127.0.0.0/8"]'
-    # sink_test_live's webhook receiver and its closed port, on acme's allowlist.
+    # sink_test_live's webhook receiver and its closed port, and the
+    # connection processlist_secrets_live creates, on acme's allowlist.
     "$STACK" ctl settings set sink.destination_allowlist \
-        "[\"127.0.0.1:$((B_PORT + 176))\", \"127.0.0.1:$((B_PORT + 177))\"]" \
+        "[\"127.0.0.1:$((B_PORT + 176))\", \"127.0.0.1:$((B_PORT + 177))\", \"127.0.0.1:9\"]" \
         --scope tenant:acme --reason "tools/live gateway" --yes >/dev/null
     gw_sql "GRANT SPRIG_SINK_ADMIN ON *.* TO app"
     gw_sql "CREATE DATABASE IF NOT EXISTS gwbig"
+    # Redis databases read from SQL (and take row policies) as tables of the
+    # SQL database `redis.logical_database` names, once the tenant has one
+    # (engine/redistable.rs): the rls_kv and rls_search tests' redis.db0.
+    gw_sql "CREATE DATABASE IF NOT EXISTS redis"
     gw_redis_touch
     [[ $1 == 1 ]] || return 0
     # HTTPS on gateway 1 (the stack leaves it off), for the REST and gRPC tests over TLS.
@@ -270,6 +289,18 @@ gw_env() { # the variables of the ported tests, on gateway 1 (gateway 2 where tw
     export SPRIG_TEST_SQLS_SQL=$sql SPRIG_TEST_SQLS_TENANT=acme SPRIG_TEST_SQLS_SETTING=$GW_DIR/setdc.sh SPRIG_TEST_SQLS_BACKEND=engine
     export SPRIG_TEST_LOGIC_GATEWAY=$sql,$http SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=$GW_PW
     export SPRIG_TEST_LOGIC_AMQP=$amqp SPRIG_TEST_LOGIC_TENANT=$acme_id
+    export SPRIG_TEST_SPS_GATEWAY=$mdb
+    # authjwt_live, language_live, logic_validation_engine_live.
+    export AJ_MYSQL=${sql#*:} AJ_MARIADB=${mdb#*:} AJ_HTTP=${http#*:} AJ_REDIS=${redis#*:} AJ_MONGO=${mongo#*:}
+    # (No AJ_LOG: the stack's gateways keep audit events out of gw1.log; the test's
+    # optional audit-line checks need a log that has them.)
+    export AJ_ADMIN=$((B_PORT + 80))
+    export SPRIG_TEST_LANG_GATEWAY=$sql,$http,$mongo SPRIG_TEST_HTTP_USER=acme.app SPRIG_TEST_HTTP_PASSWORD=$GW_PW
+    export SPRIG_TEST_VALID_GATEWAY=$sql SPRIG_TEST_VALID_USER=acme.app SPRIG_TEST_VALID_PASSWORD=$GW_PW
+    export SPRIG_TEST_VALID_HTTP=$http SPRIG_TEST_VALID_MONGO=$murl SPRIG_TEST_VALID_REDIS=redis://acme.app:$GW_PW@$redis
+    export SPRIG_TEST_LOGIC_SQL=mysql://acme.app:$GW_PW@$sql SPRIG_TEST_LOGIC_MONGO=$murl
+    export SPRIG_TEST_LOGIC_REDIS=redis://acme.app:$GW_PW@$redis SPRIG_TEST_R7JS_AMQP=$amqp
+    export SPRIG_TEST_LCC_GATEWAY=$sql SPRIG_TEST_LCC_USER=acme.app SPRIG_TEST_LCC_PASSWORD=$GW_PW
     export SPRIG_TEST_TRIGGERS_GATEWAY=$sql SPRIG_TEST_TRIGGERS_AMQP=$amqp SPRIG_TEST_TRIGGERS_TENANT=$acme_id
     export SPRIG_TEST_TRIGGERS_WORKER_PIDFILE=$st/worker.pid SPRIG_TEST_TRIGGERS_WORKER_START="$STACK start worker"
     export SPRIG_TEST_ICS_SQL=$sql SPRIG_TEST_ICS_HTTP=$http SPRIG_TEST_ICS_TENANTS=icsa,icsb
@@ -284,6 +315,8 @@ gw_env() { # the variables of the ported tests, on gateway 1 (gateway 2 where tw
     export SPRIG_TEST_RLS_SQL=$sql SPRIG_TEST_RLS_HTTP=$http SPRIG_TEST_RLS_MONGO=$mongo SPRIG_TEST_RLS_REDIS=$redis
     export SPRIG_TEST_RLS_TENANT=acme SPRIG_TEST_RLS_TENANT_ID=$acme_id SPRIG_TEST_RLS_ADMIN_PW=$GW_PW
     export SPRIG_TEST_RLS_SETTING=$GW_DIR/setdc.sh SPRIG_TEST_RLS_CTL=$GW_DIR/ctl.sh SPRIG_TEST_RLS=$sql,$mdb
+    SPRIG_TEST_RLS_SUBTREE_CHILD=$(awk '$1 == "bf11kid" {print $2}' "$st/tenants" | tail -1)
+    export SPRIG_TEST_RLS_SUBTREE_CHILD
     export SPRIG_TEST_INHERIT_GATEWAY=$sql SPRIG_TEST_INHERIT_SYSTEM=r9fetsys SPRIG_TEST_INHERIT_MEMBERS=r9fetca,r9fetcb,r9fetcc
     export SPRIG_TEST_INHERIT_LATE=r9fetcd SPRIG_TEST_INHERIT_CREATE=$GW_DIR/child.sh SPRIG_TEST_INHERIT_AMQP=$amqp
     export SPRIG_TEST_INHERIT_WORKER_PIDFILE=$st/worker.pid SPRIG_TEST_INHERIT_WORKER_START="$STACK start worker"
@@ -402,7 +435,16 @@ suite() {
         SPRIG_LIVE_WORKER=1 "$STACK" up 1
         gw_fixtures 1
         gw_env
-        tests sprig-gateway "${GATEWAY_TESTS[@]}"
+        local only=("${GATEWAY_TESTS[@]}")
+        [[ -z ${LIVE_TESTS:-} ]] || read -r -a only <<<"$LIVE_TESTS"
+        tests sprig-gateway "${only[@]}"
+        ;;
+    rls)
+        STACK_STARTED=1
+        SPRIG_LIVE_WORKER=1 "$STACK" up 1
+        gw_fixtures 1
+        gw_env
+        tests sprig-gateway "${RLS_TESTS[@]}"
         ;;
     gateway3)
         STACK_STARTED=1

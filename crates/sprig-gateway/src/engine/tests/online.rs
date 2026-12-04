@@ -771,3 +771,111 @@ async fn a_copying_change_dropped_mid_copy_leaves_the_table_free() {
             .is_none()
     );
 }
+
+/// SE1660: a user's online build records a job for its table, with its
+/// kind, state and owner; the owner beats; a job another node left quiet is
+/// taken over once, and a second taker with the same stale copy loses.
+#[tokio::test]
+async fn an_online_build_records_a_job_that_a_quiet_owner_hands_over() {
+    use crate::engine::ddljob::{JobKind, JobState, now_ms};
+    let (e, mut f, _d) = sysbench(50).await;
+    stage_unique(&e, &mut f).await;
+    let object = crate::engine::object_of(&def_of(&f)).unwrap();
+    let jobs = e.ddl_jobs(TENANT.0).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let j = &jobs[0];
+    assert_eq!(
+        (j.object, j.kind, j.state),
+        (object, JobKind::AddUnique, JobState::WriteOnly)
+    );
+    assert_eq!(j.indexes, vec!["uk".to_owned()]);
+    assert_eq!(j.owner, crate::engine::temp::owner());
+    assert!(!j.abandoned(now_ms()), "ours");
+    assert!(e.beat_ddl_job(TENANT.0, object).await.unwrap());
+    // Another node's job, quiet for a minute.
+    let mut other = e.ddl_job(TENANT.0, object).unwrap().unwrap();
+    other.owner = vec![0xEE; 16];
+    other.beat_ms -= 60_000;
+    e.put_ddl_job(TENANT.0, &other).await.unwrap();
+    assert!(other.abandoned(now_ms()));
+    assert!(
+        !e.beat_ddl_job(TENANT.0, object).await.unwrap(),
+        "no heartbeat into another owner's job"
+    );
+    let mine = e.adopt_ddl_job(TENANT.0, &other).await.unwrap().unwrap();
+    assert_eq!(mine.owner, crate::engine::temp::owner());
+    assert!(
+        e.adopt_ddl_job(TENANT.0, &other).await.unwrap().is_none(),
+        "taken already"
+    );
+    // The older readers still see the build.
+    let marks = e.online_marks(TENANT.0).unwrap();
+    assert_eq!(
+        (marks[0].0, marks[0].2.clone()),
+        (object, vec!["uk".to_owned()])
+    );
+}
+
+/// SE1660: a change of a table waits for a split building over it, gives
+/// 1205 after the session's wait, and goes ahead once the split is over.
+#[tokio::test]
+async fn a_change_waits_for_a_split_of_its_table() {
+    use sprig_engine::shards::{SplitCmd, SplitSpec, Target};
+    let (e, mut f, _d) = sysbench(50).await;
+    let d0 = def_of(&f);
+    let object = crate::engine::object_of(&d0).unwrap();
+    let unit = sprig_engine::Engine::unit_of_tenant(TENANT.0);
+    let spec = SplitSpec {
+        job: 7,
+        tenant: TENANT.0,
+        sources: vec![0],
+        objects: vec![object],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+    };
+    e.eng
+        .propose_split(
+            unit,
+            &SplitCmd::Build(spec),
+            sprig_engine::Durability::Local,
+        )
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+    assert!(e.split_running(TENANT.0, object));
+    assert!(!e.split_running(TENANT.0, object + 1), "another table");
+    let d1 = table::parse(d0.object, d0.version + 1, DB, &with_key(false)).unwrap();
+    let a = alter::read(&format!("ALTER TABLE sbtest1 ADD KEY {NAME} (k)")).unwrap();
+    let s = Session {
+        wait: Duration::from_millis(300),
+        ..sess()
+    };
+    let Err(err) = e.alter_stage(TENANT.0, &d0, &d1, &a, &s).await else {
+        panic!("waits for the split, then gives up");
+    };
+    assert!(err.message.contains("Lock wait timeout"), "{err}");
+    // The split ends (here: given up); the change goes ahead.
+    e.eng
+        .propose_split(
+            unit,
+            &SplitCmd::Abort { job: 7 },
+            sprig_engine::Durability::Local,
+        )
+        .unwrap()
+        .wait_applied()
+        .unwrap();
+    assert!(!e.split_running(TENANT.0, object));
+    change(
+        &e,
+        &mut f,
+        &with_key(false),
+        &format!("ALTER TABLE sbtest1 ADD KEY {NAME} (k)"),
+        false,
+    )
+    .await;
+}

@@ -1,18 +1,21 @@
 //! Logic functions from MongoDB and Redis through a live gateway:
 //! `db.runCommand({sprigCall: ...})` through the Rust `mongodb` driver and
-//! `FCALL` / `FCALL_RO` through the `redis` crate, of functions compiled
-//! into MariaDB by the JavaScript front end and of engine-tier JavaScript
-//! and Lua; exposure, transactions, read-only calls, and Redis's own Lua
-//! library functions found first.
+//! `FCALL` / `FCALL_RO` through the `redis` crate, of JavaScript and Lua
+//! functions; exposure, transactions, read-only calls, and Redis's own Lua
+//! library functions found first. On SprigDB's storage engine every
+//! version runs in the engine tier: the deploy notes say `tier engine`,
+//! and `SPRIG_TIER = 'mariadb'` is refused with 39868 (docs/sql/logic.md;
+//! code compiled into MariaDB was the earlier MariaDB layout's).
 //!
 //! Needs a gateway with MySQL, MongoDB and Redis listeners and a tenant
-//! user who may create databases and routines:
+//! user who may create databases and routines. Run by
+//! `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
 //! export SPRIG_TEST_LOGIC_SQL=mysql://acme.app:sprig-dev-app@127.0.0.1:26306
 //! export SPRIG_TEST_LOGIC_MONGO='mongodb://acme.app:sprig-dev-app@127.0.0.1:26737/?authSource=admin&directConnection=true'
 //! export SPRIG_TEST_LOGIC_REDIS=redis://acme.app:sprig-dev-app@127.0.0.1:26380
-//! cargo test -p sprig-gateway --test logic_protocols_live -- --nocapture --test-threads 1
+//! cargo test -p sprig-gateway --test logic_protocols_live -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! Works in the database `r7close_live` (and functions in the tenant's
@@ -92,8 +95,19 @@ async fn setup(c: &mut mysql_async::Conn) {
     .await;
     println!("quote: {n}");
     assert!(
-        n.contains("tier mariadb"),
-        "the JavaScript quote compiles: {n}"
+        n.contains("tier engine"),
+        "the JavaScript quote runs in the engine tier: {n}"
+    );
+    // No MariaDB to compile into on the storage engine: 39868.
+    let e = c
+        .query_drop(format!(
+            "CREATE OR REPLACE FUNCTION quote(productId BIGINT, qty INT) LANGUAGE javascript \
+             EXPOSE (mongo, redis) WITH (SPRIG_TIER = 'mariadb') AS $${QUOTE_JS}$$"
+        ))
+        .await;
+    assert!(
+        matches!(&e, Err(mysql_async::Error::Server(s)) if s.code == 39868),
+        "SPRIG_TIER = 'mariadb' is refused with 39868: {e:?}"
     );
     let n = deploy(
         c,
@@ -105,7 +119,7 @@ async fn setup(c: &mut mysql_async::Conn) {
     )
     .await;
     println!("place: {n}");
-    assert!(n.contains("tier mariadb"), "{n}");
+    assert!(n.contains("tier engine"), "{n}");
     let n = deploy(
         c,
         "CREATE FUNCTION greet(name VARCHAR(32)) RETURNS VARCHAR(64) LANGUAGE javascript \
@@ -223,30 +237,45 @@ async fn mongo_and_redis_call_logic_functions() {
         .unwrap_err();
     assert_eq!(code_of(&e), 39874, "unknown parameter: {e}");
     checks += 3;
-    // In a transaction the call joins it: aborted, nothing is written.
+    // In a transaction the call joins it: aborted, nothing is written
+    // (docs/data-models/logic.md, "Call them from other protocols"). A
+    // failure here is kept for the end, so the Redis half still runs.
+    let mut failed: Vec<String> = Vec::new();
     let mut session = client.start_session().await.unwrap();
     session.start_transaction().await.unwrap();
     let r = mdb
         .run_command(doc! {"sprigCall": "place", "args": [501, 7, 1]})
         .session(&mut session)
-        .await
-        .unwrap();
-    assert_eq!(
-        bson_f64(r.get_document("result").unwrap().get("placed").unwrap()),
-        501.0
-    );
-    session.abort_transaction().await.unwrap();
-    let n: Vec<u64> = my
-        .query(format!("SELECT COUNT(*) FROM {DB}.orders WHERE id = 501"))
-        .await
-        .unwrap();
-    assert_eq!(n, [0], "the aborted transaction's call wrote nothing");
-    session.start_transaction().await.unwrap();
-    mdb.run_command(doc! {"sprigCall": "place", "args": [502, 7, 1]})
-        .session(&mut session)
-        .await
-        .unwrap();
-    session.commit_transaction().await.unwrap();
+        .await;
+    match r {
+        Ok(r) => {
+            assert_eq!(
+                bson_f64(r.get_document("result").unwrap().get("placed").unwrap()),
+                501.0
+            );
+            session.abort_transaction().await.unwrap();
+            let n: Vec<u64> = my
+                .query(format!("SELECT COUNT(*) FROM {DB}.orders WHERE id = 501"))
+                .await
+                .unwrap();
+            assert_eq!(n, [0], "the aborted transaction's call wrote nothing");
+            session.start_transaction().await.unwrap();
+            mdb.run_command(doc! {"sprigCall": "place", "args": [502, 7, 1]})
+                .session(&mut session)
+                .await
+                .unwrap();
+            session.commit_transaction().await.unwrap();
+            checks += 2;
+        }
+        Err(e) => {
+            let _ = session.abort_transaction().await;
+            failed.push(format!("sprigCall inside a transaction joins it: {e}"));
+            // The committed call the rest counts on.
+            call(doc! {"sprigCall": "place", "args": [502, 7, 1]})
+                .await
+                .unwrap();
+        }
+    }
     call(doc! {"sprigCall": "place", "args": [503, 8, 1]})
         .await
         .unwrap();
@@ -257,7 +286,7 @@ async fn mongo_and_redis_call_logic_functions() {
         .await
         .unwrap();
     assert_eq!(n, [2], "committed and autocommit calls wrote");
-    checks += 3;
+    checks += 1;
     let e = call(doc! {"sprigCall": "place", "args": [504, 7, 0]})
         .await
         .unwrap_err();
@@ -355,13 +384,18 @@ async fn mongo_and_redis_call_logic_functions() {
         .arg("603")
         .arg("8")
         .arg("1");
-    let v: redis::Value = pipe.query_async(&mut r).await.unwrap();
+    // A failure is kept for the end, as above.
+    let v: redis::RedisResult<redis::Value> = pipe.query_async(&mut r).await;
     println!("MULTI FCALL: {v:?}");
     let n: Vec<u64> = my
         .query(format!("SELECT COUNT(*) FROM {DB}.orders WHERE id = 603"))
         .await
         .unwrap();
-    assert_eq!(n, [1], "FCALL inside MULTI ran");
+    if v.is_err() || n != [1] {
+        failed.push(format!(
+            "FCALL inside MULTI joins EXEC's transaction: {v:?}, {n:?} rows"
+        ));
+    }
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("FCALL_RO")
@@ -371,10 +405,8 @@ async fn mongo_and_redis_call_logic_functions() {
         .arg("3");
     let v: redis::RedisResult<redis::Value> = pipe.query_async(&mut r).await;
     println!("MULTI FCALL_RO: {v:?}");
-    assert!(
-        format!("{v:?}").contains("read-only call can't join"),
-        "FCALL_RO inside MULTI is refused"
-    );
+    // Refused (docs/data-models/logic.md); the message isn't fixed.
+    assert!(v.is_err(), "FCALL_RO inside MULTI is refused: {v:?}");
     checks += 2;
     // A plain name is looked up in the tenant's Redis database; Redis's
     // own Lua library functions are found first.
@@ -437,6 +469,7 @@ async fn mongo_and_redis_call_logic_functions() {
             .await;
     }
     drop(my);
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 fn bson_f64(v: &Bson) -> f64 {

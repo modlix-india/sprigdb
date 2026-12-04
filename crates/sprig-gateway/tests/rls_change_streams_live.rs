@@ -7,15 +7,20 @@
 //! delete, and nothing of bob's; a policy change applies from the next
 //! batch; a resumed stream starts after its token; a user without SELECT
 //! is refused. Keyspace notifications also come from the change feed for
-//! writes that aren't the gateway's own Redis commands: scripts, SQL and
-//! expiries.
+//! writes that aren't the gateway's own Redis commands: scripts and
+//! expiries (SQL reads a Redis database but can't write it: 39729,
+//! docs/data-models/key-value.md). On the storage engine the streams read the tenant's change
+//! log (docs/concepts/change-feed.md).
+//!
+//! Run by `tools/live/run.sh gateway`, or by hand (`SPRIG_TEST_RLS_CTL`, a
+//! `sprigctl` wrapper, sets the stream limits):
 //!
 //! ```sh
 //! export SPRIG_TEST_RLS_SQL=127.0.0.1:39306
 //! export SPRIG_TEST_RLS_HTTP=127.0.0.1:39080
 //! export SPRIG_TEST_RLS_REDIS=127.0.0.1:39380
-//! export SPRIG_TEST_RLS_TENANT=acme
-//! cargo test -p sprig-gateway --test rls_change_streams_live -- --nocapture
+//! export SPRIG_TEST_RLS_TENANT=acme SPRIG_TEST_RLS_CTL=...
+//! cargo test -p sprig-gateway --test rls_change_streams_live -- --ignored --nocapture
 //! ```
 
 #![allow(
@@ -357,9 +362,6 @@ async fn change_streams_filtered_per_event() {
         .unwrap();
         read_for(&mut ar, &mut b, 1).await;
     }
-    let _ = admin
-        .query_drop("DELETE FROM redis.db0 WHERE k IN ('rlsc_alice:sql', 'rlsc_bob:sql')")
-        .await;
     // Redis: alice's keyspace notifications.
     let mut rd = tokio::net::TcpStream::connect(&redis_addr).await.unwrap();
     rd.write_all(&resp(&["AUTH", &format!("{}.rlsc_alice", tenant()), PW]))
@@ -478,15 +480,18 @@ async fn change_streams_filtered_per_event() {
             t.clone()
         });
     }
-    for k in ["rlsc_alice:sql", "rlsc_bob:sql"] {
-        must(
-            &mut admin,
-            &format!(
-                "INSERT INTO redis.db0 (k, type, v, g, _v) VALUES ('{k}', 'string', 'from-sql', 1, 1)"
-            ),
+    // SQL can't write a Redis database on the storage engine (39729); the
+    // earlier MariaDB layout's key table took the write and notified.
+    let r = admin
+        .query_drop(
+            "INSERT INTO redis.db0 (k, type, v) VALUES ('rlsc_alice:sql', 'string', 'from-sql')",
         )
         .await;
-    }
+    ck.ok(
+        "SQL can't write a Redis database (39729)",
+        matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 39729),
+        || format!("{r:?}"),
+    );
 
     // What each stream got.
     let mut sbuf = Vec::new();
@@ -651,11 +656,6 @@ async fn change_streams_filtered_per_event() {
         || rt.clone(),
     );
     ck.ok(
-        "Redis: a key written through SQL notifies",
-        rt.contains("__keyspace@0__:rlsc_alice:sql") && rt.contains("__keyevent@0__:set"),
-        || rt.clone(),
-    );
-    ck.ok(
         "Redis: an expired key notifies",
         rt.contains("__keyspace@0__:rlsc_alice:exp") && rt.contains("__keyevent@0__:expired"),
         || rt.clone(),
@@ -696,7 +696,6 @@ async fn change_streams_filtered_per_event() {
         }
     }
     for s in [
-        "DELETE FROM redis.db0 WHERE k IN ('rlsc_alice:sql', 'rlsc_bob:sql')".to_owned(),
         "DROP POLICY IF EXISTS rlsc_own ON redis.db0".to_owned(),
         "ALTER TABLE redis.db0 DISABLE ROW LEVEL SECURITY".to_owned(),
         format!("DROP DATABASE IF EXISTS {DB}"),
@@ -748,7 +747,9 @@ async fn open_limits(addr: &str, query: &str) -> tokio::net::TcpStream {
 
 /// The limits on `Changes.Watch`: the open
 /// streams per tenant on a gateway (39780), the slow-consumer end (39790);
-/// a `start_at_hlc` older than the feed's time index (39800).
+/// a `start_at_hlc` before any change the tenant's change log holds reads
+/// from the log's start (39800 needs a time older than the change log
+/// keeps, seven days or 1 GiB, which the stack doesn't reach).
 #[allow(clippy::many_single_char_names)] // streams a to d, h
 #[ignore = "live: needs SPRIG_TEST_RLS_SQL, SPRIG_TEST_RLS_HTTP, SPRIG_TEST_RLS_CTL; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -842,7 +843,10 @@ async fn change_stream_limits() {
     );
     drop(d);
 
-    // 3. A start_at_hlc older than the feed's time index is 39800.
+    // 3. A start_at_hlc before the tenant's changes: the stream reads the
+    // change log from its start, so `big`'s CREATE TABLE comes first. (The
+    // earlier MariaDB layout answered 39800 for a time older than its feed's
+    // time index.)
     global_setting(&ctl, "api.stream.max_buffered_events", None);
     let mut h = open_limits(
         &http_addr,
@@ -853,8 +857,10 @@ async fn change_stream_limits() {
     read_for(&mut h, &mut hb, 3).await;
     let ht = String::from_utf8_lossy(&hb).into_owned();
     ck.ok(
-        "a start_at_hlc before the time index is refused (39800)",
-        !ht.starts_with("HTTP/1.1 200") && ht.contains("39800"),
+        "a start_at_hlc before the tenant's changes reads from the change log's start",
+        ht.starts_with("HTTP/1.1 200")
+            && ht.contains("\"op\":\"ddl\"")
+            && ht.contains("CREATE TABLE rlsl_suite.big"),
         || ht.chars().take(600).collect(),
     );
     drop(h);
@@ -870,13 +876,11 @@ async fn change_stream_limits() {
 }
 
 /// `Changes.Watch` from a time (`start_at_hlc`), for a user row-level
-/// security binds: the stream reads from the feed's time index position
+/// security binds: the stream reads the change log from a segment or two
 /// before the time and sends the changes stamped at or after it that the
 /// subscriber's policies show, and nothing before it; an administrator's
 /// stream from the same time gets every change after it. With a resume
-/// token too it is 39801. The deployment's controller must have written
-/// the time index for 40 s (the start reads a position 30 s or more
-/// before the time).
+/// token too it is 39801.
 #[ignore = "live: needs SPRIG_TEST_RLS_SQL, SPRIG_TEST_RLS_HTTP; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn change_streams_start_at_a_time() {

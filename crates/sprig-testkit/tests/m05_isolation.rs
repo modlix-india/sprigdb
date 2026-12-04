@@ -1152,14 +1152,13 @@ async fn m05_isolation_suite() {
             )
             .await;
             // The name rn_live has no table now. MySQL and MariaDB answer
-            // 1146 to a user holding a grant on it. SprigDB gives a backend
-            // account a grant on a name without a table only with CREATE
-            // (MariaDB can't create others), so the reconciler removes the
-            // one MariaDB kept and MariaDB answers 1142 (a known
-            // gap, as for dropped tables).
+            // 1146 to a user holding a grant on it, and so does the storage
+            // engine (the grant stays with the name); the MariaDB backend
+            // answered 1142 (its reconciler dropped such grants), a gap gone
+            // with it.
             for (sql, want) in [
                 ("SELECT COUNT(*) FROM m05_shop.rn_b", Some(1142)),
-                ("SELECT COUNT(*) FROM m05_shop.rn_live", Some(1142)),
+                ("SELECT COUNT(*) FROM m05_shop.rn_live", Some(1146)),
             ] {
                 let (got, _, msg) = run(&mut c, sql).await;
                 step(

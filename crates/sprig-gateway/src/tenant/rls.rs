@@ -2135,7 +2135,24 @@ pub async fn tainted(
             seeds.insert(o.name.to_lowercase());
         }
     }
-    let mut out = closure(&bodies, seeds);
+    // Stored procedures, functions, triggers and events run each statement
+    // through the session's statement path, under the policies of whoever
+    // they run as (the caller, or their definer), so reading a protected
+    // table doesn't taint them (SE1766). Views do: the planner expands them
+    // past the rewrite. Code that runs dynamic SQL stays tainted (what it
+    // reads can't be known), and so do views that read tainted names.
+    let view_bodies: Vec<(String, Option<HashSet<String>>)> = code
+        .iter()
+        .zip(&bodies)
+        .filter(|(o, _)| o.kind == ObjectKind::View)
+        .map(|(_, b)| b.clone())
+        .collect();
+    let mut out = closure(&view_bodies, seeds);
+    for (o, (n, b)) in code.iter().zip(&bodies) {
+        if dynamic(o, b.as_ref()) {
+            out.insert(n.clone());
+        }
+    }
     // A table whose trigger is tainted: writing it would run that code.
     let triggers: Vec<(String, Option<String>)> = code
         .iter()

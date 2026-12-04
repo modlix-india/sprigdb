@@ -228,6 +228,9 @@ pub(crate) struct OutCol {
     pub col: usize,
     /// The result name (alias or the name as written).
     pub name: Bytes,
+    /// It comes from a `*`: a missing column privilege is the table's
+    /// 1142, as both servers answer (SE1773).
+    pub star: bool,
 }
 
 /// How rows are found.
@@ -984,6 +987,7 @@ fn bind_query(cx: &BindCtx<'_>, q: &Query) -> Result<Option<Plan>> {
                     out.push(OutCol {
                         col: i,
                         name: Bytes::from(col.name.clone()),
+                        star: true,
                     });
                 }
             }
@@ -1016,6 +1020,7 @@ fn bind_query(cx: &BindCtx<'_>, q: &Query) -> Result<Option<Plan>> {
                 out.push(OutCol {
                     col,
                     name: Bytes::from(name),
+                    star: false,
                 });
             }
             _ => return Err(not_on_engine("a select item")),

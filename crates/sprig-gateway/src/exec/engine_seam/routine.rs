@@ -671,6 +671,75 @@ impl PassSession {
         Some(Box::pin(with_stack(fut)).await)
     }
 
+    /// MariaDB's `[label:] BEGIN NOT ATOMIC ... END` sent as a statement
+    /// (SE1765): run as a procedure without parameters would run, in the
+    /// current database, with the caller's rights and `sql_mode`. `None`:
+    /// the text isn't one (or the port is MySQL's, which has none).
+    pub(in crate::exec) async fn engine_sql_block(
+        &mut self,
+        cx: &mut ExecCtx<'_>,
+        original: &[u8],
+        more: bool,
+        format: RowFormat,
+        out: &mut dyn ResultSink,
+    ) -> Option<Result<Step>> {
+        if self.persona == sprig_proto_mysql::Persona::MySql84 {
+            return None;
+        }
+        let text = std::str::from_utf8(original).ok()?.trim();
+        let text = text.trim_end_matches(';').trim_end();
+        // `[label:] BEGIN NOT ATOMIC`, read with the body's own lexer.
+        let toks = define::lex::lex(text).ok()?;
+        let at = toks.iter().take(3).position(|t| t.is("BEGIN"))?;
+        let labelled = at == 0 || text[..toks[at].at].trim_end().ends_with(':');
+        let word = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is(w));
+        if !(labelled && word(at + 1, "NOT") && word(at + 2, "ATOMIC")) {
+            return None;
+        }
+        if format == RowFormat::Binary {
+            let e = not_on_engine("a prepared compound statement");
+            return Some(self.fail(out, &e).await);
+        }
+        let create = format!("CREATE PROCEDURE `block`() SQL SECURITY INVOKER {text}");
+        let db_name = self.current_logical().unwrap_or_default();
+        let def = match crate::engine::routine::parse::parse_create(&create).and_then(|c| {
+            let p = crate::engine::routine::code::compile(&c, &db_name)?;
+            Ok((c, Arc::new(p)))
+        }) {
+            Ok(d) => d,
+            Err(e) => return Some(self.fail(out, &e).await),
+        };
+        let db = self
+            .engine_cat()
+            .and_then(|c| {
+                let lctn = self
+                    .tenant
+                    .as_deref()
+                    .is_some_and(crate::tenant::session::TenantSession::lower_case_table_names);
+                c.database(&database_key(&db_name, lctn)).map(|d| d.db_id)
+            })
+            .unwrap_or(DbId(0));
+        let sql_mode = self
+            .sv_init(cx)
+            .vars
+            .get("sql_mode")
+            .cloned()
+            .unwrap_or_default();
+        let r = Routine {
+            db,
+            name: String::new(),
+            kind: Kind::Procedure,
+            cx: crate::engine::routine::Context {
+                sql_mode,
+                ..Default::default()
+            },
+            show: create,
+            def: Ok(def),
+        };
+        let fut = self.sp_call_top(cx, Arc::new(r), db_name, Vec::new(), more, out);
+        Some(Box::pin(with_stack(fut)).await)
+    }
+
     /// Runs a client's `CALL`.
     async fn sp_call_top(
         &mut self,

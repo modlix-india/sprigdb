@@ -321,7 +321,7 @@ impl PassSession {
                     w.plan(&t.plan);
                 }
             }
-            Bound::Elsewhere { tables: true } => return Ok(false),
+            Bound::Elsewhere { tables: true } | Bound::InsertInfoschema(_) => return Ok(false),
             Bound::Elsewhere { tables: false } => {
                 if may_read_rows(&physical, ro) {
                     return Ok(false);

@@ -1232,11 +1232,18 @@ pub(crate) async fn collections_moved(
 /// [`dropped_objects`]); if it changed grants, waits until this gateway's
 /// snapshot has the change and MariaDB's grants follow, so the session's
 /// next statement sees it. Failures are logged: the objects are gone.
-pub async fn objects_dropped(ts: &TenantSession, dropped: &[Dropped]) {
+/// `before`: the snapshot the statement started from, which still has the
+/// dropped database's objects (their names keep their grants under
+/// `auth.grants_on_drop = keep`, SE1776); the session's own when `None`.
+pub async fn objects_dropped(
+    ts: &TenantSession,
+    dropped: &[Dropped],
+    before: Option<Arc<TenantCatalog>>,
+) {
     if dropped.is_empty() {
         return;
     }
-    let Some(cat) = ts.catalog().cloned() else {
+    let Some(cat) = before.or_else(|| ts.catalog().cloned()) else {
         return;
     };
     let Some(engine) = session_engine(ts, &cat) else {

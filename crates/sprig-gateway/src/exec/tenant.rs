@@ -1954,6 +1954,13 @@ impl PassSession {
             .as_deref()
             .map(|ts| crate::tenant::authz::dropped_objects(ts, &stmt, current.as_deref()))
             .unwrap_or_default();
+        // The snapshot before the statement: a dropped database's objects
+        // are named from it (SE1776).
+        let before_drop = self
+            .tenant
+            .as_deref()
+            .and_then(|ts| ts.catalog().cloned())
+            .filter(|_| !dropped.is_empty());
         // A rename leaves table grants with the old names, as
         // MySQL does; the engine records that before the statement runs.
         if let Some(ts) = self.tenant.as_deref() {
@@ -2015,7 +2022,7 @@ impl PassSession {
             && let Some(ts) = self.tenant.as_deref()
         {
             // Every gateway reloads the tenant at the new auth version.
-            crate::tenant::authz::objects_dropped(ts, &dropped).await;
+            crate::tenant::authz::objects_dropped(ts, &dropped, before_drop).await;
         }
         // A routine without SQL SECURITY over
         // policy-protected tables applies its definer's policies; say so.
@@ -2291,6 +2298,33 @@ impl PassSession {
             return self
                 .engine_show_answer(cx, answer, more, format, mapper, map, out)
                 .await;
+        }
+        // A table of the servers' own `mysql` schema, which a tenant has
+        // none of: a session without a privilege on every database is
+        // denied the table, as both servers deny it (1142, SE1774); 39960
+        // for the others.
+        if let Some(table) = mysql_schema_table(client_text)
+            && let Some(ts) = self.tenant.as_deref()
+            && let Some(cat) = ts.catalog()
+        {
+            let p = crate::tenant::authz::privileges(ts, cat);
+            let whole = p
+                .as_any()
+                .downcast_ref::<sprig_auth::authz::CompiledPrivileges>()
+                .is_none_or(|cp| {
+                    cp.actions_on(sprig_auth::authz::Target::Tenant)
+                        .has(sprig_auth::authz::Action::Select)
+                });
+            if !whole && !p.unrestricted() {
+                return Err(sprig_auth::authz::account_sql::table_denied(
+                    self.persona,
+                    sprig_auth::authz::Action::Select.command(),
+                    &ts.principal.user,
+                    &ts.principal.client_ip.to_string(),
+                    "mysql",
+                    &table,
+                ));
+            }
         }
         Err(super::no_backend())
     }
@@ -2830,6 +2864,29 @@ impl PassSession {
             db: None,
         }
     }
+}
+
+/// The first table of the servers' `mysql` schema the statement reads
+/// (`mysql.user`, ...), by name.
+fn mysql_schema_table(text: &[u8]) -> Option<String> {
+    use std::ops::ControlFlow;
+    let t = std::str::from_utf8(text).ok()?;
+    let stmts = sqlparser::parser::Parser::parse_sql(&sprig_plan::dialect::SprigMySql, t).ok()?;
+    let mut found = None;
+    let _ = sqlparser::ast::visit_relations(&stmts, |n: &sqlparser::ast::ObjectName| {
+        let parts: Vec<String> =
+            n.0.iter()
+                .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
+                .collect();
+        if let [db, table] = parts.as_slice()
+            && db.eq_ignore_ascii_case("mysql")
+        {
+            found = Some(table.clone());
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 #[cfg(test)]

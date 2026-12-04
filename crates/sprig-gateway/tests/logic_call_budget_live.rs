@@ -1,32 +1,41 @@
-//! The wall budget of logic code through a live gateway.
+//! The wall budget of logic code through a live gateway. On SprigDB's
+//! storage engine every version runs in the engine tier (the deploy notes
+//! say `tier engine`; code compiled into MariaDB, which kept its own
+//! deadline and read the session's `max_statement_time`, was the earlier
+//! MariaDB layout's), and a budget stops a run with 39864, which no
+//! `catch` can catch (docs/data-models/logic.md, "Budgets and limits").
 //!
-//! - **Nested calls:** a caller compiled into MariaDB and its engine-tier
-//!   twin each call a compiled callee that sleeps, under
-//!   `logic.function_budget_ms = 1000` for the database. In both tiers the
-//!   caller's budget covers its nested calls: calls that fit run, calls
-//!   that don't are stopped near the budget.
-//! - **Many short statements:** compiled JavaScript and Lua procedures
-//!   making 90,000 quick queries under `logic.function_budget_ms = 300`
-//!   stop near 300 ms with 39864. MariaDB's own timer never starts for
-//!   them (the wrapper sets the budget inside a procedure), so they used to
-//!   run to the end; the entry procedure now keeps a deadline.
+//! - **Nested calls:** a caller deployed with the default placement and
+//!   its `SPRIG_TIER = 'engine'` twin each call a callee that sleeps, under
+//!   `logic.function_budget_ms = 1000` for the database. The caller's
+//!   budget covers its nested calls: calls that fit run, calls that don't
+//!   are stopped near the budget.
+//! - **Many short statements:** JavaScript and Lua procedures making
+//!   90,000 quick queries under `logic.function_budget_ms = 300` stop near
+//!   300 ms with 39864, and the stopped call's writes roll back; so does a
+//!   caller making many nested calls.
 //! - **Validations and after-commit triggers:** a validation's loop stops
-//!   the client's `INSERT` near the budget; an after-commit trigger whose
-//!   `catch` sees MariaDB's own timeout no longer runs on past it.
+//!   the client's `INSERT` near `logic.validation_budget_ms` (the wall time
+//!   of one validation on one row; docs/reference/settings.md); an
+//!   after-commit trigger whose `catch` surrounds slow statements still
+//!   stops at `logic.trigger_budget_ms`, and its run log says so.
 //! - **Schedules** run their procedure under `logic.job_budget_ms`, not the
 //!   procedure's `logic.function_budget_ms` (about a minute: the schedule
-//!   fires every minute).
+//!   fires every minute); the schedule's last outcome is read from
+//!   `GET /v1/databases/{db}/logic/schedule/{name}`.
+//!
+//! Run by `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
-//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:46306
+//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:46306,127.0.0.1:46080   # MySQL wire, HTTP
 //! export SPRIG_TEST_LOGIC_USER=sf7acme.app SPRIG_TEST_LOGIC_PASSWORD=...
-//! # optional, for the triggers' and schedules' outcomes in the catalog:
-//! export SPRIG_TEST_LOGIC_ROOT=mysql://root:...@127.0.0.1:46301 SPRIG_TEST_LOGIC_TENANT=<id>
-//! cargo test -p sprig-gateway --test logic_call_budget_live -- --nocapture --test-threads 1
+//! cargo test -p sprig-gateway --test logic_call_budget_live -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! Works in the databases `sf7_budget`, `sf14_budget` and `sf14_bound`,
-//! dropped afterwards.
+//! The HTTP listener (the triggers' logs and the schedules' outcomes) is
+//! the second address of `SPRIG_TEST_LOGIC_GATEWAY`. Works in the
+//! databases `sf7_budget`, `sf14_budget` and `sf14_bound`, dropped
+//! afterwards.
 
 #![allow(
     clippy::unwrap_used,
@@ -62,12 +71,44 @@ async fn connect(test: &str) -> Option<Conn> {
     Some(Conn::new(opts).await.unwrap())
 }
 
-/// The deployment's own MariaDB as root, and the tenant's id, to read the
-/// catalog (`logic_log`, `logic_schedules`).
-async fn catalog() -> Option<(Conn, String)> {
-    let root = skip::var("SPRIG_TEST_LOGIC_ROOT")?;
-    let t = skip::var("SPRIG_TEST_LOGIC_TENANT")?;
-    Some((Conn::from_url(root.as_str()).await.unwrap(), t))
+/// The gateway's HTTP listener: the second address of
+/// `SPRIG_TEST_LOGIC_GATEWAY`.
+fn http_addr() -> String {
+    let v = skip::var(GATEWAY).unwrap();
+    skip::urls(&v)
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| panic!("{GATEWAY}: mysql,http (the HTTP listener second)"))
+}
+
+/// `GET path` on the HTTP listener as the test user: the JSON body.
+async fn http_get(path: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+    let addr = http_addr();
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            std::env::var("SPRIG_TEST_LOGIC_USER").unwrap_or_default(),
+            std::env::var("SPRIG_TEST_LOGIC_PASSWORD").unwrap_or_default()
+        ))
+    );
+    let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", &addr)
+        .header("authorization", auth)
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let resp = tx.send_request(req).await.unwrap();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null)
 }
 
 async fn run(c: &mut Conn, q: &str) -> Result<(), (u16, String)> {
@@ -116,7 +157,7 @@ async fn nested_calls_run_inside_the_callers_wall_budget() {
     must(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
     must(&mut c, &format!("CREATE DATABASE {DB}")).await;
     must(&mut c, &format!("USE {DB}")).await;
-    // Read at deploy by the compiled tier, at each call by the engine tier.
+    // Read at each call by the engine tier.
     must(
         &mut c,
         &format!("ALTER DATABASE {DB} SPRIG SET (logic.function_budget_ms = 1000)"),
@@ -124,8 +165,6 @@ async fn nested_calls_run_inside_the_callers_wall_budget() {
     .await;
     must(&mut c, "CREATE TABLE one (id INT PRIMARY KEY)").await;
     must(&mut c, "INSERT INTO one VALUES (1)").await;
-    // `SLEEP` in the condition, so the column is typed and the callee
-    // compiles.
     let n = deploy(
         &mut c,
         "CREATE FUNCTION nap(ms INT) LANGUAGE javascript AS $$
@@ -135,7 +174,11 @@ async fn nested_calls_run_inside_the_callers_wall_budget() {
     )
     .await;
     let mut ck = Checks { failed: Vec::new() };
-    ck.check("the callee compiles", n.contains("tier mariadb"), &n);
+    ck.check(
+        "the callee runs in the engine tier",
+        n.contains("tier engine"),
+        &n,
+    );
     let body = "let t = 0;
        for (let i = 0; i < n; i++) { db.call('nap', 300); t = t + 1; }
        return { t };";
@@ -144,7 +187,11 @@ async fn nested_calls_run_inside_the_callers_wall_budget() {
         &format!("CREATE PROCEDURE naps_c(n INT) LANGUAGE javascript AS $${body}$$"),
     )
     .await;
-    ck.check("the caller compiles", n.contains("tier mariadb"), &n);
+    ck.check(
+        "the default-placed caller runs in the engine tier",
+        n.contains("tier engine"),
+        &n,
+    );
     must(
         &mut c,
         &format!(
@@ -181,7 +228,6 @@ async fn many_short_statements_stop_at_the_budget() {
     must(&mut c, &format!("DROP DATABASE IF EXISTS {db}")).await;
     must(&mut c, &format!("CREATE DATABASE {db}")).await;
     must(&mut c, &format!("USE {db}")).await;
-    // Before the deploys: compiled code reads it at deploy.
     must(
         &mut c,
         &format!("ALTER DATABASE {db} SPRIG SET (logic.function_budget_ms = 300)"),
@@ -222,7 +268,11 @@ async fn many_short_statements_stop_at_the_budget() {
             &format!("CREATE PROCEDURE {name}(n INT) LANGUAGE {lang} AS $${src}$$"),
         )
         .await;
-        ck.check(&format!("{name} compiles"), n.contains("tier mariadb"), &n);
+        ck.check(
+            &format!("{name} runs in the engine tier"),
+            n.contains("tier engine"),
+            &n,
+        );
         let t0 = Instant::now();
         let r = run(&mut c, &format!("CALL {name}(50)")).await;
         ck.check(
@@ -249,19 +299,9 @@ async fn many_short_statements_stop_at_the_budget() {
         n == Some(50),
         format!("{n:?}"),
     );
-    // A client's own, smaller max_statement_time is the budget.
-    must(&mut c, "SET SESSION max_statement_time = 0.1").await;
-    let t0 = Instant::now();
-    let r = run(&mut c, "CALL reads_js(90000)").await;
-    let ms = t0.elapsed().as_millis();
-    must(&mut c, "SET SESSION max_statement_time = 0").await;
-    ck.check(
-        "the session's max_statement_time = 0.1 shortens the budget",
-        // 1969 is 3024 on the MySQL persona.
-        matches!(&r, Err((39864 | 1969 | 3024, _))) && ms < 250,
-        format!("{ms} ms, {r:?}"),
-    );
-    // Through a compiled caller: its nested calls share what is left.
+    // (A session's smaller max_statement_time shortened only code compiled
+    // into MariaDB, the earlier layout's: no check here.)
+    // Through a caller: its nested calls share what is left.
     let n = deploy(
         &mut c,
         "CREATE PROCEDURE outer_js(k INT) LANGUAGE javascript AS $$
@@ -271,12 +311,16 @@ async fn many_short_statements_stop_at_the_budget() {
          $$",
     )
     .await;
-    ck.check("the caller compiles", n.contains("tier mariadb"), &n);
+    ck.check(
+        "the caller runs in the engine tier",
+        n.contains("tier engine"),
+        &n,
+    );
     let t0 = Instant::now();
     let r = run(&mut c, "CALL outer_js(100000)").await;
     let ms = t0.elapsed().as_millis();
     ck.check(
-        "a compiled caller making many nested calls stops near 300 ms",
+        "a caller making many nested calls stops near 300 ms",
         matches!(&r, Err((39864, _))) && (290..500).contains(&ms),
         format!("{ms} ms, {r:?}"),
     );
@@ -297,7 +341,8 @@ async fn validations_triggers_and_schedules_keep_their_budgets() {
     must(
         &mut c,
         &format!(
-            "ALTER DATABASE {db} SPRIG SET (logic.function_budget_ms = 300, logic.trigger_budget_ms = 300)"
+            "ALTER DATABASE {db} SPRIG SET (logic.function_budget_ms = 300, \
+             logic.trigger_budget_ms = 300, logic.validation_budget_ms = 300)"
         ),
     )
     .await;
@@ -342,8 +387,8 @@ $$",
     )
     .await;
     ck.check(
-        "the validation is enforced by BEFORE triggers",
-        n.contains("BEFORE triggers"),
+        "the validation is checked before each row is written",
+        n.contains("checked before each row is written"),
         &n,
     );
     let r = run(&mut c, "INSERT INTO items VALUES (1, 5)").await;
@@ -352,18 +397,19 @@ $$",
     let r = run(&mut c, "INSERT INTO items VALUES (2, 90000)").await;
     let ms = t0.elapsed().as_millis();
     ck.check(
-        "a validation of 90,000 reads stops the INSERT near 300 ms",
-        matches!(&r, Err((39864, _))) && (290..500).contains(&ms),
+        "a validation of 90,000 reads stops the INSERT near logic.validation_budget_ms = 300",
+        matches!(&r, Err((39864, m)) if m.contains("validation_budget_ms"))
+            && (290..500).contains(&ms),
         format!("{ms} ms, {r:?}"),
     );
     must(&mut c, "DROP VALIDATION slow_check").await;
 
-    // An after-commit trigger whose catch sees MariaDB's timeout: each
-    // join takes about 100 ms; before, the caught timeout let it run all
-    // 20 and write `done`. A worker reads a trigger job's budget once, as
-    // the job starts, from tenant settings it caches and refreshes after
-    // the read: a first trigger job makes it read the new 300 ms, and the
-    // real one starts after.
+    // An after-commit trigger whose catch surrounds slow joins: the budget
+    // isn't catchable, so the run stops before it writes `done`, and its log
+    // says why. A worker reads a trigger job's budget once, as the job
+    // starts, from tenant settings it caches and refreshes after the read:
+    // a first trigger job makes it read the new 300 ms, and the real one
+    // starts after.
     must(
         &mut c,
         "CREATE TRIGGER warm AFTER COMMIT ON ref FOR INSERT LANGUAGE javascript AS $$
@@ -393,31 +439,35 @@ $$",
     // Workers take a new trigger within a few seconds.
     tokio::time::sleep(Duration::from_secs(4)).await;
     must(&mut c, "INSERT INTO items VALUES (3, 0)").await;
-    if let Some((mut r, t)) = catalog().await {
-        let q = format!(
-            "SELECT message FROM t{t}_sprig.logic_log WHERE level IN ('warn', 'error') AND module_id = \
-             (SELECT module_id FROM t{t}_sprig.logic_modules WHERE name = 'slow_ac' AND \
-             state = 'active' ORDER BY module_id DESC LIMIT 1) ORDER BY log_id"
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let lines: Vec<String> = loop {
-            let lines: Vec<String> = r.query(&q).await.unwrap();
-            if !lines.is_empty() || Instant::now() > deadline {
-                break lines;
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        };
-        let done: Vec<(i32, i32)> = c.query("SELECT id, caught FROM done").await.unwrap();
-        ck.check(
-            "the trigger's run stops at its budget although its catch sees the timeout",
-            lines
-                .iter()
-                .any(|l| l.contains("39864") || l.contains("wall time"))
-                && done.is_empty(),
-            format!("{lines:?}, done {done:?}"),
-        );
-        drop(r);
-    }
+    // Its run log (docs/sql/logic.md, "Logs and dead letters").
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let lines: Vec<String> = loop {
+        let v = http_get(&format!("/v1/databases/{db}/logic/trigger/slow_ac/logs")).await;
+        let lines: Vec<String> = v["logs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| l["level"] == "warn" || l["level"] == "error")
+            .filter_map(|l| l["message"].as_str().map(str::to_owned))
+            .collect();
+        if !lines.is_empty() || Instant::now() > deadline {
+            break lines;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let done: Vec<(i32, i32)> = c
+        .query("SELECT id, caught FROM done WHERE id < 1000")
+        .await
+        .unwrap();
+    ck.check(
+        "the trigger's run stops at its budget although a catch surrounds its statements",
+        lines
+            .iter()
+            .any(|l| l.contains("39864") || l.contains("wall time"))
+            && done.is_empty(),
+        format!("{lines:?}, done {done:?}"),
+    );
     must(&mut c, "DROP TRIGGER slow_ac").await;
 
     // A schedule runs its procedure under logic.job_budget_ms: the
@@ -435,43 +485,47 @@ $$",
          $$",
     )
     .await;
-    ck.check("the procedure compiles", n.contains("tier mariadb"), &n);
+    ck.check(
+        "the procedure runs in the engine tier",
+        n.contains("tier engine"),
+        &n,
+    );
     let r = run(&mut c, "CALL long_job(60)").await;
     ck.check(
         "called directly, it stops at logic.function_budget_ms",
         matches!(&r, Err((39864, _))),
         format!("{r:?}"),
     );
-    if let Some((mut r, t)) = catalog().await {
-        must(
-            &mut c,
-            "CREATE SCHEDULE every_minute CRON '* * * * *' DO CALL long_job(60)",
-        )
-        .await;
-        let q = format!(
-            "SELECT last_outcome FROM t{t}_sprig.logic_schedules s JOIN t{t}_sprig.logic_modules m \
-             USING (module_id) WHERE m.name = 'every_minute' AND m.state = 'active' AND \
-             s.last_outcome IS NOT NULL"
-        );
-        let deadline = Instant::now() + Duration::from_secs(150);
-        let outcome: Option<String> = loop {
-            let o: Option<String> = r.query_first(&q).await.unwrap();
-            if o.is_some() || Instant::now() > deadline {
-                break o;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        };
-        let done: Option<i32> = c
-            .query_first("SELECT caught FROM done WHERE id = 1000")
-            .await
-            .unwrap();
-        ck.check(
-            "a scheduled run of it is ok, under logic.job_budget_ms",
-            outcome.as_deref() == Some("ok") && done == Some(60),
-            format!("{outcome:?}, done {done:?}"),
-        );
-        must(&mut c, "DROP SCHEDULE every_minute").await;
-    }
+    must(
+        &mut c,
+        "CREATE SCHEDULE every_minute CRON '* * * * *' DO CALL long_job(60)",
+    )
+    .await;
+    // The schedule's last outcome, from the module's route.
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let outcome: Option<String> = loop {
+        let v = http_get(&format!("/v1/databases/{db}/logic/schedule/every_minute")).await;
+        let o = v["schedule"]["last_outcome"].as_str().map(str::to_owned);
+        if o.is_some() || Instant::now() > deadline {
+            break o;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    let done: Option<i32> = c
+        .query_first("SELECT caught FROM done WHERE id = 1000")
+        .await
+        .unwrap();
+    // What the schedule's runs logged, for the report.
+    let log = http_get(&format!(
+        "/v1/databases/{db}/logic/schedule/every_minute/logs"
+    ))
+    .await;
+    ck.check(
+        "a scheduled run of it is ok, under logic.job_budget_ms",
+        outcome.as_deref() == Some("ok") && done == Some(60),
+        format!("{outcome:?}, done {done:?}, log {}", log["logs"]),
+    );
+    must(&mut c, "DROP SCHEDULE every_minute").await;
     must(&mut c, &format!("DROP DATABASE {db}")).await;
     assert!(ck.failed.is_empty(), "{:#?}", ck.failed);
 }

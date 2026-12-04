@@ -695,6 +695,9 @@ pub struct SessionInfo {
     pub user: String,
     /// `CURRENT_USER()`.
     pub current_user: String,
+    /// `CURRENT_ROLE()` as the port prints it (MySQL: `` `r`@`%` `` or
+    /// `NONE`; MariaDB: the role's name); `None` is `NULL` (SE1767).
+    pub current_role: Option<String>,
     /// `CONNECTION_ID()`.
     pub connection_id: u64,
     /// `LAST_INSERT_ID()`.
@@ -773,6 +776,10 @@ pub(crate) fn session_value(name: &str, env: Env<'_>) -> Result<Node> {
             (s(if env.maria() { 384 } else { 288 }), "user()")
         }
         "CURRENT_USER" => (s(if env.maria() { 384 } else { 288 }), "current_user()"),
+        "CURRENT_ROLE" => (
+            s(if env.maria() { 384 } else { 4096 }).nullable(),
+            "current_role()",
+        ),
         "VERSION" => {
             let n = u32::try_from(env.s.info.version.chars().count()).unwrap_or(0);
             let mut t = s(n.max(1));
@@ -789,6 +796,7 @@ pub(crate) fn session_value(name: &str, env: Env<'_>) -> Result<Node> {
             "connection_id()" => Value::UInt(info.connection_id),
             "user()" => st(&info.user),
             "current_user()" => st(&info.current_user),
+            "current_role()" => info.current_role.as_deref().map_or(Value::Null, st),
             "version()" => st(&info.version),
             "row_count()" => Value::Int(info.row_count),
             "found_rows()" => {

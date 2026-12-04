@@ -98,42 +98,6 @@ fn texts(v: &redis::Value) -> BTreeSet<String> {
     }
 }
 
-/// An SSE `Changes.Watch` of the Redis database as `user`.
-async fn sse_open(addr: &str, user: &str, pw: &str) -> tokio::net::TcpStream {
-    use base64::Engine as _;
-    use tokio::io::AsyncWriteExt;
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let auth =
-        base64::engine::general_purpose::STANDARD.encode(format!("{}.{user}:{pw}", tenant()));
-    let req = format!(
-        "GET /v1/databases/redis/changes HTTP/1.1\r\nhost: {addr}\r\nauthorization: Basic {auth}\r\naccept: text/event-stream\r\n\r\n"
-    );
-    s.write_all(req.as_bytes()).await.unwrap();
-    s
-}
-
-/// The SSE events read from `s` for `secs`.
-async fn sse_read(s: &mut tokio::net::TcpStream, secs: u64) -> Vec<serde_json::Value> {
-    use tokio::io::AsyncReadExt;
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
-    let mut buf = Vec::new();
-    let mut chunk = vec![0u8; 65536];
-    while let Ok(Ok(n)) = tokio::time::timeout_at(end, s.read(&mut chunk)).await {
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    String::from_utf8_lossy(&buf)
-        .split("\n\n")
-        .filter_map(|b| {
-            b.lines()
-                .find_map(|l| l.strip_prefix("data: "))
-                .and_then(|d| serde_json::from_str(d.trim()).ok())
-        })
-        .collect()
-}
-
 /// The direct MariaDB probe's connection details: (address, tenant id,
 /// root password, backend secret), from `SPRIG_TEST_RLS_DIRECT`,
 /// `SPRIG_TEST_RLS_TENANT_ID` and the dev defaults.
@@ -520,41 +484,11 @@ async fn row_level_security_on_kv_and_vectors() {
         || format!("{n:?}"),
     );
 
-    // Change streams over the Redis database: a structure's
-    // element rows never stream (internal tables), and its key row's
-    // changes reach alice only for her keys.
-    if let Ok(http) = std::env::var("SPRIG_TEST_RLS_HTTP") {
-        let mut sa = sse_open(&http, "rlsk_alice", PW).await;
-        let mut sb = sse_open(&http, "app", "sprig-dev-app").await;
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        for k in ["rlsk_alice:h", "rlsk_bob:h"] {
-            cmd(&mut ar, &["HSET", k, "f3", "c"]).await.unwrap();
-        }
-        let (ta, tb) = tokio::join!(sse_read(&mut sa, 8), sse_read(&mut sb, 8));
-        let objs = |t: &[serde_json::Value]| -> Vec<String> {
-            t.iter()
-                .filter(|e| e["op"] != "heartbeat")
-                .map(|e| e["object"].as_str().unwrap_or("").to_owned())
-                .collect()
-        };
-        let (oa, ob) = (objs(&ta), objs(&tb));
-        ck.ok(
-            "change stream: alice gets her key's change only, no element rows",
-            oa == vec!["db0".to_owned()],
-            || format!("{oa:?} / {ta:?}"),
-        );
-        ck.ok(
-            "change stream: the administrator gets both keys' changes",
-            ob.iter().filter(|o| *o == "db0").count() == 2
-                && !ob.iter().any(|o| o.starts_with("__sprig")),
-            || format!("{ob:?}"),
-        );
-        for k in ["rlsk_alice:h", "rlsk_bob:h"] {
-            let _ = cmd(&mut ar, &["HDEL", k, "f3"]).await;
-        }
-    } else {
-        eprintln!("change stream check skipped (SPRIG_TEST_RLS_HTTP)");
-    }
+    // Change streams: a Redis database's keys on the storage engine are no
+    // rows of the SQL database's change feed (`/v1/databases/redis/changes`
+    // carries none of them); their changes reach subscribers as keyspace
+    // notifications, filtered by the same policies (docs/data-models/
+    // key-value.md). The MariaDB-era check of the feed went with MariaDB.
 
     // Element policy views. Straight to MariaDB as alice's backend
     // account, the element tables are refused and their views show only

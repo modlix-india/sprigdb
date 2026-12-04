@@ -1,25 +1,27 @@
-//! A column type change and the recompile of the compiled logic that reads
-//! the column, as one DDL job. Before, the gateway ran the `ALTER TABLE`
-//! and then deployed each validation and after-commit trigger again: in
-//! between, the old version judged or handled the column's new values
-//! converted to the old type, so a validation could pass a row it refuses
-//! and a trigger could copy a rounded value. Now each new version is in
-//! place before the statement (a validation's `BEFORE` triggers beside the
-//! old ones, a `CHECK` swapped inside the statement, an after-commit
-//! trigger's version switched first), and the old validations go after it.
+//! A column type change under a validation and an after-commit trigger
+//! that read the column. On SprigDB's storage engine a validation runs in
+//! the write path, on each row as written, and an after-commit trigger
+//! reads each committed change from the node's change log, so neither holds
+//! code compiled for the column's old type (docs/sql/logic.md, "CREATE
+//! VALIDATION"; the recompile of "Changing columns under compiled code" is
+//! the earlier MariaDB layout's, as are a validation's `BEFORE` triggers
+//! and `CHECK` constraint).
 //!
 //! A writer inserts rows the whole time `ALTER TABLE sales MODIFY qty
 //! DOUBLE` runs: `-0.4` (an integer column stores 0, which passes; a
 //! `DOUBLE` stores -0.4, which the validation refuses) and `2.5` (stored 3,
-//! then 2.5). No row may end up negative, and the after-commit trigger's
-//! copy of every row must equal the row. A `CHECK` validation's type change
-//! leaves exactly one constraint, the new version's. A change that fails
-//! (a value out of `INT`'s range) leaves the old versions working.
+//! then 2.5). No row may end up negative, the validation refuses `-0.4`
+//! right after the change, and the after-commit trigger's copy of every row
+//! must equal the row. A validated table holds no constraint of the
+//! validation, before or after its column changes. A change that fails (a
+//! value out of `INT`'s range) leaves the column and the logic working.
+//!
+//! Run by `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
 //! export SPRIG_TEST_LCC_GATEWAY=127.0.0.1:48306
 //! export SPRIG_TEST_LCC_USER=sf13t.app SPRIG_TEST_LCC_PASSWORD=sprig-dev-app
-//! cargo test -p sprig-gateway --test logic_column_change_live -- --nocapture
+//! cargo test -p sprig-gateway --test logic_column_change_live -- --ignored --nocapture
 //! ```
 //!
 //! Needs a worker (after-commit triggers run there). Works in the database
@@ -144,7 +146,7 @@ async fn writer(mut c: Conn, first: i64, stop: Arc<AtomicBool>) -> Vec<(i64, &'s
 
 #[ignore = "live: needs SPRIG_TEST_LCC_GATEWAY; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_column_change_and_its_recompile_are_one_job() {
+async fn a_column_change_under_logic_keeps_its_rules() {
     let Some(mut setup) = ({
         // The database first, from a session without it.
         let Ok(addr) = std::env::var("SPRIG_TEST_LCC_GATEWAY") else {
@@ -183,7 +185,7 @@ async fn a_column_change_and_its_recompile_are_one_job() {
     ] {
         must(&mut c, q).await;
     }
-    // A message built from the value: BEFORE triggers, not a CHECK.
+    // A message built from the value.
     let r = sql(
         &mut c,
         "CREATE VALIDATION no_neg ON sales FOR INSERT, UPDATE LANGUAGE javascript AS $$
@@ -195,8 +197,8 @@ $$",
     .await;
     let n = notes(&mut c).await;
     ck.ok(
-        "a validation enforced by BEFORE triggers",
-        r.is_ok() && n.contains("BEFORE triggers"),
+        "a validation checked before each row is written",
+        r.is_ok() && n.contains("checked before each row is written"),
         || format!("{r:?} {n}"),
     );
     let r = sql(
@@ -224,8 +226,8 @@ $$",
     .await;
     let n = notes(&mut c).await;
     ck.ok(
-        "a validation enforced by a CHECK",
-        r.is_ok() && n.contains("CHECK"),
+        "a second validation, with a fixed message",
+        r.is_ok() && n.contains("checked before each row is written"),
         || format!("{r:?} {n}"),
     );
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -257,11 +259,10 @@ $$",
         written.len(),
         written.iter().filter(|x| x.2).count()
     );
+    // Nothing to recompile on the engine: the change just runs.
     ck.ok(
-        "the change runs, with both recompiled as part of it",
-        r.is_ok()
-            && n.contains("validation no_neg was recompiled")
-            && n.contains("trigger copy_qty was recompiled"),
+        "the change runs under the validation and the trigger",
+        r.is_ok(),
         || format!("{r:?} {n}"),
     );
     let neg = one(&mut c, "SELECT COUNT(*) FROM sales WHERE qty < 0").await;
@@ -306,10 +307,16 @@ $$",
         "SELECT COUNT(*) FROM copies c JOIN sales s ON s.id = c.id WHERE c.qty = 2.5",
     )
     .await;
+    let missing = must(
+        &mut c,
+        "SELECT s.id, s.qty FROM sales s LEFT JOIN copies c ON c.id = s.id \
+         WHERE s.id >= 1000 AND c.id IS NULL ORDER BY s.id",
+    )
+    .await;
     ck.ok(
         "the trigger copied every row written around the change",
         copied == total,
-        || format!("{copied} of {total}"),
+        || format!("{copied} of {total}; not copied (id, qty): {missing:?}"),
     );
     ck.ok(
         "every copy equals its row (no value rounded by the old version)",
@@ -322,12 +329,13 @@ $$",
         || exact.clone(),
     );
 
-    // A CHECK: swapped inside the statement.
+    // The second validation's column: the change runs, and the table holds
+    // no constraint of it (the validation is in the write path).
     let r = sql(&mut c, "ALTER TABLE chk MODIFY qty DOUBLE NOT NULL").await;
     let n = notes(&mut c).await;
     ck.ok(
-        "a CHECK validation's column change runs with its recompile",
-        r.is_ok() && n.contains("validation chk_pos was recompiled"),
+        "a column change under the second validation runs",
+        r.is_ok(),
         || format!("{r:?} {n}"),
     );
     let create = must(&mut c, "SHOW CREATE TABLE chk").await;
@@ -336,14 +344,14 @@ $$",
         .and_then(|r| r.get(1).cloned().flatten())
         .unwrap_or_default();
     ck.ok(
-        "the table has exactly one validation constraint, the new version's",
-        text.matches("CONSTRAINT `sprig_lc").count() == 1 && text.contains("_v2`"),
+        "the table holds no constraint of the validation",
+        text.contains("`qty` double") && !text.contains("CONSTRAINT `sprig_lc"),
         || text.clone(),
     );
     let r = sql(&mut c, "INSERT INTO chk VALUES (10, -0.4)").await;
     ck.ok(
-        "the new CHECK refuses -0.4",
-        matches!(&r, Err((39863 | 4025, _))),
+        "the validation refuses -0.4 in the retyped column (39863)",
+        matches!(&r, Err((39863, _))),
         || format!("{r:?}"),
     );
     let r = sql(&mut c, "INSERT INTO chk VALUES (11, 0.4)").await;
@@ -391,7 +399,7 @@ $$",
     let _ = sql(&mut c, "DROP VALIDATION chk_pos").await;
     let _ = sql(&mut c, &format!("DROP DATABASE IF EXISTS {DB}")).await;
     println!(
-        "column change with its recompile: {} checks, {} failed",
+        "column change under logic: {} checks, {} failed",
         ck.n,
         ck.failed.len()
     );

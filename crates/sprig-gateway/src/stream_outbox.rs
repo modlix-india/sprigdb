@@ -258,10 +258,25 @@ pub async fn publish_in(
             partition: u32::try_from(*p).unwrap_or(0),
         };
         let batch = encode_records(recs, None)?;
-        if matches!(
-            node_engine::unit_leader(eng.log().unit_of_part(key)),
-            UnitLeader::Here | UnitLeader::Any
-        ) {
+        // A note only into a group this node's engine leads now: one named
+        // for this node whose replica hasn't started (or hasn't finished
+        // taking the leadership) would refuse the commit (39110, "this
+        // node doesn't lead the data's unit"); its batch goes through the
+        // outbox instead, which waits out the election (SE1770).
+        let unit = eng.log().unit_of_part(key);
+        let led_now = match node_engine::unit_leader(unit) {
+            UnitLeader::Any => true,
+            UnitLeader::Here => {
+                !replicated()
+                    || eng
+                        .log()
+                        .engine()
+                        .leader_epoch(sprig_engine::log::UnitId(unit))
+                        != 0
+            }
+            _ => false,
+        };
+        if led_now {
             if waiting.is_none() {
                 waiting = Some(if replicated() {
                     waiting_parts(txn, origin)?

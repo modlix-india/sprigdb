@@ -1,24 +1,35 @@
 //! `try`/`catch`/`finally`, helper functions and `do`/`while` in every
-//! place JavaScript runs, through a live gateway: functions (compiled into
-//! MariaDB and, the same body, in the engine tier), computed columns,
-//! validations, after-commit triggers, and triggers on streams and queues.
-//! Sink transforms run the same QuickJS in workers; `sprig-sinks` tests
-//! them (`transform::tests::javascript_try_helpers_and_do_while`).
+//! place JavaScript runs, through a live gateway: functions (the default
+//! placement and, the same body, `SPRIG_TIER = 'engine'`), computed
+//! columns, validations, after-commit triggers, and triggers on streams and
+//! queues. Sink transforms run the same QuickJS in workers; `sprig-sinks`
+//! tests them (`transform::tests::javascript_try_helpers_and_do_while`).
+//!
+//! On SprigDB's storage engine every version runs in the engine tier (the
+//! deploy notes say `tier engine`), a validation is checked before each
+//! row is written, and a column change under a validation or an
+//! after-commit trigger just runs: there is no code compiled for the old
+//! columns to recompile or refuse (docs/sql/logic.md; the recompiles,
+//! 39481 refusals and code compiled into MariaDB were the earlier MariaDB
+//! layout's). The triggers' log lines are read from their run logs (`GET
+//! /v1/databases/{db}/logic/trigger/{name}/logs`) when
+//! `SPRIG_TEST_LOGIC_GATEWAY` names the HTTP listener too.
 //!
 //! Needs a gateway with workers (triggers run in a worker) and a tenant
 //! user who may create databases and routines; the queue part also needs
-//! the gateway's AMQP listener:
+//! the gateway's AMQP listener. Run by `tools/live/run.sh gateway`, or by
+//! hand:
 //!
 //! ```sh
-//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:43306
+//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:43306,127.0.0.1:43080   # MySQL wire, HTTP
 //! export SPRIG_TEST_LOGIC_USER=r7acme.app SPRIG_TEST_LOGIC_PASSWORD=...
 //! export SPRIG_TEST_R7JS_AMQP=127.0.0.1:43672      # optional
-//! cargo test -p sprig-gateway --test logic_js_features_live -- --nocapture --test-threads 1
+//! cargo test -p sprig-gateway --test logic_js_features_live -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! Works in the database `r7js_live`, dropped afterwards. Triggers on
-//! streams and queues run both compiled into MariaDB and in the engine
-//! tier, each checked against the other.
+//! streams and queues run with both placements, each checked against the
+//! other.
 
 #![allow(
     clippy::unwrap_used,
@@ -39,6 +50,49 @@ use sprig_testkit::skip;
 
 const GATEWAY: &str = "SPRIG_TEST_LOGIC_GATEWAY";
 const DB: &str = "r7js_live";
+
+/// The run log's info lines of trigger `name` that contain `mark`, in
+/// order, over the gateway's HTTP listener (the second address of
+/// `SPRIG_TEST_LOGIC_GATEWAY`); `None` without one.
+async fn log_lines(name: &str, mark: &str) -> Option<Vec<String>> {
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+    let addr = skip::urls(&skip::var(GATEWAY)?).get(1).cloned()?;
+    let (user, password) = user();
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    );
+    let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(format!("/v1/databases/{DB}/logic/trigger/{name}/logs"))
+        .header("host", &addr)
+        .header("authorization", auth)
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let resp = tx.send_request(req).await.unwrap();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+    let mut rows: Vec<(u64, String)> = v["logs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|l| l["level"] == "info")
+        .filter_map(|l| {
+            let m = l["message"].as_str()?;
+            m.contains(mark)
+                .then(|| (l["log_id"].as_u64().unwrap_or(0), m.to_owned()))
+        })
+        .collect();
+    rows.sort();
+    Some(rows.into_iter().map(|(_, m)| m).collect())
+}
 
 fn user() -> (String, String) {
     (
@@ -148,7 +202,7 @@ impl Checks {
 }
 
 /// A function using all three features and the database: `{t}` is its
-/// log table, so the compiled and the engine-tier copy write apart.
+/// log table, so the two copies write apart.
 const FEATURES: &str = "export default function (x) {
   const twice = (n) => n * 2;
   function grade(n) { if (n > 10) return 'big'; if (n > 2) return 'mid'; return 'small'; }
@@ -215,7 +269,7 @@ async fn javascript_features_run_the_same_everywhere() {
     setup(&mut c).await;
     let mut ck = Checks::new();
 
-    // ---- functions: compiled and engine tier, the same body ------------------
+    // ---- functions: the default placement and SPRIG_TIER = 'engine', the same body ----
     let r = sql(
         &mut c,
         &format!(
@@ -226,8 +280,8 @@ async fn javascript_features_run_the_same_everywhere() {
     .await;
     let n = notes(&mut c).await;
     ck.check(
-        "a function with try/catch/finally, helpers and do/while compiles into MariaDB",
-        r.is_ok() && n.contains("mariadb"),
+        "a function with try/catch/finally, helpers and do/while deploys, tier engine",
+        r.is_ok() && n.contains("tier engine"),
         format!("{r:?} / {n}"),
     );
     let r = sql(
@@ -263,11 +317,11 @@ async fn javascript_features_run_the_same_everywhere() {
         if a == b && a.is_ok() {
             same += 1;
         } else {
-            println!("  differ: x = {x}: compiled {a:?}, engine {b:?}");
+            println!("  differ: x = {x}: auto {a:?}, engine {b:?}");
         }
     }
     ck.check(
-        "compiled and engine-tier calls answer the same",
+        "both placements' calls answer the same",
         same == calls.len(),
         format!("{same} of {}", calls.len()),
     );
@@ -374,8 +428,9 @@ $$";
     let r = sql(&mut c, v).await;
     let n = notes(&mut c).await;
     ck.check(
-        "a validation with try/catch/finally, a helper and do/while deploys as BEFORE triggers",
-        r.is_ok() && n.contains("BEFORE triggers"),
+        "a validation with try/catch/finally, a helper and do/while deploys, checked before \
+         each row is written",
+        r.is_ok() && n.contains("checked before each row is written"),
         format!("{r:?} / {n}"),
     );
     for (q, want) in [
@@ -407,7 +462,7 @@ $$";
         };
         ck.check(&format!("validation: {q}"), ok, format!("{r:?}"));
     }
-    // A test run (the engine tier) gives the compiled trigger's message.
+    // A test run gives the validation's message.
     let r = sql(
         &mut c,
         r#"TEST VALIDATION sale_rules WITH '{"row": {"status": "new", "qty": 0, "total": 600, "discount": 5}, "old": null, "op": "insert"}'"#,
@@ -425,30 +480,18 @@ $$";
         format!("{r:?}"),
     );
 
-    // ---- changing columns under compiled logic -------------------------------------
+    // ---- changing columns under logic ----------------------------------------------
     must(&mut c, "ALTER TABLE sales ADD COLUMN memo VARCHAR(16) NULL").await;
-    // A column the validation reads that changes type: the statement runs
-    // and the validation is recompiled for the new type (a new version);
-    // one it reads that is renamed: refused.
-    for (q, refused, recompiled) in [
-        (
-            "ALTER TABLE sales MODIFY memo VARCHAR(64) NULL",
-            false,
-            false,
-        ),
-        ("ALTER TABLE sales MODIFY qty BIGINT NOT NULL", false, false),
-        ("ALTER TABLE sales MODIFY qty DOUBLE NOT NULL", false, true),
-        (
-            "ALTER TABLE sales RENAME COLUMN status TO state",
-            true,
-            false,
-        ),
-        (
-            "ALTER TABLE sales CHANGE total total DECIMAL(12,2) NOT NULL",
-            false,
-            false,
-        ),
-        ("ALTER TABLE sales DROP COLUMN memo", false, false),
+    // The validation reads each row as written, so every change runs, a type
+    // change of a column it reads too. (The earlier MariaDB layout recompiled
+    // it for a new type and refused a rename with 39481.)
+    for q in [
+        "ALTER TABLE sales MODIFY memo VARCHAR(64) NULL",
+        "ALTER TABLE sales MODIFY qty BIGINT NOT NULL",
+        "ALTER TABLE sales MODIFY qty DOUBLE NOT NULL",
+        "ALTER TABLE sales RENAME COLUMN status TO state",
+        "ALTER TABLE sales CHANGE total total DECIMAL(12,2) NOT NULL",
+        "ALTER TABLE sales DROP COLUMN memo",
     ] {
         let r = sql(&mut c, q).await;
         let n = if r.is_ok() {
@@ -456,37 +499,17 @@ $$";
         } else {
             String::new()
         };
-        let ok = if refused {
-            matches!(&r, Err((39481, m)) if m.contains("validation sale_rules"))
-        } else if recompiled {
-            r.is_ok() && n.contains("validation sale_rules was recompiled")
-        } else {
-            r.is_ok()
-        };
-        ck.check(
-            &format!(
-                "{q}: {}",
-                if refused {
-                    "refused (39481), the validation would no longer compile"
-                } else if recompiled {
-                    "runs, and the validation is recompiled for the new type"
-                } else {
-                    "runs"
-                }
-            ),
-            ok,
-            format!("{r:?} / {n}"),
-        );
+        ck.check(&format!("{q}: runs"), r.is_ok(), format!("{r:?} / {n}"));
     }
     let r = sql(&mut c, "INSERT INTO sales VALUES (8, 'new', -0.5, 50, 1)").await;
     ck.check(
-        "the recompiled validation reads the DOUBLE value as it is (-0.5, not -1)",
+        "the validation reads the DOUBLE value as it is (-0.5, not -1)",
         matches!(&r, Err((39863, m)) if m == "Error: qty -0.5 after 1 steps"),
         format!("{r:?}"),
     );
     let r = sql(&mut c, "INSERT INTO sales VALUES (7, 'new', 0, 50, 1)").await;
     ck.check(
-        "the validation still refuses with its message after the allowed changes",
+        "the validation still refuses with its message after the changes",
         matches!(&r, Err((39863, m)) if m == "Error: qty 0 after 1 steps"),
         format!("{r:?}"),
     );
@@ -561,8 +584,8 @@ $$";
     let r = sql(&mut c, "ALTER TABLE items MODIFY qty DOUBLE NOT NULL").await;
     let n = notes(&mut c).await;
     ck.check(
-        "retyping a column an after-commit trigger reads recompiles the trigger",
-        r.is_ok() && n.contains("trigger count_items was recompiled"),
+        "retyping a column an after-commit trigger reads runs",
+        r.is_ok(),
         format!("{r:?} / {n}"),
     );
     must(&mut c, "INSERT INTO items VALUES (4, 80.5)").await;
@@ -574,7 +597,7 @@ $$";
     )
     .await;
     ck.check(
-        "the recompiled trigger runs on the new type",
+        "the trigger runs on the new type",
         got.len() == 1,
         format!("{got:?}"),
     );
@@ -643,22 +666,14 @@ $$"
         format!("{rows:?}"),
     );
 
-    // The code's log lines reach the run log (`logic_log`), read here as
-    // root of the deployment's own MariaDB when the test is given it.
-    if let (Some(root), Some(t)) = (
-        skip::var("SPRIG_TEST_R7JS_ROOT"),
-        skip::var("SPRIG_TEST_R7JS_TENANT"),
-    ) {
-        let mut r = Conn::from_url(root.as_str()).await.unwrap();
-        let q = format!(
-            "SELECT message FROM t{t}_sprig.logic_log WHERE level = 'info' \
-             AND message LIKE '%r7js event%' AND module_id = (SELECT module_id FROM \
-             t{t}_sprig.logic_modules WHERE name = 'on_event' AND state = 'active') \
-             ORDER BY log_id"
-        );
+    // The code's log lines reach the trigger's run log (docs/sql/logic.md,
+    // "Logs and dead letters").
+    if log_lines("on_event", "r7js event").await.is_some() {
         let deadline = Instant::now() + Duration::from_secs(30);
         let lines: Vec<String> = loop {
-            let lines: Vec<String> = r.query(&q).await.unwrap();
+            let lines = log_lines("on_event", "r7js event")
+                .await
+                .unwrap_or_default();
             if lines.len() >= 5 || Instant::now() > deadline {
                 break lines;
             }
@@ -668,18 +683,23 @@ $$"
             "the stream trigger's console.log lines are in its run log, with the record",
             lines.len() == 5
                 && lines.iter().any(|l| {
-                    l.contains("offset") && l.ends_with("r7js event 2 bad: SyntaxError/2")
+                    // The record's partition and offset lead the line:
+                    // `message p<partition>:<offset>: ...`.
+                    l.split(": ").next().is_some_and(|at| {
+                        at.strip_prefix("message p").is_some_and(|po| {
+                            po.split_once(':').is_some_and(|(p, o)| {
+                                p.parse::<u32>().is_ok() && o.parse::<u64>().is_ok()
+                            })
+                        })
+                    }) && l.ends_with("r7js event 2 bad: SyntaxError/2")
                 }),
             format!("{lines:?}"),
         );
-        drop(r);
     }
 
-    // ---- a stream trigger compiled into MariaDB, against its engine-tier twin ------------
+    // ---- a stream trigger with the default placement, against its twin ------------
     // Both read every record of one stream (each trigger has its own
-    // consumer group); a record whose JSON the compiled code can't read as
-    // JavaScript does (`kind` a number where `??` reads text) runs in the
-    // engine tier, record by record.
+    // consumer group), `kind` a number among them.
     must(&mut c, &format!("CREATE STREAM {DB}.cevents PARTITIONS 2")).await;
     let ctrig = |name: &str, src: &str, with: &str| {
         format!(
@@ -703,8 +723,8 @@ $$"
         String::new()
     };
     ck.check(
-        "a stream trigger reading JSON.parse and ctx.record compiles into MariaDB",
-        r.is_ok() && n.contains("tier mariadb"),
+        "a stream trigger reading JSON.parse and ctx.record deploys, tier engine",
+        r.is_ok() && n.contains("tier engine"),
         format!("{r:?} / {n}"),
     );
     let r = sql(
@@ -734,7 +754,7 @@ $$"
     )
     .await;
     let q = |src: &str| format!("SELECT k, what FROM hits WHERE src = '{src}' ORDER BY k");
-    let compiled = wait_rows(&mut c, &q("c"), 4, 90).await;
+    let auto = wait_rows(&mut c, &q("c"), 4, 90).await;
     let engine = wait_rows(&mut c, &q("e"), 4, 90).await;
     let want: Rows = [
         ("c1", "a/5"),
@@ -746,38 +766,26 @@ $$"
     .map(|(k, w)| vec![Some((*k).to_owned()), Some((*w).to_owned())])
     .collect();
     ck.check(
-        "the compiled stream trigger ran each record once, as its engine-tier twin did",
-        compiled == want && engine == want,
-        format!("compiled {compiled:?} / engine {engine:?}"),
+        "the default-placed stream trigger ran each record once, as its twin did",
+        auto == want && engine == want,
+        format!("auto {auto:?} / engine {engine:?}"),
     );
-    if let (Some(root), Some(t)) = (
-        skip::var("SPRIG_TEST_R7JS_ROOT"),
-        skip::var("SPRIG_TEST_R7JS_TENANT"),
-    ) {
-        let mut r = Conn::from_url(root.as_str()).await.unwrap();
-        let q = format!(
-            "SELECT message FROM t{t}_sprig.logic_log WHERE level = 'info' \
-             AND message LIKE '%ctrig c %' AND module_id = (SELECT module_id FROM \
-             t{t}_sprig.logic_modules WHERE name = 'on_cevent' AND state = 'active') \
-             ORDER BY log_id"
-        );
+    if log_lines("on_cevent", "ctrig c ").await.is_some() {
         let deadline = Instant::now() + Duration::from_secs(30);
         let lines: Vec<String> = loop {
-            let lines: Vec<String> = r.query(&q).await.unwrap();
+            let lines = log_lines("on_cevent", "ctrig c ").await.unwrap_or_default();
             if lines.len() >= 4 || Instant::now() > deadline {
                 break lines;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
         ck.check(
-            "the compiled trigger's console.log lines are in its run log, also for the record \
-             the engine tier ran",
+            "the trigger's console.log lines are in its run log, one per record",
             lines.len() == 4
                 && lines.iter().any(|l| l.ends_with("ctrig c c1 a"))
                 && lines.iter().any(|l| l.ends_with("ctrig c c2 5")),
             format!("{lines:?}"),
         );
-        drop(r);
     }
 
     // ---- a trigger on a queue (engine tier, in a worker) ---------------------------------
@@ -863,9 +871,9 @@ $$"
             rows == want,
             format!("{rows:?}"),
         );
-        // A compiled queue trigger and its engine-tier twin, each on its
-        // own queue (a queue's triggers compete for its messages), given
-        // the same messages.
+        // A default-placed queue trigger and its SPRIG_TIER = 'engine' twin,
+        // each on its own queue (a queue's triggers compete for its
+        // messages), given the same messages.
         let mut deployed = Vec::new();
         for (queue, name, src, with) in [
             ("cjobs", "on_cjob", "qc", ""),
@@ -899,10 +907,10 @@ $$"
             deployed.push((r.is_ok(), n));
         }
         ck.check(
-            "a queue trigger reading JSON.parse and ctx.message compiles; its twin stays in the \
-             engine tier",
+            "a queue trigger reading JSON.parse and ctx.message deploys in the engine tier, as \
+             its twin does",
             deployed[0].0
-                && deployed[0].1.contains("tier mariadb")
+                && deployed[0].1.contains("tier engine")
                 && deployed[1].0
                 && deployed[1].1.contains("tier engine"),
             format!("{deployed:?}"),
@@ -946,9 +954,9 @@ $$"
         .collect();
         want.sort();
         ck.check(
-            "the compiled queue trigger ran each message once, as its engine-tier twin did",
+            "the default-placed queue trigger ran each message once, as its twin did",
             rows[0] == want && rows[1] == want,
-            format!("compiled {:?} / engine {:?}", rows[0], rows[1]),
+            format!("auto {:?} / engine {:?}", rows[0], rows[1]),
         );
         a.close(200, "done".into()).await.unwrap();
     } else {

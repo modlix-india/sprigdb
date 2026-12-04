@@ -705,8 +705,10 @@ async fn validations_on_engine_tables() {
     if let Some(url) = optional("SPRIG_TEST_VALID_REDIS") {
         let client = redis::Client::open(url.as_str()).unwrap();
         let mut rc = client.get_multiplexed_async_connection().await.unwrap();
+        // The function's database by name: without one, FCALL looks in
+        // the tenant's `redis.logical_database` (`redis`), not here.
         let r: redis::RedisResult<redis::Value> = redis::cmd("FCALL")
-            .arg("add_order")
+            .arg(format!("{DB}.add_order"))
             .arg(0)
             .arg(26)
             .arg(0)

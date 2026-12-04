@@ -2708,7 +2708,7 @@ fn analyze_in(
                 else {
                     return None;
                 };
-                written_name(cx, &w.tables, e, text)
+                written_name(cx, e, text)
             };
             origins(&w.tables, &factors, mixed, s, &name)
         },
@@ -3095,7 +3095,7 @@ fn offset(text: &str, line: u64, column: u64) -> Option<usize> {
 /// the client wrote it (`a+1`, not `a + 1`), a string literal's value.
 /// `None` where the planner's own name stands (the text can't be cut out
 /// of the statement exactly).
-fn written_name(cx: &BindCtx<'_>, tables: &[TableUse], e: &Expr, text: &str) -> Option<String> {
+fn written_name(cx: &BindCtx<'_>, e: &Expr, text: &str) -> Option<String> {
     use sqlparser::ast::Spanned;
     if let Expr::Value(v) = e
         && let SqlValue::SingleQuotedString(lit) | SqlValue::DoubleQuotedString(lit) = &v.value
@@ -3104,7 +3104,7 @@ fn written_name(cx: &BindCtx<'_>, tables: &[TableUse], e: &Expr, text: &str) -> 
     }
     // `(1)` is named `1`.
     if let Expr::Nested(inner) = e {
-        return written_name(cx, tables, inner, text);
+        return written_name(cx, inner, text);
     }
     let span = e.span();
     let from = offset(text, span.start.line, span.start.column)?;
@@ -3147,14 +3147,28 @@ fn written_name(cx: &BindCtx<'_>, tables: &[TableUse], e: &Expr, text: &str) -> 
     // `PIPES_AS_CONCAT`'s `||` reads as the client wrote it (the engine
     // text spells it `|/`, SE1176).
     let mut t = sprig_sql::lex::versioned::client_pipes(cut);
-    // A database name in its physical form reads as the logical one.
-    for u in tables {
-        let p = format!("t{}_d{}_g", cx.tenant.0, u.def.db.0);
-        while let Some(i) = t.find(&p) {
-            let end = t[i..]
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .map_or(t.len(), |e| i + e);
-            t.replace_range(i..end, &u.db_name);
+    // A database name in its physical form reads as the logical one: any
+    // of the tenant's, also a view's or a sequence's, whose database
+    // isn't one of the tables read (SE1771: a scalar subquery over a view
+    // named its column with the physical name).
+    let prefix = format!("t{}_d", cx.tenant.0);
+    let mut from = 0;
+    while let Some(rel) = t.get(from..).and_then(|r| r.find(&prefix)) {
+        let i = from + rel;
+        let end = t[i..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(t.len(), |e| i + e);
+        let word_start = t[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        match physical_db(cx.tenant, &t[i..end]).filter(|_| word_start) {
+            Some(db) => {
+                let name = cx.names.db_name(db);
+                t.replace_range(i..end, &name);
+                from = i + name.len();
+            }
+            None => from = end,
         }
     }
     Some(t)

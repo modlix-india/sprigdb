@@ -283,6 +283,16 @@ fn lock_wait_timeout() -> SprigError {
     )
 }
 
+/// 1205 for a change that waited too long for a split or merge of its
+/// table (SE1660: a definition change doesn't start under one).
+pub(crate) fn split_wait_timeout() -> SprigError {
+    SprigError::standard(
+        1205,
+        *b"HY000",
+        "Lock wait timeout exceeded; try restarting transaction (a split or merge of the table is running)",
+    )
+}
+
 fn errno(e: &SprigError) -> Option<u16> {
     match e.kind {
         ErrorKind::Standard { errno, .. } => Some(errno),
@@ -880,6 +890,10 @@ impl Engine {
             Some(sp) => sp,
             None => self.space_locked(tenant, object, d0).await?,
         };
+        // A split or merge of the table finishes first (SE1660); it, for
+        // its part, refuses to start while the table has a change in
+        // flight.
+        self.wait_split_done(tenant, object, sess.wait).await?;
         // The change waits for the statements and transactions that use
         // the table, and later ones wait for it: no other statement uses
         // the table from here on.
@@ -1173,7 +1187,16 @@ impl Engine {
             // public: a later process of this node finishes it.
             if online && !auto {
                 let names: Vec<&str> = fresh.iter().map(|&q| d1.indexes[q].name.as_str()).collect();
-                self.mark_online(tenant, object, &names).await?;
+                let unique = fresh.iter().any(|&q| d1.indexes[q].unique);
+                self.mark_online(tenant, object, &names, unique).await?;
+                // Recorded first, then looked for: a split that started
+                // after the first look sees the job and gives way (it
+                // aborts); one already past its own look runs to its end.
+                if let Err(e) = self.wait_split_done(tenant, object, sess.wait).await {
+                    self.unmark_online(tenant, object).await?;
+                    self.collect(tenant, object, &mut reserve).await?;
+                    return Err(e);
+                }
             }
             let (n, guard) = if online {
                 (0, guard)
@@ -1603,7 +1626,7 @@ impl Engine {
                 Err(e)
                     if matches!(errno(&e), Some(1205 | 1213))
                         && tries < 20
-                        && !crate::node_engine::tenant_led_elsewhere(tenant) =>
+                        && !crate::node_engine::table_led_elsewhere(tenant, sp.object) =>
                 {
                     tries += 1;
                     drop(sp);
@@ -1676,18 +1699,25 @@ impl Engine {
     }
 
     /// Records that a user's statement builds indexes `names` of table
-    /// `object` online: the mark stays until they are public (or dropped),
-    /// so a later process can finish a build its process didn't.
+    /// `object` online (`unique`: some of them are unique): the table's job
+    /// record ([`super::ddljob`]) stays until they are public (or dropped),
+    /// so a later process, or the next leader, can finish a build its
+    /// process didn't.
     ///
     /// # Errors
-    /// The store's.
-    pub(crate) async fn mark_online(&self, tenant: u64, object: u32, names: &[&str]) -> Result<()> {
-        let mut v = super::temp::owner();
-        v.extend_from_slice(names.join("\n").as_bytes());
+    /// The store's; a duplicate key when the table has a job in flight.
+    pub(crate) async fn mark_online(
+        &self,
+        tenant: u64,
+        object: u32,
+        names: &[&str],
+        unique: bool,
+    ) -> Result<()> {
+        let job = super::ddljob::DdlJob::add_indexes(object, names, unique);
         let mut tx = self.begin(TxnOptions::default())?;
         tx.put_new(
             Bytes::from(keys::online_mark(tenant, object)),
-            Bytes::from(v),
+            Bytes::from(job.encode()),
         )
         .await?;
         tx.finish().await
@@ -1714,22 +1744,10 @@ impl Engine {
     /// # Errors
     /// The store's.
     pub(crate) fn online_marks(&self, tenant: u64) -> Result<Vec<OnlineMark>> {
-        let p = keys::online_prefix(tenant);
-        let mut tx = self.begin(TxnOptions::default())?;
-        let rows = tx.scan(&p, &keys::prefix_end(&p), false, 1 << 16)?;
-        tx.rollback();
-        Ok(rows
-            .iter()
-            .filter_map(|(k, v)| {
-                let o = u32::from_be_bytes(k.get(p.len()..p.len() + 4)?.try_into().ok()?);
-                let owner = v.get(..16)?.to_vec();
-                let names = String::from_utf8_lossy(&v[16..])
-                    .split('\n')
-                    .filter(|n| !n.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                Some((o, owner, names))
-            })
+        Ok(self
+            .ddl_jobs(tenant)?
+            .into_iter()
+            .map(|j| (j.object, j.owner, j.indexes))
             .collect())
     }
 

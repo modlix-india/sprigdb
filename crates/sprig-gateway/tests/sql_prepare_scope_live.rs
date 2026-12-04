@@ -16,6 +16,8 @@
 //!
 //! ```sh
 //! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:43306
+//! export SPRIG_TEST_SPS_GATEWAY=127.0.0.1:43307   # the MariaDB port: EXECUTE ... USING
+//!                                                 # literals and EXECUTE IMMEDIATE are MariaDB's
 //! export SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=...
 //! cargo test -p sprig-gateway --test sql_prepare_scope_live -- --nocapture --test-threads 1
 //! ```
@@ -32,7 +34,9 @@ use sprig_testkit::skip;
 const GATEWAY: &str = "SPRIG_TEST_LOGIC_GATEWAY";
 
 async fn connect(test: &str) -> Option<Conn> {
-    let Some(v) = skip::var(GATEWAY) else {
+    // The MariaDB port when given: MySQL takes only user variables in
+    // `EXECUTE ... USING` and has no `EXECUTE IMMEDIATE` (1064 there).
+    let Some(v) = skip::var("SPRIG_TEST_SPS_GATEWAY").or_else(|| skip::var(GATEWAY)) else {
         skip::report_missing(GATEWAY, test);
         return None;
     };

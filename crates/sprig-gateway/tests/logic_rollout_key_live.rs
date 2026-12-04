@@ -3,19 +3,24 @@
 //! by each record's or message's key, and an after-commit trigger rolled
 //! out by its row's primary key. Each key must get the version
 //! `CRC32(CONCAT(key, ':', module)) % 100 < share` picks, the same every
-//! time, whether the version runs compiled into MariaDB or in the engine
-//! tier, and whichever way it is reached (a client's `CALL`, a compiled
-//! caller's `db.call`, an engine-tier caller's).
+//! time, whichever placement the version was deployed with (the default or
+//! `SPRIG_TIER = 'engine'`) and whichever way it is reached (a client's
+//! `CALL`, a `db.call` from callers with either placement). On SprigDB's
+//! storage engine both placements are the engine tier (the deploy notes say
+//! `tier engine`; docs/sql/logic.md); the earlier MariaDB layout compiled
+//! the default-placed versions into MariaDB. A staged after-commit trigger
+//! must keep its events (39870; docs/sql/logic.md, "Staged rollouts").
 //!
 //! Needs a gateway with workers (triggers run in a worker) and a tenant
 //! user who may create databases and routines; the queue part also needs
-//! the gateway's AMQP listener:
+//! the gateway's AMQP listener. Run by `tools/live/run.sh gateway`, or by
+//! hand:
 //!
 //! ```sh
 //! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:43306
 //! export SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=...
 //! export SPRIG_TEST_LOGIC_AMQP=127.0.0.1:43672      # optional
-//! cargo test -p sprig-gateway --test logic_rollout_key_live -- --nocapture
+//! cargo test -p sprig-gateway --test logic_rollout_key_live -- --ignored --nocapture
 //! ```
 //!
 //! Works in the database `rollout_key_live`, dropped afterwards.
@@ -226,11 +231,11 @@ async fn rollouts_pick_by_key() {
     }
     ck.check(
         &format!(
-            "every key gets its bucket's version, twice, from a client's CALL, a compiled \
-             db.call and an engine-tier one ({v2} of 40 keys on the candidate)"
+            "every key gets its bucket's version, twice, from a client's CALL and a db.call \
+             from callers with either placement ({v2} of 40 keys on the candidate)"
         ),
         wrong.is_empty() && v2 > 0 && v2 < 40,
-        format!("{wrong:?} / compiled caller: {nc}"),
+        format!("{wrong:?} / default-placed caller: {nc}"),
     );
     let r = sql(&mut c, "ALTER PROCEDURE pick ROLLOUT TO 80").await;
     let mut wrong = Vec::new();
@@ -288,8 +293,9 @@ $$"
     .await;
     let n2 = notes(&mut c).await;
     ck.check(
-        "a stream trigger's candidate (engine tier) rolls out by key over its compiled version",
-        r.is_ok() && n1.contains("tier mariadb") && r2.is_ok() && n2.contains("50% of keys"),
+        "a stream trigger's candidate (SPRIG_TIER = 'engine') rolls out by key over its \
+         default-placed version (tier engine on the storage engine)",
+        r.is_ok() && n1.contains("tier engine") && r2.is_ok() && n2.contains("50% of keys"),
         format!("{r:?} {n1} / {r2:?} {n2}"),
     );
     let tmod = module_of(&n2);
@@ -498,8 +504,8 @@ $$"
             .map(|r| format!("{r:?}"))
             .collect();
         ck.check(
-            "a queue trigger's candidate (compiled) runs the messages whose message-id falls in \
-             its share, the engine-tier version the rest",
+            "a queue trigger's candidate (default placement) runs the messages whose \
+             message-id falls in its share, the SPRIG_TIER = 'engine' version the rest",
             r.is_ok() && rows.len() == 20 && wrong.is_empty(),
             format!("{r:?} {n} / {} rows {wrong:?}", rows.len()),
         );

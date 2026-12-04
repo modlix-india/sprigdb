@@ -1591,6 +1591,23 @@ pub(crate) fn tenant_led_elsewhere(tenant: u64) -> bool {
     led_elsewhere(sprig_engine::Engine::unit_of_tenant(tenant).0)
 }
 
+/// [`led_elsewhere`] for any unit holding table `object` of `tenant`: the
+/// tenant's own unit, and each shard unit of a sharded table (whose
+/// leaders may sit on other nodes: SE1660).
+pub(crate) fn table_led_elsewhere(tenant: u64, object: u32) -> bool {
+    if tenant_led_elsewhere(tenant) {
+        return true;
+    }
+    let Ok(e) = engine() else {
+        return false;
+    };
+    e.object_map(tenant, object).is_some_and(|m| {
+        m.ranges.iter().any(|(_, shard)| {
+            sprig_engine::shards::shard_unit(tenant, *shard).is_some_and(|u| led_elsewhere(u.0))
+        })
+    })
+}
+
 /// Whether units are placed per tenant on this replicated node.
 pub(crate) fn raft_placed() -> bool {
     RAFT.get().is_some_and(|r| r.placed)

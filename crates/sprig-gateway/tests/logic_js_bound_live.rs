@@ -3,14 +3,22 @@
 //! JavaScript object has a KIRun twin doing the same thing on its own
 //! table, and the two must give the same results: generated values, which
 //! writes are refused and with what, and the audit rows a trigger writes.
+//! On SprigDB's storage engine each validation is checked in the write
+//! path, before each row is written (its deploy note says so; a `CHECK`
+//! constraint or `BEFORE` triggers were the earlier MariaDB layout's). A
+//! computed column keeps the expression it was made from when its function
+//! gets a new version with the same parameters (a note says so), and a
+//! version with other parameters is refused with 39875 naming the columns
+//! (docs/sql/logic.md, "Computed columns").
 //!
 //! Needs a gateway with workers (after-commit triggers run in a worker)
-//! and a tenant user who may create databases and routines:
+//! and a tenant user who may create databases and routines. Run by
+//! `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
 //! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:36306
 //! export SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=sprig-dev-app
-//! cargo test -p sprig-gateway --test logic_js_bound_live -- --nocapture --test-threads 1
+//! cargo test -p sprig-gateway --test logic_js_bound_live -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! Works in the database `jsbind_db`, dropped afterwards.
@@ -145,7 +153,7 @@ const NET_JS: &str = "export default function (price, qty) {
   return price * qty;
 }";
 
-/// KIRun: no discount above 20% (one fixed message: a `CHECK`).
+/// KIRun: no discount above 20% (one fixed message).
 const DISCOUNT_K: &str = r#"{"namespace": "Shop", "name": "Discount",
   "parameters": {
     "discount_pct": {"parameterName": "discount_pct", "schema": {"type": ["DOUBLE", "NULL"]}}},
@@ -165,7 +173,7 @@ const DISCOUNT_JS: &str = "export default function (row) {
   if (row.discount_pct > 20) sprig.reject('discount above 20%');
 }";
 
-/// KIRun: a shipped order's total stays (reads the old row: triggers).
+/// KIRun: a shipped order's total stays (reads the old row).
 const SHIPPED_K: &str = r#"{"namespace": "Shop", "name": "Shipped",
   "parameters": {
     "total": {"parameterName": "total", "schema": {"type": ["DOUBLE"]}},
@@ -369,39 +377,21 @@ async fn javascript_bound_logic_matches_kirun() {
     );
 
     // ---- validations ----------------------------------------------------------
-    for (q, check) in [
-        (
-            format!(
-                "CREATE VALIDATION disc_k ON sales_k FOR INSERT, UPDATE LANGUAGE kirun AS $${DISCOUNT_K}$$"
-            ),
-            true,
+    for q in [
+        format!(
+            "CREATE VALIDATION disc_k ON sales_k FOR INSERT, UPDATE LANGUAGE kirun AS $${DISCOUNT_K}$$"
         ),
-        (
-            format!(
-                "CREATE VALIDATION disc_js ON sales_js FOR INSERT, UPDATE LANGUAGE javascript AS $${DISCOUNT_JS}$$"
-            ),
-            true,
+        format!(
+            "CREATE VALIDATION disc_js ON sales_js FOR INSERT, UPDATE LANGUAGE javascript AS $${DISCOUNT_JS}$$"
         ),
-        (
-            format!(
-                "CREATE VALIDATION ship_k ON sales_k FOR UPDATE LANGUAGE kirun AS $${SHIPPED_K}$$"
-            ),
-            false,
-        ),
-        (
-            format!(
-                "CREATE VALIDATION ship_js ON sales_js FOR UPDATE LANGUAGE javascript AS $${SHIPPED_JS}$$"
-            ),
-            false,
+        format!("CREATE VALIDATION ship_k ON sales_k FOR UPDATE LANGUAGE kirun AS $${SHIPPED_K}$$"),
+        format!(
+            "CREATE VALIDATION ship_js ON sales_js FOR UPDATE LANGUAGE javascript AS $${SHIPPED_JS}$$"
         ),
     ] {
         let r = sql(&mut c, &q).await;
         let n = notes(&mut c).await;
-        let want = if check {
-            "enforced by CHECK"
-        } else {
-            "enforced by BEFORE triggers"
-        };
+        let want = "checked before each row is written";
         ck.check(
             &format!("{}: deployed, {want}", &q[..40]),
             r.is_ok() && n.contains(want),
@@ -454,10 +444,10 @@ async fn javascript_bound_logic_matches_kirun() {
         kirun == js && kirun.len() == 3,
         format!("{kirun:?} / {js:?}"),
     );
-    // The CHECK's failure carries the validation's message.
+    // The refusal carries the validation's message.
     let r = sql(&mut c, "INSERT INTO sales_js VALUES (9, 'new', 1, 99)").await;
     ck.check(
-        "a JavaScript CHECK refuses with its message",
+        "a JavaScript validation refuses with its message",
         matches!(&r, Err((39863, m)) if m.contains("discount above 20%")),
         format!("{r:?}"),
     );
@@ -478,8 +468,8 @@ $$";
     let r = sql(&mut c, book).await;
     let n = notes(&mut c).await;
     ck.check(
-        "the example JavaScript validation deploys as BEFORE triggers",
-        r.is_ok() && n.contains("enforced by BEFORE triggers") && n.contains("tier mariadb"),
+        "the example JavaScript validation deploys, checked before each row is written",
+        r.is_ok() && n.contains("checked before each row is written"),
         format!("{r:?} / {n}"),
     );
     for (q, want) in [

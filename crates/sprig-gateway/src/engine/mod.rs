@@ -47,6 +47,7 @@ pub(crate) mod collection;
 pub(crate) mod collwrite;
 pub(crate) mod control;
 pub(crate) mod ddl;
+pub(crate) mod ddljob;
 pub(crate) mod ddlexec;
 pub(crate) mod define;
 pub(crate) mod exec;

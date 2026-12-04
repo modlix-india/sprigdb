@@ -514,7 +514,8 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             misc::set_last_insert_id(a, env)
         }
         "DATABASE" | "SCHEMA" | "CONNECTION_ID" | "LAST_INSERT_ID" | "USER" | "SESSION_USER"
-        | "SYSTEM_USER" | "CURRENT_USER" | "VERSION" | "ROW_COUNT" | "FOUND_ROWS" => {
+        | "SYSTEM_USER" | "CURRENT_USER" | "CURRENT_ROLE" | "VERSION" | "ROW_COUNT"
+        | "FOUND_ROWS" => {
             if !nodes.is_empty() {
                 return Err(SqlError::unsupported(&format!("{name} with an argument")));
             }

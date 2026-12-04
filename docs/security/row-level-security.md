@@ -276,7 +276,7 @@ A filter may use equality, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$nin`, `
 Some statements can't be rewritten safely. Naming a protected table that binds the session in them fails with `ER_SPRIG_RLS_UNSUPPORTED` (39366):
 
 - `CALL`, `PREPARE`, `EXECUTE`, `HANDLER`, `CHECKSUM`, `LOAD DATA ... REPLACE`;
-- `CREATE VIEW`, `PROCEDURE`, `FUNCTION`, `TRIGGER`, `EVENT`, or `CREATE TABLE ... SELECT` over a protected table, and stored code with dynamic SQL;
+- `CREATE VIEW` or `CREATE TABLE ... SELECT` over a protected table, a query of such a view, and stored code that runs dynamic SQL (`PREPARE`, `EXECUTE IMMEDIATE`). Procedures, functions, triggers and events over a protected table work: each statement of their body applies the policies of whoever the code runs as (see [Row-level security in SQL](../sql/row-level-security.md#other-protocols-and-statements));
 - a statement the gateway's parser can't read;
 - a change topic of a protected table read whole by a principal the policies bind (it is read record by record instead where possible);
 - `SHOW INDEX` of a protected table, and `SHOW TABLE STATUS` of a database that holds one, because their row counts and cardinalities include hidden rows. With `LIKE`, `SHOW TABLE STATUS` is refused only when the pattern matches a protected table; with `WHERE`, whenever the database holds one. Other tables and databases answer as usual. `information_schema.TABLES` and `STATISTICS` work everywhere, with `NULL` row counts for protected tables;

@@ -1,25 +1,33 @@
-//! Lua logic through a live gateway, compiled by the Lua front end. Each
-//! compiled Lua function is deployed a second time with
-//! `SPRIG_TIER = 'engine'`, and both must answer every call alike and leave
-//! the same rows; Lua validations, after-commit triggers and computed
-//! columns each have a JavaScript twin on their own table, and the two
-//! must agree.
+//! Lua logic through a live gateway. Each Lua function is deployed twice,
+//! `<name>_c` with the default placement (`SPRIG_TIER = 'auto'`) and
+//! `<name>_e` with `SPRIG_TIER = 'engine'`, and both must answer every call
+//! alike and leave the same rows; Lua validations, after-commit triggers
+//! and computed columns each have a JavaScript twin on their own table, and
+//! the two must agree. On SprigDB's storage engine the default placement
+//! is the engine tier too (the deploy notes say `tier engine`), and
+//! `SPRIG_TIER = 'mariadb'` is refused with 39868; a validation is checked
+//! in the write path, before each row is written (docs/sql/logic.md). The
+//! `_c` names stay from the earlier MariaDB layout, where that twin
+//! compiled into MariaDB.
 //!
 //! Needs a gateway with workers (after-commit triggers run in a worker)
-//! and a tenant user who may create databases and routines:
+//! and a tenant user who may create databases and routines. Run by
+//! `tools/live/run.sh gateway`, or by hand:
 //!
 //! ```sh
-//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:51306
+//! export SPRIG_TEST_LOGIC_GATEWAY=127.0.0.1:51306,127.0.0.1:51080   # MySQL wire, HTTP
 //! export SPRIG_TEST_LOGIC_USER=acme.app SPRIG_TEST_LOGIC_PASSWORD=sprig-dev-app
-//! cargo test -p sprig-gateway --test logic_lua_live -- --nocapture --test-threads 1
+//! export SPRIG_TEST_LOGIC_AMQP=127.0.0.1:51672
+//! cargo test -p sprig-gateway --test logic_lua_live -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! Works in the databases `lua_live_db` and `lua_msg_live`, dropped
-//! afterwards. Lua triggers on streams and queues (decoded JSON) run
-//! compiled and in the engine tier on the same records; the queue part
-//! needs the gateway's AMQP listener (`SPRIG_TEST_LOGIC_AMQP`), and the
-//! run log's lines are read as root of the deployment's own MariaDB when
-//! `SPRIG_TEST_LOGIC_ROOT` and `SPRIG_TEST_LOGIC_TENANT` are given.
+//! afterwards. Lua triggers on streams and queues (decoded JSON) run with
+//! both placements on the same records; the queue part needs the gateway's
+//! AMQP listener (`SPRIG_TEST_LOGIC_AMQP`), and the stream triggers' print
+//! lines are read from their run logs (`GET
+//! /v1/databases/{db}/logic/trigger/{name}/logs`) when
+//! `SPRIG_TEST_LOGIC_GATEWAY` names the HTTP listener too.
 
 #![allow(
     clippy::unwrap_used,
@@ -42,6 +50,37 @@ use sprig_testkit::skip;
 
 const GATEWAY: &str = "SPRIG_TEST_LOGIC_GATEWAY";
 const DB: &str = "lua_live_db";
+
+/// `GET path` on the gateway's HTTP listener `addr` as the test user: the
+/// status and the JSON body.
+async fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+    let (user, password) = user();
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    );
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", addr)
+        .header("authorization", auth)
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let resp = tx.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null),
+    )
+}
 
 fn user() -> (String, String) {
     (
@@ -150,8 +189,8 @@ impl Checks {
     }
 }
 
-/// Functions written once, deployed twice: `<name>_c` (compiled) and
-/// `<name>_e` (the engine tier), each writing its own table `<t>_c` or
+/// Functions written once, deployed twice: `<name>_c` (the default
+/// placement) and `<name>_e` (`SPRIG_TIER = 'engine'`), each writing its own table `<t>_c` or
 /// `<t>_e`. `{t}` in the source names that table.
 struct Twin {
     name: &'static str,
@@ -275,7 +314,7 @@ async fn lua_compiles_and_matches_the_engine_tier() {
     setup(&mut c).await;
     let mut ck = Checks::new();
 
-    // ---- functions: compiled against the engine tier ----------------------------
+    // ---- functions: the default placement against SPRIG_TIER = 'engine' ------------
     for t in TWINS {
         for (suffix, tier, table) in [
             ("c", "", "stock_c"),
@@ -294,11 +333,9 @@ async fn lua_compiles_and_matches_the_engine_tier() {
             );
             let r = sql(&mut c, &q).await;
             let n = notes(&mut c).await;
-            let want = if suffix == "c" {
-                "tier mariadb"
-            } else {
-                "tier engine"
-            };
+            // Both in the engine tier: the default places every version
+            // there on the storage engine.
+            let want = "tier engine";
             ck.check(
                 &format!("{}_{suffix} deploys, {want}", t.name),
                 r.is_ok() && n.contains(want),
@@ -314,26 +351,40 @@ async fn lua_compiles_and_matches_the_engine_tier() {
                 _ => false,
             };
             ck.check(
-                &format!("CALL {}({args}): compiled and engine tier agree", t.name),
+                &format!("CALL {}({args}): both placements agree", t.name),
                 same,
-                format!("compiled {a:?} / engine {b:?}"),
+                format!("auto {a:?} / engine {b:?}"),
             );
         }
     }
     let tc = must(&mut c, "SELECT * FROM stock_c ORDER BY id").await;
     let te = must(&mut c, "SELECT * FROM stock_e ORDER BY id").await;
+    // No MariaDB to compile into on the storage engine: 39868.
+    let r = sql(
+        &mut c,
+        &format!(
+            "CREATE FUNCTION grade_m({}) RETURNS {} LANGUAGE lua WITH (SPRIG_TIER = 'mariadb') AS $${}$$",
+            TWINS[2].params, TWINS[2].returns, TWINS[2].src
+        ),
+    )
+    .await;
     ck.check(
-        "compiled and engine-tier writes left the same rows",
+        "SPRIG_TIER = 'mariadb' is refused with 39868",
+        matches!(&r, Err((39868, _))),
+        format!("{r:?}"),
+    );
+    ck.check(
+        "both placements' writes left the same rows",
         tc == te,
         format!("{tc:?} / {te:?}"),
     );
     let s = sql(&mut c, "SELECT grade_c(95, 'Zoë'), grade_e(95, 'Zoë')").await;
     ck.check(
-        "SELECT of the compiled and the engine-tier function agree",
+        "SELECT of the two functions agree",
         matches!(&s, Ok(r) if r[0][0] == r[0][1] && r[0][0].as_deref() == Some("Zoë: A 4")),
         format!("{s:?}"),
     );
-    // A compiled caller of a compiled callee.
+    // A Lua caller of a Lua callee.
     let r = sql(
         &mut c,
         "CREATE FUNCTION total_c(product_id BIGINT, n INT) LANGUAGE lua AS $$
@@ -345,15 +396,21 @@ $$",
     .await;
     let n = notes(&mut c).await;
     ck.check(
-        "a Lua caller of a compiled Lua function compiles",
-        r.is_ok() && n.contains("tier mariadb"),
+        "a Lua caller of another Lua function deploys, tier engine",
+        r.is_ok() && n.contains("tier engine"),
         format!("{r:?} / {n}"),
     );
     let a = sql(&mut c, "CALL total_c(7, 2)").await;
     let b = sql(&mut c, "CALL total_c(999, 2)").await;
+    // A Lua table's fields have no order: total and twice in either.
+    let fields = |r: &Rows| {
+        let mut f: Vec<String> = r[0][1..].iter().flatten().cloned().collect();
+        f.sort();
+        f
+    };
     ck.check(
-        "db.call between compiled Lua functions",
-        matches!(&a, Ok(r) if r[0][0].as_deref() == Some("output") && r[0][1].as_deref() == Some("840"))
+        "db.call between Lua functions",
+        matches!(&a, Ok(r) if r[0][0].as_deref() == Some("output") && fields(r) == ["1680", "840"])
             && matches!(&b, Ok(r) if r[0][0].as_deref() == Some("missing")),
         format!("{a:?} / {b:?}"),
     );
@@ -443,32 +500,21 @@ $$",
     );
 
     // ---- validations ---------------------------------------------------------------
-    for (q, want) in [
-        (
-            format!(
-                "CREATE VALIDATION disc_js ON sales_js FOR INSERT, UPDATE LANGUAGE javascript AS $${DISCOUNT_JS}$$"
-            ),
-            "enforced by CHECK",
+    for q in [
+        format!(
+            "CREATE VALIDATION disc_js ON sales_js FOR INSERT, UPDATE LANGUAGE javascript AS $${DISCOUNT_JS}$$"
         ),
-        (
-            format!(
-                "CREATE VALIDATION disc_lua ON sales_lua FOR INSERT, UPDATE LANGUAGE lua AS $${DISCOUNT_LUA}$$"
-            ),
-            "enforced by CHECK",
+        format!(
+            "CREATE VALIDATION disc_lua ON sales_lua FOR INSERT, UPDATE LANGUAGE lua AS $${DISCOUNT_LUA}$$"
         ),
-        (
-            format!(
-                "CREATE VALIDATION ship_js ON sales_js FOR UPDATE LANGUAGE javascript AS $${SHIPPED_JS}$$"
-            ),
-            "enforced by BEFORE triggers",
+        format!(
+            "CREATE VALIDATION ship_js ON sales_js FOR UPDATE LANGUAGE javascript AS $${SHIPPED_JS}$$"
         ),
-        (
-            format!(
-                "CREATE VALIDATION ship_lua ON sales_lua FOR UPDATE LANGUAGE lua AS $${SHIPPED_LUA}$$"
-            ),
-            "enforced by BEFORE triggers",
+        format!(
+            "CREATE VALIDATION ship_lua ON sales_lua FOR UPDATE LANGUAGE lua AS $${SHIPPED_LUA}$$"
         ),
     ] {
+        let want = "checked before each row is written";
         let r = sql(&mut c, &q).await;
         let n = notes(&mut c).await;
         ck.check(
@@ -616,7 +662,7 @@ $$",
 }
 
 /// The Lua stream trigger of the message-trigger test: `{src}` names the
-/// twin (`c` compiled, `e` the engine tier).
+/// twin (`c` the default placement, `e` `SPRIG_TIER = 'engine'`).
 const STREAM_LUA: &str = "local r = ctx.record
 local e = cjson.decode(r.value)
 local kind = e.kind or 'none'
@@ -662,9 +708,9 @@ async fn lua_message_triggers_match_the_engine_tier() {
     ] {
         must(&mut c, &q).await;
     }
-    // ---- a stream trigger, compiled and in the engine tier, on one stream --------------------
+    // ---- a stream trigger, with both placements, on one stream --------------------
     for (src, with, tier) in [
-        ("c", "", "tier mariadb"),
+        ("c", "", "tier engine"),
         ("e", "WITH (SPRIG_TIER = 'engine')", "tier engine"),
     ] {
         let q = format!(
@@ -684,8 +730,7 @@ async fn lua_message_triggers_match_the_engine_tier() {
         );
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
-    // `kind` a number: compiled code reads it as text, so the engine tier
-    // runs that record (and gives Lua's answer: 5 .. '/' is '5/').
+    // `kind` a number: Lua's answer is 5 .. '/', '5/'.
     must(
         &mut c,
         &format!(
@@ -698,39 +743,53 @@ async fn lua_message_triggers_match_the_engine_tier() {
     )
     .await;
     let q = |src: &str| format!("SELECT k, what, n FROM hits WHERE src = '{src}' ORDER BY k");
-    let compiled = wait_rows(&mut c, &q("c"), 4, 90).await;
+    let auto = wait_rows(&mut c, &q("c"), 4, 90).await;
     let engine = wait_rows(&mut c, &q("e"), 4, 90).await;
     ck.check(
-        "the compiled Lua stream trigger ran each record once, as its engine-tier twin did",
-        compiled.len() == 4 && compiled == engine,
-        format!("compiled {compiled:?} / engine {engine:?}"),
+        "the default-placed Lua stream trigger ran each record once, as its twin did",
+        auto.len() == 4 && auto == engine,
+        format!("auto {auto:?} / engine {engine:?}"),
     );
     ck.check(
         "the rows are Lua's (a number kind joined as text, a nil and a cjson.null user)",
-        compiled
-            .iter()
+        auto.iter()
             .map(|r| r[1].clone().unwrap_or_default())
             .collect::<Vec<_>>()
             == ["a/ann", "5/anon", "b/anon", "none/anon"],
-        format!("{compiled:?}"),
+        format!("{auto:?}"),
     );
-    if let (Some(root), Some(t)) = (
-        skip::var("SPRIG_TEST_LOGIC_ROOT"),
-        skip::var("SPRIG_TEST_LOGIC_TENANT"),
-    ) {
-        let mut r = Conn::from_url(root.as_str()).await.unwrap();
-        let lines = |name: &str| {
-            format!(
-                "SELECT message FROM t{t}_sprig.logic_log WHERE level = 'info' \
-                 AND message LIKE '%ltrig%' AND module_id = (SELECT module_id FROM \
-                 t{t}_sprig.logic_modules WHERE name = '{name}' AND state = 'active') \
-                 ORDER BY log_id"
-            )
+    // The run logs, over the documented route (docs/sql/logic.md, "Logs
+    // and dead letters").
+    let http = skip::var(GATEWAY).and_then(|v| skip::urls(&v).get(1).cloned());
+    if let Some(http) = http {
+        let lines = |name: &'static str| {
+            let http = http.clone();
+            async move {
+                let (_, v) = http_get(
+                    &http,
+                    &format!("/v1/databases/{MDB}/logic/trigger/{name}/logs"),
+                )
+                .await;
+                let mut rows: Vec<(u64, String)> = v["logs"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|l| l["level"] == "info")
+                    .filter_map(|l| {
+                        let m = l["message"].as_str()?;
+                        m.contains("ltrig")
+                            .then(|| (l["log_id"].as_u64().unwrap_or(0), m.to_owned()))
+                    })
+                    .collect();
+                rows.sort();
+                rows.into_iter().map(|(_, m)| m).collect::<Vec<String>>()
+            }
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         let (lc, le) = loop {
-            let lc: Vec<String> = r.query(lines("lt_c")).await.unwrap();
-            let le: Vec<String> = r.query(lines("lt_e")).await.unwrap();
+            let lc = lines("lt_c").await;
+            let le = lines("lt_e").await;
             if (lc.len() >= 4 && le.len() >= 4) || Instant::now() > deadline {
                 break (lc, le);
             }
@@ -751,13 +810,14 @@ async fn lua_message_triggers_match_the_engine_tier() {
             t
         };
         ck.check(
-            "the compiled trigger's print lines reach its run log as the engine tier writes them",
+            "both twins' print lines reach their run logs alike",
             lc.len() == 4 && tail(&lc) == tail(&le),
             format!("{lc:?} / {le:?}"),
         );
-        drop(r);
+    } else {
+        println!("SPRIG_TEST_LOGIC_GATEWAY names no HTTP listener: the run logs aren't read");
     }
-    // ---- a queue trigger, compiled and in the engine tier, each on its own queue ------------
+    // ---- a queue trigger, with both placements, each on its own queue ------------
     if let Some(amqp) = skip::var("SPRIG_TEST_LOGIC_AMQP") {
         let (user, password) = user();
         let a = Connection::connect(
@@ -780,7 +840,7 @@ async fn lua_message_triggers_match_the_engine_tier() {
             .unwrap();
         }
         for (src, with, tier) in [
-            ("c", "", "tier mariadb"),
+            ("c", "", "tier engine"),
             ("e", "WITH (SPRIG_TIER = 'engine')", "tier engine"),
         ] {
             let q = format!(
@@ -829,12 +889,12 @@ async fn lua_message_triggers_match_the_engine_tier() {
         }
         let q =
             |src: &str| format!("SELECT id, qty, urgent FROM jobs WHERE src = '{src}' ORDER BY id");
-        let compiled = wait_rows(&mut c, &q("c"), 4, 90).await;
+        let auto = wait_rows(&mut c, &q("c"), 4, 90).await;
         let engine = wait_rows(&mut c, &q("e"), 4, 90).await;
         ck.check(
-            "the compiled Lua queue trigger wrote the rows its engine-tier twin did",
-            compiled.len() == 4 && compiled == engine,
-            format!("compiled {compiled:?} / engine {engine:?}"),
+            "the default-placed Lua queue trigger wrote the rows its twin did",
+            auto.len() == 4 && auto == engine,
+            format!("auto {auto:?} / engine {engine:?}"),
         );
         a.close(200, "done".into()).await.unwrap();
     } else {

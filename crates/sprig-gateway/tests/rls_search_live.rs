@@ -453,13 +453,6 @@ fn set(script: &str, key: &str, value: &str) {
     assert!(st.success(), "{script} {key} {value}");
 }
 
-fn code_of(e: &mongodb::error::Error) -> i32 {
-    match e.kind.as_ref() {
-        mongodb::error::ErrorKind::Command(c) => c.code,
-        _ => 0,
-    }
-}
-
 async fn past_the_window(
     ck: &mut Checks,
     script: &str,
@@ -556,6 +549,7 @@ async fn past_the_window(
             .is_ok_and(|v| v.iter().all(|d| d.get_i64("_id").is_ok_and(|i| i < 1000))),
         || format!("{got:?}"),
     );
+    let alice_n = got.as_ref().map_or(usize::MAX, Vec::len);
     let got: Result<Vec<Document>, _> = async {
         amdb.collection::<Document>("mnotes")
             .aggregate([
@@ -567,10 +561,19 @@ async fn past_the_window(
             .await
     }
     .await;
+    // An engine collection's search index counts the documents the caller
+    // may see exactly, whatever `search.max_window` (SE1772): the count is
+    // alice's, never one that includes bob's hidden documents.
     ck.ok(
-        "window: $searchMeta refused to alice",
-        got.as_ref().is_err_and(|e| code_of(e) == 39827),
-        || format!("{got:?}"),
+        "window: $searchMeta counts alice's documents only",
+        got.as_ref().is_ok_and(|v| {
+            v.first()
+                .and_then(|d| d.get_document("count").ok())
+                .and_then(|c| c.get("total"))
+                .and_then(Bson::as_i64)
+                .is_some_and(|t| usize::try_from(t).ok() == Some(alice_n))
+        }),
+        || format!("{got:?} (alice's: {alice_n})"),
     );
     set(script, "search.max_window", "-");
     for _ in 0..40 {

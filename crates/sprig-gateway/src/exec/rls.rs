@@ -888,6 +888,25 @@ impl PassSession {
             }
             Class::RefuseIfNamed => return Ok(same(text)),
             Class::StoredCode => {
+                // A procedure, function, trigger or event runs each statement
+                // under the policies of whoever it runs as (SE1766): only a
+                // view over a protected table (the planner expands it past
+                // the rewrite) or dynamic SQL is refused.
+                let routine = w
+                    .iter()
+                    .skip(1)
+                    .take(12)
+                    .filter(|(k, _)| *k == TokenKind::Word)
+                    .map(|(_, v)| v.to_ascii_uppercase())
+                    .find(|v| {
+                        matches!(
+                            v.as_str(),
+                            "VIEW" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT" | "PACKAGE"
+                        )
+                    })
+                    .is_some_and(|v| {
+                        matches!(v.as_str(), "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT")
+                    });
                 let dynamic = w.iter().any(|(k, v)| {
                     *k == TokenKind::Word
                         && (v.eq_ignore_ascii_case("PREPARE")
@@ -901,9 +920,9 @@ impl PassSession {
                         .tables
                         .keys()
                         .all(|o| crate::tenant::rls::views_on(ts.services(), &cat, *o));
-                if (named && !viewed) || dynamic {
+                if (named && !viewed && !routine) || dynamic {
                     return Err(unsupported(
-                        "stored code reading a protected table, or running dynamic SQL, for a \
+                        "a view over a protected table, or stored code running dynamic SQL, for a \
                          session bound by row-level security",
                     ));
                 }
