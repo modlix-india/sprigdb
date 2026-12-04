@@ -70,6 +70,7 @@ pub use error::{Level, Result, SqlError, Warning};
 pub use expr::{
     BinOp, CastTarget, ColumnRef, Compiled, Expr, Truth, compile, fbt_stored, value_text,
 };
+pub use func::aes::{BlockMode, Chain, MARIADB_MODES, MYSQL_MODES};
 pub use func::fulltext::{FtMode, FtSpec, FullText};
 /// Hybrid search's options and fusion (`SPRIG_HYBRID`, which the planner
 /// serves).

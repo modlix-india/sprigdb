@@ -16,6 +16,8 @@ jiff = { version = "=0.2.24", default-features = false, features = ["std", "tzdb
 # REGEXP and the REGEXP_ functions: a backtracking engine (back
 # references and look-around, which both servers' regex libraries have).
 fancy-regex = "=0.19.2"
+# AES_ENCRYPT / AES_DECRYPT (ER-920): the block cipher; the modes are ours.
+aes.workspace = true
 sprig-engine.workspace = true
 
 [dev-dependencies]

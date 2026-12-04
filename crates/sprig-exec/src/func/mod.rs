@@ -1,6 +1,7 @@
 //! Built-in functions: the registry that maps a name and its compiled
 //! arguments to a typed closure.
 
+pub(crate) mod aes;
 pub(crate) mod aivec;
 mod datetime;
 pub(crate) mod fulltext;
@@ -350,6 +351,7 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             let [a] = take(name, nodes)?;
             Ok(misc::is_uuid(a, env))
         }
+        "AES_ENCRYPT" | "AES_DECRYPT" => aes::build(name, nodes, env),
         "RANDOM_BYTES" => {
             let [a] = take(name, nodes)?;
             Ok(misc::random_bytes(a, env))

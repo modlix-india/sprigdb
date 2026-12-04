@@ -16,6 +16,7 @@
 //! | `SET default_week_format = 0..7 \| DEFAULT`, `div_precision_increment = 0..30 \| DEFAULT` (SE1377) | as is |
 //! | `SET max_recursive_iterations = n \| DEFAULT` (3307; 3306's `cte_max_recursion_depth` arrives under this name) | as is (`WITH RECURSIVE`'s limit) |
 //! | `SET [SESSION] default_storage_engine = e \| 'e' \| DEFAULT` | the port's server's name for it; an engine that server lacks: 1286 |
+//! | `SET [SESSION] block_encryption_mode = 'aes-128-cbc' \| n \| DEFAULT` (ER-923) | the mode's name, lower case (a number: the mode at that place in the port's server's list); a mode that server lacks: 1231, a fraction: 1232 |
 //! | `SET NAMES cs [COLLATE c]` (a character set the engine knows) | `character_set_client`, `_connection`, `_results`, `collation_connection` (without `COLLATE`: the session's `character_set_collations` entry, else the default) |
 //! | `SET character_set_client \| character_set_results = cs` (a character set the engine knows; `_results` also `NULL`), `SET character_set_connection = cs` (with `collation_connection` as `SET NAMES cs` gives it), `SET collation_connection = c` (with its character set) (SE1015) | as is; `NULL` as `NULL` |
 //! | `SET session_track_schema \| session_track_state_change \| session_track_transaction_info \| session_track_system_variables = v` (SE1174) | the client's own values (the gateway's tracking goes on); MariaDB's list sorted; a value the server refuses: 1231 |
@@ -389,6 +390,15 @@ pub(super) enum Assign {
     /// A gateway-owned variable set to `DEFAULT`: the client's own value
     /// goes, and reads answer the server's default again.
     GatewayDefault(&'static str),
+    /// `block_encryption_mode` (ER-923): the value as written (a name,
+    /// or with `number` the digits of a number); each persona checks it
+    /// against its own modes.
+    BlockMode {
+        /// The value as written.
+        written: String,
+        /// It was written as a number.
+        number: bool,
+    },
     /// A value the variable doesn't take: both servers' 1231 (SE1174).
     Bad {
         /// The variable.
@@ -508,6 +518,26 @@ pub(super) fn parse(sql: &[u8], opts: LexOptions) -> Option<Vec<Assign>> {
         }
         let value = t.get(i + 1)?;
         i += 2;
+        // A negative number for `block_encryption_mode` (two tokens): the
+        // servers' 1231 naming it (ER-923).
+        if name == "block_encryption_mode"
+            && value.kind == TokenKind::Op
+            && value.bytes(sql) == b"-"
+            && t.get(i).is_some_and(|n| n.kind == TokenKind::Number)
+        {
+            let digits = String::from_utf8_lossy(t[i].bytes(sql)).into_owned();
+            i += 1;
+            out.push(Assign::BlockMode {
+                written: format!("-{digits}"),
+                number: true,
+            });
+            match t.get(i) {
+                None => return Some(out),
+                Some(c) if c.kind == TokenKind::Punct && c.bytes(sql) == b"," => i += 1,
+                Some(_) => return None,
+            }
+            continue;
+        }
         let a = assignment(&name, value, sql, opts)?;
         if plain_sysvar && a.transactional() {
             return None;
@@ -724,6 +754,32 @@ fn assignment(name: &str, value: &Token, sql: &[u8], opts: LexOptions) -> Option
         } else {
             v
         }));
+    }
+    if name == "block_encryption_mode" {
+        // AES_ENCRYPT's and AES_DECRYPT's cipher (ER-923).
+        let (written, number) = match value.kind {
+            TokenKind::Word | TokenKind::QuotedIdent => {
+                let w = String::from_utf8_lossy(&lex::ident_value(value.bytes(sql))).into_owned();
+                if value.kind == TokenKind::Word && w.eq_ignore_ascii_case("default") {
+                    ("aes-128-ecb".to_owned(), false)
+                } else if value.kind == TokenKind::Word && w.eq_ignore_ascii_case("null") {
+                    ("NULL".to_owned(), false)
+                } else {
+                    (w, false)
+                }
+            }
+            TokenKind::String => (
+                String::from_utf8(lex::string_value(
+                    value.bytes(sql),
+                    opts.no_backslash_escapes,
+                )?)
+                .ok()?,
+                false,
+            ),
+            TokenKind::Number => (String::from_utf8(value.bytes(sql).to_vec()).ok()?, true),
+            _ => return None,
+        };
+        return Some(Assign::BlockMode { written, number });
     }
     if name == "innodb_lock_wait_timeout" {
         if word(value, sql).as_deref() == Some("default") {
@@ -1290,6 +1346,7 @@ impl PassSession {
         }
         let mut new_sql_mode: Option<(Option<String>, String)> = None;
         let mut engine: Option<&'static str> = None;
+        let mut block_modes: Vec<&'static str> = Vec::new();
         // 3306's rewrite turned the client's value (`DEFAULT`, a list) into
         // the backend's and noted the client's view: keep that view, which
         // the backend text can't give back (`ONLY_FULL_GROUP_BY`).
@@ -1312,6 +1369,26 @@ impl PassSession {
                     engine = Some(e);
                 }
                 Assign::PersonaVar { mysql, .. } if *mysql != on_mysql => return Ok(None),
+                Assign::BlockMode { written, number } => {
+                    let persona = if on_mysql {
+                        sprig_exec::Persona::MySql
+                    } else {
+                        sprig_exec::Persona::MariaDb
+                    };
+                    if *number && written.contains(['.', 'e', 'E']) {
+                        let e = sprig_common::SprigError::standard(
+                            1232,
+                            *b"42000",
+                            "Incorrect argument type to variable 'block_encryption_mode'",
+                        );
+                        return self.fail(out, &e).await.map(Some);
+                    }
+                    let Some(v) = sprig_exec::BlockMode::setting(written, *number, persona) else {
+                        let e = bad_value("block_encryption_mode", written);
+                        return self.fail(out, &e).await.map(Some);
+                    };
+                    block_modes.push(v);
+                }
                 Assign::SqlModeDefault => {
                     // What a new session starts with.
                     new_sql_mode = Some(if on_mysql {
@@ -1364,6 +1441,7 @@ impl PassSession {
             }
         }
         let mut changes = Vec::new();
+        let mut block_modes = block_modes.into_iter();
         {
             let bs = self.sv_init(cx);
             if let Some((client, backend)) = &new_sql_mode {
@@ -1492,6 +1570,15 @@ impl PassSession {
                             value: Bytes::from_static(v.as_bytes()),
                         });
                     }
+                    Assign::BlockMode { .. } => {
+                        let v = block_modes.next().unwrap_or("aes-128-ecb");
+                        bs.vars
+                            .insert("block_encryption_mode".to_owned(), v.to_owned());
+                        changes.push(SessionChange::SystemVariable {
+                            name: Bytes::from_static(b"block_encryption_mode"),
+                            value: Bytes::from_static(v.as_bytes()),
+                        });
+                    }
                     Assign::SqlMode(_)
                     | Assign::SqlModeDefault
                     | Assign::LockWait(_)
@@ -1585,6 +1672,34 @@ mod tests {
         assert_eq!(
             p("SET LOCAL sql_notes = TRUE"),
             Some(vec![var(&["sql_notes"], "ON")])
+        );
+    }
+
+    #[test]
+    fn block_encryption_mode_as_written() {
+        let bm = |w: &str, number: bool| Assign::BlockMode {
+            written: w.to_owned(),
+            number,
+        };
+        assert_eq!(
+            p("SET block_encryption_mode = 'AES-256-CBC'"),
+            Some(vec![bm("AES-256-CBC", false)])
+        );
+        assert_eq!(
+            p("SET @@session.block_encryption_mode = `aes-128-ofb`, block_encryption_mode = 17"),
+            Some(vec![bm("aes-128-ofb", false), bm("17", true)])
+        );
+        assert_eq!(
+            p("SET block_encryption_mode = DEFAULT"),
+            Some(vec![bm("aes-128-ecb", false)])
+        );
+        assert_eq!(
+            p("SET block_encryption_mode = -1, autocommit = 1"),
+            Some(vec![bm("-1", true), var(&["autocommit"], "ON")])
+        );
+        assert_eq!(
+            p("SET block_encryption_mode = null"),
+            Some(vec![bm("NULL", false)])
         );
     }
 

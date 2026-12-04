@@ -549,6 +549,10 @@ impl Seed {
         if let Some(n) = num("default_week_format") {
             s.default_week_format = u8::try_from(n.min(7)).unwrap_or(0);
         }
+        // AES_ENCRYPT's cipher (ER-923): `SET` checked the name.
+        if let Some(m) = get("block_encryption_mode").and_then(sprig_exec::BlockMode::parse) {
+            s.block_encryption_mode = m;
+        }
         s.time_zone_offset = env.tz.unwrap_or(0);
         // The MySQL port's `SET cte_max_recursion_depth` reaches the
         // session under MariaDB's name for it.

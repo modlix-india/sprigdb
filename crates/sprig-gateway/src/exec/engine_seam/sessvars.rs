@@ -58,6 +58,13 @@ const DEFAULTS: &[(&str, Kind, Option<&str>, Option<&str>)] = &[
     ("autocommit", Kind::Bool, Some("ON"), Some("ON")),
     ("big_tables", Kind::Bool, Some("OFF"), Some("OFF")),
     ("binlog_format", Kind::Str, Some("MIXED"), Some("ROW")),
+    // AES_ENCRYPT's cipher (ER-923); `SET` keeps the session's own.
+    (
+        "block_encryption_mode",
+        Kind::Str,
+        Some("aes-128-ecb"),
+        Some("aes-128-ecb"),
+    ),
     (
         "character_set_database",
         Kind::Str,

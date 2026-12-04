@@ -142,6 +142,12 @@ sprig-workload = { path = "crates/sprig-workload" }
 # Sealed parameter samples (chapter 12 step 6): AES-256-GCM and HKDF-SHA256
 # from ring, already in the tree through rustls (Apache-2.0 AND ISC).
 ring = "0.17"
+# AES_ENCRYPT / AES_DECRYPT in sprig-exec (ER-900, ER-920; Kiran approved the crate
+# on 4 Dec 2026): RustCrypto's AES block cipher (MIT OR Apache-2.0; pure Rust,
+# constant-time fixed-slicing fallback, AES-NI / ARMv8 when present). It brings
+# `cipher` 0.5 and `inout`; the modes (ECB, CBC, CFB, OFB, CTR) and the padding
+# are written in sprig-exec, so no mode crates.
+aes = { version = "=0.9.4", default-features = false }
 # sprig-advisor (chapter 13): the controller serves its store through the Admin API.
 sprig-advisor = { path = "crates/sprig-advisor" }
 

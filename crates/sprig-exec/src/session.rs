@@ -106,6 +106,9 @@ pub struct Session {
     pub group_concat_max_len: u64,
     /// `default_week_format`.
     pub default_week_format: u8,
+    /// `block_encryption_mode`: the cipher of `AES_ENCRYPT` and
+    /// `AES_DECRYPT`.
+    pub block_encryption_mode: crate::func::aes::BlockMode,
     /// Whether the statement reads tables. MySQL then computes a constant
     /// sub-expression once and reuses it for every row; without tables,
     /// and on MariaDB, it is computed in place each time.
@@ -145,6 +148,7 @@ impl Session {
             max_allowed_packet: if maria { 16 << 20 } else { 64 << 20 },
             group_concat_max_len: if maria { 1 << 20 } else { 1024 },
             default_week_format: 0,
+            block_encryption_mode: crate::func::aes::BlockMode::DEFAULT,
             fold_constants: false,
             info: crate::func::misc::SessionInfo::default(),
         }

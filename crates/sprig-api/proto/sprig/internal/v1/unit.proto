@@ -1,0 +1,169 @@
+// sprig.internal.v1.UnitPeer: one node's units, read (and later written)
+// by a transaction coordinated on another node, on the peer listener (7403)
+// with mutual TLS from the internal CA. Never exposed to clients.
+//
+// Keys are physical engine keys (a sharded object's keys under their
+// shard), timestamps are hybrid-clock `Ts` values (physical milliseconds in
+// the high 48 bits, a logical counter in the low 16). The serving node must
+// lead `unit`; otherwise it answers FAILED_PRECONDITION with the leader it
+// knows (`UnitNotLed`), and the caller re-routes.
+//
+// Built in steps: Get and Scan (n2-m12, seam S3: reads at a timestamp);
+// Lock, Intent, Prepare and Resolve (n2-m13, seam S2: the remote
+// participant); Ingest (n2-m16: backfill entries proposed as one log
+// entry). Messages only grow: new fields take new numbers, none is reused.
+syntax = "proto3";
+
+package sprig.internal.v1;
+
+service UnitPeer {
+  // Point reads of keys of one unit at `at.rts`.
+  rpc Get(UnitGetRequest) returns (UnitReadReply);
+  // A bounded, paged scan of one unit's key range at `at.rts`, in key
+  // order (or reverse). A page ends early at `limit` rows or the serving
+  // node's byte budget; `resume` in the reply continues it.
+  rpc Scan(UnitScanRequest) returns (UnitReadReply);
+  // Reserved for n2-m13 (S2): rpc Lock, rpc Intent, rpc Prepare,
+  // rpc Resolve, rpc Outcome (a participant whose leader holds no copy of
+  // the anchor asks the anchor's leader for the commit's outcome).
+  // Backfill entries for an online DDL job (n2-m16, N2P-8): the target
+  // unit's leader proposes the batch as one log entry, applied like a
+  // split's chunk (versions at `at_ts` under any newer version, idempotent
+  // on replay). Not a transaction: no locks, no intents.
+  rpc Ingest(UnitIngestRequest) returns (UnitIngestReply);
+}
+
+// The transaction and unit a request is for. Every request carries one; on
+// the serving node S2 keeps one proxy transaction per (coordinator
+// transaction, unit). Reads (Get, Scan) keep no state past the call.
+message UnitTxnRef {
+  // The unit (`sprig_engine::UnitId`). The serving node must lead it.
+  uint64 unit = 1;
+  // The tenant the session is bound to. Every key and range must lie
+  // inside this tenant's keys (its 8-byte prefix), and `unit` must be one
+  // of the tenant's units; otherwise PERMISSION_DENIED.
+  uint64 tenant = 2;
+  // The global transaction's identity (n2-m14 `GlobalTxn`): the
+  // coordinator's Raft node id and its local transaction id.
+  uint64 coord_node = 3;
+  uint64 coord_txn = 4;
+  // The coordinator's start epoch (a restart starts a new one), so state
+  // left by a dead incarnation is told apart from a new transaction with
+  // the same id.
+  uint64 coord_epoch = 5;
+  // The transaction's start (snapshot) timestamp: lock-wait age and
+  // staleness checks.
+  uint64 start_ts = 6;
+  // Isolation of the statement: 0 REPEATABLE READ, 1 READ COMMITTED,
+  // 2 READ UNCOMMITTED, 3 SERIALIZABLE. Get and Scan serve snapshot reads
+  // only; locking and SERIALIZABLE reads go through S2's Lock.
+  uint32 isolation = 7;
+}
+
+// Who is reading, and at which timestamp.
+message UnitReadAt {
+  UnitTxnRef txn = 1;
+  // The read timestamp: the coordinator's view timestamp.
+  uint64 rts = 2;
+  // The view's uncertainty limit (rts + max clock offset at the view's
+  // open, narrowed by observed timestamps): a version in
+  // (rts, uncertainty_limit] on a key read makes the reply `uncertain`.
+  // 0: no uncertainty window.
+  uint64 uncertainty_limit = 3;
+}
+
+message UnitGetRequest {
+  UnitReadAt at = 1;
+  // Physical keys, all in `at.txn.unit`. At most 1,024 per call.
+  repeated bytes keys = 2;
+}
+
+message UnitScanRequest {
+  UnitReadAt at = 1;
+  // [start, end) in physical keys of `at.txn.unit`. `end` must not be
+  // empty: a scan always ends inside the unit's keys.
+  bytes start = 2;
+  bytes end = 3;
+  bool reverse = 4;
+  // Rows per page; 0 means the serving node's default (256).
+  uint32 limit = 5;
+  // Continue after this key (exclusive): the previous page's `resume`.
+  bytes resume_after = 6;
+  // Keys only, no values (counting, existence checks).
+  bool keys_only = 7;
+}
+
+message UnitRow {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// A version newer than the read timestamp but inside the uncertainty
+// window: the coordinator moves its view to `ts` and runs the statement
+// again (or fails it with 1213 once rows went to the client).
+message UnitUncertain {
+  // The newest such version's commit timestamp.
+  uint64 ts = 1;
+  // One key that had it, for logs.
+  bytes key = 2;
+}
+
+message UnitRows {
+  // Get: one row per key found, in request order; keys not found are left
+  // out. Scan: the page's rows in scan order.
+  repeated UnitRow rows = 1;
+  // Scan only: more rows may follow; continue with `resume_after = resume`.
+  bool more = 2;
+  bytes resume = 3;
+}
+
+message UnitReadReply {
+  oneof outcome {
+    UnitRows rows = 1;
+    UnitUncertain uncertain = 2;
+  }
+  // The serving node's hybrid clock right after the read (an observed
+  // timestamp): later reads of this transaction on this node may cap their
+  // uncertainty limit at it.
+  uint64 observed = 3;
+  // How long the read waited for commits queued at or below `rts`
+  // (prepared commits across units included), in microseconds.
+  uint64 waited_us = 4;
+}
+
+// FAILED_PRECONDITION details: the serving node doesn't lead the unit.
+message UnitNotLed {
+  uint64 unit = 1;
+  // The leader this node knows; 0 when none is known.
+  uint64 leader_node = 2;
+  // That leader's peer address ("host:port"); empty when unknown.
+  string leader_addr = 3;
+}
+
+// Ingest (n2-m16). Not leader: FAILED_PRECONDITION with `UnitNotLed`, as
+// for reads. `split_epoch` no longer matching: ShardBusy (39470). Batches of
+// at most about 1 MiB.
+message UnitIngestRequest {
+  uint64 tenant = 1;
+  // The target unit; its leader proposes the batch.
+  uint64 unit = 2;
+  // The DDL job id: idempotency and logs.
+  uint64 job = 3;
+  // Every entry is written as a version at this timestamp (the job's
+  // write-only timestamp).
+  uint64 at_ts = 4;
+  // The target unit's split state as the job saw it; refused if a split or
+  // merge started or cut over since.
+  uint64 split_epoch = 5;
+  // Engine keys already routed to this unit.
+  repeated UnitIngestEntry entries = 6;
+}
+
+message UnitIngestEntry {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message UnitIngestReply {
+  uint64 applied_index = 1;
+}
