@@ -64,7 +64,7 @@ impl SearchCalls for GatewaySearch {
 }
 
 /// An error as Redis shows it.
-fn error_frame(e: &SprigError) -> Frame {
+pub(crate) fn error_frame(e: &SprigError) -> Frame {
     match e.code() {
         Some(SprigCode::SearchIndexNotFound) => Frame::error(e.message.clone()),
         // Redis's own error prefixes (`SEARCH_PROP_NOT_FOUND ...`) as they are.
@@ -1009,7 +1009,7 @@ impl Cx<'_, '_> {
 
 /// `FT.AGGREGATE`'s rows as a reply: `count` first (RESP2), or
 /// `total_results` (RESP3).
-fn rows_reply(resp3: bool, count: i64, rows: &[Row]) -> Frame {
+pub(crate) fn rows_reply(resp3: bool, count: i64, rows: &[Row]) -> Frame {
     let row_frame = |r: &Row| -> Vec<(Frame, Frame)> {
         // A group of hashes without the field shows it as nil.
         r.iter()
@@ -1154,7 +1154,7 @@ impl Dress {
 /// the aggregate ran: a later read shows them as they were then, as in
 /// Redis. A cursor unread for its `MAXIDLE` is dropped; a client that
 /// reconnects to another gateway doesn't find it.
-mod cursors {
+pub(crate) mod cursors {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant};
@@ -1170,7 +1170,7 @@ mod cursors {
 
     /// Who may read a cursor.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(super) struct Owner {
+    pub(crate) struct Owner {
         tenant: String,
         user: String,
         database: String,
@@ -1179,6 +1179,18 @@ mod cursors {
     }
 
     impl Owner {
+        /// A cursor of the database `db` of tenant `tenant` that only
+        /// `holder` reads (an engine database's connection, SE1784).
+        pub(crate) fn of_parts(tenant: &str, holder: &str, db: u32, index: &str) -> Self {
+            Self {
+                tenant: tenant.to_owned(),
+                user: holder.to_owned(),
+                database: String::new(),
+                db,
+                index: index.to_owned(),
+            }
+        }
+
         pub(super) fn of(call: &FtCall<'_>, index: &str) -> Self {
             Self {
                 tenant: call.scope.to_owned(),
@@ -1213,7 +1225,7 @@ mod cursors {
     }
 
     /// Drops idle cursors.
-    pub(super) fn sweep() {
+    pub(crate) fn sweep() {
         sweep_in(&mut table());
     }
 
@@ -1221,7 +1233,7 @@ mod cursors {
     ///
     /// # Errors
     /// 39822 when the tenant already holds [`PER_TENANT`] live cursors.
-    pub(super) fn open(owner: Owner, rows: VecDeque<Row>, o: CursorOpts) -> Result<i64> {
+    pub(crate) fn open(owner: Owner, rows: VecDeque<Row>, o: CursorOpts) -> Result<i64> {
         let mut t = table();
         sweep_in(&mut t);
         if t.values()
@@ -1259,7 +1271,7 @@ mod cursors {
     /// The next `count` rows (the cursor's own `COUNT` by default) of
     /// `owner`'s cursor `id`, and the id to read next (0 at the end, when
     /// the cursor is gone); `None` when it isn't `owner`'s live cursor.
-    pub(super) fn read(owner: &Owner, id: i64, count: Option<usize>) -> Option<(Vec<Row>, i64)> {
+    pub(crate) fn read(owner: &Owner, id: i64, count: Option<usize>) -> Option<(Vec<Row>, i64)> {
         let mut t = table();
         sweep_in(&mut t);
         let c = t.get_mut(&id).filter(|c| &c.owner == owner)?;
@@ -1274,7 +1286,7 @@ mod cursors {
     }
 
     /// Drops `owner`'s cursor `id`; whether there was one.
-    pub(super) fn remove(owner: &Owner, id: i64) -> bool {
+    pub(crate) fn remove(owner: &Owner, id: i64) -> bool {
         let mut t = table();
         sweep_in(&mut t);
         if t.get(&id).is_some_and(|c| &c.owner == owner) {

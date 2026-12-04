@@ -22,7 +22,7 @@ pub(crate) fn table_types(table: &TableDef) -> Vec<ExprType> {
     table
         .columns
         .iter()
-        .map(|c| ExprType::of_column_mb3(&c.ty, c.nullable, c.mb3))
+        .map(|c| ExprType::of_zerofill_column(&c.ty, c.nullable, c.mb3, c.zerofill))
         .collect()
 }
 

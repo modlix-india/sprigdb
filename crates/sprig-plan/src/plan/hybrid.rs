@@ -388,6 +388,7 @@ impl Cx<'_> {
                     nullable: def.nullable,
                     name: def.name.clone(),
                     mb3: def.mb3,
+                    zerofill: def.zerofill,
                 })
             })
             .collect();

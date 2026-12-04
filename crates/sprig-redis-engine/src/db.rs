@@ -34,7 +34,9 @@ mod search;
 
 pub use kv::{KeyRow, KvEntry, KvPre, check_key, fresh_version, store_error, version_of};
 pub use script::ScriptTxn;
-pub use search::{TextField, TextFilter, TextHost, TextKind, set_text_host};
+pub use search::{
+    DocVisible, SearchScope, TextField, TextFilter, TextHost, TextKind, set_text_host, with_scope,
+};
 
 /// A batch's replies and the ticket they wait for.
 type Outcome<T> = Result<(Vec<Frame>, T), StoreError>;

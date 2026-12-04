@@ -12,8 +12,8 @@
 //! trimming decisions never read the disk. Without a log store (tests, the
 //! simulator), every entry stays in memory as before.
 
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,6 +55,68 @@ struct Reader {
     group: GroupId,
     /// Entries up to here are written to the log store.
     written: u64,
+    /// The node's budget for reading entries back to send them (SE1532).
+    pace: Option<Arc<SendReads>>,
+}
+
+/// How much of the log a node's groups read back from the log store to
+/// send to followers in one driver turn (SE1532). A follower far behind
+/// (a move's target after its restore) asks for every entry since its
+/// snapshot: raft-rs fills up to `max_inflight_msgs` appends of up to 1 MiB
+/// each in one go, read back on the driver, and the turn took 150-280 ms
+/// while every group's commits waited. Past the budget a read is put off
+/// (raft-rs's asynchronous fetch: `LogTemporarilyUnavailable`) and the
+/// driver asks raft-rs to send again in its next turn.
+#[derive(Debug)]
+pub(crate) struct SendReads {
+    /// The driver's turn: a group's budget starts anew in each.
+    turn: AtomicU64,
+    /// Bytes one group may read back for sends in a turn.
+    per_turn: u64,
+    /// Groups with a send put off, for the next turn.
+    deferred: std::sync::Mutex<BTreeSet<GroupId>>,
+}
+
+impl SendReads {
+    pub(crate) fn new(per_turn: u64) -> Self {
+        Self {
+            turn: AtomicU64::new(0),
+            per_turn,
+            deferred: std::sync::Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// A new driver turn: the groups whose sends were put off (their
+    /// budgets start anew).
+    pub(crate) fn next_turn(&self) -> BTreeSet<GroupId> {
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        std::mem::take(
+            &mut *self
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Whether some group's send waits for the next turn.
+    pub(crate) fn pending(&self) -> bool {
+        !self
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
+/// Sends raft-rs asked for that were put off (SE1532). A clone (raft-rs
+/// never clones a group's storage; tests do) starts with none.
+#[derive(Default)]
+struct PutOff(RefCell<Vec<GetEntriesContext>>);
+
+impl Clone for PutOff {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// One group's log as raft-rs reads it. The driver keeps it equal to what it
@@ -90,6 +152,10 @@ pub(crate) struct GroupStorage {
     /// The last entry raft-rs handed to apply ([`GroupStorage::set_handed`]);
     /// `None` until the driver says.
     handed: Option<u64>,
+    /// Bytes read back for sends in a driver turn: (turn, bytes) (SE1532).
+    send_reads: Cell<(u64, u64)>,
+    /// Sends put off to the next turn.
+    put_off: PutOff,
 }
 
 fn size_of(e: &Entry) -> u32 {
@@ -149,9 +215,23 @@ impl GroupStorage {
             log,
             group,
             written: self.last(),
+            pace: None,
         });
         self.tail_bytes = tail_bytes;
         self.evict();
+    }
+
+    /// Reads back for sends at most what `pace` allows a turn (SE1532).
+    pub(crate) fn pace_sends(&mut self, pace: Arc<SendReads>) {
+        if let Some(r) = self.reader.as_mut() {
+            r.pace = Some(pace);
+        }
+    }
+
+    /// The sends put off to this turn, for raft-rs to make again
+    /// (`RawNode::on_entries_fetched`).
+    pub(crate) fn take_put_off(&mut self) -> Vec<GetEntriesContext> {
+        std::mem::take(self.put_off.0.get_mut())
     }
 
     /// Entries up to `index` are written: those past the tail leave memory.
@@ -498,7 +578,7 @@ impl Storage for GroupStorage {
         low: u64,
         high: u64,
         max_size: impl Into<Option<u64>>,
-        _context: GetEntriesContext,
+        context: GetEntriesContext,
     ) -> raft::Result<Vec<Entry>> {
         if low <= self.snap.index {
             return Err(store_err(StorageError::Compacted));
@@ -506,6 +586,37 @@ impl Storage for GroupStorage {
         let high = high.min(self.last() + 1);
         if low >= high {
             return Ok(Vec::new());
+        }
+        // A send that reads back from the log store: within the turn's
+        // budget, or put off to the next turn (SE1532).
+        let held_from = self.held_from();
+        let pace = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.pace.as_ref().map(|p| (r.group, p)));
+        if let Some((group, p)) = pace
+            && low < held_from
+            && context.can_async()
+        {
+            let turn = p.turn.load(Ordering::Relaxed);
+            let (t, used) = self.send_reads.get();
+            let used = if t == turn { used } else { 0 };
+            if used >= p.per_turn {
+                self.put_off.0.borrow_mut().push(context);
+                p.deferred
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(group);
+                return Err(store_err(StorageError::LogTemporarilyUnavailable));
+            }
+            let ents = self.read(low, high, max_size.into())?;
+            let back: u64 = ents
+                .iter()
+                .take_while(|e| e.index < held_from)
+                .map(|e| e.data.len() as u64 + 64)
+                .sum();
+            self.send_reads.set((turn, used + back));
+            return Ok(ents);
         }
         self.read(low, high, max_size.into())
     }

@@ -29,6 +29,48 @@ struct From {
     on_conds: Vec<usize>,
 }
 
+/// Whether a column of type `col` holds every value of an expression of
+/// type `e` unchanged (see `Cx::read_generated`).
+fn holds_unchanged(e: &sprig_exec::ExprType, col: &sprig_exec::ExprType) -> bool {
+    use sprig_exec::types::Kind;
+    if e.kind != col.kind {
+        return false;
+    }
+    match e.kind {
+        // A longer string can't be in a row a strict write made (MariaDB's
+        // `LOWER` reports twice the length and still uses the key).
+        Kind::Str => e.coll == col.coll,
+        Kind::Int => (e.unsigned || !col.unsigned) && e.prec <= col.prec,
+        Kind::Decimal => e.dec == col.dec && e.prec <= col.prec,
+        Kind::Time | Kind::DateTime | Kind::Timestamp => e.dec == col.dec,
+        _ => true,
+    }
+}
+
+/// `e` with each function under one name of its synonyms: MariaDB stores
+/// `LOWER(x)` as `lcase(x)`, `SUBSTRING` as `substr`.
+fn canon(e: &Expr) -> Expr {
+    exprs::rewrite(e, &mut |x| match x {
+        Expr::Func(name, args) => {
+            let same = match name.as_str() {
+                "LCASE" => "LOWER",
+                "UCASE" => "UPPER",
+                "SUBSTR" | "MID" => "SUBSTRING",
+                "CHARACTER_LENGTH" => "CHAR_LENGTH",
+                "OCTET_LENGTH" => "LENGTH",
+                "POW" => "POWER",
+                "CEIL" => "CEILING",
+                _ => return None,
+            };
+            Some(Expr::Func(
+                same.to_owned(),
+                args.iter().map(canon).collect(),
+            ))
+        }
+        _ => None,
+    })
+}
+
 /// Whether `e` holds a subquery.
 fn has_subquery(e: &ast::Expr) -> bool {
     let mut found = false;
@@ -924,6 +966,76 @@ impl Cx<'_> {
         }))
     }
 
+    /// Conditions written over a keyed generated column's expression read
+    /// the column instead, so its keys serve them: MySQL's functional key
+    /// parts (a hidden generated column each) and MariaDB's indexed
+    /// virtual columns, as both servers use them (SE1574). A generated
+    /// expression that doesn't resolve here is left alone.
+    fn read_generated(&mut self, rels: &[Rel], filters: &mut [Expr]) {
+        if filters.is_empty() {
+            return;
+        }
+        for (ri, rel) in rels.iter().enumerate() {
+            let RelKind::Table(def) = &rel.kind else {
+                continue;
+            };
+            let keyed = |i: usize| {
+                def.primary
+                    .iter()
+                    .chain(&def.indexes)
+                    .any(|k| !k.ignored && k.parts.iter().any(|p| p.column == i))
+            };
+            for (i, c) in def.columns.iter().enumerate() {
+                let Some(text) = c.generated.as_deref() else {
+                    continue;
+                };
+                if !keyed(i) {
+                    continue;
+                }
+                let Ok(parsed) = sqlparser::parser::Parser::new(&crate::dialect::SprigMySql)
+                    .try_with_sql(text)
+                    .and_then(|mut p| p.parse_expr())
+                else {
+                    continue;
+                };
+                // The table alone: its own columns, unqualified.
+                let star: Vec<StarCol> = (0..rel.cols.len())
+                    .map(|col| StarCol { rel: 0, col })
+                    .collect();
+                let scope = Scope {
+                    rels: std::slice::from_ref(&rels[ri]),
+                    star: &star,
+                    visible: 0..1,
+                    outer: None,
+                };
+                let refs = self.outer_refs;
+                let mut x = ExprCx::new(&scope, Clause::Where);
+                let resolved = self.expr(&parsed, &mut x);
+                self.outer_refs = refs;
+                let Ok(g) = resolved else {
+                    continue;
+                };
+                if matches!(g, Expr::Column(_)) {
+                    continue;
+                }
+                // Only where the column holds the expression's values
+                // unchanged (a cast to a narrower type would not).
+                let Ok(compiled) = compile(&g, &self.session) else {
+                    continue;
+                };
+                let held = sprig_exec::ExprType::of_column_mb3(&c.ty, c.nullable, c.mb3);
+                if !holds_unchanged(compiled.ty(), &held) {
+                    continue;
+                }
+                let g = canon(&g);
+                let col = table_col(rel.base, i, c);
+                for f in filters.iter_mut() {
+                    *f = exprs::rewrite(f, &mut |e| (canon(e) == g).then(|| col.clone()));
+                }
+            }
+        }
+    }
+
     /// Resolves one `SELECT` into a block. `order_by` and `limit` are the
     /// enclosing query's, when the `SELECT` is its whole body. With
     /// `tied`, equalities between this block and the outer one are taken
@@ -1042,6 +1154,7 @@ impl Cx<'_> {
             }
             exprs::conjuncts(e, &mut filters);
         }
+        self.read_generated(&rels, &mut filters);
         let refs_before = self.outer_refs;
         let scope = Scope {
             rels: &rels,

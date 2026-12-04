@@ -1337,6 +1337,7 @@ impl Cx<'_> {
                 nullable: c.nullable,
                 name: c.name.clone(),
                 mb3: c.mb3,
+                zerofill: c.zerofill,
             }));
         }
         Ok(Expr::Func(sprig_exec::FtSpec::FUNCTION.into(), args))
@@ -3470,6 +3471,7 @@ pub(crate) fn table_col(base: usize, i: usize, c: &crate::catalog::ColumnDef) ->
         nullable: c.nullable,
         name: c.name.clone(),
         mb3: c.mb3,
+        zerofill: c.zerofill,
     })
 }
 
@@ -3505,6 +3507,7 @@ pub(crate) fn derived_cols(base: usize, names: &[String], types: &[ExprType]) ->
                 nullable: ty.nullable,
                 name: name.clone(),
                 mb3: ty.mb3,
+                zerofill: 0,
             }),
         })
         .collect()

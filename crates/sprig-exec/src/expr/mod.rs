@@ -153,6 +153,9 @@ pub struct ColumnRef {
     /// A character column of character set `utf8mb3` (see
     /// [`ExprType::mb3`]).
     pub mb3: bool,
+    /// A `ZEROFILL` column's display length (see [`ExprType::zerofill`]);
+    /// zero for others.
+    pub zerofill: u8,
 }
 
 /// A resolved expression. Names are already bound: a column is a slot, a
@@ -245,6 +248,7 @@ impl Expr {
             nullable,
             name: name.to_owned(),
             mb3: false,
+            zerofill: 0,
         })
     }
 
@@ -559,6 +563,7 @@ impl Node {
             strict_real: self.strict_real,
             literal: self.lit.is_some(),
             column: self.ty.column,
+            year2: self.ty.kind == crate::types::Kind::Year && self.ty.zerofill == 2,
         }
     }
 
@@ -1368,7 +1373,7 @@ pub(crate) fn charset_name(c: Charset) -> &'static str {
 }
 
 fn column(c: &ColumnRef, env: Env<'_>) -> Node {
-    let ty = ExprType::of_column_mb3(&c.ty, c.nullable, c.mb3);
+    let ty = ExprType::of_zerofill_column(&c.ty, c.nullable, c.mb3, c.zerofill);
     let slot = c.slot;
     let text = format!("`{}`", c.name);
     let _ = env;

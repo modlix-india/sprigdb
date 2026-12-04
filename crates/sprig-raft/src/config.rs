@@ -125,6 +125,15 @@ pub struct RaftConfig {
     /// The bytes per snapshot chunk (1 MiB). Smaller only in tests and the
     /// simulator, so small snapshots still take many chunks.
     pub snapshot_chunk_bytes: usize,
+    /// The most snapshot bytes a transfer has on its way to a follower at
+    /// once (8 MiB): sent and not yet confirmed written by the follower
+    /// (it confirms every quarter of this), and queued in the transport
+    /// unsent. A follower whose disk writes slower than the leader sends
+    /// holds the sender back instead of the chunks waiting in the leader's
+    /// memory (SE1528). Below the follower's own receive queue (16 MiB), so
+    /// its connection never stops reading for chunks and the group's Raft
+    /// messages behind them pass at once.
+    pub snapshot_window_bytes: usize,
     /// With [`RaftConfig::snapshot_off_driver`]: the driver itself builds,
     /// sends (a few chunks per turn), receives and restores the snapshot
     /// files, instead of threads of their own. For the simulator, which
@@ -238,6 +247,7 @@ impl Default for RaftConfig {
             snapshot_resume: true,
             snapshot_partial_ttl: Duration::from_secs(600),
             snapshot_chunk_bytes: 1 << 20,
+            snapshot_window_bytes: 8 << 20,
             snapshot_files_on_driver: false,
             max_frame_bytes: 64 << 20,
             max_apply_bytes: 64 << 20,

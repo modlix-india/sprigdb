@@ -9,6 +9,14 @@
 //! driver turns travel together under load. A full queue (a peer that is
 //! down) drops new frames: Raft resends what matters.
 //!
+//! Each peer has two queues (SE1528): Raft's frames, and bulk frames (a
+//! snapshot transfer's, [`Transport::send_bulk`]). The writer takes a bulk
+//! frame only when no Raft frame waits, so a heartbeat or an append waits
+//! behind at most one chunk being written, never behind a transfer's
+//! queue. The bulk bytes queued per peer are counted
+//! ([`Transport::bulk_queued`]): the snapshot sender keeps them within its
+//! window.
+//!
 //! Certificates change without a restart: [`TcpTransport::set_tls`] puts
 //! a new configuration in place, and every outgoing connection reconnects
 //! with it after its current write (frames queued meanwhile go on the new
@@ -61,6 +69,15 @@ const LATE_LOG_EVERY: Duration = Duration::from_secs(5);
 
 /// A frame and when it was queued.
 type Queued = (std::time::Instant, FrameBytes);
+
+/// One peer's queues: Raft's frames, and bulk frames that go only when no
+/// Raft frame waits, with the bulk bytes queued and not yet written.
+#[derive(Clone)]
+struct Lanes {
+    raft: mpsc::Sender<Queued>,
+    bulk: mpsc::Sender<Queued>,
+    bulk_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 /// Mutual TLS for the transport: the client side presents this node's
 /// certificate, the server side requires the peer's (the configs say how
@@ -290,7 +307,7 @@ pub struct TcpTransport {
     tls: Arc<RwLock<Option<TlsConfig>>>,
     policy: watch::Sender<Policy>,
     peers: Mutex<BTreeMap<NodeId, SocketAddr>>,
-    queues: Mutex<BTreeMap<NodeId, mpsc::Sender<Queued>>>,
+    queues: Mutex<BTreeMap<NodeId, Lanes>>,
     /// Frames dropped because their peer's queue was full, and when that
     /// was last logged.
     dropped: std::sync::atomic::AtomicU64,
@@ -506,11 +523,11 @@ impl TcpTransport {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn queue(&self, to: NodeId) -> Option<mpsc::Sender<Queued>> {
+    fn queue(&self, to: NodeId) -> Option<Lanes> {
         let preface = self.preface.load(std::sync::atomic::Ordering::Relaxed);
         let mut qs = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(q) = qs.get(&to)
-            && !q.is_closed()
+            && !q.raft.is_closed()
         {
             return Some(q.clone());
         }
@@ -520,15 +537,52 @@ impl TcpTransport {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&to)?;
         let (tx, rx) = mpsc::channel(QUEUE);
-        qs.insert(to, tx.clone());
+        let (btx, brx) = mpsc::channel(QUEUE);
+        let lanes = Lanes {
+            raft: tx,
+            bulk: btx,
+            bulk_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        qs.insert(to, lanes.clone());
         self.handle.spawn(write_frames(
             addr,
             Arc::clone(&self.tls),
             self.policy.subscribe(),
-            rx,
+            (rx, brx, Arc::clone(&lanes.bulk_bytes)),
             (self.me, to, preface),
         ));
-        Some(tx)
+        Some(lanes)
+    }
+
+    /// Counts a frame to `to` dropped because its queue was full, and logs
+    /// it at most every [`LATE_LOG_EVERY`].
+    fn note_dropped(&self, to: NodeId, bulk: bool) {
+        let n = self
+            .dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let mut last = self
+            .dropped_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
+            *last = Some(std::time::Instant::now());
+            tracing::warn!(
+                node = self.me,
+                peer = to,
+                dropped = n,
+                queued = QUEUE,
+                bulk,
+                "raft tcp: a peer's queue is full; frames to it are dropped"
+            );
+        }
+    }
+
+    fn is_cut(&self, to: NodeId) -> bool {
+        self.cut
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&to)
     }
 }
 
@@ -538,37 +592,44 @@ impl Transport for TcpTransport {
     }
 
     fn send_frame(&self, to: NodeId, frame: FrameBytes) {
-        if self
-            .cut
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&to)
-        {
+        if self.is_cut(to) {
             return;
         }
         if let Some(q) = self.queue(to)
             && let Err(mpsc::error::TrySendError::Full(_)) =
-                q.try_send((std::time::Instant::now(), frame))
+                q.raft.try_send((std::time::Instant::now(), frame))
         {
-            let n = self
-                .dropped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            let mut last = self
-                .dropped_logged
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if last.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
-                *last = Some(std::time::Instant::now());
-                tracing::warn!(
-                    node = self.me,
-                    peer = to,
-                    dropped = n,
-                    queued = QUEUE,
-                    "raft tcp: a peer's queue is full; frames to it are dropped"
-                );
+            self.note_dropped(to, false);
+        }
+    }
+
+    fn send_bulk(&self, to: NodeId, frame: FrameBytes) {
+        if self.is_cut(to) {
+            return;
+        }
+        let Some(q) = self.queue(to) else {
+            return;
+        };
+        let n = frame.len();
+        q.bulk_bytes
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = q.bulk.try_send((std::time::Instant::now(), frame)) {
+            q.bulk_bytes
+                .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+            if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                self.note_dropped(to, true);
             }
         }
+    }
+
+    fn bulk_queued(&self, to: NodeId) -> usize {
+        self.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&to)
+            .map_or(0, |q| {
+                q.bulk_bytes.load(std::sync::atomic::Ordering::Relaxed)
+            })
     }
 }
 
@@ -753,14 +814,26 @@ impl Conn {
     }
 }
 
+/// A peer's two queues as its writer sees them: Raft's frames, bulk frames,
+/// and the bulk bytes queued and not yet written.
+type LaneRx = (
+    mpsc::Receiver<Queued>,
+    mpsc::Receiver<Queued>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
 /// Writes queued frames: small pieces gathered in `buf`, a large piece (a
 /// large entry's data, shared with the node's log) written where it lies
-/// (SE1750). Returns the bytes written.
+/// (SE1750). Frames gathered after the first come from Raft's queue first,
+/// then the bulk queue; `bulk` adds up the bulk frames' bytes taken (the
+/// caller counts them written once the batch ends). Returns the bytes
+/// written.
 async fn write_batch(
     conn: &mut Conn,
     buf: &mut Vec<u8>,
     first: FrameBytes,
-    rx: &mut mpsc::Receiver<Queued>,
+    lanes: &mut LaneRx,
+    bulk: &mut usize,
 ) -> io::Result<usize> {
     let mut sent = 0;
     let mut next = Some(first);
@@ -779,10 +852,13 @@ async fn write_batch(
             conn.write_all(p).await?;
             sent += p.len();
         }
-        if sent + buf.len() < WRITE_CHUNK
-            && let Ok((_, f)) = rx.try_recv()
-        {
-            next = Some(f);
+        if sent + buf.len() < WRITE_CHUNK {
+            if let Ok((_, f)) = lanes.0.try_recv() {
+                next = Some(f);
+            } else if let Ok((_, f)) = lanes.1.try_recv() {
+                *bulk += f.len();
+                next = Some(f);
+            }
         }
     }
     if !buf.is_empty() {
@@ -797,7 +873,7 @@ async fn write_frames(
     addr: SocketAddr,
     tls: Arc<RwLock<Option<TlsConfig>>>,
     mut policy: watch::Receiver<Policy>,
-    mut rx: mpsc::Receiver<Queued>,
+    mut lanes: LaneRx,
     (me, to, preface): (NodeId, NodeId, bool),
 ) {
     let mut backoff = Duration::from_millis(50);
@@ -827,7 +903,12 @@ async fn write_frames(
             Err(e) => {
                 tracing::debug!(node = me, peer = to, error = %e, "raft tcp: connect failed");
                 // Frames queued while the peer is unreachable are stale.
-                while rx.try_recv().is_ok() {}
+                while lanes.0.try_recv().is_ok() {}
+                while let Ok((_, f)) = lanes.1.try_recv() {
+                    lanes
+                        .2
+                        .fetch_sub(f.len(), std::sync::atomic::Ordering::Relaxed);
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(1));
                 continue;
@@ -838,27 +919,39 @@ async fn write_frames(
         let renewed = stale(&mut watch, Some(generation), serial.as_deref());
         tokio::pin!(renewed);
         loop {
+            // Raft's frames first; a bulk frame only when none waits.
             let f = tokio::select! {
-                f = rx.recv() => f,
+                biased;
                 () = &mut renewed => break,
+                f = lanes.0.recv() => f.map(|f| (f, false)),
+                f = lanes.1.recv() => f.map(|f| (f, true)),
             };
-            let Some((queued, f)) = f else {
+            let Some(((queued, f), is_bulk)) = f else {
                 return;
             };
+            let mut bulk = if is_bulk { f.len() } else { 0 };
             let waited = queued.elapsed();
-            if waited >= LATE_FRAME && late_logged.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY) {
+            // A bulk frame waits for its turn by design: only Raft's are
+            // logged late.
+            if !is_bulk
+                && waited >= LATE_FRAME
+                && late_logged.is_none_or(|t| t.elapsed() >= LATE_LOG_EVERY)
+            {
                 late_logged = Some(std::time::Instant::now());
                 tracing::warn!(
                     node = me,
                     peer = to,
                     waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                    behind = rx.len(),
+                    behind = lanes.0.len(),
                     "raft tcp: a frame waited long in its peer's queue (a slow write or a busy runtime)"
                 );
             }
             buf.clear();
             let began = std::time::Instant::now();
-            let written = write_batch(&mut conn, &mut buf, f, &mut rx).await;
+            let written = write_batch(&mut conn, &mut buf, f, &mut lanes, &mut bulk).await;
+            lanes
+                .2
+                .fetch_sub(bulk, std::sync::atomic::Ordering::Relaxed);
             // A burst of frames gathered past the chunk: don't keep its
             // buffer for good.
             if buf.capacity() > 4 * WRITE_CHUNK {

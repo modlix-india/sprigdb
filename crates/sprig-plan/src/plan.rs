@@ -2425,14 +2425,17 @@ impl<'a> Cx<'a> {
                 // the search's order, as the sort keeps them), so the read
                 // stops after the page instead of reading and sorting every
                 // row the search finds.
-                if ft_paged {
-                    let Some(p) = infos[r].paths.iter().position(|p| p.ft.is_some()) else {
-                        return Err(SqlError::new(
-                            1105,
-                            "HY000",
-                            "the full-text search's page has no access path",
-                        ));
-                    };
+                // When the host gave no page (it can't serve this `MATCH`:
+                // no `FULLTEXT` key or search index covers exactly its
+                // columns), the block reads and sorts as without a page, and
+                // the `MATCH` answers the host's own error (SE1785; it was
+                // 1105 "the full-text search's page has no access path").
+                let paged = if ft_paged {
+                    infos[r].paths.iter().position(|p| p.ft.is_some())
+                } else {
+                    None
+                };
+                if let Some(p) = paged {
                     infos[r].best = p;
                     reverse = false;
                     sorted_by_index = true;

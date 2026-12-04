@@ -2461,6 +2461,11 @@ pub(crate) fn plan_table(def: &TableDef, db_name: &str) -> PlanTable {
             nullable: c.nullable,
             invisible: c.invisible,
             mb3: c.mb3,
+            zerofill: crate::engine::meta::display_len(c),
+            generated: c
+                .generated
+                .as_ref()
+                .map(|g| crate::engine::table::binary_casts(&g.text).into_owned()),
         })
         .collect();
     // A table keyed by a hidden row number shows it as one more invisible
@@ -2473,6 +2478,8 @@ pub(crate) fn plan_table(def: &TableDef, db_name: &str) -> PlanTable {
             nullable: false,
             invisible: true,
             mb3: false,
+            zerofill: 0,
+            generated: None,
         });
     }
     PlanTable {

@@ -23,7 +23,7 @@
 //! SPRIG_TEST_M03_B=mysql://globex.app:sprig-dev-app@127.0.0.1:13307 \
 //!   cargo test -p sprig-testkit --test m03_leaks -- --ignored --nocapture
 //! # Baseline: direct MariaDB, two users with grants on their own prefix
-//! # (deploy/compose/m03/run.sh creates them):
+//! # (made by hand; the Compose harness that made them is gone):
 //! SPRIG_TEST_M03_BASELINE=1 \
 //! SPRIG_TEST_M03_A=mysql://m03_acme:sprig-dev-app@127.0.0.1:13301 \
 //! SPRIG_TEST_M03_B=mysql://m03_globex:sprig-dev-app@127.0.0.1:13301 \
@@ -39,7 +39,8 @@
 //! `SPRIG_TEST_M03_BACKEND` (a direct root URL of the tenants' cluster)
 //! makes the probes the cluster's real physical schema names rather than
 //! made-up ones. `SPRIG_TEST_M03_REPORT` names a file for one JSON line per
-//! check (`deploy/compose/m03/run.sh` collects them).
+//! check. `tools/live/run.sh isolation` runs this test on the engine's
+//! three-gateway stack.
 
 #![allow(
     clippy::unwrap_used,

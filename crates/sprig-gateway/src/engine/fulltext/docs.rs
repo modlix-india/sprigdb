@@ -739,8 +739,20 @@ impl DocTexts {
             matched = keys;
         }
         if meta {
-            let mut out =
-                doc! {"count": {"lowerBound": i64::try_from(matched.len()).unwrap_or(i64::MAX)}};
+            // `count: {type: "total"}` asks for the exact count under
+            // `total`; the default (`lowerBound`) names it so (SE1790).
+            let key = match spec
+                .get_document("count")
+                .ok()
+                .and_then(|c| c.get_str("type").ok())
+            {
+                Some("total") => "total",
+                _ => "lowerBound",
+            };
+            let n = i64::try_from(matched.len()).unwrap_or(i64::MAX);
+            let mut count = Document::new();
+            count.insert(key, n);
+            let mut out = doc! {"count": count};
             if let Some(f) = facets {
                 let mut fd = Document::new();
                 for (name, spec) in &f {

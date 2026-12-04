@@ -238,11 +238,13 @@ For a user the policies bind, each command on database `n` is checked per key:
 These commands answer `SPRIG RLS_UNSUPPORTED 39366`:
 
 - `SORT` with `BY` or `GET`, `RANDOMKEY` and `FLUSHDB`, on a database whose policies bind the user;
-- any command whose keys can't be told from its arguments, `FT.*` among them, on such a database;
+- `FT.CREATE`, `FT.DROPINDEX` and any command whose keys can't be told from its arguments, on such a database;
 - scripts (`EVAL`, `EVALSHA`, `FCALL`, and an `EXEC` that holds one) while any Redis database of the tenant has policies that bind the user, since a script may `SELECT` any database;
 - `FLUSHALL`, `SWAPDB`, `MOVE` and `COPY ... DB` when a database they reach has policies that bind the user, even when they are sent from a database without policies.
 
 Run these as a user the policies don't bind.
+
+**Search.** `FT.SEARCH`, `FT.AGGREGATE`, `FT.TAGVALS`, `FT.INFO`, `FT._LIST` and `FT.EXPLAIN` run for a bound user with database 0's documents limited to the hashes the user's policies show (the row `(k, 'hash', NULL, expires_at)`): matches, totals, pages, sort order, tag values and full-text scores (their term statistics) come from those alone, and `FT.INFO` shows no counts. A command that would read more than `search.max_window` matching documents in all answers 39827 without the number, as other counts under a policy do. The policies must compile into the key filter; otherwise these answer 39366.
 
 **What it costs.** Without a policy that binds the user, nothing: with policies on other databases, or a policy that doesn't bind the user, commands run as fast as without any. For a user a policy binds, the policies are compiled once (per login and database, again after any policy, grant or user change) into an in-memory key filter, and each command is checked against it:
 
@@ -269,7 +271,7 @@ db.runCommand({ sprigRowSecurity: "orders", enable: true, force: false });
 db.runCommand({ sprigDropPolicy: "orders", name: "own", ifExists: true });
 ```
 
-A filter may use equality, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$nin`, `$exists: true`, `$and` and `$or`, and the session values `$$USER`, `$$USER_ID`, `$$TENANT_ID`, `$$HOME_TENANT_ID`, `$$SESSION_SPACE`, `$$CLAIM.<key>` and `$$ATTR.<key>`. Other operators are refused with 39364. Where MongoDB's matching needs more than the translation can express, the document stays hidden: a policy filter is never wider than MongoDB's own match. The SQL a MongoDB filter becomes is compiled again by each new release from the stored filter, so a translation fix also applies to policies created before it.
+A filter may use equality, `$in`, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$nin`, `$exists: true`, `$and` and `$or`, and the session values `$$USER`, `$$USER_ID`, `$$TENANT_ID`, `$$HOME_TENANT_ID`, `$$SESSION_SPACE`, `$$CLAIM.<key>` and `$$ATTR.<key>`. Other operators are refused with 39364. Where MongoDB's matching needs more than the translation can express, the document stays hidden: a policy filter is never wider than MongoDB's own match. A policy written in SQL on a collection (`CREATE POLICY ... ON db.coll USING (...)`) binds MongoDB commands too: its condition is evaluated on each document as the collection's row in SQL (`_id`, `doc`, `_types`), with the same expression engine as a `SELECT` of the collection, for reads, the targets of updates and deletes, new documents and change streams. A condition the engine can't evaluate there (a subquery, a function it doesn't have) shows no document. The SQL a MongoDB filter becomes is compiled again by each new release from the stored filter, so a translation fix also applies to policies created before it.
 
 ## Statements a protected table refuses
 

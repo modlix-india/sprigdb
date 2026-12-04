@@ -20,6 +20,14 @@ pub struct ColumnDef {
     /// A character column whose character set is `utf8mb3` (its type
     /// holds the collation's `utf8mb4` twin).
     pub mb3: bool,
+    /// A `ZEROFILL` number's display length (its text is padded to it);
+    /// zero for other columns (SE1572).
+    pub zerofill: u8,
+    /// A generated column's expression, as SQL text: a condition written
+    /// over the expression reads the column, and so its keys (a MySQL
+    /// functional key part's hidden column, a MariaDB indexed virtual
+    /// column; SE1574).
+    pub generated: Option<String>,
 }
 
 impl ColumnDef {
@@ -32,6 +40,8 @@ impl ColumnDef {
             nullable: true,
             invisible: false,
             mb3: false,
+            zerofill: 0,
+            generated: None,
         }
     }
 

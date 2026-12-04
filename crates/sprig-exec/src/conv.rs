@@ -834,6 +834,22 @@ pub(crate) fn to_bool(ctx: &mut Ctx<'_>, v: &Value) -> Option<bool> {
 /// A value's text, as the servers print a value of static type `ty`.
 /// `None` is `NULL`.
 pub(crate) fn to_text(v: &Value, ty: &ExprType, maria: bool) -> Option<Bytes> {
+    let text = text_unpadded(v, ty, maria)?;
+    // A bare ZEROFILL column's number, padded to its display length.
+    let pad = usize::from(ty.zerofill);
+    let number = matches!(
+        v,
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Float(_) | Value::Double(_)
+    );
+    if ty.column && number && text.len() < pad {
+        let mut out = vec![b'0'; pad - text.len()];
+        out.extend_from_slice(&text);
+        return Some(Bytes::from(out));
+    }
+    Some(text)
+}
+
+fn text_unpadded(v: &Value, ty: &ExprType, maria: bool) -> Option<Bytes> {
     let s: String = match v {
         Value::Null => return None,
         // MySQL keeps JSON in its own form: its text is always that form.
@@ -841,6 +857,10 @@ pub(crate) fn to_text(v: &Value, ty: &ExprType, maria: bool) -> Option<Bytes> {
         Value::Str(s) | Value::Bytes(s) | Value::Json(s) => return Some(s.clone()),
         Value::Int(i) => i.to_string(),
         Value::UInt(u) | Value::Bit(u) | Value::Set(u) => u.to_string(),
+        // MariaDB's YEAR(2): two digits (SE1573); through `MIN`/`MAX`, the
+        // number they are.
+        Value::Year(y) if ty.zerofill == 2 && ty.column => format!("{:02}", y % 100),
+        Value::Year(y) if ty.zerofill == 2 => (y % 100).to_string(),
         Value::Year(y) => format!("{y:04}"),
         Value::Enum(e) => e.to_string(),
         Value::Decimal(d) => {
@@ -933,6 +953,42 @@ mod tests {
         assert_eq!(fmt_double_fixed(1.5, 3), "1.500");
     }
 
+    /// SE1572: a bare ZEROFILL column's number pads; a computed one
+    /// doesn't.
+    #[test]
+    fn zerofill_columns_pad_their_text() {
+        let col = ExprType::of_zerofill_column(
+            &sprig_engine::row::ColumnType::Int {
+                bytes: 4,
+                unsigned: true,
+            },
+            true,
+            false,
+            5,
+        );
+        let t = |v: &Value, ty: &ExprType| to_text(v, ty, false).map(|b| b.to_vec());
+        assert_eq!(t(&Value::UInt(42), &col), Some(b"00042".to_vec()));
+        assert_eq!(t(&Value::UInt(123_456), &col), Some(b"123456".to_vec()));
+        assert_eq!(t(&Value::Null, &col), None);
+        let computed = ExprType {
+            column: false,
+            ..col
+        };
+        assert_eq!(t(&Value::UInt(42), &computed), Some(b"42".to_vec()));
+        // SE1573: MariaDB's YEAR(2).
+        let y2 = ExprType::of_zerofill_column(&sprig_engine::row::ColumnType::Year, true, false, 2);
+        assert_eq!(t(&Value::Year(2024), &y2), Some(b"24".to_vec()));
+        assert_eq!(t(&Value::Year(1901), &y2), Some(b"01".to_vec()));
+        let info = Info {
+            year2: true,
+            ..Info::default()
+        };
+        assert_eq!(
+            year2(&Value::Year(2069), info).into_owned(),
+            Value::Year(69)
+        );
+    }
+
     #[test]
     fn strings_read_as_numbers() {
         let maria = Session::new(Persona::MariaDb);
@@ -976,6 +1032,17 @@ pub(crate) struct Info {
     pub(crate) literal: bool,
     /// A column's value.
     pub(crate) column: bool,
+    /// A MariaDB `YEAR(2)` value: its number is the year's last two
+    /// digits (`y + 0` is 24 for 2024; SE1573).
+    pub(crate) year2: bool,
+}
+
+/// `v` as an operand reads it: a `YEAR(2)` value is its last two digits.
+pub(crate) fn year2(v: &Value, info: Info) -> std::borrow::Cow<'_, Value> {
+    match v {
+        Value::Year(y) if info.year2 => std::borrow::Cow::Owned(Value::Year(y % 100)),
+        _ => std::borrow::Cow::Borrowed(v),
+    }
 }
 
 fn hex_uint(b: &[u8]) -> u64 {
@@ -999,6 +1066,7 @@ fn muted<T>(ctx: &mut Ctx<'_>, quiet: bool, f: impl FnOnce(&mut Ctx<'_>) -> T) -
 
 /// An operand's value as a double.
 pub(crate) fn conv_f64(ctx: &mut Ctx<'_>, v: &Value, info: Info) -> Option<f64> {
+    let v = &*year2(v, info);
     match v {
         Value::Bytes(b) | Value::Str(b) if info.hex => Some(hex_uint(b) as f64),
         // MySQL reads a column's string whose text after the number is
@@ -1017,6 +1085,7 @@ pub(crate) fn conv_f64(ctx: &mut Ctx<'_>, v: &Value, info: Info) -> Option<f64> 
 
 /// An operand's value as a decimal.
 pub(crate) fn conv_dec(ctx: &mut Ctx<'_>, v: &Value, info: Info) -> Option<Dec> {
+    let v = &*year2(v, info);
     match v {
         Value::Bytes(b) | Value::Str(b) if info.hex => Some(Dec::from_u64(hex_uint(b))),
         Value::Bytes(s) | Value::Str(s) if !ctx.maria() && !info.literal => {
@@ -1040,6 +1109,7 @@ pub(crate) fn conv_int(
     info: Info,
     text: &str,
 ) -> Result<Option<IntVal>> {
+    let v = &*year2(v, info);
     Ok(match v {
         Value::Bytes(b) | Value::Str(b) if info.hex => Some(IntVal::unsigned(hex_uint(b))),
         Value::Double(x) if info.strict_real && !ctx.maria() => {

@@ -335,7 +335,7 @@ pub(crate) fn column_def(
             }
             (63, 19 + frac_len(fsp), column_type::TIMESTAMP, fsp)
         }
-        ColType::Year => (63, 4, column_type::YEAR, 0),
+        ColType::Year => (63, if c.width == 2 { 2 } else { 4 }, column_type::YEAR, 0),
         ColType::Char { chars: n, .. } => {
             let (cs, len) = chars(u64::from(n));
             (cs, len, column_type::STRING, 0)
@@ -627,8 +627,54 @@ pub(crate) fn text(c: &Column, d: &Datum) -> Option<Bytes> {
     text_in(c, d, &Env::STRICT, r)
 }
 
+/// The length a `ZEROFILL` column's text is padded to: its display length
+/// in the result metadata (SE1572).
+pub(crate) fn zerofill_len(c: &Column) -> Option<usize> {
+    if !c.zerofill {
+        return None;
+    }
+    let n = match c.ty {
+        ColType::Int { .. } => c.width,
+        ColType::Decimal { precision, scale } => u32::from(precision) + u32::from(scale > 0),
+        ColType::Float => c.float_md.map_or(12, |(m, _)| u32::from(m)),
+        ColType::Double => c.float_md.map_or(22, |(m, _)| u32::from(m)),
+        _ => return None,
+    };
+    usize::try_from(n).ok()
+}
+
+/// The display length the planner gives a column's text (see
+/// `sprig_exec::ExprType::zerofill`): a `ZEROFILL` number's padded length,
+/// 2 for MariaDB's `YEAR(2)`, 0 for other columns.
+pub(crate) fn display_len(c: &Column) -> u8 {
+    if matches!(c.ty, ColType::Year) {
+        return if c.width == 2 { 2 } else { 0 };
+    }
+    zerofill_len(c)
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// `text` left-padded with zeros to `len` bytes.
+pub(crate) fn zero_padded(text: Bytes, len: usize) -> Bytes {
+    if text.len() >= len {
+        return text;
+    }
+    let mut v = vec![b'0'; len - text.len()];
+    v.extend_from_slice(&text);
+    Bytes::from(v)
+}
+
 /// The text protocol's bytes of value `d` of column `c`; `None` for NULL.
 pub(crate) fn text_in(c: &Column, d: &Datum, env: &Env, results: Results) -> Option<Bytes> {
+    let text = text_unpadded(c, d, env, results)?;
+    Some(match zerofill_len(c) {
+        Some(len) if !matches!(d, Datum::Str(_) | Datum::Bytes(_)) => zero_padded(text, len),
+        _ => text,
+    })
+}
+
+fn text_unpadded(c: &Column, d: &Datum, env: &Env, results: Results) -> Option<Bytes> {
     Some(match d {
         Datum::Null => return None,
         Datum::Str(s) => in_results(c, s, results),
@@ -647,6 +693,7 @@ pub(crate) fn text_in(c: &Column, d: &Datum, env: &Env, results: Results) -> Opt
             ColType::Bit { bits } => bit_bytes(*v, bits),
             _ => Bytes::from(v.to_string()),
         },
+        Datum::Year(v) if c.width == 2 => Bytes::from(format!("{:02}", v % 100)),
         Datum::Year(v) => Bytes::from(format!("{v:04}")),
         Datum::Enum(v) => in_results(c, &expr::enum_text(&c.members, *v), results),
         Datum::Set(v) => in_results(c, &expr::set_text(&c.members, *v), results),
@@ -690,6 +737,7 @@ pub(crate) fn binary(c: &Column, d: &Datum, env: &Env, results: Results) -> Valu
         Datum::Str(s) => Value::Bytes(in_results(c, s, results)),
         Datum::Float(v) => Value::Float(*v),
         Datum::Double(v) => Value::Double(*v),
+        Datum::Year(v) if c.width == 2 => Value::UInt(u64::from(*v % 100)),
         Datum::Year(v) => Value::UInt(u64::from(*v)),
         Datum::Date(v) => wire_datetime(sprig_engine::row::DateTime::new(*v, 0, 0, 0, 0)),
         Datum::DateTime(v) => wire_datetime(*v),

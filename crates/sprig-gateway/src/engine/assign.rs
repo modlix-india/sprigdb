@@ -1604,11 +1604,14 @@ fn year(cx: &mut Store<'_>, c: &Column, d: &Datum, binary: bool) -> Result<Datum
         }
         Rest::Text => cx.truncated(c)?,
     }
-    if let Some(y) = year {
-        Ok(Datum::Year(y))
-    } else {
-        cx.out_of_range(c)?;
-        Ok(Datum::Year(0))
+    match year {
+        // MariaDB's YEAR(2) has no year 0: a zero is 2000 (SE1573).
+        Some(0) if c.width == 2 => Ok(Datum::Year(2000)),
+        Some(y) => Ok(Datum::Year(y)),
+        None => {
+            cx.out_of_range(c)?;
+            Ok(Datum::Year(0))
+        }
     }
 }
 

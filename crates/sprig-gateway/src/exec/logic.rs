@@ -74,6 +74,31 @@ impl Session for NoCtl {
     }
 }
 
+/// The columns of engine database `db`'s tables, as (table, column) in
+/// lower case: which computed columns still exist (SE1783).
+fn engine_columns(
+    cat: &sprig_catalog::TenantCatalog,
+    db: sprig_common::ids::DbId,
+) -> Vec<(String, String)> {
+    let Some(ec) = crate::engine::catalog::of(cat) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for parsed in ec.tables.values() {
+        let Ok(def) = parsed.as_ref() else { continue };
+        if def.db != db {
+            continue;
+        }
+        let t = def.name.to_lowercase();
+        out.extend(
+            def.columns
+                .iter()
+                .map(|c| (t.clone(), c.name.to_lowercase())),
+        );
+    }
+    out
+}
+
 impl PassSession {
     /// A logic declaration (see the module docs).
     pub(super) async fn tenant_logic(
@@ -310,6 +335,7 @@ impl PassSession {
                 db_name: &row.name,
                 streams,
                 no_mariadb: true,
+                engine_columns: Some(engine_columns(&catalog, row.db_id)),
             },
         )
         .await?;
@@ -993,8 +1019,23 @@ impl PassSession {
         } else if let Some(db) = current.and_then(|d| cat.database(&d).map(|r| r.db_id)) {
             ctx = ctx.with_db(db);
         }
-        let (limits, policy) =
+        let (mut limits, policy) =
             sprig_logic::settings::limits(&svc.settings, &ctx, Some(&cat.settings));
+        // A schedule's run (the session the schedule runner opened) is a
+        // job: its code runs under `logic.job_budget_ms`, the bound the
+        // runner holds the whole run to, not under the procedure's
+        // `logic.function_budget_ms` (SE1782).
+        if cx.session.handle().listener() == crate::engine_schedules::LISTENER {
+            limits.wall = std::time::Duration::from_millis(
+                svc.settings
+                    .get(
+                        &sprig_logic::settings::JOB_BUDGET_MS,
+                        &ctx,
+                        Some(&cat.settings),
+                    )
+                    .max(1),
+            );
+        }
         let wire = Wire {
             persona: self.persona,
             caps: cx.proto.caps,

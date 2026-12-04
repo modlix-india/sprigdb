@@ -516,6 +516,7 @@ mod tests {
                     nullable: false,
                     name: "k".into(),
                     mb3: false,
+                    zerofill: 0,
                 }),
             ],
         );

@@ -167,6 +167,8 @@ impl Spec {
                     nullable: c.nullable,
                     invisible: false,
                     mb3: false,
+                    zerofill: 0,
+                    generated: None,
                 })
                 .collect(),
             primary: (!self.pk.is_empty()).then(|| {

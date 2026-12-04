@@ -1166,3 +1166,67 @@ fn later_conditions_wait_for_a_subquery_condition() {
         );
     }
 }
+
+/// SE1574: a condition written over a keyed generated column's expression
+/// reads the column's key (MySQL's functional key parts, MariaDB's indexed
+/// virtual columns); a cast the column would change is left alone.
+#[test]
+fn a_condition_over_a_keyed_generated_expression_uses_its_key() {
+    let t = Spec {
+        name: "g",
+        cols: vec![
+            col_nn("id", "INT", ColumnType::int(false)),
+            text_col("name", 10, Collation::Utf8mb4GeneralCi),
+            text_col("lname", 10, Collation::Utf8mb4GeneralCi),
+            col("half", "INT", ColumnType::int(false)),
+        ],
+        pk: vec![("id", None, false)],
+        keys: vec![
+            ("k_l", false, vec![("lname", None, false)]),
+            ("k_h", false, vec![("half", None, false)]),
+        ],
+        rows: (1..=40)
+            .map(|i: i64| {
+                let name = if i == 2 {
+                    "Bob".to_owned()
+                } else {
+                    format!("N{i}")
+                };
+                vec![
+                    int(i),
+                    Value::str(&name),
+                    Value::str(&name.to_lowercase()),
+                    int(i / 2),
+                ]
+            })
+            .collect(),
+    };
+    let mut def = t.def("d");
+    // MariaDB stores `LOWER(name)` as `lcase(`name`)`.
+    def.columns[2].generated = Some("lcase(`name`)".into());
+    // An INT column of `id / 2` rounds: `id / 2 = 1` must not read it.
+    def.columns[3].generated = Some("`id` / 2".into());
+    let mut db = MemDb::new("d");
+    db.create_table(def);
+    for row in &t.rows {
+        db.insert("g", row.clone()).unwrap();
+    }
+    let db = Arc::new(db);
+    let run = |sql: &str| {
+        let out = run_ours(&db, &session(Persona::MariaDb), sql, None);
+        let keys: Vec<String> = out.explain.iter().filter_map(|r| r.key.clone()).collect();
+        (show(&out.outcome), keys)
+    };
+    // The column itself uses its key; the expression now does the same.
+    let (rows, keys) = run("SELECT id FROM g WHERE lname = 'bob'");
+    assert_eq!(
+        (rows.as_str(), keys.as_slice()),
+        ("1 rows\n    2", &["k_l".to_owned()][..])
+    );
+    let (rows, keys) = run("SELECT id FROM g WHERE LOWER(name) = 'bob'");
+    assert_eq!(rows, "1 rows\n    2");
+    assert_eq!(keys, ["k_l"]);
+    let (rows, keys) = run("SELECT id FROM g WHERE id / 2 = 1 ORDER BY id");
+    assert_eq!(rows, "1 rows\n    2");
+    assert!(keys.iter().all(|k| k != "k_h"), "{keys:?}");
+}

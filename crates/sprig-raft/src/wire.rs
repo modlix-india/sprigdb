@@ -16,6 +16,11 @@
 //! before kinds 3 and 4 drops a frame that holds one (the frame doesn't
 //! decode), so offers and answers always travel in frames of their own, and
 //! a leader whose offer goes unanswered sends the whole file as before.
+//! Later fields (SE1528): an offer ends with `window u64`, the bytes the
+//! leader keeps on their way (0: it wants no confirmations), and an answer
+//! with `kind u8` ([`HaveKind`]); a follower confirms what it wrote only to
+//! a leader whose offer asked, so a leader of an older build never takes a
+//! confirmation for a request to go back.
 //! Bodies longer than these fields are read up to them (later builds may
 //! add fields at the end).
 //!
@@ -70,6 +75,10 @@ pub(crate) enum Item {
         snap: SnapId,
         hash: u64,
         start: bool,
+        /// The bytes the leader keeps on their way to the follower at most
+        /// (SE1528): the follower confirms what it wrote every quarter of
+        /// it. 0 (an offer of an older build): no confirmations.
+        window: u64,
     },
     /// A follower holds the first `offset` bytes of snapshot `snap`'s file
     /// of `group` (0: none of it). Sent in answer to a [`Item::SnapOffer`],
@@ -79,7 +88,42 @@ pub(crate) enum Item {
         group: GroupId,
         snap: SnapId,
         offset: u64,
+        kind: HaveKind,
     },
+}
+
+/// What a [`Item::SnapHave`] tells its leader (SE1528).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HaveKind {
+    /// Where the follower stands, the leader goes on from there; from a
+    /// follower that doesn't confirm what it writes (an older build, or a
+    /// leader that asked for no confirmations).
+    #[default]
+    Plain,
+    /// The same, from a follower that confirms what it writes: the leader
+    /// keeps at most its window unconfirmed.
+    Confirming,
+    /// The follower wrote `offset` bytes so far: not a request to go back.
+    Written,
+}
+
+impl HaveKind {
+    fn byte(self) -> u8 {
+        match self {
+            HaveKind::Plain => 0,
+            HaveKind::Confirming => 1,
+            HaveKind::Written => 2,
+        }
+    }
+
+    fn from_byte(b: Option<u8>) -> Self {
+        match b {
+            Some(1) => HaveKind::Confirming,
+            Some(2) => HaveKind::Written,
+            // Absent (an older build) or unknown: where it stands.
+            _ => HaveKind::Plain,
+        }
+    }
 }
 
 /// Which snapshot file a resumable transfer carries: the sending node's
@@ -322,24 +366,28 @@ impl Frame {
                     snap,
                     hash,
                     start,
+                    window,
                 } => {
                     b.push(3);
                     put_u64(b, *group);
-                    b.extend_from_slice(&49u32.to_le_bytes());
+                    b.extend_from_slice(&57u32.to_le_bytes());
                     snap.put(b);
                     put_u64(b, *hash);
                     b.push(u8::from(*start));
+                    put_u64(b, *window);
                 }
                 Item::SnapHave {
                     group,
                     snap,
                     offset,
+                    kind,
                 } => {
                     b.push(4);
                     put_u64(b, *group);
-                    b.extend_from_slice(&48u32.to_le_bytes());
+                    b.extend_from_slice(&49u32.to_le_bytes());
                     snap.put(b);
                     put_u64(b, *offset);
+                    b.push(kind.byte());
                 }
             }
         }
@@ -426,6 +474,8 @@ impl Frame {
                         snap: SnapId::read(&mut br)?,
                         hash: br.u64()?,
                         start: br.u8()? != 0,
+                        // Absent in an older build's offer.
+                        window: br.u64().unwrap_or(0),
                     });
                 }
                 4 => {
@@ -434,6 +484,7 @@ impl Frame {
                         group,
                         snap: SnapId::read(&mut br)?,
                         offset: br.u64()?,
+                        kind: HaveKind::from_byte(br.u8()),
                     });
                 }
                 _ => return None,
@@ -679,11 +730,13 @@ mod tests {
                     snap,
                     hash: 0xabcd,
                     start: true,
+                    window: 8 << 20,
                 },
                 Item::SnapHave {
                     group: 44,
                     snap,
                     offset: 3 << 20,
+                    kind: HaveKind::Written,
                 },
             ],
             ..Frame::default()
@@ -696,17 +749,55 @@ mod tests {
                     snap: s1,
                     hash: 0xabcd,
                     start: true,
+                    window: w,
                 },
                 Item::SnapHave {
                     group: 44,
                     snap: s2,
                     offset,
+                    kind: HaveKind::Written,
                 },
             ] => {
-                assert_eq!((*s1, *s2, *offset), (snap, snap, 3 << 20));
+                assert_eq!((*s1, *s2, *offset, *w), (snap, snap, 3 << 20, 8 << 20));
             }
             other => panic!("{other:?}"),
         }
+        // An older build's offer and answer (no window, no kind): no
+        // confirmations asked, and an answer says where the follower stands.
+        let mut older = Frame {
+            from: 1,
+            to: 2,
+            ..Frame::default()
+        }
+        .encode();
+        let at = older.len() - 4;
+        older[at..].copy_from_slice(&2u32.to_le_bytes());
+        older.push(3);
+        put_u64(&mut older, 44);
+        older.extend_from_slice(&49u32.to_le_bytes());
+        snap.put(&mut older);
+        put_u64(&mut older, 0xabcd);
+        older.push(1);
+        older.push(4);
+        put_u64(&mut older, 44);
+        older.extend_from_slice(&48u32.to_le_bytes());
+        snap.put(&mut older);
+        put_u64(&mut older, 7);
+        assert!(matches!(
+            &Frame::decode(&older).expect("decodes").items[..],
+            [
+                Item::SnapOffer {
+                    window: 0,
+                    start: true,
+                    ..
+                },
+                Item::SnapHave {
+                    offset: 7,
+                    kind: HaveKind::Plain,
+                    ..
+                }
+            ]
+        ));
         let mut longer_have = Frame {
             from: 1,
             to: 2,

@@ -625,3 +625,61 @@ fn renewed_certificates_take_over_and_a_revoked_node_is_cut_off() {
     }
     rt.shutdown_timeout(Duration::from_secs(1));
 }
+
+/// SE1528: a peer's Raft frames overtake the bulk frames (a snapshot
+/// transfer's) queued for it: 64 bulk frames of 1 MiB wait for a peer that
+/// doesn't read yet; a Raft frame sent after them arrives behind at most
+/// what was already written to the connection, not behind the queue. The
+/// bulk bytes queued are counted until written.
+#[test]
+fn raft_frames_overtake_queued_bulk_frames() {
+    use sprig_raft::Transport as _;
+    use sprig_raft::transport::FrameBytes;
+    use tokio::io::AsyncReadExt as _;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let l = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = l.local_addr().unwrap();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    // A peer that reads only once told to, then records each frame's tag.
+    let reader = rt.spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let _ = go_rx.await;
+        let mut tags = Vec::new();
+        let mut len = [0u8; 4];
+        while tags.len() < 65 {
+            s.read_exact(&mut len).await.unwrap();
+            let mut f = vec![0u8; u32::from_le_bytes(len) as usize];
+            s.read_exact(&mut f).await.unwrap();
+            tags.push(f[0]);
+        }
+        tags
+    });
+    let t = TcpTransport::new(1, rt.handle().clone(), None);
+    t.set_peer(2, addr);
+    for _ in 0..64 {
+        t.send_bulk(2, FrameBytes::from_vec(vec![b'B'; 1 << 20]));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let queued = t.bulk_queued(2);
+    assert!(queued >= 16 << 20, "bulk bytes queued: {queued}");
+    t.send_frame(2, FrameBytes::from_vec(vec![b'R'; 64]));
+    std::thread::sleep(Duration::from_millis(100));
+    go_tx.send(()).unwrap();
+    let tags = rt.block_on(reader).unwrap();
+    let at = tags.iter().position(|t| *t == b'R').unwrap();
+    eprintln!("the Raft frame arrived after {at} bulk frames ({queued} bulk bytes were queued)");
+    assert!(at < 32, "the Raft frame waited behind {at} bulk frames");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.bulk_queued(2) > 0 {
+        assert!(Instant::now() < deadline, "bulk bytes still counted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(t.dropped_frames(), 0);
+    rt.shutdown_timeout(Duration::from_secs(1));
+}

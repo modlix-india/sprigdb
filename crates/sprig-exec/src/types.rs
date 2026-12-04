@@ -182,6 +182,11 @@ pub struct ExprType {
     /// and sorts as the type orders, and a string meeting it converts to
     /// the type.
     pub fbt: Option<Fbt>,
+    /// A `ZEROFILL` column's display length: its value's text is padded
+    /// with zeros to it wherever the bare column becomes text (both
+    /// servers: `CONCAT(a)`, `CAST(a AS CHAR)`, `LENGTH(a)`), and not
+    /// through `MAX`, `IFNULL` or a `UNION` (SE1572). Zero for others.
+    pub zerofill: u8,
 }
 
 impl ExprType {
@@ -204,6 +209,7 @@ impl ExprType {
         json: false,
         mb3: false,
         fbt: None,
+        zerofill: 0,
     };
 
     /// The type of the `NULL` literal.
@@ -371,6 +377,16 @@ impl ExprType {
     #[must_use]
     pub fn of_column(ty: &ColumnType, nullable: bool) -> Self {
         Self::of_column_mb3(ty, nullable, false)
+    }
+
+    /// [`Self::of_column_mb3`] of a column that may be `ZEROFILL`: its text
+    /// is padded to `zerofill` characters (zero: not `ZEROFILL`; SE1572).
+    #[must_use]
+    pub fn of_zerofill_column(ty: &ColumnType, nullable: bool, mb3: bool, zerofill: u8) -> Self {
+        Self {
+            zerofill,
+            ..Self::of_column_mb3(ty, nullable, mb3)
+        }
     }
 
     /// [`Self::of_column`] of a column whose character set may be

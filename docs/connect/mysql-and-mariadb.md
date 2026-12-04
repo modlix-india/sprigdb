@@ -304,6 +304,8 @@ const [rows] = await conn.execute('SELECT * FROM orders WHERE id = ?', [1]);
 - **Tell SprigDB where the client runs.** Set the connection attribute `sprig_dc` to a data-centre id, or run `SET @sprig_dc = 'fra1'`. SprigDB counts the tenant's traffic per client data centre (see [Data centres](../operate/data-centres.md)). The variable is the gateway's own; an id that isn't registered answers OK with warning 39503 `ER_SPRIG_UNKNOWN_DC` and is ignored.
 - **Large statements** of `gateway.large_statement_bytes` (128 KiB) or more run on a separate thread, so they don't hold up other sessions.
 - **A gateway that drains** (for an upgrade or a shutdown) answers the next command with 39000 and closes the connection. Reconnect; another gateway takes the session.
+- **`ZEROFILL` columns** pad their value with zeros to the column's display width, as both servers do: in results, `CONCAT`, `CAST(... AS CHAR)` and `GROUP_CONCAT`, but not through `MAX`, `IFNULL` or a `UNION`. The column is `UNSIGNED`. MySQL's deprecation warning 1681 isn't sent.
+- **`YEAR(2)` on 3307** keeps the full year and shows its last two digits, as MariaDB does; arithmetic reads the two digits and `ORDER BY` the full year. 3306 refuses it with 1818, as MySQL does.
 
 ### Functional indexes and column dependencies on 3306
 
@@ -323,7 +325,7 @@ functional_index_2
 PRIMARY
 ```
 
-The planner doesn't use a functional index yet: a query on the indexed expression reads the table. To have a lookup use an index now, index a generated column and name that column in the query.
+A condition written over the indexed expression uses the index, as on MySQL: `WHERE LOWER(email) = 'b@x'` reads `functional_index` rather than the table. The same holds for an indexed generated column (stored or virtual) on either port, when the column holds the expression's values unchanged (a column of the same type, or a wider one).
 
 A value the index's expression can't convert fails as on MySQL, with 3751 (or 3752 for a value out of range), naming the index:
 

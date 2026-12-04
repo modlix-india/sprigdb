@@ -247,6 +247,16 @@ pub struct NodeStats {
     /// Snapshot files this node received in full whose bytes didn't hash to
     /// what their sender offered: dropped, and sent again.
     pub snapshot_files_damaged: u64,
+    /// Times this node's snapshot sender waited for room in its window
+    /// (SE1528): its follower hadn't confirmed enough of what was sent, or
+    /// the transport hadn't sent what was queued (a slow follower or link).
+    pub snapshot_window_waits: u64,
+    /// The most snapshot bytes one of this node's transfers had on their
+    /// way at once (sent and not confirmed, or queued unsent; SE1528).
+    pub snapshot_on_the_way_peak: u64,
+    /// The most received snapshot chunk bytes that waited at once for this
+    /// node's receive thread to write them.
+    pub snapshot_chunks_queued_peak: u64,
 }
 
 #[derive(Default)]
@@ -281,6 +291,8 @@ struct Counters {
     snapshot_transfers_resumed: AtomicU64,
     snapshot_bytes_resumed: AtomicU64,
     snapshot_offers_unanswered: AtomicU64,
+    snapshot_window_waits: AtomicU64,
+    snapshot_on_the_way_peak: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -710,6 +722,8 @@ struct Inner {
     snaps: crate::snapfile::Snaps,
     /// [`RaftConfig::snapshot_bytes_per_second`], as changed since.
     snapshot_rate: AtomicU64,
+    /// Log bytes a group may read back to send in one turn (SE1532).
+    send_reads: Arc<crate::storage::SendReads>,
     /// The log's syncs as snapshot builds see them (SE1522).
     log_syncs: Arc<crate::snapfile::LogSyncs>,
     next_snapshot: AtomicU64,
@@ -827,6 +841,13 @@ fn is_conf(e: &Entry) -> bool {
     )
 }
 
+/// Log bytes one group reads back from the log store to send to its
+/// followers in one driver turn (SE1532). A follower far behind gets the
+/// rest over the next turns. Measured on 120 MB/s volumes, a move's
+/// catch-up after its restore: 4 MiB still held writers up 68-103 ms, 1 MiB
+/// left no gap over 45 ms, and the catch-up was no slower.
+const SEND_READ_BYTES_PER_TURN: u64 = 1 << 20;
+
 /// Snapshot chunks the driver sends per turn with
 /// [`RaftConfig::snapshot_files_on_driver`] (the simulator).
 const DRIVER_CHUNKS_PER_TURN: usize = 4;
@@ -933,6 +954,7 @@ impl Node {
             writer: Writer::default(),
             snaps,
             snapshot_rate: AtomicU64::new(rate),
+            send_reads: Arc::new(crate::storage::SendReads::new(SEND_READ_BYTES_PER_TURN)),
             log_syncs: Arc::default(),
             next_snapshot: AtomicU64::new(1),
             restore_delay_ms: AtomicU64::new(0),
@@ -1254,6 +1276,7 @@ impl Node {
         // log store instead of held.
         if self.inner.cfg.memory_tail_bytes > 0 && self.inner.store.reads_ranges() {
             storage.read_from(Arc::clone(&self.inner.store), id, self.tail_bytes());
+            storage.pace_sends(Arc::clone(&self.inner.send_reads));
         }
         let mut raw = RawNode::new(
             &self.raft_config(applied),
@@ -2314,6 +2337,9 @@ impl Node {
             snapshot_offers_unanswered: ld(&c.snapshot_offers_unanswered),
             snapshot_partials_expired: self.inner.snaps.expired.load(Ordering::Relaxed),
             snapshot_files_damaged: self.inner.snaps.damaged.load(Ordering::Relaxed),
+            snapshot_window_waits: ld(&c.snapshot_window_waits),
+            snapshot_on_the_way_peak: ld(&c.snapshot_on_the_way_peak),
+            snapshot_chunks_queued_peak: self.inner.snaps.queued_peak.load(Ordering::Relaxed),
         }
     }
 
@@ -2923,6 +2949,7 @@ impl Node {
             let began = Instant::now();
             if sync {
                 self.inner.log_syncs.begin();
+                sprig_common::diskpace::log_syncs().begin();
             }
             let res = match self.inner.store.write_all(&batches, sync) {
                 Ok(()) => {
@@ -2936,6 +2963,7 @@ impl Node {
             };
             if sync {
                 self.inner.log_syncs.end(began.elapsed());
+                sprig_common::diskpace::log_syncs().end(began.elapsed());
             }
             if sync && res.is_ok() {
                 bump(&self.inner.counters.syncs, 1);
@@ -3034,8 +3062,10 @@ impl Node {
                 drop(g);
                 let began = Instant::now();
                 self.inner.log_syncs.begin();
+                sprig_common::diskpace::log_syncs().begin();
                 let res = self.inner.store.sync_written();
                 self.inner.log_syncs.end(began.elapsed());
+                sprig_common::diskpace::log_syncs().end(began.elapsed());
                 g = lock(&q.0);
                 match res {
                     Ok(()) => {
@@ -3228,6 +3258,11 @@ impl Node {
             let began = Instant::now();
             let turned = self.turn(now, ticks, live).await;
             self.inner.watch.end(self.inner.id);
+            // A send put off for its log read goes on in the next turn,
+            // not at the next tick (SE1532).
+            if self.inner.send_reads.pending() {
+                self.inner.wake.notify_one();
+            }
             self.inner
                 .counters
                 .max_turn_micros
@@ -3286,6 +3321,17 @@ impl Node {
         w.mark(Step::Restored, 0);
         for r in restored {
             self.on_restored(r, &mut dirty);
+        }
+        // Sends put off last turn for their log reads (SE1532): raft-rs
+        // makes them again now, within this turn's budget.
+        for gid in self.inner.send_reads.next_turn() {
+            if let Some(cell) = self.cell(gid) {
+                let mut g = lock(&cell.g);
+                for ctx in g.raw.mut_store().take_put_off() {
+                    g.raw.on_entries_fetched(ctx);
+                }
+                dirty.insert(gid);
+            }
         }
         w.mark(Step::Frames, 0);
         let mut decoded: Vec<Frame> = Vec::with_capacity(frames.len());
@@ -3562,6 +3608,7 @@ impl Node {
                     snap,
                     hash,
                     start,
+                    window,
                 } => {
                     // Answered once the chunks before it are written: in
                     // order with them (SE1308).
@@ -3572,15 +3619,16 @@ impl Node {
                         offset: 0,
                         total: snap.total,
                         data: Vec::new(),
-                        offer: Some((snap, hash, start)),
+                        offer: Some((snap, hash, start, window)),
                     };
                     if self.chunks_threaded() {
                         self.inner.snaps.queue_chunk(c);
                     } else {
-                        let a = self.inner.snaps.offer(
+                        let a = self.inner.snaps.offer_with(
                             frame.from,
                             group,
                             (snap, hash, start),
+                            window,
                             self.inner.clock.now(),
                         );
                         self.send_items(frame.from, vec![a]);
@@ -3590,8 +3638,11 @@ impl Node {
                     group,
                     snap,
                     offset,
+                    kind,
                 } => {
-                    self.inner.snaps.answer(frame.from, group, snap, offset);
+                    self.inner
+                        .snaps
+                        .answer(frame.from, group, snap, offset, kind);
                 }
                 Item::Raft(gid, sender_applied, m) => {
                     // A frame speaks for its sender only.
@@ -4557,6 +4608,16 @@ impl Node {
         );
     }
 
+    /// Tests: this node's snapshot receive thread waits `d` before writing
+    /// each chunk, as a disk slower than the leader's send rate would.
+    #[doc(hidden)]
+    pub fn set_snapshot_write_delay(&self, d: Duration) {
+        self.inner.snaps.write_delay_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
     /// Tests: the driver's next turn holds its thread for `d` at its end,
     /// as a long apply or a CPU-starved host would hold it.
     #[doc(hidden)]
@@ -5007,11 +5068,11 @@ impl Node {
         let hash = b.get_ref().fingerprint().unwrap_or(0);
         tracing::info!(
             bytes = len,
-            yielded_ms = u64::try_from(b.yielded.as_millis()).unwrap_or(u64::MAX),
-            slowed = b.slowed,
+            yielded_ms = u64::try_from(b.pacer.yielded.as_millis()).unwrap_or(u64::MAX),
+            slowed = b.pacer.slowed,
             rate_at_end = b.rate(),
-            slowest_step_ms = u64::try_from(b.slowest_step.as_millis()).unwrap_or(u64::MAX),
-            worst_log_delay_ms = u64::try_from(b.worst_delay.as_millis()).unwrap_or(u64::MAX),
+            slowest_step_ms = u64::try_from(b.pacer.slowest_step.as_millis()).unwrap_or(u64::MAX),
+            worst_log_delay_ms = u64::try_from(b.pacer.worst_delay.as_millis()).unwrap_or(u64::MAX),
             "raft: a snapshot build's pacing"
         );
         let meta =
@@ -5170,10 +5231,21 @@ impl Node {
                                 .wait_timeout(a, Duration::from_millis(20));
                         }
                     }
+                    crate::snapfile::Stepped::Full => {
+                        // Its follower confirms what it wrote, or the
+                        // transport sends what it queued (SE1528).
+                        bump(&self.inner.counters.snapshot_window_waits, 1);
+                        let a = lock(&self.inner.snaps.answers);
+                        let _ = self
+                            .inner
+                            .snaps
+                            .answers_cv
+                            .wait_timeout(a, Duration::from_millis(5));
+                    }
                     crate::snapfile::Stepped::Budget => {}
                 }
             };
-            self.end_sending(&s, sent);
+            self.end_sending(&mut s, sent);
         }
     }
 
@@ -5216,6 +5288,9 @@ impl Node {
             let used = usize::try_from((s.sent - before).div_ceil(chunk)).unwrap_or(budget);
             budget = budget.saturating_sub(used.max(1));
             let crate::snapfile::Stepped::Done(sent) = stepped else {
+                if stepped == crate::snapfile::Stepped::Full {
+                    bump(&self.inner.counters.snapshot_window_waits, 1);
+                }
                 return;
             };
             self.end_sending(s, sent);
@@ -5231,9 +5306,10 @@ impl Node {
         crate::snapfile::Sending::new(t, peer_epoch, self.inner.clock.now())
     }
 
-    /// A transfer ended: logged, and its follower no longer counts as being
-    /// sent to unless another transfer to it waits.
-    fn end_sending(&self, s: &crate::snapfile::Sending, sent: bool) {
+    /// A transfer ended: logged, its memory given back, and its follower no
+    /// longer counts as being sent to unless another transfer to it waits.
+    fn end_sending(&self, s: &mut crate::snapfile::Sending, sent: bool) {
+        Self::hold_snapshot_bytes(s, 0);
         let t = &s.t;
         tracing::info!(
             group = t.group,
@@ -5251,9 +5327,15 @@ impl Node {
             )
             .unwrap_or(u64::MAX),
             complete = sent,
+            follower_confirms = s.confirms,
+            confirmed_bytes = s.confirmed,
+            peak_on_the_way_bytes = s.peak,
+            window_waits = s.waits,
+            probes = s.probes,
             "raft: snapshot sent in chunks"
         );
         lock(&self.inner.snaps.answers).remove(&(t.to, t.group, t.id));
+        lock(&self.inner.snaps.written).remove(&(t.to, t.group, t.id));
         let mut q = lock(&self.inner.snaps.queue);
         if !q.0.iter().any(|x| x.to == t.to && x.group == t.group) {
             q.1.remove(&(t.to, t.group));
@@ -5314,10 +5396,37 @@ impl Node {
         let now = self.inner.clock.now();
         // The follower's answers, oldest first: where its file stands.
         let mut at = None;
-        for (who, offset) in self.inner.snaps.take_answers(to, group, s.t.id) {
+        for (who, offset, kind) in self.inner.snaps.take_answers(to, group, s.t.id) {
             if who == snap && offset <= len {
                 at = Some(offset);
+                if kind == crate::wire::HaveKind::Confirming {
+                    s.confirms = true;
+                }
             }
+        }
+        // What it holds: an answer says exactly; a confirmation says how
+        // far it wrote of what was sent (SE1528).
+        if let Some(offset) = at {
+            if offset > s.confirmed {
+                s.progressed = now;
+                s.probes = 0;
+            }
+            // An answer to an ask that found nothing lost leaves what was
+            // confirmed since; any other says exactly what is there.
+            if s.probed_at.is_some_and(|x| offset >= x) {
+                s.confirmed = s.confirmed.max(offset);
+            } else {
+                s.confirmed = offset;
+            }
+        }
+        if let Some((who, offset)) = self.inner.snaps.take_written(to, group, s.t.id)
+            && who == snap
+            && offset > s.confirmed
+            && offset <= s.off.max(at.unwrap_or(0))
+        {
+            s.confirmed = offset;
+            s.progressed = now;
+            s.probes = 0;
         }
         // A restarted follower holds nothing: offer the file again.
         let epoch_now = lock(&self.inner.peers).get(&to).map_or(0, |p| p.epoch_seen);
@@ -5370,14 +5479,18 @@ impl Node {
                         s.resumable = true;
                         self.inner.snaps.offer_answered(to, true, now);
                     }
-                    if offset != s.off && !self.again(s, offset) {
+                    // The answer to an ask while the window was full
+                    // (SE1528) that covers what was sent before the ask:
+                    // nothing was lost, the chunks since are on their way.
+                    let caught_up = s.probed_at.take().is_some_and(|x| offset >= x);
+                    if !caught_up && offset != s.off && !self.again(s, offset) {
                         return Stepped::Done(false);
                     }
                 }
             }
             Phase::Confirming(asked) => match at {
                 Some(offset) if offset == len => {
-                    self.send_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
+                    self.send_bulk_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
                     return Stepped::Done(true);
                 }
                 Some(offset) => {
@@ -5395,7 +5508,7 @@ impl Node {
                     // No word: the message goes; if the file isn't whole
                     // there, the follower drops it and the leader sends
                     // again after its retry window.
-                    self.send_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
+                    self.send_bulk_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
                     return Stepped::Done(true);
                 }
             },
@@ -5405,24 +5518,49 @@ impl Node {
         }
         let chunk = self.inner.cfg.snapshot_chunk_bytes.max(1);
         let mut buf = vec![0u8; chunk.min(usize::try_from(len).unwrap_or(chunk)).max(1)];
-        let Some(f) = s.file.as_mut() else {
-            return Stepped::Done(false);
-        };
-        if f.seek(std::io::SeekFrom::Start(s.off)).is_err() {
+        let off = s.off;
+        if s.file
+            .as_mut()
+            .is_none_or(|f| f.seek(std::io::SeekFrom::Start(off)).is_err())
+        {
             return Stepped::Done(false);
         }
         let mut left = budget;
+        let window = self.inner.cfg.snapshot_window_bytes.max(chunk) as u64;
         while s.off < len {
             if left == 0 {
                 return Stepped::Budget;
             }
-            left -= 1;
             let n = usize::try_from((len - s.off).min(buf.len() as u64)).unwrap_or(0);
-            if f.read_exact(&mut buf[..n]).is_err() {
+            // SE1528: at most the window on its way: sent and not confirmed
+            // written by the follower, or queued in the transport unsent.
+            let unconfirmed = if s.confirms {
+                s.off.saturating_sub(s.confirmed)
+            } else {
+                0
+            };
+            let on_the_way = unconfirmed.max(self.inner.transport.bulk_queued(to) as u64);
+            if on_the_way > 0 && on_the_way + n as u64 > window {
+                return self.window_full(s, now);
+            }
+            if !Self::hold_snapshot_bytes(s, on_the_way + n as u64) {
+                s.waits += 1;
+                return Stepped::Full;
+            }
+            s.peak = s.peak.max(on_the_way + n as u64);
+            self.inner
+                .counters
+                .snapshot_on_the_way_peak
+                .fetch_max(s.peak, Ordering::Relaxed);
+            left -= 1;
+            if s.file
+                .as_mut()
+                .is_none_or(|f| f.read_exact(&mut buf[..n]).is_err())
+            {
                 return Stepped::Done(false);
             }
             pace.wait(n, self.inner.snapshot_rate.load(Ordering::Relaxed));
-            self.send_items(
+            self.send_bulk_items(
                 to,
                 vec![Item::SnapChunk {
                     group,
@@ -5433,6 +5571,9 @@ impl Node {
                 }],
             );
             bump(&self.inner.counters.snapshot_bytes_sent, n as u64);
+            // The window had room: not stalled.
+            s.progressed = self.inner.clock.now();
+            s.probes = 0;
             s.off += n as u64;
             s.sent += n as u64;
             // A follower that lost chunks says where it stands: go back.
@@ -5457,20 +5598,87 @@ impl Node {
             s.phase = Phase::Confirming(self.inner.clock.now());
             return Stepped::Waiting;
         }
-        self.send_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
+        self.send_bulk_items(to, vec![Item::Raft(group, s.t.applied, s.t.msg.clone())]);
         Stepped::Done(true)
+    }
+
+    /// Transfer `s` has its window on the way (SE1528): it waits for its
+    /// follower to confirm more, or for the transport to send what it
+    /// queued. A follower that confirmed nothing for
+    /// [`crate::snapfile::PROBE_AFTER`] is asked where it stands (the
+    /// answer comes after the chunks before it are written: a chunk lost
+    /// on the way makes the sender go back). After
+    /// [`crate::snapfile::MAX_PROBES`] such seconds without room the
+    /// transfer stops (its sender thread serves the others), and the leader
+    /// sends it again after its retry window.
+    fn window_full(
+        &self,
+        s: &mut crate::snapfile::Sending,
+        now: Instant,
+    ) -> crate::snapfile::Stepped {
+        s.waits += 1;
+        if now.saturating_duration_since(s.progressed) < crate::snapfile::PROBE_AFTER {
+            return crate::snapfile::Stepped::Full;
+        }
+        if s.probes >= crate::snapfile::MAX_PROBES {
+            tracing::info!(
+                group = s.t.group,
+                to = s.t.to,
+                confirmed = s.confirmed,
+                sent = s.off,
+                queued = self.inner.transport.bulk_queued(s.t.to),
+                "raft: a snapshot transfer's window stayed full (its follower confirms nothing, or takes nothing); its leader sends it again later"
+            );
+            return crate::snapfile::Stepped::Done(false);
+        }
+        s.probes += 1;
+        s.progressed = now;
+        if s.confirms {
+            s.probed_at = Some(s.off);
+            self.offer_file(s, false);
+        }
+        crate::snapfile::Stepped::Full
+    }
+
+    /// Charges the memory governor (class `raft_tail`) with `want` bytes for
+    /// transfer `s`, what it has on its way plus the chunk it sends (SE1528;
+    /// 0 gives everything back). False when the governor has no room: the
+    /// sender waits for room, unless it holds nothing yet (the first chunk
+    /// always goes, so a transfer moves on under pressure, a chunk at a
+    /// time).
+    fn hold_snapshot_bytes(s: &mut crate::snapfile::Sending, want: u64) -> bool {
+        let Some(g) = sprig_common::memgov::global() else {
+            return true;
+        };
+        let class = sprig_common::memgov::Class::RaftTail;
+        if want > s.charged {
+            let must = s.charged == 0;
+            if !g.charge(class, want - s.charged, must) && !must {
+                return false;
+            }
+            s.charged = want;
+        } else if want < s.charged {
+            g.discharge(class, s.charged - want);
+            s.charged = want;
+        }
+        true
     }
 
     /// Sends transfer `s`'s offer (`start`: begin or resume the file; not:
     /// ask what arrived).
     fn offer_file(&self, s: &crate::snapfile::Sending, start: bool) {
-        self.send_items(
+        self.send_bulk_items(
             s.t.to,
             vec![Item::SnapOffer {
                 group: s.t.group,
                 snap: s.snap(self.inner.epoch),
                 hash: s.t.file.hash,
                 start,
+                window: self
+                    .inner
+                    .cfg
+                    .snapshot_window_bytes
+                    .max(self.inner.cfg.snapshot_chunk_bytes) as u64,
             }],
         );
     }
@@ -5496,12 +5704,14 @@ impl Node {
             self.offer_file(s, true);
             s.phase = crate::snapfile::Phase::Offered(self.inner.clock.now());
             s.off = 0;
+            s.confirmed = 0;
             return true;
         }
         if offset < s.off {
             self.resumed(s, offset);
         }
         s.off = offset;
+        s.confirmed = offset;
         s.phase = crate::snapfile::Phase::Chunks;
         true
     }
@@ -5562,7 +5772,7 @@ impl Node {
         pace.wait(len, self.inner.snapshot_rate.load(Ordering::Relaxed));
         let mut msg = t.msg.clone();
         msg.mut_snapshot().data = data.into();
-        self.send_items(t.to, vec![Item::Raft(t.group, t.applied, msg)]);
+        self.send_bulk_items(t.to, vec![Item::Raft(t.group, t.applied, msg)]);
         bump(&self.inner.counters.snapshot_bytes_sent, len as u64);
         true
     }
@@ -5582,6 +5792,24 @@ impl Node {
         };
         bump(&self.inner.counters.frames_sent, 1);
         self.inner.transport.send_frame(to, frame.encode_parts());
+    }
+
+    /// [`Node::send_items`] for a snapshot transfer's frames (its offers,
+    /// chunks and message): the transport's bulk queue, which never holds
+    /// up the group's Raft messages (SE1528).
+    fn send_bulk_items(&self, to: NodeId, items: Vec<Item>) {
+        let ack_epoch = lock(&self.inner.peers).get(&to).map_or(0, |p| p.epoch_seen);
+        let frame = Frame {
+            from: self.inner.id,
+            to,
+            epoch: self.inner.epoch,
+            seq: 0,
+            ack_epoch,
+            acks: Vec::new(),
+            items,
+        };
+        bump(&self.inner.counters.frames_sent, 1);
+        self.inner.transport.send_bulk(to, frame.encode_parts());
     }
 
     /// Step 4 for one group: after the write, the ready is persisted; a

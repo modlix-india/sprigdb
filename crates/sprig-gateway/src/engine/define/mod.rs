@@ -1891,8 +1891,7 @@ fn fulltext_key(k: &mut Key, cols: &[Col], cx: &Ctx) -> Result<(), Fail> {
 /// keys, `AUTO_INCREMENT` rules, defaults in each column's form.
 #[allow(clippy::too_many_lines)] // the rules in the order the servers apply them
 pub(crate) fn settle(def: &mut Def, cx: &Ctx) -> Result<(), Fail> {
-    // MySQL has no two-digit YEAR (MariaDB has; the engine doesn't serve
-    // it yet).
+    // MySQL has no two-digit YEAR (MariaDB has, SE1573).
     if cx.mysql
         && def
             .cols

@@ -20,6 +20,13 @@
 //!                    never exists: nil, empty, 0
 //! KEYS, SCAN         the reply's hidden keys left out
 //! DBSIZE             SELECT COUNT(*) FROM db.<ns>
+//! FT.SEARCH, FT.AGGREGATE, run inside the engine's search scope
+//!   FT.TAGVALS, FT.INFO,   (sprig_redis_engine::with_scope): a document is
+//!   FT._LIST, FT.EXPLAIN,  a hash the key filter shows (its key, type
+//!   FT.CURSOR              'hash' and expiry as the row); counts and
+//!                          statistics from those alone, FT.INFO without
+//!                          counts, 39827 past search.max_window (SE1784);
+//!                          without a compiled key filter: 39366
 //! scripts, SORT BY/GET, RANDOMKEY, FLUSHDB, FLUSHALL, pub/sub, and any
 //!   command whose keys the guard can't tell: refused (39366)
 //! ```
@@ -115,6 +122,9 @@ pub(crate) enum Shape {
         /// It only deletes (and reads) them.
         delete: bool,
     },
+    /// A search command (`FT.*` that reads): runs inside the engine's
+    /// search scope.
+    Search,
     /// Refused under a policy.
     Refused(&'static str),
 }
@@ -152,6 +162,8 @@ pub(crate) fn shape(args: &[Bytes]) -> Shape {
             Shape::Keyless
         }
         "keys" => Shape::ListKeys,
+        "ft.search" | "ft.aggregate" | "ft.tagvals" | "ft.info" | "ft._list" | "ft.explain"
+        | "ft.explaincli" | "ft.cursor" => Shape::Search,
         "scan" => Shape::ScanKeys,
         "dbsize" => Shape::DbSize,
         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" | "script"
@@ -223,6 +235,8 @@ pub(crate) enum After {
     Scan,
     /// Answered without running the command.
     Answer(Frame),
+    /// Runs inside this search scope (`FT.*`).
+    Search(sprig_redis_engine::db::SearchScope),
 }
 
 /// The guard of one call (see the module docs).
@@ -599,7 +613,49 @@ impl Guard {
         db: &NsDb,
         args: Vec<Bytes>,
     ) -> Result<(Vec<Bytes>, After)> {
-        self.exec_in(db, args, &mut HashSet::new()).await
+        let (args, after) = self.exec_in(db, args, &mut HashSet::new()).await?;
+        // The API's namespaces have no search indexes on the engine.
+        if matches!(after, After::Search(_)) {
+            return Err(unsupported(
+                "FT.* on a key-value namespace with row-level security",
+            ));
+        }
+        Ok((args, after))
+    }
+
+    /// The engine's search scope for this session (SE1784): a document is
+    /// visible when the key filter shows its row (key, `'hash'`, no value,
+    /// its expiry); the window is `search.max_window`.
+    ///
+    /// # Errors
+    /// 39366 without a compiled key filter: the statements' path can't
+    /// answer per document inside the engine's scan.
+    fn search_scope(&self) -> Result<sprig_redis_engine::db::SearchScope> {
+        use super::keyfilter::{RowMap, Step};
+        let Some(f) = self.filter.clone() else {
+            return Err(unsupported(
+                "FT.* where the key filter can't evaluate the row-level security policies \
+                 (rls.key_filter off, or a policy it doesn't compile)",
+            ));
+        };
+        let visible: sprig_redis_engine::db::DocVisible = Arc::new(move |key, exp| {
+            let k = key.to_vec();
+            let row = crate::engine::general::storage::redis::key_row(key, "hash", None, exp);
+            let map: RowMap = std::iter::once((k.clone(), row)).collect();
+            match f.visible_rows(std::slice::from_ref(&k), Some(&map)) {
+                Some(Step::Done(set)) => Some(set.contains(&k)),
+                _ => None,
+            }
+        });
+        let window = crate::search::service().map(|s| s.knobs().max_window);
+        let too_many = crate::redis::search::error_frame(&crate::search::visible::too_many(
+            window.unwrap_or_default(),
+        ));
+        Ok(sprig_redis_engine::db::SearchScope {
+            visible,
+            window,
+            too_many,
+        })
     }
 
     /// [`Guard::exec`] of one command of a transaction (Redis's `EXEC`):
@@ -637,6 +693,7 @@ impl Guard {
                     .map_or(0, |r| cell_i64(r.first().and_then(Option::as_ref)));
                 Ok((args, After::Answer(Frame::Integer(n))))
             }
+            Shape::Search => self.search_scope().map(|sc| (args, After::Search(sc))),
             Shape::Refused(why) => Err(unsupported(&format!(
                 "{why} on a key-value namespace with row-level security"
             ))),

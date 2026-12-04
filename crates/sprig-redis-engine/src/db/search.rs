@@ -20,7 +20,19 @@
 //! FT.DROPINDEX the definition; DD first deletes the documents with DEL
 //!              batches of the normal path (events, waiters, versions)
 //! FT.INFO, FT._LIST
+//! FT.TAGVALS   one read batch: a TAG field's distinct values over the
+//!              documents, lower case unless CASESENSITIVE
 //! ```
+//!
+//! **Row-level security** (SE1784). When the gateway runs a command inside
+//! [`with_scope`] with a visibility check (a login row policies on the
+//! database bind), a document is a hash the check passes: the search's
+//! matches, total, page, sort and full-text statistics (so its scores) come
+//! from those alone, `FT.TAGVALS` reads only them, and `FT.INFO` shows no
+//! counts. The scope's window (`search.max_window`) bounds what such a
+//! search may match before the check: past it the search, and `FT.TAGVALS`,
+//! answer the scope's refusal (39827), which doesn't give the number. A key
+//! the check can't decide fails the command; nothing is shown unchecked.
 //!
 //! Definitions sort inside the range `FLUSHDB` deletes, so a flush of
 //! database 0 (or `FLUSHALL`) drops the indexes too, as in Redis 8. Nothing
@@ -34,6 +46,7 @@ pub use query::{TextField, TextFilter, TextHost, TextKind, set_text_host};
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use sprig_proto_redis::Frame;
@@ -60,7 +73,56 @@ const COMMANDS: &[&str] = &[
     "ft.info",
     "ft.dropindex",
     "ft._list",
+    "ft.tagvals",
 ];
+
+/// Whether a login may see the hash `key` (its expiry, ms since the epoch,
+/// when it has one): `None` when the check can't tell.
+pub type DocVisible = Arc<dyn Fn(&[u8], Option<i64>) -> Option<bool> + Send + Sync>;
+
+/// What the `FT.*` commands run inside [`with_scope`] see (see the module
+/// docs).
+#[derive(Clone)]
+pub struct SearchScope {
+    /// The login's check of a document's key.
+    pub visible: DocVisible,
+    /// The most matches (documents for `FT.TAGVALS`) a command may read
+    /// before the check; `None`: no bound.
+    pub window: Option<usize>,
+    /// The reply past the window.
+    pub too_many: Frame,
+}
+
+impl std::fmt::Debug for SearchScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchScope")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+tokio::task_local! {
+    static SCOPE: SearchScope;
+}
+
+/// Runs `f` (commands of a login row policies bind) with its `FT.*`
+/// commands seeing what `scope` lets through.
+pub async fn with_scope<F: Future>(scope: SearchScope, f: F) -> F::Output {
+    SCOPE.scope(scope, f).await
+}
+
+/// The running command's scope, if any.
+fn scope() -> Option<SearchScope> {
+    SCOPE.try_with(Clone::clone).ok()
+}
+
+/// A document's key the scope's check can't decide.
+fn undecided() -> StoreError {
+    StoreError::fatal(
+        "row-level security couldn't decide whether a document of the search is visible; \
+         nothing was shown",
+    )
+}
 
 /// Whether `name` (lower case) is an `FT.*` command the engine runs.
 #[must_use]
@@ -225,6 +287,7 @@ impl<U: Unit> EngineDb<U> {
             "ft.info" => self.ft_info(a, resp3).await,
             "ft.dropindex" => self.ft_dropindex(a).await,
             "ft._list" => self.ft_list().await,
+            "ft.tagvals" => self.ft_tagvals(a).await,
             _ => Ok(Ok(Frame::err("unknown FT command"))),
         };
         match r {
@@ -281,19 +344,24 @@ impl<U: Unit> EngineDb<U> {
     }
 
     /// Calls `visit` with every hash of db 0 under `def`'s prefixes that is
-    /// a document, in key order: its key and the schema fields `read` marks
+    /// a document, in key order: its key, the schema fields `read` marks
     /// (the others `None`; vector, numeric and tag fields are always read,
-    /// since they decide whether a hash is a document). One document at a
-    /// time is held. The number of hashes that failed indexing, with the
-    /// last failure.
+    /// since they decide whether a hash is a document) and whether the
+    /// running command's scope lets the login see it (always, outside a
+    /// scope). One document at a time is held. The number of hashes that
+    /// failed indexing, with the last failure.
+    ///
+    /// # Errors
+    /// The store's; [`undecided`] for a key the scope's check can't decide.
     fn for_each_doc<B: Batch>(
         &self,
         b: &mut B,
         def: &Def,
         now: i64,
         read: &[bool],
-        visit: &mut dyn FnMut(Bytes, Doc),
+        visit: &mut dyn FnMut(Bytes, Doc, bool),
     ) -> Result<Failures, StoreError> {
+        let scope = scope();
         let space = self.db0();
         let meta0 = space.prefix(KIND_META);
         let meta_end = {
@@ -343,6 +411,10 @@ impl<U: Unit> EngineDb<U> {
                         continue;
                     };
                     let key = Bytes::from(key);
+                    let seen = match &scope {
+                        None => true,
+                        Some(sc) => (sc.visible)(&key, m.exp).ok_or_else(undecided)?,
+                    };
                     hmget[1] = key.clone();
                     let mut cx = Cx {
                         b: &mut *b,
@@ -368,7 +440,7 @@ impl<U: Unit> EngineDb<U> {
                         last_failure = Some((e, key));
                         continue;
                     }
-                    visit(key, Doc::new(def, raw));
+                    visit(key, Doc::new(def, raw), seen);
                 }
                 if !full {
                     break;
@@ -505,9 +577,20 @@ impl<U: Unit> EngineDb<U> {
         let window = opts.offset.saturating_add(opts.num);
         let mut keep = Keep::new(q.knn.as_ref().map_or(window, |k| k.k));
         let mut matched = 0usize;
+        // Matches the login may not see (inside a scope): counted for the
+        // window only; they take no part in the result or the statistics.
+        let mut hidden = 0usize;
         let mut seq = 0usize;
         let knn = q.knn.as_ref();
-        self.for_each_doc(&mut b, &def, now, &read, &mut |key, doc| {
+        self.for_each_doc(&mut b, &def, now, &read, &mut |key, doc, seen| {
+            if !seen {
+                let m = match &text_q {
+                    Some(t) => t.matches(&doc.raw).is_some(),
+                    None => doc.passes(&def, &q.filter),
+                };
+                hidden += usize::from(m);
+                return;
+            }
             seq += 1;
             if let Some(t) = &text_q {
                 t.observe(&doc.raw);
@@ -558,6 +641,14 @@ impl<U: Unit> EngineDb<U> {
                 keep.push(h, &in_order);
             }
         })?;
+        if let Some(sc) = scope()
+            && sc
+                .window
+                .is_some_and(|w| matched.saturating_add(hidden) > w)
+        {
+            let _ = b.commit();
+            return Ok(Ok(sc.too_many));
+        }
         let (total, hits) = if let Some(t) = &text_q {
             // Best score first (then key order), unless SORTBY says otherwise.
             let stats: Vec<Vec<u32>> = text_hits.iter().map(|(_, s)| s.clone()).collect();
@@ -658,10 +749,18 @@ impl<U: Unit> EngineDb<U> {
         };
         let (mut docs, mut records) = (0usize, 0usize);
         let read = vec![true; def.fields.len()];
-        let (failures, last) = self.for_each_doc(&mut b, &def, now, &read, &mut |_, d| {
-            docs += 1;
-            records += d.raw.iter().filter(|v| v.is_some()).count();
-        })?;
+        // A login row policies bind sees no counts (they'd count documents
+        // it may not see).
+        let bound = scope().is_some();
+        let (failures, last) = if bound {
+            (0, None)
+        } else {
+            self.for_each_doc(&mut b, &def, now, &read, &mut |_, d, _| {
+                docs += 1;
+                records += d.raw.iter().filter(|v| v.is_some()).count();
+            })?
+        };
+        let count = |n: usize| if bound { Frame::null() } else { int(n) };
         b.commit()?.durable().await?;
         let (last_err, last_key) = last.map_or_else(
             || (bulk("N/A"), bulk("N/A")),
@@ -682,7 +781,7 @@ impl<U: Unit> EngineDb<U> {
         let errors = map(
             resp3,
             vec![
-                (bulk("indexing failures"), int(failures)),
+                (bulk("indexing failures"), count(failures)),
                 (bulk("last indexing error"), last_err),
                 (bulk("last indexing error key"), last_key),
                 (bulk("background indexing status"), bulk("OK")),
@@ -696,16 +795,87 @@ impl<U: Unit> EngineDb<U> {
                 bulk("attributes"),
                 Frame::Array(def.fields.iter().map(query::attribute_info).collect()),
             ),
-            (bulk("num_docs"), int(docs)),
-            (bulk("max_doc_id"), int(docs)),
-            (bulk("num_terms"), int(0)),
-            (bulk("num_records"), int(records)),
-            (bulk("hash_indexing_failures"), int(failures)),
+            (bulk("num_docs"), count(docs)),
+            (bulk("max_doc_id"), count(docs)),
+            (bulk("num_terms"), count(0)),
+            (bulk("num_records"), count(records)),
+            (bulk("hash_indexing_failures"), count(failures)),
             (bulk("indexing"), int(0)),
             (bulk("percent_indexed"), bulk("1")),
             (bulk("Index Errors"), errors),
         ];
         Ok(Ok(map(resp3, info)))
+    }
+
+    /// `FT.TAGVALS idx field`: the TAG field's distinct values over the
+    /// documents (the ones the scope lets the login see), lower case
+    /// unless the field is `CASESENSITIVE`, in byte order.
+    async fn ft_tagvals(&self, a: &[Bytes]) -> Result<Refused<Frame>, StoreError> {
+        let (Some(name), Some(field), 3) = (a.get(1), a.get(2), a.len()) else {
+            return Ok(Ok(Frame::err(
+                "wrong number of arguments for 'FT.TAGVALS' command",
+            )));
+        };
+        let mut b = self.unit.begin(Vec::new()).await?;
+        let now = self.unit.now_ms();
+        let Some(def) = self.load_def(&mut b, name)? else {
+            let _ = b.commit();
+            return Ok(Ok(not_found(name)));
+        };
+        let Some((i, f)) = def.field(field) else {
+            let _ = b.commit();
+            return Ok(Ok(fail(format!(
+                "SEARCH_PROP_NOT_FOUND Property `{}` not loaded nor in schema",
+                String::from_utf8_lossy(field)
+            ))));
+        };
+        let Kind::Tag {
+            sep,
+            case_sensitive,
+        } = f.kind
+        else {
+            let _ = b.commit();
+            return Ok(Ok(fail(format!(
+                "SEARCH_WRONG_FIELD_TYPE Field `{}` is not a TAG field",
+                String::from_utf8_lossy(field)
+            ))));
+        };
+        let mut read = vec![false; def.fields.len()];
+        read[i] = true;
+        let mut values = std::collections::BTreeSet::new();
+        let mut docs = 0usize;
+        self.for_each_doc(&mut b, &def, now, &read, &mut |_, doc, seen| {
+            docs += 1;
+            if !seen {
+                return;
+            }
+            let Some(v) = doc.raw.get(i).and_then(Option::as_ref) else {
+                return;
+            };
+            for t in v.split(|c| *c == sep) {
+                let t = t.trim_ascii();
+                if t.is_empty() {
+                    continue;
+                }
+                values.insert(if case_sensitive {
+                    t.to_vec()
+                } else {
+                    t.to_ascii_lowercase()
+                });
+            }
+        })?;
+        b.commit()?.durable().await?;
+        if let Some(sc) = scope()
+            && sc.window.is_some_and(|w| docs > w)
+        {
+            return Ok(Ok(sc.too_many));
+        }
+        Ok(Ok(Frame::Array(
+            values
+                .into_iter()
+                .map(|v| Frame::Bulk(Bytes::from(v)))
+                .collect(),
+        )))
     }
 
     async fn ft_dropindex(&self, a: &[Bytes]) -> Result<Refused<Frame>, StoreError> {
@@ -728,7 +898,7 @@ impl<U: Unit> EngineDb<U> {
         };
         let docs = if dd {
             let mut keys = Vec::new();
-            self.for_each_doc(&mut b, &def, now, &[], &mut |k, _| keys.push(k))?;
+            self.for_each_doc(&mut b, &def, now, &[], &mut |k, _, _| keys.push(k))?;
             keys
         } else {
             Vec::new()

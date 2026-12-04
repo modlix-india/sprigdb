@@ -173,3 +173,37 @@ fn seed_variable_selects_one_seed() {
         assert_eq!(list[1], list[0].wrapping_add(1));
     }
 }
+
+#[test]
+fn a_seed_that_replays_differently_is_caught() {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let sim = Sim::new("unit-nondeterministic");
+    let body = |w: World, _p: FaultPlan| async move {
+        // Differs on every run of the same seed, as an unseeded order would.
+        w.record(format!("run {}", RUNS.fetch_add(1, Ordering::SeqCst)));
+        Ok(())
+    };
+    let first = sim.run_once(7, &FaultPlan::default(), &body);
+    assert!(
+        sim.compare_reruns(&first, &FaultPlan::default(), &body)
+            .is_err()
+    );
+    assert!(!sim.repeats_agree(&first, &FaultPlan::default(), &body, 3));
+    let same = |w: World, _p: FaultPlan| ping_pong(w);
+    let first = sim.run_once(7, &FaultPlan::default(), &same);
+    assert!(
+        sim.compare_reruns(&first, &FaultPlan::default(), &same)
+            .is_ok()
+    );
+    assert!(sim.repeats_agree(&first, &FaultPlan::default(), &same, 3));
+    let r = std::panic::catch_unwind(|| {
+        Sim::new("unit-nondeterministic")
+            .seeds(1)
+            .run(|w: World| async move {
+                w.record(format!("run {}", RUNS.fetch_add(1, Ordering::SeqCst)));
+                Ok(())
+            });
+    });
+    let msg = panic_message(&*r.expect_err("the first seed's rerun differs"));
+    assert!(msg.contains("is not deterministic"), "{msg}");
+}

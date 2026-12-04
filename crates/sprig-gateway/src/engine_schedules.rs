@@ -18,7 +18,9 @@
 //!       started and this one doesn't know is cleared as an error)
 //!       a fire: a run, in its own task, in a fresh session as the
 //!       schedule's definer: CALL `db`.`target`(args), under
-//!       logic.job_budget_ms; then, in a second record transaction, the
+//!       logic.job_budget_ms (the logic code it calls too, not under its
+//!       logic.function_budget_ms: the session's listener is LISTENER);
+//!       then, in a second record transaction, the
 //!       run's end (ok, error or budget) and a log line
 //! ```
 //!
@@ -384,7 +386,7 @@ impl Run {
             principal,
             peer: SocketAddr::from(([127, 0, 0, 1], 0)),
             tls: None,
-            listener: "schedule",
+            listener: LISTENER,
             generation: 0,
             authorization: None,
             client_dc: None,
@@ -415,6 +417,10 @@ impl Run {
         r.map(|_| ())
     }
 }
+
+/// The listener a schedule run's session names: logic code it calls runs
+/// under `logic.job_budget_ms` (`exec::logic`, SE1782).
+pub(crate) const LISTENER: &str = "schedule";
 
 /// The error text of a run stopped by `logic.job_budget_ms`.
 const BUDGET: &str = "the run passed logic.job_budget_ms";

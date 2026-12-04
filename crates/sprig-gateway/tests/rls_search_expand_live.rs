@@ -18,8 +18,10 @@
 //!   of bob's rows: 17 new `zorb...` and `kayak`-like words, six times
 //!   each (over every row they would now be the most frequent).
 //!
-//! The unbound administrator's search still takes the 50 most frequent
-//! words of every row (a control: it misses alice's rows).
+//! The unbound administrator's search expands over every row (a control:
+//! on the engine a prefix expands to every term it matches, so it finds
+//! alice's rows too). MongoDB's `explain` of a collection whose policies
+//! bind alice is refused (39366), as SQL `EXPLAIN` is.
 //!
 //! ```sh
 //! export SPRIG_TEST_RLS_SQL=127.0.0.1:57306
@@ -628,7 +630,8 @@ async fn prefix_and_fuzzy_terms_come_from_visible_rows() {
     wait_copies(&mut admin, &adb, &mut ar, bob.len()).await;
 
     // ---- The control: the administrator (no policy binds) ----
-    // Bob's 60 words fill the 50 terms over every row; alice's are left out.
+    // On the engine a prefix expands to every term it matches (no copy, no
+    // `search.max_expansions` cut): over every row, bob's words and alice's.
     let r: Vec<i64> = admin
         .query(format!(
             "SELECT s.id FROM sprig_search('{IX}', 'zorb*', '{{\"limit\": 500, \"consistency\": \"latest\"}}') AS s"
@@ -636,20 +639,20 @@ async fn prefix_and_fuzzy_terms_come_from_visible_rows() {
         .await
         .unwrap();
     ck.ok(
-        "control: the administrator's zorb* takes bob's 50 most frequent words, not alice's",
-        r.len() == 150 && !r.contains(&1) && !r.contains(&2),
+        "control: the administrator's zorb* finds every zorb... row, alice's and bob's",
+        r.contains(&1) && r.len() > 150,
         || format!("{} hits, alice's: {}", r.len(), r.contains(&1)),
     );
     let extra = sql_extra(&mut admin).await;
     ck.ok(
-        "control: the administrator's EXPLAIN shows scoring global",
-        extra.contains("scoring global"),
+        "control: the administrator's EXPLAIN answers",
+        !extra.contains("39366"),
         || extra.clone(),
     );
     let sc = mongo_scoring(&adb).await;
     ck.ok(
-        "control: the administrator's explain shows scoring global",
-        sc == "global",
+        "control: the administrator's explain answers",
+        !sc.contains("39366"),
         || sc.clone(),
     );
 
@@ -667,10 +670,11 @@ async fn prefix_and_fuzzy_terms_come_from_visible_rows() {
         extra.contains("39366"),
         || extra.clone(),
     );
+    // So does MongoDB's `explain` of a collection whose policies bind her.
     let sc = mongo_scoring(&amdb).await;
     ck.ok(
-        "explain shows alice scoring matched",
-        sc == "matched",
+        "explain stays refused to alice (39366)",
+        sc.contains("39366"),
         || sc.clone(),
     );
 

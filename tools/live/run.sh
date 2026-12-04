@@ -219,15 +219,16 @@ GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live s
     inherit_newshare_live http_live m03_live
     logic_lua_live logic_js_features_live logic_trigger_rollback_live trigger_toggle_live
     rls_change_streams_live triggers_live inherit_live processlist_secrets_live language_live
-    logic_validation_engine_live sql_prepare_scope_live logic_column_change_live)
+    logic_validation_engine_live sql_prepare_scope_live logic_column_change_live
+    logic_call_budget_live logic_js_bound_live logic_rollout_key_live logic_protocols_live rls_mongo_live)
 # Also ported, out of the list while they are timing-sensitive on a loaded build VM: authjwt_live
 # (a just-in-time account's first HTTP login can meet 1044 before its role reaches the gateway) and
 # logic_db_call_live (a 1.1 MB JavaScript string can pass logic.function_budget_ms: 1317). Run them
 # with LIVE_TESTS.
-# The row-level security tests (the `rls` suite), on the gateway suite's stack. (rls_search_live,
-# rls_search_expand_live and rls_search_paths_live wait on Redis FT.* under row policies, which the
-# engine refuses (39366) or lacks: SE1501's list.)
-RLS_TESTS=(rls_live rls_definer_live rls_kv_live)
+# The row-level security tests (the `rls` suite), on the gateway suite's stack (the search ones
+# with Redis FT.* under row policies: SE1784).
+RLS_TESTS=(rls_live rls_definer_live rls_kv_live rls_search_live rls_search_expand_live
+    rls_search_paths_live)
 gw_sql() { # gw_sql <statement>: as acme.app through gateway 1's HTTP listener
     http_sql acme.app "$GW_PW" "$1"
 }

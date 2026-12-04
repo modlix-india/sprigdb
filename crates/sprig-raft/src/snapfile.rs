@@ -53,7 +53,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use raft::prelude::Message;
 
-use crate::wire::{Item, SnapId};
+use crate::wire::{HaveKind, Item, SnapId};
 use crate::{GroupId, NodeId};
 
 /// The bytes sent per chunk.
@@ -77,6 +77,14 @@ pub(crate) const CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_s
 /// over) before it gives up; the leader sends the snapshot again after its
 /// retry window, and that transfer resumes from what the follower holds.
 pub(crate) const MAX_RESUMES: u32 = 64;
+
+/// A sender whose window is full and whose follower confirmed nothing for
+/// this long asks it where it stands (SE1528).
+pub(crate) const PROBE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Asks in a row without the follower confirming anything after which the
+/// transfer stops (its leader sends it again after its retry window).
+pub(crate) const MAX_PROBES: u32 = 60;
 
 /// A peer that never answered an offer this many times in a row gets no
 /// offers for [`SKIP_OFFERS_FOR`] (a node of an older build: each offer
@@ -231,113 +239,14 @@ impl std::io::Write for SyncedFile {
     }
 }
 
-/// The node's Raft log syncs as a snapshot build sees them (SE1522): one
-/// running now (since when), and how long the last ones took.
-#[derive(Debug)]
-pub(crate) struct LogSyncs {
-    origin: std::time::Instant,
-    /// Syncs running now.
-    running: AtomicU64,
-    /// When the oldest running sync began (micros after `origin`, plus 1);
-    /// 0: none runs.
-    since: AtomicU64,
-    /// The last finished sync's duration in micros, and how many finished.
-    last_us: AtomicU64,
-    done: AtomicU64,
-    /// The slowest sync finished since a build last looked ([`LogSyncs::worst`]).
-    worst_us: AtomicU64,
-}
-
-impl Default for LogSyncs {
-    fn default() -> Self {
-        Self {
-            origin: std::time::Instant::now(),
-            running: AtomicU64::new(0),
-            since: AtomicU64::new(0),
-            last_us: AtomicU64::new(0),
-            done: AtomicU64::new(0),
-            worst_us: AtomicU64::new(0),
-        }
-    }
-}
-
-impl LogSyncs {
-    fn now_us(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX - 1)
-    }
-
-    /// A sync of the log begins.
-    pub(crate) fn begin(&self) {
-        if self.running.fetch_add(1, Ordering::AcqRel) == 0 {
-            self.since.store(self.now_us() + 1, Ordering::Release);
-        }
-    }
-
-    /// A sync of the log that began `took` ago ended.
-    pub(crate) fn end(&self, took: std::time::Duration) {
-        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        self.last_us.store(us, Ordering::Release);
-        self.worst_us.fetch_max(us, Ordering::AcqRel);
-        self.done.fetch_add(1, Ordering::AcqRel);
-        if self.running.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.since.store(0, Ordering::Release);
-        }
-    }
-
-    /// How long the oldest sync running now has run (`None`: none runs).
-    pub(crate) fn running_for(&self) -> Option<std::time::Duration> {
-        match self.since.load(Ordering::Acquire) {
-            0 => None,
-            t => Some(std::time::Duration::from_micros(
-                self.now_us().saturating_sub(t - 1),
-            )),
-        }
-    }
-
-    /// The slowest sync finished since the last call (zero: none): a build
-    /// step sees every slow sync between its steps, not only the last one.
-    pub(crate) fn worst(&self) -> std::time::Duration {
-        std::time::Duration::from_micros(self.worst_us.swap(0, Ordering::AcqRel))
-    }
-
-    /// Syncs finished so far, and the last one's duration.
-    pub(crate) fn last(&self) -> (u64, std::time::Duration) {
-        (
-            self.done.load(Ordering::Acquire),
-            std::time::Duration::from_micros(self.last_us.load(Ordering::Acquire)),
-        )
-    }
-}
+/// The node's Raft log syncs as a snapshot build sees them (SE1522; the
+/// signal now lives in `sprig_common::diskpace`, shared with the backup
+/// archive, SE1530).
+pub(crate) use sprig_common::diskpace::LogSyncs;
 
 /// Bytes a snapshot build writes between its syncs: its I/O in flight ahead
 /// of a log sync is at most this (about 9 ms on a 120 MB/s volume).
-pub(crate) const BUILD_SYNC_STEP: u64 = 1 << 20;
-
-/// The queuing delay a build lets the Raft log's syncs take on, over their
-/// quiet baseline: past it the build slows down, under it it speeds up.
-pub(crate) const BUILD_TARGET_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
-
-/// A build step's own sync slower than this means the disk is saturated
-/// whatever the log saw: the build halves its rate.
-pub(crate) const BUILD_SLOW_STEP: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// A paced build with no delay to go by speeds up by the cap over this many
-/// steps (1 MiB each): from an eighth of 160 MB/s to all of it in about
-/// 224 MiB written, so it takes the disk back gradually after a slowdown
-/// while a halving acts at once.
-pub(crate) const BUILD_RAMP_STEPS: u64 = 256;
-
-/// The slowest a paced build writes, so it always ends.
-pub(crate) const BUILD_MIN_RATE: u64 = 4 << 20;
-
-/// The longest a build step waits for the log sync running when it is
-/// ready to sync: under steady writes the log syncs back to back, so the
-/// step lets one of them finish (a clear disk for it), not all.
-const BUILD_YIELD_MAX: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// How long one half of the baseline's window lasts: the baseline is the
-/// fastest log sync seen in the last one to two of these.
-const BUILD_BASE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const BUILD_SYNC_STEP: u64 = sprig_common::diskpace::STEP;
 
 /// A snapshot build's file (SE1522). The build shares its node's disk with
 /// the Raft log and the store, and must not take the disk from them: a
@@ -346,35 +255,16 @@ const BUILD_BASE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5)
 ///
 /// - It syncs every [`BUILD_SYNC_STEP`], so its I/O in flight ahead of a log
 ///   sync is bounded, and lets a log sync running when a step is ready end
-///   first (up to [`BUILD_YIELD_MAX`]).
-/// - With a rate cap (the node's snapshot send rate) it paces itself like a
-///   background transfer that yields to the foreground (LEDBAT's idea): the
-///   delay of the slowest log sync since its last step over their baseline
-///   (the fastest in the last 5-10 s) steers the rate. Over [`BUILD_TARGET_DELAY`] it slows (by a quarter, or
-///   by half past twice the target, or when its own step took
-///   [`BUILD_SLOW_STEP`]); under it, or with no log sync to go by, it speeds
-///   up by the cap over [`BUILD_RAMP_STEPS`] steps. Never under
-///   [`BUILD_MIN_RATE`].
+///   first (up to 20 ms).
+/// - With a rate cap (the node's snapshot send rate) it paces itself on the
+///   log syncs' delay ([`sprig_common::diskpace::Pacer`]).
 /// - It counts what it wrote, for the log pin while it builds (SE1520).
 pub(crate) struct BuildWriter {
     file: SyncedFile,
-    syncs: Arc<LogSyncs>,
     written: Arc<AtomicU64>,
-    /// The rate cap (bytes a second; 0: unpaced, and not adapted).
-    cap: u64,
-    rate: u64,
-    pace: Pace,
     unsynced: u64,
-    seen: u64,
-    /// The fastest log sync of this window and of the one before.
-    base: [std::time::Duration; 2],
-    window: std::time::Instant,
-    /// Time spent waiting for log syncs, and times the rate went down.
-    pub(crate) yielded: std::time::Duration,
-    pub(crate) slowed: u64,
-    /// The slowest step sync, and the highest delay over the baseline seen.
-    pub(crate) slowest_step: std::time::Duration,
-    pub(crate) worst_delay: std::time::Duration,
+    /// Its pace, and what it waited and slowed for.
+    pub(crate) pacer: sprig_common::diskpace::Pacer,
 }
 
 impl BuildWriter {
@@ -388,26 +278,11 @@ impl BuildWriter {
         cap: u64,
     ) -> Self {
         written.store(0, Ordering::Relaxed);
-        let seen = syncs.last().0;
         Self {
             file: file.synced_by_caller(),
-            syncs,
             written,
-            cap,
-            rate: if cap == 0 {
-                0
-            } else {
-                (cap / 8).max(BUILD_MIN_RATE.min(cap))
-            },
-            pace: Pace::new(),
             unsynced: 0,
-            seen,
-            base: [std::time::Duration::MAX; 2],
-            window: std::time::Instant::now(),
-            yielded: std::time::Duration::ZERO,
-            slowed: 0,
-            slowest_step: std::time::Duration::ZERO,
-            worst_delay: std::time::Duration::ZERO,
+            pacer: sprig_common::diskpace::Pacer::new(syncs, cap),
         }
     }
 
@@ -418,59 +293,15 @@ impl BuildWriter {
 
     /// The rate it writes at now (0: unpaced).
     pub(crate) fn rate(&self) -> u64 {
-        self.rate
+        self.pacer.rate()
     }
 
     fn step(&mut self) -> std::io::Result<()> {
-        let began = std::time::Instant::now();
-        let done_before = self.syncs.last().0;
-        while self.syncs.running_for().is_some()
-            && self.syncs.last().0 == done_before
-            && began.elapsed() < BUILD_YIELD_MAX
-        {
-            std::thread::sleep(std::time::Duration::from_micros(250));
-        }
-        self.yielded += began.elapsed();
+        self.pacer.yield_to_log();
         let t = std::time::Instant::now();
         self.file.sync_now()?;
-        let own = t.elapsed();
-        self.slowest_step = self.slowest_step.max(own);
+        self.pacer.stepped(t.elapsed());
         self.unsynced = 0;
-        if self.cap == 0 {
-            return Ok(());
-        }
-        if self.window.elapsed() >= BUILD_BASE_WINDOW {
-            self.base = [std::time::Duration::MAX, self.base[0]];
-            self.window = std::time::Instant::now();
-        }
-        let (done, last) = self.syncs.last();
-        let worst = self.syncs.worst().max(last);
-        let fresh = done != self.seen;
-        self.seen = done;
-        let delay = if fresh {
-            self.base[0] = self.base[0].min(last);
-            let d = worst.saturating_sub(self.base[0].min(self.base[1]));
-            self.worst_delay = self.worst_delay.max(d);
-            Some(d)
-        } else {
-            None
-        };
-        let floor = BUILD_MIN_RATE.min(self.cap);
-        let slower = if own >= BUILD_SLOW_STEP {
-            Some(2)
-        } else {
-            match delay {
-                Some(d) if d > 2 * BUILD_TARGET_DELAY => Some(2),
-                Some(d) if d > BUILD_TARGET_DELAY => Some(4),
-                _ => None,
-            }
-        };
-        self.rate = match slower {
-            Some(2) => (self.rate / 2).max(floor),
-            Some(_) => (self.rate - self.rate / 4).max(floor),
-            None => (self.rate + (self.cap / BUILD_RAMP_STEPS).max(1)).min(self.cap),
-        };
-        self.slowed += u64::from(slower.is_some());
         Ok(())
     }
 
@@ -483,7 +314,7 @@ impl BuildWriter {
 
 impl std::io::Write for BuildWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.pace.wait(buf.len(), self.rate);
+        self.pacer.wait(buf.len());
         let n = self.file.write(buf)?;
         self.written.fetch_add(n as u64, Ordering::Relaxed);
         self.unsynced += n as u64;
@@ -563,6 +394,11 @@ pub(crate) struct Incoming {
     pub(crate) told: Option<u64>,
     /// When it last took a chunk or an offer (the node's clock).
     pub(crate) touched: Option<std::time::Instant>,
+    /// Its sender asked to hear what is written every this many bytes (a
+    /// quarter of its window, SE1528); 0: it didn't.
+    pub(crate) confirm_every: u64,
+    /// What [`Incoming::written`] was when the sender last heard it.
+    pub(crate) confirmed: u64,
 }
 
 impl Incoming {
@@ -570,12 +406,36 @@ impl Incoming {
         !self.broken && self.id == id && self.total == len && self.written == len
     }
 
-    fn have(&self, group: GroupId, snap: SnapId) -> Item {
+    fn have(&mut self, group: GroupId, snap: SnapId) -> Item {
+        self.confirmed = self.written;
         Item::SnapHave {
             group,
             snap,
             offset: self.written,
+            kind: if self.confirm_every > 0 {
+                HaveKind::Confirming
+            } else {
+                HaveKind::Plain
+            },
         }
+    }
+
+    /// Tells the sender what is written, when it asked to hear it and a
+    /// quarter of its window (or the whole file) was written since.
+    fn confirm(&mut self, group: GroupId) -> Option<Item> {
+        let (snap, _) = self.resume?;
+        if self.confirm_every == 0
+            || (self.written - self.confirmed < self.confirm_every && self.written < self.total)
+        {
+            return None;
+        }
+        self.confirmed = self.written;
+        Some(Item::SnapHave {
+            group,
+            snap,
+            offset: self.written,
+            kind: HaveKind::Written,
+        })
     }
 }
 
@@ -611,8 +471,9 @@ pub(crate) struct Chunk {
     pub(crate) offset: u64,
     pub(crate) total: u64,
     pub(crate) data: Vec<u8>,
-    /// An offer (`data` empty): the file, its hash, and whether it starts.
-    pub(crate) offer: Option<(SnapId, u64, bool)>,
+    /// An offer (`data` empty): the file, its hash, whether it starts, and
+    /// its sender's window (SE1528; 0: no confirmations).
+    pub(crate) offer: Option<(SnapId, u64, bool, u64)>,
 }
 
 /// A transfer the sender thread (or, with
@@ -636,6 +497,24 @@ pub(crate) struct Sending {
     /// Bytes sent, and bytes the follower held when it went on from them.
     pub(crate) sent: u64,
     pub(crate) saved: u64,
+    /// The follower confirms what it writes (it answered the offer so,
+    /// SE1528): at most the window goes past [`Sending::confirmed`].
+    pub(crate) confirms: bool,
+    /// The bytes the follower last said it wrote.
+    pub(crate) confirmed: u64,
+    /// When the follower's file last grew (or the window last had room),
+    /// and how many times since it was asked where it stands.
+    pub(crate) progressed: std::time::Instant,
+    pub(crate) probes: u32,
+    /// Where the transfer stood when it last asked its follower where it
+    /// stands: an answer of that much means nothing was lost, only slow.
+    pub(crate) probed_at: Option<u64>,
+    /// Bytes charged to the memory governor for this transfer.
+    pub(crate) charged: u64,
+    /// The most bytes it had on their way at once, and how many times it
+    /// waited for room.
+    pub(crate) peak: u64,
+    pub(crate) waits: u64,
 }
 
 /// Where a [`Sending`] is.
@@ -656,6 +535,9 @@ pub(crate) enum Phase {
 pub(crate) enum Stepped {
     /// Its chunk budget is used up.
     Budget,
+    /// Its window is full (SE1528): it waits for its follower to confirm
+    /// what it wrote, or for the transport to send what it queued.
+    Full,
     /// It waits for the follower's answer.
     Waiting,
     /// It ended: its message went (true) or it stopped early.
@@ -675,6 +557,14 @@ impl Sending {
             started: now,
             sent: 0,
             saved: 0,
+            confirms: false,
+            confirmed: 0,
+            progressed: now,
+            probes: 0,
+            probed_at: None,
+            charged: 0,
+            peak: 0,
+            waits: 0,
         }
     }
 
@@ -720,8 +610,12 @@ const QUEUED_MAX: usize = 16 << 20;
 const QUEUED_HARD_MAX: usize = 4 * QUEUED_MAX;
 
 /// Followers' answers to offers, by (follower, group, file id), oldest
-/// first: the file they hold and how many of its bytes.
-pub(crate) type Answers = HashMap<(NodeId, GroupId, u64), VecDeque<(SnapId, u64)>>;
+/// first: the file they hold, how many of its bytes, and the answer's kind.
+pub(crate) type Answers = HashMap<(NodeId, GroupId, u64), VecDeque<(SnapId, u64, HaveKind)>>;
+
+/// What followers last said they wrote, by (follower, group, file id): the
+/// file and the bytes (SE1528).
+pub(crate) type Written = HashMap<(NodeId, GroupId, u64), (SnapId, u64)>;
 
 /// A node's snapshot files and transfers.
 #[derive(Default)]
@@ -751,6 +645,9 @@ pub(crate) struct Snaps {
     /// id), oldest first, for the transfer being sent; and their wake-ups.
     pub(crate) answers: Mutex<Answers>,
     pub(crate) answers_cv: Condvar,
+    /// What followers last said they wrote of the file being sent to them
+    /// (SE1528), by (follower, group, file id): the file and the bytes.
+    pub(crate) written: Mutex<Written>,
     /// Which peers answer offers.
     offers: Mutex<HashMap<NodeId, PeerOffers>>,
     /// With [`crate::RaftConfig::snapshot_files_on_driver`]: the transfer
@@ -766,6 +663,11 @@ pub(crate) struct Snaps {
     /// out during a long restore) hears that it is all here, instead of
     /// starting the whole transfer again (SE1521).
     pub(crate) restoring: Mutex<HashMap<GroupId, (NodeId, SnapId, u64)>>,
+    /// The most chunk bytes that waited for the receive thread at once.
+    pub(crate) queued_peak: AtomicU64,
+    /// Tests: the receive thread waits this long before writing each chunk
+    /// (ms), as a slow disk would.
+    pub(crate) write_delay_ms: AtomicU64,
 }
 
 impl Snaps {
@@ -839,6 +741,8 @@ impl Snaps {
                         resume: None,
                         told: None,
                         touched: Some(now),
+                        confirm_every: 0,
+                        confirmed: 0,
                     },
                 );
             }
@@ -872,6 +776,7 @@ impl Snaps {
         }
         i.written += data.len() as u64;
         i.touched = Some(now);
+        let confirm = i.confirm(group);
         if i.written >= i.total {
             // Complete: its bytes must hash to what its sender offered
             // (a file put together from several connections), then it is
@@ -902,7 +807,7 @@ impl Snaps {
                 retire(gone);
             }
         }
-        (data.len(), None)
+        (data.len(), confirm)
     }
 
     /// Answers `from`'s offer of file `snap` of `group` (hash `hash`) at
@@ -912,13 +817,33 @@ impl Snaps {
     /// `start`s, the group's unfinished files go and this one begins
     /// empty; one that doesn't start (the sender asks after its last
     /// chunk) changes nothing.
+    #[cfg(test)]
     pub(crate) fn offer(
         &self,
         from: NodeId,
         group: GroupId,
-        (snap, hash, start): (SnapId, u64, bool),
+        offered: (SnapId, u64, bool),
         now: std::time::Instant,
     ) -> Item {
+        self.offer_with(from, group, offered, 0, now)
+    }
+
+    /// [`Snaps::offer`] from a sender that keeps at most `window` bytes on
+    /// their way (SE1528): what is written is confirmed to it every quarter
+    /// of that (0: never).
+    pub(crate) fn offer_with(
+        &self,
+        from: NodeId,
+        group: GroupId,
+        (snap, hash, start): (SnapId, u64, bool),
+        window: u64,
+        now: std::time::Instant,
+    ) -> Item {
+        let kind = if window > 0 {
+            HaveKind::Confirming
+        } else {
+            HaveKind::Plain
+        };
         if crate::node::lock(&self.restoring)
             .get(&group)
             .is_some_and(|r| *r == (from, snap, hash))
@@ -934,6 +859,7 @@ impl Snaps {
                 group,
                 snap,
                 offset: snap.total,
+                kind,
             };
         }
         let mut inc = crate::node::lock(&self.incoming);
@@ -947,12 +873,14 @@ impl Snaps {
             // means chunks went missing again.
             i.told = None;
             i.touched = Some(now);
+            i.confirm_every = window / 4;
             return i.have(group, snap);
         }
         let none = Item::SnapHave {
             group,
             snap,
             offset: 0,
+            kind,
         };
         if !start {
             return none;
@@ -980,6 +908,8 @@ impl Snaps {
                 resume: Some((snap, hash)),
                 told: None,
                 touched: Some(now),
+                confirm_every: window / 4,
+                confirmed: 0,
             },
         );
         none
@@ -1017,19 +947,44 @@ impl Snaps {
 
     /// Keeps follower `from`'s answer about file `snap` of `group` for the
     /// transfer being sent to it (dropped when none is).
-    pub(crate) fn answer(&self, from: NodeId, group: GroupId, snap: SnapId, offset: u64) {
+    pub(crate) fn answer(
+        &self,
+        from: NodeId,
+        group: GroupId,
+        snap: SnapId,
+        offset: u64,
+        kind: HaveKind,
+    ) {
         if !crate::node::lock(&self.queue).1.contains(&(from, group)) {
             return;
         }
-        {
+        if kind == HaveKind::Written {
+            // Only how far it got: the newest (largest) counts.
+            let mut w = crate::node::lock(&self.written);
+            let e = w.entry((from, group, snap.id)).or_insert((snap, 0));
+            if e.0 != snap {
+                *e = (snap, 0);
+            }
+            e.1 = e.1.max(offset);
+        } else {
             let mut a = crate::node::lock(&self.answers);
             let q = a.entry((from, group, snap.id)).or_default();
             if q.len() >= 16 {
                 q.pop_front();
             }
-            q.push_back((snap, offset));
+            q.push_back((snap, offset, kind));
         }
         self.answers_cv.notify_all();
+    }
+
+    /// What follower `to` last said it wrote of file `id` of `group`, taken.
+    pub(crate) fn take_written(
+        &self,
+        to: NodeId,
+        group: GroupId,
+        id: u64,
+    ) -> Option<(SnapId, u64)> {
+        crate::node::lock(&self.written).remove(&(to, group, id))
     }
 
     /// The answers kept for the transfer of file `id` of `group` to `to`,
@@ -1039,7 +994,7 @@ impl Snaps {
         to: NodeId,
         group: GroupId,
         id: u64,
-    ) -> VecDeque<(SnapId, u64)> {
+    ) -> VecDeque<(SnapId, u64, HaveKind)> {
         crate::node::lock(&self.answers)
             .remove(&(to, group, id))
             .unwrap_or_default()
@@ -1102,6 +1057,8 @@ impl Snaps {
             return 0;
         }
         q.bytes += n;
+        self.queued_peak
+            .fetch_max(q.bytes as u64, Ordering::Relaxed);
         q.items.push_back(c);
         drop(q);
         self.chunks_cv.notify_all();
@@ -1158,8 +1115,14 @@ impl Snaps {
                         .0;
                 }
             };
+            let delay = self.write_delay_ms.load(Ordering::Relaxed);
+            if delay > 0 && c.offer.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
             let answer = match c.offer {
-                Some(o) => Some(self.offer(c.from, c.group, o, now())),
+                Some((snap, hash, start, window)) => {
+                    Some(self.offer_with(c.from, c.group, (snap, hash, start), window, now()))
+                }
                 None => self.receive(&c, now()).1,
             };
             if let Some(a) = answer {
@@ -1234,6 +1197,7 @@ impl Snaps {
         crate::node::lock(&self.restoring).remove(&group);
         crate::node::lock(&self.outgoing).remove(&group);
         crate::node::lock(&self.answers).retain(|(_, g, _), _| *g != group);
+        crate::node::lock(&self.written).retain(|(_, g, _), _| *g != group);
     }
 
     /// Whether a transfer of `group` to `to` is queued or being sent.
@@ -1356,7 +1320,7 @@ mod tests {
         // The log's baseline (1 ms), then quiet syncs: faster each step.
         let r0 = write_after(&mut w, Duration::from_millis(1));
         let r1 = write_after(&mut w, Duration::from_millis(1));
-        assert_eq!(r1, r0 + (1 << 30) / BUILD_RAMP_STEPS);
+        assert_eq!(r1, r0 + (1 << 30) / sprig_common::diskpace::RAMP_STEPS);
         // 8 ms (7 over the baseline, past the 5 ms target): a quarter off.
         let r2 = write_after(&mut w, Duration::from_millis(8));
         assert_eq!(r2, r1 - r1 / 4);
@@ -1368,13 +1332,13 @@ mod tests {
         syncs.end(Duration::from_millis(30));
         let r4 = write_after(&mut w, Duration::from_millis(1));
         assert_eq!(r4, r3 / 2);
-        assert_eq!(w.slowed, 3);
+        assert_eq!(w.pacer.slowed, 3);
         // A log sync running when a step syncs: the step lets it end
         // first, but waits 20 ms at most for a sync that doesn't.
         syncs.begin();
-        let before = w.yielded;
+        let before = w.pacer.yielded;
         w.write_all(&step).unwrap();
-        let waited = w.yielded.saturating_sub(before);
+        let waited = w.pacer.yielded.saturating_sub(before);
         assert!(
             waited >= Duration::from_millis(19) && waited < Duration::from_millis(200),
             "{waited:?}"
@@ -1444,6 +1408,68 @@ mod tests {
             Item::SnapHave { offset, .. } => *offset,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn kind(it: &Item) -> HaveKind {
+        match it {
+            Item::SnapHave { kind, .. } => *kind,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A follower confirms what it wrote to a sender whose offer gave a
+    /// window, every quarter of it and at the end, and says so in its
+    /// answers; to an offer without one (an older build's) it confirms
+    /// nothing and answers as before (SE1528).
+    #[test]
+    fn a_follower_confirms_what_it_writes_when_its_sender_asks() {
+        let store = snaps("confirm");
+        let now = std::time::Instant::now();
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut fp = Fingerprint::default();
+        fp.update(&data);
+        let snap = SnapId {
+            id: 3,
+            total: 1000,
+            index: 40,
+            term: 2,
+            epoch: 99,
+        };
+        // A window of 400 bytes: confirmed every 100.
+        let a = store.offer_with(1, 7, (snap, fp.finish(), true), 400, now);
+        assert_eq!((have(&a), kind(&a)), (0, HaveKind::Confirming));
+        let mut confirmed = Vec::new();
+        for at in (0..1000).step_by(50) {
+            let (wrote, answer) =
+                store.receive(&chunk(1, 3, at as u64, 1000, &data[at..at + 50]), now);
+            assert_eq!(wrote, 50);
+            if let Some(a) = answer {
+                assert_eq!(kind(&a), HaveKind::Written);
+                confirmed.push(have(&a));
+            }
+        }
+        assert_eq!(
+            confirmed,
+            vec![100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+        );
+        assert!(store.has(7, 3, 1000, Some(1)));
+        // Without a window: no confirmation, plain answers.
+        let other = SnapId { id: 4, ..snap };
+        let a = store.offer(1, 7, (other, fp.finish(), true), now);
+        assert_eq!((have(&a), kind(&a)), (0, HaveKind::Plain));
+        for at in (0..1000).step_by(50) {
+            let (wrote, answer) =
+                store.receive(&chunk(1, 4, at as u64, 1000, &data[at..at + 50]), now);
+            assert_eq!((wrote, answer.is_none()), (50, true));
+        }
+        assert!(store.has(7, 4, 1000, Some(1)));
+        // A gap is still told where it stands (not a confirmation).
+        let third = SnapId { id: 5, ..snap };
+        let _ = store.offer_with(1, 7, (third, fp.finish(), true), 400, now);
+        let _ = store.receive(&chunk(1, 5, 0, 1000, &data[..50]), now);
+        let (_, answer) = store.receive(&chunk(1, 5, 100, 1000, &data[100..150]), now);
+        let a = answer.expect("told where it stands");
+        assert_eq!((have(&a), kind(&a)), (50, HaveKind::Confirming));
     }
 
     /// A file its sender offered keeps its bytes when chunks go missing:

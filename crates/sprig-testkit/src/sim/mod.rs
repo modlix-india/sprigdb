@@ -51,15 +51,30 @@
 //!
 //! `SPRIG_SIM_TRACE=1` prints every run's trace (run with `--nocapture`).
 //!
+//! `SPRIG_SIM_REPEAT=<n>` runs every case and seed `n` times and compares
+//! the traces: each run that differs from the first prints the "not
+//! deterministic" warning, and the suite ends with one line counting the
+//! seeds that gave more than one trace (and fails if there are any). With
+//! `SPRIG_TEST_LOG_DIR` set, the
+//! traces of such a seed are written to
+//! `$SPRIG_TEST_LOG_DIR/determinism/<suite>/<seed>-<run>.trace` for diffing.
+//!
 //! # Determinism
 //!
 //! The first seed of every run, and every failing seed, runs twice; a
-//! different trace is a determinism bug (`simulate` step 5). tokio's
-//! `select!` picks among ready branches at random: with
-//! `RUSTFLAGS="--cfg tokio_unstable"` the harness seeds that choice too
-//! and a trace mismatch fails the test; without it a mismatch is only
-//! printed as a warning. Simulation code in this crate uses `biased`
-//! selects.
+//! different trace is a determinism bug (`simulate` step 5). On the first
+//! seed a mismatch fails the test; on a failing seed it marks the failure
+//! "(NOT deterministic)". A suite that can't be deterministic yet says so
+//! with [`Sim::check_determinism`]`(false)`.
+//!
+//! Where tokio itself picks at random, the harness can't seed it without
+//! `RUSTFLAGS="--cfg tokio_unstable"` (which seeds tokio's generator): an
+//! unbiased `select!` with several branches ready, and a `watch` channel's
+//! wake-up order when several tasks wait on it. A `HashMap` iterates in an
+//! order that differs per map and per run. Code a simulation runs must not
+//! let these reach what it does: simulation code in this crate uses
+//! `biased` selects, `BTreeMap`s, and wakes waiters through
+//! [`net::Changes`] (a `Notify`, first come first woken).
 //!
 //! **Why not madsim.** madsim's replacement crates trail the versions SprigDB pins (madsim-etcd-client
 //! 0.7 wraps etcd-client 0.18, SprigDB uses 0.21), nothing simulates
@@ -112,6 +127,8 @@ pub const SEEDS_VAR: &str = "SPRIG_SIM_SEEDS";
 pub const SEED_BASE_VAR: &str = "SPRIG_SIM_SEED_BASE";
 /// Set to print every run's trace (with `--nocapture`).
 pub const TRACE_VAR: &str = "SPRIG_SIM_TRACE";
+/// Runs per seed for the determinism sweep (default 1: no sweep).
+pub const REPEAT_VAR: &str = "SPRIG_SIM_REPEAT";
 /// `testkit.sim_seeds`: seeds per suite when neither the suite nor
 /// `SPRIG_SIM_SEEDS` says.
 pub const DEFAULT_SEEDS: u64 = 200;
@@ -579,8 +596,18 @@ impl Sim {
         }
         let mut checked = false;
         let print = skip::flag(TRACE_VAR);
+        let repeat = skip::var(REPEAT_VAR)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1);
+        let (mut swept, mut differing) = (0usize, Vec::new());
         for case in cases {
             let out = self.run_once(case.seed, &case.plan, &body);
+            if repeat > 1 {
+                swept += 1;
+                if !self.repeats_agree(&out, &case.plan, &body, repeat) {
+                    differing.push(case.seed);
+                }
+            }
             if print {
                 eprintln!(
                     "sim {} seed {}: {:?}\n{}",
@@ -592,37 +619,108 @@ impl Sim {
             }
             if self.check_determinism && !checked {
                 checked = true;
-                self.compare_reruns(&out, &case.plan, &body);
+                if let Err(msg) = self.compare_reruns(&out, &case.plan, &body) {
+                    panic!(
+                        "{msg}\n  replay: {SEED_VAR}={} cargo test <this test> (with {REPEAT_VAR}=4 and \
+                         {}=<dir> to keep the traces)",
+                        case.seed,
+                        skip::LOG_DIR
+                    );
+                }
             }
             if let Err(msg) = &out.result {
                 self.report_failure(&case, msg, &out, &body);
             }
         }
+        if repeat > 1 {
+            eprintln!(
+                "sim {}: determinism: {swept} case(s) x {repeat} runs, {} gave more than one trace{}",
+                self.suite,
+                differing.len(),
+                if differing.is_empty() {
+                    String::new()
+                } else {
+                    format!(": seeds {differing:?}")
+                }
+            );
+            assert!(
+                differing.is_empty(),
+                "sim {}: seeds {differing:?} are not deterministic",
+                self.suite
+            );
+        }
     }
 
-    fn compare_reruns<F, Fut>(&self, first: &RunOutcome, plan: &FaultPlan, body: &F) -> bool
+    /// The determinism sweep of one seed: `runs - 1` more runs of `first`'s
+    /// seed and plan; `false` (after a warning per differing run, and the
+    /// traces written when `SPRIG_TEST_LOG_DIR` is set) if any trace or
+    /// result differs from the first.
+    fn repeats_agree<F, Fut>(
+        &self,
+        first: &RunOutcome,
+        plan: &FaultPlan,
+        body: &F,
+        runs: usize,
+    ) -> bool
+    where
+        F: Fn(World, FaultPlan) -> Fut,
+        Fut: Future<Output = SimResult>,
+    {
+        let mut differ = Vec::new();
+        for i in 1..runs {
+            let again = self.run_once(first.seed, plan, body);
+            if again.digest == first.digest && again.result == first.result {
+                continue;
+            }
+            eprintln!(
+                "warning: sim {}: seed {} is not deterministic: run {i} of {runs} differs at {:?}",
+                self.suite,
+                first.seed,
+                trace::first_difference(&first.trace, &again.trace)
+            );
+            differ.push((i, again));
+        }
+        if differ.is_empty() {
+            return true;
+        }
+        if let Some(base) = skip::var(skip::LOG_DIR) {
+            let dir = PathBuf::from(base).join("determinism").join(&self.suite);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let all = std::iter::once((0, first)).chain(differ.iter().map(|(i, o)| (*i, o)));
+                for (i, o) in all {
+                    let _ = std::fs::write(
+                        dir.join(format!("{}-{i}.trace", first.seed)),
+                        o.trace.join("\n"),
+                    );
+                }
+            }
+        }
+        false
+    }
+
+    /// Runs `first`'s seed and plan again: `Err` (after printing it) if the
+    /// trace or the result differs.
+    fn compare_reruns<F, Fut>(
+        &self,
+        first: &RunOutcome,
+        plan: &FaultPlan,
+        body: &F,
+    ) -> Result<(), String>
     where
         F: Fn(World, FaultPlan) -> Fut,
         Fut: Future<Output = SimResult>,
     {
         let again = self.run_once(first.seed, plan, body);
         if again.digest == first.digest && again.result == first.result {
-            return true;
+            return Ok(());
         }
         let diff = trace::first_difference(&first.trace, &again.trace);
         let msg = format!(
             "sim {}: seed {} is not deterministic: traces differ at {diff:?}",
             self.suite, first.seed
         );
-        #[cfg(tokio_unstable)]
-        panic!("{msg}\n  replay: {SEED_VAR}={}", first.seed);
-        #[cfg(not(tokio_unstable))]
-        {
-            eprintln!(
-                "warning: {msg}\n  (built without --cfg tokio_unstable, tokio's select! order isn't seeded)"
-            );
-            false
-        }
+        eprintln!("warning: {msg}");
+        Err(msg)
     }
 
     fn report_failure<F, Fut>(
@@ -636,7 +734,7 @@ impl Sim {
         F: Fn(World, FaultPlan) -> Fut,
         Fut: Future<Output = SimResult>,
     {
-        let deterministic = self.compare_reruns(out, &case.plan, body);
+        let deterministic = self.compare_reruns(out, &case.plan, body).is_ok();
         let shrunk = if case.plan.is_empty() {
             case.plan.clone()
         } else {

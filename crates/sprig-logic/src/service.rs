@@ -523,18 +523,29 @@ async fn computed_dependents(
     prev: &ModuleRow,
     f: &sprig_logic_compile::Function,
     cols: &StaticColumns,
+    engine: Option<&[(String, String)]>,
 ) -> Result<Vec<String>> {
     let Some(active) = prev.active_version else {
         return Ok(Vec::new());
     };
     // Only columns that still exist: a dropped column leaves its binding.
+    // An engine database's columns are the engine catalog's (SE1783: the
+    // shard schema's, empty there, left every column out, so a version
+    // with other parameters deployed over computed columns).
+    let exists = |t: &str, col: &str| match engine {
+        Some(e) => {
+            let (t, col) = (t.to_lowercase(), col.to_lowercase());
+            e.iter().any(|(a, b)| *a == t && *b == col)
+        }
+        None => sprig_logic_compile::Columns::column(cols, t, col).is_some(),
+    };
     let columns: Vec<String> = crate::drop::computed_columns(c, store, prev.module_id)
         .await?
         .into_iter()
         .map(|(_, n)| n)
         .filter(|n| match n.split_once('.') {
             Some(("?", _)) | None => true,
-            Some((t, col)) => sprig_logic_compile::Columns::column(cols, t, col).is_some(),
+            Some((t, col)) => exists(t, col),
         })
         .collect();
     if columns.is_empty() {
@@ -604,6 +615,11 @@ pub struct At<'a> {
     /// engine-tier version gets no wrapper routines there; the gateway
     /// answers its `CALL` and `SELECT f(...)` from the records.
     pub no_mariadb: bool,
+    /// An engine database's columns, as (table, column) in lower case:
+    /// which computed columns made from a function still exist (MariaDB's
+    /// `information_schema` has none of them). `None`: the shard schema's
+    /// columns tell.
+    pub engine_columns: Option<Vec<(String, String)>>,
 }
 
 /// Streams by name: what a compiled `db.publish` writes, or why it can't.
@@ -719,7 +735,15 @@ pub async fn deploy_at(
     }
     let computed_notes = match (&previous, &compiled.ir) {
         (Some(prev), Some(f)) if d.kind == Kind::Function => {
-            computed_dependents(t.catalog, &store, prev, f, cols).await?
+            computed_dependents(
+                t.catalog,
+                &store,
+                prev,
+                f,
+                cols,
+                at.engine_columns.as_deref(),
+            )
+            .await?
         }
         _ => Vec::new(),
     };

@@ -1,8 +1,9 @@
 //! Logic functions from MongoDB and Redis through a live gateway:
 //! `db.runCommand({sprigCall: ...})` through the Rust `mongodb` driver and
 //! `FCALL` / `FCALL_RO` through the `redis` crate, of JavaScript and Lua
-//! functions; exposure, transactions, read-only calls, and Redis's own Lua
-//! library functions found first. On SprigDB's storage engine every
+//! functions; exposure, transactions (a call inside a MongoDB transaction
+//! or Redis `MULTI` is refused on the engine, SE1787), read-only calls, and
+//! Redis's own Lua library functions found first. On SprigDB's storage engine every
 //! version runs in the engine tier: the deploy notes say `tier engine`,
 //! and `SPRIG_TIER = 'mariadb'` is refused with 39868 (docs/sql/logic.md;
 //! code compiled into MariaDB was the earlier MariaDB layout's).
@@ -237,9 +238,10 @@ async fn mongo_and_redis_call_logic_functions() {
         .unwrap_err();
     assert_eq!(code_of(&e), 39874, "unknown parameter: {e}");
     checks += 3;
-    // In a transaction the call joins it: aborted, nothing is written
-    // (docs/data-models/logic.md, "Call them from other protocols"). A
-    // failure here is kept for the end, so the Redis half still runs.
+    // Inside a transaction the call is refused (263): a MongoDB transaction
+    // on the engine is the document store's, which the function's SQL
+    // can't join (docs/data-models/logic.md, "Call from MongoDB and Redis";
+    // SE1787). Nothing is written; the call runs outside it.
     let mut failed: Vec<String> = Vec::new();
     let mut session = client.start_session().await.unwrap();
     session.start_transaction().await.unwrap();
@@ -247,35 +249,24 @@ async fn mongo_and_redis_call_logic_functions() {
         .run_command(doc! {"sprigCall": "place", "args": [501, 7, 1]})
         .session(&mut session)
         .await;
-    match r {
-        Ok(r) => {
-            assert_eq!(
-                bson_f64(r.get_document("result").unwrap().get("placed").unwrap()),
-                501.0
-            );
-            session.abort_transaction().await.unwrap();
-            let n: Vec<u64> = my
-                .query(format!("SELECT COUNT(*) FROM {DB}.orders WHERE id = 501"))
-                .await
-                .unwrap();
-            assert_eq!(n, [0], "the aborted transaction's call wrote nothing");
-            session.start_transaction().await.unwrap();
-            mdb.run_command(doc! {"sprigCall": "place", "args": [502, 7, 1]})
-                .session(&mut session)
-                .await
-                .unwrap();
-            session.commit_transaction().await.unwrap();
-            checks += 2;
-        }
-        Err(e) => {
-            let _ = session.abort_transaction().await;
-            failed.push(format!("sprigCall inside a transaction joins it: {e}"));
-            // The committed call the rest counts on.
-            call(doc! {"sprigCall": "place", "args": [502, 7, 1]})
-                .await
-                .unwrap();
-        }
+    let _ = session.abort_transaction().await;
+    match &r {
+        Err(e) if code_of(e) == 263 => {}
+        other => failed.push(format!(
+            "sprigCall inside a transaction is refused with 263: {other:?}"
+        )),
     }
+    let n: Vec<u64> = my
+        .query(format!("SELECT COUNT(*) FROM {DB}.orders WHERE id = 501"))
+        .await
+        .unwrap();
+    if n != [0] {
+        failed.push(format!("the refused call wrote nothing: {n:?}"));
+    }
+    call(doc! {"sprigCall": "place", "args": [502, 7, 1]})
+        .await
+        .unwrap();
+    checks += 2;
     call(doc! {"sprigCall": "place", "args": [503, 8, 1]})
         .await
         .unwrap();
@@ -375,7 +366,9 @@ async fn mongo_and_redis_call_logic_functions() {
         .unwrap_err();
     assert!(e.to_string().contains("Function not found"), "{e}");
     checks += 3;
-    // MULTI: FCALL joins EXEC's transaction; FCALL_RO can't.
+    // MULTI: FCALL of a logic function is refused (EXEC's transaction is the
+    // key-value store's, which the function's SQL can't join; SE1787), and
+    // nothing of it is written; so is FCALL_RO.
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("FCALL")
@@ -391,9 +384,9 @@ async fn mongo_and_redis_call_logic_functions() {
         .query(format!("SELECT COUNT(*) FROM {DB}.orders WHERE id = 603"))
         .await
         .unwrap();
-    if v.is_err() || n != [1] {
+    if !v.as_ref().is_err_and(|e| e.to_string().contains("MULTI")) || n != [0] {
         failed.push(format!(
-            "FCALL inside MULTI joins EXEC's transaction: {v:?}, {n:?} rows"
+            "FCALL inside MULTI is refused, writing nothing: {v:?}, {n:?} rows"
         ));
     }
     let mut pipe = redis::pipe();

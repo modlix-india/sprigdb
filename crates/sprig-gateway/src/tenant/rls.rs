@@ -1546,9 +1546,14 @@ pub async fn tree_binding(ts: &TenantSession, cat: &TenantCatalog) -> Result<Tre
 pub enum DocPolicies {
     /// No policy binds the session there.
     Unbound,
-    /// Bound, and an applying policy has no MongoDB form (it was written in
-    /// SQL) or a session value it needs is missing: no document shows.
+    /// Bound, and the policies can't be evaluated on documents (a session
+    /// value they need is missing, or a policy written in SQL the engine
+    /// can't evaluate): no document shows.
     Hidden,
+    /// Bound, and an applying policy was written in SQL (it has no
+    /// MongoDB form): a document shows when the policies' SQL condition,
+    /// evaluated on the collection's table, is true for it (SE1781).
+    Checked(sprig_doc::docstore::guard::DocCheck),
     /// A document shows when one of `permissive` and all of `restrictive`
     /// match it (none permissive: none shows).
     Filters {
@@ -1566,6 +1571,7 @@ impl DocPolicies {
         match self {
             Self::Unbound => true,
             Self::Hidden => false,
+            Self::Checked(c) => (c.check)(d),
             Self::Filters {
                 permissive,
                 restrictive,
@@ -1606,7 +1612,8 @@ pub fn doc_policies(
             permissive,
             restrictive,
         },
-        _ => DocPolicies::Hidden,
+        _ => sql_doc_check(ts, cat, rls, &values, object, cmd::SELECT, Clause::Using)
+            .map_or(DocPolicies::Hidden, DocPolicies::Checked),
     }
 }
 
@@ -1706,9 +1713,11 @@ pub fn doc_views(ts: &TenantSession, cat: &TenantCatalog, rls: Option<&SessionRl
 /// The document store's row guard for a session whose compiled policies
 /// are `rls`: for every collection whose policies bind the session, each
 /// command's `USING` and `WITH CHECK` as the policies' MongoDB forms,
-/// bound to the session's values. A policy without a MongoDB form (written
-/// in SQL) can't be evaluated on documents, so the combination it is part
-/// of lets nothing through. `None` when no collection binds the session.
+/// bound to the session's values. A combination with a policy written in
+/// SQL (no MongoDB form) is its SQL condition evaluated on each document
+/// as the collection's row ([`sql_doc_check`]; it was "nothing passes"
+/// before SE1781); one the engine can't evaluate still lets nothing
+/// through. `None` when no collection binds the session.
 #[must_use]
 pub fn doc_guard(
     ts: &TenantSession,
@@ -1731,7 +1740,7 @@ pub fn doc_guard(
     }
     let values = SessionValues::of(ts, cat);
     let lookup = |k: &str| values.mongo_value(k);
-    let filter = |t: &TableRls, c: u8, k: Clause| -> Filter {
+    let filter = |object: u32, t: &TableRls, c: u8, k: Clause| -> Filter {
         let comb = t.combination(c, k);
         let compile =
             |terms: &[sprig_auth::authz::rls::Term<'_>]| -> Option<Vec<sprig_doc::filter::Pred>> {
@@ -1754,8 +1763,15 @@ pub fn doc_guard(
             (Some(permissive), Some(restrictive)) => Filter {
                 permissive,
                 restrictive,
+                checked: None,
             },
-            _ => Filter::hidden(),
+            // A policy written in SQL: the combination's SQL condition,
+            // evaluated on each document as the collection's row.
+            _ => sql_doc_check(ts, cat, rls, &values, ObjectId(u64::from(object)), c, k)
+                .map_or_else(Filter::hidden, |check| Filter {
+                    checked: Some(check),
+                    ..Filter::default()
+                }),
         }
     };
     let colls = bound
@@ -1764,16 +1780,100 @@ pub fn doc_guard(
             (
                 object,
                 Arc::new(CollPolicies {
-                    select: filter(t, cmd::SELECT, Clause::Using),
-                    update_using: filter(t, cmd::UPDATE, Clause::Using),
-                    update_check: filter(t, cmd::UPDATE, Clause::Check),
-                    delete_using: filter(t, cmd::DELETE, Clause::Using),
-                    insert_check: filter(t, cmd::INSERT, Clause::Check),
+                    select: filter(object, t, cmd::SELECT, Clause::Using),
+                    update_using: filter(object, t, cmd::UPDATE, Clause::Using),
+                    update_check: filter(object, t, cmd::UPDATE, Clause::Check),
+                    delete_using: filter(object, t, cmd::DELETE, Clause::Using),
+                    insert_check: filter(object, t, cmd::INSERT, Clause::Check),
                 }),
             )
         })
         .collect();
     Some(Arc::new(RowGuard::new(colls)))
+}
+
+/// The qualifier a collection's SQL condition is rendered with.
+const DOC_QUAL: &str = "`__sprig_doc`";
+
+/// The policies of collection `object` binding the session for command
+/// `bit` and `clause`, one of them written in SQL, as a check of
+/// documents: the combination's condition as the SQL path renders it (the
+/// session's values bound), compiled over the collection's table (`_id`,
+/// `doc`, `_types`: [`crate::engine::collection`]) and evaluated on each
+/// document's row there. A document passes only when the condition is
+/// true for it; one it can't be evaluated on (an error) doesn't. `None`
+/// when the condition can't be rendered (a session value it needs is
+/// missing) or the engine can't compile it (a subquery, a function it
+/// doesn't have): the caller then shows nothing.
+fn sql_doc_check(
+    ts: &TenantSession,
+    cat: &TenantCatalog,
+    rls: &SessionRls,
+    values: &SessionValues,
+    object: ObjectId,
+    bit: u8,
+    clause: Clause,
+) -> Option<sprig_doc::docstore::guard::DocCheck> {
+    use crate::engine::collection;
+    let obj = cat.objects.get(object)?;
+    if !rls.tables.contains_key(&object) {
+        return None;
+    }
+    let lex = LexOptions::mariadb();
+    let none = HashSet::new();
+    let temp = |_: Option<&str>, _: &str| false;
+    let r = Resolve::new(
+        cat,
+        rls,
+        None,
+        ts.lower_case_table_names(),
+        &temp,
+        values,
+        lex,
+        &none,
+    );
+    // The collection's key (`Resolver::protected` finds tables by name).
+    let key = {
+        let mut keys = r.keys.borrow_mut();
+        keys.push(object);
+        keys.len() - 1
+    };
+    let text = r.row_condition(key, bit, clause, DOC_QUAL).ok()?;
+    // Compiled as the SQL path compiles a statement's conditions over the
+    // collection's table (the planner's scalar resolver, then `sprig_exec`),
+    // in a MariaDB session at the server's defaults.
+    let name = DOC_QUAL.trim_matches('`');
+    let def = collection::table_def(obj.db_id, name, 0)?;
+    let sql = format!("SELECT 1 FROM {DOC_QUAL} WHERE ({text})");
+    let mut stmts =
+        sqlparser::parser::Parser::parse_sql(&sprig_plan::dialect::SprigMySql, &sql).ok()?;
+    let (Some(sqlparser::ast::Statement::Query(q)), true) = (stmts.pop(), stmts.is_empty()) else {
+        return None;
+    };
+    let sqlparser::ast::SetExpr::Select(sel) = *q.body else {
+        return None;
+    };
+    let cond = sel.selection.clone()?;
+    let mut session = sprig_exec::Session::new(sprig_exec::Persona::MariaDb);
+    session.fold_constants = true;
+    let table = crate::engine::general::names::plan_table(&def, "");
+    let mem = sprig_plan::mem::MemDb::new("");
+    let storage: Arc<dyn sprig_plan::access::Storage> = Arc::new(mem.clone());
+    let planner = sprig_plan::Planner::new(&mem, storage, &session);
+    let (x, read) = planner.scalar(&table, &cond).ok()?;
+    let compiled = sprig_exec::compile(&x, &session).ok()?;
+    let read: Vec<bool> = (0..def.columns.len()).map(|c| read.contains(&c)).collect();
+    let check = move |d: &bson::Document| -> bool {
+        let Ok(row) = collection::doc_row(d, &read) else {
+            return false;
+        };
+        let mut ctx = sprig_exec::Ctx::new(&session);
+        compiled.eval_bool(&mut ctx, &row).unwrap_or(false)
+    };
+    Some(sprig_doc::docstore::guard::DocCheck {
+        check: Arc::new(check),
+        text,
+    })
 }
 
 /// A policy's MongoDB form (relaxed extended JSON) as a filter document.

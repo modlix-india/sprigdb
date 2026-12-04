@@ -1479,6 +1479,94 @@ fn a_unit_of_several_gb_goes_in_chunks() {
     copy_to_a_new_replica("gb", mb, rate);
 }
 
+/// SE1528: a new replica whose disk writes snapshot chunks slower than its
+/// leader sends them (20 MB/s against an unpaced sender) holds the sender
+/// back: at most the window (8 MiB) is ever on its way or waiting for the
+/// replica's receive thread, the sender waits for the replica's
+/// confirmations, the copy is whole, and the leader's other unit commits
+/// as usual meanwhile. Before, the chunks piled up in the leader (in the
+/// TCP transport's queue, up to 4 GiB a peer) and here in the replica's
+/// receive queue until its driver itself stalled at 64 MiB.
+#[test]
+fn a_slow_follower_holds_its_snapshot_sender_back() {
+    let mut c = Cluster::new("slow-follower");
+    let (ua, ub) = (
+        Engine::unit_of_tenant(TENANT + 60),
+        Engine::unit_of_tenant(TENANT + 61),
+    );
+    let l = lead_both(&c, ua, ub);
+    fill(&c, ua, TENANT + 60, 32);
+    let last = c.replicas[&l].node.node().committed(ua.0);
+    for id in VOTERS {
+        until("the log trimmed", || {
+            let r = &c.replicas[&id];
+            let _ = r.engine.checkpoint();
+            r.node
+                .node()
+                .log_first_index(ua.0)
+                .is_none_or(|f| f > last.saturating_sub(2))
+                .then_some(())
+        });
+    }
+    c.start(4);
+    // 1 MiB chunks at about 20 MB/s.
+    c.replicas[&4]
+        .node
+        .node()
+        .set_snapshot_write_delay(Duration::from_millis(50));
+    let before = c.replicas[&l].node.node().stats();
+    let started = Instant::now();
+    add_learner(&c, ua, 4);
+    let want = c.replicas[&l].engine.unit_checksum(ua).unwrap();
+    let mut worst = Duration::ZERO;
+    let mut i = 0u64;
+    while c.replicas[&4].engine.unit_checksum(ua).unwrap() != want {
+        assert!(
+            started.elapsed() < Duration::from_secs(300),
+            "the slow replica never caught up"
+        );
+        let t0 = Instant::now();
+        c.put(ub, &key(TENANT + 61, i), b"w");
+        worst = worst.max(t0.elapsed());
+        i += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = c.replicas[&l].node.node().stats();
+    let got = c.replicas[&4].node.node().stats();
+    let window = RaftConfig::default().snapshot_window_bytes as u64;
+    let chunk = RaftConfig::default().snapshot_chunk_bytes as u64;
+    eprintln!(
+        "slow follower: copied in {:?}; leader waited {} times, at most {} bytes on the way; the replica queued at most {} bytes; other unit's slowest commit {worst:?}",
+        started.elapsed(),
+        after.snapshot_window_waits - before.snapshot_window_waits,
+        after.snapshot_on_the_way_peak,
+        got.snapshot_chunks_queued_peak,
+    );
+    assert!(
+        after.snapshot_window_waits > before.snapshot_window_waits,
+        "the sender waited for its follower"
+    );
+    assert!(
+        after.snapshot_on_the_way_peak <= window,
+        "on the way at once: {} > {window}",
+        after.snapshot_on_the_way_peak
+    );
+    assert!(
+        got.snapshot_chunks_queued_peak <= window + chunk,
+        "queued at the replica: {}",
+        got.snapshot_chunks_queued_peak
+    );
+    assert_eq!(
+        got.snapshot_bytes_received,
+        after.snapshot_bytes_sent - before.snapshot_bytes_sent,
+        "every chunk arrived once"
+    );
+    assert!(
+        worst < Duration::from_secs(2),
+        "the leader's other unit waited {worst:?} for a commit"
+    );
+}
+
 /// Snapshot transfers that start over after a break (SE997's behaviour).
 fn no_resume(_id: u64) -> RaftConfig {
     RaftConfig {
@@ -2201,26 +2289,30 @@ fn slow_restore(name: &str, tenant: u64) -> (bool, u64, u64, u64) {
         .node()
         .set_restore_delay(Duration::from_secs(3));
     let started = Instant::now();
-    let mut i = 0u64;
-    let caught_up = loop {
+    // A fixed amount of log while the replica receives and restores (600
+    // KiB: past the 64 KiB pin, far below the ~8 MB snapshot), not "until it
+    // caught up": on a loaded host a slow catch-up made the writes go on
+    // until the log above the snapshot passed the snapshot's own size, and
+    // the leader rightly built a second one (m10follow, SE1535).
+    let writes: u64 = 600;
+    for i in 0..writes {
         c.put(unit, &key(tenant, 1 << 31 | i), &[5u8; 1024]);
         if i.is_multiple_of(50) {
             let l = c.leader(unit);
             let _ = c.replicas[&l].engine.checkpoint();
         }
-        if i > 400
-            && c.try_get(away, &key(tenant, 1 << 31 | (i - 5)))
-                .ok()
-                .flatten()
-                .is_some()
-        {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let i = writes;
+    let last = key(tenant, 1 << 31 | (writes - 1));
+    let caught_up = loop {
+        if c.try_get(away, &last).ok().flatten().is_some() {
             break true;
         }
-        if started.elapsed() > Duration::from_secs(90) {
+        if started.elapsed() > Duration::from_secs(180) {
             break false;
         }
-        i += 1;
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
     };
     std::thread::sleep(Duration::from_millis(1500));
     let built = stat(&c, |s| s.snapshots_built) - built0;

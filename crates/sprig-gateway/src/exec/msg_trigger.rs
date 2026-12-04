@@ -86,10 +86,10 @@ pub(crate) const MARK: &str = "/* sprig message trigger ";
 /// How long a trigger's rollout is cached.
 const ROLLOUT_TTL: Duration = Duration::from_secs(5);
 
-type RolloutCache = std::collections::HashMap<
-    (u64, u64),
-    (std::time::Instant, Option<sprig_logic::rollout::Rollout>),
->;
+/// A trigger's rollout (`None`: none) and its module's active version.
+type RolloutEntry = (Option<sprig_logic::rollout::Rollout>, Option<u64>);
+
+type RolloutCache = std::collections::HashMap<(u64, u64), (std::time::Instant, RolloutEntry)>;
 
 /// Triggers' rollouts by tenant and module (`None`: none), read at most
 /// every [`ROLLOUT_TTL`].
@@ -578,8 +578,10 @@ impl PassSession {
     }
 
     /// The trigger's rollout, if it has one (cached).
-    async fn trigger_rollout(&mut self, module: u64) -> Option<sprig_logic::rollout::Rollout> {
-        let ts = self.tenant.as_deref()?;
+    async fn trigger_rollout(&mut self, module: u64) -> RolloutEntry {
+        let Some(ts) = self.tenant.as_deref() else {
+            return (None, None);
+        };
         let tenant = ts.tenant.0;
         if let Ok(m) = ROLLOUTS.lock()
             && let Some((at, r)) = m.get(&(tenant, module))
@@ -588,12 +590,23 @@ impl PassSession {
             return r.clone();
         }
         let svc = Arc::clone(ts.services());
-        let mut conn = svc.records.begin(ts.tenant).await.ok()?;
-        let r = sprig_logic::rollout::get(&mut *conn, module).await.ok()?;
+        let Ok(mut conn) = svc.records.begin(ts.tenant).await else {
+            return (None, None);
+        };
+        let Ok(r) = sprig_logic::rollout::get(&mut *conn, module).await else {
+            return (None, None);
+        };
+        let active = sprig_logic::LogicStore::default()
+            .module_by_id(&mut *conn, module)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.active_version);
+        let e = (r, active);
         if let Ok(mut m) = ROLLOUTS.lock() {
-            m.insert((tenant, module), (std::time::Instant::now(), r.clone()));
+            m.insert((tenant, module), (std::time::Instant::now(), e.clone()));
         }
-        r
+        e
     }
 
     /// The version a run of `event` takes: the worker's (the active one),
@@ -607,8 +620,16 @@ impl PassSession {
         message_id: Option<&str>,
     ) -> (RunRequest, Option<u64>) {
         let module = req.source.module_id;
-        let Some(r) = self.trigger_rollout(module).await else {
-            return (req.clone(), None);
+        let (r, active) = self.trigger_rollout(module).await;
+        let Some(r) = r else {
+            // No rollout: the module's active version, which a worker may
+            // not have read yet right after `ROLLOUT PROMOTE` or a rollback
+            // (SE1786).
+            let mut picked = req.clone();
+            if let Some(a) = active {
+                picked.version = a;
+            }
+            return (picked, None);
         };
         if r.active_version != req.version {
             return (req.clone(), None);

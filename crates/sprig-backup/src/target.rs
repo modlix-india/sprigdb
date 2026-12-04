@@ -2,7 +2,11 @@
 //!
 //! - [`LocalDir`]: a directory (the default for development). A put
 //!   writes a temporary file, syncs it and renames it into place, so an
-//!   object is either whole or absent.
+//!   object is either whole or absent. The directory is usually on the
+//!   node's own disk, beside its Raft log: a large put writes in steps,
+//!   paced on the log's sync delay ([`sprig_common::diskpace`], SE1530), so
+//!   the archive's segments and a backup's chunks never take the disk from
+//!   the unit's commits.
 //! - [`crate::s3::S3Target`]: S3-compatible object storage (AWS S3, OCI
 //!   Object Storage's S3 compatibility API, `MinIO`).
 //!
@@ -75,6 +79,47 @@ impl LocalDir {
     }
 }
 
+/// The most bytes a second the node's local backup writes go at together,
+/// when the Raft log's syncs show no delay (SE1530): under a delay they go
+/// slower ([`sprig_common::diskpace::Pacer`]).
+const LOCAL_WRITE_CAP: u64 = 160 << 20;
+
+/// The pace of every local put of the process: one, so two puts at once
+/// (the archive's segment and a backup's chunk) share it.
+fn local_pacer() -> &'static std::sync::Mutex<sprig_common::diskpace::Pacer> {
+    static P: std::sync::OnceLock<std::sync::Mutex<sprig_common::diskpace::Pacer>> =
+        std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        std::sync::Mutex::new(sprig_common::diskpace::Pacer::new(
+            Arc::clone(sprig_common::diskpace::log_syncs()),
+            LOCAL_WRITE_CAP,
+        ))
+    })
+}
+
+/// Writes `bytes` to `f` in steps of [`sprig_common::diskpace::STEP`], each
+/// paced and synced (SE1530); a short object goes at once. The caller syncs
+/// the file at the end.
+fn write_paced(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let step = usize::try_from(sprig_common::diskpace::STEP).unwrap_or(1 << 20);
+    if bytes.len() <= step {
+        return f.write_all(bytes);
+    }
+    for piece in bytes.chunks(step) {
+        let mut p = local_pacer()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        p.wait(piece.len());
+        f.write_all(piece)?;
+        p.yield_to_log();
+        let t = std::time::Instant::now();
+        f.sync_data()?;
+        p.stepped(t.elapsed());
+    }
+    Ok(())
+}
+
 fn sync_dir(d: &Path) {
     if let Ok(f) = std::fs::File::open(d) {
         let _ = f.sync_all();
@@ -83,7 +128,6 @@ fn sync_dir(d: &Path) {
 
 impl BackupTarget for LocalDir {
     fn put(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        use std::io::Write as _;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = self.path(name)?;
         let dir = p.parent().unwrap_or(&self.root).to_path_buf();
@@ -98,7 +142,7 @@ impl BackupTarget for LocalDir {
         ));
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| err(&format!("create {}", tmp.display()), e))?;
-        f.write_all(bytes)
+        write_paced(&mut f, bytes)
             .and_then(|()| f.sync_all())
             .map_err(|e| err(&format!("write {}", tmp.display()), e))?;
         std::fs::rename(&tmp, &p).map_err(|e| err(&format!("rename {}", p.display()), e))?;
@@ -218,6 +262,10 @@ mod tests {
         t.delete("t1/chunks/x").unwrap();
         assert!(t.get("../etc").is_err());
         assert_eq!(t.list("t1/").unwrap(), vec!["t1/backups/a.json"]);
+        // A large object goes in paced steps and comes back whole.
+        let big: Vec<u8> = (0..(5u32 << 20) + 123).map(|i| (i % 251) as u8).collect();
+        t.put("t1/chunks/big", &big).unwrap();
+        assert_eq!(t.get("t1/chunks/big").unwrap().unwrap(), big);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -14,6 +14,8 @@
 //!   that binds the login           asks about the keys, as the API's guard:
 //!                                  hidden keys read as absent, writes 39363,
 //!                                  KEYS/SCAN filtered, DBSIZE counted in SQL,
+//!                                  FT.* searches inside the engine's search
+//!                                  scope (visible documents only, SE1784),
 //!                                  SORT BY/GET, RANDOMKEY, FLUSHDB 39366
 //! a pipeline                     checked first, then run as one batch, when
 //!                                  no check reads a key (a policy on k alone,
@@ -582,6 +584,10 @@ impl GuardedDb {
                 Err(e) => Step::Answered(frame_of(&e)),
                 Ok(None) => Step::Runs(c.to_vec(), After::Nothing, cur),
                 Ok(Some((_, After::Answer(f)))) => Step::Answered(f),
+                // A search runs only on its own, inside its scope.
+                Ok(Some((_, After::Search(_)))) => Step::Answered(frame_of(&unsupported(
+                    "FT.* inside MULTI on a database with row-level security",
+                ))),
                 Ok(Some((args, after))) => Step::Runs(args, after, cur),
             });
         }
@@ -604,6 +610,8 @@ impl GuardedDb {
                 Err(e) => Step::Answered(frame_of(&e)),
                 Ok(None) => Step::Runs(c.to_vec(), After::Nothing, self.n),
                 Ok(Some((_, After::Answer(f)))) => Step::Answered(f),
+                // A search runs on its own, inside its scope.
+                Ok(Some((_, After::Search(_)))) => return None,
                 Ok(Some((args, after))) => Step::Runs(args, after, self.n),
             });
         }
@@ -643,6 +651,10 @@ impl GuardedDb {
             Err(e) => vec![frame_of(&e)],
             Ok(None) => self.inner.run(&[cmd], resp3).await,
             Ok(Some((_, After::Answer(f)))) => vec![f],
+            // A search: the engine sees only the documents the scope shows.
+            Ok(Some((args, After::Search(scope)))) => {
+                sprig_redis_engine::db::with_scope(scope, self.inner.run(&[&args[..]], resp3)).await
+            }
             Ok(Some((args, after))) => {
                 let frames = self.inner.run(&[&args[..]], resp3).await;
                 self.core.after(self.n, after, frames, &written).await

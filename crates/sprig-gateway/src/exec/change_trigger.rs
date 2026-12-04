@@ -88,6 +88,25 @@ use crate::kafka::changes::{STREAM_FLAG, next_offset, offset_of, pos_before};
 use crate::pipeline::ExecCtx;
 use crate::table_changes::{Event, Watched};
 
+/// A row's rollout key: its primary key as text, `id=7`, or `a=1,b='x'`
+/// for several columns (a string quoted, `'` doubled; `NULL` for none).
+fn rollout_key(key: &Value) -> String {
+    let Value::Object(m) = key else {
+        return key.to_string();
+    };
+    m.iter()
+        .map(|(c, v)| {
+            let v = match v {
+                Value::Null => "NULL".to_owned(),
+                Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+                other => other.to_string(),
+            };
+            format!("{c}={v}")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// How long a run waits for a change when the log has none for it.
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -613,6 +632,33 @@ impl PassSession {
         let tenant = ts.tenant;
         let ep = svc.locator.writer(tenant).await?;
         let mut conn = svc.records.begin(tenant).await?;
+        // A staged rollout (`SPRIG_ROLLOUT`) keeps the trigger's table,
+        // events and `FOR UPDATE OF` columns: the two versions share the
+        // one binding that holds them (docs/sql/logic.md, "Staged
+        // rollouts"; SE1786). Without this check the candidate's events
+        // replaced the active version's.
+        if decl.rollout.is_some() {
+            let store = LogicStore::new(ep.store.schema());
+            if let Some(m) = store
+                .module(&mut *conn, row.db_id.0, decl.kind.as_str(), &decl.name)
+                .await?
+                && m.active_version.is_some()
+                && let Some(b) = store.binding(&mut *conn, m.module_id).await?
+                && (b.events != events.join(",")
+                    || b.when_fields != decl.when_fields
+                    || b.object_id != Some(stream))
+            {
+                let _ = conn.rollback().await;
+                return Err(SprigError::new(
+                    SprigCode::LogicRolloutBlocked,
+                    format!(
+                        "{}: a staged rollout keeps the trigger's table, events and FOR UPDATE \
+                         OF columns; deploy without SPRIG_ROLLOUT to switch at once",
+                        decl.name
+                    ),
+                ));
+            }
+        }
         let deployed = messages::deploy_checked(
             &d,
             signature,
@@ -1247,8 +1293,10 @@ impl PassSession {
                     break 'run err;
                 }
             }
-            // In a rollout, the row's key picks the version.
-            let row_key = e.key.to_string();
+            // In a rollout, the row's key picks the version: its primary
+            // key as text, `id=7` (`a=1,b='x'`), as docs/sql/logic.md
+            // "Staged rollouts" says (SE1786; it was the key's JSON).
+            let row_key = rollout_key(&e.key);
             let (picked, counted) = self.pick_version(req, &json!({"key": row_key}), None).await;
             let started = Instant::now();
             let (ran, logs) = self
@@ -1446,6 +1494,18 @@ mod tests {
             envelope: json!({"source": {"unit": 3, "cts": 99}}),
             pos: Pos { index: 4, seq: 2 },
         }
+    }
+
+    /// The rollout key is the documented `id=7` / `a=1,b='x'` text, in the
+    /// primary key's order, so a key picks the version
+    /// `CRC32(CONCAT(key, ':', module)) % 100 < share` names (SE1786).
+    #[test]
+    fn rollout_keys_are_the_primary_key_as_text() {
+        assert_eq!(rollout_key(&json!({"id": 7})), "id=7");
+        assert_eq!(
+            rollout_key(&json!({"b": "it's", "a": 1, "c": null})),
+            "b='it''s',a=1,c=NULL"
+        );
     }
 
     #[test]

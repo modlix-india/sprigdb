@@ -18,17 +18,18 @@
 //! - **Top-k `MATCH`** (`... ORDER BY score DESC LIMIT n`): with
 //!   `search.max_window` below the number of matches, the administrator's
 //!   statement pages through the copy and answers as with a large window;
-//!   alice's (bound) takes the old path: only her rows, refused past the
-//!   window as before; carol gets a privilege error, not rows.
+//!   alice's (bound) pages through her own rows only; carol gets a
+//!   privilege error, not rows.
 //! - **`LIKE` acceleration** (`search.like_acceleration`): the
 //!   administrator's narrowed `LIKE` answers exactly what the plain scan
 //!   does, including a row written just before; alice's `LIKE` is never
 //!   narrowed and shows only her rows; carol is refused.
-//! - **Redis `HIGHLIGHT`, `SUMMARIZE` and `WITHCURSOR`**: alice's replies
-//!   hold only her keys and her values; her cursor is hers alone (bob and
-//!   the administrator get "Cursor not found").
-//! - **`explain` of `findAndModify`**: alice's counts only her documents,
-//!   MariaDB's plan is refused to her, and nothing is written.
+//! - **Redis `FT.SEARCH` and `WITHCURSOR`**: alice's replies hold only her
+//!   keys and her values; her cursor is hers alone (bob and the
+//!   administrator get "Cursor not found"). `HIGHLIGHT` and `SUMMARIZE`
+//!   answer `SEARCH_UNSUPPORTED` on the engine (docs/connect/redis.md).
+//! - **`explain` of `findAndModify`**: refused to alice (39366, as SQL
+//!   `EXPLAIN` of a protected table is), and nothing is written.
 //! - **`textScore`**: MongoDB's formula, from the document alone: alice's
 //!   score of her document equals the administrator's and doesn't move when
 //!   bob adds rows.
@@ -384,7 +385,7 @@ async fn search_paths_under_row_policies() {
     // The copies have every row.
     for _ in 0..120 {
         let n: Vec<i64> = admin
-            .query("SELECT COUNT(*) FROM items WHERE MATCH (name) AGAINST ('common')")
+            .query("SELECT COUNT(*) FROM items WHERE MATCH (name, body) AGAINST ('common')")
             .await
             .unwrap_or_default();
         if n.first() == Some(&126) {
@@ -399,10 +400,10 @@ async fn search_paths_under_row_policies() {
     let have_settings = std::env::var("SPRIG_TEST_RLS_SETTING").is_ok();
 
     // ---- Top-k MATCH pages through the copy ----
-    let top = "SELECT id, MATCH (name) AGAINST ('common') AS s FROM items \
-               WHERE MATCH (name) AGAINST ('common') ORDER BY s DESC LIMIT 5";
-    let top_filtered = "SELECT id, MATCH (name) AGAINST ('common') AS s FROM items \
-               WHERE MATCH (name) AGAINST ('common') AND id % 3 = 0 ORDER BY s DESC LIMIT 4";
+    let top = "SELECT id, MATCH (name, body) AGAINST ('common') AS s FROM items \
+               WHERE MATCH (name, body) AGAINST ('common') ORDER BY s DESC LIMIT 5";
+    let top_filtered = "SELECT id, MATCH (name, body) AGAINST ('common') AS s FROM items \
+               WHERE MATCH (name, body) AGAINST ('common') AND id % 3 = 0 ORDER BY s DESC LIMIT 4";
     let full: Vec<(i64, f64)> = admin.query(top).await.unwrap();
     let full_f: Vec<(i64, f64)> = admin.query(top_filtered).await.unwrap();
     let alice_full: Vec<(i64, f64)> = al.query(top).await.unwrap();
@@ -437,17 +438,18 @@ async fn search_paths_under_row_policies() {
                 format!("{a} -> {b}")
             });
         }
-        // Alice is bound: the old path, refused past the window, never
-        // bob's rows.
+        // Alice is bound: on the engine her top-k pages through her own
+        // rows too (the policy filters each page), never bob's.
         let r: Result<Vec<(i64, f64)>, _> = al.query(top).await;
         ck.ok(
-            "alice's top-k past the window: refused (39827), no rows",
-            errno(&r) == 39827,
+            "alice's top-k past the window: her rows only",
+            r.as_ref()
+                .is_ok_and(|v| !v.is_empty() && v.iter().all(|x| x.0 < 1000)),
             || format!("{r:?}"),
         );
         let r: Result<Vec<(i64, f64)>, _> = carol
             .query(format!(
-                "SELECT id, MATCH (name) AGAINST ('common') AS s FROM {DB}.items ORDER BY s DESC LIMIT 5"
+                "SELECT id, MATCH (name, body) AGAINST ('common') AS s FROM {DB}.items ORDER BY s DESC LIMIT 5"
             ))
             .await;
         ck.ok(
@@ -566,12 +568,20 @@ async fn search_paths_under_row_policies() {
         ],
     )
     .await;
+    // On the engine `HIGHLIGHT` and `SUMMARIZE` answer SEARCH_UNSUPPORTED
+    // (docs/connect/redis.md): refused, with nothing of bob's.
+    ck.ok(
+        "alice's HIGHLIGHT/SUMMARIZE: SEARCH_UNSUPPORTED on the engine, nothing of bob's",
+        r.as_ref()
+            .is_err_and(|e| e.contains("SEARCH_UNSUPPORTED") && !e.contains("bob")),
+        || format!("{r:?}"),
+    );
+    let r = cmd(&mut alr, &["FT.SEARCH", "rlsp_idx", "shoe"]).await;
     let all = r.as_ref().map(all_strings).unwrap_or_default();
     ck.ok(
-        "alice's HIGHLIGHT/SUMMARIZE: her keys and values only",
+        "alice's FT.SEARCH: her keys and values only",
         r.is_ok()
             && all.iter().any(|x| x == "rlsp:rlsp_alice:1")
-            && all.iter().any(|x| x.contains("<b>shoe</b>"))
             && !all.iter().any(|x| x.contains("bob")),
         || format!("{r:?}"),
     );
@@ -635,43 +645,17 @@ async fn search_paths_under_row_policies() {
                 .await
         }
     };
-    let r = ex(doc! {"_id": 1001}).await;
-    let es = r
-        .as_ref()
-        .ok()
-        .and_then(|d| d.get_document("executionStats").ok().cloned())
-        .unwrap_or_default();
-    ck.ok(
-        "alice's explain of findAndModify on bob's document: nothing matched",
-        es.get_i64("nMatched").ok() == Some(0) && es.get_i64("nReturned").ok() == Some(0),
-        || format!("{r:?}"),
-    );
-    let refused = r.as_ref().is_ok_and(|d| {
-        d.get_document("queryPlanner")
-            .and_then(|q| q.get_document("sprig"))
-            .and_then(|s| s.get_array("statements"))
-            .is_ok_and(|st| {
-                st.iter().all(|x| {
-                    x.as_document()
-                        .and_then(|x| x.get_document("mariadb").ok())
-                        .is_some_and(|m| m.contains_key("refused"))
-                })
-            })
-    });
-    ck.ok(
-        "alice's explain of findAndModify: MariaDB's plan refused to her",
-        refused,
-        || format!("{r:?}"),
-    );
-    let r = ex(doc! {"_id": 1}).await;
-    ck.ok(
-        "alice's explain of findAndModify on her document: one matched",
-        r.as_ref().is_ok_and(|d| {
-            d.get_document("executionStats")
-                .is_ok_and(|e| e.get_i64("nMatched").ok() == Some(1))
-        }),
-        || format!("{r:?}"),
-    );
+    // On the engine `explain` of a collection whose policies bind the user
+    // is refused (39366), as SQL `EXPLAIN` of a protected table is: it would
+    // count documents the user may not see.
+    for (id, what) in [(1001, "bob's"), (1, "her")] {
+        let r = ex(doc! {"_id": id}).await;
+        ck.ok(
+            &format!("alice's explain of findAndModify on {what} document: refused (39366)"),
+            r.as_ref().is_err_and(|e| e.to_string().contains("39366")),
+            || format!("{r:?}"),
+        );
+    }
     let n99 = coll.count_documents(doc! {"n": 99}).await.unwrap();
     ck.ok("explain of findAndModify wrote nothing", n99 == 0, || {
         format!("{n99} documents changed")

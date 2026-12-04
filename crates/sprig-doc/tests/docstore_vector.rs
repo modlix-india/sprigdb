@@ -744,6 +744,7 @@ fn f(permissive: &[Document]) -> Filter {
     Filter {
         permissive: permissive.iter().map(|d| parse(d).unwrap()).collect(),
         restrictive: Vec::new(),
+        checked: None,
     }
 }
 

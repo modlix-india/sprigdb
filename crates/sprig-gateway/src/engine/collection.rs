@@ -323,6 +323,14 @@ pub(crate) fn id_text(v: &Bson) -> Option<String> {
 pub(crate) fn row(value: &[u8], read: &[bool]) -> Result<Vec<Datum>, String> {
     let d = Document::from_reader(&mut layout::doc_bson(value))
         .map_err(|e| format!("a stored document doesn't decode: {e}"))?;
+    doc_row(&d, read)
+}
+
+/// A row of a collection's table from document `d`, as [`row`] makes it.
+///
+/// # Errors
+/// The document doesn't render as JSON.
+pub(crate) fn doc_row(d: &Document, read: &[bool]) -> Result<Vec<Datum>, String> {
     let wants = |c: usize| read.get(c).copied().unwrap_or(true);
     let mut out = vec![Datum::Null, Datum::Null, Datum::Null];
     if wants(ID) {
@@ -331,7 +339,7 @@ pub(crate) fn row(value: &[u8], read: &[bool]) -> Result<Vec<Datum>, String> {
     }
     if wants(DOC) || wants(TYPES) {
         let (j, types) = render(
-            &d,
+            d,
             &RenderOpts {
                 type_map: wants(TYPES),
             },

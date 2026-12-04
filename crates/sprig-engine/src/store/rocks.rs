@@ -42,8 +42,34 @@ use super::{
 use crate::keys::{self, KeyRange, Ts, VERSION_LEN, strip_version};
 
 /// `SPRIGDB_ENGINE_COMPACTION_MBPS`: flush and compaction writes capped at
-/// this many MB/s (SE1524; unset or 0: no cap).
+/// this many MB/s (SE1524; unset or 0: no cap); `auto:N`: RocksDB's
+/// auto-tuned limiter, between N/20 and N MB/s by the recent demand.
 const COMPACTION_MBPS_VAR: &str = "SPRIGDB_ENGINE_COMPACTION_MBPS";
+
+/// A cap on RocksDB's flush and compaction writes ([`COMPACTION_MBPS_VAR`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionCap {
+    None,
+    Fixed(i64),
+    Auto(i64),
+}
+
+impl CompactionCap {
+    fn parse(v: Option<&str>) -> Self {
+        let Some(v) = v.map(str::trim) else {
+            return CompactionCap::None;
+        };
+        let (auto, n) = match v.strip_prefix("auto:") {
+            Some(n) => (true, n),
+            None => (false, v),
+        };
+        match n.trim().parse::<i64>() {
+            Ok(mb) if mb > 0 && auto => CompactionCap::Auto(mb),
+            Ok(mb) if mb > 0 => CompactionCap::Fixed(mb),
+            _ => CompactionCap::None,
+        }
+    }
+}
 
 /// What [`RocksStore::open`] needs.
 #[derive(Clone)]
@@ -353,12 +379,10 @@ impl RocksStore {
         // (SE1524): on a volume with a bandwidth cap (OCI block volumes) an
         // unpaced compaction takes the whole volume for seconds and the
         // node's Raft log syncs wait behind it. Unset or 0: no cap.
-        if let Some(mb) = std::env::var(COMPACTION_MBPS_VAR)
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|mb| *mb > 0)
-        {
-            db_opts.set_ratelimiter(mb << 20, 100_000, 10);
+        match CompactionCap::parse(std::env::var(COMPACTION_MBPS_VAR).ok().as_deref()) {
+            CompactionCap::None => {}
+            CompactionCap::Fixed(mb) => db_opts.set_ratelimiter(mb << 20, 100_000, 10),
+            CompactionCap::Auto(mb) => db_opts.set_auto_tuned_ratelimiter(mb << 20, 100_000, 10),
         }
         db_opts.set_write_buffer_manager(&wbm);
         db_opts.set_avoid_flush_during_shutdown(opts.tuning.avoid_flush_on_close);

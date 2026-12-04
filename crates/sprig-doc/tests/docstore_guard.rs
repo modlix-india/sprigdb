@@ -25,6 +25,7 @@ fn f(permissive: &[Document], restrictive: &[Document]) -> Filter {
     Filter {
         permissive: permissive.iter().map(|d| parse(d).unwrap()).collect(),
         restrictive: restrictive.iter().map(|d| parse(d).unwrap()).collect(),
+        checked: None,
     }
 }
 
@@ -335,4 +336,24 @@ async fn no_permissive_policy_shows_nothing() {
     // Other collections aren't filtered.
     let r = as_a(&b, &g, "d", doc! {"find": "o"}).await;
     assert_eq!(first(&r).len(), 2);
+}
+
+/// A set of policies the front end checks itself (one written in SQL):
+/// its check alone decides, whatever the MongoDB forms say, and a check
+/// that can't evaluate a document (false) hides it.
+#[test]
+fn a_front_end_check_decides_alone() {
+    let checked = Filter {
+        permissive: Vec::new(),
+        restrictive: Vec::new(),
+        checked: Some(guard::DocCheck {
+            check: Arc::new(|d: &Document| d.get_i32("n").is_ok_and(|n| n < 5)),
+            text: "(JSON_VALUE(`doc`, '$.n') < 5)".to_owned(),
+        }),
+    };
+    assert!(checked.passes(&doc! {"n": 2}));
+    assert!(!checked.passes(&doc! {"n": 9}));
+    assert!(!checked.passes(&doc! {"m": 1}));
+    assert!(format!("{checked:?}").contains("JSON_VALUE"));
+    assert!(!Filter::hidden().passes(&doc! {"n": 2}));
 }

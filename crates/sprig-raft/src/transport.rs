@@ -21,6 +21,22 @@ pub trait Transport: Send + Sync {
     fn send_frame(&self, to: NodeId, frame: FrameBytes) {
         self.send(to, frame.into_vec());
     }
+
+    /// Sends a frame of a snapshot transfer (its offers, chunks and
+    /// message): bulk data, which must never hold up the group's Raft
+    /// messages. Bulk frames to a peer keep their order among themselves;
+    /// a frame sent with [`Transport::send_frame`] may overtake them
+    /// (SE1528). By default the same as [`Transport::send_frame`].
+    fn send_bulk(&self, to: NodeId, frame: FrameBytes) {
+        self.send_frame(to, frame);
+    }
+
+    /// Bulk bytes queued for `to` and not yet written to it (0 for a
+    /// transport that hands frames over at once): a snapshot sender keeps
+    /// it within its window (SE1528).
+    fn bulk_queued(&self, _to: NodeId) -> usize {
+        0
+    }
 }
 
 /// An encoded frame as pieces sent one after another. A log entry's data

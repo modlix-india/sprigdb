@@ -197,12 +197,15 @@ pub(crate) struct Column {
     pub on_update_now: bool,
     /// `AUTO_INCREMENT`.
     pub auto_inc: bool,
-    /// An integer's display width as declared (`int(11)`); 0 for other
-    /// types.
+    /// An integer's display width as declared (`int(11)`); 2 for MariaDB's
+    /// `YEAR(2)`; 0 for other types.
     pub width: u32,
     /// `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE` (an integer's is in
     /// its type).
     pub unsigned: bool,
+    /// `ZEROFILL` on a number: its text is padded with zeros to the
+    /// column's display length (SE1572).
+    pub zerofill: bool,
     /// `FLOAT(M,D)` or `DOUBLE(M,D)`.
     pub float_md: Option<(u8, u8)>,
     /// The members of an `ENUM` or `SET`, in the column's character set.
@@ -995,7 +998,7 @@ fn compile_expr(def: &TableDef, text: &str) -> std::result::Result<CExpr, String
 /// `startswith` in a `CHECK` or generated column), written `CAST(x AS
 /// BINARY)` / `BINARY(n)`, which the parser reads (SE1491). Quoted text is
 /// left alone.
-fn binary_casts(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn binary_casts(text: &str) -> std::borrow::Cow<'_, str> {
     let up = text.to_ascii_uppercase();
     if !up.contains("CHARSET") {
         return std::borrow::Cow::Borrowed(text);
@@ -1301,6 +1304,7 @@ struct RawCol {
     name: String,
     base: Base,
     unsigned: bool,
+    zerofill: bool,
     width: u32,
     float_md: Option<(u8, u8)>,
     nullable: bool,
@@ -1377,12 +1381,13 @@ fn base_type(word: &str, args: Option<&[Tok]>) -> std::result::Result<(Base, u32
         "TIME" => (Base::Time(fsp()?), 0),
         "DATETIME" => (Base::DateTime(fsp()?), 0),
         "TIMESTAMP" => (Base::Timestamp(fsp()?), 0),
-        "YEAR" => {
-            if n(0).is_some_and(|w| w != 4) {
-                return Err("YEAR(2)".into());
-            }
-            (Base::Year, 0)
-        }
+        // MariaDB's two-digit YEAR (SE1573): the full year is stored; the
+        // width shows it as two digits.
+        "YEAR" => match n(0) {
+            Some(2) => (Base::Year, 2),
+            None | Some(4) => (Base::Year, 0),
+            Some(_) => return Err("YEAR(n)".into()),
+        },
         "CHAR" => (Base::Char(n(0).unwrap_or(1)), 0),
         "VARCHAR" => (Base::VarChar(n(0).ok_or("VARCHAR length")?), 0),
         "TINYTEXT" => (Base::Text(LobSize::Tiny), 0),
@@ -1543,14 +1548,14 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
                     }
                     _ => None,
                 };
-                let unsigned = p.word("UNSIGNED");
-                if p.word("ZEROFILL") {
-                    return bad("ZEROFILL");
-                }
+                let mut unsigned = p.word("UNSIGNED");
+                let zerofill = p.word("ZEROFILL");
+                unsigned |= zerofill;
                 let mut rc = RawCol {
                     name: c,
                     base,
                     unsigned,
+                    zerofill,
                     width,
                     float_md,
                     nullable: true,
@@ -2023,6 +2028,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
             auto_inc: rc.auto_inc,
             width: rc.width,
             unsigned: rc.unsigned,
+            zerofill: rc.zerofill,
             float_md: rc.float_md,
             members: Arc::from(members),
             collation: if matches!(ty, ColType::Json) {
@@ -2162,7 +2168,7 @@ pub(crate) fn parse(object: ObjectId, version: u64, db: DbId, create_sql: &str) 
         {
             f |= ColumnFlags::UNSIGNED;
         }
-        if matches!(c.ty, ColType::Year) {
+        if matches!(c.ty, ColType::Year) || c.zerofill {
             f |= ColumnFlags::ZEROFILL;
         }
         if c.auto_inc {
@@ -2579,7 +2585,6 @@ pub(crate) fn check_create(text: &str) -> std::result::Result<(), String> {
                 _ => None,
             };
             match w.as_str() {
-                "ZEROFILL" => return Err("ZEROFILL".into()),
                 "REFERENCES" => return Err("a foreign key".into()),
                 "COMPRESSED" => return Err("a compressed column".into()),
                 "COLLATE" | "CHARSET" => {
@@ -2694,6 +2699,61 @@ mod tests {
         );
         let sql = "CREATE TABLE `t` (\n  `name` varchar(10) DEFAULT NULL,\n  CONSTRAINT `c1` CHECK (`name` like cast('a%' as char charset binary))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
         assert!(parse(ObjectId(9), 1, DbId(1), sql).is_ok());
+    }
+
+    /// SE1572: ZEROFILL columns, as both servers print and pad them.
+    #[test]
+    fn zerofill_columns_pad_their_text() {
+        let sql = "CREATE TABLE `z` (\n  `a` int(5) unsigned zerofill DEFAULT NULL,\n  `b` decimal(6,2) unsigned zerofill DEFAULT NULL,\n  `c` float(7,2) unsigned zerofill DEFAULT NULL,\n  `d` bigint(20) unsigned zerofill DEFAULT NULL,\n  `f` double unsigned zerofill DEFAULT NULL,\n  `n` int(11) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let t = parse(ObjectId(9), 1, DbId(1), sql).unwrap();
+        let zf = ColumnFlags::ZEROFILL.bits() | ColumnFlags::UNSIGNED.bits();
+        for c in &t.columns[..5] {
+            assert_eq!(c.flags & zf, zf, "{}", c.name);
+        }
+        assert_eq!(t.columns[5].flags & zf, 0);
+        let lens: Vec<_> = t
+            .columns
+            .iter()
+            .map(super::super::meta::zerofill_len)
+            .collect();
+        assert_eq!(lens, [Some(5), Some(7), Some(7), Some(20), Some(22), None]);
+        let env = super::super::assign::Env::STRICT;
+        let r = super::super::meta::Results {
+            cs: None,
+            mysql: false,
+        };
+        let text = |i: usize, d: Datum| {
+            super::super::meta::text_in(&t.columns[i], &d, &env, r).map(|b| b.to_vec())
+        };
+        assert_eq!(text(0, Datum::UInt(42)), Some(b"00042".to_vec()));
+        assert_eq!(text(0, Datum::UInt(123_456)), Some(b"123456".to_vec()));
+        assert_eq!(text(0, Datum::Null), None);
+        assert_eq!(
+            text(4, Datum::Double(2.5)),
+            Some(b"00000000000000000002.5".to_vec())
+        );
+        assert_eq!(text(5, Datum::Int(42)), Some(b"42".to_vec()));
+    }
+
+    /// SE1573: MariaDB's YEAR(2) keeps the full year and shows two digits.
+    #[test]
+    fn two_digit_years_show_two_digits() {
+        let sql = "CREATE TABLE `y` (\n  `y` year(2) DEFAULT NULL,\n  `f` year(4) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci";
+        let t = parse(ObjectId(9), 1, DbId(1), sql).unwrap();
+        assert_eq!((t.columns[0].width, t.columns[1].width), (2, 0));
+        let env = super::super::assign::Env::STRICT;
+        let r = super::super::meta::Results {
+            cs: None,
+            mysql: false,
+        };
+        let text = |i: usize, d: Datum| {
+            super::super::meta::text_in(&t.columns[i], &d, &env, r).map(|b| b.to_vec())
+        };
+        assert_eq!(text(0, Datum::Year(2024)), Some(b"24".to_vec()));
+        assert_eq!(text(0, Datum::Year(1901)), Some(b"01".to_vec()));
+        assert_eq!(text(1, Datum::Year(2024)), Some(b"2024".to_vec()));
+        assert_eq!(super::super::meta::display_len(&t.columns[0]), 2);
+        assert_eq!(super::super::meta::display_len(&t.columns[1]), 0);
     }
 
     #[test]

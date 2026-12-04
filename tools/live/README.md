@@ -116,7 +116,9 @@ cargo test -p <crate> --test <file> -- --ignored <test name>
 ```
 
 CI's MariaDB jobs `integration`, `three-dc`, `connectors`, `m03` and `m04`
-were removed with the MariaDB backend, and `studio-e2e` runs on this stack
+were removed with the MariaDB backend, and so were the Compose harnesses
+`deploy/compose/m03/` and `deploy/compose/m05/` (`isolation` runs their
+suites on the engine; SE1788). `studio-e2e` runs on this stack
 (`studio-e2e.sh`). sprig-gateway's tests that checked engine behaviour on
 the old Compose stack run in the `gateway`, `gateway3` and `soak` suites
 (SE1501); the ones that needed MariaDB itself were deleted. Those that

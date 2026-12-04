@@ -95,6 +95,23 @@ pub(crate) type CoerceFn = Arc<dyn Fn(&mut Ctx<'_>, Value) -> Result<Value> + Se
 
 /// How a value of static type `from` becomes a value of merged type `to`.
 pub(crate) fn coerce_fn(from: &ExprType, to: &ExprType, env: Env<'_>) -> CoerceFn {
+    // MariaDB's YEAR(2) value into another type: its two-digit number
+    // (`IFNULL(y, 0)` is 24; SE1573).
+    let year2 = |t: &ExprType| t.kind == Kind::Year && t.zerofill == 2;
+    if year2(from) && !year2(to) {
+        let inner = coerce_fn(
+            &ExprType {
+                zerofill: 0,
+                ..*from
+            },
+            to,
+            env,
+        );
+        return Arc::new(move |ctx, v| match v {
+            Value::Year(y) => inner(ctx, Value::Year(y % 100)),
+            other => inner(ctx, other),
+        });
+    }
     let (from, to) = (*from, *to);
     let offset = env.s.time_zone_offset;
     let maria = env.maria();
@@ -696,6 +713,7 @@ pub(crate) fn fbt_illegal(f: sprig_engine::row::Fbt, op: &str) -> SqlError {
 
 /// `CAST(v AS SIGNED)` and `CAST(v AS UNSIGNED)`.
 fn cast_int(ctx: &mut Ctx<'_>, v: &Value, unsigned: bool, info: Info, text: &str) -> Result<Value> {
+    let v = &*conv::year2(v, info);
     let maria = ctx.maria();
     if info.hex {
         return Ok(

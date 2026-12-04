@@ -261,5 +261,6 @@ pub(crate) fn slot_ref(slot: usize, name: &str, ty: &ExprType) -> Expr {
         nullable: ty.nullable,
         name: name.to_owned(),
         mb3: ty.mb3,
+        zerofill: 0,
     })
 }

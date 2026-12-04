@@ -217,7 +217,7 @@ db.runCommand({ sprigCall: "order_quote", args: [7, 3] })
 // { event: "output", result: { total: 1240 }, ok: 1 }
 ```
 
-`args` is a list, a document by parameter name, or one value. Inside `startTransaction` the call joins the transaction. A validation failure (39863) reaches MongoDB clients as 121 `DocumentValidationFailure`; other errors keep their SprigDB codes.
+`args` is a list, a document by parameter name, or one value. A call outside a transaction runs in its own. Inside `startTransaction` it is refused with 263 `OperationNotSupportedInTransaction`, as MongoDB refuses a command a transaction can't run: a MongoDB transaction on the storage engine is the document store's own, and the function's SQL statements can't join it, so call the function before or after the transaction, or use a SQL or REST transaction, which a call joins. A validation failure (39863) reaches MongoDB clients as 121 `DocumentValidationFailure`; other errors keep their SprigDB codes.
 
 Redis clients call a function exposed to `redis` with `FCALL`, when no Redis Lua library function has that name (Redis's own functions are found first):
 
@@ -225,13 +225,13 @@ Redis clients call a function exposed to `redis` with `FCALL`, when no Redis Lua
 FCALL shop.order_quote 0 7 3
 ```
 
-A plain name means a function in the tenant's `redis.logical_database`; `db.name` names another database. `KEYS` bind the leading parameters, then `ARGV`, all as text. The reply is the `output` event's value: its one field, or its fields as a map (a flat array in RESP2). Another event is `-SPRIG LOGIC_USER_ERROR 39865 <event>: <message>`. `FCALL_RO` runs the call in a read-only transaction, so a write fails whatever the tier; it is refused inside `MULTI`. See [Key-value](key-value.md).
+A plain name means a function in the tenant's `redis.logical_database`; `db.name` names another database. `KEYS` bind the leading parameters, then `ARGV`, all as text. The reply is the `output` event's value: its one field, or its fields as a map (a flat array in RESP2). Another event is `-SPRIG LOGIC_USER_ERROR 39865 <event>: <message>`. `FCALL_RO` runs the call in a read-only transaction, so a write fails whatever the tier. Inside `MULTI`, `FCALL` and `FCALL_RO` of a logic function are refused and nothing of the function runs (the other commands of the transaction still run): `EXEC` runs its commands in one transaction of the key-value store, which the function's SQL statements can't join. See [Key-value](key-value.md).
 
 ### Exposure, rights and transactions
 
 - **Exposure.** `EXPOSE (…)` lists the protocols that may call the function: `sql`, `http`, `grpc`, `mongo`, `redis`. The default is `(sql)`, and SQL callers are never restricted by it. A call over a protocol not in the list fails with 39789 `ER_SPRIG_FUNCTION_NOT_EXPOSED`.
 - **Rights.** Every protocol needs `EXECUTE`. With `SQL SECURITY INVOKER` (the default) the code's statements run with the caller's privileges, so a caller without `SELECT` on a table gets 1142 from inside the function. `SQL SECURITY DEFINER` runs a compiled version with its creator's privileges.
-- **Transactions.** A call in autocommit runs in its own transaction, rolled back if the call fails. A call inside a transaction joins it, and its writes commit or roll back with the transaction.
+- **Transactions.** A call in autocommit runs in its own transaction, rolled back if the call fails. A call inside a SQL or REST transaction joins it, and its writes commit or roll back with the transaction. A MongoDB transaction and Redis `MULTI` refuse a call (see above).
 - **Nesting.** `db.call` runs `CALL` through the same session, so `EXECUTE` is checked again and an engine-tier callee runs nested. Nesting deeper than 8 calls fails with 39872 `ER_SPRIG_LOGIC_CALL_DEPTH`.
 
 ## What code can use

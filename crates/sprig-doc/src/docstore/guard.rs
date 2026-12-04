@@ -17,7 +17,9 @@
 //!
 //! As in PostgreSQL, a document is visible when one applicable permissive
 //! policy and every applicable restrictive one match it; no applicable
-//! permissive policy shows nothing. Policies compare under the simple
+//! permissive policy shows nothing. A set with a policy written in SQL
+//! (no MongoDB form) is one condition the front end evaluates on each
+//! document ([`DocCheck`]). Policies compare under the simple
 //! collation, so a command's collation can't widen them. Collections that
 //! don't bind the session aren't in the guard. Work outside a guarded
 //! command (the TTL sweeper, index builds) is never filtered.
@@ -32,14 +34,39 @@ use sprig_proto_mongo::errors::MongoError;
 use super::Coll;
 use crate::filter::Pred;
 
+/// A condition on documents the front end evaluates itself: a set of
+/// policies one of which was written in SQL (it has no MongoDB form), as
+/// the SQL path evaluates it on the collection's table. It answers `false`
+/// for a document it can't evaluate.
+#[derive(Clone)]
+pub struct DocCheck {
+    /// The check.
+    pub check: Arc<dyn Fn(&Document) -> bool + Send + Sync>,
+    /// What it checks, for messages and comparisons (the condition's text
+    /// with the session's values bound).
+    pub text: String,
+}
+
+impl std::fmt::Debug for DocCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocCheck")
+            .field("text", &self.text)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a set of policies lets through: a document passes when one of
-/// `permissive` and every one of `restrictive` match it.
+/// `permissive` and every one of `restrictive` match it, or, when the set
+/// is checked by the front end (`checked`), when that check passes it.
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     /// OR-ed (none: nothing passes).
     pub permissive: Vec<Pred>,
     /// AND-ed.
     pub restrictive: Vec<Pred>,
+    /// The whole set as one condition the front end evaluates (it replaces
+    /// `permissive` and `restrictive`).
+    pub checked: Option<DocCheck>,
 }
 
 impl Filter {
@@ -49,9 +76,13 @@ impl Filter {
         Self::default()
     }
 
-    /// Whether `d` passes, compared under the simple collation.
+    /// Whether `d` passes; MongoDB forms compare under the simple
+    /// collation, a front end's check as it says.
     #[must_use]
     pub fn passes(&self, d: &Document) -> bool {
+        if let Some(c) = &self.checked {
+            return (c.check)(d);
+        }
         crate::collation::simple(|| {
             self.permissive.iter().any(|p| p.matches(d))
                 && self.restrictive.iter().all(|p| p.matches(d))

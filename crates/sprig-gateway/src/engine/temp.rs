@@ -198,6 +198,8 @@ pub(crate) fn column_text(name: &str, ty: &sprig_exec::ExprType, mysql: bool) ->
         // MySQL makes a computed integer of up to 10 digits an `int`.
         F::LongLong if mysql && ty.width == 0 && !ty.column && ty.len <= 10 => int("int"),
         F::LongLong => int("bigint"),
+        // MariaDB's YEAR(2) column keeps its width (SE1573).
+        F::Year if !mysql && ty.column && ty.zerofill == 2 => "year(2)".to_owned(),
         F::Year => "year".to_owned(),
         F::Bit => format!("bit({})", m.len.max(1)),
         F::NewDecimal => format!("decimal({},{}){u}", ty.prec.max(1), ty.dec),
