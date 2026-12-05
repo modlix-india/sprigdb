@@ -210,7 +210,14 @@ fn kill_9_while_appending_on_a_reused_pool() {
                 }
             })
         };
-        // Long enough to start and roll a few files, then anywhere.
+        // The child starts by exec'ing this test binary, which on a busy
+        // machine can take longer than the shortest kill delay: wait for its
+        // first acknowledgement (at most 60 s), then let it run long enough
+        // to roll a few files, and kill it anywhere (SE1554).
+        let started = std::time::Instant::now();
+        while acked.load(Ordering::Acquire) == 0 && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(150 + rng(&mut x) % 900));
         child.kill().unwrap();
         child.wait().unwrap();

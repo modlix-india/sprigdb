@@ -19,18 +19,18 @@
 //!   dropped are left out of the snapshot.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sprig_catalog::cache::{ExtState, SnapshotTx};
 use sprig_catalog::ddl::{DdlTx, LOWER_CASE_TABLE_NAMES, database_key, object_key};
-use sprig_catalog::migrate::{Migration, Migrator, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::{Pk, RecordTx, RowTable};
 use sprig_catalog::store::{Namespace, ObjectFlags, ObjectKind, ObjectRow, ObjectState};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogExtension, CatalogLocator as _, Freshness, TenantCatalog};
+use sprig_catalog::{CatalogExtension, Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_search::analyze::CustomAnalyzer;
@@ -51,7 +51,7 @@ pub const ANAMES: RowTable = RowTable::new(MODULE, "anames");
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static SEARCH_MIGRATIONS: &[Migration] = &[];
 
-/// The `search` module, for [`Migrator::new`].
+/// The `search` module, for `sprig_catalog::Migrator::new`.
 pub const SEARCH_MODULE: Module = Module {
     name: MODULE,
     migrations: SEARCH_MIGRATIONS,
@@ -367,9 +367,6 @@ impl CatalogExtension for SearchExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(SearchState::default()));
-        }
         let objects: Vec<ObjectId> = SearchTables::indexes(tx.records()?)
             .await?
             .iter()
@@ -393,17 +390,12 @@ impl CatalogExtension for SearchExtension {
 /// Reads and changes the module through the tenant services.
 pub struct SearchCatalog {
     svc: Arc<TenantServices>,
-    migrated: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl std::fmt::Debug for SearchCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchCatalog").finish_non_exhaustive()
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An empty state for snapshots loaded before the module existed.
@@ -419,34 +411,13 @@ impl SearchCatalog {
     /// Over the tenant services.
     #[must_use]
     pub fn new(svc: Arc<TenantServices>) -> Self {
-        Self {
-            svc,
-            migrated: Mutex::new(std::collections::HashSet::new()),
-        }
+        Self { svc }
     }
 
     /// The tenant services.
     #[must_use]
     pub fn services(&self) -> &Arc<TenantServices> {
         &self.svc
-    }
-
-    async fn prepare(&self, tenant: TenantId) -> Result<()> {
-        if lock(&self.migrated).contains(&tenant.0) {
-            return Ok(());
-        }
-        let ep = self.svc.locator.writer(tenant).await?;
-        // A tenant whose catalog is engine records only needs no MariaDB
-        // connection: the module has no MariaDB tables. Any other catalog
-        // was on MariaDB, which isn't served (SE1216).
-        if !Migrator::new(&[SEARCH_MODULE])?
-            .skips(ep.store.schema())
-            .await?
-        {
-            return Err(crate::exec::no_backend());
-        }
-        lock(&self.migrated).insert(tenant.0);
-        Ok(())
     }
 
     /// Whether the tenant's names are case-insensitive.
@@ -490,7 +461,6 @@ impl SearchCatalog {
         max_per_object: usize,
         origin: &str,
     ) -> Result<Option<u64>> {
-        self.prepare(tenant).await?;
         let cat = self.snapshot(tenant, 0).await?;
         let lctn = self.lctn(&cat);
         let object_id = self.svc.catalog.backend().next_object_id(tenant).await?;
@@ -605,7 +575,6 @@ impl SearchCatalog {
     /// # Errors
     /// Catalog errors.
     pub async fn replace(&self, tenant: TenantId, db_id: DbId, d: &IndexDef) -> Result<u64> {
-        self.prepare(tenant).await?;
         let mut ch = self
             .svc
             .catalog
@@ -630,7 +599,6 @@ impl SearchCatalog {
     /// # Errors
     /// Catalog errors.
     pub async fn drop_index(&self, tenant: TenantId, id: u64) -> Result<u64> {
-        self.prepare(tenant).await?;
         let mut ch = self
             .svc
             .catalog
@@ -668,7 +636,6 @@ impl SearchCatalog {
         drop_name: Option<&str>,
         lenient: bool,
     ) -> Result<Option<u64>> {
-        self.prepare(tenant).await?;
         let mut ch = self
             .svc
             .catalog

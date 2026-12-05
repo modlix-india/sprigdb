@@ -362,8 +362,7 @@ async fn ids(c: &mut mysql_async::Conn, q: &str) -> Result<Vec<i64>, String> {
 /// get their definer's); above it a bound statement is refused (39366,
 /// SE1216). Needs
 /// `SPRIG_TEST_RLS_CTL`, `SPRIG_TEST_RLS_TENANT_ID` and a child tenant's id
-/// in `SPRIG_TEST_RLS_SUBTREE_CHILD`; `SPRIG_TEST_RLS_DIRECT` adds the
-/// MariaDB-side checks.
+/// in `SPRIG_TEST_RLS_SUBTREE_CHILD`.
 #[ignore = "live: needs SPRIG_TEST_RLS_SQL, SPRIG_TEST_RLS_CTL, SPRIG_TEST_RLS_TENANT_ID, ...; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_subtrees_read_the_subtree_table() {
@@ -478,90 +477,6 @@ async fn large_subtrees_read_the_subtree_table() {
     ck.ok("the manager reads every row", got == Ok(vec![3]), || {
         format!("{got:?}")
     });
-    // Straight to MariaDB: the account reads its own tenant's subtree, and
-    // the policy view applies it from the context's flag (1).
-    if let Ok(direct) = std::env::var("SPRIG_TEST_RLS_DIRECT") {
-        let root_pw =
-            std::env::var("SPRIG_TEST_RLS_ROOT_PW").unwrap_or_else(|_| "sprig-dev-root".into());
-        let secret = std::env::var("SPRIG_TEST_RLS_SECRET")
-            .unwrap_or_else(|_| "sprig-dev-backend-accounts-secret".into());
-        let (dh, dp) = direct.split_once(':').unwrap();
-        let raw = |u: String, p: String| {
-            mysql_async::OptsBuilder::default()
-                .ip_or_hostname(dh)
-                .tcp_port(dp.parse().unwrap())
-                .user(Some(u))
-                .pass(Some(p))
-                .prefer_socket(false)
-                .ssl_opts(mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true))
-        };
-        let mut root = mysql_async::Conn::new(raw("root".into(), root_pw))
-            .await
-            .unwrap();
-        let uid: u64 = root
-            .query_first(format!(
-                "SELECT MAX(user_id) FROM t{tid}_sprig.users WHERE name = 'rlst_alice'"
-            ))
-            .await
-            .unwrap()
-            .unwrap();
-        let pid: u64 = root
-            .query_first(format!(
-                "SELECT policy_id FROM t{tid}_sprig.row_policies WHERE name = 'sub'"
-            ))
-            .await
-            .unwrap()
-            .unwrap();
-        let schemas: Vec<String> = root
-            .query(format!(
-                "SELECT TABLE_SCHEMA FROM information_schema.TABLES WHERE TABLE_SCHEMA LIKE \
-                 't{tid}\\_d%' AND TABLE_NAME = '__sprig_rls_orgs'"
-            ))
-            .await
-            .unwrap();
-        drop(root);
-        let account = format!("t{tid}_u{uid}");
-        let pw = sprig_auth::authz::backend::BackendKey::new(secret.as_bytes())
-            .unwrap()
-            .password(&account)
-            .to_string();
-        let mut b = mysql_async::Conn::new(raw(account, pw)).await.unwrap();
-        let mut sub: Vec<i64> = b
-            .query("SELECT CAST(descendant AS SIGNED) FROM `__sprig_sys`.`__sprig_subtree_v`")
-            .await
-            .unwrap_or_default();
-        sub.sort_unstable();
-        let mut want = vec![tid.parse::<i64>().unwrap(), child.parse::<i64>().unwrap()];
-        want.sort_unstable();
-        ck.ok(
-            "direct: the account reads its own tenant's subtree",
-            sub == want,
-            || format!("{sub:?} vs {want:?}"),
-        );
-        let ctx = serde_json::json!({
-            "b": 0, "x": [], "p": [pid],
-            "s": {"user": "rlst_alice@%", "uid": uid, "tid": tid.parse::<u64>().unwrap(),
-                  "sub": [], "subt": 1}
-        })
-        .to_string();
-        b.query_drop(format!("SET @sprig_rls = '{ctx}'"))
-            .await
-            .unwrap();
-        let mut seen = Vec::new();
-        for s in &schemas {
-            seen.extend(
-                ids(&mut b, &format!("SELECT id FROM `{s}`.__sprig_rls_orgs"))
-                    .await
-                    .unwrap_or_default(),
-            );
-        }
-        seen.sort_unstable();
-        ck.ok(
-            "direct: the policy view reads the subtree table",
-            !schemas.is_empty() && seen == vec![1, 2],
-            || format!("{schemas:?}: {seen:?}"),
-        );
-    }
     setting(&ctl, "rls.inline_subtree_max", None, &scope);
     let _ = admin
         .query_drop(format!("DROP DATABASE IF EXISTS {SDB}"))

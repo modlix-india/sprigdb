@@ -15,10 +15,10 @@
 //! - `sprig_backup_last_success_timestamp_seconds{cluster="engine-<node>",
 //!   kind="full"}`: the oldest newest-backup among the tenants this node
 //!   leads, for the `BackupMissed` alert.
-//! - `sprig_backup_units_not_covered`: tenants this node leads whose
-//!   backup was refused because they have units beyond their own (a split
-//!   table's shard units, stream partition groups; 39560, SE1690), for the
-//!   `BackupUnitsNotCovered` alert.
+//! - `sprig_backup_units_not_covered`: tenants this node leads whose last
+//!   backup was refused with 39560, for the `BackupUnitsNotCovered` alert.
+//!   A backup covers every unit of a tenant (SE1676), so it stays 0; kept
+//!   as a guard.
 //!
 //! - `SPRIGDB_BACKUP=off` leaves the service closed.
 //! - `SPRIGDB_BACKUP_KEY_FILE`: the per-installation key (default
@@ -236,6 +236,17 @@ pub(crate) fn open_on(e: &Engine) {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| e.data_dir().join("backups").display().to_string());
+        // A restore's scratch engine runs a stream log of its own, so
+        // archived stream appends replay as the live engine applied them
+        // (SE1679).
+        sprig_backup::restore::set_scratch_setup(Arc::new(|scratch, dir| {
+            let cfg = sprig_streams::seg::SegConfig {
+                groups: crate::node_engine::stream_groups(),
+                ..sprig_streams::seg::SegConfig::default()
+            };
+            let log = sprig_streams::seg::SegLog::open(scratch, dir.join("streams"), cfg)?;
+            Ok(Box::new(log) as Box<dyn std::any::Any + Send>)
+        }));
         let cfg = ServiceConfig {
             work_dir: e.data_dir().join("backup-work"),
             default_location,
@@ -439,6 +450,10 @@ pub fn handle(path: &str, body: &[u8]) -> Result<Value> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let r = svc.restore(tenant()?, num("to_ms"), into, replace)?;
+            // Topic records read here before the restore are stale now.
+            if let Some(s) = crate::kafka::engine::streams() {
+                s.forget_tenant(into);
+            }
             announce_restore(into);
             to_json(&r)
         }

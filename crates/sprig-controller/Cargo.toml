@@ -15,7 +15,6 @@ futures.workspace = true
 gethostname.workspace = true
 hyper.workspace = true
 metrics.workspace = true
-mysql_async.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The automatic-indexing store behind `sprigctl index` and
@@ -30,8 +29,6 @@ sprig-catalog.workspace = true
 sprig-common.workspace = true
 # The docs pack, its rows and the docs.* settings (docs_loader).
 sprig-docs.workspace = true
-# The logic loop: trigger jobs and schedules.
-sprig-feed.workspace = true
 sprig-logic = { path = "../sprig-logic" }
 # The copy worker's subscriptions and the spaces API.
 sprig-inherit = { path = "../sprig-inherit" }

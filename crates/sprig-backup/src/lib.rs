@@ -24,9 +24,10 @@
 //! t<t>/units/u<unit, 20 digits>                a partition group seen (sealed; [`units`])
 //! ```
 //!
-//! A tenant with units beyond its own (a split table's shard units, stream
-//! partition groups) is refused backups and restores with 39560 until N2
-//! M17 ([`units`]).
+//! A backup holds every unit of a tenant: its own, a split table's shard
+//! units and its stream partition groups (SE1676, [`units`]). Only a
+//! restore from a backup made before SE1676 that lacks a unit the tenant
+//! had then is refused, with 39560.
 
 pub mod archive;
 pub mod backup;

@@ -757,7 +757,17 @@ impl Engine {
             now: std::sync::OnceLock::new(),
             conds: crate::engine::expr::Conds::default(),
         };
-        let o = self.statement(&sp, &mut tx, plan, &a, found_rows).await?;
+        let o = loop {
+            let r = self.statement(&sp, &mut tx, plan, &a, found_rows).await;
+            // An uncertainty conflict of a read on another node (SE1613):
+            // no row went out yet, so the statement runs again with the
+            // view moved up.
+            if tx.restart_statement()? {
+                let _ = a.take_conds();
+                continue;
+            }
+            break r?;
+        };
         tx.finish().await?;
         // The table's statistics, when its writes made them stale.
         super::stats::wrote(tenant, &plan.table);
@@ -796,7 +806,21 @@ impl Engine {
             conds: crate::engine::expr::Conds::default(),
         };
         tx.begin_statement();
-        let r = match self.statement(&sp, tx, plan, &a, found_rows).await {
+        let r = loop {
+            let r = self.statement(&sp, tx, plan, &a, found_rows).await;
+            // An uncertainty conflict of a read on another node: the answer
+            // hasn't gone out, so the statement runs again with the view
+            // moved up when it may (SE1613); else the rollback below ends
+            // the transaction with 1213.
+            match tx.restart_statement() {
+                Ok(true) => {
+                    let _ = a.take_conds();
+                }
+                Ok(false) => break r,
+                Err(e) => break Err(e),
+            }
+        };
+        let r = match r {
             Ok(o) => tx.gate().await.map(|()| o),
             Err(e) => Err(e),
         };

@@ -1,5 +1,5 @@
 //! Live tests through a gateway:
-//! messages in MariaDB, SQL in the same gateway.
+//! messages on the node's storage engine, SQL in the same gateway.
 //!
 //! ```text
 //! SPRIG_AMQP_ADDR=127.0.0.1:36672 SPRIG_AMQP_USER=acme.app SPRIG_AMQP_PASSWORD=sprig-dev-app \

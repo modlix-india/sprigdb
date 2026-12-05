@@ -305,6 +305,62 @@ pub fn create_share(ctx: &Ctx<'_>, name: &str) -> sprig_common::Result<Rows> {
     ))
 }
 
+/// The layer states, in `SHOW INHERITABLE LAYERS`' column order.
+const LAYER_STATES: [&str; 4] = ["own", "ovr", "hide", "orphan"];
+
+/// `SHOW INHERITABLE LAYERS`: per inheritable table and space, how many
+/// layer rows of each state the tenant holds (`own` additions, `ovr`
+/// overrides of inherited records, `hide` hidden inherited records,
+/// `orphan` overrides whose inherited record was deleted). Spaces without
+/// a layer row aren't listed. The rows are counted here: the storage
+/// engine doesn't group or cast the `ENUM` state column yet (39960).
+///
+/// # Errors
+/// The layer tables' reads.
+pub async fn layers(ctx: &Ctx<'_>, r: &mut dyn Runner) -> sprig_common::Result<Rows> {
+    let mut objs: Vec<_> = ctx.state.objects().cloned().collect();
+    objs.sort_by_key(|o| (ctx.db_name(o.db).unwrap_or_default(), o.table.clone()));
+    let mut out = Rows {
+        columns: columns(&["Table", "Space", "Own", "Ovr", "Hide", "Orphan"]),
+        rows: Vec::new(),
+    };
+    for o in objs {
+        let db = ctx.db_name(o.db).unwrap_or_default();
+        let counted = r
+            .query(&format!(
+                "SELECT `_sprig_space`, `_sprig_state` FROM {}.{}",
+                q(&db),
+                q(&o.table)
+            ))
+            .await?;
+        let mut per_space: std::collections::BTreeMap<u64, [u64; 4]> =
+            std::collections::BTreeMap::new();
+        for row in &counted.rows {
+            let text = |i: usize| {
+                row.get(i)
+                    .and_then(Option::as_ref)
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .unwrap_or_default()
+            };
+            let Ok(space) = text(0).parse::<u64>() else {
+                continue;
+            };
+            if let Some(i) = LAYER_STATES.iter().position(|s| *s == text(1)) {
+                per_space.entry(space).or_default()[i] += 1;
+            }
+        }
+        for (space, n) in per_space {
+            let mut vals = vec![
+                Some(format!("{db}.{}", o.table)),
+                Some(ctx.space_name(crate::model::SpaceId(space))),
+            ];
+            vals.extend(n.iter().map(|c| Some(c.to_string())));
+            out.rows.push(row(vals));
+        }
+    }
+    Ok(out)
+}
+
 /// `SHOW INHERITABLE TABLES`: per inheritable table, where it comes from
 /// (the tenant at the top of its tree, and how many tenant levels up that
 /// is: 0 = declared here), the columns this tenant added to it, its

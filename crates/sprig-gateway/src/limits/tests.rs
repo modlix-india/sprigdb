@@ -453,3 +453,47 @@ fn texts_deeper_than_the_chain_limit_are_refused_with_1436() {
     // admission, which is why the source is checked where it is read.
     assert!(too_deep(b"PREPARE s FROM @s").is_ok());
 }
+
+/// The clock stop (SE1610): while this node serves nothing, a statement,
+/// a `COMMIT` and a point read are refused with 38702 and the session is
+/// asked to close at its next command; a `ROLLBACK` passes. Serving, nothing
+/// is refused or marked.
+#[test]
+fn a_node_that_serves_nothing_refuses_statements_but_not_rollback() {
+    use crate::session::{CloseReason, SessionTable};
+    let q = |sql: &'static str| Request::Query {
+        sql: bytes::Bytes::from(sql),
+        attrs: sprig_proto_mysql::command::QueryAttrs::default(),
+    };
+    let t = Arc::new(SessionTable::new(Arc::new(sprig_common::time::SystemClock)));
+    let peer: std::net::SocketAddr = "10.0.0.7:50000".parse().unwrap();
+    let mut s = t
+        .open_parts(crate::frontend::Protocol::MySql84, "mysql", 1, peer, None)
+        .unwrap();
+    s.set_state(SessionState::InTransaction);
+
+    crate::ops::clock::force_not_serving(Some(false));
+    for sql in ["SELECT 1", "COMMIT", "ROLLBACK"] {
+        assert!(clock_gate(&s, Some(&q(sql))).is_ok(), "{sql}");
+    }
+    assert!(clock_gate(&s, None).is_ok());
+    assert!(!s.flags().close_requested());
+
+    crate::ops::clock::force_not_serving(Some(true));
+    assert!(clock_gate(&s, Some(&q("  rollback"))).is_ok());
+    assert!(!s.flags().close_requested(), "a ROLLBACK passes unmarked");
+    for sql in ["SELECT 1", "COMMIT", "insert into t values (1)"] {
+        let e = clock_gate(&s, Some(&q(sql))).unwrap_err();
+        assert_eq!(e.protocol().mysql_errno, 38702, "{sql}");
+    }
+    assert_eq!(
+        clock_gate(&s, None).unwrap_err().code(),
+        Some(sprig_common::SprigCode::ClockOffset)
+    );
+    assert_eq!(s.flags().close_reason(), Some(CloseReason::ClockOffset));
+    assert!(
+        s.should_close(),
+        "closed at its next command, in a transaction too"
+    );
+    crate::ops::clock::force_not_serving(None);
+}

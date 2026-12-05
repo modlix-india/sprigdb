@@ -15,8 +15,8 @@ use sprig_approvals::store::Filter;
 use sprig_approvals::store::RecStore as _;
 use sprig_approvals::{Caller, may_act, may_see};
 use sprig_auth::authz::{Action, SessionGrants, Target};
+use sprig_catalog::TenantCatalog;
 use sprig_catalog::ddl::database_key;
-use sprig_catalog::{CatalogLocator, TenantCatalog};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::ColumnDef;
 use sprig_sql::names::LocalAnswer;
@@ -268,9 +268,4 @@ pub async fn execute(
             Ok(RecAnswer::Ok)
         }
     }
-}
-
-#[allow(dead_code)]
-fn _locator_is_used(l: &dyn CatalogLocator) -> &dyn CatalogLocator {
-    l
 }

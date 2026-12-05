@@ -153,9 +153,6 @@ pub(crate) fn empty() -> &'static EngineCatalog {
 async fn search_fields(tx: &mut SnapshotTx<'_>) -> HashMap<ObjectId, Vec<(String, Vec<String>)>> {
     use sprig_search::def::{FieldKind, IndexDef, Source};
     let mut out: HashMap<ObjectId, Vec<(String, Vec<String>)>> = HashMap::new();
-    if !tx.catalog_records() {
-        return out;
-    }
     let Ok(rec) = tx.records() else {
         return out;
     };

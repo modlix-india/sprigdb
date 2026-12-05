@@ -141,6 +141,9 @@ message SqlRequest {
   // Parameters as one row of row format v1, typed by `param_types`.
   repeated ColumnType param_types = 5;
   bytes params = 6;
+  // The scale of each DECIMAL parameter, by position (0 for the others);
+  // missing entries are 0.
+  repeated uint32 param_scales = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +187,7 @@ message Column {
   string table = 3;
   string database = 4;
   ColumnType type = 5;
-  // The SQL type as SHOW COLUMNS writes it: "decimal(10,2)", "varchar(64)".
+  // The SQL type's name: "decimal", "varchar", "bigint".
   string sql_type = 6;
   // DECIMAL scale, fractional-second digits for temporal types.
   uint32 scale = 7;
@@ -219,6 +222,9 @@ message Done {
   bool in_transaction = 8;
   // More results follow for the same request (multi-statement text).
   bool more_results = 9;
+  // The result reached the request's max_rows or max_bytes: the rest was
+  // left out and the statement stopped.
+  bool truncated = 10;
 }
 
 // Kind 11, server to client: a request failed, or (on channel 0) the

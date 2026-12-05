@@ -1,6 +1,6 @@
 //! Materialized copies of inherited tables on engine databases, kept by the
-//! gateway that hosts the tenants' engine (what the copy worker's
-//! maintainer does on MariaDB databases, [`sprig_inherit::copy`]).
+//! gateway that hosts the tenants' engine ([`sprig_inherit::copy`] holds
+//! the parts the pass and the reads share).
 //!
 //! ```text
 //! pass(family = tree root, db, table; keys K or all), after the orphan pass:
@@ -150,12 +150,6 @@ impl CopyEnv for Env {
 
     async fn catalog(&self, tenant: TenantId) -> Result<Arc<TenantCatalog>> {
         self.svc.cache.get(tenant, Freshness::Latest).await
-    }
-
-    async fn conn(&self, _tenant: TenantId) -> Result<mysql_async::Conn> {
-        Err(SprigError::internal(
-            "copies on engine databases have no MariaDB connection",
-        ))
     }
 
     fn now_ms(&self) -> u64 {

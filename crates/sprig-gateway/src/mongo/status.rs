@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use bson::{Binary, Bson, DateTime, Document, Timestamp, doc};
+use bson::{Binary, Bson, DateTime, Document, doc};
 
 use super::conn::Conn;
 
@@ -539,11 +539,9 @@ pub(crate) fn change_stream_ops(c: &Conn) -> Vec<Document> {
         let Some(st) = cur.stream.as_ref() else {
             continue;
         };
-        let clamp = sprig_feed::ResumeToken::from_hex(&st.token).map_or(0, |t| t.clamp);
-        let ts = Timestamp {
-            time: u32::try_from(clamp >> 32).unwrap_or(u32::MAX),
-            increment: u32::try_from(clamp & 0xFFFF_FFFF).unwrap_or(0),
-        };
+        // The stream's token is the change log's (`sprig_streams::changes::Token`).
+        let cts = sprig_streams::changes::Token::from_hex(&st.token).map_or(0, |t| t.cts);
+        let (ts, _) = super::engine_changes::times(cts);
         let mut cd = doc! {
             "cursorId": id,
             "tailable": true,
@@ -551,7 +549,7 @@ pub(crate) fn change_stream_ops(c: &Conn) -> Vec<Document> {
             "noCursorTimeout": cur.no_timeout,
             // No position before the stream's first event or progress
             // token (its token then has no cluster time).
-            "changeStreams": if clamp == 0 { doc! {} } else { doc! {"optime": {"ts": ts, "t": -1i64}} },
+            "changeStreams": if cts == 0 { doc! {} } else { doc! {"optime": {"ts": ts, "t": -1i64}} },
         };
         if let Some((_, t)) = opened.get(&id) {
             let ago = i64::try_from(t.elapsed().as_millis()).unwrap_or(0);

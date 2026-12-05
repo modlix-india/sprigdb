@@ -14,7 +14,6 @@ base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
 metrics.workspace = true
-mysql_async.workspace = true
 # mq_permissions rules are RabbitMQ-style regular expressions. MIT/Apache-2.0,
 # already in the tree.
 regex = "1"
@@ -36,6 +35,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# A MySQL client for the live tests' SQL through a gateway (test-only).
+mysql_async.workspace = true
 # Independent AMQP clients for the client tests (test-only):
 # lapin (MIT) for 0-9-1, fe2o3-amqp (MIT/Apache-2.0) for 1.0. No TLS.
 lapin = { version = "=4.12.3", default-features = false, features = ["default-runtime"] }

@@ -74,7 +74,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sprig_auth::authz::{Action, Target as AuthzTarget};
-use sprig_catalog::CatalogLocator;
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::{Namespace, ObjectKind, ObjectState};
 use sprig_common::{Result, SprigCode, SprigError};
@@ -630,7 +629,7 @@ impl PassSession {
         };
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        let ep = svc.locator.writer(tenant).await?;
+        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let mut conn = svc.records.begin(tenant).await?;
         // A staged rollout (`SPRIG_ROLLOUT`) keeps the trigger's table,
         // events and `FOR UPDATE OF` columns: the two versions share the
@@ -638,7 +637,7 @@ impl PassSession {
         // rollouts"; SE1786). Without this check the candidate's events
         // replaced the active version's.
         if decl.rollout.is_some() {
-            let store = LogicStore::new(ep.store.schema());
+            let store = LogicStore::new(&catalog_schema);
             if let Some(m) = store
                 .module(&mut *conn, row.db_id.0, decl.kind.as_str(), &decl.name)
                 .await?
@@ -664,7 +663,7 @@ impl PassSession {
             signature,
             messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: ep.store.schema(),
+                catalog_schema: &catalog_schema,
                 catalog_version: catalog.version,
                 db_id: row.db_id.0,
                 user_id: user.0,

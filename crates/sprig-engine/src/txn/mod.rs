@@ -68,7 +68,7 @@ pub use hlc::Ts;
 pub use remote::{ReadAt, ReadOutcome, RemoteRead, ScanPage, ScanReq, Uncertain, UnitReader};
 pub(crate) use shared::cross::PREPARE as CROSS_PREPARE;
 pub(crate) use shared::cross::prepared_write_keys;
-pub use shared::cross::{CrossFault, CrossFaults, CrossStage};
+pub use shared::cross::{CrossFault, CrossFaults, CrossStage, has_prepare_records};
 pub use shared::{COMMIT_BATCHING_DEFAULT, TxnShared, TxnStats, commit_batching_override};
 pub use transaction::{
     AbortReason, CommitTicket, InsertLock, InsertProbe, InterruptHandle, LockRequest, Locked,
@@ -355,6 +355,17 @@ pub trait CommitPath: Send + Sync {
         let _ = unit;
         Ok(None)
     }
+    /// [`CommitPath::follower_read`], with the leader epoch of `unit` it
+    /// went by ([`CommitPath::leader_epoch_of`]; 0 where reads of the unit
+    /// don't depend on this node leading it). A read view records it and
+    /// ends when it changes (SE1611).
+    ///
+    /// # Errors
+    /// As [`CommitPath::follower_read`].
+    fn follower_read_epoch(&self, unit: u64) -> Result<(Option<Ts>, u64)> {
+        let epoch = self.leader_epoch_of(unit);
+        Ok((self.follower_read(unit)?, epoch))
+    }
     /// Asks for `unit`'s leadership to move to this node (a commit across
     /// units found it led elsewhere). Nothing by default.
     fn request_lead(&self, unit: u64) {
@@ -399,6 +410,12 @@ pub trait CommitPath: Send + Sync {
     fn remote_reader(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitReader>> {
         let _ = unit;
         None
+    }
+    /// The bound on any two nodes' clocks (`replication.max_offset_ms`): a
+    /// read view with remote reads takes `now + this` as its uncertainty
+    /// limit when it opens (SE1612).
+    fn max_offset_ms(&self) -> u64 {
+        remote::DEFAULT_MAX_OFFSET_MS
     }
 }
 
@@ -515,12 +532,20 @@ impl CommitPath for Engine {
         Engine::follower_read(self, UnitId(unit))
     }
 
+    fn follower_read_epoch(&self, unit: u64) -> Result<(Option<Ts>, u64)> {
+        Engine::follower_read_epoch(self, UnitId(unit))
+    }
+
     fn remote_reads(&self) -> bool {
         self.global_snapshot()
     }
 
     fn remote_reader(&self, unit: u64) -> Option<std::sync::Arc<dyn UnitReader>> {
         self.remote_reader_for(unit)
+    }
+
+    fn max_offset_ms(&self) -> u64 {
+        Engine::max_offset_ms(self)
     }
 
     fn request_lead(&self, unit: u64) {

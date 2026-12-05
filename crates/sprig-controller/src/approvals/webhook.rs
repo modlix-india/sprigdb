@@ -28,10 +28,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hyper::body::Bytes;
-use mysql_async::Pool;
 use serde_json::{Map, json};
-use sprig_catalog::CatalogLocator;
-use sprig_catalog::pool_wait::Bounded as _;
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::MetaStore;
@@ -109,7 +106,6 @@ impl ConnName {
 /// Opens tenants' webhook connections for approval events: the sinks'
 /// [`SinkEnv`] as the controller sees it.
 pub struct Webhooks {
-    locator: Arc<dyn CatalogLocator>,
     dc_store: Arc<dyn MetaStore>,
     global: Arc<dyn MetaStore>,
     keyring: Option<Arc<dyn SinkKeyring>>,
@@ -138,7 +134,6 @@ impl Webhooks {
     /// `approvals.webhook_url` events.
     #[must_use]
     pub fn new(
-        locator: Arc<dyn CatalogLocator>,
         dc_store: Arc<dyn MetaStore>,
         global: Arc<dyn MetaStore>,
         key_file: Option<&std::path::Path>,
@@ -156,7 +151,6 @@ impl Webhooks {
             },
         );
         Self {
-            locator,
             dc_store,
             global,
             keyring,
@@ -237,16 +231,11 @@ impl Webhooks {
 
     /// A tenant's own connection or a platform connection granted to it.
     async fn tenant_target(&self, tenant: TenantId, name: &ConnName) -> Result<WebhookTarget> {
-        let ep = self.locator.writer(tenant).await?;
-        let schema = ep.store.schema().to_owned();
-        let mut c = ep.pool.get_conn_bounded().await.map_err(|e| {
-            SprigError::new(SprigCode::CatalogUnavailable, "catalog unavailable").with_source(e)
-        })?;
         let store = SinksStore::new(self.records(), tenant);
         let (db_id, r) = match name {
             ConnName::Own { db, name } => {
                 let id: Option<u32> =
-                    sprig_catalog::store::rec::CoreReader::new(crate::catalog_records(), tenant)
+                    sprig_catalog::store::rec::CoreReader::new(self.records(), tenant)
                         .database_by_name(&db.to_lowercase())
                         .await?
                         .filter(|d| d.state == sprig_catalog::store::DbState::Active)
@@ -298,7 +287,7 @@ impl Webhooks {
             definition_ver: 0,
             options: BTreeMap::new(),
         };
-        let opts = sprig_sinks::job::resolve_opts(&mut c, &schema, &probe).await?;
+        let opts = sprig_sinks::job::resolve_opts(&store, &probe).await?;
         let opts = match &self.live {
             Some(l) => sprig_sinks::job::over_global(opts, &l.snapshot(), &self.dc),
             None => opts,
@@ -310,7 +299,6 @@ impl Webhooks {
             TargetKind::Webhook,
         )?;
         let conn = sprig_sinks::job::open_conn(self, tenant, &store, &r, &opts).await?;
-        drop(c);
         if conn.kind != ConnKind::Webhook {
             return Err(not_found(&format!("webhook connection {}", r.name())));
         }
@@ -375,11 +363,6 @@ fn not_found(what: &str) -> SprigError {
 
 #[async_trait]
 impl SinkEnv for Webhooks {
-    async fn catalog(&self, tenant: TenantId) -> Result<(Pool, String)> {
-        let ep = self.locator.writer(tenant).await?;
-        Ok((ep.pool, ep.store.schema().to_owned()))
-    }
-
     fn records(&self) -> Arc<dyn sprig_catalog::RecordStore> {
         self.records.clone().unwrap_or_else(|| {
             Arc::new(sprig_catalog::records::remote::RemoteRecords::new(
@@ -387,12 +370,6 @@ impl SinkEnv for Webhooks {
                 None,
             ))
         })
-    }
-
-    async fn shard_pool(&self, _tenant: TenantId) -> Result<Pool> {
-        Err(SprigError::internal(
-            "approval webhooks never open shard pools",
-        ))
     }
 
     fn dc(&self) -> Arc<dyn MetaStore> {
@@ -484,7 +461,6 @@ mod tests {
     fn hub(secret: Option<&str>) -> Webhooks {
         let dc = DcId::new("dc-a").unwrap();
         Webhooks::new(
-            Arc::new(sprig_catalog::StaticLocator::new()),
             Arc::new(sprig_meta::MemStore::new(sprig_meta::Tier::Dc(dc.clone()))),
             Arc::new(sprig_meta::MemStore::new(sprig_meta::Tier::Global)),
             None,
@@ -529,6 +505,103 @@ mod tests {
         assert_eq!(header(&head, "sprig-event"), "recommendation.new");
         assert_eq!(header(&head, "sprig-idempotency-key"), "t1.1:new:7");
         check_signature(&head, &got, "s3cret");
+    }
+
+    /// An engine-only tenant's own webhook connection (catalog records only,
+    /// no MariaDB catalog): the target opens with the tenant's `sink.*`
+    /// settings from the catalog's settings records (its allowlist and an
+    /// operator's internal addresses at the tenant's scope), and an event
+    /// arrives. Before SE1746 the options came from a MariaDB catalog
+    /// connection, and the hub answered 39070.
+    #[tokio::test]
+    async fn a_tenant_connection_works_from_catalog_records() {
+        use sprig_catalog::store::rec::CoreRecords;
+        use sprig_catalog::store::{DatabaseRow, DbState, SettingRow, SettingScope};
+        use sprig_common::ids::{DbId, GroupId};
+        use sprig_sinks::model::{ConnectionDef, ConnectionId};
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            one_request(s, 200).await
+        });
+        let t = TenantId(4242);
+        let records: Arc<dyn sprig_catalog::RecordStore> =
+            Arc::new(sprig_catalog::records::mem::MemRecords::new());
+        let mut tx = records.begin(t).await.unwrap();
+        CoreRecords::insert_database(
+            &mut *tx,
+            &DatabaseRow {
+                db_id: DbId(1),
+                name: "shop".into(),
+                name_key: "shop".into(),
+                default_charset: "utf8mb4".into(),
+                default_collation: "utf8mb4_bin".into(),
+                default_group_id: GroupId(0),
+                state: DbState::Active,
+                options: json!({}),
+                created_at: std::time::SystemTime::now(),
+                created_by: None,
+                changed_version: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let mut options = Map::new();
+        options.insert("url".into(), json!(format!("http://127.0.0.1:{port}/hook")));
+        options.insert("signature".into(), json!("none"));
+        SinksStore::insert_connection(
+            &mut *tx,
+            &ConnectionDef {
+                id: ConnectionId(7),
+                db_id: 1,
+                name: "hooks".into(),
+                kind: ConnKind::Webhook,
+                options,
+                hosts: vec![format!("127.0.0.1:{port}")],
+                residency_tags: None,
+                owner_user_id: 1,
+                secrets: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        for (key, value) in [
+            (
+                "sink.destination_allowlist",
+                json!(format!("[\"127.0.0.1:{port}\"]")),
+            ),
+            ("sink.internal_destinations", json!("[\"127.0.0.0/8\"]")),
+        ] {
+            CoreRecords::put_setting(
+                &mut *tx,
+                &SettingRow {
+                    scope: SettingScope::Tenant,
+                    key: key.into(),
+                    value: Some(value),
+                    bounds: None,
+                    set_by: "system".into(),
+                    set_at: std::time::SystemTime::now(),
+                    version: 1,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let w = hub(None).with_records(records);
+        let d = Dest::Tenant(t, "shop.hooks".into());
+        let body = Bytes::from_static(br#"{"event":"recommendation.new","id":"t4242.1"}"#);
+        assert!(
+            w.deliver(&d, body.clone(), "t4242.1:new:1", "recommendation.new")
+                .await
+        );
+        let (head, got) = server.await.unwrap();
+        assert!(head.starts_with("post /hook http/1.1"), "{head}");
+        assert_eq!(got, body.to_vec());
+        assert_eq!(header(&head, "sprig-event"), "recommendation.new");
     }
 
     #[tokio::test]

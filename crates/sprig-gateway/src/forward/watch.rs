@@ -8,6 +8,13 @@
 //! wait for the client's next command. Kafka and AMQP connections are not
 //! closed: Kafka clients follow `NOT_LEADER_OR_FOLLOWER` and Metadata, and
 //! AMQP connections end with their queue owners.
+//!
+//! The same loop closes every session here while the node serves nothing
+//! because of its clock (SE1610, `ops::clock::not_serving`): table sessions
+//! get [`CloseReason::ClockOffset`] (withdrawn if the node serves again
+//! before they close), [`Watched`] connections are closed. Kafka and AMQP
+//! connections stay: their units are led elsewhere once the node has handed
+//! them away.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,12 +116,14 @@ pub fn start(sessions: Arc<SessionTable>, stop: CancellationToken) {
     };
     tokio::spawn(async move {
         let mut leaderless: HashMap<u64, std::time::Instant> = HashMap::new();
+        let mut clock_stop = false;
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(EVERY) => {}
                 () = NUDGE.notified() => {}
             }
+            clock_stop = clock_sessions(&sessions, clock_stop);
             let mut tenants: BTreeSet<u64> = sessions.tenants().into_iter().map(|t| t.0).collect();
             let open: Vec<(u64, CancellationToken)> = registry()
                 .open
@@ -159,6 +168,45 @@ pub fn start(sessions: Arc<SessionTable>, stop: CancellationToken) {
             }
         }
     });
+}
+
+/// The clock stop's part (SE1610): while this node serves nothing, every
+/// session here is asked to close at its next command and every
+/// [`Watched`] connection is closed; when it serves again, the marks not
+/// acted on yet are withdrawn. `was` is the last look's state; returns this
+/// one's.
+fn clock_sessions(sessions: &SessionTable, was: bool) -> bool {
+    let now = crate::ops::clock::not_serving();
+    if now {
+        let open: Vec<CancellationToken> = registry()
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|(_, c)| !c.is_cancelled())
+            .map(|(_, c)| c.clone())
+            .collect();
+        for c in &open {
+            c.cancel();
+        }
+        let n = sessions.close_for_clock() + open.len();
+        if n > 0 {
+            metrics::counter!("sprig_node_sessions_closed_clock_total").increment(n as u64);
+            tracing::warn!(
+                sessions = n,
+                "this node serves nothing (its clock): its sessions close at their next statement"
+            );
+        }
+    } else if was {
+        let n = sessions.withdraw_clock();
+        if n > 0 {
+            tracing::info!(
+                sessions = n,
+                "this node serves again: sessions not closed yet stay open"
+            );
+        }
+    }
+    now
 }
 
 /// The close reason sessions get (for front ends that print it).

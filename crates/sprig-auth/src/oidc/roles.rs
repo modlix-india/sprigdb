@@ -9,10 +9,6 @@
 //! the session: granted for its life, active from login with the default
 //!   roles (A := defaults ∪ token roles); SET ROLE may name them, NONE
 //!   drops them, DEFAULT and ALL include them
-//! backend: a user with the token method holds the privileges of every role
-//!   an active issuer's role mapping can name (a template: every role its
-//!   pattern matches), as it holds those of granted roles it hasn't
-//!   activated; the gateway enforces which are active
 //! ```
 //!
 //! Sessions derive their token roles from the verified claims at every auth
@@ -21,13 +17,11 @@
 
 use std::sync::Arc;
 
-use regex::Regex;
 use serde_json::Value;
 use sprig_catalog::TenantCatalog;
 use sprig_common::ids::RoleId;
 
-use super::mapping::{self, REGEX_SIZE_LIMIT};
-use super::store::MappingKind;
+use super::mapping;
 use super::{Issuer, VerifiedToken};
 use crate::audit::{self, AuditEvent};
 use crate::authz::state::AuthzState;
@@ -83,67 +77,6 @@ pub fn session_roles(cat: &TenantCatalog, claims: &Value) -> Vec<RoleId> {
         return Vec::new();
     };
     of_names(state, &mapping::map(&issuer.mappings, claims).roles).0
-}
-
-/// A role mapping's target as an anchored pattern over role names: its
-/// literal text, each `{claim}` any text. `None` for an unmatched brace.
-fn template(target: &str) -> Option<Regex> {
-    let mut pat = String::from("^");
-    let mut rest = target;
-    while let Some(open) = rest.find('{') {
-        pat.push_str(&regex::escape(&rest[..open]));
-        let close = rest[open + 1..].find('}')?;
-        pat.push_str(".*");
-        rest = &rest[open + 1 + close + 1..];
-    }
-    if rest.contains('}') {
-        return None;
-    }
-    pat.push_str(&regex::escape(rest));
-    pat.push('$');
-    regex::RegexBuilder::new(&pat)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .ok()
-}
-
-/// Every role a token of an active issuer in `issuers` could be given: a
-/// literal target's role, and for a template every role whose name (or
-/// `name@host`) its pattern matches. What a token-taking user's backend
-/// account holds beyond its granted roles.
-#[must_use]
-pub fn possible_roles(issuers: &[Arc<Issuer>], state: &AuthzState) -> Vec<RoleId> {
-    let mut out: Vec<RoleId> = Vec::new();
-    let mut add = |id: RoleId| {
-        if !out.contains(&id) {
-            out.push(id);
-        }
-    };
-    for i in issuers.iter().filter(|i| i.spec.active) {
-        for m in i
-            .mappings
-            .iter()
-            .filter(|m| m.row.kind == MappingKind::Role)
-        {
-            let t = &m.row.target;
-            if !t.contains('{') {
-                if let Some(id) = resolve(state, t) {
-                    add(id);
-                }
-                continue;
-            }
-            let Some(re) = template(t) else {
-                continue;
-            };
-            for r in &state.rows().roles {
-                let full = format!("{}@{}", r.name, r.host);
-                if (r.host == "%" && re.is_match(&r.name)) || re.is_match(&full) {
-                    add(r.role_id);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// The audit of an accepted token login's roles: sets `success`'s detail

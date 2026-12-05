@@ -28,7 +28,8 @@ checkers in `tools/checkers`. Without Raft TLS (`SPRIGDB_ENGINE_RAFT_TLS_DIR`)
 they start only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` in the
 environment, as on a development machine. Ports are on 127.0.0.1 from a base of 45000
 (`SPRIG_LIVE_PORT`): gateway n's MySQL port is 45000 + 100n + 6, MariaDB +7,
-Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0; `stack.sh port
+Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0, native +8
+(the SprigDB native protocol, enabled on the stack, TLS optional); `stack.sh port
 <n> <listener>` prints one. The script's header lists every variable. Two
 of them matter for CI's heavy suites:
 

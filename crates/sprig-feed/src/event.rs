@@ -1,14 +1,15 @@
-//! Change events and feed items.
+//! Change events.
 //!
 //! Events name what clients see: the tenant, the logical database and
 //! table names and ids, the shard ids. They never carry physical schema
 //! names: DDL text is rewritten to logical names, or left out when it
 //! can't be.
 
-use sprig_binlog::{Gtid, Value};
 use sprig_common::ids::{ClusterId, DbId, GroupId, ShardId, TenantId};
 
+use crate::gtid::Gtid;
 use crate::token::ResumeToken;
+use crate::value::Value;
 
 /// Idempotency key: unique and stable for one row change in one cluster's
 /// history. Consumers dedupe by it.
@@ -110,36 +111,4 @@ pub struct ChangeEvent {
     /// For DDL: the statement with logical names, when it could be
     /// rewritten.
     pub ddl: Option<String>,
-    /// The operation hint of the row's statement comment, when its writer
-    /// sent one: `Replace` on an `Update` is a
-    /// whole-document replacement (a MongoDB `replace` event).
-    pub hint: Option<sprig_binlog::OpHint>,
-}
-
-/// One item of a feed.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FeedItem {
-    /// A change.
-    Event(Box<ChangeEvent>),
-    /// The end of a transaction whose events came just before.
-    TxnEnd {
-        /// Resume after the whole transaction.
-        token: ResumeToken,
-    },
-    /// The feed advanced without events (idle, or filtered traffic).
-    Progress {
-        /// Resume here.
-        token: ResumeToken,
-    },
-}
-
-impl FeedItem {
-    /// The item's resume token.
-    #[must_use]
-    pub fn token(&self) -> &ResumeToken {
-        match self {
-            FeedItem::Event(e) => &e.token,
-            FeedItem::TxnEnd { token } | FeedItem::Progress { token } => token,
-        }
-    }
 }

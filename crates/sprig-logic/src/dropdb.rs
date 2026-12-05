@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use sprig_common::Result;
 use sprig_common::ids::TenantId;
-use sprig_feed::subs::Subscriptions;
 use sprig_meta::MetaStore;
 
 use crate::catalog::{BindingRow, LogicStore, ModuleRow};
@@ -32,12 +31,12 @@ use crate::catalog::{BindingRow, LogicStore, ModuleRow};
 pub enum Cleanup {
     /// A trigger on a stream or queue: its index entry.
     MessageIndex,
-    /// An after-commit trigger: its feed subscription.
-    Subscription,
     /// A schedule: its index entry.
     ScheduleIndex,
     /// Nothing outside the catalog (functions, procedures, validations,
-    /// computed fields: their objects were in the shard schemas).
+    /// computed fields: their objects were in the shard schemas; an
+    /// after-commit trigger's feed subscription went with the binlog feed
+    /// in P3 slice 18).
     None,
 }
 
@@ -49,7 +48,6 @@ pub fn cleanup_of(kind: &str, binding: Option<&BindingRow>) -> Cleanup {
     }
     match binding.map(|b| b.timing.as_str()) {
         Some("on_message") => Cleanup::MessageIndex,
-        Some("after_commit") => Cleanup::Subscription,
         _ => Cleanup::None,
     }
 }
@@ -83,12 +81,6 @@ pub async fn database_dropped(
                     crate::messages::delete_fanin(dc.as_ref(), tenant, b.binding_id, def).await?;
                 }
                 crate::messages::delete_index(dc.as_ref(), tenant, b.binding_id).await?;
-            }
-            Cleanup::Subscription => {
-                let Some(b) = &binding else { continue };
-                Subscriptions::new(Arc::clone(dc))
-                    .drop_subscription(tenant, &crate::triggers::subscription_name(b.binding_id))
-                    .await?;
             }
             Cleanup::ScheduleIndex => {
                 let key = crate::schedule::index_key(dc.as_ref(), tenant, m.module_id)?;
@@ -133,7 +125,7 @@ mod tests {
         );
         assert_eq!(
             cleanup_of("trigger", Some(&binding("after_commit"))),
-            Cleanup::Subscription
+            Cleanup::None
         );
         assert_eq!(cleanup_of("schedule", None), Cleanup::ScheduleIndex);
         assert_eq!(

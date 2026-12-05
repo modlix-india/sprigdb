@@ -197,12 +197,17 @@ impl StoreMachine {
 
     /// Notes what one entry's ops do to `unit`'s prepare records, and the
     /// highest version they write.
+    /// `splits`: set when an op writes one of the unit's split states
+    /// (`split` is their prefix): a restore through the log carried them
+    /// (SE1685), and the unit's states are read again once applied.
     fn scan_ops(
         unit: UnitId,
         tp: &[u8],
+        split: &[u8],
         ops: &[BatchOp],
         prepares: &mut PrepareOps,
         part_max: &mut Option<keys::Ts>,
+        splits: &mut bool,
     ) {
         for o in ops {
             match o {
@@ -212,18 +217,25 @@ impl StoreMachine {
                     if key.starts_with(tp) {
                         prepares.records.push((unit, key.clone(), true));
                     }
+                    *splits |= key.starts_with(split);
                     if let Some(v) = version_of(key) {
                         *part_max = Some(part_max.map_or(v, |m| m.max(v)));
                     }
                 }
-                BatchOp::Delete { cf: Cf::Data, key } if key.starts_with(tp) => {
-                    prepares.records.push((unit, key.clone(), false));
+                BatchOp::Delete { cf: Cf::Data, key } => {
+                    if key.starts_with(tp) {
+                        prepares.records.push((unit, key.clone(), false));
+                    }
+                    *splits |= key.starts_with(split);
                 }
                 BatchOp::DeleteRange {
                     cf: Cf::Data,
                     start,
                     end,
-                } => prepares.ranges.push((start.clone(), end.clone())),
+                } => {
+                    *splits |= start.starts_with(split);
+                    prepares.ranges.push((start.clone(), end.clone()));
+                }
                 _ => {}
             }
         }
@@ -268,34 +280,18 @@ impl StateMachine for StoreMachine {
         let mut maxes = Vec::with_capacity(parts.len());
         let mut prepares = PrepareOps::default();
         let mut born = Vec::new();
+        let mut reload = Vec::new();
         for (unit, entries) in parts {
             let Some(last) = entries.last() else {
                 continue;
             };
             let tp = keys::unit_meta_key(unit.0, crate::txn::CROSS_PREPARE);
+            let split = crate::shards::split_states_range(*unit).start;
+            let mut splits = false;
             let mut part_max: Option<keys::Ts> = None;
             for e in *entries {
                 if let Some(cmd) = crate::shards::command_of(*unit, &e.data) {
-                    // A split step reads the store as of the entry before
-                    // it: what the batch holds so far goes in first.
-                    if !batch.is_empty() {
-                        self.store.write(&batch, WalMode::Off)?;
-                        batch = StoreBatch::new();
-                    }
-                    // Versions of this group's earlier entries count: a
-                    // replay applies a whole history in one call.
-                    let earlier = part_max.map_or(0, |m| m.0);
-                    let top = self
-                        .max_ts
-                        .fetch_max(earlier, Ordering::AcqRel)
-                        .max(earlier);
-                    born.extend(self.shards.apply(
-                        self.store.as_ref(),
-                        *unit,
-                        &cmd,
-                        &mut batch,
-                        top,
-                    )?);
+                    born.extend(self.apply_split(*unit, &cmd, &mut batch, part_max)?);
                     continue;
                 }
                 // A large entry the log has synced (a statement that changed
@@ -318,9 +314,11 @@ impl StateMachine for StoreMachine {
                     Self::scan_ops(
                         *unit,
                         &tp,
+                        &split,
                         &batch.ops()[from..],
                         &mut prepares,
                         &mut part_max,
+                        &mut splits,
                     );
                     self.shards.mirror(*unit, &mut batch, from);
                     if done {
@@ -329,6 +327,9 @@ impl StateMachine for StoreMachine {
                     self.store.write(&batch, WalMode::Off)?;
                     batch = StoreBatch::new();
                 }
+            }
+            if splits {
+                reload.push(*unit);
             }
             batch.put(
                 Cf::Data,
@@ -352,6 +353,9 @@ impl StateMachine for StoreMachine {
         let built = began.elapsed();
         self.store.write(&batch, WalMode::Off)?;
         let written = began.elapsed();
+        for u in reload {
+            self.shards.load(self.store.as_ref(), Some(u))?;
+        }
         self.shards.tell_born(born);
         if !prepares.records.is_empty()
             || (!prepares.ranges.is_empty() && self.prepared_units.load(Ordering::Acquire) > 0)
@@ -369,6 +373,30 @@ impl StateMachine for StoreMachine {
 }
 
 impl StoreMachine {
+    /// A split step reads the store as of the entry before it: what the
+    /// batch holds so far goes in first. Versions of the group's earlier
+    /// entries count (`earlier`): a replay applies a whole history in one
+    /// call.
+    fn apply_split(
+        &self,
+        unit: UnitId,
+        cmd: &crate::shards::SplitCmd,
+        batch: &mut StoreBatch,
+        earlier: Option<keys::Ts>,
+    ) -> Result<Vec<crate::shards::Born>> {
+        if !batch.is_empty() {
+            self.store.write(batch, WalMode::Off)?;
+            *batch = StoreBatch::new();
+        }
+        let earlier = earlier.map_or(0, |m| m.0);
+        let top = self
+            .max_ts
+            .fetch_max(earlier, Ordering::AcqRel)
+            .max(earlier);
+        self.shards
+            .apply(self.store.as_ref(), unit, cmd, batch, top)
+    }
+
     /// After a group's batch is in the store: each unit's highest timestamp
     /// and last applied index. Published only once the batch is in the
     /// store: a read on a copy that finds a unit's timestamp at or above
@@ -900,16 +928,33 @@ impl Engine {
     /// No leader confirmed in time, this node could not confirm that it
     /// still leads the unit, or replication hasn't started (retryable).
     pub fn follower_read(&self, unit: UnitId) -> Result<Option<keys::Ts>> {
+        self.follower_read_epoch(unit).map(|(ts, _)| ts)
+    }
+
+    /// [`Engine::follower_read`], with the leader epoch it went by: this
+    /// node's epoch of `unit` where it leads the unit, 0 where it doesn't
+    /// or the unit isn't replicated. A read view that read a unit led here
+    /// ends when the epoch changes (SE1611).
+    ///
+    /// # Errors
+    /// As [`Engine::follower_read`].
+    pub fn follower_read_epoch(&self, unit: UnitId) -> Result<(Option<keys::Ts>, u64)> {
         if !self.is_replicated_unit(unit) {
-            return Ok(None);
+            return Ok((None, 0));
         }
-        if self.leader_epoch(unit) > 0 {
+        let epoch = self.leader_epoch(unit);
+        if epoch > 0 {
             if let Some(r) = self.replicated_log() {
                 r.leader_barrier(unit)?;
             }
             self.wait_cross_finished(unit)?;
-            return Ok(None);
+            return Ok((None, epoch));
         }
+        self.follower_barrier(unit).map(|ts| (ts, 0))
+    }
+
+    /// [`Engine::follower_read`] on a replica that doesn't lead `unit`.
+    fn follower_barrier(&self, unit: UnitId) -> Result<Option<keys::Ts>> {
         let Some(r) = self.replicated_log() else {
             return Err(SprigError::new(
                 sprig_common::SprigCode::ShardMoved,

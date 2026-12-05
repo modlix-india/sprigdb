@@ -11,6 +11,7 @@
 #                                              default sprig-live-app)
 #   tools/live/stack.sh env [tenant] [pw]      print the stack's addresses as VAR=value lines
 #   tools/live/stack.sh start|stop|kill gwN    one gateway (or worker): start, stop (SIGTERM), kill -9
+#   tools/live/stack.sh pause|cont gwN       SIGSTOP / SIGCONT one gateway (a stopped, not dead, node)
 #   tools/live/stack.sh status | down | purge  down stops the processes and etcd; purge also
 #                                              deletes the state directory
 #   tools/live/stack.sh ctl <sprigctl args>    sprigctl against this stack's controller
@@ -25,7 +26,7 @@
 #   SPRIG_LIVE_PORT   port base B (default 45000). Ports, all on 127.0.0.1:
 #                       etcd B+79; controller admin B+80, readyz B+81;
 #                       gateway n (1..5): bolt B+100n, http +1, kafka +2, peer +3,
-#                       mongo +4, amqp +5, mysql +6, mariadb +7, redis +9;
+#                       mongo +4, amqp +5, mysql +6, mariadb +7, native +8, redis +9;
 #                       Raft B+70+n; readyz B+90+n; worker readyz B+82
 #   SPRIG_LIVE_GW1_LISTEN  gateway 1's port for some listeners instead, as
 #                     listener=port pairs separated by commas (mongo=28017,redis=26379):
@@ -41,6 +42,8 @@
 #                     names (SPRIGDB_ENGINE_PLACEMENT); default: every node holds every unit
 #   SPRIG_LIVE_BACKUP_DIR  one backup location (<dir>/store) and key file (<dir>/backup.key)
 #                     for every gateway; default: each engine's own directory and key
+#   SPRIG_LIVE_LOG    log filter for the controller and gateways (default info), e.g.
+#                     info,sprig_raft::engine_node=debug
 #
 # Tenant ids come from B * 1,000,000 up (45,000,000,000 by default), below
 # 2^38. Nothing here touches the default ports of other servers.
@@ -72,7 +75,7 @@ port() { # port <gateway n> <listener>
     fi
     case $2 in
     bolt) off=0 ;; http) off=1 ;; kafka) off=2 ;; peer) off=3 ;; mongo) off=4 ;;
-    amqp) off=5 ;; mysql) off=6 ;; mariadb) off=7 ;; redis) off=9 ;;
+    amqp) off=5 ;; mysql) off=6 ;; mariadb) off=7 ;; native) off=8 ;; redis) off=9 ;;
     raft) echo $((B + 70 + n)); return ;; readyz) echo $((B + 90 + n)); return ;;
     *) die "unknown listener $2" ;;
     esac
@@ -125,7 +128,7 @@ deployment_id = "sprig-live"
 bootstrap = true
 workload_key_file = "$ROOT/deploy/compose/workload-keys.dev"
 [telemetry]
-bootstrap_log_level = "info"
+bootstrap_log_level = "${SPRIG_LIVE_LOG:-info}"
 log_format = "pretty"
 bootstrap_addr = "127.0.0.1:$((B + 81))"
 EOF
@@ -152,8 +155,9 @@ mongo = "127.0.0.1:$(port "$i" mongo)"
 kafka = "127.0.0.1:$(port "$i" kafka)"
 amqp = "127.0.0.1:$(port "$i" amqp)"
 bolt = "127.0.0.1:$(port "$i" bolt)"
+native = "127.0.0.1:$(port "$i" native)"
 [telemetry]
-bootstrap_log_level = "info"
+bootstrap_log_level = "${SPRIG_LIVE_LOG:-info}"
 log_format = "json"
 bootstrap_addr = "127.0.0.1:$(port "$i" readyz)"
 EOF
@@ -220,6 +224,12 @@ stop() {
     running "$1" && kill -KILL "$(pid_of "$1")" 2>/dev/null
     rm -f "$S/$1.pid"
 }
+signal() {
+    local p
+    p=$(pid_of "$2")
+    [[ -n $p ]] || die "$2 isn't running"
+    kill "-$1" "$p"
+}
 kill9() {
     local p
     p=$(pid_of "$1")
@@ -251,8 +261,8 @@ up() {
     set_global tenant.id_max "$((ID_BASE + 99999))"
     set_dc tls.bundles.default.cert_path "\"$ROOT/deploy/compose/gateway-certs/server.pem\""
     set_dc tls.bundles.default.key_path "\"$ROOT/deploy/compose/gateway-certs/server-key.pem\""
-    for l in mysql mariadb redis mongo bolt; do set_dc "listener.$l.tls" '"optional"'; done
-    for l in redis http mongo kafka amqp bolt; do set_dc "listener.$l.enabled" true; done
+    for l in mysql mariadb redis mongo bolt native; do set_dc "listener.$l.tls" '"optional"'; done
+    for l in redis http mongo kafka amqp bolt native; do set_dc "listener.$l.enabled" true; done
     for l in http kafka amqp; do set_dc "listener.$l.tls" '"off"'; done
     set_dc listener.https.enabled false
     set_dc listener.amqps.enabled false
@@ -307,7 +317,7 @@ env_lines() {
     echo "SPRIG_LIVE_USER=$t.app"
     echo "SPRIG_LIVE_PASSWORD=$pw"
     for i in $(seq 1 "$n"); do
-        for l in mysql mariadb redis mongo http kafka amqp bolt; do
+        for l in mysql mariadb redis mongo http kafka amqp bolt native; do
             echo "SPRIG_LIVE_GW${i}_$(echo "$l" | tr '[:lower:]' '[:upper:]')=127.0.0.1:$(port "$i" "$l")"
         done
     done
@@ -339,6 +349,8 @@ start)
     ;;
 stop) stop "$1" ;;
 kill) kill9 "$1" ;;
+pause) signal STOP "$1" ;;
+cont) signal CONT "$1" ;;
 status) status ;;
 down) down ;;
 purge)
@@ -350,5 +362,5 @@ port) port "$@" ;;
 setdc)
     if [[ ${2:-} == - ]]; then unset_dc "${1:?key}"; else set_dc "${1:?key}" "${2:?json value}"; fi
     ;;
-*) die "unknown command $cmd (up, tenant, env, start, stop, kill, status, down, purge, ctl, port, setdc)" ;;
+*) die "unknown command $cmd (up, tenant, env, start, stop, kill, pause, cont, status, down, purge, ctl, port, setdc)" ;;
 esac

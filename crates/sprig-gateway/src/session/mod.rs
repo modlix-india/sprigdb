@@ -146,6 +146,13 @@ pub enum CloseReason {
     /// The session's tenant is now served by another node (its unit's
     /// leadership moved): 39502, retryable; the client reconnects.
     Moved,
+    /// This node stopped serving: its clock is beyond the allowed offset
+    /// while `replication.global_snapshot` is on (38702, retryable;
+    /// SE1610). Unlike the other reasons it closes a session inside a
+    /// transaction too (at its next command; the transaction rolls back),
+    /// it gives way to any other reason asked for later, and it is
+    /// withdrawn when the node serves again before the session closed.
+    ClockOffset,
 }
 
 impl CloseReason {
@@ -176,6 +183,7 @@ impl CloseReason {
                 SprigCode::SessionMoved,
                 "this tenant is served by another node now; reconnect",
             ),
+            CloseReason::ClockOffset => crate::ops::clock::refusal(),
         }
     }
 
@@ -187,6 +195,7 @@ impl CloseReason {
             CloseReason::OutcomeUnknown => 4,
             CloseReason::Suspended => 5,
             CloseReason::Moved => 6,
+            CloseReason::ClockOffset => 7,
         }
     }
 
@@ -198,6 +207,7 @@ impl CloseReason {
             4 => Some(CloseReason::OutcomeUnknown),
             5 => Some(CloseReason::Suspended),
             6 => Some(CloseReason::Moved),
+            7 => Some(CloseReason::ClockOffset),
             _ => None,
         }
     }
@@ -255,15 +265,27 @@ impl SessionFlags {
     }
 
     /// Ask the session to close at its next safe point: between statements
-    /// and outside a transaction. The first reason given is kept.
+    /// and outside a transaction ([`CloseReason::ClockOffset`]: between
+    /// statements). The first reason given is kept, except that any other
+    /// reason replaces [`CloseReason::ClockOffset`], which may be withdrawn
+    /// ([`Self::withdraw_close`]).
     pub fn close_at_safe_point(&self, reason: CloseReason) {
-        let _ = self.close_at_safe_point.compare_exchange(
-            0,
-            reason.to_u8(),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        let clock = CloseReason::ClockOffset.to_u8();
+        let _ = self
+            .close_at_safe_point
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur == 0 || (cur == clock && reason != CloseReason::ClockOffset))
+                    .then_some(reason.to_u8())
+            });
         self.wake.notify_waiters();
+    }
+
+    /// Withdraws a close asked for with `reason`, if that is still the
+    /// session's reason. Returns whether it was.
+    pub fn withdraw_close(&self, reason: CloseReason) -> bool {
+        self.close_at_safe_point
+            .compare_exchange(reason.to_u8(), 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     /// Whether a close at the next safe point was asked for.
@@ -580,11 +602,18 @@ impl Session {
 
     /// Whether the session should close now that it is at a safe point:
     /// killed, or asked to close at a safe point while outside a
-    /// transaction.
+    /// transaction (for [`CloseReason::ClockOffset`], in one too).
     #[must_use]
     pub fn should_close(&self) -> bool {
         let f = self.flags();
-        f.conn_killed() || (f.close_requested() && self.state != SessionState::InTransaction)
+        f.conn_killed()
+            || match f.close_reason() {
+                None => false,
+                // A node that stops serving closes sessions inside a
+                // transaction too: nothing it would run there is served.
+                Some(CloseReason::ClockOffset) => true,
+                Some(_) => self.state != SessionState::InTransaction,
+            }
     }
 
     /// Records the login: the principal and the `User` column.

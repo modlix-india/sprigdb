@@ -257,8 +257,6 @@ fn the_mapping_function_agrees_with_map_message() {
         map_message("Table 't42_d1_g1_s1.nosuch' doesn't exist", &ctx),
         "Table 'shop.nosuch' doesn't exist"
     );
-    // The function's text has no backslash (no sql_mode changes it).
-    assert!(!map_function_sql().contains('\\'));
 }
 
 #[test]

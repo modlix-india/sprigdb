@@ -948,3 +948,71 @@ async fn delete_only_writes_delete_entries_and_add_none() {
     assert_eq!(got2.len(), before + 1, "the new row's entry written");
     assert!(got2.is_subset(&want2));
 }
+
+#[tokio::test]
+async fn a_backfill_reads_one_snapshot_and_writes_under_newer_versions() {
+    let (e, mut f, _d) = sysbench(400).await;
+    change(
+        &e,
+        &mut f,
+        &with_key(true),
+        &format!("ALTER TABLE sbtest1 ADD INDEX {NAME} (k) IGNORED"),
+        true,
+    )
+    .await;
+    let d1 = def_of(&f);
+    // The snapshot is taken here (the index is already kept by writes).
+    let at = e.eng.txn_shared().visible_ts().0;
+    // Changes after it: a key moved, a row deleted, a row added. Each keeps
+    // the index itself; the backfill's entries for the old values go under
+    // them.
+    run(&e, &f, "UPDATE sbtest1 SET k = 99991 WHERE id = 3", &[])
+        .await
+        .unwrap();
+    run(&e, &f, "DELETE FROM sbtest1 WHERE id = 4", &[])
+        .await
+        .unwrap();
+    run(
+        &e,
+        &f,
+        "INSERT INTO sbtest1(k, c, pad) VALUES (99992, 'x', 'y')",
+        &[],
+    )
+    .await
+    .unwrap();
+    let version = d1.version;
+    let current = move || Some(version);
+    let (rows, batches) = e
+        .backfill_at(
+            TENANT.0,
+            &d1,
+            NAME,
+            64,
+            Duration::ZERO,
+            &current,
+            false,
+            Some(at),
+        )
+        .await
+        .unwrap();
+    // Every row of the snapshot was read (the new row wasn't there yet).
+    assert_eq!(rows, 400);
+    assert_eq!(batches, 7);
+    // The entries are a fresh build's of the rows as they are now.
+    assert_eq!(entries(&e, &d1).await, expected(&e, &d1).await);
+    // Reading at a timestamp older than the versions kept is refused.
+    e.eng.set_gc_watermark(sprig_engine::keys::Ts(at + 1));
+    let r = e
+        .backfill_at(
+            TENANT.0,
+            &d1,
+            NAME,
+            64,
+            Duration::ZERO,
+            &current,
+            false,
+            Some(at),
+        )
+        .await;
+    assert_eq!(r.err().map(|e| e.protocol().mysql_errno), Some(39110));
+}

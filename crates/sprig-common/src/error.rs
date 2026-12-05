@@ -38,7 +38,8 @@ pub enum ErrorKind {
         /// SQLSTATE as five ASCII bytes.
         sqlstate: [u8; 5],
     },
-    /// A SprigDB error, numbered 39000-39999.
+    /// A SprigDB error, numbered 39000-39999 (38000-38999 for the engine
+    /// chapters 57-61).
     Sprig(SprigCode),
     /// A standard error SprigDB raises itself, such as 1213 (deadlock)
     /// when a cutover rolls back a transaction.
@@ -106,7 +107,7 @@ macro_rules! sprig_codes {
             /// Every code, for tests and generated documentation.
             pub const ALL: &'static [SprigCode] = &[$(SprigCode::$variant),*];
 
-            /// The number, 39000-39999.
+            /// The number, 39000-39999 (38000-38999: the engine chapters).
             #[must_use]
             pub const fn number(self) -> u16 {
                 match self { $(SprigCode::$variant => $num,)* }
@@ -140,6 +141,12 @@ macro_rules! sprig_codes {
 }
 
 sprig_codes! {
+    /// This node's clock is beyond 80% of `replication.max_offset_ms` from a
+    /// majority of the other nodes while `replication.global_snapshot` is
+    /// on: it serves no statements (and closes its sessions at their next
+    /// safe point) until its offset is back under half the bound (N2 M12,
+    /// N2P-4, SE1610). Engine chapter 61's range (38700-38899).
+    ClockOffset = 38702, "ER_SPRIG_CLOCK_OFFSET", "SprigClockOffset", SQLSTATE_CONNECTION, true;
     /// The gateway is draining.
     GatewayDraining = 39000, "ER_SPRIG_GATEWAY_DRAINING", "SprigGatewayDraining", SQLSTATE_CONNECTION, true;
     /// The tenant has `limits.tenant_connections` sessions on this gateway
@@ -1293,7 +1300,9 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
     let (mongo_code, mongo_code_name, mongo_labels): (i32, &'static str, &'static [&str]) =
         match code {
             SprigCode::GatewayDraining => (91, "ShutdownInProgress", &["RetryableWriteError"]),
-            SprigCode::DcFenced | SprigCode::RecoveryFenced => {
+            // A node that stops serving (its clock) is, to a driver, a
+            // primary that stepped down: it looks for another server.
+            SprigCode::DcFenced | SprigCode::RecoveryFenced | SprigCode::ClockOffset => {
                 (10107, "NotWritablePrimary", &["RetryableWriteError"])
             }
             SprigCode::LogicValidationFailed => (121, "DocumentValidationFailure", &[]),
@@ -1434,6 +1443,7 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
         | SprigCode::ForwardFailed
         | SprigCode::JobLeaseLost
         | SprigCode::SessionMoved
+        | SprigCode::ClockOffset
         | SprigCode::DcFenced
         | SprigCode::RecoveryFenced
         | SprigCode::AdmissionBackoff
@@ -1754,11 +1764,30 @@ mod tests {
     fn codes_are_in_range_unique_and_well_named() {
         let mut seen = std::collections::HashSet::new();
         for &code in SprigCode::ALL {
-            assert!((39000..=39999).contains(&code.number()), "{code:?}");
+            // 39000-39999, and 38000-38999 for the engine chapters 57-61.
+            assert!(
+                (39000..=39999).contains(&code.number())
+                    || (38000..=38999).contains(&code.number()),
+                "{code:?}"
+            );
             assert!(seen.insert(code.number()), "duplicate number {code:?}");
             assert!(code.name().starts_with("ER_SPRIG_"), "{code:?}");
             assert!(code.mongo_code_name().starts_with("Sprig"), "{code:?}");
         }
+    }
+
+    #[test]
+    fn the_clock_stop_renders_as_a_node_to_leave() {
+        let e = SprigError::new(SprigCode::ClockOffset, "clock");
+        assert!(e.retryable);
+        let p = e.protocol();
+        assert_eq!(p.mysql_errno, 38702);
+        assert_eq!(&p.sqlstate, b"08S01");
+        assert_eq!(p.mongo_code, 10107);
+        assert_eq!(p.mongo_labels, &["RetryableWriteError"]);
+        assert_eq!(p.grpc_status, tonic::Code::Unavailable);
+        assert_eq!(p.http_status, 503);
+        assert_eq!(SprigCode::from_number(38702), Some(SprigCode::ClockOffset));
     }
 
     #[test]

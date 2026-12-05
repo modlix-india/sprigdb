@@ -2,7 +2,7 @@
 //! `sprig-proto-amqp`'s [`QueueBackend`].
 //!
 //! What it stands on is behind three traits the gateway implements over
-//! MariaDB and etcd (and tests over memory):
+//! the node's engine and etcd (and tests over memory):
 //!
 //! - [`MqCatalog`]: vhosts, the durable model (catalog snapshots), message
 //!   stores, privileges, settings and the tenant's token key;

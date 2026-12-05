@@ -1,7 +1,7 @@
 //! The catalog side of the DDL path: the rows a DDL reads and writes
 //! inside a transaction holding the catalog version row ([`DdlTx`]), and
-//! what the reconciler needs outside one ([`DdlBackend`]), over MariaDB
-//! and the in-memory catalog of unit tests.
+//! what the reconciler needs outside one ([`DdlBackend`]), over the
+//! catalog records and the in-memory catalog of unit tests.
 
 use std::time::SystemTime;
 
@@ -9,34 +9,22 @@ use sprig_common::ids::{DbId, ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 
 use crate::cache::mem::{MemSource, MemSourceTx};
-use crate::pool_wait::Bounded as _;
 use crate::records::RecordTx;
-use crate::sql::{map_err, timed};
+use crate::sql::timed;
 use crate::store::rec::CoreRecords;
 use crate::store::{
     Counter, DatabaseRow, DbState, Namespace, ObjectRow, ObjectState, PurgeReport,
     SchemaVersionRow, SettingRow, SettingScope, Snapshot,
 };
-use crate::version::{Core, MariaBackend, MariaTx, VersionBackend, VersionKind};
+use crate::version::{MariaBackend, MariaTx, VersionBackend, VersionKind};
 
 /// Rows a DDL reads and writes inside an open change (or a locked
 /// version row). Reads see the transaction's own writes.
 #[async_trait::async_trait]
 pub trait DdlTx: Send {
-    /// The rows of a read-only query on the catalog schema, in which
-    /// `{catalog}` stands for the schema's quoted name: other modules'
-    /// tables, for [`PrepareCheck`](super::PrepareCheck)s. A missing table
-    /// reads as no rows; `None` where the backend runs no SQL.
-    ///
-    /// # Errors
-    /// 39070 or a backend error.
-    async fn query_rows(&mut self, _sql: &str) -> Result<Option<Vec<Vec<Option<String>>>>> {
-        Ok(None)
-    }
-
     /// The catalog's records inside this change (modules' rows on the
     /// catalog version), when the catalog is on records; `None` elsewhere
-    /// (the in-memory catalog of unit tests, a MariaDB-only catalog).
+    /// (the in-memory catalog of unit tests).
     ///
     /// # Errors
     /// The store's.
@@ -193,79 +181,26 @@ where
 
 // ---- the catalog writer ----
 
-/// One core call on a change's transaction: on records or on the catalog
-/// schema.
-macro_rules! core_call {
-    ($tx:expr, |$r:ident| $rec:expr, |$s:ident, $q:ident| $sql:expr) => {
-        match $tx.core() {
-            Core::Rec($r) => $rec,
-            Core::Sql($s, $q) => $sql,
-        }
-    };
-}
-
 #[async_trait::async_trait]
 impl DdlTx for MariaTx {
-    async fn query_rows(&mut self, sql: &str) -> Result<Option<Vec<Vec<Option<String>>>>> {
-        use mysql_async::prelude::Queryable;
-        let (st, q) = self.sql().await?;
-        let sql = sql.replace("{catalog}", &sprig_common::names::quote(st.schema()));
-        match q.query::<mysql_async::Row, _>(sql).await {
-            Ok(rows) => Ok(Some(
-                rows.into_iter()
-                    .map(|r| {
-                        r.unwrap()
-                            .into_iter()
-                            .map(|v| match v {
-                                mysql_async::Value::NULL => None,
-                                mysql_async::Value::Bytes(b) => {
-                                    Some(String::from_utf8_lossy(&b).into_owned())
-                                }
-                                other => Some(other.as_sql(true)),
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            )),
-            Err(mysql_async::Error::Server(e)) if e.code == 1146 => Ok(Some(Vec::new())),
-            Err(e) => Err(map_err(e)),
-        }
-    }
-
     async fn catalog_records(&mut self) -> Result<Option<&mut dyn RecordTx>> {
-        if self.on_records() {
-            self.records().await.map(Some)
-        } else {
-            Ok(None)
-        }
+        self.records().await.map(Some)
     }
 
     async fn database(&mut self, db: DbId) -> Result<Option<DatabaseRow>> {
-        core_call!(self, |r| CoreRecords::database(r, db).await, |s, q| s
-            .database(q, db)
-            .await)
+        CoreRecords::database(self.core(), db).await
     }
 
     async fn database_by_name(&mut self, name_key: &str) -> Result<Option<DatabaseRow>> {
-        core_call!(
-            self,
-            |r| CoreRecords::database_by_name(r, name_key).await,
-            |s, q| s.database_by_name(q, name_key).await
-        )
+        CoreRecords::database_by_name(self.core(), name_key).await
     }
 
     async fn databases(&mut self) -> Result<Vec<DatabaseRow>> {
-        core_call!(
-            self,
-            |r| CoreRecords::databases_since(r, None).await,
-            |s, q| s.databases_since(q, None).await
-        )
+        CoreRecords::databases_since(self.core(), None).await
     }
 
     async fn object(&mut self, object: ObjectId) -> Result<Option<ObjectRow>> {
-        core_call!(self, |r| CoreRecords::object(r, object).await, |s, q| s
-            .object(q, object)
-            .await)
+        CoreRecords::object(self.core(), object).await
     }
 
     async fn object_by_name(
@@ -274,105 +209,60 @@ impl DdlTx for MariaTx {
         namespace: Namespace,
         name_key: &str,
     ) -> Result<Option<ObjectRow>> {
-        core_call!(
-            self,
-            |r| CoreRecords::object_by_name(r, db, namespace, name_key).await,
-            |s, q| s.object_by_name(q, db, namespace, name_key).await
-        )
+        CoreRecords::object_by_name(self.core(), db, namespace, name_key).await
     }
 
     async fn objects_in(&mut self, db: DbId) -> Result<Vec<ObjectRow>> {
-        core_call!(self, |r| CoreRecords::objects_in(r, db).await, |s, q| s
-            .objects_in(q, db)
-            .await)
+        CoreRecords::objects_in(self.core(), db).await
     }
 
     async fn insert_database(&mut self, row: &DatabaseRow) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::insert_database(r, row).await,
-            |s, q| s.insert_database(q, row).await
-        )
+        CoreRecords::insert_database(self.core(), row).await
     }
 
     async fn update_database(&mut self, row: &DatabaseRow) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::update_database(r, row).await.map(drop),
-            |s, q| s.update_database(q, row).await.map(drop)
-        )
+        CoreRecords::update_database(self.core(), row)
+            .await
+            .map(drop)
     }
 
     async fn delete_database(&mut self, db: DbId) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::delete_database(r, db).await.map(drop),
-            |s, q| s.delete_database(q, db).await.map(drop)
-        )
+        CoreRecords::delete_database(self.core(), db)
+            .await
+            .map(drop)
     }
 
     async fn insert_object(&mut self, row: &ObjectRow) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::insert_object(r, row).await,
-            |s, q| s.insert_object(q, row).await
-        )
+        CoreRecords::insert_object(self.core(), row).await
     }
 
     async fn update_object(&mut self, row: &ObjectRow) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::update_object(r, row).await.map(drop),
-            |s, q| s.update_object(q, row).await.map(drop)
-        )
+        CoreRecords::update_object(self.core(), row).await.map(drop)
     }
 
     async fn delete_object(&mut self, object: ObjectId) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::delete_object(r, object).await.map(drop),
-            |s, q| s.delete_object(q, object).await.map(drop)
-        )
+        CoreRecords::delete_object(self.core(), object)
+            .await
+            .map(drop)
     }
 
     async fn next_id(&mut self, counter: Counter) -> Result<u64> {
-        match self.core() {
-            Core::Rec(r) => CoreRecords::next_ids(r, counter, 1).await,
-            Core::Sql(s, q) => match s.next_ids(q, counter, 1).await {
-                Err(e) if e.code() == Some(SprigCode::TenantNotReady) => {
-                    s.ensure_counter(q, counter).await?;
-                    s.next_ids(q, counter, 1).await
-                }
-                r => r,
-            },
-        }
+        CoreRecords::next_ids(self.core(), counter, 1).await
     }
 
     async fn latest_schema_version(
         &mut self,
         object: ObjectId,
     ) -> Result<Option<SchemaVersionRow>> {
-        core_call!(
-            self,
-            |r| CoreRecords::latest_schema_version(r, object).await,
-            |s, q| s.latest_schema_version(q, object).await
-        )
+        CoreRecords::latest_schema_version(self.core(), object).await
     }
 
     async fn insert_schema_version(&mut self, row: &SchemaVersionRow) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::insert_schema_version(r, row).await,
-            |s, q| s.insert_schema_version(q, row).await
-        )
+        CoreRecords::insert_schema_version(self.core(), row).await
     }
 
     async fn internal_rows(&mut self, prefix: &str) -> Result<Vec<SettingRow>> {
-        let rows = core_call!(
-            self,
-            |r| CoreRecords::settings_of(r, SettingScope::Tenant).await,
-            |s, q| s.settings_of(q, SettingScope::Tenant).await
-        )?;
+        let rows = CoreRecords::settings_of(self.core(), SettingScope::Tenant).await?;
         Ok(rows
             .into_iter()
             .filter(|r| r.key.starts_with(prefix))
@@ -380,77 +270,36 @@ impl DdlTx for MariaTx {
     }
 
     async fn put_internal(&mut self, row: &SettingRow) -> Result<()> {
-        core_call!(self, |r| CoreRecords::put_setting(r, row).await, |s, q| s
-            .put_setting(q, row)
-            .await)
+        CoreRecords::put_setting(self.core(), row).await
     }
 
     async fn delete_internal(&mut self, key: &str) -> Result<()> {
-        core_call!(
-            self,
-            |r| CoreRecords::delete_internal(r, key).await.map(drop),
-            |s, q| s.delete_internal(q, key).await.map(drop)
-        )
+        CoreRecords::delete_internal(self.core(), key)
+            .await
+            .map(drop)
     }
 }
 
 #[async_trait::async_trait]
 impl DdlBackend for MariaBackend {
     async fn full_snapshot(&self, tenant: TenantId) -> Result<Snapshot> {
-        if let Some(r) = self.records() {
-            let mut tx = r.begin(tenant).await?;
-            let snap = CoreRecords::snapshot(&mut *tx, None).await;
-            let _ = tx.rollback().await;
-            return snap;
-        }
-        let ep = self.locator().writer(tenant).await?;
-        timed(
-            self.opts().statement_timeout * 4,
-            "snapshot",
-            ep.store.snapshot(&ep.pool, None),
-        )
-        .await
+        let mut tx = self.records().begin(tenant).await?;
+        let snap = CoreRecords::snapshot(&mut *tx, None).await;
+        let _ = tx.rollback().await;
+        snap
     }
 
     async fn version_mark(&self, tenant: TenantId) -> Result<(u64, SystemTime)> {
-        if let Some(r) = self.records() {
-            let mut tx = r.begin(tenant).await?;
-            let mark = CoreRecords::version_mark(&mut *tx).await;
-            let _ = tx.rollback().await;
-            return mark;
-        }
-        let ep = self.locator().writer(tenant).await?;
-        timed(self.opts().statement_timeout, "version mark", async {
-            let mut conn = ep.pool.get_conn_bounded().await.map_err(map_err)?;
-            let row = ep
-                .store
-                .setting(&mut conn, SettingScope::Tenant, VersionKind::Catalog.key())
-                .await?
-                .ok_or_else(|| {
-                    SprigError::new(
-                        SprigCode::TenantNotReady,
-                        "the tenant's catalog is not bootstrapped",
-                    )
-                })?;
-            let v = row
-                .value
-                .as_ref()
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| SprigError::internal("sprig.catalog_version is not a number"))?;
-            Ok((v, row.set_at))
-        })
-        .await
+        let mut tx = self.records().begin(tenant).await?;
+        let mark = CoreRecords::version_mark(&mut *tx).await;
+        let _ = tx.rollback().await;
+        mark
     }
 
     async fn purge(&self, tenant: TenantId, up_to: u64) -> Result<PurgeReport> {
         let (mut tx, committed) = self.begin_locked(tenant, VersionKind::Catalog).await?;
         let up_to = up_to.min(committed);
-        let report = timed(self.opts().statement_timeout * 4, "purge", async {
-            core_call!(tx, |r| CoreRecords::purge(r, up_to).await, |s, q| s
-                .purge(q, up_to)
-                .await)
-        })
-        .await;
+        let report = timed(PURGE_TIMEOUT, "purge", CoreRecords::purge(tx.core(), up_to)).await;
         match report {
             Ok(r) => {
                 // Committing at the same version allocates nothing.
@@ -464,6 +313,9 @@ impl DdlBackend for MariaBackend {
         }
     }
 }
+
+/// How long a tombstone purge may take.
+const PURGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 // ---- in memory ----
 

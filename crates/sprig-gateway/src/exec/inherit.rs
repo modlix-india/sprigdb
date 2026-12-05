@@ -24,7 +24,7 @@ use sprig_auth::authz::compile::Target as AuthTarget;
 use sprig_auth::authz::privilege::Action;
 use sprig_catalog::ddl::database_key;
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, Freshness, TenantCatalog};
+use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_inherit::{Handled, InheritChange, InheritState, InheritStore, Limits, SpaceId};
@@ -470,7 +470,6 @@ impl PassSession {
             persona: self.persona,
             caps: cx.proto.caps,
         };
-        let migrated = state.migrated && state.ext_ready;
         // A type plan's statement keeps its mode once the plan here ran.
         let saved = self.tenant.as_deref().map_or((false, false), |ts| {
             (ts.types.internal, ts.types.typed_plan)
@@ -481,10 +480,8 @@ impl PassSession {
                     sess: self,
                     cx,
                     wire,
-                    migrated: true,
                     typed: false,
                 },
-                migrated,
             };
             // A `DROP SHARE` here or above whose cleanup in the children
             // was cut off (a gateway stopped after the drop committed):
@@ -606,7 +603,6 @@ impl PassSession {
 /// the provisioning account and the directory.
 struct InhRunner<'s, 'c, 'x> {
     gw: GwRunner<'s, 'c, 'x>,
-    migrated: bool,
 }
 
 impl InhRunner<'_, '_, '_> {
@@ -683,15 +679,6 @@ impl sprig_inherit::Runner for InhRunner<'_, '_, '_> {
         };
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        if !self.migrated {
-            let ep = svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run; any
-            // other catalog was on MariaDB, which isn't served (SE1216).
-            if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                return Err(super::no_backend());
-            }
-            self.migrated = true;
-        }
         let mut c = svc.catalog.change(tenant, VersionKind::Catalog).await?;
         let version = c.version();
         let applied = match c.tx().records().await {

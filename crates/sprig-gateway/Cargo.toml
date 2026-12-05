@@ -71,6 +71,8 @@ sprig-sinks = { path = "../sprig-sinks" }
 sprig-proto-kafka = { path = "../sprig-proto-kafka" }
 # AMQP 0-9-1 and 1.0 on 5672 and 5671.
 sprig-proto-amqp = { path = "../sprig-proto-amqp" }
+# The SprigDB native protocol on 54726.
+sprig-proto-native = { path = "../sprig-proto-native" }
 # The MongoDB codec and SCRAM, the document
 # engine, and BSON (MIT).
 sprig-proto-mongo = { path = "../sprig-proto-mongo" }
@@ -96,11 +98,10 @@ sprig-vector = { path = "../sprig-vector" }
 sprig-geo = { path = "../sprig-geo" }
 # The Analytics API.
 sprig-dim = { path = "../sprig-dim" }
-# Change streams over the change feed.
+# Change events' shapes (http/changes).
 sprig-feed.workspace = true
 # Studio's embedded files and serving.
 sprig-studio = { path = "../sprig-studio" }
-sprig-binlog.workspace = true
 bson = "=2.15.0"
 getrandom.workspace = true
 # The queue engine behind AMQP.

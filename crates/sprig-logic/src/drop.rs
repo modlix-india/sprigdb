@@ -35,7 +35,6 @@ use std::sync::Arc;
 use serde::Serialize;
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_feed::subs::Subscriptions;
 use sprig_meta::MetaStore;
 
 use crate::catalog::{LogicStore, ModuleRow};
@@ -493,13 +492,6 @@ pub async fn module_dropped(
                     crate::messages::delete_fanin(dc.as_ref(), tenant, b.binding_id, def).await?;
                 }
                 crate::messages::delete_index(dc.as_ref(), tenant, b.binding_id).await?;
-            }
-        }
-        Cleanup::Subscription => {
-            if let Some(b) = &binding {
-                Subscriptions::new(Arc::clone(dc))
-                    .drop_subscription(tenant, &crate::triggers::subscription_name(b.binding_id))
-                    .await?;
             }
         }
         Cleanup::ScheduleIndex => {

@@ -15,7 +15,19 @@
 //! ```
 //!
 //! `SPRIG_SNAP_ROWS` (default 2,000) accounts of 100 each;
-//! `SPRIG_SNAP_BANK_S` (default 30) seconds of transfers. Gateway n's
+//! `SPRIG_SNAP_BANK_S` (default 30) seconds of transfers.
+//!
+//! Uncertainty (M12 steps 3 and 5, SE1612, SE1613): with the gateways'
+//! clocks skewed (`SPRIGDB_TEST_CLOCK_OFFSET_MS` per gateway, a test
+//! cluster only) and `SPRIG_SNAP_MOVE_S` > 0, the tenant's leadership is
+//! moved (drain, then undrain its leader) every that many seconds during
+//! the transfers, so transactions are coordinated by nodes whose clocks are
+//! behind the one that wrote the rows. Every gateway's
+//! `sprig_snapshot_uncertainty_restarts_total` and `_aborts_total` are
+//! reported; `SPRIG_SNAP_EXPECT_UNCERTAIN=1` asks for at least one. With
+//! `SPRIG_SNAP_MOVE_ROTATE=1` each move instead takes the leadership to the
+//! next of gateways 3, 1, 3, 2 by draining every other voter for half the
+//! period, so every gateway (and every clock) coordinates and writes in turn. Gateway n's
 //! metrics are read at `127.0.0.1:<SPRIG_LIVE_PORT + 90 + n>/metrics`
 //! (default port base 45000). The test works in a database of its own
 //! (`nsnap_db`), dropped at the start.
@@ -225,7 +237,7 @@ fn code(e: &mysql_async::Error) -> Option<u16> {
 }
 
 fn retryable(e: &mysql_async::Error) -> bool {
-    matches!(code(e), Some(39110 | 1213 | 1205) | None)
+    matches!(code(e), Some(39110 | 39502 | 1213 | 1205) | None)
 }
 
 /// Runs `q` in order until it commits, retrying retryable refusals and
@@ -491,7 +503,7 @@ async fn shards_led_elsewhere_read_at_one_timestamp() {
                         refused.fetch_add(1, Ordering::Relaxed);
                         let _ = c.query_drop("ROLLBACK").await;
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        if code(&e).is_none()
+                        if matches!(code(&e), None | Some(39502))
                             && let Ok(x) = Conn::new(opts.clone()).await
                         {
                             c = x;
@@ -502,6 +514,77 @@ async fn shards_led_elsewhere_read_at_one_timestamp() {
             }
         }));
     }
+    // The tenant's leadership moves between the gateways (and their
+    // clocks) while the transfers run.
+    let move_s = num("SPRIG_SNAP_MOVE_S", 0);
+    let moves = Arc::new(AtomicU64::new(0));
+    let mover = (move_s > 0).then(|| {
+        let env = Arc::clone(&env);
+        let stop = Arc::clone(&stop);
+        let moves = Arc::clone(&moves);
+        tokio::spawn(async move {
+            let unit = BTreeSet::from([tenant]);
+            let rotate = num("SPRIG_SNAP_MOVE_ROTATE", 0) == 1;
+            let mut turn = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(move_s)).await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(&from) = env.leaders(&unit).await.get(&tenant) else {
+                    continue;
+                };
+                if rotate {
+                    let to = [3u64, 1, 3, 2][turn % 4];
+                    turn += 1;
+                    if to == from {
+                        continue;
+                    }
+                    let others: Vec<u64> = (1..=3).filter(|n| *n != to).collect();
+                    let body = json!({"deadline_seconds": 20, "reason": "snapshot skew live test"});
+                    let drains = others
+                        .iter()
+                        .map(|n| http_post(&env.gw[n].1, "/admin/v1/engine/drain", &body));
+                    futures::future::join_all(drains).await;
+                    let now = env.leaders(&unit).await.get(&tenant).copied();
+                    tokio::time::sleep(Duration::from_secs(move_s / 2)).await;
+                    for n in &others {
+                        http_post(&env.gw[n].1, "/admin/v1/engine/undrain", &json!({})).await;
+                    }
+                    if now == Some(to) {
+                        moves.fetch_add(1, Ordering::Relaxed);
+                    }
+                    println!("tenant leadership: drained {others:?} for gw{to}, now {now:?}");
+                    continue;
+                }
+                let (st, _) = http_post(
+                    &env.gw[&from].1,
+                    "/admin/v1/engine/drain",
+                    &json!({"deadline_seconds": 20, "reason": "snapshot skew live test"}),
+                )
+                .await;
+                let to = env.leaders(&unit).await.get(&tenant).copied();
+                http_post(&env.gw[&from].1, "/admin/v1/engine/undrain", &json!({})).await;
+                if to.is_some_and(|t| t != from) {
+                    moves.fetch_add(1, Ordering::Relaxed);
+                }
+                println!("tenant leadership: drained gw{from} ({st}), now {to:?}");
+            }
+        })
+    });
+    let uncertainty = |env: Arc<Env>| async move {
+        let mut v = Vec::new();
+        for n in 1..=3u64 {
+            v.push((
+                env.metric(n, "sprig_snapshot_uncertainty_restarts_total", "")
+                    .await,
+                env.metric(n, "sprig_snapshot_uncertainty_aborts_total", "")
+                    .await,
+            ));
+        }
+        v
+    };
+    let unc0 = uncertainty(Arc::clone(&env)).await;
     let mut w = Conn::new(opts.clone()).await.unwrap();
     let (mut ops, mut retries) = (0u64, 0u64);
     let t1 = Instant::now();
@@ -533,6 +616,34 @@ async fn shards_led_elsewhere_read_at_one_timestamp() {
     stop.store(true, Ordering::Relaxed);
     for r in readers {
         r.await.unwrap();
+    }
+    if let Some(m) = mover {
+        m.await.unwrap();
+    }
+    // The counters are exported every 2 s.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let unc1 = uncertainty(Arc::clone(&env)).await;
+    let (mut restarts, mut aborts) = (0.0, 0.0);
+    for (n, ((r0, a0), (r1, a1))) in unc0.iter().zip(&unc1).enumerate() {
+        println!(
+            "gateway {}: uncertainty restarts {} (total {r1}), 1213s {} (total {a1})",
+            n + 1,
+            r1 - r0,
+            a1 - a0
+        );
+        restarts += r1 - r0;
+        aborts += a1 - a0;
+    }
+    println!(
+        "uncertainty: {restarts} statements restarted, {aborts} transactions ended with 1213; \
+         tenant leadership moved {} times",
+        moves.load(Ordering::Relaxed)
+    );
+    if num("SPRIG_SNAP_EXPECT_UNCERTAIN", 0) == 1 {
+        assert!(
+            restarts + aborts > 0.0,
+            "no uncertainty conflict counted under skewed clocks"
+        );
     }
     let n = snapshots.load(Ordering::Relaxed);
     println!(

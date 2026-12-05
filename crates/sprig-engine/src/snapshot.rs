@@ -90,6 +90,38 @@ pub trait UnitSnapshotPart: Send + Sync {
         let _ = bytes;
         false
     }
+    /// Writes the part's bytes of a unit into `unit` through `unit`'s own
+    /// log, so every replica applies them (a restore into a tenant that
+    /// exists, or onto a replicated node, SE1678): `true` once they are
+    /// applied here, `false` when the part can't (the restore is refused if
+    /// they hold records). Must be safe to run again after a crash.
+    ///
+    /// # Errors
+    /// The bytes are malformed, the log refused a proposal (this node
+    /// doesn't lead `unit`), or the result doesn't match the bytes.
+    fn carry(&self, bytes: &[u8], unit: UnitId) -> Result<bool> {
+        let _ = (bytes, unit);
+        Ok(false)
+    }
+    /// Whether [`UnitSnapshotPart::carry`] can write this part's bytes (a
+    /// restore checks before it writes anything). False by default.
+    fn can_carry(&self) -> bool {
+        false
+    }
+    /// Checks, before a restore writes anything, that carrying `bytes`
+    /// (none: the backup has no records of this part for the unit) into
+    /// `unit` on this node gives exactly the backup's records: what the
+    /// unit holds already must be the same records at the same places
+    /// (left by a restore that stopped half-way), or nothing. Fine by
+    /// default.
+    ///
+    /// # Errors
+    /// The unit holds records the backup doesn't, or the bytes are
+    /// malformed.
+    fn check_carry_target(&self, bytes: Option<&[u8]>, unit: UnitId) -> Result<()> {
+        let _ = (bytes, unit);
+        Ok(())
+    }
 }
 
 /// A parts section (see the module docs) as `(name, bytes)` pairs, each
@@ -517,6 +549,27 @@ impl Engine {
     /// The section is malformed, a part isn't registered on this engine,
     /// or a part refused its bytes.
     pub fn retenant_parts(&self, section: &[u8], from: u64, to: u64) -> Result<Vec<u8>> {
+        self.retenant_parts_with(section, from, to, false)
+    }
+
+    /// [`Engine::retenant_parts`] for a restore's scratch engine, which
+    /// runs only some parts: a part not registered on it is left out (the
+    /// live engine's restore decides about it: the change log's part is
+    /// left out of a restore into another tenant anyway).
+    ///
+    /// # Errors
+    /// The section is malformed, or a part refused its bytes.
+    pub fn retenant_known_parts(&self, section: &[u8], from: u64, to: u64) -> Result<Vec<u8>> {
+        self.retenant_parts_with(section, from, to, true)
+    }
+
+    fn retenant_parts_with(
+        &self,
+        section: &[u8],
+        from: u64,
+        to: u64,
+        skip_unknown: bool,
+    ) -> Result<Vec<u8>> {
         if from == to || section.is_empty() {
             return Ok(section.to_vec());
         }
@@ -527,6 +580,9 @@ impl Engine {
             .clone();
         let mut out = Vec::new();
         for (name, bytes) in split_parts(section)? {
+            if skip_unknown && !registered.iter().any(|p| p.name() == name) {
+                continue;
+            }
             let p = registered
                 .iter()
                 .find(|p| p.name() == name)
@@ -544,6 +600,82 @@ impl Engine {
             }
         }
         Ok(join_parts(&out))
+    }
+
+    /// Checks that [`Engine::carry_parts`] can write a parts section into
+    /// `unit`: every part holding records is registered here and can be
+    /// carried, and what each part holds of `unit` already agrees with it
+    /// ([`UnitSnapshotPart::check_carry_target`]).
+    ///
+    /// # Errors
+    /// The section is malformed, names parts that can't be carried, or a
+    /// part's target check failed.
+    pub fn check_carry(&self, section: &[u8], unit: UnitId) -> Result<()> {
+        let registered = self
+            .snapshot_parts()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let split = split_parts(section)?;
+        for p in &registered {
+            let bytes = split
+                .iter()
+                .find(|(name, _)| name == p.name())
+                .map(|(_, b)| b.as_slice());
+            p.check_carry_target(bytes, unit)?;
+        }
+        let stuck: Vec<String> = split
+            .into_iter()
+            .filter(
+                |(name, bytes)| match registered.iter().find(|p| p.name() == name) {
+                    Some(p) => !p.can_carry() && p.holds_records(bytes),
+                    None => true,
+                },
+            )
+            .map(|(name, _)| name)
+            .collect();
+        if stuck.is_empty() {
+            return Ok(());
+        }
+        Err(SprigError::new(
+            sprig_common::SprigCode::AdminRequestInvalid,
+            format!(
+                "the backup holds {} records, which a restore through the target's commit log \
+                 can't carry on this node; restoring without them would lose data",
+                stuck.join(" and ")
+            ),
+        ))
+    }
+
+    /// Writes a unit's parts section into `unit` through its log, part by
+    /// part ([`UnitSnapshotPart::carry`]), for a restore through the log
+    /// (SE1678). A part that holds records and can't be carried (or isn't
+    /// registered here) stops it; one with no records that can't is left
+    /// out.
+    ///
+    /// # Errors
+    /// As above, or a part's carry failed.
+    pub fn carry_parts(&self, section: &[u8], unit: UnitId) -> Result<()> {
+        let registered = self
+            .snapshot_parts()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (name, bytes) in split_parts(section)? {
+            let p = registered.iter().find(|p| p.name() == name);
+            let carried = match p {
+                Some(p) => p.carry(&bytes, unit)?,
+                None => false,
+            };
+            if !carried && p.is_none_or(|p| p.holds_records(&bytes)) {
+                return Err(SprigError::internal(format!(
+                    "the backup's '{name}' records can't be written through unit {}'s log on \
+                     this node",
+                    unit.0
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The names of the parts in a parts section that hold records
@@ -811,6 +943,28 @@ impl Engine {
             }
         }
         parts.push(p);
+    }
+
+    /// Every registered part of `unit` as a parts section, at its applied
+    /// index: what a restore's scratch engine rebuilt beside the store
+    /// (SE1679).
+    ///
+    /// # Errors
+    /// A part's state can't be read.
+    pub fn unit_parts(&self, unit: UnitId) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.export_parts(unit, self.last_applied_of(unit), &mut out)?;
+        Ok(out)
+    }
+
+    /// Whether any snapshot part is registered here.
+    #[must_use]
+    pub fn has_snapshot_parts(&self) -> bool {
+        !self
+            .snapshot_parts()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Writes every registered part of `unit` (see the module docs).

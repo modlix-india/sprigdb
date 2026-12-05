@@ -537,6 +537,34 @@ impl AmqpFrontend {
     }
 }
 
+/// How often a connection's clock watch looks (SE1820).
+const CLOCK_LOOK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The clock stop for one AMQP connection (SE1610, SE1820): while this node
+/// serves nothing because of its clock, `close` is cancelled, so a connection
+/// served here is closed as on a drain (0-9-1 `connection.close` 320
+/// `CONNECTION_FORCED`, 1.0 `amqp:connection:forced`), which clients treat as
+/// "reconnect elsewhere". The server looks at `close` only once the
+/// connection is open here: a login handed to the node leading the tenant
+/// (which a stopped node never is) has left before, and is not cut. The
+/// watch ends with the connection.
+fn clock_close(close: sprig_common::CancellationToken) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = close.cancelled() => return,
+                () = tokio::time::sleep(CLOCK_LOOK) => {}
+            }
+            if crate::ops::clock::not_serving() {
+                metrics::counter!("sprig_node_sessions_closed_clock_total").increment(1);
+                tracing::debug!("AMQP connection closed: this node serves nothing (its clock)");
+                close.cancel();
+                return;
+            }
+        }
+    });
+}
+
 #[async_trait]
 impl Frontend for AmqpFrontend {
     fn protocol(&self) -> Protocol {
@@ -565,7 +593,8 @@ impl Frontend for AmqpFrontend {
             client_dn: dn.map(|d| (d.subject, d.issuer)),
         };
         let cfg = self.config(conn.listener.handshake_timeout);
-        let close = conn.close_soon.clone();
+        let close = conn.close_soon.child_token();
+        clock_close(close.clone());
         let peer = conn.peer;
         let mut conn = conn;
         // A connection another node accepted and handed here: which AMQP

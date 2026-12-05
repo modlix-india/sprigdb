@@ -422,8 +422,7 @@ impl PassSession {
         }
         let binding = store.binding(&mut *conn, m.module_id).await?;
         if let Some(b) = binding.as_ref().filter(|b| b.timing == "after_commit") {
-            let dc = svc.locator.dc_store();
-            let changed = after_commit_toggle(&mut *conn, &store, &dc, tenant, b, &m, a).await?;
+            let changed = after_commit_toggle(&mut *conn, &store, &m, a).await?;
             let state = if a.enable { "enabled" } else { "disabled" };
             let note = if changed {
                 if let Err(e) = store
@@ -687,31 +686,15 @@ async fn set_indexed(
 }
 
 /// `ALTER TRIGGER ... DISABLE | ENABLE` of an after-commit trigger: the
-/// module's state and its feed subscription's (`logic:b<binding>`), in the
-/// order that never leaves a job running for a disabled module: `DISABLE`
-/// pauses the subscription first (the controller starts no new job), then
-/// disables the module (the running job ends at its next check);
-/// `ENABLE` makes the module active first, then the subscription (a job
-/// starts at the checkpoint). Whether the module's state changed.
+/// module's state (the MariaDB-era feed subscription it also paused went
+/// in P3 slice 18). Whether the module's state changed.
 async fn after_commit_toggle(
     conn: &mut dyn sprig_catalog::RecordTx,
     store: &sprig_logic::LogicStore,
-    dc: &Arc<dyn sprig_meta::MetaStore>,
-    tenant: sprig_common::ids::TenantId,
-    b: &sprig_logic::catalog::BindingRow,
     m: &ModuleRow,
     a: &AlterTrigger,
 ) -> Result<bool> {
-    let subs = sprig_feed::subs::Subscriptions::new(Arc::clone(dc));
-    let name = sprig_logic::triggers::subscription_name(b.binding_id);
-    if a.enable {
-        let changed = store.set_module_state(conn, m.module_id, true).await?;
-        subs.set_state(tenant, &name, "active").await?;
-        Ok(changed)
-    } else {
-        subs.set_state(tenant, &name, "paused").await?;
-        store.set_module_state(conn, m.module_id, false).await
-    }
+    store.set_module_state(conn, m.module_id, a.enable).await
 }
 
 /// `ALTER TRIGGER`'s rights: those `DROP TRIGGER` needs (`ALTER ROUTINE`,

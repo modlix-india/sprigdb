@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sprig_catalog::ddl::database_key;
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, Freshness, TenantCatalog};
+use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, TenantId, UserId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_inherit::msg::store::MsgStore;
@@ -1449,7 +1449,6 @@ struct DeployHost {
     cat: Arc<TenantCatalog>,
     user: UserId,
     db: String,
-    migrated: bool,
     residency: sprig_sinks::residency::Shared,
 }
 
@@ -1463,7 +1462,6 @@ impl DeployHost {
             cat,
             user,
             db: db.to_owned(),
-            migrated: false,
             residency,
         })
     }
@@ -1573,15 +1571,6 @@ impl Host for DeployHost {
 
     async fn commit(&mut self, change: Change) -> Result<()> {
         let tenant = self.cat.tenant;
-        if !self.migrated {
-            let ep = self.svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run; any
-            // other catalog was on MariaDB, which isn't served (SE1216).
-            if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                return Err(crate::exec::no_backend());
-            }
-            self.migrated = true;
-        }
         let mut c = self
             .svc
             .catalog

@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sprig_catalog::CatalogLocator;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic::deploy::Session;
 use sprig_logic::engine::bridge::{self as eb, ColKind, Column, DbBridge, DbOp, Reply};
@@ -276,7 +275,7 @@ impl PassSession {
         }
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        let ep = svc.locator.writer(tenant).await?;
+        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         // The logic catalog's records: one transaction for the deploy.
         let mut rtx = svc.records.begin(tenant).await?;
         // The routines are created as `sprig_ctl` with the user as
@@ -302,7 +301,7 @@ impl PassSession {
         );
         let (decl, fixed) = match &rollback {
             Some(r) => {
-                let store = sprig_logic::LogicStore::new(ep.store.schema());
+                let store = sprig_logic::LogicStore::new(&catalog_schema);
                 let (d, v) =
                     sprig_logic::rollback::resolve(&store, &mut *rtx, row.db_id.0, r).await?;
                 (d, Some(v))
@@ -313,7 +312,7 @@ impl PassSession {
             &decl,
             Target {
                 catalog: &mut *rtx,
-                catalog_schema: ep.store.schema(),
+                catalog_schema: &catalog_schema,
                 catalog_version: catalog.version,
                 db_id: row.db_id.0,
                 shard_schema: &schema,

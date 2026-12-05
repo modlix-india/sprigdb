@@ -31,28 +31,6 @@ pub const TABLE: &str = "__sprig_subtree";
 /// The view every account reads.
 pub const VIEW: &str = "__sprig_subtree_v";
 
-/// The statements that create the table and its view (idempotent).
-#[must_use]
-pub fn setup_sql() -> [String; 3] {
-    let t = format!("{}.{}", quote(SYS_SCHEMA), quote(TABLE));
-    let v = format!("{}.{}", quote(SYS_SCHEMA), quote(VIEW));
-    [
-        format!(
-            "CREATE TABLE IF NOT EXISTS {t} (`ancestor` BIGINT UNSIGNED NOT NULL, \
-             `descendant` BIGINT UNSIGNED NOT NULL, PRIMARY KEY (`ancestor`, `descendant`)) \
-             ENGINE=InnoDB"
-        ),
-        // The session's tenant from its backend account, `t<a>_u<n>@host`
-        // (no warning for other accounts: they read nothing).
-        format!(
-            "CREATE OR REPLACE SQL SECURITY DEFINER VIEW {v} AS SELECT `descendant` FROM {t} \
-             WHERE `ancestor` = IF(SESSION_USER() RLIKE '^t[0-9]+_', CAST(SUBSTRING(SESSION_USER(), \
-             2, LOCATE('_', SESSION_USER()) - 2) AS UNSIGNED), 0)"
-        ),
-        format!("GRANT SELECT ON {v} TO PUBLIC"),
-    ]
-}
-
 /// The subquery a membership reads (`x IN (<this>)`).
 #[must_use]
 pub fn subquery() -> String {
@@ -68,10 +46,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_view_reads_the_sessions_tenant() {
-        let s = setup_sql();
-        assert!(s[0].starts_with("CREATE TABLE IF NOT EXISTS `__sprig_sys`.`__sprig_subtree`"));
-        assert!(s[1].contains("SQL SECURITY DEFINER VIEW `__sprig_sys`.`__sprig_subtree_v`"));
+    fn memberships_read_the_view() {
         assert_eq!(
             subquery(),
             "SELECT `descendant` FROM `__sprig_sys`.`__sprig_subtree_v`"

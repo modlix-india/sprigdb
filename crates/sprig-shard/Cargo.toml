@@ -1,6 +1,6 @@
 [package]
 name = "sprig-shard"
-description = "SprigDB: Table groups, key normalization and hashing, and shard maps"
+description = "SprigDB: key normalization and hashing, collations, home DCs, ID blocks and sharding pins"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,19 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-arc-swap.workspace = true
 async-trait.workspace = true
 flate2.workspace = true
 metrics.workspace = true
-mysql_async.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sprig-catalog.workspace = true
 sprig-common.workspace = true
 sprig-meta.workspace = true
-sprig-settings.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 twox-hash.workspace = true
 

@@ -380,19 +380,6 @@ pub trait GroupMaps: Send + Sync {
     }
 }
 
-#[async_trait::async_trait]
-impl GroupMaps for sprig_shard::ShardMapStore {
-    async fn groups(&self, tenant: TenantId) -> Result<BTreeSet<GroupId>> {
-        Ok(self
-            .list(tenant)
-            .await?
-            .into_iter()
-            .map(|m| m.group)
-            .filter(|g| g.0 != 0)
-            .collect())
-    }
-}
-
 impl<B: DdlBackend> std::fmt::Debug for CatalogReconciler<B>
 where
     B::Tx: DdlTx,

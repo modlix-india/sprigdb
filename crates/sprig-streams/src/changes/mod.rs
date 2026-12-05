@@ -42,6 +42,7 @@
 //! oldest ones while a unit holds more than `retention_bytes`; a reader
 //! whose position is below the oldest record kept gets "history lost".
 
+pub mod merge;
 pub mod record;
 
 use std::collections::{BTreeMap, HashMap};

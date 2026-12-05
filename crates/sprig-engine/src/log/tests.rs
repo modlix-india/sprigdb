@@ -367,6 +367,38 @@ fn sim_crash_keeps_acknowledged_entries() {
     assert!(lost_total > 0, "the crash simulation lost nothing");
 }
 
+/// A log dropped while another thread starts child processes opens again
+/// at once (SE1555). raft-engine's directory lock is an `flock` on the open
+/// `LOCK` file; a child started in the drop's window holds a copy of the
+/// descriptor until its `exec`, which kept the lock past the drop. (The
+/// blob crash test starts such children while the other tests run.)
+#[test]
+fn reopens_while_other_threads_start_processes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::new("reopen");
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawner = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut started = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(mut c) = std::process::Command::new("true").spawn() {
+                    let _ = c.wait();
+                    started += 1;
+                }
+            }
+            started
+        })
+    };
+    for i in 0..300u32 {
+        let log = LocalLog::open(dir.path(), cfg(), Arc::new(Recorder::default()))
+            .unwrap_or_else(|e| panic!("open {i}: {e}"));
+        drop(log);
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(spawner.join().unwrap() > 0, "no child process started");
+}
+
 /// Polls until `unit`'s durable index reaches `index` (the sync timer ran).
 fn wait_durable(log: &LocalLog, unit: UnitId, index: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

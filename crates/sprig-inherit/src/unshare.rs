@@ -451,9 +451,7 @@ pub fn sweep_due(ctx: &Ctx<'_>) -> bool {
 /// layer runs the cleanup once per process ([`after_drop`] as the drop
 /// would have, from the parent's state with the share put back; a failure
 /// is tried again a minute later), and the parent's own statement then
-/// removes the row. Every step can run again. The tree's copy worker
-/// does the same without waiting for a statement ([`crate::sweep`]), for
-/// trees nobody uses.
+/// removes the row. Every step can run again.
 ///
 /// # Errors
 /// The cleanup's (the share stays `dropping`).

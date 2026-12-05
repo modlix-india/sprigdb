@@ -485,10 +485,10 @@ fn main() -> ExitCode {
             "inherit" => inherit::run(sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
-            "space" => space::run(sub, output(&matches))
+            "space" => space::run(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
-            "sink" => sink::run(sub, output(&matches))
+            "sink" => sink::run(&client, sub, output(&matches))
                 .await
                 .map(|()| ExitCode::SUCCESS),
             "graph" => graph::run(&client, sub, output(&matches))

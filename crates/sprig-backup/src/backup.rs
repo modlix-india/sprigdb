@@ -286,7 +286,7 @@ pub fn stored_chunks(target: &dyn BackupTarget, tenant: u64) -> Result<BTreeSet<
         .collect())
 }
 
-/// Takes a backup of `tenant` (its unit) into `target`. `work` is a
+/// Takes a backup of `tenant` (every unit of it, SE1676) into `target`. `work` is a
 /// local directory for staging chunks (emptied afterwards). The export
 /// reads at most `rate` bytes per second (0: no limit).
 ///
@@ -330,17 +330,72 @@ fn take_into(
     if tenant == keys::META_TENANT || UnitId(tenant) == sprig_engine::NODE_UNIT {
         return Err(err("the engine's own unit has no backup"));
     }
-    // Only the tenant's own unit is exported: refuse a tenant with shard
-    // units or partition groups rather than back it up without them
-    // (N2P-13, SE1690; N2 M17 backs up every unit).
-    crate::units::refuse_take(engine, tenant)?;
-    let unit = Engine::unit_of_tenant(tenant);
-    if engine.last_applied_of(unit) == 0 && engine.log_first_index_of(unit).is_none() {
+    let own = Engine::unit_of_tenant(tenant);
+    if engine.last_applied_of(own) == 0 && engine.log_first_index_of(own).is_none() {
         return Err(SprigError::new(
             sprig_common::SprigCode::AdminRequestInvalid,
             format!("backup: tenant {tenant} has no data on this node's engine"),
         ));
     }
+    // Every unit of the tenant (SE1676): its own, its shard units and its
+    // stream partition groups, each exported from one point of its own log.
+    // Chunks are named by content, so a chunk two units share is stored once.
+    let mut known = known.clone();
+    let mut units = Vec::new();
+    let (mut new_chunks, mut new_bytes, mut total_bytes) = (0u64, 0u64, 0u64);
+    for unit in crate::units::units_of(engine, tenant) {
+        let (ub, staged, total) = export_unit(engine, key, unit, &known, stage, rate)?;
+        for (name, path) in &staged {
+            let b =
+                std::fs::read(path).map_err(|e| err(format!("read {}: {e}", path.display())))?;
+            new_bytes += b.len() as u64;
+            let obj = chunk_name(tenant, name);
+            target.put(&obj, &key.seal(&obj, &b)?)?;
+            let _ = std::fs::remove_file(path);
+            known.insert(name.clone());
+        }
+        new_chunks += staged.len() as u64;
+        total_bytes += total;
+        units.push(ub);
+    }
+    let m = BackupManifest {
+        version: 1,
+        tenant,
+        taken_ms,
+        ts: units.iter().map(|u| u.max_ts).max().unwrap_or(0),
+        units,
+        new_chunks,
+        new_bytes,
+        total_bytes,
+    };
+    let obj = manifest_name(tenant, taken_ms);
+    let body = serde_json::to_vec_pretty(&m).map_err(|e| err(format!("manifest: {e}")))?;
+    target.put(&obj, &key.seal(&obj, &body)?)?;
+    tracing::info!(
+        tenant,
+        units = m.units.len(),
+        chunks = m.units.iter().map(|u| u.chunks.len()).sum::<usize>(),
+        new_chunks = m.new_chunks,
+        new_bytes,
+        "backup taken"
+    );
+    Ok(m)
+}
+
+/// One unit's export: its manifest entry, the chunks it staged (name,
+/// file) and the bytes of every chunk it references.
+type Exported = (UnitBackup, Vec<(String, PathBuf)>, u64);
+
+/// Exports one unit into staged chunks: its manifest entry, the chunks it
+/// staged (not yet uploaded) and the bytes of every chunk it references.
+fn export_unit(
+    engine: &Engine,
+    key: &DataKey,
+    unit: UnitId,
+    known: &BTreeSet<String>,
+    stage: &Path,
+    rate: u64,
+) -> Result<Exported> {
     let mut c = Chunker {
         key,
         stage: stage.to_path_buf(),
@@ -376,50 +431,23 @@ fn take_into(
     };
     if n != c.entries || n != x.entries {
         return Err(err(format!(
-            "the export stream holds {} entries, its trailer says {n}",
-            c.entries
+            "unit {}'s export stream holds {} entries, its trailer says {n}",
+            unit.0, c.entries
         )));
     }
-    let mut new_bytes = 0u64;
-    for (name, path) in &c.staged {
-        let b = std::fs::read(path).map_err(|e| err(format!("read {}: {e}", path.display())))?;
-        new_bytes += b.len() as u64;
-        let obj = chunk_name(tenant, name);
-        target.put(&obj, &key.seal(&obj, &b)?)?;
-    }
-    let m = BackupManifest {
-        version: 1,
-        tenant,
-        taken_ms,
-        ts: c.max_ts,
-        units: vec![UnitBackup {
-            unit: unit.0,
-            index: x.index,
-            max_ts: c.max_ts,
-            entries: n,
-            crc,
-            data_entries: x.checksum.entries,
-            data_bytes: x.checksum.bytes,
-            data_crc: x.checksum.crc,
-            chunks: c.chunks,
-            parts: c.parts,
-        }],
-        new_chunks: c.staged.len() as u64,
-        new_bytes,
-        total_bytes: c.total,
+    let ub = UnitBackup {
+        unit: unit.0,
+        index: x.index,
+        max_ts: c.max_ts,
+        entries: n,
+        crc,
+        data_entries: x.checksum.entries,
+        data_bytes: x.checksum.bytes,
+        data_crc: x.checksum.crc,
+        chunks: c.chunks,
+        parts: c.parts,
     };
-    let obj = manifest_name(tenant, taken_ms);
-    let body = serde_json::to_vec_pretty(&m).map_err(|e| err(format!("manifest: {e}")))?;
-    target.put(&obj, &key.seal(&obj, &body)?)?;
-    tracing::info!(
-        tenant,
-        index = x.index,
-        chunks = m.units[0].chunks.len(),
-        new_chunks = m.new_chunks,
-        new_bytes,
-        "backup taken"
-    );
-    Ok(m)
+    Ok((ub, c.staged, c.total))
 }
 
 /// Every backup of `tenant`, oldest first.

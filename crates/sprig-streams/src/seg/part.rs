@@ -262,6 +262,116 @@ impl PartState {
             Err(o) | Ok(Some(o)) => return Ok(o),
             Ok(None) => {}
         }
+        self.append_checked(
+            bytes,
+            h,
+            epoch,
+            now_ms,
+            log_append_time,
+            segment_bytes,
+            interval,
+            blob,
+        )
+    }
+
+    /// A restore's append (SE1678): `bytes`, a stored batch as a backup
+    /// holds it, goes in at offset `base`, the offset it had, keeping its
+    /// timestamps and its producer's id, epoch and sequence, with no
+    /// idempotence check (the batch was checked when it was first
+    /// appended; its producer's state is recorded as for any append). A
+    /// batch below the next offset is here already (a restore retried
+    /// after a crash): a duplicate, nothing appended. A base above it
+    /// leaves a gap, as a compacted log has.
+    ///
+    /// # Errors
+    /// Writing the segment failed.
+    pub fn restore_append(
+        &mut self,
+        bytes: &mut [u8],
+        base: i64,
+        epoch: i32,
+        now_ms: i64,
+        segment_bytes: u64,
+        interval: u64,
+    ) -> io::Result<Outcome> {
+        let Some(h) = Head::parse(bytes).filter(|h| h.total == bytes.len()) else {
+            return Ok(Outcome::Refused {
+                code: CORRUPT_MESSAGE,
+                message: "restored batch is malformed".into(),
+            });
+        };
+        if base < self.next_offset {
+            return Ok(Outcome::Duplicate {
+                base,
+                log_start: self.log_start,
+            });
+        }
+        if base > self.next_offset {
+            self.jump_to(base);
+        }
+        self.append_checked(
+            bytes,
+            h,
+            epoch,
+            now_ms,
+            false,
+            segment_bytes,
+            interval,
+            None,
+        )
+    }
+
+    /// A restore's mark (SE1678): the next offset moves up to `base` (an
+    /// empty partition starts there, so its offsets are the source's), then
+    /// the log start moves up to `log_start` (never past the next offset),
+    /// as retention had moved the source's. Applied again, it changes
+    /// nothing.
+    pub fn restore_mark(&mut self, base: i64, log_start: i64) -> Outcome {
+        if base > self.next_offset {
+            self.jump_to(base);
+        }
+        let to = log_start.min(self.next_offset);
+        if to > self.log_start {
+            self.log_start = to;
+            self.dirty = true;
+        }
+        Outcome::Appended {
+            base: self.next_offset,
+            log_start: self.log_start,
+            append_ms: None,
+        }
+    }
+
+    /// Moves the next offset up to `base`: empty segments at the end go (a
+    /// new one starts at `base`), and a partition holding no records starts
+    /// there.
+    fn jump_to(&mut self, base: i64) {
+        while self.segments.last().is_some_and(Segment::is_empty)
+            && let Some(s) = self.segments.pop()
+        {
+            let _ = std::fs::remove_file(&s.path);
+        }
+        if self.segments.is_empty() {
+            self.log_start = base;
+        }
+        self.next_offset = base;
+        self.dirty = true;
+    }
+
+    /// The append itself, once the batch passed (or skipped) the producer
+    /// check.
+    #[allow(clippy::too_many_arguments)]
+    fn append_checked(
+        &mut self,
+        bytes: &mut [u8],
+        h: Head,
+        epoch: i32,
+        now_ms: i64,
+        log_append_time: bool,
+        segment_bytes: u64,
+        interval: u64,
+        blob: Option<BlobBatch>,
+    ) -> io::Result<Outcome> {
         let base = self.next_offset;
         batch::set_offset_and_epoch(bytes, base, epoch);
         let append_ms = log_append_time.then(|| {

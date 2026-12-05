@@ -105,7 +105,7 @@ pub enum TlsVersion {
 #[derive(Debug, Clone)]
 pub struct ListenerSpec {
     /// `mysql`, `mariadb`, `http`, `https`, `mongo`, `redis`, `bolt`, `kafka`,
-    /// `amqp`, `amqps`.
+    /// `amqp`, `amqps`, `native`.
     pub name: &'static str,
     /// The protocol, which picks the front end.
     pub protocol: Protocol,
@@ -607,6 +607,11 @@ impl ListenerManager {
                     let c = Arc::make_mut(&mut cfg);
                     c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
                 }
+                if spec.protocol == Protocol::Native {
+                    // ALPN `sprig/1`; a client that offers none is served too.
+                    let c = Arc::make_mut(&mut cfg);
+                    c.alpn_protocols = vec![sprig_proto_native::ALPN.to_vec()];
+                }
                 Some(TlsAcceptor::from(cfg))
             }
         };
@@ -616,9 +621,10 @@ impl ListenerManager {
                 let same_port = current
                     .as_ref()
                     .is_some_and(|b| b.local.port() == spec.bind.port());
-                let l = bind(spec.bind, same_port)
+                let l = bind_retrying(spec.protocol, spec.bind, same_port)
+                    .await
                     .and_then(|l| Ok((l.local_addr()?, l)))
-                    .map_err(|e| format!("can't bind {}: {e}", spec.bind))?;
+                    .map_err(|e| bind_failed(spec.protocol, spec.bind, &e))?;
                 Some(l)
             }
         };
@@ -798,6 +804,52 @@ fn publish(generation: u64, spec: &ListenerSpec) {
         .set(if public { 1.0 } else { 0.0 });
     if public {
         tracing::warn!(event = "gateway.plaintext_public", listener = spec.name, bind = %spec.bind, tls = spec.tls.as_str(), "listener accepts plaintext on a non-private address");
+    }
+}
+
+/// Binds tried for the native listener before giving up. Its port, 54726,
+/// lies in the operating systems' default ranges for outgoing connections,
+/// so an outgoing socket may hold it for a moment.
+const NATIVE_BIND_TRIES: u32 = 5;
+
+/// [`bind`], tried [`NATIVE_BIND_TRIES`] times one second apart for the
+/// native listener while the address is in use; once for the others.
+async fn bind_retrying(
+    protocol: Protocol,
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> io::Result<TcpListener> {
+    let tries = if protocol == Protocol::Native {
+        NATIVE_BIND_TRIES
+    } else {
+        1
+    };
+    let mut n = 1;
+    loop {
+        match bind(addr, reuse_port) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && n < tries => {
+                tracing::warn!(event = "gateway.listener_bind_retry", %addr, attempt = n, "address in use; trying again in 1 s");
+                n += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The reason a bind failed, with what to do for the native listener's
+/// port.
+fn bind_failed(protocol: Protocol, addr: SocketAddr, e: &io::Error) -> String {
+    if protocol == Protocol::Native && e.kind() == io::ErrorKind::AddrInUse {
+        format!(
+            "can't bind {addr}: {e}; {} is in the range the operating system gives outgoing \
+             connections: reserve it (Linux: net.ipv4.ip_local_reserved_ports = {}) or choose \
+             another port in listener.native.bind",
+            addr.port(),
+            addr.port()
+        )
+    } else {
+        format!("can't bind {addr}: {e}")
     }
 }
 

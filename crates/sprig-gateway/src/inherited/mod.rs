@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sprig_catalog::TenantCatalog;
 use sprig_catalog::cache::Freshness;
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, TenantCatalog};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_inherit::msg::store::MsgStore;
@@ -240,20 +240,6 @@ pub fn unavailable(what: impl std::fmt::Display) -> SprigError {
     )
 }
 
-/// Applies the module's migration to `tenant`'s catalog.
-///
-/// # Errors
-/// The catalog's.
-pub async fn migrate(svc: &TenantServices, tenant: TenantId) -> Result<()> {
-    let ep = svc.locator.writer(tenant).await?;
-    // A catalog of engine records only needs no MariaDB run; any other
-    // catalog was on MariaDB, which isn't served (SE1216).
-    if sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-        return Ok(());
-    }
-    Err(crate::exec::no_backend())
-}
-
 /// One versioned change of `tenant`'s catalog writing module rows.
 pub enum MsgWrite<'a> {
     /// A definition (new or changed).
@@ -276,8 +262,8 @@ pub enum MsgWrite<'a> {
     },
 }
 
-/// Commits `writes` in one versioned catalog change of `tenant`
-/// (migrating the module first); the new catalog version.
+/// Commits `writes` in one versioned catalog change of `tenant`; the new
+/// catalog version.
 ///
 /// # Errors
 /// The catalog's.
@@ -286,7 +272,6 @@ pub async fn commit(
     tenant: TenantId,
     writes: &[MsgWrite<'_>],
 ) -> Result<u64> {
-    migrate(svc, tenant).await?;
     let mut c = svc.catalog.change(tenant, VersionKind::Catalog).await?;
     let version = c.version();
     let applied = async {

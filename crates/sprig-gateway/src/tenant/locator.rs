@@ -11,22 +11,16 @@
 //! follows that map from then on. A followed map that turns `quarantined`
 //! makes the locator read the directory again.
 //!
-//! **MariaDB pools.** None. A catalog endpoint still carries a pool (the
-//! catalog crates' type): one that never connects (it aims at 127.0.0.1:9),
-//! for the `engine-only` cluster only; any other cluster is refused
-//! (SE1215). Nothing in the gateway takes a connection from it (SE1216).
+//! **MariaDB pools.** None (SE1216); the catalog is the engine's records,
+//! found by tenant, with no endpoint to locate (SE1720).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use mysql_async::{OptsBuilder, Pool, PoolConstraints, PoolOpts};
 use sprig_catalog::placement::{MapRole, ShardMap};
-use sprig_catalog::{CatalogEndpoint, CatalogLocator, Store};
 use sprig_common::ids::{ClusterId, DcId, TenantId};
-use sprig_common::names::SchemaName;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Consistency, MetaStore, Mirror, Record, Tier, TierView};
-use sprig_shard::Placement;
 use tokio::sync::watch;
 
 /// The cluster a tenant's shard map names when its DC has no MariaDB
@@ -45,15 +39,9 @@ pub fn engine_only_cluster() -> sprig_common::ids::ClusterId {
         .expect("the engine-only placeholder is a cluster id")
 }
 
-/// How long the never-connecting pool keeps an idle connection (it has
-/// none).
-const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// Finds tenants' catalogs and data clusters (see the module docs).
 pub struct GatewayLocator {
     dc: Arc<dyn MetaStore>,
-    /// The pool that never connects (see the module docs).
-    placeholder: OnceLock<Pool>,
     clusters: Mutex<HashMap<TenantId, ClusterId>>,
     /// Every tenant map in this DC tier (`shardmaps/`), fed by a watch,
     /// started at first use: holds and moves.
@@ -94,7 +82,6 @@ impl GatewayLocator {
             refreshed: Mutex::new(HashMap::new()),
             decoded: Mutex::new(HashMap::new()),
             dc,
-            placeholder: OnceLock::new(),
             clusters: Mutex::new(HashMap::new()),
             maps: OnceLock::new(),
         }
@@ -142,10 +129,6 @@ impl GatewayLocator {
     }
 
     /// `tenant`'s map in DC `dc`, from the mirror.
-    fn mirrored_map(&self, dc: &DcId, tenant: TenantId) -> Option<ShardMap> {
-        self.mirrored_map_arc(dc, tenant).map(|m| (*m).clone())
-    }
-
     fn mirrored_map_arc(&self, dc: &DcId, tenant: TenantId) -> Option<Arc<ShardMap>> {
         let key = ShardMap::catalog_key(&Tier::Dc(dc.clone()), tenant).ok()?;
         let kv = self.maps_of(dc).get(&key)?;
@@ -219,24 +202,15 @@ impl GatewayLocator {
         }
     }
 
-    /// Where `tenant`'s map points and whether a mover cutover holds it,
-    /// following its home DC: reads the directory again when the followed
-    /// map turned `quarantined`. `None` until a map copy has loaded.
-    pub async fn placement_followed(&self, tenant: TenantId) -> Option<Placement> {
+    /// Follows `tenant`'s home DC: reads the directory again when the
+    /// followed map isn't `home` (it turned `quarantined`, or this DC's
+    /// copy is a standby).
+    pub async fn follow_home(&self, tenant: TenantId) {
         let dc = self.home_of(tenant);
         let map = self.mirrored_map_arc(&dc, tenant);
         if map.as_ref().is_none_or(|m| m.role != MapRole::Home) && self.global.is_some() {
             self.refresh_home(tenant).await;
-            let now = self.home_of(tenant);
-            if now != dc {
-                // The new home's mirror may still be loading: keep following
-                // the forwarding map meanwhile.
-                if let Some(m) = self.mirrored_map(&now, tenant) {
-                    return Placement::of(&m).ok();
-                }
-            }
         }
-        Placement::of(&*map?).ok()
     }
 
     /// The DC `tenant` is followed in and its map mirror's generation:
@@ -264,17 +238,6 @@ impl GatewayLocator {
                 .unwrap_or_else(|_| self.dc.tier().root());
             Mirror::spawn(self.dc.clone(), prefix)
         })
-    }
-
-    /// Where `tenant`'s map points and whether a mover cutover holds it,
-    /// from the watched copy (no I/O); `None` until the copy has loaded or
-    /// for a tenant without a map here.
-    #[must_use]
-    pub fn placement(&self, tenant: TenantId) -> Option<Placement> {
-        let key = ShardMap::catalog_key(self.dc.tier(), tenant).ok()?;
-        let kv = self.maps().get(&key)?;
-        let map = Record::<ShardMap>::decode(&kv.value).ok()?.body;
-        Placement::of(&map).ok()
     }
 
     /// The cluster holding `tenant`'s catalog (and, by default, its data),
@@ -353,46 +316,6 @@ impl GatewayLocator {
     pub fn dc_store(&self) -> Arc<dyn MetaStore> {
         Arc::clone(&self.dc)
     }
-
-    /// The pool of a catalog endpoint on `cluster`, which the catalog
-    /// crates' types still carry: one that never connects, for the
-    /// `engine-only` cluster (nothing in the gateway uses it, SE1216).
-    ///
-    /// # Errors
-    /// 39104 for any other cluster: no MariaDB cluster is served (SE1215).
-    fn placeholder_pool(&self, cluster: &ClusterId) -> Result<Pool> {
-        if cluster.as_str() != ENGINE_ONLY_CLUSTER {
-            return Err(SprigError::new(
-                SprigCode::ClusterNotFound,
-                format!(
-                    "no cluster {cluster} in dc {}: MariaDB clusters are not served",
-                    self.my_dc()
-                ),
-            ));
-        }
-        Ok(self
-            .placeholder
-            .get_or_init(|| {
-                Pool::new(
-                    OptsBuilder::default()
-                        .ip_or_hostname("127.0.0.1")
-                        .tcp_port(9)
-                        .pool_opts(
-                            PoolOpts::default()
-                                .with_constraints(PoolConstraints::new(0, 1).unwrap_or_default())
-                                .with_inactive_connection_ttl(IDLE_TTL),
-                        ),
-                )
-            })
-            .clone())
-    }
-
-    /// Closes the pool (shutdown).
-    pub async fn close(&self) {
-        if let Some(p) = self.placeholder.get() {
-            let _ = p.clone().disconnect().await;
-        }
-    }
 }
 
 fn not_here(tenant: TenantId) -> SprigError {
@@ -403,15 +326,4 @@ fn not_here(tenant: TenantId) -> SprigError {
              another DC, which needs the relay)"
         ),
     )
-}
-
-#[async_trait::async_trait]
-impl CatalogLocator for GatewayLocator {
-    async fn writer(&self, tenant: TenantId) -> Result<CatalogEndpoint> {
-        let cluster = self.cluster(tenant).await?;
-        Ok(CatalogEndpoint {
-            pool: self.placeholder_pool(&cluster)?,
-            store: Store::new(SchemaName::catalog(tenant).to_string()),
-        })
-    }
 }

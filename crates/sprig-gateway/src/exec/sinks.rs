@@ -17,10 +17,10 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use bytes::Bytes;
 use sprig_auth::authz::{Action, Target};
+use sprig_catalog::TenantCatalog;
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, TenantCatalog};
 use sprig_common::ids::{DbId, TenantId, UserId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::StatusFlags;
@@ -114,30 +114,12 @@ struct GwSinkEnv {
     svc: Arc<crate::tenant::TenantServices>,
 }
 
-/// 39070 for a tenant's MariaDB catalog or shard pool: no tenant has one
-/// (SE445). The answer an engine tenant's never-connecting pool gave, at
-/// once, as the worker's sinks give it (SE924).
-fn no_mariadb(tenant: TenantId) -> SprigError {
-    SprigError::new(
-        SprigCode::CatalogUnavailable,
-        format!("catalog unavailable: tenant {tenant}'s catalog is engine records only"),
-    )
-}
-
 #[async_trait]
 impl sprig_sinks::job::SinkEnv for GwSinkEnv {
-    async fn catalog(&self, tenant: TenantId) -> Result<(mysql_async::Pool, String)> {
-        Err(no_mariadb(tenant))
-    }
-
     fn records(&self) -> Arc<dyn sprig_catalog::records::RecordStore> {
         // A sink's task writes its states wherever it runs: on the unit's
         // leader.
         Arc::clone(&self.svc.writers)
-    }
-
-    async fn shard_pool(&self, tenant: TenantId) -> Result<mysql_async::Pool> {
-        Err(no_mariadb(tenant))
     }
 
     fn dc(&self) -> Arc<dyn sprig_meta::MetaStore> {
@@ -168,7 +150,6 @@ impl sprig_sinks::job::SinkEnv for GwSinkEnv {
 struct GwHost<'s> {
     sess: &'s mut PassSession,
     cat: Arc<TenantCatalog>,
-    migrated: bool,
     /// The tenant's residency, from its and its ancestors' directory
     /// entries (checked at `CREATE` and `ALTER CONNECTION`).
     residency: sprig_sinks::residency::Shared,
@@ -465,18 +446,6 @@ impl Host for GwHost<'_> {
                 ts.principal.user_id.map_or(0, |u| u.0),
             )
         };
-        if !self.migrated {
-            let ep = svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run; no
-            // tenant has a MariaDB catalog (SE445).
-            if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                return Err(SprigError::new(
-                    SprigCode::CatalogUnavailable,
-                    "catalog unavailable: the tenant's catalog isn't engine records",
-                ));
-            }
-            self.migrated = true;
-        }
         let mut c = svc.catalog.change(tenant, VersionKind::Catalog).await?;
         let keys = keyring();
         let applied = sprig_sinks::sql::apply(c.tx(), &change, keys.as_deref(), tenant, user).await;
@@ -748,10 +717,6 @@ impl PassSession {
                 None => return Ok(None),
             },
         };
-        let migrated = cat
-            .ext
-            .get::<SinksState>(sprig_sinks::store::MODULE)
-            .is_some_and(|s| s.migrated);
         let Some(svc) = self.tenant.as_deref().map(|t| Arc::clone(t.services())) else {
             return Ok(None);
         };
@@ -771,7 +736,6 @@ impl PassSession {
                     let mut host = GwHost {
                         sess: self,
                         cat,
-                        migrated,
                         residency,
                     };
                     sprig_sinks::sql::handle(sql, &mut host).await

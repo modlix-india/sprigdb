@@ -336,12 +336,11 @@ fn value_for(key: &str, v: u32) -> serde_json::Value {
     }
 }
 
-/// One row write of a generated change; `bool`: the row is new (an
-/// insert rather than an update, for the MariaDB store).
+/// One row write of a generated change.
 #[derive(Debug, Clone)]
 pub(crate) enum W {
-    Db(DatabaseRow, bool),
-    Obj(ObjectRow, bool),
+    Db(DatabaseRow),
+    Obj(ObjectRow),
     Set(SettingRow),
     Reset(SettingScope, &'static str, bool, bool, u64),
 }
@@ -349,8 +348,8 @@ pub(crate) enum W {
 fn apply_mem(tx: &mut MemSourceTx, ws: Vec<W>) {
     for w in ws {
         match w {
-            W::Db(r, _) => tx.put_database(r),
-            W::Obj(r, _) => tx.put_object(r),
+            W::Db(r) => tx.put_database(r),
+            W::Obj(r) => tx.put_object(r),
             W::Set(r) => tx.put_setting(r),
             W::Reset(s, k, v, b, ver) => tx.reset_setting(s, k, v, b, ver),
         }
@@ -376,7 +375,7 @@ pub(crate) fn writes(m: &mut Model, ver: u64, op: &OpSpec) -> Vec<W> {
                 return Vec::new();
             }
             let name = format!("Db{id}");
-            out.push(W::Db(db(id, &name, ver, DbState::Active), true));
+            out.push(W::Db(db(id, &name, ver, DbState::Active)));
             m.dbs.insert(id, (name, true));
         }
         OpSpec::DropDb(d) => {
@@ -384,11 +383,11 @@ pub(crate) fn writes(m: &mut Model, ver: u64, op: &OpSpec) -> Vec<W> {
             let Some((name, true)) = m.dbs.get(&id).cloned() else {
                 return Vec::new();
             };
-            out.push(W::Db(db(id, &name, ver, DbState::Dropped), false));
+            out.push(W::Db(db(id, &name, ver, DbState::Dropped)));
             m.dbs.insert(id, (name, false));
             for (&o, (od, n, l)) in &mut m.objs {
                 if *od == id && *l {
-                    out.push(W::Obj(obj(o, id, n, ver, ObjectState::Dropped), false));
+                    out.push(W::Obj(obj(o, id, n, ver, ObjectState::Dropped)));
                     *l = false;
                 }
             }
@@ -405,7 +404,7 @@ pub(crate) fn writes(m: &mut Model, ver: u64, op: &OpSpec) -> Vec<W> {
             }
             m.next_obj += 1;
             let id = m.next_obj;
-            out.push(W::Obj(obj(id, d, &name, ver, ObjectState::Active), true));
+            out.push(W::Obj(obj(id, d, &name, ver, ObjectState::Active)));
             m.objs.insert(id, (d, name, true));
         }
         OpSpec::RenameObj(o, n) => {
@@ -419,7 +418,7 @@ pub(crate) fn writes(m: &mut Model, ver: u64, op: &OpSpec) -> Vec<W> {
             if !m.name_free(d, &name) {
                 return Vec::new();
             }
-            out.push(W::Obj(obj(id, d, &name, ver, ObjectState::Active), false));
+            out.push(W::Obj(obj(id, d, &name, ver, ObjectState::Active)));
             m.objs.insert(id, (d, name, true));
         }
         OpSpec::DropObj(o) => {
@@ -429,7 +428,7 @@ pub(crate) fn writes(m: &mut Model, ver: u64, op: &OpSpec) -> Vec<W> {
             }
             let id = live[o as usize % live.len()];
             let (d, name, _) = m.objs[&id].clone();
-            out.push(W::Obj(obj(id, d, &name, ver, ObjectState::Dropped), false));
+            out.push(W::Obj(obj(id, d, &name, ver, ObjectState::Dropped)));
             m.objs.insert(id, (d, name, false));
         }
         OpSpec::Set(s, k, v, b) => {

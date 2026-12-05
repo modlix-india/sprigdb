@@ -275,6 +275,15 @@ fn restore_text(v: &Value) -> String {
         v["bytes"],
         v["crc"].as_u64().unwrap_or(0)
     );
+    let units = v["units"].as_array().map_or(0, Vec::len);
+    if units > 1 {
+        let _ = writeln!(
+            s,
+            "{units} units (the tenant's own, its shard units and stream partition groups): each \
+             unit is consistent at that moment; a commit across units is whole only once restores \
+             resolve them across units (N2 M17 step 6)"
+        );
+    }
     s
 }
 

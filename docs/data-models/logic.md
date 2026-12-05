@@ -825,7 +825,7 @@ A **dead letter** is a change, record or message that failed `logic.trigger_max_
 | Replay | `sprigctl logic dead-letters replay <id>… \| --all`, or `POST …/{kind}/{name}/deadLetters:replay` with `{"ids": […]}` or `{"all": true}` |
 | Discard | `sprigctl logic dead-letters discard <id>… \| --all`, or `POST …/{kind}/{name}/deadLetters:discard` |
 
-The `sprigctl` commands also take `--catalog`, the tenant's catalog. Logs and dead letters hold row data, so reading them needs `ALTER ROUTINE`, `CREATE ROUTINE` or `ALL` on the database or on `*.*`, or `SPRIG_TENANT_ADMIN`. Studio's logic editor shows both. See [sprigctl](../tools/sprigctl.md).
+The `sprigctl` commands also take `--tenant`, and go through the Admin API. Logs and dead letters hold row data, so reading them needs `ALTER ROUTINE`, `CREATE ROUTINE` or `ALL` on the database or on `*.*`, or `SPRIG_TENANT_ADMIN`. Studio's logic editor shows both. See [sprigctl](../tools/sprigctl.md).
 
 ## Logic elsewhere
 

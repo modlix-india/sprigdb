@@ -854,6 +854,13 @@ impl LoginService {
         self.start_as(req, Front::Mongo).await
     }
 
+    /// Starts a native-protocol login (port 54726): as
+    /// [`Self::start_mongo`], with the protocol `native` in metrics and
+    /// events.
+    pub async fn start_native(self: &Arc<Self>, req: LoginRequest) -> MysqlLogin {
+        self.start_as(req, Front::Native).await
+    }
+
     async fn start_as(self: &Arc<Self>, req: LoginRequest, front: Front) -> MysqlLogin {
         let max_user = if front == Front::Mysql {
             max_user_len(req.persona)
@@ -899,6 +906,8 @@ enum Front {
     Kafka,
     /// MongoDB SCRAM.
     Mongo,
+    /// The native protocol's SCRAM.
+    Native,
 }
 
 /// A verified clear-text password whose generation lacks SCRAM verifiers:
@@ -1506,6 +1515,7 @@ impl MysqlLogin {
             (Front::Http, _) => "http",
             (Front::Kafka, _) => "kafka",
             (Front::Mongo, _) => "mongo",
+            (Front::Native, _) => "native",
             (Front::Mysql, Persona::MySql84) => "mysql",
             (Front::Mysql, Persona::MariaDb) => "mariadb",
         }

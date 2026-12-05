@@ -25,7 +25,7 @@ use bytes::Bytes;
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, Namespace, TenantCatalog};
+use sprig_catalog::{Namespace, TenantCatalog};
 use sprig_common::ids::{DbId, ObjectId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_proto_mysql::command::QueryAttrs;
@@ -161,13 +161,11 @@ impl PassSession {
             persona: self.persona,
             caps: cx.proto.caps,
         };
-        let migrated = state.is_some_and(|s| s.migrated);
         let handled = {
             let mut runner = GwRunner {
                 sess: self,
                 cx,
                 wire,
-                migrated,
                 typed: true,
             };
             let h = sprig_types::handle(sql, state, &ctx, &mut runner).await;
@@ -297,7 +295,6 @@ pub(super) struct GwRunner<'s, 'c, 'x> {
     pub(super) sess: &'s mut PassSession,
     pub(super) cx: &'c mut ExecCtx<'x>,
     pub(super) wire: Wire,
-    pub(super) migrated: bool,
     /// Statements of the type layer's plans ([`TypesSession::typed_plan`]),
     /// not data inheritance's.
     pub(super) typed: bool,
@@ -523,18 +520,6 @@ impl Runner for GwRunner<'_, '_, '_> {
         };
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        if !self.migrated {
-            let ep = svc.locator.writer(tenant).await?;
-            // A catalog of engine records only needs no MariaDB run; no
-            // tenant has a MariaDB catalog (SE445).
-            if !sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-                return Err(SprigError::new(
-                    SprigCode::CatalogUnavailable,
-                    "catalog unavailable: the tenant's catalog isn't engine records",
-                ));
-            }
-            self.migrated = true;
-        }
         let mut c = svc.catalog.change(tenant, VersionKind::Catalog).await?;
         let applied = match c.tx().records().await {
             Ok(rec) => TypesStore::apply(rec, change).await,

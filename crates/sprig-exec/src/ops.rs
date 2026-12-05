@@ -903,6 +903,13 @@ impl Aggregate {
             AggKind::CountStar | AggKind::Count => st.count += 1,
             AggKind::Sum | AggKind::Avg => {
                 st.count += 1;
+                // MariaDB's YEAR(2): the two-digit numbers add up (SE1573).
+                let v = match v {
+                    Value::Year(y) if arg.ty().kind == Kind::Year && arg.ty().zerofill == 2 => {
+                        Value::Year(y % 100)
+                    }
+                    other => other,
+                };
                 let int = match &v {
                     Value::Int(i) => Some(i128::from(*i)),
                     Value::UInt(u) => Some(i128::from(*u)),

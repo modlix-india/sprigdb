@@ -15,7 +15,7 @@
 //! | `USER()`, `SESSION_USER()`, `SYSTEM_USER()` | `` (SELECT CONCAT(`logical`, '@', SUBSTRING_INDEX(USER(), '@', -1)) FROM <names> WHERE `name` = SUBSTRING_INDEX(USER(), '@', 1)) `` |
 //!
 //! `<names>` is the per-cluster view `` `__sprig_sys`.`__sprig_names_v` ``
-//! over the table the gateway keeps ([`setup_sql`], [`NameRow`]): one row
+//! over the names table a MariaDB cluster held (no longer created): one row
 //! per backend account (`t42_u7` to `alice`, `alice@%`) and per physical
 //! schema (`t42_d1_g1_s1` to `shop`) of every tenant on the cluster. The
 //! view shows a session only its own tenant's rows (the tenant prefix of
@@ -73,12 +73,10 @@ use crate::lex::{LexOptions, Token, TokenKind, lex};
 /// The per-cluster system schema (writing guide, "Per-cluster system
 /// schema").
 pub const SYS_SCHEMA: &str = "__sprig_sys";
-/// The table of name pairs, in [`SYS_SCHEMA`].
-pub const NAMES_TABLE: &str = "__sprig_names";
-/// The tenant-filtered view over [`NAMES_TABLE`], granted to `PUBLIC`.
+/// The tenant-filtered view of name pairs, in [`SYS_SCHEMA`].
 pub const NAMES_VIEW: &str = "__sprig_names_v";
 /// The function that maps physical names in text (caught error text), in
-/// [`SYS_SCHEMA`]; every account may run it (see [`setup_sql`]).
+/// [`SYS_SCHEMA`].
 pub const MAP_FUNCTION: &str = "__sprig_names_map";
 const VIEW_REF: &str = "`__sprig_sys`.`__sprig_names_v`";
 const MAP_REF: &str = "`__sprig_sys`.`__sprig_names_map`";
@@ -90,105 +88,6 @@ const ANY_MARKER: &[u8] = b"__sprig_names";
 const GD_OPEN: &str = "BEGIN ";
 const GD_SET: &str = "; SET ";
 const GD_CLOSE: &str = "; END";
-
-/// [`MAP_FUNCTION`]'s definition. It maps each identifier run of `s`
-/// (`[A-Za-z0-9_$]` and non-ASCII) the way [`super::output::map_message`]
-/// does: the session tenant's schema (any group, shard or `_ref` of a live
-/// database) becomes the database's name, its user account the user's
-/// name, any other physical name `?`, `Tables_in_<schema>` the same with
-/// the name mapped, and `__sprig_lk_<t>__...`, `__sprig_ix_<t>__...` and
-/// `__sprig_wx_<t>` their table. Inside backquotes a backquote in the
-/// replacement is doubled. Text without a candidate run comes back as it
-/// is. It returns MariaDB's type for diagnostics items (`utf8mb3`,
-/// `utf8mb3_general_ci`), so a user variable keeps its collation. The
-/// names come from [`NAMES_VIEW`], so a session sees only its own
-/// tenant's; `SQL SECURITY INVOKER`, so it runs with the caller's rights.
-/// Regular expressions are case-sensitive (`(?-i)`) whatever the
-/// collation, and hold no backslash, so no `sql_mode` changes them.
-fn map_function_sql() -> String {
-    const RUN: &str = "[A-Za-z0-9_$[:^ascii:]]";
-    const N20: &str = "(0|[1-9][0-9]{0,19})";
-    const N10: &str = "(0|[1-9][0-9]{0,9})";
-    format!(
-        "CREATE OR REPLACE FUNCTION `{SYS_SCHEMA}`.`{MAP_FUNCTION}`(s TEXT CHARSET utf8mb4) \
-         RETURNS TEXT CHARSET utf8mb3 COLLATE utf8mb3_general_ci \
-         READS SQL DATA SQL SECURITY INVOKER \
-         COMMENT 'SprigDB: physical names in text as the tenant knows them' \
-         BEGIN \
-         DECLARE o, r, w, x, q TEXT CHARSET utf8mb4 COLLATE utf8mb4_bin DEFAULT ''; \
-         DECLARE p VARCHAR(10) CHARSET utf8mb4 COLLATE utf8mb4_bin DEFAULT ''; \
-         DECLARE i INT; \
-         IF s IS NULL OR NOT s REGEXP '(?-i)t[0-9]|Tables_in_t|__sprig_' THEN RETURN s; END IF; \
-         SET r = s; \
-         scan: LOOP \
-         SET i = REGEXP_INSTR(r, '(?-i)(?<!{RUN})(t[0-9]|Tables_in_t|__sprig_){RUN}*'); \
-         IF i = 0 THEN LEAVE scan; END IF; \
-         SET w = REGEXP_SUBSTR(SUBSTRING(r, i), '^{RUN}+'); \
-         SET o = CONCAT(o, LEFT(r, i - 1)); \
-         SET r = SUBSTRING(r, i + CHAR_LENGTH(w)); \
-         SET x = NULL, p = '', q = w; \
-         IF LEFT(w, 10) = 'Tables_in_' THEN SET p = 'Tables_in_', q = SUBSTRING(w, 11); END IF; \
-         IF q REGEXP '(?-i)^t{N20}_d{N10}_(ref|g{N10}_s{N10})$' THEN \
-         SET q = SUBSTRING_INDEX(q, '_', 2); \
-         SET x = CONCAT(p, IFNULL((SELECT `logical` FROM {VIEW_REF} WHERE `account` IS NULL \
-         AND LEFT(`name`, CHAR_LENGTH(q) + 1) = CONCAT(q, '_') LIMIT 1), '?')); \
-         ELSEIF q REGEXP '(?-i)^t{N20}_(sprig|rc[0-9a-f]{{8}}|r{N10})$' THEN \
-         SET x = CONCAT(p, '?'); \
-         ELSEIF q REGEXP '(?-i)^t{N20}_u{N10}$' THEN \
-         SET x = CONCAT(p, IFNULL((SELECT `logical` FROM {VIEW_REF} WHERE `account` IS NOT NULL \
-         AND `name` = q), '?')); \
-         ELSEIF p = '' AND w REGEXP '(?-i)^__sprig_(lk|ix)_' THEN \
-         SET q = SUBSTRING(w, 12); \
-         IF LOCATE('__', q) > 1 THEN SET x = SUBSTRING_INDEX(q, '__', 1); END IF; \
-         ELSEIF p = '' AND w REGEXP '(?-i)^__sprig_wx_.' THEN \
-         SET x = SUBSTRING(w, 12); \
-         END IF; \
-         IF x IS NULL THEN SET o = CONCAT(o, w); \
-         ELSEIF RIGHT(o, 1) = '`' AND LEFT(r, 1) = '`' THEN SET o = CONCAT(o, REPLACE(x, '`', '``')); \
-         ELSE SET o = CONCAT(o, x); \
-         END IF; \
-         END LOOP; \
-         RETURN CONCAT(o, r); \
-         END"
-    )
-}
-
-/// The statements that create the lookup objects on a cluster, as
-/// `sprig_ctl` (idempotent; the grants to `PUBLIC` need MariaDB 10.11).
-/// MariaDB 11.8 ignores a routine-level grant to `PUBLIC` (measured: 1044),
-/// so [`MAP_FUNCTION`] is granted with `EXECUTE` on the whole
-/// [`SYS_SCHEMA`]: no other routine may live there.
-#[must_use]
-pub fn setup_sql() -> [String; 5] {
-    [
-        format!(
-            "CREATE TABLE IF NOT EXISTS `{SYS_SCHEMA}`.`{NAMES_TABLE}` (\
-             `name` VARCHAR(80) NOT NULL PRIMARY KEY, \
-             `logical` VARCHAR(255) NOT NULL, \
-             `account` VARCHAR(400) NULL\
-             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
-        ),
-        format!(
-            "CREATE OR REPLACE SQL SECURITY DEFINER VIEW `{SYS_SCHEMA}`.`{NAMES_VIEW}` AS \
-             SELECT `name`, `logical`, `account` FROM `{SYS_SCHEMA}`.`{NAMES_TABLE}` \
-             WHERE LEFT(`name`, LOCATE('_', `name`)) = LEFT(SESSION_USER(), LOCATE('_', SESSION_USER()))"
-        ),
-        format!("GRANT SELECT ON `{SYS_SCHEMA}`.`{NAMES_VIEW}` TO PUBLIC"),
-        map_function_sql(),
-        format!("GRANT EXECUTE ON `{SYS_SCHEMA}`.* TO PUBLIC"),
-    ]
-}
-
-/// One row of [`NAMES_TABLE`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NameRow {
-    /// A backend user (`t42_u7`) or a physical schema (`t42_d1_g1_s1`).
-    pub name: String,
-    /// The user name or the logical database name.
-    pub logical: String,
-    /// For an account, `user@host` as `CURRENT_USER()` shows it.
-    pub account: Option<String>,
-}
 
 /// Which call a lookup stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -53,6 +53,29 @@ const ADDR_TTL: Duration = Duration::from_secs(2);
 /// Bytes read from the client per up frame.
 const CHUNK: usize = 32 * 1024;
 
+/// How often a splice to a unit's leader checks, on a node holding a
+/// replica, whether the leadership moved (SE1840): as often as the serving
+/// node's own watcher ([`watch`]), which a stopped node can't run.
+const LEADER_CHECK: Duration = Duration::from_millis(200);
+
+/// HTTP/2 pings on the splice channels (SE1841): a node that answers none
+/// for 2 s (stopped, or its host frozen) loses the connection, and every
+/// splice on it ends, within about an election timeout (1–2 s, SE35) plus
+/// this. The kernel keeps a stopped process's TCP connections open, so
+/// nothing else notices. A false alarm only makes clients reconnect.
+const SPLICE_PINGS: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(2));
+
+/// The looser pings of the shared RPC channels (remote reads, stream
+/// appends, triggers, deadlock probes): one late answer on a busy node
+/// fails every call in flight on the channel, so they allow 5 s; a
+/// stopped node still fails them in about 7 s instead of 30.
+const RPC_PINGS: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(5));
+
+/// How long a node whose splice broke or that didn't answer a hand-off is
+/// tried last (SE1842): its tenants' leaders have likely moved, and a
+/// stopped node accepts TCP connections it never serves.
+const SUSPECT_TTL: Duration = Duration::from_secs(5);
+
 /// How long a node that accepted a forwarded connection of a tenant this
 /// node holds no replica of is tried first for the tenant's next ones.
 const LEARNED_TTL: Duration = Duration::from_secs(10);
@@ -87,6 +110,36 @@ fn learn_leader(tenant: u64, node: Option<u64>) {
         None => {
             m.remove(&tenant);
         }
+    }
+}
+
+/// Nodes that stopped answering a splice or a hand-off, and when
+/// (SE1842).
+fn suspects() -> &'static Mutex<HashMap<u64, Instant>> {
+    static S: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Notes that `node` stopped answering (`true`) or answered (`false`).
+fn suspect(node: u64, gone: bool) {
+    let mut m = suspects().lock().unwrap_or_else(PoisonError::into_inner);
+    if gone {
+        m.insert(node, Instant::now());
+    } else {
+        m.remove(&node);
+    }
+}
+
+/// Whether `node` stopped answering a short while ago.
+fn is_suspect(node: u64) -> bool {
+    let mut m = suspects().lock().unwrap_or_else(PoisonError::into_inner);
+    match m.get(&node) {
+        Some(at) if at.elapsed() < SUSPECT_TTL => true,
+        Some(_) => {
+            m.remove(&node);
+            false
+        }
+        None => false,
     }
 }
 
@@ -233,6 +286,7 @@ pub async fn route(tenant: u64, protocol: Protocol) -> Route {
     if !holds_replica(tenant)
         && let Some(n) = learned_leader(tenant)
         && n != me
+        && !is_suspect(n)
     {
         return Route::Node(n);
     }
@@ -285,14 +339,17 @@ pub fn holds_replica(tenant: u64) -> bool {
 /// [`crate::reader`]) is served: here when this node holds a replica of
 /// the tenant's unit; otherwise a replica that doesn't lead it, chosen by
 /// `pick` (the client's port, so connections spread over the copies), or
-/// the leader when it is the only replica known.
+/// the leader when it is the only replica known. A node that serves
+/// nothing because of its clock sends them on the same way (SE1820); with
+/// no other node to send them to, the login stays and its statements are
+/// refused with 38702.
 pub async fn route_reader(tenant: u64, protocol: Protocol, pick: u64) -> Route {
     if !enabled() || tenant == 0 {
         return Route::Here;
     }
     // A copy still catching up (a learner that just joined) sends reader
     // logins on.
-    if holds_replica(tenant) && crate::reader::replica_ready(tenant) {
+    if serves_readers(tenant) {
         return Route::Here;
     }
     match reader_target(tenant, pick) {
@@ -326,6 +383,16 @@ pub fn reader_target(tenant: u64, pick: u64) -> Option<u64> {
     Some(copies[i])
 }
 
+/// Whether reader sessions of `tenant` are served here: this node holds a
+/// replica that has caught up, and serves at all (not stopped by its clock,
+/// SE1610, SE1820).
+#[must_use]
+pub fn serves_readers(tenant: u64) -> bool {
+    holds_replica(tenant)
+        && crate::reader::replica_ready(tenant)
+        && !crate::ops::clock::not_serving()
+}
+
 /// A connection to hand over.
 #[derive(Debug)]
 pub struct Handoff {
@@ -355,7 +422,10 @@ fn failed(msg: impl Into<String>) -> SprigError {
 /// as long as its connection), one HTTP/2 connection per node.
 struct Channels {
     addrs: Mutex<(Option<Instant>, HashMap<u64, String>)>,
-    channels: Mutex<HashMap<String, Channel>>,
+    /// The shared RPC channels (remote reads, appends, probes).
+    rpc: Mutex<HashMap<String, Channel>>,
+    /// The splices' own channels, with tighter pings (SE1841).
+    splices: Mutex<HashMap<String, Channel>>,
 }
 
 static CHANNELS: OnceLock<Channels> = OnceLock::new();
@@ -363,7 +433,8 @@ static CHANNELS: OnceLock<Channels> = OnceLock::new();
 fn channels() -> &'static Channels {
     CHANNELS.get_or_init(|| Channels {
         addrs: Mutex::new((None, HashMap::new())),
-        channels: Mutex::new(HashMap::new()),
+        rpc: Mutex::new(HashMap::new()),
+        splices: Mutex::new(HashMap::new()),
     })
 }
 
@@ -391,11 +462,27 @@ pub(crate) async fn peer_addr(host: &Host, node: u64) -> Result<String> {
     found.ok_or_else(|| failed(format!("node {node} has no peer listener registered")))
 }
 
+/// The shared peer channel to `addr` for RPCs (remote reads, stream
+/// appends, triggers, deadlock probes).
 pub(crate) fn channel(host: &Host, addr: &str) -> Result<Channel> {
-    let c = channels();
+    open_channel(host, addr, &channels().rpc, RPC_PINGS)
+}
+
+/// The peer channel to `addr` for splices: pings that notice a stopped
+/// node in about 3 s (SE1841).
+fn splice_channel(host: &Host, addr: &str) -> Result<Channel> {
+    open_channel(host, addr, &channels().splices, SPLICE_PINGS)
+}
+
+fn open_channel(
+    host: &Host,
+    addr: &str,
+    cache: &Mutex<HashMap<String, Channel>>,
+    (every, timeout): (Duration, Duration),
+) -> Result<Channel> {
     let scheme = if host.tls.is_some() { "https" } else { "http" };
     let uri = format!("{scheme}://{addr}");
-    let mut chans = c.channels.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut chans = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(ch) = chans.get(&uri) {
         return Ok(ch.clone());
     }
@@ -403,7 +490,8 @@ pub(crate) fn channel(host: &Host, addr: &str) -> Result<Channel> {
         .map_err(|e| failed(format!("peer address {addr}: {e}")))?
         .connect_timeout(Duration::from_secs(2))
         .tcp_nodelay(true)
-        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_interval(every)
+        .keep_alive_timeout(timeout)
         .keep_alive_while_idle(true);
     if let Some(t) = &host.tls {
         let domain = addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_owned();
@@ -422,10 +510,12 @@ pub(crate) fn channel(host: &Host, addr: &str) -> Result<Channel> {
 
 pub(crate) fn forget_channel(addr: &str) {
     let c = channels();
-    c.channels
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|k, _| !k.ends_with(addr));
+    for cache in [&c.rpc, &c.splices] {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| !k.ends_with(addr));
+    }
     c.addrs.lock().unwrap_or_else(PoisonError::into_inner).0 = None;
 }
 
@@ -470,7 +560,7 @@ type Opened = (
 /// any of which redirects to the leader it knows. Nodes that knew no
 /// leader are asked again, every 100 ms for up to 2 s (an election ends);
 /// unreachable ones aren't.
-async fn dial(host: &Host, h: &Handoff) -> Result<Opened> {
+async fn dial(host: &Host, h: &Handoff) -> Result<(Opened, u64)> {
     let me = node_engine::raft_id_from_env().unwrap_or(0);
     let voters = node_engine::unit_directory()
         .and_then(|d| d.get(h.tenant))
@@ -478,6 +568,9 @@ async fn dial(host: &Host, h: &Handoff) -> Result<Opened> {
         .unwrap_or_default();
     let mut order = vec![h.to];
     order.extend(voters.iter().copied().filter(|v| *v != me && *v != h.to));
+    // A node that just stopped answering goes last: another voter
+    // redirects to the leader it knows (SE1842).
+    order.sort_by_key(|n| is_suspect(*n));
     let deadline = Instant::now() + LEADER_WAIT;
     let mut unreachable: Vec<u64> = Vec::new();
     let mut first: Option<SprigError> = None;
@@ -498,7 +591,8 @@ async fn dial(host: &Host, h: &Handoff) -> Result<Opened> {
                         let hinted = learned_leader(h.tenant).is_some();
                         learn_leader(h.tenant, (at != h.to || hinted).then_some(at));
                     }
-                    return Ok(o);
+                    suspect(at, false);
+                    return Ok((o, at));
                 }
                 Err(e) if e.code() == Some(SprigCode::ShardMoved) => {
                     metrics::counter!("sprig_node_locator_corrections_total", "reason" => "no_leader")
@@ -511,6 +605,7 @@ async fn dial(host: &Host, h: &Handoff) -> Result<Opened> {
                 Err(e) if e.code() == Some(SprigCode::ForwardFailed) => {
                     tracing::debug!(tenant = h.tenant, node = to, error = %e,
                         "forwarding: node unreachable; trying another voter");
+                    suspect(to, true);
                     unreachable.push(to);
                     first.get_or_insert(e);
                 }
@@ -560,7 +655,7 @@ async fn dial_from(host: &Host, h: &Handoff, start: u64) -> Result<(Opened, u64)
             })),
         };
         let _ = tx.send(open).await;
-        let mut client_rpc = NodeForwardClient::new(channel(host, &addr)?)
+        let mut client_rpc = NodeForwardClient::new(splice_channel(host, &addr)?)
             .max_decoding_message_size(64 << 20)
             .max_encoding_message_size(64 << 20);
         let req =
@@ -648,8 +743,9 @@ where
     let host = HOST
         .get()
         .ok_or_else(|| failed("forwarding is not set up on this node"))?;
-    let (up_tx, mut down) = dial(host, &h).await?;
+    let ((up_tx, mut down), at) = dial(host, &h).await?;
     count(h.protocol, "ok");
+    let follow = follows_leader(&h, at);
     tracing::debug!(tenant = h.tenant, to = h.to, listener = h.listener, peer = %h.peer, "connection forwarded");
     let (mut rd, mut wr) = tokio::io::split(client);
     let upward = async move {
@@ -671,7 +767,18 @@ where
         // client's end of file.
     };
     let downward = async move {
-        'down: while let Ok(Some(m)) = down.message().await {
+        // Whether the serving node's stream broke (not a clean end): its
+        // connection dropped, or it stopped answering pings (SE1841).
+        let mut broke = false;
+        'down: loop {
+            let m = match down.message().await {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                Err(_) => {
+                    broke = true;
+                    break;
+                }
+            };
             if let Some(splice_down::Msg::Data(d)) = m.msg
                 && wr.write_all(&d).await.is_err()
             {
@@ -688,7 +795,12 @@ where
                             break 'down;
                         }
                     }
-                    Some(Ok(None) | Err(_)) => {
+                    Some(Ok(None)) => {
+                        let _ = wr.flush().await;
+                        break 'down;
+                    }
+                    Some(Err(_)) => {
+                        broke = true;
                         let _ = wr.flush().await;
                         break 'down;
                     }
@@ -700,22 +812,76 @@ where
             }
         }
         let _ = wr.shutdown().await;
+        broke
     };
     let mut downward = std::pin::pin!(downward);
+    let tenant = h.tenant;
     tokio::select! {
         () = upward => {
             // The client stopped sending: let the home node's last answer
             // (and its close) through, briefly.
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut downward).await;
         }
-        () = &mut downward => {}
+        broke = &mut downward => {
+            if broke {
+                suspect(at, true);
+                tracing::info!(tenant, node = at, "a forwarded connection's serving node stopped answering: the client reconnects");
+            }
+        }
+        () = moved(tenant, at), if follow => {
+            // The client's end closes (the splice's halves drop): it
+            // reconnects, through any node, to the new leader. A statement
+            // in flight on the old one ends as a lost connection: its
+            // outcome is unknown to the client, as after a crash.
+            metrics::counter!("sprig_node_sessions_moved_total").increment(1);
+            tracing::info!(tenant, node = at, "the tenant's unit is led elsewhere now: its forwarded connection here closes");
+        }
     }
     Ok(())
+}
+
+/// Whether the splice of `h`, accepted by node `at`, follows the tenant's
+/// leadership (SE1840): a session sent to the unit's leader, from a node
+/// that holds a replica and so sees elections. Reader sessions (served by
+/// a copy), Kafka and AMQP connections (which don't move with the leader,
+/// as on the serving node: [`watch`]) and nodes without a replica (which
+/// rely on the pings, SE1841) don't.
+fn follows_leader(h: &Handoff, at: u64) -> bool {
+    !matches!(h.protocol, Protocol::Kafka | Protocol::Amqp)
+        && holds_replica(h.tenant)
+        && !leaderless_here(h.tenant)
+        && matches!(node_engine::tenant_leader(h.tenant), UnitLeader::Node(n) if n == at)
+}
+
+/// Resolves once this node knows a leader of `tenant`'s unit other than
+/// `at`: this node, or another replica. An election in progress doesn't
+/// count. The serving node closes its sessions when it learns the same
+/// ([`watch`]), but a stopped node can't (SE1840).
+async fn moved(tenant: u64, at: u64) {
+    loop {
+        tokio::time::sleep(LEADER_CHECK).await;
+        match node_engine::tenant_leader(tenant) {
+            UnitLeader::Here => return,
+            UnitLeader::Node(n) if n != at => return,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_that_stopped_answering_is_tried_last_for_a_while() {
+        suspect(9_001, true);
+        assert!(is_suspect(9_001));
+        let mut order = vec![9_001, 9_002];
+        order.sort_by_key(|n| is_suspect(*n));
+        assert_eq!(order, vec![9_002, 9_001]);
+        suspect(9_001, false);
+        assert!(!is_suspect(9_001));
+    }
 
     #[test]
     fn handed_off_ids_are_known_while_the_splice_lasts() {

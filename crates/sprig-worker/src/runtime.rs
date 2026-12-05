@@ -12,7 +12,7 @@
 //!   session lost: cancel every running job; register again
 //!   stop: cancel the jobs that don't drain the change feed and wait for
 //!     them (at most STOP_WRITERS), then cancel the ones that do: their
-//!     drain reads past the others' last writes (sprig_feed::drain)
+//!     drain reads past the others' last writes
 //! ```
 //!
 //! A job of a kind this worker has no handler for is failed at once with
@@ -108,7 +108,7 @@ pub trait JobHandler: Send + Sync + 'static {
     /// return soon after `cx.cancel` fires.
     async fn run(&self, cx: &JobCtx) -> std::result::Result<Value, String>;
     /// Whether the job drains the change feed at a graceful stop
-    /// (`sprig_feed::drain`): such jobs are stopped after every other job
+    /// (no handler does since the binlog feed went in P3): such jobs are stopped after every other job
     /// of the worker has ended, so they read past the others' last writes.
     fn drains(&self) -> bool {
         false

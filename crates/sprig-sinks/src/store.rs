@@ -40,11 +40,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sprig_catalog::CatalogExtension;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
-use sprig_catalog::migrate::{MigrateOpts, Migration, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::{Pk, RecordStore, RecordTx, RowTable, next_ids};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogExtension, Migrator};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
 
@@ -76,23 +76,11 @@ const DEAD_COUNTER: &str = "sink_dead";
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static SINKS_MIGRATIONS: &[Migration] = &[];
 
-/// The module, for [`Migrator::new`].
+/// The module, for `Migrator::new`.
 pub const SINKS_MODULE: Module = Module {
     name: MODULE,
     migrations: SINKS_MIGRATIONS,
 };
-
-/// Makes sure catalog `schema` can take the module's records (its core
-/// migrations, which create the record log).
-///
-/// # Errors
-/// The migrator's.
-pub async fn migrate(c: &mut mysql_async::Conn, schema: &str) -> Result<()> {
-    Migrator::new(&[])?
-        .run(c, schema, &MigrateOpts::default())
-        .await?;
-    Ok(())
-}
 
 fn bad(what: &str) -> SprigError {
     SprigError::internal(format!("sinks catalog: {what}"))
@@ -428,6 +416,41 @@ impl SinksStore {
         let r = f(&mut *tx).await;
         let _ = tx.rollback().await;
         r
+    }
+
+    /// The `sink.*` settings rows that bear on a sink of database `db`
+    /// (object `object`): the tenant's, the database's and the object's,
+    /// as `(scope rank, key, value)` (0 the object, 1 the database, 2 the
+    /// tenant), from the catalog's settings records.
+    ///
+    /// # Errors
+    /// The record store's.
+    pub async fn sink_settings(
+        &self,
+        db: u32,
+        object: u64,
+    ) -> Result<Vec<(u8, String, Option<Value>)>> {
+        use sprig_catalog::store::SettingScope;
+        use sprig_catalog::store::rec::CoreRecords;
+        use sprig_common::ids::{DbId, ObjectId};
+        self.read(|rec| {
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for (rank, scope) in [
+                    (0, SettingScope::Object(ObjectId(object))),
+                    (1, SettingScope::Database(DbId(db))),
+                    (2, SettingScope::Tenant),
+                ] {
+                    for r in CoreRecords::settings_of(rec, scope).await? {
+                        if r.key.starts_with("sink.") {
+                            out.push((rank, r.key, r.value));
+                        }
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
     }
 
     // ---- inside a catalog change, and the snapshot ----
@@ -1246,9 +1269,6 @@ impl CatalogExtension for SinksExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(SinksState::default()));
-        }
         Ok(Arc::new(SinksStore::load(tx.records()?).await?))
     }
 }

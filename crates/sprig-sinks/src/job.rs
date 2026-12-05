@@ -24,8 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mysql_async::Pool;
-use mysql_async::prelude::Queryable;
 use serde_json::{Value, json};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigCode, SprigError};
@@ -48,12 +46,8 @@ use crate::target::{Conn, MemSecrets, Opts, TargetCtx};
 /// What a sink task needs from its worker.
 #[async_trait]
 pub trait SinkEnv: Send + Sync {
-    /// The tenant catalog's pool and schema.
-    async fn catalog(&self, tenant: TenantId) -> Result<(Pool, String)>;
     /// The engine's catalog records (sinks, tasks, dead letters).
     fn records(&self) -> Arc<dyn sprig_catalog::records::RecordStore>;
-    /// A pool (as `sprig_ctl`) on the tenant's cluster, for its shards.
-    async fn shard_pool(&self, tenant: TenantId) -> Result<Pool>;
     /// The DC tier.
     fn dc(&self) -> Arc<dyn MetaStore>;
     /// The global tier (platform connections).
@@ -289,64 +283,31 @@ pub fn task_count(def: &SinkDef, per_task: u32) -> u32 {
     }
 }
 
-fn unquote(v: &str) -> String {
-    serde_json::from_str::<Value>(v)
-        .ok()
-        .and_then(|j| match j {
-            Value::String(s) => Some(s),
-            Value::Number(n) => Some(n.to_string()),
-            Value::Bool(b) => Some(if b { "on".into() } else { "off".into() }),
-            _ => None,
-        })
-        .unwrap_or_else(|| v.trim().to_owned())
+/// A settings value as the sink options hold it: a JSON string's text, a
+/// number's digits, `on`/`off` for a boolean, any other JSON as written.
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => if *b { "on" } else { "off" }.to_owned(),
+        other => other.to_string(),
+    }
 }
 
-/// `sink.*` from the catalog's settings rows (tenant < database < the
+/// `sink.*` from the catalog's settings records (tenant < database < the
 /// sink's own scope), then the sink's `WITH (...)` values, keys without
 /// `sink.`.
 ///
 /// # Errors
-/// The backend's.
-pub async fn resolve_opts<Q: Queryable + Send>(
-    q: &mut Q,
-    catalog: &str,
-    def: &SinkDef,
-) -> Result<Opts> {
-    let rows: Vec<(String, String, Option<String>)> = match q
-        .exec(
-            format!(
-                "SELECT scope_kind, setting_key, CAST(value AS CHAR) FROM {}.settings \
-                 WHERE setting_key LIKE 'sink.%' AND ((scope_kind = 'object' AND scope_id = ?) \
-                 OR (scope_kind = 'database' AND scope_id = ?) OR scope_kind = 'tenant')",
-                sprig_common::names::quote(catalog)
-            ),
-            (def.id.0, def.db_id),
-        )
-        .await
-    {
-        Ok(r) => r,
-        // A tenant created on the engine has no MariaDB catalog schema:
-        // no settings rows there.
-        Err(mysql_async::Error::Server(e)) if matches!(e.code, 1049 | 1146) => Vec::new(),
-        Err(e) => {
-            return Err(
-                SprigError::new(SprigCode::CatalogUnavailable, "catalog unavailable")
-                    .with_source(e),
-            );
-        }
-    };
-    let rank = |k: &str| match k {
-        "object" => 0,
-        "database" => 1,
-        _ => 2,
-    };
+/// The record store's.
+pub async fn resolve_opts(store: &SinksStore, def: &SinkDef) -> Result<Opts> {
+    let rows = store.sink_settings(def.db_id, def.id.0).await?;
     let mut best: BTreeMap<String, (u8, String)> = BTreeMap::new();
-    for (kind, key, value) in rows {
+    for (r, key, value) in rows {
         let Some(v) = value else { continue };
-        let r = rank(&kind);
         let k = key.strip_prefix("sink.").unwrap_or(&key).to_owned();
         if best.get(&k).is_none_or(|(br, _)| r < *br) {
-            best.insert(k, (r, unquote(&v)));
+            best.insert(k, (r, text_of(&v)));
         }
     }
     let mut m: BTreeMap<String, String> = best.into_iter().map(|(k, (_, v))| (k, v)).collect();
@@ -1025,13 +986,6 @@ pub async fn run_sink_task_of(
     of: u32,
     cancel: Cancel,
 ) -> Result<TaskEnd> {
-    // The tenant's MariaDB catalog schema, when it has one: its
-    // `sink.*` settings rows. A tenant created on the engine has none;
-    // its sinks run on their own options and the global settings.
-    let schema = match env.catalog(tenant).await {
-        Ok((pool, schema)) => pool.get_conn().await.ok().map(|c| (c, schema)),
-        Err(_) => None,
-    };
     let store = SinksStore::new(env.records(), tenant);
     let Some(def) = store.sink(sink).await? else {
         return Ok(TaskEnd::Stopped);
@@ -1042,10 +996,7 @@ pub async fn run_sink_task_of(
     let def = Arc::new(def);
     // `sink.tenant_bytes_per_sec` is one budget across workers.
     crate::runtime::ensure_quota_sharing(env.dc(), env.worker_id());
-    let (opts, c) = match schema {
-        Some((mut c, schema)) => (resolve_opts(&mut c, &schema, &def).await?, Some(c)),
-        None => (Opts(def.options.clone().into_iter().collect()), None),
-    };
+    let opts = resolve_opts(&store, &def).await?;
     let opts = match env.settings() {
         Some((etcd, dc)) => over_global(opts, &etcd, &dc),
         None => opts,
@@ -1058,16 +1009,16 @@ pub async fn run_sink_task_of(
     )?;
     match &def.source {
         SourceSpec::FanInQueue { .. } | SourceSpec::FanIn { .. } => {
-            run_fan_in_task(env, tenant, sink, task_no, of, cancel, c, store, def, opts).await
+            run_fan_in_task(env, tenant, sink, task_no, of, cancel, store, def, opts).await
         }
         SourceSpec::Queue { .. } => {
-            run_queue_task(env, tenant, sink, task_no, cancel, c, store, def, opts).await
+            run_queue_task(env, tenant, sink, task_no, cancel, store, def, opts).await
         }
         SourceSpec::Changes { .. } => {
-            run_changes_task(env, tenant, sink, task_no, cancel, c, store, def, opts).await
+            run_changes_task(env, tenant, sink, task_no, cancel, store, def, opts).await
         }
         SourceSpec::Stream { .. } => {
-            run_stream_task(env, tenant, sink, task_no, of, cancel, c, store, def, opts).await
+            run_stream_task(env, tenant, sink, task_no, of, cancel, store, def, opts).await
         }
     }
 }
@@ -1097,7 +1048,6 @@ async fn run_fan_in_task(
     task_no: TaskNo,
     of: u32,
     cancel: Cancel,
-    c: Option<mysql_async::Conn>,
     store: SinksStore,
     def: Arc<SinkDef>,
     opts: Opts,
@@ -1145,7 +1095,6 @@ async fn run_fan_in_task(
     for r in &def.connections {
         conns.push(open_conn(env.as_ref(), tenant, &store, r, &opts).await?);
     }
-    drop(c);
     let info = TaskInfo {
         tenant: tenant.0,
         sink: sink.0,
@@ -1613,7 +1562,6 @@ async fn run_queue_task(
     sink: SinkId,
     task_no: TaskNo,
     cancel: Cancel,
-    c: Option<mysql_async::Conn>,
     store: SinksStore,
     def: Arc<SinkDef>,
     opts: Opts,
@@ -1655,7 +1603,6 @@ async fn run_queue_task(
     for r in &def.connections {
         conns.push(open_conn(env.as_ref(), tenant, &store, r, &opts).await?);
     }
-    drop(c);
     let info = TaskInfo {
         tenant: tenant.0,
         sink: sink.0,
@@ -1758,7 +1705,6 @@ async fn run_changes_task(
     sink: SinkId,
     task_no: TaskNo,
     cancel: Cancel,
-    c: Option<mysql_async::Conn>,
     store: SinksStore,
     def: Arc<SinkDef>,
     opts: Opts,
@@ -1787,7 +1733,6 @@ async fn run_changes_task(
     for r in &def.connections {
         conns.push(open_conn(env.as_ref(), tenant, &store, r, &opts).await?);
     }
-    drop(c);
     let info = TaskInfo {
         tenant: tenant.0,
         sink: sink.0,
@@ -1900,7 +1845,6 @@ async fn run_stream_task(
     task_no: TaskNo,
     of: u32,
     cancel: Cancel,
-    c: Option<mysql_async::Conn>,
     store: SinksStore,
     def: Arc<SinkDef>,
     opts: Opts,
@@ -1936,7 +1880,6 @@ async fn run_stream_task(
     for r in &def.connections {
         conns.push(open_conn(env.as_ref(), tenant, &store, r, &opts).await?);
     }
-    drop(c);
     let info = TaskInfo {
         tenant: tenant.0,
         sink: sink.0,
@@ -2130,8 +2073,79 @@ mod tests {
         assert_eq!(task_partitions(12, 4, 0), vec![0, 1, 2, 3]);
         assert_eq!(task_partitions(10, 4, 2), vec![8, 9]);
         assert!(task_partitions(4, 4, 1).is_empty());
-        assert_eq!(unquote("\"[\\\"a\\\"]\""), "[\"a\"]");
-        assert_eq!(unquote("12"), "12");
+        assert_eq!(text_of(&json!("x")), "x");
+        assert_eq!(text_of(&json!(12)), "12");
+        assert_eq!(text_of(&json!(true)), "on");
+        assert_eq!(text_of(&json!(["a"])), "[\"a\"]");
+    }
+
+    /// `sink.*` from the catalog's settings records: the object's row wins
+    /// over the database's and the tenant's, keys lose `sink.`, and a sink's
+    /// `WITH` sets only what one sink may decide.
+    #[tokio::test]
+    async fn options_come_from_the_catalog_records() {
+        use sprig_catalog::store::rec::CoreRecords;
+        use sprig_catalog::store::{SettingRow, SettingScope};
+        use sprig_common::ids::{DbId, ObjectId};
+
+        let t = TenantId(9);
+        let records: Arc<dyn sprig_catalog::records::RecordStore> =
+            Arc::new(sprig_catalog::records::mem::MemRecords::new());
+        let mut tx = records.begin(t).await.unwrap();
+        for (scope, key, value) in [
+            (SettingScope::Tenant, "sink.max_batch_bytes", json!(1000)),
+            (
+                SettingScope::Database(DbId(3)),
+                "sink.max_batch_bytes",
+                json!(2000),
+            ),
+            (
+                SettingScope::Object(ObjectId(77)),
+                "sink.max_batch_bytes",
+                json!(3000),
+            ),
+            (
+                SettingScope::Database(DbId(3)),
+                "sink.destination_allowlist",
+                json!("[\"a:1\"]"),
+            ),
+            (
+                SettingScope::Database(DbId(4)),
+                "sink.enabled",
+                json!(false),
+            ),
+            (SettingScope::Tenant, "logic.function_budget_ms", json!(5)),
+        ] {
+            CoreRecords::put_setting(
+                &mut *tx,
+                &SettingRow {
+                    scope,
+                    key: key.into(),
+                    value: Some(value),
+                    bounds: None,
+                    set_by: "system".into(),
+                    set_at: std::time::SystemTime::now(),
+                    version: 1,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut def =
+            crate::probe::stand_in(3, "s", crate::model::TargetSpec::Webhook { path: None });
+        def.id = SinkId(77);
+        def.options
+            .insert("destination_allowlist".into(), "[\"evil:1\"]".into());
+        def.options.insert("max_retries".into(), "4".into());
+        let o = resolve_opts(&SinksStore::new(records, t), &def)
+            .await
+            .unwrap();
+        assert_eq!(o.get("max_batch_bytes"), Some("3000"));
+        assert_eq!(o.get("destination_allowlist"), Some("[\"a:1\"]"));
+        assert_eq!(o.get("enabled"), None, "another database's row");
+        assert_eq!(o.get("max_retries"), Some("4"));
+        assert!(o.get("function_budget_ms").is_none());
     }
 
     #[test]

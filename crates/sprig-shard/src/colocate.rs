@@ -14,10 +14,9 @@
 //! - [`edge_colocated`]: the check the advisor applies to a
 //!   recorded join edge between two members of one group.
 //!
-//! These live here, beside `colocation_safe` and the collation tables they
-//! read, so
-//! the advisor and the router share one copy without the advisor
-//! depending on the router.
+//! These live here, beside the collation tables they read, so the advisor
+//! and the router share one copy without the advisor depending on the
+//! router.
 //!
 //! Only the SQL side is built here. The BSON, stored-JSON and protobuf
 //! columns of the type map (`sprig-doc::typemap`), field columns and the
@@ -25,9 +24,42 @@
 //! [`MemberFlags::double_inexact_seen`] exists in memory and is `false`
 //! for every table.
 
-use crate::collation::{self, CollationId};
-use crate::groups::{CmpType, finer_or_equal};
+use crate::collation::{self, CollationId, Pad};
 use crate::key::KeyClass;
+
+/// The comparison type MySQL picks for `a = b` (the router resolves it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpType {
+    /// Exact integer comparison.
+    Integer,
+    /// Exact decimal comparison.
+    Decimal,
+    /// Double precision: never co-location-safe.
+    Double,
+    /// Strings under this collation.
+    String(CollationId),
+    /// Bytes.
+    Binary,
+    /// UUIDs.
+    Uuid,
+    /// `DATE`/`DATETIME` against each other.
+    DateTime,
+    /// `TIMESTAMP` against each other.
+    Timestamp,
+}
+
+/// Whether equality under `c` implies equality under `g`: the same
+/// collation, or a `_bin` collation of the same character set that pads no
+/// more than `g` does.
+pub(crate) fn finer_or_equal(c: CollationId, g: CollationId) -> bool {
+    let (Some(c), Some(g)) = (collation::collation(c), collation::collation(g)) else {
+        return false;
+    };
+    if c.id == g.id {
+        return true;
+    }
+    c.is_binary() && c.charset == g.charset && (c.pad == Pad::NoPad || g.pad == Pad::Space)
+}
 
 /// A SQL type family, as the type map groups types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

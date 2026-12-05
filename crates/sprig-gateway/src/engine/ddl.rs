@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use sprig_common::{ErrorKind, Result, SprigError};
 use sprig_engine::keys::kind;
-use sprig_engine::txn::{LockMode, TxnOptions, Wait};
+use sprig_engine::txn::TxnOptions;
 
 use super::alter::{self, Alter, Plan, Src};
 use super::assign::{self, Env, Store};
@@ -1583,17 +1583,12 @@ impl Engine {
             .await
     }
 
-    /// [`Self::backfill_index`] for any secondary index. A unique index's
-    /// entry is written only where no other row holds its values: the
-    /// index was published before the backfill, so the writes since then
-    /// kept it and refused duplicates among themselves, and the backfill
-    /// finds the rest. Two rows with the same values give 1062, named as
-    /// the session's server names the key (`mysql`: with the table's name).
-    /// A batch that meets a deadlock or a lock wait timeout is tried again.
+    /// [`Self::backfill_index`] for any secondary index, from one snapshot
+    /// (N2 M16 step 3, SE1663): [`Self::backfill_at`] at the newest
+    /// timestamp every committed write is visible at.
     ///
     /// # Errors
-    /// 1062 for a duplicate; 1412 when the definition changed; lock waits
-    /// after the retries; the store's.
+    /// As for [`Self::backfill_at`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn backfill(
         &self,
@@ -1605,6 +1600,43 @@ impl Engine {
         current: &(dyn Fn() -> Option<u64> + Send + Sync),
         mysql: bool,
     ) -> Result<(u64, u64)> {
+        self.backfill_at(tenant, def, name, batch, pause, current, mysql, None)
+            .await
+    }
+
+    /// The backfill of index `name` from one snapshot (N2 M16 step 3,
+    /// SE1663): every row as of `at` (default: the newest timestamp every
+    /// committed write is visible at, taken now) is read through one
+    /// read-only view, with no row locks, and its entry written as a version
+    /// at `at` through the entries' units' logs
+    /// ([`sprig_engine::Engine::ingest_logical`]), `batch` rows at a time,
+    /// pausing `pause` between batches. The index is in `write_only` before
+    /// the caller takes `at` (every write since keeps the entries itself),
+    /// so an entry written at `at` lies under any newer version or delete
+    /// of its key: a row changed after `at` keeps the entry its own write
+    /// made. A unique index is then checked from a newer snapshot: every
+    /// row must find its own entry there, or two rows hold the same values
+    /// (1062, named as the session's server names the key: `mysql` with the
+    /// table's name). `current` gives the table's newest definition version
+    /// before each batch; when it is no longer `def`'s the backfill stops
+    /// (the next build starts it again). Gives the rows and batches.
+    ///
+    /// # Errors
+    /// 1062 for a duplicate; 1412 when the definition changed; 39110 when
+    /// this node doesn't lead every unit of the table, or `at` is older
+    /// than the versions it keeps; the store's.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn backfill_at(
+        &self,
+        tenant: u64,
+        def: &TableDef,
+        name: &str,
+        batch: usize,
+        pause: Duration,
+        current: &(dyn Fn() -> Option<u64> + Send + Sync),
+        mysql: bool,
+        at: Option<u64>,
+    ) -> Result<(u64, u64)> {
         let Some(ix) = def
             .indexes
             .iter()
@@ -1615,9 +1647,24 @@ impl Engine {
             )));
         };
         let batch = batch.max(1);
+        let at = at.unwrap_or_else(|| self.eng.txn_shared().visible_ts().0);
+        let object = object_of(def)?;
+        // The job's record shows the snapshot it reads (SE1660).
+        if let Some(mut job) = self.ddl_job(tenant, object)?
+            && job.write_only_ts != Some(at)
+        {
+            job.write_only_ts = Some(at);
+            self.put_ddl_job(tenant, &job).await?;
+        }
+        let job = self.ddl_job(tenant, object)?.map_or(0, |j| j.job);
+        let mut view = super::store::Tx::begin_at(
+            &self.eng,
+            TxnOptions::default(),
+            sprig_engine::keys::Ts(at),
+        )?;
+        view.fill_cache(false);
         let (mut rows, mut batches) = (0u64, 0u64);
         let mut lo: Option<Vec<u8>> = None;
-        let mut tries = 0u32;
         loop {
             if current() != Some(def.version) {
                 return Err(definition_changed());
@@ -1626,30 +1673,31 @@ impl Engine {
             let p = sp.rows();
             let end = keys::prefix_end(&p);
             let from = lo.clone().unwrap_or(p);
-            let got = match self
-                .backfill_batch(&sp, def, ix, &from, &end, batch, mysql)
-                .await
-            {
-                Ok(got) => got,
-                Err(e)
-                    if matches!(errno(&e), Some(1205 | 1213))
-                        && tries < 20
-                        && !crate::node_engine::table_led_elsewhere(tenant, sp.object) =>
-                {
-                    tries += 1;
-                    drop(sp);
-                    tokio::time::sleep(Duration::from_millis(5 * u64::from(tries))).await;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            tries = 0;
+            let got = view.scan(&from, &end, false, batch)?;
+            let mut entries = Vec::with_capacity(got.len());
+            for (k, v) in &got {
+                let row = row::decode(def, &sp, k, v)?;
+                let Some((ik, iv)) = keys::index_entry(&sp, def, ix, &row) else {
+                    return Err(SprigError::internal(
+                        "engine: an index value of the wrong type",
+                    ));
+                };
+                entries.push((ik, iv.to_vec()));
+            }
             drop(sp);
-            rows += got.0 as u64;
+            if !entries.is_empty() {
+                let eng = self.eng.clone();
+                tokio::task::spawn_blocking(move || eng.ingest_logical(tenant, job, at, entries))
+                    .await
+                    .map_err(|e| {
+                        SprigError::internal(format!("engine: a backfill batch: {e}"))
+                    })??;
+            }
+            rows += got.len() as u64;
             batches += 1;
-            match got.1 {
-                Some(k) if got.0 == batch => lo = Some(keys::prefix_end(&k)),
-                _ => return Ok((rows, batches)),
+            match got.last() {
+                Some((k, _)) if got.len() == batch => lo = Some(keys::prefix_end(k)),
+                _ => break,
             }
             if pause.is_zero() {
                 tokio::task::yield_now().await;
@@ -1657,53 +1705,65 @@ impl Engine {
                 tokio::time::sleep(pause).await;
             }
         }
+        view.rollback();
+        if def.indexes[ix].unique {
+            self.verify_unique(tenant, def, ix, batch, mysql).await?;
+        }
+        Ok((rows, batches))
     }
 
-    /// One batch of a backfill: the entries of index `ix` for up to `batch`
-    /// rows from `from`, in one transaction. Gives the number of rows and
-    /// the last row's key.
-    #[allow(clippy::too_many_arguments)]
-    async fn backfill_batch(
+    /// A unique index's check after its backfill (SE1663): from a snapshot
+    /// newer than the backfill's, every row whose key values aren't NULL
+    /// must find its own entry under them. Writes after this snapshot keep
+    /// the index themselves (and refuse duplicates among the rows there
+    /// are), so the check holds from then on.
+    ///
+    /// # Errors
+    /// 1062 for two rows with the same values; the store's.
+    async fn verify_unique(
         &self,
-        sp: &Space,
+        tenant: u64,
         def: &TableDef,
         ix: usize,
-        from: &[u8],
-        end: &[u8],
         batch: usize,
         mysql: bool,
-    ) -> Result<(usize, Option<Bytes>)> {
+    ) -> Result<()> {
         let x = &def.indexes[ix];
-        let mut tx = self.begin(TxnOptions::default())?;
-        let got = tx
-            .scan_lock_entries(from, end, batch, LockMode::Shared, Wait::Block)
-            .await?;
-        for (k, v) in &got {
-            let row = row::decode(def, sp, k, v)?;
-            let Some((ik, iv)) = keys::index_entry(sp, def, ix, &row) else {
-                return Err(SprigError::internal(
-                    "engine: an index value of the wrong type",
-                ));
-            };
-            if x.unique && !x.cols.iter().any(|&c| row[c].is_null()) {
-                // Keyed by its values alone: another row's entry there is
-                // a duplicate; this row's own (a write kept it) is not.
-                if let Some(held) = tx.insert_or_get(Bytes::from(ik), iv.clone()).await?
-                    && held != iv
-                {
+        let at = self.eng.txn_shared().visible_ts();
+        let mut view = super::store::Tx::begin_at(&self.eng, TxnOptions::default(), at)?;
+        view.fill_cache(false);
+        let sp = self.space(tenant, def).await?;
+        let p = sp.rows();
+        let end = keys::prefix_end(&p);
+        let mut lo = p;
+        loop {
+            let got = view.scan(&lo, &end, false, batch)?;
+            for (k, v) in &got {
+                let row = row::decode(def, &sp, k, v)?;
+                if x.cols.iter().any(|&c| row[c].is_null()) {
+                    continue;
+                }
+                let Some((ik, iv)) = keys::index_entry(&sp, def, ix, &row) else {
+                    continue;
+                };
+                if view.get(&ik)?.as_ref() != Some(&iv) {
                     let key = if mysql {
                         format!("{}.{}", def.name, x.name)
                     } else {
                         x.name.clone()
                     };
+                    view.rollback();
                     return Err(exec::duplicate(def, &x.cols, &row, &key));
                 }
-            } else {
-                tx.put(Bytes::from(ik), iv).await?;
             }
+            match got.last() {
+                Some((k, _)) if got.len() == batch => lo = keys::prefix_end(k),
+                _ => break,
+            }
+            tokio::task::yield_now().await;
         }
-        tx.finish().await?;
-        Ok((got.len(), got.last().map(|(k, _)| k.clone())))
+        view.rollback();
+        Ok(())
     }
 
     /// Records that a user's statement builds indexes `names` of table

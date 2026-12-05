@@ -4,7 +4,8 @@
 //! ([`crate::settings`]) read and write `settings` rows inside the
 //! transaction that holds the catalog version row, and read other tenants'
 //! tenant-scope rows outside any change. These traits name what they need,
-//! so the same code runs over MariaDB ([`MariaTx`], [`MariaBackend`]) and
+//! so the same code runs over the catalog records ([`MariaTx`],
+//! [`MariaBackend`]) and
 //! the in-memory catalog of unit tests ([`MemSourceTx`], [`MemSource`]).
 
 use std::time::SystemTime;
@@ -13,10 +14,9 @@ use sprig_common::ids::{DbId, ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 
 use crate::cache::mem::{MemSource, MemSourceTx, MemTables};
-use crate::sql::{map_err, timed};
 use crate::store::rec::CoreRecords;
 use crate::store::{DbState, ObjectState, SettingRow, SettingScope};
-use crate::version::{Core, MariaBackend, MariaTx, VersionBackend};
+use crate::version::{MariaBackend, MariaTx, VersionBackend};
 
 /// Reads and writes `settings` rows inside an open change (or a locked
 /// version row). Reads see the transaction's own writes.
@@ -131,31 +131,19 @@ where
 #[async_trait::async_trait]
 impl SettingsTx for MariaTx {
     async fn setting(&mut self, scope: SettingScope, key: &str) -> Result<Option<SettingRow>> {
-        match self.core() {
-            Core::Rec(r) => CoreRecords::setting(r, scope, key).await,
-            Core::Sql(s, q) => s.setting(q, scope, key).await,
-        }
+        CoreRecords::setting(self.core(), scope, key).await
     }
 
     async fn scope_rows(&mut self, scope: SettingScope) -> Result<Vec<SettingRow>> {
-        match self.core() {
-            Core::Rec(r) => CoreRecords::settings_of(r, scope).await,
-            Core::Sql(s, q) => s.settings_of(q, scope).await,
-        }
+        CoreRecords::settings_of(self.core(), scope).await
     }
 
     async fn key_rows(&mut self, key: &str) -> Result<Vec<SettingRow>> {
-        match self.core() {
-            Core::Rec(r) => CoreRecords::settings_for_key(r, key).await,
-            Core::Sql(s, q) => s.settings_for_key(q, key).await,
-        }
+        CoreRecords::settings_for_key(self.core(), key).await
     }
 
     async fn put_setting(&mut self, row: &SettingRow) -> Result<()> {
-        match self.core() {
-            Core::Rec(r) => CoreRecords::put_setting(r, row).await,
-            Core::Sql(s, q) => s.put_setting(q, row).await,
-        }
+        CoreRecords::put_setting(self.core(), row).await
     }
 
     async fn reset_setting(
@@ -168,30 +156,17 @@ impl SettingsTx for MariaTx {
         at: SystemTime,
         version: u64,
     ) -> Result<bool> {
-        match self.core() {
-            Core::Rec(r) => {
-                CoreRecords::reset_setting(r, scope, key, value, bounds, set_by, at, version).await
-            }
-            Core::Sql(s, q) => {
-                s.reset_setting(q, scope, key, value, bounds, set_by, at, version)
-                    .await
-            }
-        }
+        CoreRecords::reset_setting(self.core(), scope, key, value, bounds, set_by, at, version)
+            .await
     }
 
     async fn database_live(&mut self, db: DbId) -> Result<bool> {
-        let d = match self.core() {
-            Core::Rec(r) => CoreRecords::database(r, db).await?,
-            Core::Sql(s, q) => s.database(q, db).await?,
-        };
+        let d = CoreRecords::database(self.core(), db).await?;
         Ok(d.is_some_and(|d| matches!(d.state, DbState::Creating | DbState::Active)))
     }
 
     async fn object_db(&mut self, object: ObjectId) -> Result<Option<DbId>> {
-        let o = match self.core() {
-            Core::Rec(r) => CoreRecords::object(r, object).await?,
-            Core::Sql(s, q) => s.object(q, object).await?,
-        };
+        let o = CoreRecords::object(self.core(), object).await?;
         Ok(
             o.filter(|o| !matches!(o.state, ObjectState::Dropping | ObjectState::Dropped))
                 .map(|o| o.db_id),
@@ -202,36 +177,18 @@ impl SettingsTx for MariaTx {
 #[async_trait::async_trait]
 impl SettingsBackend for MariaBackend {
     async fn tenant_scope(&self, tenant: TenantId) -> Result<TenantScopeRows> {
-        if let Some(r) = self.records() {
-            let mut tx = r.begin(tenant).await?;
-            let read = async {
-                let versions = CoreRecords::versions(&mut *tx).await?;
-                let rows = CoreRecords::settings_of(&mut *tx, SettingScope::Tenant).await?;
-                Ok::<_, sprig_common::SprigError>(TenantScopeRows {
-                    version: versions.catalog,
-                    rows,
-                })
-            }
-            .await;
-            let _ = tx.rollback().await;
-            return read;
+        let mut tx = self.records().begin(tenant).await?;
+        let read = async {
+            let versions = CoreRecords::versions(&mut *tx).await?;
+            let rows = CoreRecords::settings_of(&mut *tx, SettingScope::Tenant).await?;
+            Ok::<_, sprig_common::SprigError>(TenantScopeRows {
+                version: versions.catalog,
+                rows,
+            })
         }
-        let ep = self.locator().reader(tenant).await?;
-        timed(
-            self.opts().statement_timeout * 2,
-            "tenant settings",
-            async {
-                let mut tx = ep.store.begin_snapshot(&ep.pool).await?;
-                let versions = ep.store.versions(&mut tx).await?;
-                let rows = ep.store.settings_of(&mut tx, SettingScope::Tenant).await?;
-                tx.commit().await.map_err(map_err)?;
-                Ok(TenantScopeRows {
-                    version: versions.catalog,
-                    rows,
-                })
-            },
-        )
-        .await
+        .await;
+        let _ = tx.rollback().await;
+        read
     }
 }
 

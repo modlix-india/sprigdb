@@ -130,7 +130,6 @@ use crate::admin::{AdminService, http};
 use crate::catalog_reconciler::{
     CatalogReconciler, EngineOnlyExecutor, FixedExecutor, LogDecisions,
 };
-use crate::catalogs::EngineCatalogs;
 use crate::runtime::{Loop, Runtime, Stores};
 use crate::settings::ControlSettings;
 use crate::settings_admin::SettingsService;
@@ -218,9 +217,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
         dc: Some(dc.to_string()),
         build: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    // Tenant catalogs are engine records only (SE911): no tenant has a
-    // MariaDB catalog to find (P3 slice 6).
-    let locator = EngineCatalogs;
     // Another DC's tier, for the contract pass's readers below: through the
     // one etcd, or in two tiers through that DC's controllers (the relay).
     let homes: Arc<dyn MetaStore> = if two_tier(&cfg.meta) {
@@ -350,7 +346,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     // key file, as in sink workers).
     notifier.set_webhooks(Arc::new(
         approvals::webhook::Webhooks::new(
-            Arc::new(locator),
             Arc::clone(&stores.dc),
             Arc::clone(&stores.global),
             cfg.controller.workload_key_file.as_deref(),
@@ -384,7 +379,6 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
                 Some(settings.live.clone()),
             )
             .with_tenant_scopes(Arc::clone(&tenant_scopes))
-            .with_locator(Arc::new(locator))
             .with_records(Arc::clone(&auth_records)),
         );
         // The administration agent's advice: approving it acknowledges it.
@@ -464,12 +458,10 @@ pub async fn serve(ctx: RoleContext, stores: Stores, clock: Arc<dyn Clock>) -> R
     // Other DCs' readers are read through `homes` (the relay in two tiers).
     let contracts = Arc::new(contracts::ContractPass::new(
         Directory::new(Arc::clone(&stores.global)),
-        Arc::new(locator),
         Arc::clone(&stores.global),
         Arc::clone(&homes),
         dc.clone(),
         Some(settings.live.clone()),
-        Arc::clone(&clock),
     ));
     let rt = Runtime::new(stores.clone(), Arc::clone(&clock), me)
         .with_settings(settings.control.clone())

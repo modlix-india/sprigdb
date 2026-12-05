@@ -5,13 +5,11 @@
 //! publish to delivery.
 //!
 //! ```text
-//! SPRIG_BENCH_STORE=engine|maria|memory \
+//! SPRIG_BENCH_STORE=engine|memory \
 //!   cargo test -p sprig-queues --release --test engine_bench -- --ignored --nocapture
 //! ```
 //!
 //! `engine`: messages on the storage engine (commit log with full syncs);
-//! `maria`: the MariaDB store over `SPRIG_BENCH_MARIA`
-//! (`mysql://root:...@127.0.0.1:<port>`, schema `msbench_q`);
 //! `SPRIG_BENCH_AMQP=host:port` with `SPRIG_BENCH_USER`/`SPRIG_BENCH_PASS`
 //! runs the same client against another broker instead (`RabbitMQ`).
 //! `SPRIG_BENCH_SECS` (default 15), `SPRIG_BENCH_SIZE` (1000).
@@ -75,31 +73,6 @@ async fn target() -> (String, &'static str, Option<common::Server>) {
                 q.store(t, d) as Arc<dyn sprig_queues::store::MsgStore>
             }));
             "engine"
-        }
-        "maria" => {
-            let url = std::env::var("SPRIG_BENCH_MARIA").unwrap();
-            let opts =
-                mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap())
-                    .pool_opts(
-                        mysql_async::PoolOpts::new()
-                            .with_constraints(mysql_async::PoolConstraints::new(1, 16).unwrap())
-                            .with_inactive_connection_ttl(Duration::from_secs(60)),
-                    );
-            let pool = mysql_async::Pool::new(opts);
-            {
-                use mysql_async::prelude::Queryable;
-                let mut conn = pool.get_conn().await.unwrap();
-                conn.query_drop("DROP DATABASE IF EXISTS msbench_q")
-                    .await
-                    .unwrap();
-                conn.query_drop("CREATE DATABASE msbench_q").await.unwrap();
-            }
-            let s = Arc::new(sprig_queues::maria::MariaStore::new(pool, "msbench_q"));
-            s.ensure().await.unwrap();
-            c.set_store_factory(Arc::new(move |_, _| {
-                Arc::clone(&s) as Arc<dyn sprig_queues::store::MsgStore>
-            }));
-            "maria"
         }
         _ => "memory",
     };

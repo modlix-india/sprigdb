@@ -1,4 +1,4 @@
-//! `sprig-auth`: principals, verifiers, privileges and backend-grant derivation.
+//! `sprig-auth`: principals, verifiers and privileges.
 //!
 //! Layer: 2 data layer.
 //!

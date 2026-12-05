@@ -29,11 +29,11 @@ use async_trait::async_trait;
 use bson::Document;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
 use sprig_catalog::ddl::{DdlTx, LOWER_CASE_TABLE_NAMES, database_key, object_key};
-use sprig_catalog::migrate::{Migration, Migrator, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::RecordTx;
 use sprig_catalog::store::{Namespace, ObjectKind, ObjectState};
 use sprig_catalog::version::{ChangeOpts, VersionKind};
-use sprig_catalog::{CatalogExtension, CatalogLocator, Freshness, TenantCatalog};
+use sprig_catalog::{CatalogExtension, Freshness, TenantCatalog};
 use sprig_common::ids::{ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_doc::catalog::{DocCatalog, TableCatalog};
@@ -49,7 +49,7 @@ use crate::tenant::TenantServices;
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static DOC_MIGRATIONS: &[Migration] = &[];
 
-/// The `doc` module, for [`Migrator::new`].
+/// The `doc` module, for `sprig_catalog::Migrator::new`.
 pub const DOC_MODULE: Module = Module {
     name: MODULE,
     migrations: DOC_MIGRATIONS,
@@ -124,9 +124,6 @@ impl CatalogExtension for DocExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(DocState::default()));
-        }
         let mut by_id = DocTables::load(tx.records()?).await?;
         // A collection whose table was dropped (also by SQL) is left out:
         // its table's object, from the snapshot's own core rows.
@@ -154,7 +151,6 @@ impl CatalogExtension for DocExtension {
 pub struct CatalogDocs {
     svc: Arc<TenantServices>,
     /// Tenants whose module tables exist.
-    migrated: Mutex<HashSet<u64>>,
     /// The newest catalog version this gateway committed, per tenant.
     seen: Mutex<HashMap<u64, u64>>,
     /// Databases checked for an old `__sprig_doc_meta`, by tenant.
@@ -234,7 +230,6 @@ impl CatalogDocs {
     pub fn new(svc: Arc<TenantServices>) -> Self {
         Self {
             svc,
-            migrated: Mutex::new(HashSet::new()),
             seen: Mutex::new(HashMap::new()),
             legacy: Mutex::new(HashMap::new()),
             publisher: None,
@@ -246,24 +241,6 @@ impl CatalogDocs {
     pub fn with_publisher(mut self, p: Arc<super::publish::Publisher>) -> Self {
         self.publisher = Some(p);
         self
-    }
-
-    async fn prepare(&self, tenant: TenantId) -> Result<()> {
-        if lock(&self.migrated).contains(&tenant.0) {
-            return Ok(());
-        }
-        let ep = self.svc.locator.writer(tenant).await?;
-        // A tenant whose catalog is engine records only needs no MariaDB
-        // connection: the module has no MariaDB tables. Any other catalog
-        // was on MariaDB, which isn't served (SE1216).
-        if !Migrator::new(&[DOC_MODULE])?
-            .skips(ep.store.schema())
-            .await?
-        {
-            return Err(crate::exec::no_backend());
-        }
-        lock(&self.migrated).insert(tenant.0);
-        Ok(())
     }
 
     /// The snapshot: the newest the directory watch delivered, and never
@@ -379,7 +356,6 @@ impl CatalogDocs {
         ns: &Ns,
         m: &CollMeta,
     ) -> Result<Option<CollMeta>> {
-        self.prepare(tenant).await?;
         let cat = self.snapshot(tenant).await?;
         let lctn = self.lctn(&cat);
         // The version row is locked first and a version is
@@ -447,7 +423,6 @@ impl CatalogDocs {
                 Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>,
             > + Send,
     {
-        self.prepare(tenant).await?;
         let cat = self.snapshot(tenant).await?;
         let lctn = self.lctn(&cat);
         // Allocate only when `f` changed something.
@@ -484,7 +459,6 @@ impl CatalogDocs {
     /// Deletes the rows of collections whose table is gone (a dropped
     /// database, or a table dropped by SQL), in one change.
     async fn purge_orphans(&self, tenant: TenantId) -> Result<()> {
-        self.prepare(tenant).await?;
         // After nearly every `dropDatabase` there is nothing to purge; the
         // version row is locked, and a version allocated only when rows go
         // (before, each call left a gap that held every `Freshness::Latest` load

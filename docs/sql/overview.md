@@ -236,7 +236,7 @@ The rules:
 | `… FOR EACH TENANT`, `INSERT … FOR TENANT \| FOR ALL TENANTS \| IN TENANT`, `CREATE EXCHANGE \| QUEUE … FOR EACH TENANT`, `BIND \| UNBIND`, `ALTER INHERITED …`, `SHOW INHERITED …` | Messaging objects for every member tenant | [Streams, queues and sinks](streams-queues-sinks.md#for-each-tenant) |
 | **Inheritance** | | |
 | `CREATE \| DROP SPACE`, `ALTER SPACE … SET HOME`, `USE SPACE`, `SHOW SPACES` | Spaces | [Inheritance](inheritance.md#spaces-and-layers) |
-| `ALTER TABLE … SPRIG INHERITABLE KEY (…)`, `… DROP SPRIG INHERITABLE`, `SHOW INHERITABLE TABLES` | Inheritable tables | [Inheritance](inheritance.md#alter-table--sprig-inheritable) |
+| `ALTER TABLE … SPRIG INHERITABLE KEY (…)`, `… DROP SPRIG INHERITABLE`, `SHOW INHERITABLE TABLES`, `SHOW INHERITABLE LAYERS` | Inheritable tables | [Inheritance](inheritance.md#alter-table--sprig-inheritable) |
 | `CREATE \| ALTER \| DROP SHARE`, `SHOW SHARES`, `SHOW CREATE SHARE` | Shares | [Inheritance](inheritance.md#create-share) |
 | `SPRIG RESET`, `SPRIG CHECK IDS`, `SPRIG CHECK REFERENCES`, `SPRIG_ORIGIN()` | Overrides and checks | [Inheritance](inheritance.md#sprig-reset) |
 | `CREATE TABLE … INHERITS (…)`, `ONLY`, `@sprig_inheritance`, `ADD \| DROP DISCRIMINATOR` | Typed tables | [Inheritance](inheritance.md#typed-tables) |

@@ -226,8 +226,6 @@ Both statements work as prepared statements, without `?` placeholders. On a tabl
 SPRIG REBUILD LOOKUP INDEX uk_email ON accounts;
 ```
 
-The `lookup.*` settings tune lookups: `lookup.lock_wait_seconds` (5, the lock wait when a write claims a key value), `lookup.build_lease_seconds` (30, after which the controller finishes a stopped build), `lookup.backfill_chunk_rows` (1000), `lookup.publish_timeout_ms` (10000, how long gateways get to load a change) and `lookup.orphan_scan_hours` (24; 0 turns the orphan scan off). See the [settings reference](../reference/settings.md).
-
 ## Shard counts and min_shards
 
 Every table group starts with one shard and splits when a shard passes `sharding.split_size_gb` (default 32 GB), or carries more than `sharding.split_write_share_pct` of a hot cluster's writes for `sharding.split_sustain_minutes`. Quiet neighbours below `sharding.merge_size_gb` merge. `sharding.min_shards` pre-splits each group into at least that many shards. These keys are operator-only: a tenant session can read them with `SHOW SPRIG SETTINGS LIKE 'sharding.%'` but can't set them; an operator sets them with `sprigctl settings`.

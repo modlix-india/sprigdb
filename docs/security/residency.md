@@ -107,7 +107,6 @@ Each path that could put a tenant's data in another data centre checks the allow
 | A new tenant's home | Only data centres in the set are chosen |
 | New child tenants | The child's home must be in the parent's set (39507) |
 | Logins | Credentials stay in allowed data centres (below) |
-| Change feeds | A feed can't be read in a data centre outside the set (39507) |
 | Sinks | A destination must carry tags the policy admits (`ER_SPRIG_SINK_RESIDENCY`, 39214) |
 | Inherited data and shares | Copies and fan-in readers outside the set are refused (`ER_SPRIG_INHERIT_RESIDENCY`, 39243; `ER_SPRIG_SHARE_RESIDENCY_CONFLICT`, 39889) |
 
@@ -126,8 +125,7 @@ With `residency.cross_tenant_messaging_strict = on` (global, operator only), a p
 A controller in each data centre runs a residency loop for the tenants homed there, every 10 seconds while a tenant isn't compliant, and again whenever the directory or a data centre's record changes:
 
 1. re-resolve the allowed set (data-centre tags may have changed);
-2. drop standby records outside the set (left from the earlier MariaDB layout);
-3. pause change-feed subscriptions read in data centres outside the set.
+2. drop standby records outside the set (left from the earlier MariaDB layout).
 
 A tenant's home doesn't move: when a change puts the home outside the set, the tenant is reported `violated`, with "the home must move to `<dc>`, and DC moves are not available" in `pending`. Moving a home to another data centre is planned for N3; until then, choose the home with the residency in mind when you create the tenant.
 
@@ -143,7 +141,7 @@ A tenant's home doesn't move: when a change puts the home outside the set, the t
 |---|---|
 | `sprig_controller_residency_tenants{state}` | Tenants by state |
 | `sprig_controller_residency_changes_total` | Policy changes applied |
-| `sprig_controller_residency_violations_total{point}` | Corrections the residency loop made, by kind: `standby` dropped, `feed` paused |
+| `sprig_controller_residency_violations_total{point}` | Corrections the residency loop made, by kind: `standby` dropped |
 
 ## Logins from other data centres
 
@@ -177,7 +175,7 @@ Failing a tenant over to another data centre is planned for N3; it will promote 
 |---|---|---|
 | 39302 | `ER_SPRIG_REMOTE_ACCESS_DENIED` | A login at a gateway outside the allowed data centres, with remote access denied |
 | 39506 | `ER_SPRIG_RESIDENCY_INVALID` | The policy doesn't parse |
-| 39507 | `ER_SPRIG_RESIDENCY_UNSATISFIABLE` | No data centre satisfies the policy and its ancestors', a step can't comply, or a feed is read outside the set |
+| 39507 | `ER_SPRIG_RESIDENCY_UNSATISFIABLE` | No data centre satisfies the policy and its ancestors', or a step can't comply |
 | 39214 | `ER_SPRIG_SINK_RESIDENCY` | A sink destination outside the policy |
 | 39243 | `ER_SPRIG_INHERIT_RESIDENCY` | Inherited data or a message would land outside the set |
 | 39889 | `ER_SPRIG_SHARE_RESIDENCY_CONFLICT` | A share conflicts with a residency policy |

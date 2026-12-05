@@ -29,11 +29,15 @@ done
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-# Files to scan: tracked and new files in a git checkout, else every file
-# (a copy of the tree without .git). Test code is left out.
+# Files to scan: tracked and new files in a git checkout (less those deleted
+# but not yet committed: awk stops at a missing file, and test code would then
+# count), else every file (a copy of the tree without .git). Test code is
+# left out.
 files() { # files <path>...
   if git rev-parse --show-toplevel >/dev/null 2>&1; then
-    git ls-files -co --exclude-standard -- "$@"
+    git ls-files -co --exclude-standard -- "$@" | while IFS= read -r f; do
+      if [[ -e $f ]]; then printf '%s\n' "$f"; fi
+    done
   else
     for p in "$@"; do if [[ -e $p ]]; then find "$p" -type f; fi; done
   fi |

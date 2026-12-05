@@ -12,13 +12,10 @@ publish.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 metrics.workspace = true
-mysql_async.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sprig-catalog.workspace = true
 sprig-common.workspace = true
-# The copy worker's change-feed subscriptions.
-sprig-feed.workspace = true
 sprig-meta.workspace = true
 sprig-proto-mysql.workspace = true
 sprig-settings.workspace = true
@@ -33,6 +30,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The live suites: MySQL clients of the gateways.
+mysql_async.workspace = true
 tokio.workspace = true
 # The live suite checks the DC's workers and jobs before its model tests.
 sprig-controller = { path = "../sprig-controller" }

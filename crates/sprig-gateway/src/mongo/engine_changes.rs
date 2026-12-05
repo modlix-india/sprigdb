@@ -143,7 +143,7 @@ const INVALIDATE: u8 = 2;
 /// An event's `clusterTime` and `wallTime` from a commit timestamp
 /// (milliseconds << 16 | counter): seconds, and the rest of the
 /// millisecond with the counter as the increment.
-fn times(cts: u64) -> (Timestamp, DateTime) {
+pub(super) fn times(cts: u64) -> (Timestamp, DateTime) {
     let ms = cts >> 16;
     let logical = cts & 0xFFFF;
     (

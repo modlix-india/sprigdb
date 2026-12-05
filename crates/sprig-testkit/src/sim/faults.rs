@@ -260,6 +260,17 @@ pub enum FaultKind {
         /// How long.
         for_ms: u64,
     },
+    /// Freeze the node for `for_ms` with its clock stopped, as a frozen
+    /// VM's guest: it runs nothing and its monotonic clock doesn't count
+    /// the frozen time, so after the thaw it reads behind true time by
+    /// `for_ms` (pausefailover, SE1843). A [`FaultKind::Pause`] plus a
+    /// clock skew of -1,000,000 ppm, healed together.
+    Freeze {
+        /// The node.
+        node: Node,
+        /// How long.
+        for_ms: u64,
+    },
     /// Skew the node's clock for `for_ms`.
     Skew {
         /// The node.
@@ -406,6 +417,29 @@ impl FaultPlan {
                 FaultKind::Kill { node } => faults.kill(node).await.map(|()| None),
                 FaultKind::Pause { node, for_ms } => {
                     faults.pause(node).await.map(|id| Some((id, *for_ms)))
+                }
+                FaultKind::Freeze { node, for_ms } => {
+                    // The clock stops first and the node thaws first: no
+                    // turn of it runs with a clock that moves while it's
+                    // held.
+                    let stopped = faults.skew_clock(node, 0, -1_000_000).await;
+                    let held = faults.pause(node).await;
+                    match (stopped, held) {
+                        (Ok(c), Ok(p)) => {
+                            let (f, ms) = (Arc::clone(&faults), *for_ms);
+                            heals.push(tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(ms)).await;
+                                let _ = f.heal(p).await;
+                                let _ = f.heal(c).await;
+                            }));
+                            Ok(None)
+                        }
+                        (Ok(id), Err(e)) | (Err(e), Ok(id)) => {
+                            let _ = faults.heal(id).await;
+                            Err(e)
+                        }
+                        (Err(e), Err(_)) => Err(e),
+                    }
                 }
                 FaultKind::Skew {
                     node,

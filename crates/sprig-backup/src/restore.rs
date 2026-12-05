@@ -32,7 +32,7 @@
 
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sprig_common::{Result, SprigCode, SprigError};
@@ -101,6 +101,11 @@ pub struct RestoreReport {
     /// what it held).
     #[serde(default)]
     pub mode: String,
+    /// Every unit restored (renumbered for `into`): its own, its shard units
+    /// and its partition groups (SE1676). Each is consistent at `to_ms`; a
+    /// commit across units is whole only with N2 M17 step 6.
+    #[serde(default)]
+    pub units: Vec<u64>,
 }
 
 /// The newest backup of `tenant` whose state is at or before `to_ts`.
@@ -138,6 +143,9 @@ struct Assembly<'a> {
     tenant: u64,
     unit: &'a UnitBackup,
     rekey: Option<&'a Rekey>,
+    /// A parts section to end the stream with (a scratch engine running
+    /// the parts, SE1679); `None`: an empty one.
+    parts: Option<&'a [u8]>,
     next: usize,
     out: Vec<u8>,
     pos: usize,
@@ -170,8 +178,11 @@ impl Assembly<'_> {
                 self.out.extend_from_slice(&self.entries.to_be_bytes());
                 self.out
                     .extend_from_slice(&self.crc_out.sum().to_be_bytes());
-                // No parts here: they are carried separately.
-                self.out.extend_from_slice(&END.to_be_bytes());
+                match self.parts {
+                    Some(p) if !p.is_empty() => self.out.extend_from_slice(p),
+                    // No parts here: they are carried separately.
+                    _ => self.out.extend_from_slice(&END.to_be_bytes()),
+                }
                 self.done = true;
             }
             return Ok(());
@@ -268,6 +279,15 @@ pub struct Rebuilt {
     pub parts: Vec<u8>,
     /// The report so far (checksum filled in).
     pub report: RestoreReport,
+    /// Every rebuilt unit (renumbered) with its parts section, the
+    /// tenant's own first.
+    pub units: Vec<(UnitId, Vec<u8>)>,
+    /// Whether the parts are the scratch engine's, rebuilt to the moment
+    /// and already the target tenant's (SE1679); else the backup's, still
+    /// the source tenant's.
+    pub moved: bool,
+    /// What keeps the scratch engine's parts running.
+    pub keep: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl std::fmt::Debug for Rebuilt {
@@ -276,6 +296,19 @@ impl std::fmt::Debug for Rebuilt {
             .field("report", &self.report)
             .finish_non_exhaustive()
     }
+}
+
+/// Sets up a scratch engine's parts (the stream log), so a rebuild applies
+/// archived stream appends as the live engine did (SE1679): returns what
+/// must stay alive while the scratch engine is used.
+pub type ScratchSetup =
+    std::sync::Arc<dyn Fn(&Engine, &Path) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync>;
+
+static SCRATCH_SETUP: std::sync::OnceLock<ScratchSetup> = std::sync::OnceLock::new();
+
+/// Sets the scratch engines' parts setup (the gateway, at start).
+pub fn set_scratch_setup(f: ScratchSetup) {
+    let _ = SCRATCH_SETUP.set(f);
 }
 
 /// The scratch engine's settings.
@@ -295,13 +328,19 @@ pub fn ts_of_ms(ms: u64) -> u64 {
     Ts::from_parts(ms, u16::MAX).0
 }
 
-/// Rebuilds `tenant`'s unit as of `to_ms` (the newest archived state when
-/// `None`) in a scratch engine at `dir`, under tenant id `into`.
+/// Rebuilds every unit of `tenant` as of `to_ms` (the newest archived
+/// state when `None`) in a scratch engine at `dir`, renumbered for tenant
+/// `into` (SE1676): its own unit, its shard units and its partition groups,
+/// each from the backup's export of it (or, for a unit born after the
+/// backup, from nothing) and its own archive up to `to_ms`. Units are
+/// rebuilt in id order, so a split's source applies its cutover (which
+/// gives birth to the targets) before a target's own entries. Each unit is
+/// consistent at `to_ms`; a commit across units is whole only once
+/// restores resolve them across units (N2 M17 step 6).
 ///
 /// # Errors
 /// No backup qualifies, the storage failed, a chunk or segment is damaged,
 /// or the archive skips entries.
-#[allow(clippy::too_many_lines)]
 pub fn rebuild(
     target: &dyn BackupTarget,
     key: &DataKey,
@@ -314,53 +353,204 @@ pub fn rebuild(
     let started = Instant::now();
     let bound = to_ms.map_or(u64::MAX, ts_of_ms);
     let m = choose(target, key, tenant, bound)?;
-    let unit_id = Engine::unit_of_tenant(tenant).0;
-    let ub = m
-        .units
-        .iter()
-        .find(|u| u.unit == unit_id)
-        .ok_or_else(|| err(format!("backup {} has no unit {unit_id}", m.taken_ms)))?
-        .clone();
-    let rekey = Rekey::new(tenant, into);
-    let into_unit = Engine::unit_of_tenant(into);
+    let own = Engine::unit_of_tenant(tenant).0;
+    if !m.units.iter().any(|u| u.unit == own) {
+        return Err(err(format!("backup {} has no unit {own}", m.taken_ms)));
+    }
+    // The backup's units, and units born after it (archived only).
+    let mut order: Vec<u64> = m.units.iter().map(|u| u.unit).collect();
+    for u in crate::archive::archived_units(target, tenant)? {
+        if !order.contains(&u) && crate::units::renumber(u, tenant, tenant).is_ok() {
+            order.push(u);
+        }
+    }
+    order.sort_unstable();
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| err(format!("create {}: {e}", dir.display())))?;
     let engine = Engine::open(scratch_cfg(dir, store))?;
-    let mut asm = Assembly {
-        target,
-        key,
+    let keep = SCRATCH_SETUP.get().map(|f| f(&engine, dir)).transpose()?;
+    let moved = engine.has_snapshot_parts();
+    let mut units = Vec::with_capacity(order.len());
+    let mut report = RestoreReport {
         tenant,
-        unit: &ub,
-        rekey: rekey.as_ref(),
-        next: 0,
-        out: Vec::new(),
-        pos: 0,
+        into,
+        to_ms,
+        backup: m.taken_ms,
+        backup_index: 0,
+        replayed: 0,
+        index: 0,
+        ts: 0,
+        reached: false,
         entries: 0,
-        crc_in: flate2::Crc::new(),
-        crc_out: flate2::Crc::new(),
-        done: false,
+        bytes: 0,
+        crc: 0,
+        took_ms: 0,
+        mode: String::new(),
+        units: Vec::new(),
     };
-    let index = engine.ingest_unit_from(
-        into_unit,
-        &mut std::io::BufReader::with_capacity(1 << 20, &mut asm),
-    )?;
-    if index != ub.index {
-        return Err(err(format!(
-            "the backup's unit stands at index {index}, its manifest says {}",
-            ub.index
-        )));
+    // Every unit's base goes in before any replay: replayed entries are
+    // applied without a commit log, and a stream log taking in a later
+    // unit's base refuses to flush past what that log made durable.
+    let mut bases = Vec::with_capacity(order.len());
+    for u in order {
+        let nu = crate::units::renumber(u, tenant, into)?;
+        let ub = m.units.iter().find(|b| b.unit == u);
+        let base = ingest_base(&engine, target, key, tenant, into, ub, u, nu, moved)?;
+        bases.push((u, nu, ub.is_none(), base));
     }
+    for (u, nu, born, base) in bases {
+        let r = replay_unit(
+            &engine, target, key, tenant, into, base, born, u, nu, to_ms, bound, moved,
+        )?;
+        if u == own {
+            report.backup_index = r.backup_index;
+            report.index = r.index;
+            report.ts = r.ts;
+            report.reached = r.reached;
+        }
+        report.replayed += r.replayed;
+        report.units.push(nu);
+        units.push((UnitId(nu), r.parts));
+    }
+    let into_unit = Engine::unit_of_tenant(into);
+    let sum: SpanChecksum = engine.unit_checksum(into_unit)?;
+    report.entries = sum.entries;
+    report.bytes = sum.bytes;
+    report.crc = sum.crc;
+    report.took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let parts = units
+        .iter()
+        .find(|(u, _)| *u == into_unit)
+        .map(|(_, p)| p.clone())
+        .unwrap_or_default();
+    Ok(Rebuilt {
+        report,
+        engine,
+        unit: into_unit,
+        parts,
+        units,
+        moved,
+        keep,
+    })
+}
+
+/// What rebuilding one unit gave.
+struct UnitReplay {
+    backup_index: u64,
+    index: u64,
+    ts: u64,
+    reached: bool,
+    replayed: u64,
+    parts: Vec<u8>,
+}
+
+/// Where a unit's replay starts in the scratch engine.
+struct UnitBase {
+    index: u64,
+    ts: u64,
+    parts: Vec<u8>,
+}
+
+/// Takes the backup's export of unit `u` of `tenant` (`ub`; none for a
+/// unit born after the backup) into `engine` as unit `nu` of `into`.
+#[allow(clippy::too_many_arguments)]
+fn ingest_base(
+    engine: &Engine,
+    target: &dyn BackupTarget,
+    key: &DataKey,
+    tenant: u64,
+    into: u64,
+    ub: Option<&UnitBackup>,
+    u: u64,
+    nu: u64,
+    live_parts: bool,
+) -> Result<UnitBase> {
+    let rekey = Rekey::for_unit(tenant, into, u, nu);
+    let into_unit = UnitId(nu);
     let mut parts = Vec::new();
-    for p in &ub.parts {
-        parts.extend_from_slice(&fetch_chunk(target, key, tenant, p)?);
+    if let Some(ub) = ub {
+        for p in &ub.parts {
+            parts.extend_from_slice(&fetch_chunk(target, key, tenant, p)?);
+        }
     }
+    // A scratch engine running the parts takes them in (moved to the
+    // target tenant) and applies archived appends to them (SE1679).
+    let ingest_parts = if live_parts {
+        Some(engine.retenant_known_parts(&parts, tenant, into)?)
+    } else {
+        None
+    };
+    let (start_index, start_ts) = match ub {
+        Some(ub) => {
+            let mut asm = Assembly {
+                target,
+                key,
+                tenant,
+                unit: ub,
+                rekey: rekey.as_ref(),
+                parts: ingest_parts.as_deref(),
+                next: 0,
+                out: Vec::new(),
+                pos: 0,
+                entries: 0,
+                crc_in: flate2::Crc::new(),
+                crc_out: flate2::Crc::new(),
+                done: false,
+            };
+            let index = engine.ingest_unit_from(
+                into_unit,
+                &mut std::io::BufReader::with_capacity(1 << 20, &mut asm),
+            )?;
+            if index != ub.index {
+                return Err(err(format!(
+                    "the backup's unit {u} stands at index {index}, its manifest says {}",
+                    ub.index
+                )));
+            }
+            (ub.index, ub.max_ts)
+        }
+        // Born after the backup: its log starts where its archive does.
+        None => (0, 0),
+    };
+    Ok(UnitBase {
+        index: start_index,
+        ts: start_ts,
+        parts,
+    })
+}
+
+/// Replays unit `u`'s archived entries up to `bound` onto its base in
+/// `engine` (as unit `nu` of `into`). `born`: the unit came after the
+/// backup.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn replay_unit(
+    engine: &Engine,
+    target: &dyn BackupTarget,
+    key: &DataKey,
+    tenant: u64,
+    into: u64,
+    base: UnitBase,
+    born: bool,
+    u: u64,
+    nu: u64,
+    to_ms: Option<u64>,
+    bound: u64,
+    live_parts: bool,
+) -> Result<UnitReplay> {
+    let rekey = Rekey::for_unit(tenant, into, u, nu);
+    let into_unit = UnitId(nu);
+    let UnitBase {
+        index: start_index,
+        ts: start_ts,
+        mut parts,
+    } = base;
     // Replay. An entry without versioned writes (queue messages only) has
     // no commit timestamp of its own: it is held and applied with the next
     // versioned entry at or before the bound, and dropped if none follows
     // (so a moment never takes changes that may come after it).
-    let mut need = ub.index + 1;
-    let mut applied_to = ub.index;
-    let mut last_ts = ub.max_ts;
+    let mut need = start_index + 1;
+    let mut applied_to = start_index;
+    let mut last_ts = start_ts;
     let mut reached = false;
     let mut gap: Option<u64> = None;
     let mut replayed = 0u64;
@@ -375,7 +565,13 @@ pub fn rebuild(
         }
         Ok(())
     };
-    'segs: for (first, last, name) in segments(target, tenant, unit_id)? {
+    let segs = segments(target, tenant, u)?;
+    if born && let Some((first, _, _)) = segs.first() {
+        // A unit born after the backup starts after its birth index.
+        need = *first;
+        applied_to = first.saturating_sub(1);
+    }
+    'segs: for (first, last, name) in segs {
         if last < need {
             continue;
         }
@@ -387,7 +583,7 @@ pub fn rebuild(
         let sealed = target
             .get(&name)?
             .ok_or_else(|| err(format!("segment {name} vanished")))?;
-        for a in decode_segment(unit_id, &key.open(&name, &sealed)?)? {
+        for a in decode_segment(u, &key.open(&name, &sealed)?)? {
             if a.index < need {
                 continue;
             }
@@ -429,32 +625,19 @@ pub fn rebuild(
         && !reached
     {
         return Err(err(format!(
-            "the archive of tenant {tenant} has a gap at log entry {at} (retention, or archiving was off or failed), so that moment can't be rebuilt from backup {}; choose a moment before the gap or at a later backup",
-            m.taken_ms
+            "the archive of tenant {tenant}'s unit {u} has a gap at log entry {at} (retention, or archiving was off or failed), so that moment can't be rebuilt from this backup; choose a moment before the gap or at a later backup"
         )));
     }
-    let need = applied_to + 1;
     flush(&mut batch, &mut batch_bytes)?;
-    let sum: SpanChecksum = engine.unit_checksum(into_unit)?;
-    Ok(Rebuilt {
-        report: RestoreReport {
-            tenant,
-            into,
-            to_ms,
-            backup: m.taken_ms,
-            backup_index: ub.index,
-            replayed,
-            index: need - 1,
-            ts: last_ts,
-            reached,
-            entries: sum.entries,
-            bytes: sum.bytes,
-            crc: sum.crc,
-            took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            mode: String::new(),
-        },
-        engine,
-        unit: into_unit,
+    if live_parts {
+        parts = engine.unit_parts(into_unit)?;
+    }
+    Ok(UnitReplay {
+        backup_index: start_index,
+        index: applied_to,
+        ts: last_ts,
+        reached,
+        replayed,
         parts,
     })
 }
@@ -472,26 +655,13 @@ pub fn verify(
     to_ms: Option<u64>,
     work: &Path,
 ) -> Result<RestoreReport> {
-    crate::units::refuse_restore(None, target, key, tenant, to_ms, false)?;
     let dir = work.join(format!("verify-t{tenant}-{}", now_ms()));
     let r = rebuild(target, key, tenant, tenant, to_ms, StoreKind::Rocks, &dir).and_then(|b| {
-        if crate::units::holds_split(&b.engine, b.unit)? {
-            return Err(split_refusal(tenant));
-        }
+        check_covered(target, key, tenant, tenant, to_ms, &b)?;
         Ok(b.report)
     });
     let _ = std::fs::remove_dir_all(&dir);
     r
-}
-
-/// A rebuilt moment with a split table: its shard units aren't in the
-/// backup (SE1690).
-fn split_refusal(tenant: u64) -> SprigError {
-    crate::units::refusal(
-        tenant,
-        "a table split into shard units at that moment",
-        "a restore",
-    )
 }
 
 fn marker(work: &Path, into: u64) -> PathBuf {
@@ -537,33 +707,28 @@ pub fn restore_into(
         ));
     }
     let into_unit = Engine::unit_of_tenant(into);
-    let has_data = !unit_is_empty(engine, into_unit)?;
-    if has_data && !replace {
+    if !unit_is_empty(engine, into_unit)? && !replace {
         return Err(invalid(format!(
             "tenant {into} already holds data on this engine (replace it explicitly)"
         )));
     }
     // A replicated unit is written through its log, so every replica gets
-    // the restored data; only its leader proposes to it (SE762).
+    // the restored data; only its leader proposes to it (SE762). A restore
+    // reaches a node that doesn't lead it when no node did (an election
+    // after a restart): it asks for the unit here (SE1683).
     let replicated = engine.is_replicated_unit(into_unit);
-    if replicated && engine.leader_epoch(into_unit) == 0 {
-        return Err(SprigError::new(
-            sprig_common::SprigCode::NotLeader,
-            format!("this node doesn't lead tenant {into}'s unit: run the restore on its leader"),
-        ));
+    if replicated {
+        lead_here(engine, &[into_unit])?;
     }
-    // Shard units and partition groups aren't in backups yet (SE1690).
-    crate::units::refuse_restore(Some(engine), target, key, tenant, to_ms, false)?;
-    let empty = !has_data && !replicated;
-    let mode = if empty { "ingest" } else { "log" };
     std::fs::create_dir_all(work).map_err(|e| err(format!("create {}: {e}", work.display())))?;
     let mark = marker(work, into);
     let stamp = now_ms();
     let scratch = work.join(format!("scratch-t{into}-{stamp}"));
     let export = work.join(format!("export-t{into}-{stamp}"));
     // The rebuild touches only the scratch engine: an error there (no
-    // backup at that moment, a gap) leaves the target as it was.
-    let mut built = match rebuild(
+    // backup at that moment, a gap, a unit it lacks) leaves the target as
+    // it was.
+    let built = rebuild(
         target,
         key,
         tenant,
@@ -571,49 +736,52 @@ pub fn restore_into(
         to_ms,
         engine.config().store,
         &scratch,
-    ) {
+    )
+    .and_then(|b| {
+        check_covered(target, key, tenant, into, to_ms, &b)?;
+        Ok(b)
+    });
+    let mut built = match built {
         Ok(b) => b,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&scratch);
             return Err(e);
         }
     };
-    if let Err(e) = accept_rebuilt(engine, &mut built, tenant, into, empty) {
-        drop(built);
-        let _ = std::fs::remove_dir_all(&scratch);
-        return Err(e);
-    }
+    let units: Vec<UnitId> = built.units.iter().map(|(u, _)| *u).collect();
+    let empty = match check_target(engine, &mut built, tenant, into, replace, replicated) {
+        Ok(e) => e,
+        Err(e) => {
+            drop(built);
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(e);
+        }
+    };
+    let mode = if empty { "ingest" } else { "log" };
     write_synced(
         &mark,
-        &serde_json::json!({"tenant": tenant, "into": into, "to_ms": to_ms, "started_ms": stamp, "mode": mode})
-            .to_string(),
+        &serde_json::json!({"tenant": tenant, "into": into, "to_ms": to_ms, "started_ms": stamp,
+            "mode": mode, "units": units.iter().map(|u| u.0).collect::<Vec<_>>()})
+        .to_string(),
     )?;
-    let (scratch_in, export_in) = (scratch.clone(), export.clone());
+    let (scratch_in, export_in, units_in) = (scratch.clone(), export.clone(), units.clone());
     let r = (move || -> Result<RestoreReport> {
-        let (scratch, export) = (scratch_in, export_in);
+        let (scratch, export, units) = (scratch_in, export_in, units_in);
         let mut report = built.report.clone();
         mode.clone_into(&mut report.mode);
         let started = Instant::now();
+        let want: Vec<(UnitId, SpanChecksum)> = units
+            .iter()
+            .map(|u| Ok((*u, built.engine.unit_checksum(*u)?)))
+            .collect::<Result<_>>()?;
         if empty {
             ingest_files(engine, built, &export)?;
         } else {
-            replace_through_log(engine, &built)?;
+            write_through_logs(engine, &built)?;
             drop(built);
         }
         let _ = std::fs::remove_dir_all(&scratch);
-        let live = engine.unit_checksum(into_unit)?;
-        let same = if empty {
-            (live.entries, live.bytes, live.crc) == (report.entries, report.bytes, report.crc)
-        } else {
-            // GC may already have dropped old versions the rebuild kept.
-            live.entries <= report.entries && live.entries > 0 || report.entries == 0
-        };
-        if !same {
-            return Err(err(format!(
-                "tenant {into} after the restore doesn't match the rebuilt state ({} entries, expected {})",
-                live.entries, report.entries
-            )));
-        }
+        check_written(engine, &want, empty, into)?;
         report.took_ms += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(report)
     })();
@@ -625,7 +793,7 @@ pub fn restore_into(
         }
         Err(_) => {
             // Undo whatever reached the live engine, then drop the marker.
-            if empty_target(engine, into_unit, mode).is_ok() {
+            if units.iter().all(|u| empty_target(engine, *u, mode).is_ok()) {
                 let _ = std::fs::remove_file(&mark);
             }
         }
@@ -633,79 +801,224 @@ pub fn restore_into(
     r
 }
 
-/// Checks a rebuilt state before anything reaches the target: no split
-/// table (SE1690), and its parts as the target takes them (SE1675).
-fn accept_rebuilt(
+/// Refuses a rebuilt state that lacks units of the tenant (SE1676): a
+/// split's targets its states name as cut over, or partition groups the
+/// tenant's markers name, that neither the backup nor the archive held.
+fn check_covered(
+    target: &dyn BackupTarget,
+    key: &DataKey,
+    tenant: u64,
+    into: u64,
+    to_ms: Option<u64>,
+    built: &Rebuilt,
+) -> Result<()> {
+    let mut covered = Vec::new();
+    let mut cut = Vec::new();
+    for (u, _) in &built.units {
+        for st in built.engine.split_states(*u) {
+            if st.phase == sprig_engine::shards::Phase::Retired {
+                cut.extend(st.spec.target_units().into_iter().map(|t| t.0));
+            }
+        }
+    }
+    // In the source's numbering, as markers and units name them.
+    let back = |u: u64| crate::units::renumber(u, into, tenant).unwrap_or(u);
+    for (u, _) in &built.units {
+        covered.push(back(u.0));
+    }
+    let cut: Vec<u64> = cut
+        .into_iter()
+        .filter(|t| !built.units.iter().any(|(u, _)| u.0 == *t))
+        .map(back)
+        .collect();
+    crate::units::refuse_uncovered(target, key, tenant, to_ms, &covered, &cut)
+}
+
+/// Checks each written unit against the rebuilt state: equal after an
+/// ingest; after the log form at most what was rebuilt (GC may already
+/// have dropped old versions the rebuild kept).
+fn check_written(
+    engine: &Engine,
+    want: &[(UnitId, SpanChecksum)],
+    empty: bool,
+    into: u64,
+) -> Result<()> {
+    for (u, w) in want {
+        let live = engine.unit_checksum(*u)?;
+        let same = if empty {
+            (live.entries, live.bytes, live.crc) == (w.entries, w.bytes, w.crc)
+        } else {
+            live.entries <= w.entries && live.entries > 0 || w.entries == 0
+        };
+        if !same {
+            return Err(err(format!(
+                "tenant {into}'s unit {} after the restore doesn't match the rebuilt state \
+                 ({} entries, expected {})",
+                u.0, live.entries, w.entries
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the target's units before anything is written: holding data
+/// needs `replace`; returns whether it is ingested in one step (it holds
+/// nothing and isn't replicated), after preparing the parts for the form
+/// it takes.
+fn check_target(
+    engine: &Engine,
+    built: &mut Rebuilt,
+    tenant: u64,
+    into: u64,
+    replace: bool,
+    replicated: bool,
+) -> Result<bool> {
+    if replicated {
+        let units: Vec<UnitId> = built.units.iter().map(|(u, _)| *u).collect();
+        lead_here(engine, &units)?;
+    }
+    let mut has_data = false;
+    for (u, _) in &built.units {
+        has_data |= !unit_is_empty(engine, *u)?;
+    }
+    if has_data && !replace {
+        return Err(invalid(format!(
+            "tenant {into} already holds data on this engine (replace it explicitly)"
+        )));
+    }
+    let empty = !has_data && !replicated;
+    prepare_parts(engine, built, tenant, into, empty)?;
+    Ok(empty)
+}
+
+/// Every unit a restore writes through its log is led here before
+/// anything is written (SE1683): a unit nobody wrote yet (a shard unit or
+/// partition group the target tenant never had) starts here, and one led
+/// by another node is asked to move here. Waits up to 30 s, then refuses
+/// as retryable.
+fn lead_here(engine: &Engine, units: &[UnitId]) -> Result<()> {
+    lead_here_within(engine, units, Duration::from_secs(30))
+}
+
+/// [`lead_here`], waiting up to `wait`.
+fn lead_here_within(engine: &Engine, units: &[UnitId], wait: Duration) -> Result<()> {
+    let Some(log) = engine.replicated_log() else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let away: Vec<u64> = units
+            .iter()
+            .filter(|u| engine.leader_epoch(**u) == 0)
+            .map(|u| u.0)
+            .collect();
+        if away.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                format!(
+                    "the restore's units {away:?} aren't led by this node yet (their leadership \
+                     is moving here); retry"
+                ),
+            ));
+        }
+        for u in &away {
+            log.request_lead(UnitId(*u));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Moves every rebuilt unit's parts to the target tenant (SE1675): state
+/// kept beside the store names its tenant. Before anything is written: a
+/// restore through the logs (`empty` false) checks every part holding
+/// records can be carried (SE1678).
+fn prepare_parts(
     engine: &Engine,
     built: &mut Rebuilt,
     tenant: u64,
     into: u64,
     empty: bool,
 ) -> Result<()> {
-    if crate::units::holds_split(&built.engine, built.unit)? {
-        return Err(split_refusal(tenant));
+    if !built.moved {
+        for (_, parts) in &mut built.units {
+            *parts = engine.retenant_parts(parts, tenant, into)?;
+        }
+        built.moved = true;
     }
-    built.parts = parts_for_target(engine, &built.parts, tenant, into, empty)?;
+    if !empty {
+        for (u, parts) in &built.units {
+            engine.check_carry(parts, *u)?;
+        }
+    }
+    built.parts = built
+        .units
+        .iter()
+        .find(|(u, _)| *u == built.unit)
+        .map(|(_, p)| p.clone())
+        .unwrap_or_default();
     Ok(())
 }
 
-/// The backup's parts section as the target takes it. State kept beside
-/// the store (stream partitions, the change log) names its tenant: moved to
-/// the target by each part, or the restore stops before writing anything
-/// (SE1675). A restore through the log (`empty` false) carries keys only,
-/// so one whose backup holds stream records is refused rather than
-/// succeeding without them.
-fn parts_for_target(
-    engine: &Engine,
-    parts: &[u8],
-    tenant: u64,
-    into: u64,
-    empty: bool,
-) -> Result<Vec<u8>> {
-    if empty {
-        return engine.retenant_parts(parts, tenant, into);
+/// The log form (SE1676, SE1678): every unit through its own log. Shard
+/// units' and partition groups' keys first, then every unit's stream
+/// records (moved to the target tenant, carried by each part through the
+/// unit's log at the offsets they had), then the tenant's own unit last, so
+/// its consumer-group offsets land after the records they point into.
+fn write_through_logs(engine: &Engine, built: &Rebuilt) -> Result<()> {
+    for (u, _) in &built.units {
+        if *u != built.unit {
+            replace_through_log(engine, built, *u)?;
+        }
     }
-    let held = engine.parts_holding_records(parts)?;
-    if held.is_empty() {
-        return Ok(Vec::new());
+    for (u, parts) in &built.units {
+        engine.carry_parts(parts, *u)?;
     }
-    Err(invalid(format!(
-        "tenant {tenant}'s backup holds {} records, which a restore through tenant {into}'s \
-         commit log can't carry yet (it carries keys only); restoring without them would lose \
-         data. Restore into a tenant id that holds nothing on a node that doesn't replicate it",
-        held.join(" and ")
-    )))
+    replace_through_log(engine, built, built.unit)
 }
 
 /// The one-step form: export the rebuilt unit as files, put the backup's
 /// parts in, ingest.
 fn ingest_files(engine: &Engine, built: Rebuilt, export: &Path) -> Result<()> {
-    let x = built.engine.export_unit(built.unit, export, 64 << 20)?;
-    drop(built.engine);
-    // The backup's parts replace the scratch engine's (it runs none).
-    let mut files = Vec::new();
-    for f in x.files {
-        let n = f
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        if n == "parts.snap" {
-            std::fs::write(&f, &built.parts)
-                .map_err(|e| err(format!("write {}: {e}", f.display())))?;
-        } else if n == "unit.snap" {
-            // The stream form ends with an empty parts section.
-            let mut b = std::fs::read(&f).map_err(|e| err(format!("read {}: {e}", f.display())))?;
-            if b.len() < 4 || b[b.len() - 4..] != END.to_be_bytes() {
-                return Err(err("the scratch export doesn't end as expected"));
-            }
-            b.truncate(b.len() - 4);
-            b.extend_from_slice(&built.parts);
-            std::fs::write(&f, &b).map_err(|e| err(format!("write {}: {e}", f.display())))?;
-        }
-        files.push(f);
+    // Every unit exported first: the scratch engine closes before the
+    // live engine ingests.
+    let mut all = Vec::with_capacity(built.units.len());
+    for (u, parts) in &built.units {
+        let dir = export.join(format!("u{}", u.0));
+        let x = built.engine.export_unit(*u, &dir, 64 << 20)?;
+        all.push((*u, parts.clone(), x.files));
     }
-    engine.ingest_unit(built.unit, &files)?;
+    drop(built.keep);
+    drop(built.engine);
+    for (u, parts, xfiles) in all {
+        // The backup's parts replace the scratch engine's (it runs none).
+        let mut files = Vec::new();
+        for f in xfiles {
+            let n = f
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if n == "parts.snap" {
+                std::fs::write(&f, &parts)
+                    .map_err(|e| err(format!("write {}: {e}", f.display())))?;
+            } else if n == "unit.snap" {
+                // The stream form ends with an empty parts section.
+                let mut b =
+                    std::fs::read(&f).map_err(|e| err(format!("read {}: {e}", f.display())))?;
+                if b.len() < 4 || b[b.len() - 4..] != END.to_be_bytes() {
+                    return Err(err("the scratch export doesn't end as expected"));
+                }
+                b.truncate(b.len() - 4);
+                b.extend_from_slice(&parts);
+                std::fs::write(&f, &b).map_err(|e| err(format!("write {}: {e}", f.display())))?;
+            }
+            files.push(f);
+        }
+        engine.ingest_unit(u, &files)?;
+    }
     engine.checkpoint()?;
     Ok(())
 }
@@ -734,10 +1047,14 @@ impl LogWriter<'_> {
             return Ok(());
         }
         if self.first {
-            // The first entry removes what the target held.
-            let r = keys::tenant_range(self.unit.0);
+            // The first entry removes what the target unit held (its own
+            // key range: a tenant's unit doesn't own its shard units' keys),
+            // and its split states (the backup's come with its keys, SE1685).
+            let r = sprig_engine::shards::unit_data_range(self.unit);
             let mut p = Payload::new();
             p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
+            let s = sprig_engine::shards::split_states_range(self.unit);
+            p.delete_range(Cf::Data, &s.start, s.end.as_deref().unwrap_or_default());
             let body = std::mem::replace(&mut self.payload, Payload::new()).into_bytes();
             // Append the puts gathered so far after the range delete.
             let mut bytes = p.into_bytes();
@@ -795,7 +1112,10 @@ impl LogWriter<'_> {
                 break;
             }
             let (k, v) = (&rest[4..4 + kl], &rest[8 + kl..8 + kl + vl]);
-            if !k.starts_with(&self.meta) {
+            // Bookkeeping stays behind, but a split that cut over carries
+            // its state: the sharded table's map comes from it (SE1685).
+            if !k.starts_with(&self.meta) || sprig_engine::shards::restore_carries(self.unit, k, v)
+            {
                 self.payload.put(Cf::Data, k, v);
             }
             at += 8 + kl + vl;
@@ -835,12 +1155,12 @@ impl std::io::Write for LogWriter<'_> {
     }
 }
 
-/// The replacing form: the rebuilt keys through the target's own log.
-fn replace_through_log(engine: &Engine, built: &Rebuilt) -> Result<()> {
+/// The replacing form: unit `unit`'s rebuilt keys through its own log.
+fn replace_through_log(engine: &Engine, built: &Rebuilt, unit: UnitId) -> Result<()> {
     let mut w = LogWriter {
         engine,
-        unit: built.unit,
-        meta: keys::unit_meta_key(built.unit.0, b""),
+        unit,
+        meta: keys::unit_meta_key(unit.0, b""),
         pending: Vec::new(),
         started: false,
         ended: false,
@@ -849,7 +1169,7 @@ fn replace_through_log(engine: &Engine, built: &Rebuilt) -> Result<()> {
         tickets: Vec::new(),
         error: None,
     };
-    let r = built.engine.export_unit_to(built.unit, &mut w);
+    let r = built.engine.export_unit_to(unit, &mut w);
     if let Some(e) = w.error.take() {
         return Err(e);
     }
@@ -866,7 +1186,7 @@ fn replace_through_log(engine: &Engine, built: &Rebuilt) -> Result<()> {
 /// before (`ingest`), through its log for one that did (`log`).
 fn empty_target(engine: &Engine, unit: UnitId, mode: &str) -> Result<()> {
     if mode == "log" {
-        let r = keys::tenant_range(unit.0);
+        let r = sprig_engine::shards::unit_data_range(unit);
         let mut p = Payload::new();
         p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
         engine
@@ -894,7 +1214,7 @@ fn write_synced(path: &Path, text: &str) -> Result<()> {
 
 /// Removes every key of `unit` (data and bookkeeping), synced.
 fn clear_unit(engine: &Engine, unit: UnitId) -> Result<()> {
-    let data = keys::tenant_range(unit.0);
+    let data = sprig_engine::shards::unit_data_range(unit);
     let meta = keys::KeyRange::prefix(&keys::unit_meta_key(unit.0, b""));
     let mut b = StoreBatch::new();
     for r in [data, meta] {
@@ -924,12 +1244,51 @@ pub fn recover(engine: &Engine, work: &Path) -> Result<Vec<u64>> {
             .and_then(|s| s.strip_suffix(".json"))
             && let Ok(into) = t.parse::<u64>()
         {
-            let mode = std::fs::read(ent.path())
+            let v = std::fs::read(ent.path())
                 .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+            let mode = v
+                .as_ref()
                 .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(str::to_owned))
                 .unwrap_or_else(|| "ingest".to_owned());
-            empty_target(engine, Engine::unit_of_tenant(into), &mode)?;
+            // Every unit it was restoring (older markers name none: the
+            // tenant's own).
+            let mut units: Vec<UnitId> = v
+                .as_ref()
+                .and_then(|v| v.get("units").and_then(|u| u.as_array()).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|u| u.as_u64().map(UnitId))
+                .collect();
+            if units.is_empty() {
+                units.push(Engine::unit_of_tenant(into));
+            }
+            if mode == "log" {
+                // Through the units' logs, so on their leader: just after a
+                // restart that may be elsewhere or not elected yet. Asked
+                // here for a while; failing that, the marker stays for the
+                // next start (a restore retried into the tenant replaces
+                // it), and the backup service still opens (SE1684).
+                let emptied =
+                    lead_here_within(engine, &units, Duration::from_secs(10)).and_then(|()| {
+                        units
+                            .iter()
+                            .try_for_each(|u| empty_target(engine, *u, &mode))
+                    });
+                if let Err(e) = emptied {
+                    tracing::warn!(
+                        tenant = into,
+                        error = %e,
+                        "a restore stopped half-way and its tenant can't be emptied here now; \
+                         kept for the next start (a restore retried into the tenant replaces it)"
+                    );
+                    continue;
+                }
+            } else {
+                for u in &units {
+                    empty_target(engine, *u, &mode)?;
+                }
+            }
             let _ = std::fs::remove_file(ent.path());
             tracing::warn!(
                 tenant = into,

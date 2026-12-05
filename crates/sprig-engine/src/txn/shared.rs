@@ -37,6 +37,14 @@ pub struct TxnStats {
     pub rollbacks: AtomicU64,
     /// Reads that returned a pending version (each gates a reply).
     pub pending_reads: AtomicU64,
+    /// Statements restarted with their read view moved up after a read of
+    /// a shard on its leader elsewhere met a version inside the view's
+    /// uncertainty window (N2 M12, SE1613).
+    pub uncertain_restarts: AtomicU64,
+    /// Transactions ended with 1213 after such a conflict, because an
+    /// earlier statement had read at the view or the statement's rows had
+    /// gone to the client (SE1613).
+    pub uncertain_aborts: AtomicU64,
 }
 
 type HeldQueue = (Mutex<VecDeque<(DurableTicket, TxnId)>>, Condvar);
@@ -83,6 +91,12 @@ pub struct TxnShared {
     pub(crate) hlc: Hlc,
     pub(crate) locks: Arc<LockTable>,
     pub(crate) overlay: Overlay,
+    /// Leadership changes on this node that can drop pending versions (a
+    /// step-down, a fresh epoch), counted after the unit's new epoch is set
+    /// and before its versions drop: a read view that sees it unchanged
+    /// after a read knows no unit it read here changed leader epoch
+    /// (SE1611).
+    leader_changes: AtomicU64,
     /// One commit latch per unit: a unit's commits take their timestamps
     /// and log indexes in the same order. A commit across units holds every
     /// unit's latch, taken in unit order.
@@ -315,6 +329,7 @@ impl TxnShared {
                 lock_clock,
             )),
             overlay: Overlay::default(),
+            leader_changes: AtomicU64::new(0),
             latches: RwLock::new(HashMap::new()),
             inflight: Mutex::new(Inflight::default()),
             published: Condvar::new(),
@@ -337,6 +352,18 @@ impl TxnShared {
             cross: cross::CrossTable::default(),
             stats: TxnStats::default(),
         }
+    }
+
+    /// How many leadership changes this node counted (see
+    /// `leader_changes`).
+    pub(crate) fn leader_changes(&self) -> u64 {
+        self.leader_changes.load(Ordering::Acquire)
+    }
+
+    /// Counts a leadership change: after the unit's new epoch is set,
+    /// before its pending versions are dropped.
+    pub(crate) fn count_leader_change(&self) {
+        self.leader_changes.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Turns commit batching at the units' latches on or off (SE980).

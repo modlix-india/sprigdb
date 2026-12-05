@@ -89,7 +89,10 @@ impl AdminService {
         self
     }
 
-    async fn logic_tenant(&self, tenant: &str) -> Result<(Arc<dyn RecordStore>, TenantId)> {
+    pub(super) async fn logic_tenant(
+        &self,
+        tenant: &str,
+    ) -> Result<(Arc<dyn RecordStore>, TenantId)> {
         let records = self.logic.clone().ok_or_else(|| {
             SprigError::new(
                 SprigCode::AdminRequestInvalid,

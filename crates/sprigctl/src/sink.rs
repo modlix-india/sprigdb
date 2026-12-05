@@ -5,11 +5,12 @@
 //!   `connections list [--db d] | show <db.c>`: the SQL statements, sent
 //!   through a gateway as the user in `--gateway mysql://user:pw@host:port/db`
 //!   (the Admin API's `Sinks` service isn't built yet);
-//! - `dead-letters list | replay | discard <sink> [--id n]... [--all]`: the
-//!   tenant catalog's `sink_dead_letters`, over `--catalog
-//!   mysql://...@host:port/t<tenant>_sprig` (an operator's connection), as
-//!   `sprigctl logic dead-letters` does; a replay goes back to the sink's
-//!   task, which delivers it again with its original idempotency key;
+//! - `dead-letters list | replay | discard <db.sink> --tenant t [--id n]...
+//!   [--all]`: the Admin API's
+//!   `/admin/v1/tenants/{t}/sinks/{sink}/dead-letters` (the tenant's catalog
+//!   records), as `sprigctl logic dead-letters` does; a replay goes back to
+//!   the sink's task, which delivers it again with its original idempotency
+//!   key;
 //! - `platform-connections register | grant | revoke | list | show`: the
 //!   global tier in etcd (`--etcd http://host:port`), operator only. Secret
 //!   values never pass through here: only `file:<path>` references.
@@ -30,6 +31,8 @@ use sprig_meta::{EtcdConfig, EtcdStore, MetaStore, Tier};
 use sprig_sinks::meta::{PlatformConnection, PlatformGrant, Visibility};
 use sprig_sinks::model::ConnKind;
 
+use crate::client::AdminClient;
+use crate::settings::escape;
 use crate::{Failed, Output};
 
 /// `sprigctl sink`.
@@ -43,11 +46,11 @@ pub(crate) fn group() -> Command {
             .required(true)
             .help("mysql://user:password@host:port/db of a gateway")
     };
-    let cat = || {
-        Arg::new("catalog")
-            .long("catalog")
+    let tenant = || {
+        Arg::new("tenant")
+            .long("tenant")
             .required(true)
-            .help("mysql://...@host:port/t<tenant>_sprig")
+            .help("The tenant")
     };
     let etcd = || {
         Arg::new("etcd")
@@ -91,18 +94,18 @@ pub(crate) fn group() -> Command {
         .subcommand(
             Command::new("dead-letters")
                 .subcommand_required(true)
-                .subcommand(Command::new("list").arg(sink()).arg(cat()))
+                .subcommand(Command::new("list").arg(sink()).arg(tenant()))
                 .subcommand(
                     Command::new("replay")
                         .arg(sink())
-                        .arg(cat())
+                        .arg(tenant())
                         .arg(ids())
                         .arg(all()),
                 )
                 .subcommand(
                     Command::new("discard")
                         .arg(sink())
-                        .arg(cat())
+                        .arg(tenant())
                         .arg(ids())
                         .arg(all()),
                 ),
@@ -307,23 +310,28 @@ fn pairs(m: &ArgMatches, name: &str) -> Result<BTreeMap<String, String>, Failed>
     Ok(out)
 }
 
-/// The sink's id, from the tenant's sink records.
-async fn sink_id(store: &sprig_sinks::store::SinksStore, sink: &str) -> Result<u64, Failed> {
-    let name = sink.rsplit('.').next().unwrap_or(sink);
-    let ids = store
-        .ids_named(name)
-        .await
-        .map_err(|e| Failed(e.to_string()))?;
-    match ids.as_slice() {
-        [id] => Ok(id.0),
-        [] => Err(Failed(format!("no sink {sink}"))),
-        _ => Err(Failed(format!("several sinks are named {name}"))),
-    }
+/// One dead letter as `sink dead-letters list` prints it.
+fn dead_line(r: &Value) -> String {
+    let t = |k: &str| match &r[k] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    };
+    format!(
+        "{}  {}  {}  {}  attempts={}  {}  {}\n",
+        t("id"),
+        t("state"),
+        t("at"),
+        t("key"),
+        t("attempts"),
+        t("class"),
+        t("reason")
+    )
 }
 
 /// Runs `sprigctl sink ...`.
 #[allow(clippy::too_many_lines)] // one match over the commands
-pub(crate) async fn run(sub: &ArgMatches, out: Output) -> Result<(), Failed> {
+pub(crate) async fn run(api: &AdminClient, sub: &ArgMatches, out: Output) -> Result<(), Failed> {
     let gw = |m: &ArgMatches| m.get_one::<String>("gateway").cloned().unwrap_or_default();
     let sink = |m: &ArgMatches| m.get_one::<String>("sink").cloned().unwrap_or_default();
     match sub.subcommand() {
@@ -374,50 +382,20 @@ pub(crate) async fn run(sub: &ArgMatches, out: Output) -> Result<(), Failed> {
             let Some((cmd, m)) = d.subcommand() else {
                 return Err(Failed("dead-letters needs list, replay or discard".into()));
             };
-            let cat = m.get_one::<String>("catalog").cloned().unwrap_or_default();
-            let mut c = connect(&cat).await?;
-            let schema: Option<String> = c
-                .query_first("SELECT DATABASE()")
-                .await
-                .map_err(|e| Failed(e.to_string()))?;
-            // The catalog schema names the tenant; its sink records are on
-            // the engine node, reached through its peer service
-            // (`SPRIGDB_CATALOG_NODE`).
-            let tenant = schema
-                .as_deref()
-                .and_then(|s| s.strip_prefix('t'))
-                .and_then(|s| s.strip_suffix("_sprig"))
-                .and_then(|s| s.parse().ok())
-                .map(sprig_common::ids::TenantId)
-                .ok_or_else(|| {
-                    Failed("--catalog must name a tenant's catalog schema (t<id>_sprig)".into())
-                })?;
-            let store = sprig_sinks::store::SinksStore::remote(tenant);
-            let id = sprig_sinks::model::SinkId(sink_id(&store, &sink(m)).await?);
+            let tenant = m.get_one::<String>("tenant").cloned().unwrap_or_default();
+            let base = format!(
+                "/admin/v1/tenants/{}/sinks/{}/dead-letters",
+                escape(&tenant),
+                escape(&sink(m))
+            );
             match cmd {
                 "list" => {
-                    let v = store
-                        .dead_letters(id, 1000)
-                        .await
-                        .map_err(|e| Failed(e.to_string()))?;
-                    for r in v {
+                    let rows: Vec<Value> = api.get(&format!("{base}?limit=1000")).await?;
+                    for r in &rows {
                         if out == Output::Json {
-                            println!(
-                                "{}",
-                                serde_json::json!({"id": r.id, "key": r.idem_key, "reason": r.reason,
-                                    "class": r.class, "attempts": r.attempts, "state": r.state, "at": r.created_at})
-                            );
+                            println!("{r}");
                         } else {
-                            println!(
-                                "{}  {}  {}  {}  attempts={}  {}  {}",
-                                r.id,
-                                r.state,
-                                r.created_at,
-                                r.idem_key,
-                                r.attempts,
-                                r.class,
-                                r.reason
-                            );
+                            print!("{}", dead_line(r));
                         }
                     }
                 }
@@ -428,23 +406,24 @@ pub(crate) async fn run(sub: &ArgMatches, out: Output) -> Result<(), Failed> {
                         .flatten()
                         .copied()
                         .collect();
-                    if ids.is_empty() && !m.get_flag("all") {
+                    let all = m.get_flag("all");
+                    if ids.is_empty() != all {
                         return Err(Failed("name --id n ... or --all".into()));
                     }
-                    let state = if cmd == "replay" {
-                        "replaying"
-                    } else {
-                        "discarded"
-                    };
-                    let n = store
-                        .mark_dead(id, &ids, state)
-                        .await
-                        .map_err(|e| Failed(e.to_string()))?;
-                    println!("{n} dead letters marked {state}");
+                    let v: Value = api
+                        .post(
+                            &format!("{base}:{cmd}"),
+                            &serde_json::json!({"ids": ids, "all": all}),
+                        )
+                        .await?;
+                    println!(
+                        "{} dead letters marked {}",
+                        v["marked"],
+                        v["state"].as_str().unwrap_or("")
+                    );
                 }
                 _ => {}
             }
-            let _ = c.disconnect().await;
             Ok(())
         }
         Some(("connections", d)) => match d.subcommand() {
@@ -585,6 +564,16 @@ pub(crate) async fn run(sub: &ArgMatches, out: Output) -> Result<(), Failed> {
 #[cfg(test)]
 mod test_statements {
     use super::*;
+
+    #[test]
+    fn dead_letters_print_one_line_each() {
+        let r = serde_json::json!({"id": 7, "key": "k1", "reason": "HTTP 500", "class": "retryable",
+                                   "attempts": 3, "state": "dead", "at": "2026-12-05 00:00:00"});
+        assert_eq!(
+            dead_line(&r),
+            "7  dead  2026-12-05 00:00:00  k1  attempts=3  retryable  HTTP 500\n"
+        );
+    }
 
     /// The wrappers send the statements Studio runs.
     #[test]

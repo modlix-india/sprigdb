@@ -311,11 +311,6 @@ where
                     all &= exec.schema(s).await?.is_some();
                 }
                 if all {
-                    // A crash between the two statements left the schema
-                    // without its decision table.
-                    for s in &schemas {
-                        exec.execute(&super::dtx_table_ddl(*s)).await?;
-                    }
                     let facts = gather(exec, Some(first), &[]).await?;
                     self.done(tenant, intent, &facts, false).await
                 } else {

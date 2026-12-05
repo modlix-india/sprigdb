@@ -126,6 +126,19 @@ fn routes(app: Arc<App>) -> Router {
             "/admin/v1/tenants/{name}/logic/dead-letters:discard",
             post(logic_discard),
         )
+        .route("/admin/v1/tenants/{name}/spaces", get(list_spaces))
+        .route(
+            "/admin/v1/tenants/{name}/sinks/{sink}/dead-letters",
+            get(sink_dead_letters),
+        )
+        .route(
+            "/admin/v1/tenants/{name}/sinks/{sink}/dead-letters:replay",
+            post(sink_dead_replay),
+        )
+        .route(
+            "/admin/v1/tenants/{name}/sinks/{sink}/dead-letters:discard",
+            post(sink_dead_discard),
+        )
         .route(
             "/admin/v1/tenants/{name}/decisions",
             get(search_decisions),
@@ -1071,6 +1084,66 @@ async fn logic_dead_letters(
                 super::logic_admin::num(q.limit.as_ref(), "limit")?.unwrap_or(100),
             )
             .await
+    };
+    respond(r.await)
+}
+
+async fn list_spaces(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    let r = async {
+        authorize(&app, &headers)?;
+        app.svc.spaces(&name).await
+    };
+    respond(r.await)
+}
+
+async fn sink_dead_letters(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath((name, sink)): UrlPath<(String, String)>,
+    uri: Uri,
+) -> Response {
+    let r = async {
+        authorize(&app, &headers)?;
+        let q: super::space_admin::SinkDeadQuery = query(&uri)?;
+        app.svc
+            .sink_dead_letters(
+                &name,
+                &sink,
+                super::logic_admin::num(q.limit.as_ref(), "limit")?.unwrap_or(100),
+            )
+            .await
+    };
+    respond(r.await)
+}
+
+async fn sink_dead_replay(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath((name, sink)): UrlPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        authorize(&app, &headers)?;
+        let c: super::space_admin::SinkDeadChange = parse(&body, true)?;
+        app.svc.sink_dead_change(&name, &sink, true, &c).await
+    };
+    respond(r.await)
+}
+
+async fn sink_dead_discard(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath((name, sink)): UrlPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let r = async {
+        authorize(&app, &headers)?;
+        let c: super::space_admin::SinkDeadChange = parse(&body, true)?;
+        app.svc.sink_dead_change(&name, &sink, false, &c).await
     };
     respond(r.await)
 }

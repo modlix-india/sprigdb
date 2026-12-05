@@ -1,4 +1,4 @@
-//! Authorization: privileges, roles, the checks and backend grants.
+//! Authorization: privileges, roles and the checks.
 //!
 //! - [`authorizer`]: the interface the gateway calls for every decision
 //!   ([`Authorizer`], [`SessionGrants`]), chosen per tenant by
@@ -13,10 +13,8 @@
 //! - [`compile`]: [`CompiledPrivileges`] and the checks;
 //! - [`stmt`], [`account_sql`] and [`show`]: the account statements and
 //!   `SHOW GRANTS` (with basic roles);
-//! - [`backend`]: per-user MariaDB accounts granted only on the tenant's
-//!   own shard schemas, and their reconciler;
-//! - [`definers`]: stored code runs as a tenant account, never as
-//!   `sprig_ctl`, and code created before that is moved;
+//! - [`backend`]: the account names of a tenant's users (stored code's
+//!   definers);
 //! - [`migrate`]: a no-op kept for its callers (the modules' rows are
 //!   engine records, at the newest format from the start).
 //!
@@ -29,7 +27,6 @@ pub mod account_sql;
 pub mod authorizer;
 pub mod backend;
 pub mod compile;
-pub mod definers;
 pub mod engine_guard;
 pub mod owner;
 pub mod privilege;

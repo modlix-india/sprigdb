@@ -156,6 +156,22 @@ fn crash_round_with(
                 acked.push(i);
             }
         }
+        // A last relaxed commit, written but not synced, so every round ends
+        // with an unsynced tail for the power cut to cut: otherwise a round
+        // ending on a synced commit, or on a relaxed one still queued when
+        // the log halts (a busy machine), loses nothing, and a few such
+        // rounds in a row failed the `lost > 0` check.
+        let last = 40 + (seed % 7) as i32 * 10;
+        let mut t = e
+            .begin(TxnOptions {
+                durability: Some(Durability::LocalRelaxed),
+                ..TxnOptions::default()
+            })
+            .unwrap();
+        t.put(row_key(last), value('a', last)).unwrap();
+        t.put(row_key_in(b_tenant, 10_000 + last), value('b', last))
+            .unwrap();
+        t.commit().unwrap().wait().unwrap();
         e.log().halt();
     }
     let lost = sim.crash(&dir.path().join("raft"), seed).unwrap();

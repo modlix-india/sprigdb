@@ -4,8 +4,7 @@
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mysql_async::prelude::FromValue;
-use mysql_async::{Row, Value};
+use mysql_async::Value;
 use sprig_common::{Result, SprigCode, SprigError};
 
 /// Maps a driver error to a client-safe [`SprigError`]. The driver's text,
@@ -30,16 +29,6 @@ pub(crate) fn map_err(e: mysql_async::Error) -> SprigError {
             }
         }
         .with_source(e),
-        // The catalog pool's wait limit (`crate::pool_wait`): every
-        // connection busy for that long.
-        _ if crate::pool_wait::PoolWaitTimeout::of(&e).is_some() => {
-            let ms = crate::pool_wait::PoolWaitTimeout::of(&e).map_or(0, |t| t.waited.as_millis());
-            SprigError::new(
-                SprigCode::CatalogUnavailable,
-                format!("catalog unavailable: no catalog connection free within {ms} ms"),
-            )
-            .with_source(e)
-        }
         _ => SprigError::new(SprigCode::CatalogUnavailable, "catalog unavailable").with_source(e),
     }
 }
@@ -58,54 +47,6 @@ pub(crate) async fn timed<T>(
             format!("catalog {what} timed out after {} ms", limit.as_millis()),
         )),
     }
-}
-
-/// Takes column `idx` of `row` as `T`.
-pub(crate) fn col<T: FromValue>(row: &mut Row, idx: usize, name: &str) -> Result<T> {
-    match row.take_opt::<T, usize>(idx) {
-        Some(Ok(v)) => Ok(v),
-        Some(Err(e)) => Err(SprigError::internal(format!(
-            "catalog column {name}: unexpected value: {e}"
-        ))),
-        None => Err(SprigError::internal(format!(
-            "catalog column {name} missing from the result"
-        ))),
-    }
-}
-
-/// Takes a JSON column (`LONGTEXT` in MariaDB) that may be NULL.
-pub(crate) fn json_col(row: &mut Row, idx: usize, name: &str) -> Result<Option<serde_json::Value>> {
-    let raw: Option<Vec<u8>> = col(row, idx, name)?;
-    raw.map(|b| {
-        serde_json::from_slice(&b)
-            .map_err(|e| SprigError::internal(format!("catalog column {name}: bad JSON: {e}")))
-    })
-    .transpose()
-}
-
-/// Takes a `DATETIME(6)` column, read as UTC.
-pub(crate) fn time_col(row: &mut Row, idx: usize, name: &str) -> Result<SystemTime> {
-    let v: Value = col(row, idx, name)?;
-    from_datetime(&v)
-        .ok_or_else(|| SprigError::internal(format!("catalog column {name}: bad DATETIME {v:?}")))
-}
-
-/// Takes a `BINARY(n)` column that may be NULL.
-pub(crate) fn bytes_col<const N: usize>(
-    row: &mut Row,
-    idx: usize,
-    name: &str,
-) -> Result<Option<[u8; N]>> {
-    let raw: Option<Vec<u8>> = col(row, idx, name)?;
-    raw.map(|b| {
-        <[u8; N]>::try_from(b.as_slice()).map_err(|_| {
-            SprigError::internal(format!(
-                "catalog column {name}: {} bytes, expected {N}",
-                b.len()
-            ))
-        })
-    })
-    .transpose()
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's

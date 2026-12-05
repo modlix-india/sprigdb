@@ -24,7 +24,7 @@
 //!
 //! | Path | Check |
 //! |---|---|
-//! | A home change (`sprig_shard::home::commit`) | target in the set, same transaction as the home change |
+//! | A home change (the MariaDB mover's `sprig_shard::home::commit`, removed in P3 slice 19) | none today: homes don't move between DCs until N3, whose commit must check the set |
 //! | Placement (the MariaDB cluster balancer, removed in P3 slice 5b) | the set in each tenant's view: no cluster with a DC outside it |
 //! | New tenants (`tenants`) | a child's home must be in its parent's set (39507) |
 //! | Logins (gateway) | outside the set: handed to an allowed DC, or 39302 |
@@ -209,9 +209,6 @@ pub struct Facts {
     pub migration_to: Option<DcId>,
     /// Clusters of the home DC holding it.
     pub clusters: Vec<ClusterFacts>,
-    /// Active change-feed subscriptions, by the DC whose workers consume
-    /// them: (DC, subscription name).
-    pub feed_subs: Vec<(DcId, String)>,
 }
 
 impl Facts {
@@ -232,7 +229,6 @@ impl Facts {
             standby_dcs: standby_dcs(&e.raw),
             migration_to: e.migration_to(),
             clusters: Vec::new(),
-            feed_subs: Vec::new(),
         }
     }
 }
@@ -266,13 +262,6 @@ pub enum Step {
     /// A move in progress whose target is outside the set: its commit is
     /// refused.
     StopMove(DcId),
-    /// Pause a change-feed subscription consumed outside the set: no new consumer job starts there.
-    PauseFeed {
-        /// The DC whose workers consume it.
-        dc: DcId,
-        /// The subscription.
-        name: String,
-    },
 }
 
 impl fmt::Display for Step {
@@ -288,9 +277,6 @@ impl fmt::Display for Step {
                 list_dcs(outside)
             ),
             Step::StopMove(d) => write!(f, "the move in progress to {d} is refused at its commit"),
-            Step::PauseFeed { dc, name } => {
-                write!(f, "pause change-feed subscription {name}, consumed in {dc}")
-            }
         }
     }
 }
@@ -357,14 +343,6 @@ pub fn plan(f: &Facts, allowed: &BTreeSet<DcId>) -> Plan {
     for s in &f.standby_dcs {
         if !allowed.contains(s) {
             p.steps.push(Step::DropStandby(s.clone()));
-        }
-    }
-    for (dc, name) in &f.feed_subs {
-        if !allowed.contains(dc) {
-            p.steps.push(Step::PauseFeed {
-                dc: dc.clone(),
-                name: name.clone(),
-            });
         }
     }
     p
@@ -628,21 +606,9 @@ impl Residency {
             .collect())
     }
 
-    async fn facts(&self, e: &Entry, dcs: &[DcRecord]) -> Result<Facts> {
+    async fn facts(&self, e: &Entry) -> Result<Facts> {
         let mut f = Facts::of(e.id, &e.home);
         f.clusters = self.clusters_of(e.id, &e.home.home_dc).await?;
-        // Every DC's feed subscriptions of the tenant (a tier out of reach
-        // is skipped: its subscriptions can't be paused from here either).
-        for d in dcs {
-            let subs = sprig_feed::subs::Subscriptions::new((self.tiers)(&d.dc_id));
-            if let Ok(list) = subs.list(e.id).await {
-                f.feed_subs.extend(
-                    list.into_iter()
-                        .filter(|s| s.state == "active")
-                        .map(|s| (d.dc_id.clone(), s.name)),
-                );
-            }
-        }
         Ok(f)
     }
 
@@ -758,7 +724,7 @@ impl Residency {
             let lines = match &a {
                 None => Vec::new(),
                 Some(set) => {
-                    let f = self.facts(e, &snap.dcs).await?;
+                    let f = self.facts(e).await?;
                     let pl = plan(&f, set);
                     for b in &pl.blocking {
                         blocked.push(format!("{}: {b}", e.name()));
@@ -892,7 +858,7 @@ impl Residency {
             self.forget(tenant);
             return Ok(Outcome::Done);
         };
-        let f = self.facts(e, &snap.dcs).await?;
+        let f = self.facts(e).await?;
         let pl = plan(&f, &set);
         let mut pending = pl.lines();
         let mut failed = !pl.blocking.is_empty();
@@ -907,21 +873,6 @@ impl Residency {
                         metrics::counter!("sprig_controller_residency_violations_total", "point" => "standby")
                             .increment(1);
                         pending.retain(|l| *l != step.to_string());
-                    }
-                }
-                Step::PauseFeed { dc, name } => {
-                    let subs = sprig_feed::subs::Subscriptions::new((self.tiers)(dc));
-                    match subs.set_state(tenant, name, "paused").await {
-                        Ok(_) => {
-                            metrics::counter!("sprig_controller_residency_violations_total", "point" => "feed")
-                                .increment(1);
-                            tracing::info!(%tenant, %dc, subscription = %name, "residency: feed subscription paused");
-                            pending.retain(|l| *l != step.to_string());
-                        }
-                        Err(x) => {
-                            tracing::warn!(%tenant, %dc, error = %x, "residency: feed subscription not paused");
-                            failed = true;
-                        }
                     }
                 }
                 // The balancer moves shards (its residency_change) and the

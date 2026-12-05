@@ -33,7 +33,7 @@ use sprig_auth::authz::store::{AuthzStore, Grantee, PrivTarget};
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::{Namespace, ObjectKind};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, ChangeOpts, TenantCatalog};
+use sprig_catalog::{ChangeOpts, TenantCatalog};
 use sprig_common::ids::{TenantId, UserId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_inherit::msg::store::MsgStore;
@@ -495,7 +495,7 @@ async fn deploy(
         .get(sprig_common::ids::DbId(src.db_id))
         .cloned()
         .ok_or_else(|| SprigError::internal("an instance without its database"))?;
-    let ep = svc.locator.writer(t).await?;
+    let catalog_schema = sprig_common::names::SchemaName::catalog(t).to_string();
     let mut conn = svc.writers.begin(t).await?;
     // A member's own trigger of the name shadows the inherited one.
     let store = sprig_logic::LogicStore::default();
@@ -514,7 +514,7 @@ async fn deploy(
         &decl,
         messages::MsgTarget {
             catalog: &mut *conn,
-            catalog_schema: ep.store.schema(),
+            catalog_schema: &catalog_schema,
             catalog_version: cat.version,
             db_id: db_row.db_id.0,
             user_id: run_as.0,

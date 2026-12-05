@@ -337,6 +337,60 @@ fn rocks_cache_only_reads_would_block() {
     );
 }
 
+/// A cache-only version scan stops at the first block on disk and says
+/// so (it returns nothing it can't vouch for); the same scan with the disk
+/// reads every row, and after it the cache-only scan does too, in both
+/// directions, newest version first (SE1550).
+#[test]
+fn rocks_cache_only_version_scans_report_the_miss() {
+    use crate::txn::Dir;
+    use crate::txn::mvcc::VersionScan;
+    let dir = TempDir::new("scantier");
+    let opts = RocksOptions::default();
+    {
+        let s = RocksStore::open(dir.path(), &opts).unwrap();
+        let mut b = StoreBatch::new();
+        for i in 0..4000u32 {
+            for (ts, v) in [(1, 1u8), (2, 2u8)] {
+                let mut val = vec![keys::value::PUT];
+                val.extend_from_slice(&[v; 100]);
+                b.put(Cf::Data, keys::versioned(&i.to_be_bytes(), Ts(ts)), val);
+            }
+        }
+        s.write(&b, WalMode::Off).unwrap();
+        s.flush_all().unwrap();
+    }
+    let s = RocksStore::open(dir.path(), &opts).unwrap();
+    let r = KeyRange::new(
+        1000u32.to_be_bytes().to_vec(),
+        1200u32.to_be_bytes().to_vec(),
+    );
+    let all = |scan: &mut VersionScan<'_>| {
+        let mut got = Vec::new();
+        while let Some((k, v)) = scan.next_visible().unwrap() {
+            got.push((k, v.value.map(|b| b[0])));
+        }
+        got
+    };
+    for d in [Dir::Forward, Dir::Reverse] {
+        let mut cold = VersionScan::new_cached(&s, &r, d, Ts::MAX);
+        let _ = all(&mut cold);
+        if d == Dir::Forward {
+            assert!(cold.missed(), "a cold cache-only scan must report the miss");
+        }
+        let mut disk = VersionScan::new(&s, &r, d, Ts::MAX);
+        let want = all(&mut disk);
+        assert!(!disk.missed());
+        assert_eq!(want.len(), 200);
+        assert!(want.iter().all(|(_, v)| *v == Some(2)));
+        let mut warm = VersionScan::new_cached(&s, &r, d, Ts::MAX);
+        assert_eq!(all(&mut warm), want);
+        assert!(!warm.missed());
+        let mut old = VersionScan::new_cached(&s, &r, d, Ts(1));
+        assert!(all(&mut old).iter().all(|(_, v)| *v == Some(1)));
+    }
+}
+
 /// Versioned point reads keep their cursors between calls. A kept cursor
 /// must see every later write, on every thread, across flushes and
 /// compactions, and the store must close (and open again) with cursors

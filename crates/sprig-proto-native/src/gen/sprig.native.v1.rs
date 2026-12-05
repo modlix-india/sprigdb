@@ -173,6 +173,10 @@ pub struct SqlRequest {
     pub param_types: ::prost::alloc::vec::Vec<i32>,
     #[prost(bytes = "vec", tag = "6")]
     pub params: ::prost::alloc::vec::Vec<u8>,
+    /// The scale of each DECIMAL parameter, by position (0 for the others);
+    /// missing entries are 0.
+    #[prost(uint32, repeated, tag = "7")]
+    pub param_scales: ::prost::alloc::vec::Vec<u32>,
     #[prost(oneof = "sql_request::Op", tags = "1, 2, 3, 4")]
     pub op: ::core::option::Option<sql_request::Op>,
 }
@@ -211,7 +215,7 @@ pub struct Column {
     pub database: ::prost::alloc::string::String,
     #[prost(enumeration = "ColumnType", tag = "5")]
     pub r#type: i32,
-    /// The SQL type as SHOW COLUMNS writes it: "decimal(10,2)", "varchar(64)".
+    /// The SQL type's name: "decimal", "varchar", "bigint".
     #[prost(string, tag = "6")]
     pub sql_type: ::prost::alloc::string::String,
     /// DECIMAL scale, fractional-second digits for temporal types.
@@ -265,6 +269,10 @@ pub struct Done {
     /// More results follow for the same request (multi-statement text).
     #[prost(bool, tag = "9")]
     pub more_results: bool,
+    /// The result reached the request's max_rows or max_bytes: the rest was
+    /// left out and the statement stopped.
+    #[prost(bool, tag = "10")]
+    pub truncated: bool,
 }
 /// Kind 11, server to client: a request failed, or (on channel 0) the
 /// connection is being closed.

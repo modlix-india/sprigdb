@@ -16,7 +16,6 @@
 //! | `SHOW DATABASES`, `USE`, `information_schema` | [`SessionGrants::sees_all_databases`], [`SessionGrants::sees_database`] |
 //! | Settings statements and `SPRIG_SETTINGS` rows | [`SessionGrants::settings`] |
 //! | Rows a statement may see or change | [`SessionGrants::row_filter`]; today every engine returns `None` and the gateway refuses a statement it would have to filter (39366) |
-//! | MariaDB grants of the per-user backend accounts | [`Authorizer::backend_grants`] |
 //! | Account statements (`GRANT`, `CREATE ROLE`, `SHOW GRANTS`, ...) | [`Authorizer::account_statement`] |
 //! | `DROP TABLE`, `DROP DATABASE`, ... | [`Authorizer::objects_dropped`] |
 //! | `RENAME TABLE`, `ALTER TABLE ... RENAME` (before it runs) | [`Authorizer::objects_renamed`] |
@@ -43,13 +42,11 @@ use sprig_common::ids::{DbId, ObjectId, RoleId, UserId};
 use sprig_common::{Result, SprigError};
 
 use super::account_sql::{self, AccountCtx, Outcome};
-use super::backend::{self, BackendState};
 use super::compile::{CompiledPrivileges, Target};
 use super::privilege::{Action, ActionSet};
 use super::state::AuthzState;
 use super::stmt::AccountStmt;
 use super::store::{AuthzStore, PrivTarget};
-use crate::cache::TenantAuth;
 
 /// `auth.authorizer`'s value for [`MysqlGrants`].
 pub const MYSQL_GRANTS: &str = "mysql_grants";
@@ -252,25 +249,6 @@ pub trait Authorizer: Send + Sync + std::fmt::Debug {
     /// `subject`'s rights at `cat`.
     fn session(&self, cat: &TenantCatalog, subject: &Subject<'_>) -> Arc<dyn SessionGrants>;
 
-    /// The backend-account derivation hook: the MariaDB grants every
-    /// per-user account of the tenant should hold at `cat`, which the
-    /// reconciler applies.
-    fn backend_grants(&self, cat: &TenantCatalog, auth: &TenantAuth) -> BackendState;
-
-    /// [`Self::backend_grants`] for one cluster, whose tables, views and
-    /// routines are where `here` says: table, column and
-    /// routine grants name every schema holding the object there. An
-    /// engine that doesn't place them answers [`Self::backend_grants`].
-    fn backend_grants_on(
-        &self,
-        cat: &TenantCatalog,
-        auth: &TenantAuth,
-        here: &backend::Placement,
-    ) -> BackendState {
-        let _ = here;
-        self.backend_grants(cat, auth)
-    }
-
     /// Runs an account statement.
     ///
     /// # Errors
@@ -462,8 +440,8 @@ impl SessionGrants for CompiledPrivileges {
 }
 
 /// MySQL 8.4's grant model: users, roles and grants in the `authz` catalog
-/// module, compiled per session ([`CompiledPrivileges`]), mirrored into
-/// MariaDB ([`backend`]). The default engine.
+/// module, compiled per session ([`CompiledPrivileges`]). The default
+/// engine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MysqlGrants;
 
@@ -513,19 +491,6 @@ impl Authorizer for MysqlGrants {
         // The protected tables that bind the session.
         c.rls = Arc::new(super::rls::compile(cat, &c, subject.user));
         Arc::new(c)
-    }
-
-    fn backend_grants(&self, cat: &TenantCatalog, auth: &TenantAuth) -> BackendState {
-        backend::desired(cat, state_of(cat), auth)
-    }
-
-    fn backend_grants_on(
-        &self,
-        cat: &TenantCatalog,
-        auth: &TenantAuth,
-        here: &backend::Placement,
-    ) -> BackendState {
-        backend::desired_on(cat, state_of(cat), auth, Some(here))
     }
 
     async fn account_statement(&self, cx: &AccountCtx<'_>, stmt: &AccountStmt) -> Result<Outcome> {
@@ -1131,182 +1096,6 @@ mod tests {
         assert!(c.named.is_empty());
     }
 
-    #[test]
-    fn backend_grants_follow_the_name() {
-        use crate::authz::backend::BackendTarget;
-        let auth = TenantAuth::build(
-            vec![crate::cache::tests::row(APP.0, "app", "%", 1)],
-            &[],
-            Vec::new(),
-        );
-        let acct = backend::account(TenantId(42), APP);
-        let tables = |cat: &TenantCatalog| -> Vec<(String, ActionSet)> {
-            MysqlGrants
-                .backend_grants(cat, &auth)
-                .get(&acct)
-                .unwrap()
-                .iter()
-                .filter_map(|(t, a)| match t {
-                    BackendTarget::Table(_, n) | BackendTarget::Column(_, n, _) => {
-                        Some((n.clone(), *a))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        // Held by name with CREATE, no table: MariaDB gets the grant (it
-        // accepts one on a missing table only with CREATE), so the user
-        // can create the table again.
-        let with_create = vec![grant(
-            named("shop", "orders", None),
-            &[Action::Select, Action::Create],
-        )];
-        let gone = catalog(Vec::new(), with_create.clone());
-        assert_eq!(
-            tables(&gone),
-            vec![(
-                "orders".to_owned(),
-                ActionSet::of(&[Action::Select, Action::Create])
-            )]
-        );
-        // Without CREATE: nothing until the table exists.
-        let select_only = vec![grant(named("shop", "orders", None), &[Action::Select])];
-        assert!(tables(&catalog(Vec::new(), select_only.clone())).is_empty());
-        let again = vec![obj(20, 1, "orders", ObjectKind::Table)];
-        assert_eq!(
-            tables(&catalog(again, select_only)),
-            vec![("orders".to_owned(), ActionSet::of(&[Action::Select]))]
-        );
-    }
-
-    /// Regression: a `db.*` grant reaches every schema of the database
-    /// (groups the advisor makes later, splits, the reference schema), not
-    /// only the default group's first shard; a `*.*` grant stays the
-    /// tenant's pattern.
-    #[test]
-    fn database_grants_reach_every_schema_of_the_database() {
-        use crate::authz::backend::BackendTarget;
-        let auth = TenantAuth::build(
-            vec![crate::cache::tests::row(APP.0, "app", "%", 1)],
-            &[],
-            Vec::new(),
-        );
-        let acct = backend::account(TenantId(42), APP);
-        let cat = catalog(
-            Vec::new(),
-            vec![grant(
-                PrivTarget::Database("shop".into()),
-                &[Action::Select, Action::Insert],
-            )],
-        );
-        let want = MysqlGrants.backend_grants(&cat, &auth);
-        let dbs: Vec<(String, ActionSet)> = want
-            .get(&acct)
-            .unwrap()
-            .iter()
-            .filter_map(|(t, a)| match t {
-                BackendTarget::Db(p) => Some((p.clone(), *a)),
-                _ => None,
-            })
-            .collect();
-        let ctt = ActionSet::of(&[Action::CreateTemporaryTables]);
-        assert_eq!(
-            dbs,
-            vec![
-                ("t42\\_d%".to_owned(), ActionSet::EMPTY.union(ctt),),
-                (
-                    "t42\\_d1\\_%".to_owned(),
-                    ActionSet::of(&[Action::Select, Action::Insert]).union(ctt),
-                ),
-            ],
-            "one pattern row for the database (no per-schema rows)"
-        );
-    }
-
-    #[test]
-    fn table_column_and_routine_grants_follow_the_placement() {
-        use crate::authz::backend::{BackendTarget, Placement};
-        let auth = TenantAuth::build(
-            vec![crate::cache::tests::row(APP.0, "app", "%", 1)],
-            &[],
-            Vec::new(),
-        );
-        let acct = backend::account(TenantId(42), APP);
-        let object = |o: u64| PrivTarget::Object {
-            db: DbId(1),
-            object: ObjectId(o),
-        };
-        let cat = catalog(
-            shop_objects(),
-            vec![
-                grant(object(10), &[Action::Select, Action::Insert]),
-                grant(
-                    PrivTarget::Column {
-                        db: DbId(1),
-                        object: ObjectId(10),
-                        column: "note".into(),
-                    },
-                    &[Action::Update],
-                ),
-                grant(object(11), &[Action::Execute]),
-            ],
-        );
-        let default = backend::desired(&cat, state_of(&cat), &auth);
-        let home = default
-            .get(&acct)
-            .unwrap()
-            .keys()
-            .find_map(|t| match t {
-                BackendTarget::Table(s, n) if n == "orders" => Some(s.clone()),
-                _ => None,
-            })
-            .expect("a default-schema grant");
-        // `orders` regrouped and split into two shards here; `p` stays.
-        let mut here = Placement::default();
-        here.add_schema(&home);
-        here.add_relation("t42_d1_g4_s2", "orders");
-        here.add_relation("t42_d1_g4_s3", "orders");
-        here.add_routine(&home, "p", "PROCEDURE");
-        let want = MysqlGrants.backend_grants_on(&cat, &auth, &here);
-        let mine = want.get(&acct).unwrap();
-        let tables: Vec<&String> = mine
-            .keys()
-            .filter_map(|t| match t {
-                BackendTarget::Table(s, n) if n == "orders" => Some(s),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(tables, vec!["t42_d1_g4_s2", "t42_d1_g4_s3"]);
-        assert!(mine.contains_key(&BackendTarget::Column(
-            "t42_d1_g4_s3".into(),
-            "orders".into(),
-            "note".into()
-        )));
-        assert!(mine.contains_key(&BackendTarget::Routine(
-            home.clone(),
-            "p".into(),
-            "PROCEDURE"
-        )));
-        // The redo marker follows the writable table's schemas.
-        assert!(mine.contains_key(&BackendTarget::Table(
-            "t42_d1_g4_s2".into(),
-            "__sprig_redo".into()
-        )));
-        // A cluster holding none of them: no table or routine grants.
-        let none = MysqlGrants.backend_grants_on(&cat, &auth, &Placement::default());
-        assert!(
-            none.get(&acct)
-                .unwrap()
-                .keys()
-                .all(|t| matches!(t, BackendTarget::Db(_))),
-            "{none:?}"
-        );
-        assert_eq!(
-            backend::object_names(&default),
-            ["orders".to_owned(), "p".to_owned()].into_iter().collect()
-        );
-    }
-
     /// What [`AuthzStore::keep_by_name`] does to `rows` for each op of
     /// `plan`, in memory.
     fn keep_in_memory(rows: Vec<PrivRow>, plan: &[DropOp]) -> Vec<PrivRow> {
@@ -1432,13 +1221,8 @@ mod tests {
             Action::Delete,
             Action::Drop,
         ];
-        let auth = TenantAuth::build(
-            vec![crate::cache::tests::row(APP.0, "app", "%", 1)],
-            &[],
-            Vec::new(),
-        );
         // Written before the statement runs, the rows held by name give
-        // exactly what the id rows gave, also to MariaDB.
+        // exactly what the id rows gave.
         let held = catalog(before, kept.clone());
         let (a, b) = (
             MysqlGrants.session(&cat, &subject),
@@ -1449,10 +1233,6 @@ mod tests {
                 assert_eq!(a.allows(act, on(o)), b.allows(act, on(o)), "{act:?} on {o}");
             }
         }
-        assert_eq!(
-            MysqlGrants.backend_grants(&cat, &auth),
-            MysqlGrants.backend_grants(&held, &auth)
-        );
         // After the swap: the new live `orders` (12) has the grants of the
         // name `orders`; `orders_old` (10) has none; DELETE stays with the
         // name `orders_new`, which no table has now.
@@ -1471,24 +1251,6 @@ mod tests {
         for act in actions {
             assert!(!g.allows(act, on(10)), "{act:?} on orders_old");
         }
-        // MariaDB: grants on `orders` only (the name the new table has).
-        let acct = backend::account(TenantId(42), APP);
-        let backend = MysqlGrants.backend_grants(&after, &auth);
-        let names: BTreeSet<String> = backend
-            .get(&acct)
-            .unwrap()
-            .iter()
-            .filter_map(|(t, _)| match t {
-                backend::BackendTarget::Table(_, n) | backend::BackendTarget::Column(_, n, _) => {
-                    Some(n.clone())
-                }
-                _ => None,
-            })
-            // Internal grants a writer gets in every shard schema: the
-            // 2PC redo marker table and the document retry records.
-            .filter(|n| n != "__sprig_redo" && n != backend::DOC_SESSIONS_TABLE)
-            .collect();
-        assert_eq!(names, BTreeSet::from(["orders".to_owned()]));
     }
 
     #[test]

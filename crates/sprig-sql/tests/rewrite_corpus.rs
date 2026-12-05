@@ -887,10 +887,17 @@ fn substitutions() {
             "SELECT DATABASE(), SCHEMA(), database()",
             "SELECT 'billing', 'billing', 'billing'",
         ),
+        // SESSION_USER() is the account on MariaDB, as CURRENT_USER(), and the
+        // login on MySQL, as USER() (black-box mariadb:11.8 and mysql:8.4; SE1360, SE1880).
         (
-            X,
+            My,
             "SELECT CURRENT_USER, CURRENT_USER(), USER(), SESSION_USER(), SYSTEM_USER()",
             "SELECT 'alice@%', 'alice@%', 'alice@203.0.113.7', 'alice@203.0.113.7', 'alice@203.0.113.7'",
+        ),
+        (
+            Ma,
+            "SELECT CURRENT_USER, CURRENT_USER(), USER(), SESSION_USER(), SYSTEM_USER()",
+            "SELECT 'alice@%', 'alice@%', 'alice@203.0.113.7', 'alice@%', 'alice@203.0.113.7'",
         ),
         (
             X,

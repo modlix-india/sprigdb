@@ -300,21 +300,21 @@ Changes settings, listener addresses and certificates under load, and proves the
 sprigctl logic compile discount.json [--table orders:id=int,total=float]   # IR, placement and SQL, offline
 sprigctl logic deploy discount.json --db shop --gateway mysql://acme.admin:PASSWORD@gw:3306 [--tier auto|mariadb|engine] [--definer]
 sprigctl logic rollback discount --db shop [--to-version 3] [--procedure] --gateway mysql://acme.admin:PASSWORD@gw:3306
-sprigctl logic list --catalog mysql://sprig_ctl:PASSWORD@db1:3306/t42_sprig
-sprigctl logic show discount --catalog mysql://...@db1:3306/t42_sprig
-sprigctl logic logs [discount] [--limit 50] [-f] --catalog mysql://...@db1:3306/t42_sprig
-sprigctl logic dead-letters list [--binding b] [--state dead] --catalog mysql://...@db1:3306/t42_sprig
-sprigctl logic dead-letters replay --all [--binding b] --catalog ...
-sprigctl logic dead-letters discard 17 18 --catalog ...
+sprigctl logic list --tenant acme
+sprigctl logic show discount --tenant acme
+sprigctl logic logs [discount] [--limit 50] [-f] --tenant acme
+sprigctl logic dead-letters list [--binding b] [--state dead] --tenant acme
+sprigctl logic dead-letters replay --all [--binding b] --tenant acme
+sprigctl logic dead-letters discard 17 18 --tenant acme
 ```
 
-`deploy` and `rollback` send `CREATE OR REPLACE PROCEDURE ... LANGUAGE kirun` and `ALTER FUNCTION ... ROLLBACK` through a gateway as the user in the URL. `list`, `show`, `logs` and `dead-letters` read the tenant's catalog schema directly over an operator's MariaDB connection. See [Logic](../data-models/logic.md).
+`deploy` and `rollback` send `CREATE OR REPLACE PROCEDURE ... LANGUAGE kirun` and `ALTER FUNCTION ... ROLLBACK` through a gateway as the user in the URL. `list`, `show`, `logs` and `dead-letters` go through the Admin API, which reads the tenant's catalog records. See [Logic](../data-models/logic.md).
 
 ### space and inherit
 
 ```sh
-sprigctl space list --catalog mysql://...@db1:3306/t42_sprig
-sprigctl space show [eu] --catalog mysql://...@db1:3306/t42_sprig
+sprigctl space list --tenant acme
+sprigctl space show [eu] --tenant acme [--gateway mysql://acme.admin:PASSWORD@gw:3306]
 sprigctl space create eu [--under root] --gateway mysql://acme.admin:PASSWORD@gw:3306
 sprigctl space share products-eu --table shop.products --to all [--where "region = 'EU'"] [--columns id,name] [--reshare] --gateway ...
 sprigctl space unshare products-eu --gateway ...
@@ -324,7 +324,7 @@ sprigctl inherit check shop.products --gateway ...            # ids held by more
 sprigctl inherit blockers shop.products --where "id = 7" --gateway ...
 ```
 
-The gateway commands run SQL (`CREATE SPACE`, `CREATE SHARE`, `SHOW INHERITABLE TABLES`, `SPRIG CHECK IDS`, `SPRIG CHECK REFERENCES`) as the user in the URL, so that user's privileges decide what is shown. See [Inheritance](../data-models/inheritance.md).
+`space list` and `space show` go through the Admin API, which reads the tenant's spaces, shares and inheritable tables from its catalog records; `show --gateway` also asks, as that user, `SHOW SHARES` for each copy's state (`serving` or `seeding`, and its lag) and `SHOW INHERITABLE LAYERS` for each table's layer rows per space (own, ovr, hide, orphan). The gateway commands run SQL (`CREATE SPACE`, `CREATE SHARE`, `SHOW SHARES`, `SHOW INHERITABLE TABLES`, `SPRIG CHECK IDS`, `SPRIG CHECK REFERENCES`) as the user in the URL, so that user's privileges decide what is shown. See [Inheritance](../data-models/inheritance.md).
 
 ### catalog
 
@@ -346,12 +346,13 @@ sprigctl sink reset shop.orders_to_kafka --to earliest --gateway ...   # latest,
 sprigctl sink test shop.orders_to_kafka [--sample 5] --gateway ...
 sprigctl sink connections list --gateway ... [--db shop]
 sprigctl sink connections test shop.kafka_main [--platform] [--write [--to topic]] --gateway ...
-sprigctl sink dead-letters list shop.orders_to_kafka --catalog mysql://...@db1:3306/t42_sprig
-sprigctl sink dead-letters replay shop.orders_to_kafka --all --catalog ...
+sprigctl sink dead-letters list shop.orders_to_kafka --tenant acme
+sprigctl sink dead-letters replay shop.orders_to_kafka --all --tenant acme   # or --id 7 --id 8
+sprigctl sink dead-letters discard shop.orders_to_kafka --id 7 --tenant acme
 sprigctl sink platform-connections list --etcd https://etcd-g-fra1:2379
 ```
 
-Most commands run the SQL statements through a gateway (`--gateway`, or `SPRIGCTL_GATEWAY`). Dead letters are read from the tenant's catalog. Platform connections, shared with tenants by the operator, live in the global etcd tier (`--etcd`, or `SPRIGCTL_ETCD`); `register` takes secrets only as `file:` references. See [Sinks](../data-models/sinks.md).
+Most commands run the SQL statements through a gateway (`--gateway`, or `SPRIGCTL_GATEWAY`). Dead letters go through the Admin API (`/admin/v1/tenants/{name}/sinks/{db.sink}/dead-letters`), which reads and marks them in the tenant's catalog records; a replay sends them back to the sink's task with their original idempotency keys. Platform connections, shared with tenants by the operator, live in the global etcd tier (`--etcd`, or `SPRIGCTL_ETCD`); `register` takes secrets only as `file:` references. See [Sinks](../data-models/sinks.md).
 
 ### graph and search
 
@@ -367,7 +368,7 @@ See [Graphs](../data-models/graphs.md) and [Search](../data-models/search.md).
 
 ## Not supported yet
 
-- Reading the change feed (its consumers and lag) from `sprigctl`. Watch the `sprig_feed_*` metrics instead; see the [metrics reference](../reference/metrics.md).
+- Reading change streams (their consumers and lag) from `sprigctl`.
 - Importing a MySQL dump or MongoDB collections with `sprigctl`. Load data through the protocols instead (for example `mysql < dump.sql`, or inserts from a MongoDB driver), or move a whole tenant with `sprigctl tenant export` and `tenant import`.
 
 ## Related

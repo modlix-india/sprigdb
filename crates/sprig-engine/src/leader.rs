@@ -111,6 +111,14 @@ impl Engine {
     /// after its predecessors'.
     pub fn lead_at(&self, unit: UnitId, epoch: u64) {
         self.txn_shared().observe(self.applied_max_ts());
+        // Led here already under another epoch (no step-down between): the
+        // old epoch ends before anything drops, as at a step-down, so read
+        // views that read the unit under it end (SE1611).
+        let prior = self.leaders().epoch(unit);
+        if self.is_replicated_unit(unit) && prior > 0 && prior != epoch {
+            self.leaders().set(unit, 0);
+            self.txn_shared().count_leader_change();
+        }
         // Nothing from before counts: transactions that locked the unit's
         // rows while another node led it roll back, and versions an older
         // leadership of this node left pending are gone (each is applied
@@ -130,6 +138,7 @@ impl Engine {
         let l = self.leaders();
         l.next.fetch_max(epoch.saturating_add(1), Ordering::AcqRel);
         l.set(unit, epoch);
+        self.txn_shared().count_leader_change();
         if replicated {
             self.txn_shared().cross_taking(unit.0, false);
             self.txn_shared().load_xa_of(self, Some(unit.0));
@@ -146,6 +155,11 @@ impl Engine {
     /// that read their early-released writes fail with them.
     pub fn step_down(&self, unit: UnitId) {
         self.leaders().set(unit, 0);
+        // Counted after the epoch is 0 and before the pending versions
+        // drop: a read view that read the unit under the old epoch sees the
+        // count move after any read that could miss them, and ends
+        // (`Txn::check_led`, SE1611).
+        self.txn_shared().count_leader_change();
         self.forget_unit_state(unit, "lost");
         self.shards().lift(unit);
         // Commits across units this node was finishing for the unit are

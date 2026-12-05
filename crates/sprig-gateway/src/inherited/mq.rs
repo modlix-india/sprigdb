@@ -35,7 +35,6 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use sprig_catalog::CatalogLocator;
 use sprig_catalog::ddl::database_key;
 use sprig_catalog::version::VersionKind;
 use sprig_common::ids::TenantId;
@@ -238,24 +237,6 @@ pub async fn ensure_vhost(
     }
     let db_name = defs[0].db_name.clone();
     let started = std::time::Instant::now();
-    let ep = svc.locator.writer(t).await?;
-    // The catalog's `inherit_msg` and `mq` modules in one migration run (two
-    // runs before), then the member's database. Not at the same time: a
-    // catalog load that starts before a module's tables exist fails with 1412
-    // when it reads them (seen when they ran together).
-    // A tenant whose catalog is engine records only needs no MariaDB
-    // connection: neither module has MariaDB tables.
-    let migrator = sprig_catalog::Migrator::new(&[
-        sprig_inherit::msg::store::MSG_MODULE,
-        sprig_queues::catalog::MQ_MODULE,
-    ])?;
-    if !migrator.skips(ep.store.schema()).await? {
-        // No tenant has a MariaDB catalog (SE445).
-        return Err(SprigError::new(
-            SprigCode::CatalogUnavailable,
-            format!("catalog unavailable: tenant {t}'s catalog isn't engine records"),
-        ));
-    }
     let cat = super::ensure_database(svc, t, &db_name).await?;
     let prepared_ms = started.elapsed().as_millis();
     let lc = super::lctn(svc, &cat);

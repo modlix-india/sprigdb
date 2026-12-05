@@ -53,8 +53,8 @@
 //! keep their own paths the same way. A structural change in a tenant's
 //! root space locks the child tenants below it (as the system), checks
 //! their structure against the new tree (39711, 39712, 39714) and commits;
-//! the copy worker then reconciles each child tenant's paths
-//! ([`crate::copy::Maintainer::on_keys`]), as it orphans across tenants.
+//! the gateway's copy pass then reconciles each child tenant's paths
+//! (`sprig-gateway`'s `inherit_hier`), as it orphans across tenants.
 //! Shares with filters, column lists or a `TAKE`, and materialized shares
 //! between spaces of one tenant, stay refused (39891).
 

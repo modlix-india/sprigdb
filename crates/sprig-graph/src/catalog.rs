@@ -72,31 +72,7 @@ pub const GRAPH_MODULE: Module = Module {
     migrations: GRAPH_MIGRATIONS,
 };
 
-fn map_err(e: mysql_async::Error) -> SprigError {
-    match &e {
-        mysql_async::Error::Server(s) => {
-            let mut state = *b"HY000";
-            if s.state.len() == 5 {
-                state.copy_from_slice(s.state.as_bytes());
-            }
-            SprigError::backend(
-                s.code,
-                state,
-                format!("graph statement failed ({}): {}", s.code, s.message),
-            )
-        }
-        _ => SprigError::new(SprigCode::CatalogUnavailable, "graph storage unavailable"),
-    }
-    .with_source(e)
-}
-
-/// A MariaDB error as a `SprigError`.
-#[must_use]
-pub fn backend_error(e: mysql_async::Error) -> SprigError {
-    map_err(e)
-}
-
-/// A taken unique name, as MariaDB's unique key answered it (1062).
+/// A taken unique name: 1062, as MariaDB's unique key answers it.
 fn duplicate(what: &str, name: &str) -> SprigError {
     SprigError::backend(
         1062,
@@ -657,9 +633,6 @@ impl CatalogExtension for GraphExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(GraphState::default()));
-        }
         let st = GraphCatalog::load(tx.records()?).await?;
         Ok(Arc::new(st))
     }

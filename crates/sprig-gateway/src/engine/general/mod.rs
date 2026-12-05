@@ -631,6 +631,42 @@ pub(crate) trait AnswerStream {
     fn rows(&mut self, rows: &[Vec<Datum>]) -> Result<()>;
 }
 
+/// An [`AnswerStream`] that remembers whether the answer started going to
+/// the client: a statement may restart after an uncertainty conflict only
+/// before that (SE1613).
+struct Watched<'a> {
+    inner: &'a mut (dyn AnswerStream + Send),
+    begun: bool,
+}
+
+impl AnswerStream for Watched<'_> {
+    fn begin(&mut self, columns: &[sprig_plan::Column]) -> Result<()> {
+        self.begun = true;
+        self.inner.begin(columns)
+    }
+    fn rows(&mut self, rows: &[Vec<Datum>]) -> Result<()> {
+        self.begun = true;
+        self.inner.rows(rows)
+    }
+}
+
+/// After a statement in `tx`: whether to run it again after an uncertainty
+/// conflict of a read on another node (SE1613), which it may when none of
+/// its rows went out (`sent`). Not restarted, a pending conflict fails the
+/// statement with 1213 (its rollback then ends the transaction).
+///
+/// # Errors
+/// The restart's (39110: commits at the new view didn't finish here).
+fn again(tx: &mut Tx, sent: bool, r: &mut Result<Rows>) -> Result<bool> {
+    if !sent && tx.restart_statement()? {
+        return Ok(true);
+    }
+    if tx.restart_pending() && r.is_ok() {
+        *r = Err(sprig_engine::txn::errors::deadlock());
+    }
+    Ok(false)
+}
+
 /// Rows a streamed write's `SELECT` hands over at a time (SE1230): one
 /// store batch.
 const STREAM_BATCH: usize = 256;
@@ -1160,17 +1196,34 @@ impl Engine {
         env: Env,
         answer: Option<&mut (dyn AnswerStream + Send)>,
     ) -> Result<Rows> {
-        let spaces = self.general_spaces(a.tenant, g, None).await?;
+        let mut spaces = Some(self.general_spaces(a.tenant, g, None).await?);
         let mut tx = self.begin(opts)?;
         tx.set_env(env);
         // An autocommit statement's reads lock only for its locking clause
         // (a SERIALIZABLE autocommit read is a consistent read).
         let lock = g.lock.map(|l| lock_of(l, false));
-        let (tx, r) = Self::general_exec(g, spaces, Some(tx), a, lock, None, answer);
-        let Some(tx) = tx else {
-            return Err(SprigError::internal(
-                "engine: a statement lost its transaction",
-            ));
+        let mut answer = answer.map(|inner| Watched {
+            inner,
+            begun: false,
+        });
+        let (tx, r) = loop {
+            let sp = match spaces.take() {
+                Some(sp) => sp,
+                None => self.general_spaces(a.tenant, g, None).await?,
+            };
+            let ans = answer.as_mut().map(|w| w as &mut (dyn AnswerStream + Send));
+            let (back, mut r) = Self::general_exec(g, sp, Some(tx), a, lock, None, ans);
+            let Some(mut back) = back else {
+                return Err(SprigError::internal(
+                    "engine: a statement lost its transaction",
+                ));
+            };
+            let sent = answer.as_ref().is_some_and(|w| w.begun);
+            if again(&mut back, sent, &mut r)? {
+                tx = back;
+                continue;
+            }
+            break (back, r);
         };
         match r {
             Ok(ran) => {
@@ -1260,21 +1313,46 @@ impl Engine {
                 all: true,
             })
         });
-        let spaces = self.general_spaces(a.tenant, g, Some(tx)).await?;
+        let mut spaces = Some(self.general_spaces(a.tenant, g, Some(tx)).await?);
         tx.begin_statement();
-        // The plan's storage owns the transaction while it runs: nothing
-        // is awaited between taking it and putting it back.
-        let Some(owned) = txn.lend() else {
-            return Err(SprigError::internal("engine: no open transaction"));
+        let mut stream = stream;
+        let mut answer = answer.map(|inner| Watched {
+            inner,
+            begun: false,
+        });
+        let (tx, r) = loop {
+            let sp = if let Some(sp) = spaces.take() {
+                sp
+            } else {
+                let Some(tx) = txn.open_tx() else {
+                    return Err(SprigError::internal("engine: no open transaction"));
+                };
+                self.general_spaces(a.tenant, g, Some(tx)).await?
+            };
+            // The plan's storage owns the transaction while it runs: nothing
+            // is awaited between taking it and putting it back.
+            let Some(owned) = txn.lend() else {
+                return Err(SprigError::internal("engine: no open transaction"));
+            };
+            let st = stream.as_deref_mut().map(|s| s as &mut dyn RowStream);
+            let ans = answer.as_mut().map(|w| w as &mut (dyn AnswerStream + Send));
+            let (owned, mut r) = Self::general_exec(g, sp, Some(owned), a, lock, st, ans);
+            let Some(owned) = owned else {
+                return Err(SprigError::internal(
+                    "engine: a statement lost its transaction",
+                ));
+            };
+            let tx = txn.restore(owned);
+            // A write's `SELECT` streaming into its writes doesn't restart
+            // here (its stream counted rows already); neither does an
+            // answer that started going out.
+            let sent = stream.is_some() || answer.as_ref().is_some_and(|w| w.begun);
+            match again(tx, sent, &mut r) {
+                Ok(true) => {}
+                Ok(false) => break (tx, r),
+                Err(e) => break (tx, Err(e)),
+            }
         };
-        let stream = stream.map(|s| s as &mut dyn RowStream);
-        let (owned, r) = Self::general_exec(g, spaces, Some(owned), a, lock, stream, answer);
-        let Some(owned) = owned else {
-            return Err(SprigError::internal(
-                "engine: a statement lost its transaction",
-            ));
-        };
-        let tx = txn.restore(owned);
         match r {
             Ok(ran) => tx.gate().await.map(|()| ran),
             Err(e) => {

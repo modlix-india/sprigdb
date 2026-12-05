@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use sprig_catalog::ddl::{DTX_TABLE, DdlExecutor, Effect, PhysicalDdl, PhysicalObject, SchemaInfo};
+use sprig_catalog::ddl::{DdlExecutor, Effect, PhysicalDdl, PhysicalObject, SchemaInfo};
 use sprig_catalog::store::ObjectKind;
 use sprig_common::ids::TenantId;
 use sprig_common::names::SchemaName;
@@ -181,10 +181,6 @@ impl DdlExecutor for EngineOnlyDdl {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(stmt.schema, info);
-            return Ok(());
-        }
-        if matches!(&stmt.effect, Effect::Create { kind: ObjectKind::Table, name } if name == DTX_TABLE)
-        {
             return Ok(());
         }
         Err(no_cluster())

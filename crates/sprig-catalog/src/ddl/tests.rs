@@ -254,8 +254,8 @@ async fn the_whole_life_of_a_database_and_a_table() {
     assert_eq!(sv.applied_by, Some(UserId(7)));
     assert_eq!(env.exec.names(&s, ObjectKind::Table), ["orders"]);
     assert!(
-        env.exec.has_object(&s, ObjectKind::Table, "__sprig_dtx"),
-        "CREATE DATABASE made the distributed-transaction decision table"
+        !env.exec.has_object(&s, ObjectKind::Table, "__sprig_dtx"),
+        "CREATE DATABASE makes no MariaDB decision table (SE1721)"
     );
     assert!(
         env.object("__sprig_dtx").is_none(),
@@ -580,43 +580,6 @@ async fn a_refused_statement_rolls_back_without_a_version() {
         .await
         .unwrap();
     assert!(env.exec.has_schema(&shard(3, 3, 3)));
-    assert_eq!(env.intents(), 0);
-
-    // CREATE DATABASE whose schema is made but whose second statement (the
-    // transactions' decision table) is refused: the new schema goes too
-    // (they used to be left behind).
-    env.exec.inject(Fault::Pass);
-    env.exec.inject(Fault::Refuse(SprigError::backend(
-        1142,
-        *b"42000",
-        "CREATE command denied",
-    )));
-    let e = env
-        .run(create_db("sales"), "CREATE DATABASE sales")
-        .await
-        .unwrap_err();
-    assert_eq!(errno_of(&e), 1142);
-    assert!(env.tables().databases.values().all(|d| d.name != "sales"));
-    let made = env
-        .exec
-        .log()
-        .iter()
-        .rev()
-        .find(|st| matches!(st.effect, super::exec::Effect::CreateSchema))
-        .map(|st| st.schema)
-        .unwrap();
-    assert!(
-        !env.exec.has_schema(&made),
-        "the refused database's new schema {made} is dropped"
-    );
-    assert!(
-        env.exec
-            .log()
-            .last()
-            .unwrap()
-            .sql
-            .starts_with("DROP DATABASE IF EXISTS")
-    );
     assert_eq!(env.intents(), 0);
 }
 

@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-452 metrics in 56 groups.
+440 metrics in 54 groups.
 
 ## `sprig_advisor_*`
 
@@ -123,7 +123,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_auth_logins_total` | counter | `mechanism`, `outcome`, `protocol` | sprig-auth | Login attempts; `protocol` is the front end, `mechanism` the authentication method (`jwt` for an identity provider's token over HTTP, gRPC and MongoDB), `outcome` is `ok`, `sandbox` (expired password) or the refusal reason, such as `bad_credentials`. Unit: count. |
 | `sprig_auth_mfa_total` | counter | `method`, `outcome` | sprig-gateway | Second-factor checks; `method` is the factor (such as TOTP or a recovery code), `outcome` is `ok` or `failed`. Unit: count. |
 | `sprig_auth_rate_limited_total` | counter | `scope` | sprig-auth | Logins slowed or refused for repeated failures; `scope` is `ip` (address blocked, 39300) or `account` (failure delay applied). Unit: count. |
-| `sprig_auth_reconcile_statements_total` | counter | - | sprig-auth | Grant and account statements the reconciler ran on MariaDB to match the catalog. Unit: count. |
 | `sprig_auth_revocations_total` | counter | `reason` | sprig-auth | Sessions or tokens revoked; `reason` is why, such as a dropped or locked account. Unit: count. |
 | `sprig_auth_tokens_issued_total` | counter | `kind` | sprig-auth | SprigDB session tokens issued; `kind` is the token kind, such as access or refresh. Unit: count. |
 | `sprig_auth_verifier_backfills_total` | counter | `outcome` | sprig-auth | SCRAM password verifiers stored at login for accounts that lacked them; `outcome` is `ok` or `error`. Unit: count. |
@@ -135,7 +134,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_backup_archive_floors_let_go_total` | counter | `role` | sprig-gateway | Archive floors a gateway's node moved to the applied index past their bound, leaving the unit's archive with a gap until a new backup. `role` is `leader` (this node leads the unit and its archive couldn't upload for more than 1 GiB of log or an hour: the `BackupArchiveGap` alert; a new backup is taken as soon as the location answers) or `follower` (no archive head moved the floor: no shared backup location, or the leader's archive stalled). Unit: count. |
 | `sprig_backup_archive_stalled_units` | gauge | - | sprig-gateway | Units the node leads whose backup archive failed its last pass (the backup location unreachable, failing or refusing the key): each keeps its Raft log from its archive floor until the archive uploads, up to the bound above; `sprigctl unit list` marks them `backup (archive stalled N s)`. The `BackupArchiveStalled` alert fires after 15 minutes. Unit: count. |
 | `sprig_backup_last_success_timestamp_seconds` | gauge | `cluster`, `kind` | sprig-controller, sprig-gateway | When the newest successful backup of each cluster finished, as the backup tool recorded it; the controllers read the records once a minute and the `BackupMissed` alert watches this gauge. `cluster` is the cluster, `kind` the backup kind, such as `full`. Each gateway with a storage engine exports one series too, `cluster="engine-n<raft id>"` (`engine-<engine directory>` on one node): the oldest of the newest backups of the tenants its node leads (a tenant without one counts from when the node started leading it), every 30 seconds. Unit: Unix time in seconds. |
-| `sprig_backup_units_not_covered` | gauge | - | sprig-gateway | Tenants this node leads whose last backup was refused because they have data outside their own unit, which backups don't cover yet: a table split into shard units, or stream records in the tenant's partition groups (39560, `ER_SPRIG_BACKUP_UNITS_NOT_COVERED`). Their backups and restores stay refused until N2 M17; the `BackupUnitsNotCovered` alert fires while it is above 0. Refreshed every 30 seconds. |
+| `sprig_backup_units_not_covered` | gauge | - | sprig-gateway | Tenants this node leads whose last backup was refused with 39560 (`ER_SPRIG_BACKUP_UNITS_NOT_COVERED`). A backup covers every unit of a tenant (its own, a split table's shard units, its stream partition groups), so this stays 0; it is kept as a guard, and the `BackupUnitsNotCovered` alert fires while it is above 0. Refreshed every 30 seconds. |
 
 ## `sprig_balancer_*`
 
@@ -144,12 +143,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_balancer_plan_duration_seconds` | histogram | - | sprig-controller | Time of one balancer planning pass in the data centre. Unit: seconds. |
 | `sprig_balancer_unit_moves_total` | counter | `kind`, `outcome` | sprig-controller | Engine unit moves the balancer planned; `kind` is `replica` (a copy moves to another node) or `leader` (a voter becomes the unit's home), `outcome` is `scheduled` (written into the unit's descriptor), `recommended` (logged only, `balancer.mode` not auto) or `failed`. Unit: count. |
 | `sprig_balancer_units` | gauge | `node`, `role` | sprig-controller | Engine units per node as the balancer counts them (a pending move counted as done); `node` is the Raft id, `role` is `voter` (copies held) or `home` (units it should lead). Unit: count. |
-
-## `sprig_binlog_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_binlog_events_total` | counter | `type` | sprig-binlog | Binlog events decoded by SprigDB's binlog readers (moves, change feed); `type` is the event type. Unit: count. |
 
 ## `sprig_bolt_*`
 
@@ -177,7 +170,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_controller_catalog_acquire_timeouts_total` | counter | - | sprig-controller | Times a controller waited too long for a connection to a tenant catalog and gave up with `ER_SPRIG_CATALOG_UNAVAILABLE`. Unit: count. |
 | `sprig_controller_dc_lease_remaining_seconds` | gauge | - | sprig-controller | Time left on this data centre's lease in the global tier; 0 means the lease is lost and the data centre fences itself. Unit: seconds. |
 | `sprig_controller_dc_rtt_seconds` | gauge | `to_dc` | sprig-controller | Measured round-trip time from this data centre to another; `to_dc` is the other data centre. Unit: seconds. |
 | `sprig_controller_dc_spare_ratio` | gauge | `dc`, `resource` | sprig-controller | Spare capacity of a data centre for new tenants; `dc` is the data centre, `resource` is `storage`, `cpu` or `connections`. Unit: ratio. |
@@ -245,27 +237,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_docs_search_degraded_total` | counter | - | sprig-gateway | Docs searches answered by keywords only because the gateway's embedding model couldn't be loaded or run (`docs.model_dir`). Unit: count. |
 | `sprig_docs_search_seconds` | histogram | `mode` | sprig-gateway | Duration of docs searches on this gateway; `mode` is `hybrid` (full-text and embedding), `keyword` (full-text only) or `sql` (a statement on the `sprig_docs` database). Unit: seconds. |
 | `sprig_docs_search_total` | counter | `result` | sprig-gateway | Docs searches and `sprig_docs` statements; `result` is `ok`, `empty`, `invalid`, `refused` (a write), `unavailable` (no docs pack, or SQL over `sprig_docs` on an engine node) or `error`. Unit: count. |
-
-## `sprig_feed_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_feed_binlog_dumps` | gauge | `kind`, `node` | sprig-feed | Binlog dump connections open from this process to MariaDB; `node` is the MariaDB node (`host:port`), `kind` is `tenant` (one tenant's own dump), `shared` (a cluster's shared feed reader) or `catchup` (a private dump that brings one tenant up to the shared reader). Unit: count. |
-| `sprig_feed_buffered_bytes` | gauge | - | sprig-feed | Estimated bytes of decoded transactions waiting in this process's shared feed readers: read ahead of the reader, or sent to a subscription and not read yet. Each buffer holds at most twice the largest transaction the feed keeps (64 MiB); a subscription past it is detached. Unit: bytes. |
-| `sprig_feed_catchup_readers` | gauge | `cluster` | sprig-feed | Private catch-up dumps open, each reading the binlog for one tenant's subscription until the shared feed reader's ring covers its position; `cluster` is the cluster. Only a few run at once per cluster; the rest wait for a slot. Unit: count. |
-| `sprig_feed_events_total` | counter | `cluster` | sprig-feed | Change events the change feed produced from a cluster's binlog; `cluster` is the cluster. Unit: count. |
-| `sprig_feed_filtered_total` | counter | `reason` | sprig-feed | Binlog changes the change feed left out; `reason` is why: `internal` (SprigDB's own tables), `apply` (writes by a move's apply), `owner` or `noop`. Unit: count. |
-| `sprig_feed_handoffs_total` | counter | - | sprig-feed | Times a change-feed reader followed a tenant's move to another cluster. Unit: count. |
-| `sprig_feed_history_lost_total` | counter | `node` | sprig-feed | Binlog dumps a node refused because events a change-feed reader still needs are purged from its binary logs: those changes are lost to that reader, which fails with 39800 at every retry. The error log names the GTID domain, the reader's position and where the node's oldest binary log starts. Alert on any increase. `node` is the MariaDB node (`host:port`). Unit: count. |
-| `sprig_feed_local_domains_added_total` | counter | `domain`, `node` | sprig-feed | Times a change-feed reader's dump was refused because a Galera node purged the start of one of its node-local GTID domains (its own local writes, such as statements run with `wsrep_on = OFF` or an index built by hand with RSU, never a tenant's changes), and the reader added that domain to its position and read on. `node` is the MariaDB node (`host:port`), `domain` the GTID domain. Unit: count. |
-| `sprig_feed_overflow_lost_total` | counter | - | sprig-feed | Times a feed reader stopped at a transaction too large to keep that changed a table it reads (error 39800); a search copy then seeds again. Unit: count. |
-| `sprig_feed_resumes_total` | counter | `consumer`, `tier` | sprig-feed | Feed subscriptions that resumed from an earlier position; `tier` is `ring` (served from the shared feed reader's in-memory ring of recent groups), `replay` (a subscription a little behind the reader, up to 20,000 groups: the reader reopens its dump at that position and reads those groups again, which the other subscriptions skip) or `binlog` (served by a catch-up dump). Unit: count. |
-| `sprig_feed_ring_groups` | gauge | `cluster` | sprig-feed | Committed transaction groups kept in the shared feed reader's in-memory ring of recent history, for subscriptions that resume; `cluster` is the cluster. Updated about once a second. Unit: count. |
-| `sprig_feed_shared_detached_total` | counter | `cluster`, `consumer` | sprig-feed | Subscriptions the shared feed reader detached because their buffer was full when a group arrived, so a slow consumer never holds up the others; a detached subscription comes back through the ring or a catch-up dump. `cluster` is the cluster. Unit: count. |
-| `sprig_feed_shared_dumps_total` | counter | `cluster` | sprig-feed | Binlog dump connections the shared feed reader opened (one per cluster and worker process, plus reconnects); `cluster` is the cluster. Unit: count. |
-| `sprig_feed_shared_groups_total` | counter | `cluster` | sprig-feed | Committed transaction groups the shared feed reader read; `cluster` is the cluster. Unit: count. |
-| `sprig_feed_shared_subscriptions` | gauge | `cluster` | sprig-feed | Subscriptions attached to the shared feed reader of each cluster in this process, such as queue forwarders, stream sequencers and change topics; `cluster` is the cluster. Updated about once a second. Unit: count. |
-| `sprig_feed_txn_overflow_total` | counter | - | sprig-feed | Transactions whose row changes were larger than the feed keeps (64 MiB, estimated): their rows were let go and only the tables they touched kept, so one bulk load can't fill a reader's memory. Readers of those tables read them again from MariaDB (search copies seed again); other readers pass them by. Unit: count. |
 
 ## `sprig_gateway_*`
 
@@ -351,7 +322,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_inherit_broadcasts_total` | counter | - | sprig-gateway | Broadcasts published to the members of an inherited definition; `form` is the broadcast's form. Unit: count. |
 | `sprig_inherit_copy_exact_reads_total` | counter | `outcome` | sprig-gateway | Materialised copies of inherited tables on engine databases that a statement considered, by outcome: `current` (the copy had applied every commit the statement could see), `waited` (it caught up within inherit.copy_wait_ms) or `read_through` (it was behind, or in a transaction, so the statement read the levels above instead). Unit: count. |
 | `sprig_inherit_copy_kept_serving_total` | counter | - | sprig-inherit | Materialised copies of inherited tables that kept serving after the child tenant added columns of its own. Unit: count. |
-| `sprig_inherit_copy_seeds_total` | counter | - | sprig-gateway, sprig-inherit | Materialised copies of shared data seeded in child tenants by the copy worker. Unit: count. |
+| `sprig_inherit_copy_seeds_total` | counter | - | sprig-gateway | Materialised copies of shared data seeded in child tenants by the copy worker. Unit: count. |
 | `sprig_inherit_deletes_refused_total` | counter | - | sprig-inherit | Deletes refused with 1451 because a row at or below the tenant's level still references the key. Unit: count. |
 | `sprig_inherit_discriminators_followed_total` | counter | - | sprig-gateway | Child tenants whose type trees followed a parent's new discriminator. Unit: count. |
 | `sprig_inherit_discriminators_unfollowed_total` | counter | - | sprig-gateway | Child tenants whose type trees couldn't follow a parent's new discriminator; the log says why. Unit: count. |
@@ -360,13 +331,13 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_inherit_fanin_deliveries_total` | counter | `kind` | sprig-gateway | Messages delivered to fan-in consumers from members' instances; `kind` is `queue`. Unit: count. |
 | `sprig_inherit_fanin_skipped_total` | counter | `reason` | sprig-gateway, sprig-sinks | Member tenants left out of fan-in reads; `reason` is why, such as `residency`. Unit: count. |
 | `sprig_inherit_handovers_total` | counter | - | sprig-inherit | References handed over when deleting rows whose overrides in child tenants became orphans. Unit: count. |
-| `sprig_inherit_hierarchy_conflicts_total` | counter | - | sprig-gateway, sprig-inherit | Changes from an ancestor tenant to an inherited hierarchy that conflict with a descendant tenant's own tree; that tenant's paths for those records stay as they were. Unit: count. |
+| `sprig_inherit_hierarchy_conflicts_total` | counter | - | sprig-gateway | Changes from an ancestor tenant to an inherited hierarchy that conflict with a descendant tenant's own tree; that tenant's paths for those records stay as they were. Unit: count. |
 | `sprig_inherit_hierarchy_locks_released_total` | counter | - | sprig-gateway | Inherited-hierarchy locks a gateway session released when its transaction ended. Unit: count. |
 | `sprig_inherit_hierarchy_locks_total` | counter | - | sprig-gateway | Inherited-hierarchy locks a gateway session took on a descendant tenant's tree, so its structure can't change until the transaction ends. Unit: count. |
 | `sprig_inherit_hierarchy_overrides_total` | counter | `op` | sprig-inherit | Path overrides of record hierarchies on inheritable tables, kept where a child tenant's view of the tree differs from the one it inherits; `op` is `set` (written or updated) or `clear` (removed). Unit: count. |
 | `sprig_inherit_hierarchy_reconciles_total` | counter | - | sprig-inherit | Structural changes to a record hierarchy on an inheritable table (rows added, moved or deleted) reconciled into the child tenants that inherit the table. Unit: count. |
 | `sprig_inherit_hierarchy_tenant_checks_total` | counter | - | sprig-inherit | Descendant tenants checked, and locked until the transaction ends, when a change to an inherited hierarchy is written. Unit: count. |
-| `sprig_inherit_hierarchy_tenant_reconciles_total` | counter | - | sprig-gateway, sprig-inherit | Descendant tenants whose paths in an inherited hierarchy were recomputed after a change above them. Unit: count. |
+| `sprig_inherit_hierarchy_tenant_reconciles_total` | counter | - | sprig-gateway | Descendant tenants whose paths in an inherited hierarchy were recomputed after a change above them. Unit: count. |
 | `sprig_inherit_id_collisions_found_total` | counter | - | sprig-inherit | Ids that `SPRIG CHECK IDS` found held by more than one tenant of a tree. Unit: count. |
 | `sprig_inherit_id_collisions_total` | counter | - | sprig-gateway | Ids already held by more than one tenant when a tree-wide sequence was created; reported, not renumbered. Unit: count. |
 | `sprig_inherit_instance_creations_total` | counter | `cause`, `kind` | sprig-gateway | Instances of inherited definitions created; `kind` is the object kind, `cause` what triggered it (such as `declare` or first use). Unit: count. |
@@ -405,9 +376,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_lookup_orphans_removed_total` | counter | - | sprig-shard | Orphan entries removed from unique lookup indexes, whose owner row no longer exists, by the orphan scan that runs every `lookup.orphan_scan_hours` and after a lookup index is rebuilt. Unit: count. |
-| `sprig_lookup_publish_fenced_total` | counter | - | sprig-shard | Gateways fenced because they didn't acknowledge a lookup change within `lookup.publish_timeout_ms`: their leases were revoked, so they reload the tenant's catalog before their next statement of it. Unit: gateways. |
-| `sprig_lookup_publish_seconds` | histogram | - | sprig-shard | How long a lookup change waited for every gateway of the DC to load the new catalog version (fenced gateways included). Unit: seconds. |
+| `sprig_lookup_publish_fenced_total` | counter | - | sprig-shard | Gateways fenced because they didn't acknowledge a tenant's new catalog version within the wait (5 s for a schema change's barrier): their leases were revoked, so they reload the tenant's catalog before their next statement of it. Unit: gateways. |
+| `sprig_lookup_publish_seconds` | histogram | - | sprig-shard | How long a catalog change waited for every gateway of the DC to load the new catalog version (fenced gateways included). Unit: seconds. |
 
 ## `sprig_memory_*`
 
@@ -470,12 +440,25 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_names_foreign_names_total` | counter | - | sprig-gateway | Physical schema names found in results that don't belong to the session's tenant; should stay at 0. Unit: count. |
 
+## `sprig_native_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_native_bytes_total` | counter | `direction` | sprig-gateway | Bytes on native-protocol connections (port 54726), as sent on the wire after compression; `direction` is `in` or `out`. Unit: bytes. |
+| `sprig_native_channels` | gauge | - | sprig-gateway | Channels open on native-protocol connections of this gateway; each is a gateway session. Unit: count. |
+| `sprig_native_connections` | gauge | - | sprig-gateway | Native-protocol connections open on this gateway, from the first byte to the close, logged in or not. Unit: count. |
+| `sprig_native_goaways_total` | counter | `reason` | sprig-gateway | `Goaway` frames the gateway sent to end native-protocol connections; `reason` is `drain` (39000: a drain or a stricter listener), `idle` (4031: past `native.idle_timeout_seconds`), `handshake_timeout` (1043), `violation` (39150: a protocol violation) or `error` (any other error). Unit: count. |
+| `sprig_native_logins_total` | counter | `mechanism`, `result` | sprig-gateway | Logins on the native protocol; `mechanism` is `SCRAM-SHA-256`, `BEARER`, `EXTERNAL` or `other`, `result` is `ok`, `refused` (wrong credentials, a policy refusal or a mechanism not offered) or `abandoned` (the client left during the exchange). Unit: count. |
+| `sprig_native_requests_total` | counter | `op`, `result` | sprig-gateway | Requests on native-protocol channels; `op` is `query`, `query_params` (a query with parameters, prepared and closed in one request), `prepare`, `execute`, `close` or `other`, `result` is `ok`, `error` or `cancelled` (cancelled before it started). Unit: count. |
+
 ## `sprig_node_*`
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
 | `sprig_node_apply_queue_entries` | gauge | - | sprig-gateway | Committed log entries this node has not applied yet, summed over the units it holds. Unit: entries. |
-| `sprig_node_clock_offset_seconds` | gauge | - | sprig-gateway | How far this node's clock is from the other nodes' (the median of what each other node measures, absolute). Above half of replication.max_offset_ms it warns; above 80% it leads no units. Unit: seconds. |
+| `sprig_node_clock_not_serving` | gauge | - | sprig-gateway | 1 while this node serves nothing because its clock is beyond 80% of replication.max_offset_ms from a majority of the other nodes and replication.global_snapshot is on: statements and UnitPeer reads are refused with 38702 and its sessions close at their next statement, until its offset is back under half the bound (or the setting is off); else 0. Unit: boolean. |
+| `sprig_node_clock_offset_seconds` | gauge | - | sprig-gateway | How far this node's clock is from the other nodes' (the median of what each other node measures, absolute). Above half of replication.max_offset_ms it warns; above 80% it leads no units (and, with replication.global_snapshot on, serves nothing: `sprig_node_clock_not_serving`). Unit: seconds. |
+| `sprig_node_clock_refused_total` | counter | `what` | sprig-gateway | Requests this node refused with 38702 (ER_SPRIG_CLOCK_OFFSET) while it served nothing because of its clock; `what` is `statement` (refused at admission), `unit_peer` (a read for another node's transaction) or `kafka` (a Kafka request naming an engine topic, answered NOT_LEADER_OR_FOLLOWER). Sessions closed at their safe point instead are counted in `sprig_node_sessions_closed_clock_total`. Unit: count. |
 | `sprig_node_direct_connections_total` | counter | `protocol` | sprig-gateway | Client connections whose tenant this node served itself after their login named it (no hand-off); `protocol` is the listener's protocol. With `sprig_node_forwarded_connections_total` it gives the forwarded ratio. Unit: count. |
 | `sprig_node_forwarded_connections_total` | counter | `protocol`, `result` | sprig-gateway | Client connections this node handed to the node leading their tenant's unit at the login message (`NodeForward.Splice` on the peer listener); `protocol` is the listener's protocol, `result` is `ok`, `unreachable`, `refused` or `redirect_loop`. Unit: count. |
 | `sprig_node_leader_transfers_total` | counter | `reason` | sprig-gateway | Unit leaderships this node handed to another voter because it is draining, stopping, its clock is out of bounds or a planned replica move takes the unit off it; `reason` is `drain`, `clock` or `move`. Unit: count. |
@@ -487,6 +470,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_replication_lag_entries` | gauge | - | sprig-gateway | The largest gap, over the units this node leads, between the commit index and a voter's matched index. Unit: entries. |
 | `sprig_node_rereplication_seconds` | histogram | - | sprig-gateway | How long one re-replication took on the unit's leader: the new copy added as a learner, sent a snapshot and the log, and made a voter in place of the lost one. Unit: seconds. |
 | `sprig_node_rereplications_total` | counter | `result` | sprig-gateway | Units whose copy on a dead or removed node this node (their leader) replaced on another node; `result` is `ok` or `failed` (retried). Unit: count. |
+| `sprig_node_sessions_closed_clock_total` | counter | - | sprig-gateway | Sessions this node asked to close at their next statement (MySQL, MariaDB and Bolt sessions; MongoDB and Redis connections are closed, and AMQP connections served here get CONNECTION_FORCED) because it stopped serving: its clock is beyond the allowed offset with replication.global_snapshot on. Unit: count. |
 | `sprig_node_sessions_moved_total` | counter | - | sprig-gateway | Sessions marked to close at their next safe point because another node now leads their tenant's unit (39502 ER_SPRIG_SESSION_MOVED; clients reconnect). Unit: count. |
 | `sprig_node_snapshot_bytes_received_total` | counter | - | sprig-gateway | Unit snapshot bytes this node received in chunks (a new or lagging copy of a unit it holds). Unit: bytes. |
 | `sprig_node_snapshot_bytes_resumed_total` | counter | - | sprig-gateway | Unit snapshot bytes this node did not send again because a broken transfer (a dropped connection, lost chunks) went on from what the receiving copy already held, instead of starting over (SE1308). Unit: bytes. |
@@ -500,13 +484,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_units` | gauge | - | sprig-gateway | Engine units this node holds a copy of. Unit: units. |
 | `sprig_node_units_leaderless` | gauge | - | sprig-gateway | Units this node holds a copy of with no leader known. Unit: units. |
 | `sprig_node_units_under_replicated` | gauge | - | sprig-gateway | Units this node leads that are short of copies: a voter on a dead or removed node, or fewer than three voters. Unit: units. |
-
-## `sprig_pool_*`
-
-| Metric | Type | Labels | Recorded by | Description |
-|---|---|---|---|---|
-| `sprig_pool_wait_seconds` | histogram | `cluster`, `pool` | sprig-catalog | Time a gateway, worker or controller task took to get a pooled `sprig_ctl` connection from a pool with a wait limit; `pool` is the pool (`catalog`, `sprig_ctl`, `sprig_ctl_hold`, or a controller or worker budget such as `sharding` or `logic_shards`), `cluster` its cluster. Unit: seconds. |
-| `sprig_pool_wait_timeouts_total` | counter | `cluster`, `pool` | sprig-catalog | Waits for a pooled `sprig_ctl` connection that passed the pool's limit and failed (the gateway's catalog pool after 5 s, its `sprig_ctl` pool after 10 s, its holders' pool after 30 s, the controller's and worker's budgets after 20 s or more); `pool` and `cluster` as in `sprig_pool_wait_seconds`. Should stay at 0: a timeout means every connection was busy that long, or a task held one while it asked the same pool for another. Unit: count. |
+| `sprig_node_units_unplaced` | gauge | - | sprig-gateway | Tenant units this node leads that have no unit descriptor (made while placement was off), after the last adoption pass; adoption writes their descriptors where they already are, so it goes to 0 (SE1618). Unit: units. |
 
 ## `sprig_process_*`
 
@@ -520,7 +498,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
-| `sprig_queue_acked_by_owner_total` | counter | - | sprig-gateway | Queue acknowledgements over SQL settled by the queue's owner for a user without `DELETE` on the database. Unit: count. |
 | `sprig_queue_acked_total` | counter | `in_txn` | sprig-queues | Queue messages acknowledged; `in_txn` is `yes` when acknowledged inside a transaction. Unit: count. |
 | `sprig_queue_confirm_seconds` | histogram | - | sprig-queues | Time from publishing to a queue to the publish being confirmed (written). Unit: seconds. |
 | `sprig_queue_consumer_timeouts_total` | counter | - | sprig-queues | Queue consumers cancelled for holding a message unacknowledged past `amqp.consumer_timeout_ms`. Unit: count. |
@@ -535,7 +512,6 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_queue_published_total` | counter | `path` | sprig-queues | Messages published into queues; `path` is `direct`, `outbox`, `outbox_feed`, `dead_letter`, `delayed` or `change`. Unit: count. |
 | `sprig_queue_redelivered_total` | counter | - | sprig-queues | Queue messages delivered again after an earlier delivery wasn't acknowledged. Unit: count. |
 | `sprig_queue_relay_streams_total` | counter | - | sprig-gateway | Relay streams opened from this gateway to a queue's owner on another gateway. Unit: count. |
-| `sprig_queue_replica_wait_seconds` | histogram | - | sprig-queues | Time a queue read waited for a replica to reach the needed position. Unit: seconds. |
 | `sprig_queue_vhost_closes_total` | counter | - | sprig-queues | Vhosts a gateway closed after `queue.vhost_idle_close_seconds` without connections, consumers or work. Unit: count. |
 | `sprig_queue_vhost_wakeups_total` | counter | - | sprig-queues | Closed vhosts a gateway opened again by itself, because a delayed message fell due or a message at a queue's head expired. Unit: count. |
 | `sprig_queue_vhosts_open` | gauge | - | sprig-queues | Vhosts open on this gateway (each runs a forwarder and its queues' owners). Unit: count. |
@@ -640,6 +616,8 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 |---|---|---|---|---|
 | `sprig_snapshot_read_wait_seconds` | histogram | - | sprig-gateway | Time a read at another node's timestamp (`UnitPeer.Get` / `Scan`, on the unit's leader) waited before reading: the leader's lease or majority confirmed, commits across units an earlier leader left prepared finished, and commits at or below the read timestamp published. Unit: seconds. |
 | `sprig_snapshot_remote_reads_total` | counter | `outcome` | sprig-gateway | Snapshot reads of a shard led on another node that a transaction coordinated here sent to the shard's leader (`replication.global_snapshot`), by `outcome`: `remote` (the leader answered), `here` (the shard turned out to be led here), `rerouted` (looked up again after a moved or unknown leader or a lost call), `failed` (no answer within 5 s, or a refusal). Unit: calls. |
+| `sprig_snapshot_uncertainty_aborts_total` | counter | - | sprig-gateway | Transactions coordinated here that ended with 1213 after a read of a shard on its leader elsewhere met a version inside the read view's uncertainty window (`replication.global_snapshot`) and the statement couldn't restart: an earlier statement had read at the view (REPEATABLE READ), or the statement's rows had started going to the client. Unit: transactions. |
+| `sprig_snapshot_uncertainty_restarts_total` | counter | - | sprig-gateway | Statements coordinated here that ran again with their read view moved up after a read of a shard on its leader elsewhere met a version inside the view's uncertainty window (a commit that may have been acknowledged before the view opened, on a node whose clock is ahead; `replication.global_snapshot`). Unit: statements. |
 
 ## `sprig_sql_*`
 

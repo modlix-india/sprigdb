@@ -35,7 +35,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::{Value, json};
-use sprig_catalog::CatalogLocator;
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::ObjectKind;
 use sprig_common::{Result, SprigCode, SprigError};
@@ -246,7 +245,7 @@ impl PassSession {
         }
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        let ep = svc.locator.writer(tenant).await?;
+        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let source_db = src.db.clone().unwrap_or_else(|| db.clone());
         let (source_db_row, object_id) = match src.kind {
             SourceKind::Stream => {
@@ -296,7 +295,7 @@ impl PassSession {
             &decl,
             sprig_logic::messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: ep.store.schema(),
+                catalog_schema: &catalog_schema,
                 catalog_version: cat.version,
                 db_id: row.db_id.0,
                 user_id: user.0,
@@ -945,17 +944,13 @@ impl PassSession {
                         }
                     }
                 } else {
-                    match self
-                        .run_checked(cx, &sprig_queues::sql::ack_sql(&db, &t), true)
-                        .await
-                    {
-                        Ok(c) => c.affected.unwrap_or(0),
-                        Err(e) => {
-                            self.rollback_quietly(cx).await;
-                            v.release(&t, false);
-                            return with_id(RunReply::failed(&e));
-                        }
-                    }
+                    // Every tenant's messages are on the engine (SE445).
+                    self.rollback_quietly(cx).await;
+                    v.release(&t, false);
+                    return with_id(RunReply::failed(&SprigError::new(
+                        SprigCode::NotOnEngine,
+                        "a queue trigger's messages are stored on the engine",
+                    )));
                 };
                 if deleted == 0 {
                     self.rollback_quietly(cx).await;

@@ -53,6 +53,8 @@ pub mod graph_admin;
 // DC drains and the latency matrix.
 pub mod dc_admin;
 pub mod logic_admin;
+// Spaces and sink dead letters (`sprigctl space`, `sprigctl sink dead-letters`).
+pub mod space_admin;
 pub mod types;
 pub mod unit_admin;
 

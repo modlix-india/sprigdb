@@ -849,15 +849,46 @@ fn a_shard_read_here_goes_to_the_leader_once_this_node_steps_down() {
         epoch: std::sync::atomic::AtomicU64::new(1),
     });
     let p: Arc<dyn CommitPath> = path.clone();
-    let mut t = Txn::begin_on(p, TxnOptions::mariadb());
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
     assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("here")));
     let rows = t
         .scan(&shard_range(), Dir::Forward, 10, ReadMode::Snapshot)
         .unwrap();
     assert_eq!(rows, vec![(ka.clone(), b("here"))]);
     assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
-    // This node steps down: the same view's next reads go to the leader.
+    // This node steps down (as `Engine::step_down` does: the epoch, then
+    // the count). The view read the shard here under the old epoch: it
+    // ends at its next read with 1213 (SE1611), whatever that read is.
     path.epoch.store(0, Ordering::Release);
+    a.txn_shared().count_leader_change();
+    let err = t.get_snapshot(&ka).unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            sprig_common::ErrorKind::Standard { errno: 1213, .. }
+        ),
+        "{err}"
+    );
+    assert!(t.get_snapshot(&ka).is_err(), "the transaction is over");
+    assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
+    // The same for a multi-key read and a scan in views of their own.
+    for how in 0..2 {
+        path.epoch.store(1, Ordering::Release);
+        a.txn_shared().count_leader_change();
+        let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
+        assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("here")));
+        path.epoch.store(0, Ordering::Release);
+        a.txn_shared().count_leader_change();
+        let r = if how == 0 {
+            t.get_snapshot_many(&[&ka]).map(|_| ())
+        } else {
+            t.scan(&shard_range(), Dir::Forward, 10, ReadMode::Snapshot)
+                .map(|_| ())
+        };
+        assert!(r.is_err(), "read {how} after the step-down");
+    }
+    // A new transaction reads the shard on its leader.
+    let mut t = Txn::begin_on(Arc::clone(&p), TxnOptions::mariadb());
     assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("leader")));
     assert_eq!(
         t.get_snapshot_many(&[&ka]).unwrap(),
@@ -868,4 +899,8 @@ fn a_shard_read_here_goes_to_the_leader_once_this_node_steps_down() {
         .unwrap();
     assert_eq!(rows, vec![(ka.clone(), b("leader"))]);
     assert!(reader.calls.load(Ordering::Relaxed) >= 3);
+    // A view that reads the shard on its leader isn't ended by a change
+    // of this node's leaderships.
+    a.txn_shared().count_leader_change();
+    assert_eq!(t.get_snapshot(&ka).unwrap(), Some(b("leader")));
 }

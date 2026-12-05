@@ -523,6 +523,27 @@ impl sprig_engine::snapshot::UnitSnapshotPart for SnapshotPart {
         retenant_unit_streams(bytes, from, to).map(Some)
     }
 
+    fn carry(&self, bytes: &[u8], unit: sprig_engine::UnitId) -> Result<bool> {
+        let inner = self
+            .0
+            .upgrade()
+            .ok_or_else(|| SprigError::internal("stream log: closed"))?;
+        SegLog { inner }.carry_unit(bytes, unit.0)?;
+        Ok(true)
+    }
+
+    fn can_carry(&self) -> bool {
+        true
+    }
+
+    fn check_carry_target(&self, bytes: Option<&[u8]>, unit: sprig_engine::UnitId) -> Result<()> {
+        let inner = self
+            .0
+            .upgrade()
+            .ok_or_else(|| SprigError::internal("stream log: closed"))?;
+        SegLog { inner }.check_carry_target(bytes, unit.0)
+    }
+
     fn holds_records(&self, bytes: &[u8]) -> bool {
         unit_streams_head(bytes).is_ok_and(|(h, _)| {
             h.parts
@@ -580,6 +601,44 @@ fn unit_streams_head(bytes: &[u8]) -> Result<(UnitStreams, usize)> {
     let head: UnitStreams = serde_json::from_slice(body)
         .map_err(|e| SprigError::internal(format!("stream log: snapshot is corrupt: {e}")))?;
     Ok((head, 4 + n))
+}
+
+/// Each partition of a unit's stream part (head `head`, segment bytes
+/// from `at`) with its batches: (base offset, bytes).
+fn part_batches<'a>(
+    bytes: &'a [u8],
+    head: &'a UnitStreams,
+    mut at: usize,
+) -> Result<Vec<(&'a PartMeta, Vec<(i64, &'a [u8])>)>> {
+    let bad = || SprigError::internal("stream log: a restored part is malformed");
+    let mut out = Vec::with_capacity(head.parts.len());
+    for pm in &head.parts {
+        let body: usize = pm
+            .segments
+            .iter()
+            .map(|s| usize::try_from(s.len).unwrap_or(usize::MAX))
+            .sum();
+        let end = at.checked_add(body).ok_or_else(bad)?;
+        let seg = bytes.get(at..end).ok_or_else(bad)?;
+        at = end;
+        let mut batches = Vec::new();
+        let mut i = 0usize;
+        while i < seg.len() {
+            let h = batch::Head::parse(&seg[i..]).ok_or_else(bad)?;
+            let b = seg.get(i..i + h.total).ok_or_else(bad)?;
+            batches.push((h.base_offset, b));
+            i += h.total;
+        }
+        out.push((pm, batches));
+    }
+    Ok(out)
+}
+
+/// Whether two batches are the same records at the same offsets: equal
+/// but for the leader epoch (bytes 12..16), which an append stamps
+/// outside the CRC.
+fn same_batch(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.len() >= 16 && a[..12] == b[..12] && a[16..] == b[16..]
 }
 
 /// A unit's stream part moved from tenant `from` to tenant `to`, for a
@@ -708,7 +767,190 @@ impl Inner {
     }
 }
 
+/// The most bytes of restored batches one log entry carries.
+const CARRY_ENTRY_BYTES: usize = 4 << 20;
+
 impl SegLog {
+    /// Writes a unit's stream part (what [`Inner::export_unit`] wrote, for
+    /// this unit's tenant) into `unit` through its log (SE1678): per
+    /// partition a mark where it starts, every stored batch at the offset it
+    /// had (its key, value, headers, timestamps and producer fields as
+    /// stored), and a mark that sets the log start as the source had it. A
+    /// batch already there (a restore run again after a crash) is skipped,
+    /// so nothing is written twice. Then waits until this node applied them
+    /// and checks every partition's offsets.
+    ///
+    /// # Errors
+    /// The part is malformed or names another tenant, the log refused a
+    /// proposal (this node doesn't lead `unit`), or a partition's offsets
+    /// differ from the source's afterwards.
+    #[allow(clippy::too_many_lines)] // the walk over partitions and batches
+    fn carry_unit(&self, bytes: &[u8], unit: u64) -> Result<()> {
+        let (head, at) = unit_streams_head(bytes)?;
+        own_tenant_only(unit, &head)?;
+        let now = now_ms();
+        let mut entry = Payload::with_capacity(CARRY_ENTRY_BYTES + 64);
+        let mut tickets = Vec::new();
+        let send = |p: Payload, tickets: &mut Vec<sprig_engine::log::Ticket>| -> Result<()> {
+            if p.is_empty() {
+                return Ok(());
+            }
+            let t = self.inner.engine.consensus().propose(
+                sprig_engine::UnitId(unit),
+                p.into_bytes(),
+                self.inner.cfg.durability,
+            )?;
+            tickets.push(t);
+            if tickets.len() >= 8 {
+                for t in tickets.drain(..) {
+                    t.wait_applied()?;
+                }
+            }
+            Ok(())
+        };
+        for (pm, batches) in part_batches(bytes, &head, at)? {
+            let first = batches.first().map_or(pm.next_offset, |(b, _)| *b);
+            let mut notes = vec![note::encode_restore(pm.key, now, first, first, &[])];
+            notes.extend(
+                batches
+                    .iter()
+                    .map(|(base, b)| note::encode_restore(pm.key, now, *base, 0, b)),
+            );
+            notes.push(note::encode_restore(
+                pm.key,
+                now,
+                pm.next_offset,
+                pm.log_start,
+                &[],
+            ));
+            for n in notes {
+                if entry.len() + n.len() > CARRY_ENTRY_BYTES && !entry.is_empty() {
+                    let full = std::mem::replace(
+                        &mut entry,
+                        Payload::with_capacity(CARRY_ENTRY_BYTES + 64),
+                    );
+                    send(full, &mut tickets)?;
+                }
+                entry.note(&n);
+            }
+        }
+        send(entry, &mut tickets)?;
+        let last = tickets.last().map(sprig_engine::log::Ticket::index);
+        for t in tickets.drain(..) {
+            t.wait_applied()?;
+        }
+        // The stream log applies after the store: wait for it, then check.
+        if let Some(last) = last {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while lock(&self.inner.apply)
+                .applied
+                .get(&unit)
+                .is_none_or(|a| *a < last)
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(SprigError::internal(
+                        "stream log: a restore's records weren't applied in time",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        for pm in &head.parts {
+            let b = self.bounds(pm.key);
+            if b.high_watermark != pm.next_offset || b.log_start != pm.log_start {
+                return Err(SprigError::internal(format!(
+                    "stream log: restored stream {} partition {} stands at [{}, {}), the backup at \
+                     [{}, {})",
+                    pm.key.stream,
+                    pm.key.partition,
+                    b.log_start,
+                    b.high_watermark,
+                    pm.log_start,
+                    pm.next_offset
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Before a restore writes anything (SE1684): carrying `bytes` (the
+    /// backup's part of the unit, moved to the target tenant; none if it
+    /// has no streams there) into `unit` must give exactly the backup's
+    /// partitions. A carry skips a batch below a partition's next offset,
+    /// so a partition here must be empty below the backup's first batch,
+    /// or hold the backup's very batches (a restore that stopped half-way:
+    /// the retry resumes, never duplicating), and nothing past them. A
+    /// partition the backup lacks must hold no records; a stream dropped
+    /// here can't take records again.
+    fn check_carry_target(&self, bytes: Option<&[u8]>, unit: u64) -> Result<()> {
+        let refuse = |k: &PartKey, why: &str| {
+            SprigError::new(
+                sprig_common::SprigCode::AdminRequestInvalid,
+                format!(
+                    "stream {} partition {} of the restore's target {why}: a restore carries a \
+                     stream's records only into a partition that is empty or holds the same \
+                     records (left by a restore that stopped half-way); restore into a new tenant",
+                    k.stream, k.partition
+                ),
+            )
+        };
+        let bhead = bytes.map(unit_streams_head).transpose()?;
+        let backup = match (&bhead, bytes) {
+            (Some((h, at)), Some(b)) => part_batches(b, h, *at)?,
+            _ => Vec::new(),
+        };
+        {
+            let a = lock(&self.inner.apply);
+            if let Some((pm, _)) = backup
+                .iter()
+                .find(|(pm, _)| a.dropped.contains(&(pm.key.tenant, pm.key.stream)))
+            {
+                return Err(refuse(&pm.key, "was dropped here"));
+            }
+        }
+        let held = self
+            .inner
+            .parts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .any(|k| self.inner.unit_of_part(k) == unit);
+        if !held {
+            return Ok(());
+        }
+        let mut mine = Vec::new();
+        self.inner.export_unit(unit, 0, &mut mine)?;
+        let (th, tat) = unit_streams_head(&mine)?;
+        for (t, tb) in part_batches(&mine, &th, tat)? {
+            let Some((b, bb)) = backup.iter().find(|(b, _)| b.key == t.key) else {
+                if tb.is_empty() {
+                    continue;
+                }
+                return Err(refuse(&t.key, "holds records the backup doesn't have"));
+            };
+            if t.next_offset > b.next_offset {
+                return Err(refuse(&t.key, "stands past the backup's last offset"));
+            }
+            if t.log_start > b.log_start {
+                return Err(refuse(&t.key, "starts after the backup's log start"));
+            }
+            let skipped: Vec<&(i64, &[u8])> =
+                bb.iter().filter(|(o, _)| *o < t.next_offset).collect();
+            let same = skipped.len() == tb.len()
+                && skipped
+                    .iter()
+                    .zip(&tb)
+                    .all(|((bo, bx), (to, tx))| bo == to && same_batch(bx, tx));
+            if !same {
+                return Err(refuse(
+                    &t.key,
+                    "holds records that differ from the backup's",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Replaces `unit`'s partitions with a snapshot's (see
     /// [`SnapshotPart`]): files written and synced, then the partitions
     /// taken over, the manifest written.
@@ -947,12 +1189,26 @@ impl Inner {
                     continue;
                 };
                 let slot = u32::try_from(slot).unwrap_or(u32::MAX);
-                let note::Op::Append {
-                    key,
-                    now_ms,
-                    log_append_time,
-                    batch,
-                } = op;
+                let (key, now_ms, log_append_time, batch) = match op {
+                    note::Op::Append {
+                        key,
+                        now_ms,
+                        log_append_time,
+                        batch,
+                    } => (key, now_ms, log_append_time, batch),
+                    note::Op::Restore {
+                        key,
+                        now_ms,
+                        base,
+                        log_start,
+                        batch,
+                    } => {
+                        let out =
+                            self.apply_restore(&mut a, unit, key, now_ms, base, log_start, batch);
+                        outs.push(((unit, e.index, slot), out));
+                        continue;
+                    }
+                };
                 let blob = located.as_ref().and_then(|(b, l)| {
                     let (_, loc) = l.iter().find(|(s, _)| *s == slot)?;
                     (loc.len as usize == n.len()).then_some(())?;
@@ -1023,6 +1279,59 @@ impl Inner {
             .unwrap_or(a.epoch_at_start)
     }
 
+    /// A restore's note (SE1678): a stored batch at the offset it had, or a
+    /// mark ([`PartState::restore_append`], [`PartState::restore_mark`]).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_restore(
+        &self,
+        a: &mut ApplyState,
+        unit: u64,
+        key: PartKey,
+        now_ms: i64,
+        base: i64,
+        log_start: i64,
+        batch: &[u8],
+    ) -> Outcome {
+        if a.dropped.contains(&(key.tenant, key.stream)) {
+            return Outcome::Refused {
+                code: part::UNKNOWN_TOPIC_OR_PARTITION,
+                message: "the stream was dropped".into(),
+            };
+        }
+        if let Some(why) = &a.broken {
+            return Outcome::Refused {
+                code: part::STORAGE_ERROR,
+                message: why.clone(),
+            };
+        }
+        let p = self.part(key);
+        let mut st = p.lock();
+        if batch.is_empty() {
+            return st.restore_mark(base, log_start);
+        }
+        let epoch = st.epoch(self.unit_epoch(a, unit));
+        let mut bytes = batch.to_vec();
+        match st.restore_append(
+            &mut bytes,
+            base,
+            epoch,
+            now_ms,
+            self.cfg.segment_bytes,
+            self.cfg.index_interval,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                let why = format!("stream segment write failed: {e}");
+                tracing::error!(tenant = key.tenant, stream = key.stream, partition = key.partition, error = %e, "stream segment write failed; appends refused until restart");
+                a.broken = Some(why.clone());
+                Outcome::Refused {
+                    code: part::STORAGE_ERROR,
+                    message: why,
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_append(
         &self,
@@ -1081,7 +1390,11 @@ impl SegLog {
     ///
     /// # Errors
     /// The files or the engine's log can't be read.
+    #[allow(clippy::too_many_lines)] // the manifest, the registrations, the replay
     pub fn open(engine: &Engine, dir: impl Into<PathBuf>, cfg: SegConfig) -> Result<SegLog> {
+        // A restore into another tenant replays archived appends under the
+        // new tenant (SE1679).
+        sprig_engine::log::payload::set_note_retenant(note::retenant);
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| io_err("create dir", &e))?;
         let manifest = read_manifest(&dir)?;

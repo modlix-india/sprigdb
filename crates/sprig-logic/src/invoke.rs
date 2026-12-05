@@ -771,7 +771,7 @@ pub fn cached(tenant: u64, module_id: u64, version: u64) -> Option<Arc<EngineVer
 }
 
 /// Loads version `version` of `module_id` from the tenant's logic catalog
-/// (`t<tenant>_sprig`), parsing a KIRun definition once.
+/// records, parsing a KIRun definition once.
 ///
 /// # Errors
 /// 39860 when there is no such engine-tier version; 39861 for a source

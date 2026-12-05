@@ -5,7 +5,7 @@
 //! the auth migrations ([`AUTH_MIGRATIONS`]) and, versioned by
 //! [`VersionKind::Auth`], loads [`TenantAuth`] into every tenant snapshot
 //! in the snapshot's own transaction. Pass it to
-//! [`MariaSource::new`](sprig_catalog::MariaSource::new) (loads and the
+//! [`RecordsSource::new`](sprig_catalog::RecordsSource::new) (loads and the
 //! format check) and its [`module_of`](sprig_catalog::cache::module_of) to
 //! the [`Migrator`](sprig_catalog::Migrator) (bootstrap and upgrades).
 //!

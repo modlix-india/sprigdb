@@ -1217,23 +1217,6 @@ async fn token_roles_resolve_by_name_and_undefined_ones_are_audited() {
         ),
         (vec![APP_ADMIN], vec!["ghost".to_owned()])
     );
-    // The backend: a token-taking user holds what its possible token roles
-    // give (the template `dept_{dept}` matches `dept_sales`, not
-    // `unrelated`); a password-only user doesn't.
-    let auth = TenantAuth::of(&cat).unwrap();
-    let mut possible = roles::possible_roles(auth.issuers(), state);
-    possible.sort();
-    assert_eq!(possible, vec![APP_ADMIN, DEPT_SALES]);
-    let want = crate::authz::backend::desired(&cat, state, auth);
-    let select = crate::authz::privilege::ActionSet::of(&[crate::authz::privilege::Action::Select]);
-    let tenant_row = crate::authz::backend::BackendTarget::Db("t42\\_d%".into());
-    let holds = |account: &str| {
-        want.get(account)
-            .and_then(|g| g.get(&tenant_row))
-            .is_some_and(|a| a.contains(select))
-    };
-    assert!(holds("t42_u1"), "{want:?}");
-    assert!(!holds("t42_u2"), "{want:?}");
     // HTTP and MongoDB token logins audit the same way.
     let tok = w.key.sign(&c);
     let (_, v) = w

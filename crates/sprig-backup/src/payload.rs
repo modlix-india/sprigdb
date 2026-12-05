@@ -48,6 +48,37 @@ impl Rekey {
         })
     }
 
+    /// From unit `from_unit` of tenant `from` to unit `to_unit` of tenant
+    /// `to` (a shard unit or partition group renumbered with its tenant,
+    /// SE1676): keys move to the new tenant, the unit's bookkeeping to the
+    /// new unit. `None` when nothing changes.
+    #[must_use]
+    pub fn for_unit(from: u64, to: u64, from_unit: u64, to_unit: u64) -> Option<Rekey> {
+        if from == to && from_unit == to_unit {
+            return None;
+        }
+        let (meta_from, meta_to) = (
+            keys::unit_meta_key(from_unit, b""),
+            keys::unit_meta_key(to_unit, b""),
+        );
+        let end = |r: keys::KeyRange| r.end.unwrap_or_default();
+        Some(Rekey {
+            from_tenant: from,
+            to_tenant: to,
+            from: from.to_be_bytes(),
+            to: to.to_be_bytes(),
+            ends: vec![
+                (end(keys::tenant_range(from)), end(keys::tenant_range(to))),
+                (
+                    end(keys::KeyRange::prefix(&meta_from)),
+                    end(keys::KeyRange::prefix(&meta_to)),
+                ),
+            ],
+            meta_from,
+            meta_to,
+        })
+    }
+
     /// The end of a range: the old tenant's range end (just past its
     /// prefix) becomes the new one's; other keys as [`Rekey::key`].
     #[must_use]
@@ -218,7 +249,11 @@ pub fn rekey_payload(data: &[u8], r: &Rekey) -> Option<Vec<u8>> {
         }
         Op::Note(n) => {
             out.push(4);
-            put_slice(&mut out, n);
+            // A stream append names its tenant (SE1679).
+            match sprig_engine::log::payload::retenant_note(n, r.from_tenant, r.to_tenant) {
+                Some(m) => put_slice(&mut out, &m),
+                None => put_slice(&mut out, n),
+            }
         }
     });
     ok.then_some(out)

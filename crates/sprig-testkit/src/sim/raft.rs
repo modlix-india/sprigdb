@@ -73,6 +73,9 @@ pub struct RaftSimConfig {
     /// follower holds (SE1308). The driver builds, sends and receives the
     /// files itself, so runs stay deterministic.
     pub file_snapshots: bool,
+    /// The plan's pauses freeze the node's clock too, as a frozen VM's
+    /// guest (SE1843): it thaws reading behind true time.
+    pub freezes: bool,
     /// Driver settings.
     pub raft: RaftConfig,
 }
@@ -94,6 +97,7 @@ impl Default for RaftSimConfig {
             max_rate_ppm: 20_000,
             durability: Durability::Strict,
             file_snapshots: false,
+            freezes: false,
             raft: RaftConfig {
                 // Small, so snapshots to lagging replicas happen often.
                 compact_after: 40,
@@ -126,8 +130,14 @@ impl TrueClock {
         }
     }
 
-    /// The true time (since the run's origin) at which this clock read
-    /// `at`, for a reading it gave out.
+    /// True time now, since the run's origin.
+    #[must_use]
+    pub fn true_now(&self) -> Duration {
+        tokio::time::Instant::now() - self.origin
+    }
+
+    /// The true time (since the run's origin) at which this clock first
+    /// read `at`, for a reading it gave out.
     #[must_use]
     pub fn true_time(&self, at: Instant) -> Option<Duration> {
         let r = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
@@ -252,13 +262,13 @@ impl Observer for NodeObserver {
             .records
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match self.clock.true_time(at) {
-            Some(t) => {
-                let e = r.lease_ends.entry((group, term)).or_insert(t);
-                *e = (*e).min(t);
-            }
-            None => r.unmapped_leases += 1,
-        }
+        // When it ended in true time: now (the driver tells at once). The
+        // clock's reading `at` maps to when the clock first read it, which
+        // lies before a freeze for a clock that stopped (SE1843).
+        let _ = at;
+        let t = self.clock.true_now();
+        let e = r.lease_ends.entry((group, term)).or_insert(t);
+        *e = (*e).min(t);
     }
 
     fn on_lease_read(&self, group: GroupId, term: u64, start: Instant, now: Instant) {
@@ -267,14 +277,18 @@ impl Observer for NodeObserver {
             .records
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match (self.clock.true_time(start), self.clock.true_time(now)) {
-            (Some(start), Some(at)) => r.leases.entry(group).or_default().push(LeaseUse {
+        // The read happens now in true time; `now` is the clock's reading,
+        // which a stopped clock gave out before its freeze too (SE1843).
+        let _ = now;
+        let at = self.clock.true_now();
+        match self.clock.true_time(start) {
+            Some(start) => r.leases.entry(group).or_default().push(LeaseUse {
                 term,
                 node: self.id,
                 start,
                 at,
             }),
-            _ => r.unmapped_leases += 1,
+            None => r.unmapped_leases += 1,
         }
     }
 }
@@ -583,10 +597,14 @@ impl RaftCluster {
                     for_ms,
                 },
                 5 | 6 => FaultKind::Kill { node },
-                7 => FaultKind::Pause {
-                    node,
-                    for_ms: rng.range(200..4000),
-                },
+                7 => {
+                    let for_ms = rng.range(200..4000);
+                    if cfg.freezes {
+                        FaultKind::Freeze { node, for_ms }
+                    } else {
+                        FaultKind::Pause { node, for_ms }
+                    }
+                }
                 _ => {
                     let span = u64::try_from(cfg.max_rate_ppm.max(1)).unwrap_or(1) * 2;
                     FaultKind::Skew {

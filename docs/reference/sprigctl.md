@@ -1551,7 +1551,7 @@ Arguments:
 
 Options:
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
-      --object <object>            The table's object id, or `largest`
+      --object <object>            The table's object id, or `largest` (the largest SQL table not split yet). Only SQL tables split: MongoDB collections, graphs and streams stay in the tenant's unit until N2 M15 (39471)
       --shard <shard>              A shard of a sharded table, to split again
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
@@ -2501,7 +2501,7 @@ Usage: sprigctl space [OPTIONS] <COMMAND>
 
 Commands:
   list     List the tenant's spaces
-  show     Show the space tree, shares, copies and layer counts
+  show     Show the space tree, shares, copies and layer counts (with --gateway)
   create   Create a space (CREATE SPACE ... UNDER ...)
   share    Share an inheritable table (CREATE SHARE)
   unshare  Drop a share (DROP SHARE)
@@ -2525,11 +2525,11 @@ Options:
 ```text
 List the tenant's spaces
 
-Usage: sprigctl space list [OPTIONS] --catalog <catalog>
+Usage: sprigctl space list [OPTIONS] --tenant <tenant>
 
 Options:
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -2544,16 +2544,17 @@ Options:
 #### `sprigctl space show`
 
 ```text
-Show the space tree, shares, copies and layer counts
+Show the space tree, shares, copies and layer counts (with --gateway)
 
-Usage: sprigctl space show [OPTIONS] --catalog <catalog> [space]
+Usage: sprigctl space show [OPTIONS] --tenant <tenant> [space]
 
 Arguments:
   [space]  Only this space and the shares into and out of it
 
 Options:
-      --catalog <catalog>          The tenant's catalog: mysql://user:pass@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
+      --gateway <gateway>          mysql://tenant.user:password@host:port: also show each copy's state and the layer counts
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -3673,14 +3674,14 @@ Options:
 ##### `sprigctl sink dead-letters list`
 
 ```text
-Usage: sprigctl sink dead-letters list [OPTIONS] --catalog <catalog> <sink>
+Usage: sprigctl sink dead-letters list [OPTIONS] --tenant <tenant> <sink>
 
 Arguments:
   <sink>  db.sink
 
 Options:
-      --catalog <catalog>          mysql://...@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
@@ -3695,14 +3696,14 @@ Options:
 ##### `sprigctl sink dead-letters replay`
 
 ```text
-Usage: sprigctl sink dead-letters replay [OPTIONS] --catalog <catalog> <sink>
+Usage: sprigctl sink dead-letters replay [OPTIONS] --tenant <tenant> <sink>
 
 Arguments:
   <sink>  db.sink
 
 Options:
-      --catalog <catalog>          mysql://...@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
       --id <id>
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --all
@@ -3719,14 +3720,14 @@ Options:
 ##### `sprigctl sink dead-letters discard`
 
 ```text
-Usage: sprigctl sink dead-letters discard [OPTIONS] --catalog <catalog> <sink>
+Usage: sprigctl sink dead-letters discard [OPTIONS] --tenant <tenant> <sink>
 
 Arguments:
   <sink>  db.sink
 
 Options:
-      --catalog <catalog>          mysql://...@host:port/t<tenant>_sprig
       --endpoint <endpoint>        Admin API endpoint [default: http://127.0.0.1:7480] [env: SPRIGCTL_ENDPOINT=]
+      --tenant <tenant>            The tenant
       --id <id>
       --token-file <token-file>    A file holding the Admin API bearer token [env: SPRIGCTL_TOKEN_FILE=]
       --all

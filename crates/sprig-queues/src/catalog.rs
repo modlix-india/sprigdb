@@ -38,11 +38,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sprig_catalog::CatalogExtension;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
-use sprig_catalog::migrate::{MigrateOpts, Migration, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::{Pk, RecordStore, RecordTx, RowTable};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogExtension, Migrator};
 use sprig_common::ids::TenantId;
 use sprig_common::{Result, SprigError};
 use sprig_proto_amqp::backend::DestKind;
@@ -78,23 +78,11 @@ pub const KEYS: RowTable = RowTable::new(MODULE, "keys");
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static MQ_MIGRATIONS: &[Migration] = &[];
 
-/// The `mq` module, for [`Migrator::new`].
+/// The `mq` module, for [`sprig_catalog::Migrator::new`].
 pub const MQ_MODULE: Module = Module {
     name: MODULE,
     migrations: MQ_MIGRATIONS,
 };
-
-/// Makes sure catalog `schema` can take the module's records (its core
-/// migrations, which create the record log).
-///
-/// # Errors
-/// The migrator's.
-pub async fn migrate(c: &mut mysql_async::Conn, schema: &str) -> Result<()> {
-    Migrator::new(&[])?
-        .run(c, schema, &MigrateOpts::default())
-        .await?;
-    Ok(())
-}
 
 /// A vhost's settings: what `mq_vhosts` held.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -725,9 +713,6 @@ impl CatalogExtension for MqExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(MqState::default()));
-        }
         Ok(Arc::new(MqStore::load(tx.records()?, 0).await?))
     }
 }
@@ -735,6 +720,7 @@ impl CatalogExtension for MqExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sprig_catalog::Migrator;
 
     #[test]
     fn module_is_well_formed() {

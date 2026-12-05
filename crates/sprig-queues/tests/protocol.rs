@@ -3,7 +3,7 @@
 //! in-memory catalog, leases and message store. The suite is the same
 //! file the in-memory engine runs (`sprig-proto-amqp/tests/protocol/
 //! suite.rs`); with `SPRIG_AMQP_ADDR` set it runs against a gateway
-//! instead, whose engine is this one over MariaDB.
+//! instead, whose engine is this one over the node's storage engine.
 
 #![allow(
     clippy::unwrap_used,

@@ -51,6 +51,10 @@
 //!   gateway's logins, commands run by `sprig-doc`'s
 //!   document engine through the user's executor session.
 //!
+//! - [`native`]: the SprigDB native protocol on 54726: `sprig-proto-native`'s
+//!   frames, channels as gateway sessions on the executor, logins as on
+//!   every port.
+//!
 //! Not yet: the other front ends, limits, registration and the other
 //! `MetaStore` caches.
 
@@ -89,6 +93,7 @@ pub mod limits;
 pub mod listener;
 pub mod mongo;
 pub mod mysql;
+pub mod native;
 // The node's one storage engine, shared by the front ends whose data it holds.
 pub mod node_engine;
 // Node certificates from the internal CA for the Raft transport.
@@ -102,6 +107,8 @@ pub mod pipeline;
 pub mod reader;
 // Extra read-only copies (learners) per unit descriptor.
 pub mod read_copies;
+// Adoption of tenant units made while placement was off (SE1618).
+pub(crate) mod adopt;
 pub mod redis;
 pub mod registry;
 // Full-text search.
@@ -680,6 +687,19 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     engine.languages.set_graphs(Arc::clone(&bolt_svc));
     engine.languages.set_mongo(Arc::clone(mongo_fe.shared()));
     let bolt_fe = Arc::new(bolt::BoltFrontend::new(bolt_svc));
+    // The native protocol on 54726: SQL through the HTTP core's engine,
+    // logins through the login service and the HTTP authentication, limits
+    // from the `native.*` settings.
+    let native_fe = Arc::new(
+        native::NativeFrontend::new(
+            Arc::clone(&core.engine),
+            Arc::new(native::GatewayAuth::new(
+                Arc::clone(&login),
+                Arc::clone(&core.auth),
+            )),
+        )
+        .with_settings(live.clone(), dc.clone()),
+    );
     // Redis pub/sub hubs between gateways, on the peer service.
     let redis_peer = redis::hub::RedisPeerService::new(
         gateway_id.clone(),
@@ -734,7 +754,8 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
                     .with(amqp_fe as Arc<dyn frontend::Frontend>)
                     .with(mongo_fe as Arc<dyn frontend::Frontend>)
                     .with(redis_fe as Arc<dyn frontend::Frontend>)
-                    .with(bolt_fe as Arc<dyn frontend::Frontend>);
+                    .with(bolt_fe as Arc<dyn frontend::Frontend>)
+                    .with(native_fe as Arc<dyn frontend::Frontend>);
                 match kafka_fe {
                     Some(k) => fes.with(k as Arc<dyn frontend::Frontend>),
                     None => fes,
@@ -822,12 +843,9 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
     for t in login_tasks {
         let _ = t.await;
     }
-    // The flusher's last flush, before the catalog pools close.
+    // The flusher's last flush.
     if let Some(f) = flusher {
         let _ = f.await;
-    }
-    if let Some(t) = tenants {
-        t.locator.close().await;
     }
     if let Some((_, t)) = peer_server {
         let _ = t.await;

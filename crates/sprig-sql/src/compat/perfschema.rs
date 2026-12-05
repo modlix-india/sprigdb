@@ -447,7 +447,7 @@ fn show_tables(
     };
     let filter = like.map_or_else(String::new, |p| format!(" WHERE `{col}` LIKE {p}"));
     Some(format!(
-        "SELECT `{col}` AS `{}`{} FROM ({}) AS t{filter} ORDER BY 1",
+        "SELECT `{col}` AS `{}`{} FROM ({}) AS x{filter} ORDER BY 1",
         shown.replace('`', "``"),
         if full { ", `Table_type`" } else { "" },
         rows.join(" UNION ALL ")

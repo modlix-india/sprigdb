@@ -109,6 +109,30 @@ impl Tx {
         })
     }
 
+    /// A read-only transaction reading every key as of `ts` (N2 M16 step 3,
+    /// [`sprig_engine::Engine::begin_at`]): one view for its whole life,
+    /// whose versions the engine keeps until it ends.
+    ///
+    /// # Errors
+    /// 39110 when `ts` is older than the versions this node keeps.
+    pub(crate) fn begin_at(
+        e: &sprig_engine::Engine,
+        opts: TxnOptions,
+        ts: sprig_engine::keys::Ts,
+    ) -> Result<Self> {
+        Ok(Self {
+            t: e.begin_at(opts, ts)?,
+            session: false,
+            env: Env::STRICT,
+            held: Vec::new(),
+            eng: std::ptr::from_ref(e).addr(),
+            doc_guard: None,
+            counts: super::stats::Counts::default(),
+            stmt_counts: super::stats::Counts::default(),
+            marks: std::sync::Mutex::default(),
+        })
+    }
+
     /// Starts a session's transaction: its statements run one after the
     /// other in it until [`Tx::finish`] or [`Tx::rollback`].
     ///
@@ -252,12 +276,40 @@ impl Tx {
         self.t.begin_statement();
     }
 
-    /// Undoes the current statement's writes; its locks stay.
+    /// Undoes the current statement's writes; its locks stay. After an
+    /// uncertainty conflict not restarted ([`Tx::restart_statement`]) it
+    /// ends the transaction with 1213 instead (SE1613).
     pub(crate) fn rollback_statement(&mut self) {
         if self.is_open() {
             self.t.rollback_statement();
         }
         self.counts.clone_from(&self.stmt_counts);
+    }
+
+    /// Whether the current statement met an uncertainty conflict of a read
+    /// of a shard led on another node (N2 M12, SE1613) it may restart from.
+    pub(crate) fn restart_pending(&self) -> bool {
+        self.t.restart_pending()
+    }
+
+    /// Restarts the current statement after an uncertainty conflict of a
+    /// read of a shard led on another node (N2 M12, SE1613), when it met
+    /// one: its writes are undone (its locks stay) and the read view moves
+    /// up to the conflicting version. The caller runs the statement again,
+    /// without [`Tx::begin_statement`], and only if none of its rows went to
+    /// the client yet; otherwise it lets the error stand, and the
+    /// statement's rollback ends the transaction with 1213. `false`:
+    /// nothing to restart.
+    ///
+    /// # Errors
+    /// Commits at or below the new view didn't finish on this node in time
+    /// (39110, retryable).
+    pub(crate) fn restart_statement(&mut self) -> Result<bool> {
+        if !self.t.restart_pending() {
+            return Ok(false);
+        }
+        self.counts.clone_from(&self.stmt_counts);
+        Ok(self.t.restart_statement()?.is_some())
     }
 
     /// `SAVEPOINT`.
@@ -589,25 +641,6 @@ impl Tx {
                 self.counts.add(&key, 1);
                 self.t.put(key, value)?;
                 Ok(true)
-            }
-        }
-    }
-
-    /// Writes `key` (an index entry) unless it exists: `None` when written,
-    /// else the value it holds (its lock is then kept).
-    ///
-    /// # Errors
-    /// As for [`Tx::put`].
-    pub(crate) async fn insert_or_get(
-        &mut self,
-        key: Bytes,
-        value: Bytes,
-    ) -> Result<Option<Bytes>> {
-        match self.t.lock_insert(&key, InsertLock::insert()).await? {
-            InsertProbe::Exists(v) => Ok(Some(v)),
-            InsertProbe::Free => {
-                self.t.put(key, value)?;
-                Ok(None)
             }
         }
     }

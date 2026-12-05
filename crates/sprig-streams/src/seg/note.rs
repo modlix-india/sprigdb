@@ -4,6 +4,9 @@
 //! note   := "KS" | version 1 | op
 //! op     := 0x01 append | tenant u64 | stream u64 | partition u32
 //!                       | flags u8 (bit 0: log-append time) | now_ms i64 | batch
+//!         | 0x02 restore | tenant u64 | stream u64 | partition u32
+//!                       | now_ms i64 | base i64 | log_start i64 | batch
+//!                       (empty: a mark only; SE1678)
 //! ```
 //!
 //! Notes of other owners (anything not starting with the tag) are
@@ -13,7 +16,9 @@ use super::part::PartKey;
 
 const TAG: &[u8; 3] = b"KS\x01";
 const APPEND: u8 = 1;
+const RESTORE: u8 = 2;
 const FIXED: usize = 3 + 1 + 8 + 8 + 4 + 1 + 8;
+const RESTORE_FIXED: usize = 3 + 1 + 8 + 8 + 4 + 8 + 8 + 8;
 
 /// A decoded note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +34,44 @@ pub enum Op<'a> {
         /// The batch as checked by the front end.
         batch: &'a [u8],
     },
+    /// A restore's batch at the offset it had, or (with no batch) its mark
+    /// (SE1678).
+    Restore {
+        /// The partition.
+        key: PartKey,
+        /// The proposer's clock (producer expiry).
+        now_ms: i64,
+        /// The batch's offset (a mark: where an empty partition starts).
+        base: i64,
+        /// Where the log starts once the mark applies (a mark only).
+        log_start: i64,
+        /// A stored batch; empty for a mark.
+        batch: &'a [u8],
+    },
+}
+
+/// Encodes a restore's batch at `base`, or (with an empty `batch`) a mark:
+/// the partition's next offset moves up to `base` and its log start up to
+/// `log_start`.
+#[must_use]
+pub fn encode_restore(
+    key: PartKey,
+    now_ms: i64,
+    base: i64,
+    log_start: i64,
+    batch: &[u8],
+) -> Vec<u8> {
+    let mut v = Vec::with_capacity(RESTORE_FIXED + batch.len());
+    v.extend_from_slice(TAG);
+    v.push(RESTORE);
+    v.extend_from_slice(&key.tenant.to_be_bytes());
+    v.extend_from_slice(&key.stream.to_be_bytes());
+    v.extend_from_slice(&key.partition.to_be_bytes());
+    v.extend_from_slice(&now_ms.to_be_bytes());
+    v.extend_from_slice(&base.to_be_bytes());
+    v.extend_from_slice(&log_start.to_be_bytes());
+    v.extend_from_slice(batch);
+    v
 }
 
 /// Encodes an append.
@@ -59,9 +102,42 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(a)
 }
 
+/// A stream note moved from tenant `from` to tenant `to` (a restore into
+/// another tenant replaying archived appends, SE1679): `None` for another
+/// owner's note or one of another tenant.
+#[must_use]
+pub fn retenant(n: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    let ok = n.len() >= 12 && &n[..3] == TAG && matches!(n[3], APPEND | RESTORE);
+    if !ok || u64_at(n, 4) != from || from == to {
+        return None;
+    }
+    let mut v = n.to_vec();
+    v[4..12].copy_from_slice(&to.to_be_bytes());
+    Some(v)
+}
+
+fn i64_at(b: &[u8], at: usize) -> Option<i64> {
+    Some(i64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
 /// Decodes a note; `None` for another owner's note or a malformed one.
 #[must_use]
 pub fn decode(n: &[u8]) -> Option<Op<'_>> {
+    if n.len() >= RESTORE_FIXED && &n[..3] == TAG && n[3] == RESTORE {
+        let mut p = [0u8; 4];
+        p.copy_from_slice(&n[20..24]);
+        return Some(Op::Restore {
+            key: PartKey {
+                tenant: u64_at(n, 4),
+                stream: u64_at(n, 12),
+                partition: u32::from_be_bytes(p),
+            },
+            now_ms: i64_at(n, 24)?,
+            base: i64_at(n, 32)?,
+            log_start: i64_at(n, 40)?,
+            batch: &n[48..],
+        });
+    }
     if n.len() < FIXED || &n[..3] != TAG || n[3] != APPEND {
         return None;
     }

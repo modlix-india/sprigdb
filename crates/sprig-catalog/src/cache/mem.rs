@@ -3,16 +3,14 @@
 //! real [`Versioner`](crate::version::Versioner) protocol and load them
 //! through the real cache without a server.
 //!
-//! It models what the cache relies on from MariaDB: a change's rows and
-//! its version row commit atomically, under the version row's lock; a
-//! snapshot reads whole commits, with [`Store::snapshot`]'s rules (rows
-//! changed after `since`; a request from before `sprig.purged_version`
-//! becomes a full read); [`MemSource::purge`] follows [`Store::purge`].
-//! For tests of the loader it can freeze the replica (a lagging replica),
-//! fail loads, delay them, and counts them per node.
-//!
-//! [`Store::snapshot`]: crate::store::Store::snapshot
-//! [`Store::purge`]: crate::store::Store::purge
+//! It models what the cache relies on from the catalog records: a
+//! change's rows and its version commit atomically, under the version's
+//! lock; a snapshot reads whole commits, with `CoreRecords::snapshot`'s
+//! rules (rows changed after `since`; a request from before
+//! `sprig.purged_version` becomes a full read); [`MemSource::purge`]
+//! follows `CoreRecords::purge`. For tests of the loader it can freeze the
+//! replica (a lagging replica), fail loads, delay them, and counts them
+//! per node.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,7 +52,7 @@ pub struct MemTables {
 }
 
 impl MemTables {
-    /// A snapshot with [`Store::snapshot`](crate::store::Store::snapshot)'s
+    /// A snapshot with `CoreRecords::snapshot`'s
     /// rules.
     #[must_use]
     pub fn snapshot(&self, since: Option<u64>) -> Snapshot {
@@ -136,7 +134,7 @@ impl MemTables {
         }
     }
 
-    /// [`Store::purge`](crate::store::Store::purge)'s deletions up to
+    /// `CoreRecords::purge`'s deletions up to
     /// `up_to`, then raises the purged version.
     fn purge(&mut self, up_to: u64) {
         let dead_objects: Vec<ObjectId> = self
@@ -229,7 +227,7 @@ impl MemSourceTx {
     }
 
     /// Clears a row's value and/or bounds, leaving it (empty) with
-    /// `version`, as [`Store::reset_setting`](crate::store::Store::reset_setting).
+    /// `version`, as `CoreRecords::reset_setting`.
     pub fn reset_setting(
         &mut self,
         scope: SettingScope,

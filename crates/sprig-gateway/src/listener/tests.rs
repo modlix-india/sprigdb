@@ -792,7 +792,9 @@ fn specs_resolve_from_settings() {
     let names = |v: &[ListenerSpec]| v.iter().map(|s| s.name).collect::<Vec<_>>();
     assert_eq!(
         names(&res.specs),
-        ["http", "mongo", "redis", "bolt", "kafka", "amqp", "amqps"]
+        [
+            "http", "mongo", "redis", "bolt", "kafka", "amqp", "amqps", "native"
+        ]
     );
     let rejected: Vec<_> = res.rejected.iter().map(|r| r.name).collect();
     assert_eq!(rejected, ["mysql", "mariadb", "https"]);
@@ -826,7 +828,8 @@ fn specs_resolve_from_settings() {
     assert_eq!(
         names(&res.specs),
         [
-            "mysql", "mariadb", "http", "https", "redis", "bolt", "kafka", "amqp", "amqps"
+            "mysql", "mariadb", "http", "https", "redis", "bolt", "kafka", "amqp", "amqps",
+            "native"
         ]
     );
     assert_eq!(res.rejected.len(), 1);

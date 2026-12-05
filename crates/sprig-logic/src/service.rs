@@ -1346,7 +1346,7 @@ pub async fn deploy_bound(
     let bound = enforce::bind_row(f, table, cols)?;
     // `SPRIG_ROLLOUT = n` on an after-commit trigger: the new version is
     // the candidate for the rows whose primary key falls in n% of keys;
-    // the worker picks per event (`crate::triggers::maria`). Both
+    // the MariaDB-era worker picked per event (its runner went in P3 slice 18). Both
     // versions' entries stay on the shards; any other deploy ends it.
     let staged = match (d.rollout, module.active_version) {
         (Some(spec), Some(active)) if d.kind == Kind::Trigger && exists && active != version => {

@@ -754,6 +754,25 @@ pub fn retenant_value(field: &[u8], value: &[u8], from: u64, to: u64) -> Option<
 }
 
 /// The bookkeeping key of `unit`'s state of `job`.
+/// A unit's split states (`split/<job>` under its bookkeeping keys).
+#[must_use]
+pub fn split_states_range(unit: UnitId) -> KeyRange {
+    KeyRange::prefix(&keys::unit_meta_key(unit.0, SPLIT))
+}
+
+/// Whether a restore through the log carries `unit`'s bookkeeping key
+/// `key` = `value` (SE1685): only the state of a split that cut over
+/// (retired), which the sharded table's map comes from. Applied, it
+/// reloads the unit's split states on every replica. A split still
+/// building, its commands and every other bookkeeping key stay behind.
+#[must_use]
+pub fn restore_carries(unit: UnitId, key: &[u8], value: &[u8]) -> bool {
+    let head = keys::unit_meta_key(unit.0, SPLIT);
+    key.len() == head.len() + 8
+        && key.starts_with(&head)
+        && SourceState::decode(value).is_ok_and(|s| s.phase == Phase::Retired)
+}
+
 fn split_key(unit: UnitId, job: u64) -> Vec<u8> {
     let mut f = SPLIT.to_vec();
     f.extend_from_slice(&job.to_be_bytes());
@@ -1888,6 +1907,55 @@ impl crate::Engine {
         };
         self.consensus()
             .propose(unit, cmd.payload(unit), durability)
+    }
+
+    /// Writes index entries `entries` (logical keys of `tenant`, with their
+    /// values) as versions at `at_ts` for schema change `job` (SE1663,
+    /// N2 M16 step 3): each key placed on the shard its object's map routes
+    /// it to, one [`SplitCmd::Ingest`] per unit at the unit's split epoch,
+    /// each waited for until it applies. Gives the number of entries.
+    /// Blocks while the log applies (call it off the async workers).
+    ///
+    /// # Errors
+    /// 39110 when this node doesn't lead a unit the entries fall in (step 4
+    /// sends those to their leaders), 39470 when a unit's shards changed,
+    /// or the log's.
+    pub fn ingest_logical(
+        &self,
+        tenant: u64,
+        job: u64,
+        at_ts: u64,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<usize> {
+        type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+        let n = entries.len();
+        let mut per: std::collections::BTreeMap<u64, Entries> = std::collections::BTreeMap::new();
+        {
+            let sh = self.shards();
+            for (k, v) in entries {
+                let p = sh.place(&k).unwrap_or(k);
+                per.entry(unit_of_tenant_key(tenant, &p).0)
+                    .or_default()
+                    .push((p, v));
+            }
+        }
+        let mut tickets = Vec::with_capacity(per.len());
+        for (unit, es) in per {
+            let unit = UnitId(unit);
+            let epoch = self.shards().epoch_of(unit);
+            tickets.push(self.propose_ingest(
+                unit,
+                job,
+                at_ts,
+                epoch,
+                es,
+                crate::Durability::Strict,
+            )?);
+        }
+        for t in tickets {
+            t.wait_applied()?;
+        }
+        Ok(n)
     }
 
     /// Proposes `job`'s cutover to `unit` under the source's fence: writes

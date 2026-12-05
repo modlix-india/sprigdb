@@ -1131,12 +1131,22 @@ async fn partition_groups_put_partitions_in_units_of_their_own() {
             assert_eq!(base(&put(&l, key(p), &batch_bytes(2, 1_000, 10)).await), 0);
         }
         assert_eq!(base(&put(&l, key(3), &batch_bytes(1, 1_000, 10)).await), 2);
+        // An append's outcome can reach its producer before the unit's
+        // applied index moves past it: wait for the index, as
+        // `unclaimed_outcomes_of_other_units_never_push_out_a_fresh_one` does.
         let e = l.engine();
-        assert!(
-            e.consensus()
-                .applied_index(sprig_engine::UnitId(group_unit(5, 1)))
-                >= 3
-        );
+        let until = std::time::Instant::now() + W;
+        while e
+            .consensus()
+            .applied_index(sprig_engine::UnitId(group_unit(5, 1)))
+            < 3
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "group 1 not applied to 3"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         l.flush().unwrap();
     }
     let l = SegLog::open(
@@ -1261,4 +1271,129 @@ async fn a_stream_part_moves_to_another_tenant_and_never_overwrites_the_source()
     }
     // A part of another tenant can't be moved as tenant 5's.
     assert!(retenant_unit_streams(&moved, 5, 7).is_err());
+}
+
+/// A restore through the log (SE1678): a unit's stream part, moved to
+/// another tenant, is written through that tenant's unit's log; the
+/// partitions get the same records at the same offsets, the log start
+/// retention had moved, and the producers' state, and running it again
+/// (a restore retried after a crash) appends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_part_carried_through_the_log_keeps_offsets_and_runs_again() {
+    let d = TempDir::new("carry");
+    let a = open(d.path());
+    for i in 0..30 {
+        put(&a, key(i % 3), &batch_bytes(2, 1_000 + i64::from(i), 40)).await;
+    }
+    // A producer's batches, and a start retention moved on partition 1.
+    let prod = |seq| {
+        batch_with(
+            &[(Some(b"p".to_vec()), Some(b"x".to_vec()))],
+            5_000,
+            Some((77, 0, seq)),
+        )
+    };
+    put(&a, key(2), &prod(0)).await;
+    put(&a, key(2), &prod(1)).await;
+    a.delete_records(key(1), 7).unwrap();
+    let want: Vec<_> = (0..3).map(|p| all(&a, key(p))).collect();
+    let bounds: Vec<_> = (0..3).map(|p| a.bounds(key(p))).collect();
+    assert_eq!(bounds[1].log_start, 7);
+    let mut part = Vec::new();
+    a.inner.export_unit(U5.0, 0, &mut part).unwrap();
+    let moved = retenant_unit_streams(&part, 5, 9).unwrap();
+    let to = |p: u32| PartKey {
+        tenant: 9,
+        ..key(p)
+    };
+    for round in 0..2 {
+        a.carry_unit(&moved, 9).unwrap();
+        for p in 0..3 {
+            assert_eq!(
+                all(&a, to(p)),
+                want[p as usize],
+                "round {round} partition {p}"
+            );
+            let (x, y) = (a.bounds(to(p)), &bounds[p as usize]);
+            assert_eq!(
+                (x.log_start, x.high_watermark),
+                (y.log_start, y.high_watermark),
+                "round {round}"
+            );
+        }
+    }
+    // The producer's next batch is in sequence after the restore, its
+    // retry a duplicate.
+    let o = put(&a, to(2), &prod(2)).await;
+    assert!(matches!(o, Outcome::Appended { .. }), "{o:?}");
+    let o = put(&a, to(2), &prod(1)).await;
+    assert!(matches!(o, Outcome::Duplicate { .. }), "{o:?}");
+    // The source is untouched.
+    for p in 0..3 {
+        assert_eq!(all(&a, key(p)), want[p as usize]);
+    }
+}
+
+/// The check before a carry (SE1684): a target partition left by a
+/// restore that stopped part-way (here: an earlier backup's prefix) is
+/// fine and the carry resumes from it without duplicating; one holding
+/// other records, or a partition the backup lacks with records, refuses
+/// before anything is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carry_resumes_over_its_own_prefix_and_refuses_other_records() {
+    let d = TempDir::new("carrycheck");
+    let a = open(d.path());
+    let moved_to = |to: u64| {
+        let mut part = Vec::new();
+        a.inner.export_unit(U5.0, 0, &mut part).unwrap();
+        retenant_unit_streams(&part, 5, to).unwrap()
+    };
+    let at = |t: u64, p: u32| PartKey {
+        tenant: t,
+        ..key(p)
+    };
+    for i in 0..10 {
+        put(&a, key(i % 2), &batch_bytes(2, 1_000 + i64::from(i), 40)).await;
+    }
+    // Part-way: tenant 9 holds the first ten batches.
+    let early = moved_to(9);
+    a.check_carry_target(Some(&early), 9).unwrap();
+    a.carry_unit(&early, 9).unwrap();
+    for i in 10..20 {
+        put(&a, key(i % 2), &batch_bytes(2, 1_000 + i64::from(i), 40)).await;
+    }
+    let late = moved_to(9);
+    a.check_carry_target(Some(&late), 9).unwrap();
+    a.carry_unit(&late, 9).unwrap();
+    for p in 0..2 {
+        assert_eq!(all(&a, at(9, p)), all(&a, key(p)), "partition {p}");
+        assert_eq!(a.bounds(at(9, p)).high_watermark, 20);
+    }
+    // Complete already: still fine (the carry appends nothing).
+    a.check_carry_target(Some(&late), 9).unwrap();
+    // The target is past an older backup: refused.
+    let e = a.check_carry_target(Some(&early), 9).unwrap_err();
+    assert!(e.to_string().contains("past the backup"), "{e}");
+    // Other records at the same offsets: refused.
+    put(&a, at(11, 0), &batch_bytes(2, 9_000, 40)).await;
+    let e = a.check_carry_target(Some(&moved_to(11)), 11).unwrap_err();
+    assert!(e.to_string().contains("differ"), "{e}");
+    // Records in a partition the backup lacks: refused, with or without
+    // the backup's part.
+    put(
+        &a,
+        PartKey {
+            stream: 3,
+            ..at(12, 0)
+        },
+        &batch_bytes(1, 1, 40),
+    )
+    .await;
+    let e = a.check_carry_target(Some(&moved_to(12)), 12).unwrap_err();
+    assert!(e.to_string().contains("doesn't have"), "{e}");
+    let e = a.check_carry_target(None, 12).unwrap_err();
+    assert!(e.to_string().contains("doesn't have"), "{e}");
+    // A tenant holding nothing: fine.
+    a.check_carry_target(Some(&moved_to(13)), 13).unwrap();
+    a.check_carry_target(None, 13).unwrap();
 }

@@ -107,7 +107,6 @@ fn facts() -> Facts {
             id: ClusterId::new("sin1-c1").unwrap(),
             dcs: set(&["sin1"]),
         }],
-        feed_subs: Vec::new(),
     }
 }
 
@@ -497,101 +496,6 @@ fn a_child_is_created_only_inside_its_parents_set() {
     assert_eq!(b.allowed(), set(&["ams1", "fra1"]));
     let e = child_block("acme", &raw, &dc("sin1"), 1).unwrap_err();
     assert_eq!(e.code(), Some(SprigCode::ResidencyUnsatisfiable));
-}
-
-/// The commit points refuse a target outside the residency read in the
-/// same transaction: a policy written after the decision (or the move's
-/// start) still stops the home change.
-#[tokio::test]
-async fn commit_points_refuse_a_disallowed_target() {
-    let w = world().await;
-    // An operator restricts acme to the EU.
-    home::update_home(&*w.global, w.acme, |x| {
-        x.raw.insert(
-            "residency".into(),
-            json!({"policy": "jurisdiction = \"EU\"", "allowed_dcs": ["ams1", "fra1"]}),
-        );
-        Ok(true)
-    })
-    .await
-    .unwrap();
-    // A DC move: the directory says migrating to sin2 (started before the
-    // policy); its commit is rejected.
-    home::update_home(&*w.global, w.acme, |x| {
-        x.raw.insert("state".into(), json!("migrating"));
-        x.raw.insert("migration".into(), json!({"to": "sin2"}));
-        Ok(true)
-    })
-    .await
-    .unwrap();
-    let c = home::commit(
-        &w.mem,
-        &home::HomeChange {
-            tenant: w.acme,
-            from: dc("sin1"),
-            to: dc("sin2"),
-            cluster: ClusterId::new("sin2-c1").unwrap(),
-            holder: "job#1".into(),
-            now_ms: 1,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(&c, home::HomeCommit::Rejected(why) if why.contains("residency")),
-        "{c:?}"
-    );
-}
-
-/// The change feed: a subscription can't be registered in a DC tier the
-/// tenant's residency excludes, and the loop pauses one made before the
-/// policy.
-#[tokio::test]
-async fn feed_subscriptions_stay_inside_the_residency() {
-    use sprig_feed::subs::{Subscription, Subscriptions};
-    let w = world().await;
-    let sub = |name: &str| Subscription {
-        tenant: w.acme,
-        name: name.into(),
-        kind: "logic".into(),
-        ordering: "merged".into(),
-        owner_ref: None,
-        state: "active".into(),
-        created_at_ms: 1,
-    };
-    let sin2 = Subscriptions::new(TierView::over(&w.mem, Tier::Dc(dc("sin2"))));
-    let ams1 = Subscriptions::new(TierView::over(&w.mem, Tier::Dc(dc("ams1"))));
-    // Before any policy: anywhere.
-    ams1.register(&sub("logic:b1")).await.unwrap();
-    sin2.register(&sub("logic:b2")).await.unwrap();
-    let r = residency(&w, "sin1");
-    r.set(
-        "acme",
-        &ResidencyRequest {
-            // SG and Germany: the child homed in fra1 stays inside; ams1 is out.
-            policy: Some(r#"jurisdiction = "SG" or country = "DE""#.into()),
-            apply: true,
-            ..ResidencyRequest::default()
-        },
-    )
-    .await
-    .unwrap();
-    let e = ams1.register(&sub("logic:b3")).await.unwrap_err();
-    assert_eq!(e.code(), Some(SprigCode::ResidencyUnsatisfiable));
-    sin2.register(&sub("logic:b4")).await.unwrap();
-    // The loop pauses ams1's old one; sin2's stay active.
-    assert_eq!(r.reconcile_tenant(w.acme).await.unwrap(), Outcome::Done);
-    assert_eq!(ams1.get(w.acme, "logic:b1").await.unwrap().state, "paused");
-    assert_eq!(sin2.get(w.acme, "logic:b2").await.unwrap().state, "active");
-    let b = ResidencyBlock::of(
-        &home::read_home(&*w.global, w.acme)
-            .await
-            .unwrap()
-            .unwrap()
-            .raw,
-    )
-    .unwrap();
-    assert_eq!(b.state, "compliant", "{b:?}");
 }
 
 /// After a data centre's tags change, the loop recomputes every tenant

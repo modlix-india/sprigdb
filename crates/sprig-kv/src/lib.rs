@@ -30,7 +30,6 @@ pub mod api;
 pub mod geo;
 pub mod layout;
 pub mod sql;
-pub mod sweep;
 pub mod time;
 
 pub use layout::{DistRule, KeyType, Namespace};

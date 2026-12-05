@@ -580,6 +580,40 @@ fn log_err(what: &str, e: raft_engine::Error) -> SprigError {
     SprigError::internal(format!("commit log: {what} failed")).with_source(e)
 }
 
+/// How long [`open_engine`] waits for the directory's lock to come free.
+const DIR_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Opens raft-engine on `rcfg.dir`, waiting up to [`DIR_LOCK_WAIT`] while
+/// its directory lock is held (SE1555).
+///
+/// raft-engine locks the directory with `flock` on a `LOCK` file, and such a
+/// lock belongs to the open file, not to the descriptor: a child process
+/// started by any thread of this process (`fork` or `posix_spawn`) holds a
+/// copy of the descriptor until its `exec` closes it, so the lock of a log
+/// just dropped can outlive the drop by that long. A reopen in that window
+/// was refused ("another instance is using this directory"). The lock is
+/// taken before raft-engine reads anything, so a refused open has no
+/// effect; a second live instance is still refused, after the wait.
+fn open_engine(rcfg: &raft_engine::Config, fs: &Arc<LogFs>) -> Result<raft_engine::Engine<LogFs>> {
+    let deadline = Instant::now() + DIR_LOCK_WAIT;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match raft_engine::Engine::open_with_file_system(rcfg.clone(), Arc::clone(fs)) {
+            Err(e) if dir_locked(&e) && Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            r => return r.map_err(|e| log_err("open", e)),
+        }
+    }
+}
+
+/// Whether raft-engine refused to open because its directory lock is held.
+fn dir_locked(e: &raft_engine::Error) -> bool {
+    e.to_string()
+        .contains("another instance is using this directory")
+}
+
 /// The raft-engine group that carries sync markers. No unit may use it
 /// ([`Consensus::propose`] refuses it) and replay skips it. It never holds
 /// entries or values: a marker deletes a key it never wrote, so its memtable
@@ -632,8 +666,7 @@ impl LocalLog {
             ..raft_engine::Config::default()
         };
         let fs = Arc::new(LogFs::new(cfg.sync, cfg.sim.clone()));
-        let engine =
-            raft_engine::Engine::open_with_file_system(rcfg, fs).map_err(|e| log_err("open", e))?;
+        let engine = open_engine(&rcfg, &fs)?;
         let sh = Arc::new(Shared {
             engine,
             sm,

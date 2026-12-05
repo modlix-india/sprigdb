@@ -7,12 +7,8 @@
 //! stack:
 //!
 //! - a tenant made by the controller: `SPRIG_IDENTITY_TENANT` (name) and
-//!   `SPRIG_IDENTITY_TENANT_ID`, its catalog on `SPRIG_TEST_MARIADB_SINGLE`
-//!   (`mysql://root:sprig-dev-root@127.0.0.1:13301`), its directory in
-//!   `SPRIG_TEST_ETCD` (`http://127.0.0.1:2379`);
-//! - auth changes go to gateway A's engine through its peer service
-//!   (`SPRIG_IDENTITY_CATALOG_NODE`); the two gateways must share one
-//!   engine node for B to see them;
+//!   `SPRIG_IDENTITY_TENANT_ID`, its directory in `SPRIG_TEST_ETCD`
+//!   (`http://127.0.0.1:2379`);
 //! - two gateways of this build in catalog mode: A on
 //!   `SPRIG_IDENTITY_GW_A` (MySQL persona, default 15306) and
 //!   `SPRIG_IDENTITY_GW_A_MARIA` (MariaDB persona, 15307), B on
@@ -21,7 +17,7 @@
 //! The address-limit case runs last: it leaves 127.0.0.1 refused on A for
 //! `auth.ip_block_seconds` (300 s by default).
 //!
-//! **On the storage engine** (`SPRIG_IDENTITY_ENGINE=1`): no MariaDB. A and
+//! **On the storage engine** (the only backend): no MariaDB. A and
 //! B are two replicas of the tenant's unit; auth changes go through the
 //! catalog peer service routed by tenant to the unit's leader (the DC
 //! tier `SPRIG_IDENTITY_DC`, default `dc-a`, on `SPRIG_TEST_ETCD`), and B
@@ -43,17 +39,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool, SslOpts};
+use mysql_async::{Conn, OptsBuilder, SslOpts};
 use sprig_auth::admin::{self, NewUser, SetPassword};
 use sprig_auth::policy::AccountClauses;
 use sprig_catalog::records::remote::RemoteRecords;
 use sprig_catalog::settings::{FixedEtcd, SetRequest, Target};
 use sprig_catalog::{
-    AllowAll, AuthCatalog, CatalogEndpoint, DirectoryAllocator, LogDecisions, MariaBackend,
-    MariaCatalog, RecBackend, StaticLocator, Store, TenantSettingsWriter, Versioner,
+    AllowAll, AuthCatalog, DirectoryAllocator, LogDecisions, MariaCatalog, RecBackend,
+    TenantSettingsWriter, Versioner,
 };
 use sprig_common::ids::{DcId, TenantId, UserId};
-use sprig_common::names::SchemaName;
 use sprig_common::time::SystemClock;
 use sprig_meta::{EtcdConfig, EtcdStore, MetaStore, Tier};
 use sprig_settings::{MemSettings, Registry, SettingChange, Value};
@@ -68,11 +63,11 @@ fn env(k: &str, default: &str) -> String {
 struct World {
     tenant: String,
     tid: TenantId,
-    /// The MariaDB catalog (tenant settings); `None` on the engine.
+    /// The catalog for tenant settings: `None` (not written here, so the
+    /// strength check is skipped).
     cat: Option<MariaCatalog>,
-    /// Auth changes: the engine node's catalog records, through gateway
-    /// A's peer service (`SPRIG_IDENTITY_CATALOG_NODE`, default
-    /// 127.0.0.1:7403).
+    /// Auth changes: the catalog peer service, routed by tenant to the
+    /// unit's leader.
     auth: AuthCatalog,
     global: Arc<dyn MetaStore>,
     a: u16,
@@ -233,55 +228,19 @@ async fn world() -> Option<World> {
         env("SPRIG_IDENTITY_GW_A_MARIA", "15307").parse().unwrap(),
         env("SPRIG_IDENTITY_GW_B", "15316").parse().unwrap(),
     );
-    if std::env::var("SPRIG_IDENTITY_ENGINE").ok().as_deref() == Some("1") {
-        let dc = DcId::new(env("SPRIG_IDENTITY_DC", "dc-a")).unwrap();
-        let dc_store: Arc<dyn MetaStore> =
-            Arc::new(EtcdStore::connect(Tier::Dc(dc), &etcd).await.unwrap());
-        let auth = Versioner::new(
-            RecBackend::new(Arc::new(RemoteRecords::new(Some(dc_store), None))),
-            Arc::new(DirectoryAllocator::new(Arc::clone(&global))),
-        );
-        return Some(World {
-            tenant,
-            tid,
-            cat: None,
-            auth,
-            global,
-            a: ports.0,
-            a_maria: ports.1,
-            b: ports.2,
-        });
-    }
-    let url = env(
-        "SPRIG_TEST_MARIADB_SINGLE",
-        "mysql://root:sprig-dev-root@127.0.0.1:13301",
-    );
-    let pool = Pool::new(mysql_async::Opts::from_url(&url).unwrap());
-    let schema = SchemaName::catalog(tid).to_string();
-    let locator = StaticLocator::new()
-        .with(
-            tid,
-            CatalogEndpoint {
-                pool,
-                store: Store::new(&schema),
-            },
-        )
-        .shared();
-    let cat = Versioner::new(
-        MariaBackend::new(locator),
-        Arc::new(DirectoryAllocator::new(Arc::clone(&global))),
-    );
+    // The storage engine is the only backend (SE1720): the MariaDB
+    // catalog mode (`SPRIG_TEST_MARIADB_SINGLE`) is gone.
+    let dc = DcId::new(env("SPRIG_IDENTITY_DC", "dc-a")).unwrap();
+    let dc_store: Arc<dyn MetaStore> =
+        Arc::new(EtcdStore::connect(Tier::Dc(dc), &etcd).await.unwrap());
     let auth = Versioner::new(
-        RecBackend::new(Arc::new(RemoteRecords::at(
-            env("SPRIG_IDENTITY_CATALOG_NODE", "127.0.0.1:7403"),
-            None,
-        ))),
+        RecBackend::new(Arc::new(RemoteRecords::new(Some(dc_store), None))),
         Arc::new(DirectoryAllocator::new(Arc::clone(&global))),
     );
     Some(World {
         tenant,
         tid,
-        cat: Some(cat),
+        cat: None,
         auth,
         global,
         a: ports.0,

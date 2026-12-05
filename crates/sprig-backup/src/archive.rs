@@ -307,15 +307,21 @@ impl std::fmt::Debug for Archiver {
     }
 }
 
-/// Whether a unit is a tenant's own (the node unit and the reserved
-/// tenant's are not archived). A tenant's shard units and partition
-/// groups aren't either, until N2 M17 archives every unit under its
-/// tenant (SE1690): read as tenants of their own, which don't exist, they
-/// stalled the archive. Restores of a tenant that has them are refused
-/// ([`crate::units`]).
+/// Whether a unit is archived: a tenant's own unit, its shard units and
+/// its stream partition groups (SE1677). The node unit and the reserved
+/// tenant's are not.
 #[must_use]
 pub fn is_tenant_unit(u: UnitId) -> bool {
-    u != NODE_UNIT && u.0 != keys::META_TENANT && crate::units::owner(u).is_none()
+    u != NODE_UNIT && u.0 != keys::META_TENANT
+}
+
+/// The tenant a unit is archived under: a shard unit's or partition
+/// group's tenant, else the unit itself (a tenant's own unit). Each unit's
+/// segments and head live under its tenant's location and key
+/// (`t<tenant>/log/u<unit>/`), so a tenant's archive holds all of them.
+#[must_use]
+pub fn tenant_of(u: UnitId) -> u64 {
+    crate::units::owner(u).map_or(u.0, |(t, _)| t)
 }
 
 impl Archiver {
@@ -448,13 +454,6 @@ impl Archiver {
         let mut set = Vec::new();
         for (u, applied) in engine.units() {
             if !is_tenant_unit(u) {
-                // A shard unit or partition group held by an earlier build
-                // (SE1690): let its log go, as for a tenant with backups off.
-                if crate::units::owner(u).is_some()
-                    && engine.log_floor_of(u, FLOOR).is_some_and(|f| f < applied)
-                {
-                    set.push((u, applied));
-                }
                 continue;
             }
             let floor = engine.log_floor_of(u, FLOOR);
@@ -511,7 +510,7 @@ impl Archiver {
                     continue;
                 }
             }
-            match target_for(u.0) {
+            match target_for(tenant_of(u)) {
                 Ok(Some(t)) => {
                     targets.insert(u, t);
                 }
@@ -578,7 +577,7 @@ impl Archiver {
                         floor = f;
                         if gap {
                             report.gaps.push(u.0);
-                            lock(&self.rebase).insert(u.0);
+                            lock(&self.rebase).insert(tenant_of(u));
                         }
                     }
                     Ok(None) => continue,
@@ -623,7 +622,7 @@ impl Archiver {
                     report.bytes += bytes;
                     if gap {
                         report.gaps.push(u.0);
-                        lock(&self.rebase).insert(u.0);
+                        lock(&self.rebase).insert(tenant_of(u));
                     }
                     lock(&self.waiting).remove(&u);
                     self.clear_stall(u);
@@ -766,7 +765,7 @@ impl Archiver {
                 s.gap = Some((first, applied));
             }
         }
-        lock(&self.rebase).insert(u.0);
+        lock(&self.rebase).insert(tenant_of(u));
         lock(&self.let_go).0 += 1;
         report.leader_floors_let_go += 1;
         report.gaps.push(u.0);
@@ -799,7 +798,9 @@ impl Archiver {
     ) -> Result<Option<(u64, bool)>> {
         let head = match read_head(target, keys, u)? {
             Some(h) => Some(h),
-            None => segments(target, u.0, u.0)?.last().map(|(_, last, _)| *last),
+            None => segments(target, tenant_of(u), u.0)?
+                .last()
+                .map(|(_, last, _)| *last),
         };
         match head {
             Some(h) if h > floor && h > applied => Ok(None),
@@ -838,7 +839,7 @@ impl Archiver {
         mut floor: u64,
         applied: u64,
     ) -> Result<(u64, u64, u64, bool)> {
-        let key = keys.key_for(u.0)?;
+        let key = keys.key_for(tenant_of(u))?;
         let replicated = engine.is_replicated_unit(u);
         let (mut segs, mut n, mut bytes, mut gap) = (0u64, 0u64, 0u64, false);
         // Indexes per read, sized from the entries read so far so that one
@@ -940,7 +941,7 @@ impl Archiver {
                 break 'segments;
             }
             let first = floor + 1;
-            let name = segment_name(u.0, u.0, first, last);
+            let name = segment_name(tenant_of(u), u.0, first, last);
             let entries = seg.len() as u64;
             let len = segment_len(&seg);
             let sealed = key.seal_built(&name, len, |out| encode_segment_into(out, u.0, seg))?;
@@ -990,11 +991,11 @@ pub fn read_head(
     keys: &dyn KeyProvider,
     u: UnitId,
 ) -> Result<Option<u64>> {
-    let name = crate::head_name(u.0, u.0);
+    let name = crate::head_name(tenant_of(u), u.0);
     let Some(sealed) = target.get(&name)? else {
         return Ok(None);
     };
-    let key = keys.key_for(u.0)?;
+    let key = keys.key_for(tenant_of(u))?;
     let b = key.open(&name, &sealed)?;
     let arr: [u8; 8] = b
         .as_slice()
@@ -1009,8 +1010,33 @@ fn write_head(
     u: UnitId,
     last: u64,
 ) -> Result<()> {
-    let name = crate::head_name(u.0, u.0);
+    let name = crate::head_name(tenant_of(u), u.0);
     target.put(&name, &key.seal(&name, &last.to_be_bytes())?)
+}
+
+/// Every unit with archived segments under `tenant`'s location
+/// (`t<tenant>/log/u<unit>/`), in id order: its own unit, and its shard
+/// units and partition groups (SE1677).
+///
+/// # Errors
+/// The storage failed.
+pub fn archived_units(target: &dyn BackupTarget, tenant: u64) -> Result<Vec<u64>> {
+    let prefix = format!("t{tenant}/log/u");
+    let mut out: Vec<u64> = target
+        .list(&prefix)?
+        .into_iter()
+        .filter_map(|n| {
+            let rest = n.strip_prefix(&prefix)?;
+            let (unit, file) = rest.split_once('/')?;
+            std::path::Path::new(file)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("seg"))
+                .then(|| unit.parse().ok())?
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 /// The archived segments of `unit` of `tenant`: (first, last, name), by

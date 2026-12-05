@@ -11,11 +11,29 @@
 //! above 50% of replication.max_offset_ms: warn (ClockOffsetHigh alert)
 //! above 80% against a majority of the peers: lead nothing (hand every
 //!   unit away, never ask for leadership) until back under 50%
+//! out of bounds (as above) while replication.global_snapshot is on:
+//!   also serve nothing (sprig_node_clock_not_serving 1) until back under
+//!   50% or the setting is off; looked at every round, even one with no
+//!   peer answering
 //! ```
 //!
-//! Reads at a timestamp across shards will exit the node instead; until then the
-//! node's own commits only need its clock to move forward (the HLC), so
-//! stepping down is enough to keep leases honest.
+//! **Not serving (N2 M12 step 8, N2P-4, SE1610).** Reads at one timestamp
+//! across nodes (`UnitPeer`) are right only while every node's clock is
+//! within `replication.max_offset_ms`, so with `replication.global_snapshot`
+//! on a node out of bounds stops serving rather than exiting (a restart loop
+//! under Kubernetes would not fix a clock): new statements are refused with
+//! 38702 `ER_SPRIG_CLOCK_OFFSET` at admission ([`check_serving`], called by
+//! `limits`; a `ROLLBACK` still passes), sessions close at their next
+//! command (`CloseReason::ClockOffset`, marked by `forward::watch`; inside a
+//! transaction too, which rolls back; never mid-commit), `UnitPeer` reads
+//! for other nodes are refused (retryable: the reader looks for the unit's
+//! new leader), and leaderships go as above. The other protocols (SE1820):
+//! Kafka requests naming an engine topic get `NOT_LEADER_OR_FOLLOWER`
+//! (`kafka::engine`), AMQP connections served here are closed with
+//! `CONNECTION_FORCED` (`amqp`), and reader logins (`<db>@replica`, MySQL and
+//! Redis) are sent to another copy at login (`forward::serves_readers`). The
+//! process keeps running and serves again under 50%. With the setting off
+//! nothing changes: the node only leads nothing, as before M12.
 //!
 //! `SPRIGDB_TEST_CLOCK_OFFSET_MS` (test clusters only: honoured with
 //! `SPRIGDB_ENGINE_INSECURE_CLUSTER=true`, SE1606) moves this node's whole
@@ -31,6 +49,7 @@
 //! (the engine's own time and the HLC are not changed).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,6 +58,7 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use sprig_common::{SprigCode, SprigError};
 use sprig_meta::{ListOpts, MetaStore, Record, Versioned};
 use sprig_settings::{Apply, HardBounds, Scopes, Setting};
 
@@ -53,7 +73,7 @@ pub static MAX_OFFSET_MS: Setting<u64> = Setting {
     apply: Apply::Live,
     operator_only: true,
     owner: 61,
-    doc: "Largest clock offset between nodes; above half a node warns, above 80% it leads nothing",
+    doc: "Largest clock offset between nodes; above half a node warns, above 80% it leads nothing (and, with replication.global_snapshot on, serves nothing: 38702) until back under half",
 };
 sprig_settings::register!(MAX_OFFSET_MS);
 
@@ -94,6 +114,136 @@ pub fn report() -> serde_json::Value {
 /// This node's clock as it reads it (with the fault-test skew).
 fn local_us() -> i64 {
     unix_us() + skew_us()
+}
+
+/// Whether this node serves nothing now (its clock, with
+/// `replication.global_snapshot` on).
+static NOT_SERVING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`not_serving`]'s answer on this thread, in place of the node's.
+    static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this node serves nothing now: its clock is out of bounds while
+/// `replication.global_snapshot` is on. One relaxed load: statement
+/// admission asks it every time.
+#[must_use]
+pub fn not_serving() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCED.with(std::cell::Cell::get) {
+        return v;
+    }
+    NOT_SERVING.load(Ordering::Relaxed)
+}
+
+/// Tests: makes [`not_serving`] answer `v` on this thread (`None`: the
+/// node's own state again).
+#[cfg(test)]
+pub(crate) fn force_not_serving(v: Option<bool>) {
+    FORCED.with(|c| c.set(v));
+}
+
+/// The refusal while this node serves nothing (38702, retryable).
+#[must_use]
+pub fn refusal() -> SprigError {
+    SprigError::new(
+        SprigCode::ClockOffset,
+        "this node's clock is off from the other nodes' by more than the allowed offset \
+         (replication.max_offset_ms), so it serves nothing until its clock is back; \
+         reconnect through another node and retry",
+    )
+}
+
+/// `Err(38702)` while this node serves nothing, counted in
+/// `sprig_node_clock_refused_total` under `what` (`statement`,
+/// `unit_peer`, `kafka`).
+///
+/// # Errors
+/// [`refusal`], while [`not_serving`].
+pub fn check_serving(what: &'static str) -> sprig_common::Result<()> {
+    if !not_serving() {
+        return Ok(());
+    }
+    metrics::counter!("sprig_node_clock_refused_total", "what" => what).increment(1);
+    Err(refusal())
+}
+
+/// One round's conclusion about this node's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    /// This node's offset (µs; positive: ahead of the others).
+    pub offset_us: i64,
+    /// Beyond half the bound: warn.
+    pub high: bool,
+    /// Out of bounds: lead nothing (and, with `replication.global_snapshot`
+    /// on, serve nothing). Entered beyond 80% of the bound against a
+    /// majority of the peers; left under half the bound.
+    pub bad: bool,
+}
+
+/// What a round concludes from the peers' offsets (µs) with the bound
+/// `max_us`, given whether the node was out of bounds after the last one
+/// (the hysteresis: in at 80% against a majority, out under 50%).
+#[must_use]
+pub fn verdict(peer_offsets: &[i64], max_us: i64, was_bad: bool) -> Verdict {
+    let (mine, beyond) = judge(peer_offsets, max_us * 8 / 10);
+    let high = mine.abs() > max_us / 2;
+    Verdict {
+        offset_us: mine,
+        high,
+        bad: if was_bad { high } else { beyond },
+    }
+}
+
+/// Whether a node out of bounds (`bad`) stops serving: only with
+/// `replication.global_snapshot` on. Off, it only leads nothing.
+#[must_use]
+pub const fn stops_serving(bad: bool, global_snapshot: bool) -> bool {
+    bad && global_snapshot
+}
+
+/// `replication.global_snapshot` as the engine's switch takes it:
+/// `SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on|off` first, then the setting (the same
+/// rule as `unit_peer::start`).
+fn global_snapshot_on() -> bool {
+    let env = std::env::var(crate::unit_peer::GLOBAL_SNAPSHOT_VAR).ok();
+    match env.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true") => {
+            true
+        }
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") => {
+            false
+        }
+        _ => super::setting(&crate::unit_peer::GLOBAL_SNAPSHOT),
+    }
+}
+
+/// Sets whether this node serves nothing; logs and says whether it changed.
+fn set_not_serving(stop: bool, offset_us: i64, max_us: i64) -> bool {
+    metrics::gauge!("sprig_node_clock_not_serving").set(if stop { 1.0 } else { 0.0 });
+    if NOT_SERVING.swap(stop, Ordering::Relaxed) == stop {
+        return false;
+    }
+    if stop {
+        tracing::error!(
+            offset_ms = offset_us / 1000,
+            max_offset_ms = max_us / 1000,
+            "this node's clock is beyond 80% of the allowed offset and replication.global_snapshot is on: \
+             it serves nothing (new statements and UnitPeer reads get 38702, sessions close at their next \
+             statement) and leads no units until its clock is back under half the allowed offset"
+        );
+    } else {
+        tracing::warn!(
+            offset_ms = offset_us / 1000,
+            max_offset_ms = max_us / 1000,
+            clock_bad = nodes::clock_bad(),
+            "this node serves statements again: its clock is back under half the allowed offset, \
+             or replication.global_snapshot is off"
+        );
+    }
+    true
 }
 
 /// Offsets seen per peer, newest last.
@@ -200,6 +350,7 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
         let mut endpoints: BTreeMap<u64, String> = BTreeMap::new();
         let mut listed: Option<Instant> = None;
         let mut warned: Option<Instant> = None;
+        let mut last_us = 0i64;
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
@@ -227,42 +378,54 @@ pub(super) fn start(dc: std::sync::Arc<dyn MetaStore>, stop: sprig_common::Cance
                     offsets.push(m);
                 }
             }
-            if offsets.is_empty() {
-                continue;
-            }
             let max_us = i64::try_from(super::setting(&MAX_OFFSET_MS)).unwrap_or(250) * 1000;
-            let (mine, beyond) = judge(&offsets, max_us * 8 / 10);
-            #[allow(clippy::cast_precision_loss)]
-            let secs = mine.abs() as f64 / 1e6;
-            metrics::gauge!("sprig_node_clock_offset_seconds").set(secs);
-            let high = mine.abs() > max_us / 2;
-            if high && warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                warned = Some(Instant::now());
-                tracing::warn!(
-                    offset_ms = mine / 1000,
-                    max_offset_ms = max_us / 1000,
-                    "this node's clock is off from the other nodes' by more than half the allowed offset; check its time sync"
-                );
+            if !offsets.is_empty() {
+                last_us = judge_round(&offsets, max_us, &mut warned);
             }
-            // Out of bounds against a majority: lead nothing. Back in
-            // under half the bound: lead again.
-            let bad = if nodes::clock_bad() { high } else { beyond };
-            if nodes::set_clock_bad(bad) {
-                if bad {
-                    tracing::error!(
-                        offset_ms = mine / 1000,
-                        max_offset_ms = max_us / 1000,
-                        "this node's clock is beyond 80% of the allowed offset: it leads no units until its clock is back"
-                    );
-                } else {
-                    tracing::warn!(
-                        offset_ms = mine / 1000,
-                        "this node's clock is back within bounds: it leads units again"
-                    );
-                }
-            }
+            // Every round, so the setting turned on or off takes effect
+            // even while no peer answers.
+            let stop = stops_serving(nodes::clock_bad(), global_snapshot_on());
+            set_not_serving(stop, last_us, max_us);
         }
     });
+}
+
+/// One round with answers: the gauge, the warning, and whether the node is
+/// out of bounds. Returns this node's offset (µs).
+fn judge_round(offsets: &[i64], max_us: i64, warned: &mut Option<Instant>) -> i64 {
+    let Verdict {
+        offset_us: mine,
+        high,
+        bad,
+    } = verdict(offsets, max_us, nodes::clock_bad());
+    #[allow(clippy::cast_precision_loss)]
+    let secs = mine.abs() as f64 / 1e6;
+    metrics::gauge!("sprig_node_clock_offset_seconds").set(secs);
+    if high && warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *warned = Some(Instant::now());
+        tracing::warn!(
+            offset_ms = mine / 1000,
+            max_offset_ms = max_us / 1000,
+            "this node's clock is off from the other nodes' by more than half the allowed offset; check its time sync"
+        );
+    }
+    // Out of bounds against a majority: lead nothing. Back in
+    // under half the bound: lead again.
+    if nodes::set_clock_bad(bad) {
+        if bad {
+            tracing::error!(
+                offset_ms = mine / 1000,
+                max_offset_ms = max_us / 1000,
+                "this node's clock is beyond 80% of the allowed offset: it leads no units until its clock is back"
+            );
+        } else {
+            tracing::warn!(
+                offset_ms = mine / 1000,
+                "this node's clock is back within bounds: it leads units again"
+            );
+        }
+    }
+    mine
 }
 
 #[cfg(test)]
@@ -288,6 +451,75 @@ mod tests {
         ))
         .unwrap();
         assert!((unix_us() / 1000 - engine_ms).abs() < 1_000);
+    }
+
+    /// The default bound, 250 ms, in µs: 80% is 200 ms, half 125 ms.
+    const MAX: i64 = 250_000;
+
+    #[test]
+    fn a_node_stops_beyond_80_percent_against_a_majority() {
+        // Both peers find this node 201 ms ahead: out of bounds.
+        let v = verdict(&[-201_000, -201_500], MAX, false);
+        // Of two peers the median is the upper one (-201 ms).
+        assert_eq!(v.offset_us, 201_000);
+        assert!(v.high && v.bad);
+        assert!(stops_serving(v.bad, true));
+        // 199 ms: warned about, still serving.
+        let v = verdict(&[-199_000, -199_000], MAX, false);
+        assert!(v.high && !v.bad);
+        assert!(!stops_serving(v.bad, true));
+        // Behind by as much counts the same.
+        assert!(verdict(&[260_000, 255_000, 270_000], MAX, false).bad);
+        // One peer of three far off is that peer's clock, not this node's.
+        let v = verdict(&[-300_000, -1_000, 2_000], MAX, false);
+        assert!(!v.bad && !v.high);
+        // One of two beyond is not a majority.
+        assert!(!verdict(&[-300_000, -100_000], MAX, false).bad);
+    }
+
+    #[test]
+    fn a_stopped_node_serves_again_only_under_half_the_bound() {
+        // Stopped: 150 ms (60%) keeps it stopped.
+        let v = verdict(&[-150_000, -150_000], MAX, true);
+        assert!(v.bad);
+        assert!(stops_serving(v.bad, true));
+        // 120 ms (48%): serves again.
+        let v = verdict(&[-120_000, -120_000], MAX, true);
+        assert!(!v.bad);
+        assert!(!stops_serving(v.bad, true));
+        // Not stopped: 150 ms doesn't stop it (in only at 80%).
+        assert!(!verdict(&[-150_000, -150_000], MAX, false).bad);
+        // A smaller bound moves both lines: 100 ms of 100 ms stops it.
+        assert!(verdict(&[-100_000, -100_000], 100_000, false).bad);
+        assert!(!verdict(&[-49_000, -49_000], 100_000, true).bad);
+    }
+
+    #[test]
+    fn with_global_snapshot_off_an_out_of_bounds_node_still_serves() {
+        assert!(!stops_serving(true, false));
+        assert!(!stops_serving(false, false));
+        assert!(!stops_serving(false, true));
+        assert!(stops_serving(true, true));
+    }
+
+    #[test]
+    fn a_node_that_serves_nothing_refuses_with_38702() {
+        force_not_serving(Some(true));
+        let e = check_serving("statement").unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::ClockOffset));
+        assert_eq!(e.protocol().mysql_errno, 38702);
+        assert!(e.retryable);
+        // UnitPeer's answer: retryable UNAVAILABLE, so a reader on another
+        // node looks for the unit's new leader.
+        let st = sprig_api::status::to_status(&check_serving("unit_peer").unwrap_err());
+        assert_eq!(st.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            sprig_api::status::from_status(&st).code(),
+            Some(SprigCode::ClockOffset)
+        );
+        force_not_serving(Some(false));
+        assert!(check_serving("statement").is_ok());
+        force_not_serving(None);
     }
 
     #[test]

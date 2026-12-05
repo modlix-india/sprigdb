@@ -20,6 +20,10 @@ use crate::admin::types::SettingContextQuery;
 use crate::settings_admin::SettingsAdmin;
 use crate::tree::TenantState;
 
+/// The end of an approvals item's target that reports a failed lookup
+/// build's duplicates (`t<tenant>/o<owner>/lookup/<key>/duplicates`).
+const LOOKUP_DUPLICATES_SUFFIX: &str = "/duplicates";
+
 /// `GET /admin/v1/recommendations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -624,7 +628,7 @@ impl RecommendationsService {
                 ),
             };
         // A lookup build's duplicates, which only a person can fix.
-        let duplicates = target.ends_with(sprig_shard::lookup::admin::DUPLICATES_TARGET_SUFFIX);
+        let duplicates = target.ends_with(LOOKUP_DUPLICATES_SUFFIX);
         let kind = Kind::parse(&kind)
             .filter(|k| {
                 *k == Kind::VectorAnn

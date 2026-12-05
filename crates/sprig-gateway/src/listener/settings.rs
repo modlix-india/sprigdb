@@ -77,6 +77,7 @@ client_cert!("bolt", BOLT_CLIENT_CERT);
 client_cert!("kafka", KAFKA_CLIENT_CERT);
 client_cert!("amqp", AMQP_CLIENT_CERT);
 client_cert!("amqps", AMQPS_CLIENT_CERT);
+client_cert!("native", NATIVE_CLIENT_CERT);
 
 /// `tls.bundles.default.client_ca_path`.
 pub static DEFAULT_BUNDLE_CLIENT_CA: Setting<Text> = Setting {
@@ -251,10 +252,21 @@ listener!(
     AMQPS_CERT
 );
 
+listener!(
+    "native",
+    "0.0.0.0:54726",
+    false,
+    "required",
+    NATIVE_BIND,
+    NATIVE_ENABLED,
+    NATIVE_TLS,
+    NATIVE_CERT
+);
+
 /// Every client listener the manager runs. Telemetry (9180) is bound by the
 /// `sprigdb` binary before the role starts, and the peer listener (7403,
 /// fixed mutual TLS) is the peer service's own.
-pub static LISTENERS: [ListenerKeys; 10] = [
+pub static LISTENERS: [ListenerKeys; 11] = [
     ListenerKeys {
         name: "mysql",
         protocol: Protocol::MySql84,
@@ -344,6 +356,15 @@ pub static LISTENERS: [ListenerKeys; 10] = [
         tls: &AMQPS_TLS,
         cert: &AMQPS_CERT,
         client_cert: &AMQPS_CLIENT_CERT,
+    },
+    ListenerKeys {
+        name: "native",
+        protocol: Protocol::Native,
+        bind: &NATIVE_BIND,
+        enabled: &NATIVE_ENABLED,
+        tls: &NATIVE_TLS,
+        cert: &NATIVE_CERT,
+        client_cert: &NATIVE_CLIENT_CERT,
     },
 ];
 

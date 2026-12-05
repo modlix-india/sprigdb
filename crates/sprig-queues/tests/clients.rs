@@ -6,7 +6,7 @@
 //! By default the server runs in process over the engine with the
 //! in-memory catalog; with `SPRIG_AMQP_ADDR` (and `SPRIG_AMQP_USER`,
 //! `SPRIG_AMQP_PASSWORD`) the same tests run against a gateway, whose
-//! engine stores messages in MariaDB.
+//! engine stores messages on the node's storage engine.
 
 #![allow(
     clippy::unwrap_used,

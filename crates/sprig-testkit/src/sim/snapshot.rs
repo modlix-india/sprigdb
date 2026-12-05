@@ -31,9 +31,14 @@
 //! follow the home, SE584), so every transaction runs there; clients on the
 //! other nodes forward to it over the simulated network (M7). With `spread`
 //! (seam S1a) the shards are owned round-robin by the three nodes, and with
-//! `global_snapshot` (seam S3, M12 steps 3–5) a transaction reads shards
-//! owned elsewhere at its read timestamp with an uncertainty window. Neither
-//! is available yet: a run asking for them fails at once.
+//! `global_snapshot` (seam S3, M12 steps 3–5, SE1612, SE1613) a reader's
+//! transaction runs on the home and reads shards owned elsewhere at its read
+//! timestamp on their owners (`Engine::read_at_keys` / `read_at_scan`, the
+//! engine side of `UnitPeer`), with the view's uncertainty window, restarting
+//! on an uncertainty conflict. Until S2 a transfer commits where both its
+//! shards are owned, so with `spread` transfers pick accounts on shards one
+//! node owns (shards 2 and 5 on the home make the commits across units).
+//! `spread` needs `global_snapshot` (reads of shards owned elsewhere).
 //!
 //! **The workload.** Writers transfer amounts between two accounts, on
 //! different shards most of the time (a commit across units), locking both
@@ -73,7 +78,11 @@ use sprig_engine::keys::{KeyPrefix, KeyRange, kind};
 use sprig_engine::log::{Durability, SimDisk, SyncMode};
 use sprig_engine::shards::{self, SplitCmd, SplitSpec, Target};
 use sprig_engine::txn::hlc::CommonClock;
-use sprig_engine::txn::{Dir, LockRequest, Locked, ReadMode, TxnOptions};
+use sprig_engine::txn::remote::uncertain_of;
+use sprig_engine::txn::{
+    CommitPath, Dir, DurableTicket, LockRequest, Locked, ReadAt, ReadMode, RemoteRead, ScanPage,
+    ScanReq, Txn, TxnOptions, UnitReader,
+};
 use sprig_engine::{Engine, EngineClock, EngineConfig, StoreKind, UnitId, WeakEngine};
 
 use super::clock::SIM_EPOCH_SECS;
@@ -126,10 +135,11 @@ pub struct SnapshotSimConfig {
     /// Share of transfers between accounts on different shards (commits
     /// across units).
     pub cross_shard: f64,
-    /// Shard owners spread over the nodes (seam S1a). Not available yet.
+    /// Shard owners spread over the nodes (seam S1a); needs
+    /// `global_snapshot`.
     pub spread: bool,
     /// Reads of shards owned elsewhere at one timestamp, with uncertainty
-    /// restarts (seam S3, M12 steps 3–5). Not available yet.
+    /// restarts (seam S3, M12 steps 3–5).
     pub global_snapshot: bool,
     /// For the checker's own test: point reads each in a transaction of
     /// their own (no common view), which the invariants must catch.
@@ -500,10 +510,10 @@ impl SnapshotCluster {
     /// # Errors
     /// A mode that isn't available yet, or an engine failed at setup.
     pub fn start(world: &World, cfg: SnapshotSimConfig) -> Result<Arc<Self>, String> {
-        if cfg.spread || cfg.global_snapshot {
+        if cfg.spread && !cfg.global_snapshot {
             return Err(
-                "sim::snapshot: spread shard owners (seam S1a) and reads at one timestamp across \
-                 nodes (seam S3) are not available yet"
+                "sim::snapshot: spread shard owners need reads at one timestamp across nodes \
+                 (global_snapshot)"
                     .into(),
             );
         }
@@ -545,8 +555,11 @@ impl SnapshotCluster {
         let shard_of: Vec<u32> = (0..cfg.accounts)
             .map(|id| spec.route(shards::route_hash(&id.to_be_bytes())))
             .collect();
-        // Every shard on the home node: today's rule (SE584).
-        let owners = vec![0; SHARDS.len()];
+        // Every shard on the home node: today's rule (SE584); spread: round
+        // robin (S1a).
+        let owners: Vec<usize> = (0..SHARDS.len())
+            .map(|i| if cfg.spread { i % n } else { 0 })
+            .collect();
         let c = Arc::new(Self {
             world: world.clone(),
             cfg,
@@ -748,6 +761,15 @@ impl SnapshotCluster {
     }
 
     /// The node that serves a transaction over `shards`: their owner when
+    /// one node owns them all (always, on today's paths), else, for a read
+    /// with the global snapshot, the home (the tenant's sessions run there,
+    /// M7).
+    fn read_coordinator(&self, shards: &[u32]) -> Option<usize> {
+        self.coordinator(shards)
+            .or_else(|| self.cfg.global_snapshot.then_some(0))
+    }
+
+    /// The node that serves a transaction over `shards`: their owner when
     /// one node owns them all (always, on today's paths).
     fn coordinator(&self, shards: &[u32]) -> Option<usize> {
         let owner = |s: u32| SHARDS.iter().position(|x| *x == s).map(|i| self.owners[i]);
@@ -861,14 +883,24 @@ impl SnapshotCluster {
     }
 
     /// Two different accounts, on different shards with the configured
-    /// chance (when the shards allow it).
+    /// chance (when the shards allow it). With spread owners, on shards one
+    /// node owns (a commit stays on one node until S2).
     fn pick_pair(&self, rng: &SimRng) -> (u64, u64) {
         let n = self.cfg.accounts.max(2);
         let a = rng.below(n);
         let want_cross = rng.chance(self.cfg.cross_shard);
+        let one_owner = |a: u64, b: u64| {
+            !self.cfg.spread || self.coordinator(&[self.shard(a), self.shard(b)]).is_some()
+        };
         for _ in 0..32 {
             let b = rng.below(n);
-            if b != a && (self.shard(a) != self.shard(b)) == want_cross {
+            if b != a && (self.shard(a) != self.shard(b)) == want_cross && one_owner(a, b) {
+                return (a, b);
+            }
+        }
+        for _ in 0..64 {
+            let b = rng.below(n);
+            if b != a && one_owner(a, b) {
                 return (a, b);
             }
         }
@@ -1046,7 +1078,7 @@ impl SnapshotCluster {
     async fn read(&self, r: u64, rng: &SimRng) {
         let client = self.client_node(r);
         let all: Vec<u32> = SHARDS.to_vec();
-        let Some(coord) = self.coordinator(&all) else {
+        let Some(coord) = self.read_coordinator(&all) else {
             return;
         };
         // True time at which the client asked: every transfer acknowledged
@@ -1115,7 +1147,61 @@ impl SnapshotCluster {
         style: u64,
         rng: &SimRng,
     ) -> Result<BTreeMap<u64, Row>, StepError> {
-        let mut t = e.begin(TxnOptions::default())?;
+        if !self.cfg.global_snapshot {
+            let mut t = e.begin(TxnOptions::default())?;
+            let seen = self.read_in(coord, e, inc, style, rng, &mut t).await?;
+            t.rollback();
+            return Ok(seen);
+        }
+        // With the global snapshot: shards owned elsewhere are read on
+        // their owners at the view's timestamp; an uncertainty conflict
+        // restarts the read (one statement, nothing returned yet).
+        let path: Arc<dyn CommitPath> = Arc::new(SimPath {
+            local: e.clone(),
+            coord,
+            world: self.world.clone(),
+            members: self.members.clone(),
+            owners: self.owners.clone(),
+            max_offset_ms: self.cfg.max_offset_ms.unsigned_abs(),
+        });
+        let mut t = Txn::begin_on(path, TxnOptions::default());
+        loop {
+            match self.read_in(coord, e, inc, style, rng, &mut t).await {
+                Ok(seen) => {
+                    t.rollback();
+                    return Ok(seen);
+                }
+                Err(StepError::Engine(x)) if t.restart_pending() => {
+                    // The restart waits (real time) for commits at or below
+                    // the new view here; one held open across units would
+                    // stall the simulator's thread: fail the read instead.
+                    if let Some(u) = uncertain_of(&x) {
+                        let sh = e.txn_shared();
+                        sh.observe(u.ts);
+                        if sh.visible_ts() < u.ts {
+                            return Err(StepError::Gone(
+                                "a commit at or below the restarted view is still open here",
+                            ));
+                        }
+                    }
+                    t.restart_statement()?;
+                    lock(&self.stats).uncertainty_restarts += 1;
+                }
+                Err(x) => return Err(x),
+            }
+        }
+    }
+
+    /// One attempt of [`SnapshotCluster::read_on`]'s reads in `t`.
+    async fn read_in(
+        &self,
+        coord: usize,
+        e: &Engine,
+        inc: u64,
+        style: u64,
+        rng: &SimRng,
+        t: &mut Txn,
+    ) -> Result<BTreeMap<u64, Row>, StepError> {
         let mut seen = BTreeMap::new();
         let mut put = |key: &[u8], v: &[u8]| -> Result<(), StepError> {
             let id = key
@@ -1138,8 +1224,7 @@ impl SnapshotCluster {
                     self.step_on(coord, inc).await?;
                     let k = account_key(id);
                     if self.cfg.torn_reads {
-                        t.rollback();
-                        t = e.begin(TxnOptions::default())?;
+                        std::mem::replace(t, e.begin(TxnOptions::default())?).rollback();
                     }
                     if let Some(v) = t.get(&k, ReadMode::Snapshot)?.expect_ready()? {
                         put(&k, &v)?;
@@ -1167,7 +1252,6 @@ impl SnapshotCluster {
             }
         }
         self.step_on(coord, inc).await?;
-        t.rollback();
         Ok(seen)
     }
 
@@ -1377,6 +1461,172 @@ impl SnapshotCluster {
 }
 
 /// The read's rows and the transfers that wrote them, for a failure report.
+/// A reader's commit path on the home with the global snapshot: the home's
+/// engine, except that shards owned elsewhere are read on their owners
+/// ([`SimReader`]).
+struct SimPath {
+    local: Engine,
+    coord: usize,
+    world: World,
+    members: Vec<Arc<Member>>,
+    owners: Vec<usize>,
+    max_offset_ms: u64,
+}
+
+impl SimPath {
+    fn owner_of(&self, unit: u64) -> Option<usize> {
+        let (t, shard) = shards::shard_of_unit(UnitId(unit))?;
+        if t != TENANT {
+            return None;
+        }
+        SHARDS
+            .iter()
+            .position(|s| *s == shard)
+            .map(|i| self.owners[i])
+    }
+}
+
+impl CommitPath for SimPath {
+    fn store(&self) -> &dyn sprig_engine::store::SortedStore {
+        CommitPath::store(&self.local)
+    }
+    fn shared(&self) -> &sprig_engine::txn::TxnShared {
+        self.local.txn_shared()
+    }
+    fn propose(
+        &self,
+        payload: Vec<u8>,
+        durability: Option<Durability>,
+    ) -> sprig_common::Result<DurableTicket> {
+        CommitPath::propose(&self.local, payload, durability)
+    }
+    fn applied_index(&self) -> u64 {
+        CommitPath::applied_index(&self.local)
+    }
+    fn unit_id(&self) -> u64 {
+        CommitPath::unit_id(&self.local)
+    }
+    fn unit_of(&self, key: &[u8]) -> u64 {
+        CommitPath::unit_of(&self.local, key)
+    }
+    fn notes_unit(&self) -> u64 {
+        CommitPath::notes_unit(&self.local)
+    }
+    fn propose_many(
+        &self,
+        parts: Vec<(u64, Vec<u8>)>,
+        durability: Option<Durability>,
+    ) -> sprig_common::Result<Vec<DurableTicket>> {
+        CommitPath::propose_many(&self.local, parts, durability)
+    }
+    fn propose_led(
+        &self,
+        unit: u64,
+        epoch: u64,
+        payload: Vec<u8>,
+        durability: Option<Durability>,
+    ) -> sprig_common::Result<DurableTicket> {
+        CommitPath::propose_led(&self.local, unit, epoch, payload, durability)
+    }
+    fn applied_index_of(&self, unit: u64) -> u64 {
+        CommitPath::applied_index_of(&self.local, unit)
+    }
+    fn durable_in_order(&self) -> bool {
+        CommitPath::durable_in_order(&self.local)
+    }
+    fn settle(&self, ticket: &DurableTicket) -> sprig_common::Result<()> {
+        CommitPath::settle(&self.local, ticket)
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    fn follower_read(&self, unit: u64) -> sprig_common::Result<Option<sprig_engine::Ts>> {
+        CommitPath::follower_read(&self.local, unit)
+    }
+    fn wait_split_fences(&self, keys: &mut dyn Iterator<Item = &[u8]>) {
+        CommitPath::wait_split_fences(&self.local, keys);
+    }
+    fn place_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        CommitPath::place_key(&self.local, key)
+    }
+    fn place_range(&self, range: &KeyRange) -> Option<Vec<KeyRange>> {
+        CommitPath::place_range(&self.local, range)
+    }
+    fn remote_reads(&self) -> bool {
+        true
+    }
+    fn remote_reader(&self, unit: u64) -> Option<Arc<dyn UnitReader>> {
+        let owner = self.owner_of(unit)?;
+        (owner != self.coord).then(|| {
+            Arc::new(SimReader {
+                world: self.world.clone(),
+                from: Arc::clone(&self.members[self.coord]),
+                to: Arc::clone(&self.members[owner]),
+            }) as Arc<dyn UnitReader>
+        })
+    }
+    fn max_offset_ms(&self) -> u64 {
+        self.max_offset_ms
+    }
+}
+
+/// A shard's owner serving reads at a timestamp, as `UnitPeer` does: the
+/// engine's `read_at_keys` / `read_at_scan` on the owner, when the owner runs
+/// and the network lets the home reach it (else 39110, retryable). The call
+/// takes no simulated time. Before it the owner's log is written and synced
+/// (what the leader's wait for its pending versions to be durable would
+/// do), and a read at a timestamp a commit held open across units on the
+/// owner is below is refused rather than waited for (the wait is real time,
+/// which would stall the simulator).
+struct SimReader {
+    world: World,
+    from: Arc<Member>,
+    to: Arc<Member>,
+}
+
+impl SimReader {
+    fn owner(&self, at: &ReadAt) -> sprig_common::Result<Engine> {
+        let refuse = |why: &str| {
+            SprigError::new(
+                sprig_common::SprigCode::ShardMoved,
+                format!(
+                    "ER_SPRIG_SHARD_MOVED: unit {}'s owner {}: {why}",
+                    at.unit, self.to.node
+                ),
+            )
+        };
+        let net = self.world.net();
+        if net.state(&self.to.node) != super::NodeState::Running
+            || !net.reachable(&self.from.node, &self.to.node)
+        {
+            return Err(refuse("not reachable"));
+        }
+        let e = lock(&self.to.current)
+            .clone()
+            .ok_or_else(|| refuse("not running"))?;
+        SnapshotCluster::drain(&e);
+        let sh = e.txn_shared();
+        sh.observe(at.rts);
+        if sh.visible_ts() < at.rts {
+            return Err(refuse("a commit at or below the read timestamp is open"));
+        }
+        Ok(e)
+    }
+}
+
+impl UnitReader for SimReader {
+    fn get(
+        &self,
+        at: &ReadAt,
+        keys: &[&[u8]],
+    ) -> sprig_common::Result<RemoteRead<Vec<Option<sprig_engine::locks::Bytes>>>> {
+        self.owner(at)?.read_at_keys(at, keys)
+    }
+    fn scan(&self, at: &ReadAt, req: &ScanReq<'_>) -> sprig_common::Result<RemoteRead<ScanPage>> {
+        self.owner(at)?.read_at_scan(at, req)
+    }
+}
+
 fn describe(seen: &BTreeMap<u64, Row>, h: &History) -> String {
     seen.iter()
         .map(|(id, r)| {

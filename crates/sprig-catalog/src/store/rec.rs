@@ -1,6 +1,6 @@
 //! The catalog's four core tables as engine catalog records
-//! ([`crate::records`]): the same calls as [`Store`](super::Store), on a
-//! [`RecordTx`] instead of a MariaDB connection.
+//! ([`crate::records`]), on a [`RecordTx`]: the only copy of them (SE1720;
+//! the MariaDB catalog schema's tables are gone).
 //!
 //! ```text
 //! m/core/databases/<db u32>                          a database row (JSON)
@@ -1383,8 +1383,7 @@ impl CoreReader {
     }
 
     /// A full snapshot of the core rows (databases, objects, settings, the
-    /// versions), from one read view: what `Store::snapshot` read from the
-    /// MariaDB tables before the catalog moved onto records.
+    /// versions), from one read view.
     ///
     /// # Errors
     /// As [`versions`](Self::versions).

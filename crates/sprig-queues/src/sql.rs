@@ -7,20 +7,19 @@
 //! - **Publishing outside a transaction** routes and enqueues at once and
 //!   returns the number of queues reached, after the owners committed.
 //! - **Publishing inside a transaction** routes at once (so `mandatory` and
-//!   the count are known) and gives the gateway an outbox row
-//!   (`__sprig_qo`, kind `publish`) to insert in the client's own
-//!   transaction: the message exists only if the transaction commits. The
-//!   forwarder enqueues committed rows with the row's id as the message
-//!   id, so a replay is a no-op (`uk_msg`). A delayed exchange's message
-//!   becomes a `__sprig_qd` row the same way.
+//!   the count are known) and gives the gateway an outbox row (kind
+//!   `publish`) to write in the client's own engine transaction: the
+//!   message exists only if the transaction commits. The forwarder
+//!   enqueues committed rows with the row's id as the message id, so a
+//!   replay is a no-op (`uk_msg`). A delayed exchange's message becomes a
+//!   delayed-message row the same way.
 //! - **Acknowledging** takes a delivery token (`x-sprig-delivery`, or the
 //!   first column of `mq_get`): the owner holds the delivery (no timeout,
-//!   no redelivery), the gateway deletes the message row in the client's
+//!   no redelivery), the gateway deletes the message in the client's
 //!   transaction, and the owner learns the outcome when the client says
-//!   (outside a transaction: at once) or, at the latest, by reading the row
-//!   under a lock after `hold_check_ms`. MariaDB's row lock decides, never
-//!   timing: a delete that finds no row is 39258 and the transaction rolls
-//!   back.
+//!   (outside a transaction: at once) or, at the latest, after
+//!   `hold_check_ms`. A message already settled is 39258 and the
+//!   transaction rolls back.
 
 use std::sync::Arc;
 
@@ -1049,59 +1048,6 @@ pub fn hex_literal(b: &[u8]) -> String {
     }
     s.push('\'');
     s
-}
-
-/// The insert of an outbox row into `db`'s `__sprig_qo`, as a statement
-/// of the client's session (logical names, internal mode).
-#[must_use]
-pub fn outbox_sql(db: &str, r: &OutboxRow) -> String {
-    let dest = serde_json::to_string(&r.dest).unwrap_or_default();
-    format!(
-        "INSERT INTO `{}`.`__sprig_qo` (out_id, kind, dest, msg_id, fmt, exchange, routing_key, props, body, deaths) \
-         VALUES ({}, '{}', {}, {}, {}, {}, {}, {}, {}, NULL)",
-        db.replace('`', "``"),
-        hex_literal(&r.out_id),
-        r.kind.as_str(),
-        hex_literal(dest.as_bytes()),
-        hex_literal(&r.msg_id),
-        r.fmt,
-        hex_literal(r.exchange.as_bytes()),
-        hex_literal(r.routing_key.as_bytes()),
-        hex_literal(&r.props),
-        hex_literal(&r.body),
-    )
-}
-
-/// The insert of a delayed message into `db`'s `__sprig_qd`.
-#[must_use]
-pub fn delayed_sql(db: &str, r: &DelayedRow) -> String {
-    format!(
-        "INSERT INTO `{}`.`__sprig_qd` (exchange_id, exchange, due_ms, msg_id, routing_key, fmt, props, body) \
-         VALUES ({}, {}, {}, {}, {}, {}, {}, {})",
-        db.replace('`', "``"),
-        r.exchange_id,
-        hex_literal(r.exchange.as_bytes()),
-        r.due_ms,
-        hex_literal(&r.msg_id),
-        hex_literal(r.routing_key.as_bytes()),
-        r.fmt,
-        hex_literal(&r.props),
-        hex_literal(&r.body),
-    )
-}
-
-/// The delete an acknowledgement makes in the client's transaction.
-#[must_use]
-pub fn ack_sql(db: &str, t: &TokenData) -> String {
-    format!(
-        "DELETE FROM `{}`.`__sprig_qm` WHERE queue_id = {} AND lane = {} AND pclass = {} AND seq = {} AND msg_id = {}",
-        db.replace('`', "``"),
-        t.id.queue,
-        t.id.lane,
-        t.id.pclass,
-        t.id.seq,
-        hex_literal(&t.msg_id)
-    )
 }
 
 #[cfg(test)]

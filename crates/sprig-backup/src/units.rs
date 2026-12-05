@@ -1,9 +1,7 @@
-//! A tenant's units beyond its own, which backups don't cover yet
-//! (N2P-13, SE1690).
+//! A tenant's units beyond its own (N2P-13, SE1690, SE1676).
 //!
-//! A backup exports the tenant's own unit (`t`: shards 0 and 1, SE580)
-//! with the stream partitions that commit through it. Two kinds of unit
-//! belong to a tenant besides:
+//! A tenant's own unit (`t`: shards 0 and 1, SE580) holds its catalog and
+//! unsharded data. Two kinds of unit belong to a tenant besides:
 //!
 //! - **shard units** (bit 61, [`sprig_engine::shards::shard_unit`]): a
 //!   table split out of the tenant's unit; its rows after the cutover live
@@ -12,13 +10,12 @@
 //!   a replicated node a stream's partitions commit through the tenant's
 //!   groups (SE278), and their records live only there.
 //!
-//! Until backups cover every unit (N2 M17 step 1), a backup, a restore
-//! (to a moment or the newest state) and a restore check of such a tenant
-//! are refused with 39560 instead of succeeding without that data, and the
-//! archive leaves those units alone (it archived them as tenants of their
-//! own, which don't exist). M17 lifts this by backing up and archiving
-//! each unit: [`refuse_take`], [`refuse_restore`] and the archive's
-//! [`crate::archive::is_tenant_unit`] are the places to change.
+//! Backups export every one of them ([`units_of`], SE1676), the archive
+//! keeps each one's log under its tenant (SE1677), and a restore into
+//! another tenant renumbers them ([`renumber`]). A restore whose backup
+//! predates that (it lacks a unit the tenant had by then) is refused with
+//! 39560 ([`refuse_uncovered`]). The interim refusals of every backup and
+//! restore of such a tenant (SE1690) are gone.
 //!
 //! **Markers.** A partition group leaves no trace in the tenant's own
 //! unit, so a restore couldn't tell that the moment it rebuilds had
@@ -98,6 +95,51 @@ pub fn beyond_own(engine: &Engine, tenant: u64) -> (Vec<(UnitId, Extra)>, bool) 
     (extra, split)
 }
 
+/// Unit `unit` of tenant `from` renumbered for tenant `to` (a restore into
+/// another tenant, SE1676): its own unit becomes `to`'s, shard `s` becomes
+/// `to`'s shard `s`, partition group `g` becomes `to`'s group `g`.
+///
+/// # Errors
+/// The unit isn't one of `from`'s, or `to` is too large to have shard
+/// units.
+pub fn renumber(unit: u64, from: u64, to: u64) -> Result<u64> {
+    if unit == Engine::unit_of_tenant(from).0 {
+        return Ok(Engine::unit_of_tenant(to).0);
+    }
+    match owner(UnitId(unit)) {
+        Some((t, Extra::Shard(s))) if t == from => sprig_engine::shards::shard_unit(to, s)
+            .map(|u| u.0)
+            .ok_or_else(|| {
+                SprigError::new(
+                    SprigCode::AdminRequestInvalid,
+                    format!(
+                        "tenant {to}'s id is too large for shard units; restore into a smaller id"
+                    ),
+                )
+            }),
+        Some((t, Extra::Group(g))) if t == from => Ok(GROUP_UNIT | (to << 8) | u64::from(g & 0xff)),
+        _ => Err(SprigError::internal(format!(
+            "unit {unit} isn't one of tenant {from}'s"
+        ))),
+    }
+}
+
+/// Every unit of `tenant` on `engine`: its own first, then its shard units
+/// and partition groups in id order (SE1676).
+#[must_use]
+pub fn units_of(engine: &Engine, tenant: u64) -> Vec<UnitId> {
+    let mut extra: Vec<UnitId> = beyond_own(engine, tenant)
+        .0
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    extra.sort_unstable();
+    extra.dedup();
+    let mut out = vec![Engine::unit_of_tenant(tenant)];
+    out.extend(extra);
+    out
+}
+
 /// Whether `unit` on `engine` (a scratch engine's rebuilt unit) holds a
 /// split job's record: a table split into shard units by then, or being
 /// split.
@@ -116,19 +158,6 @@ pub fn holds_split(engine: &Engine, unit: UnitId) -> Result<bool> {
     let found = it.valid();
     it.status()?.expect_ready()?;
     Ok(found)
-}
-
-/// The refusal (39560), naming what isn't covered.
-#[must_use]
-pub fn refusal(tenant: u64, what: &str, op: &str) -> SprigError {
-    SprigError::new(
-        SprigCode::BackupUnitsNotCovered,
-        format!(
-            "{op} of tenant {tenant} refused: it has {what}, and backups cover only the \
-             tenant's own unit until N2 M17; {op} now would silently lack that data. \
-             See ER_SPRIG_BACKUP_UNITS_NOT_COVERED in the error reference"
-        ),
-    )
 }
 
 fn describe(extra: &[(UnitId, Extra)], split: bool) -> String {
@@ -164,18 +193,6 @@ fn describe(extra: &[(UnitId, Extra)], split: bool) -> String {
         ));
     }
     parts.join(" and ")
-}
-
-/// Refuses a backup of `tenant` when it has units beyond its own here.
-///
-/// # Errors
-/// 39560, naming them.
-pub fn refuse_take(engine: &Engine, tenant: u64) -> Result<()> {
-    let (extra, split) = beyond_own(engine, tenant);
-    if extra.is_empty() && !split {
-        return Ok(());
-    }
-    Err(refusal(tenant, &describe(&extra, split), "a backup"))
 }
 
 /// A marker's body.
@@ -241,51 +258,55 @@ pub fn markers(target: &dyn BackupTarget, key: &DataKey, tenant: u64) -> Result<
     Ok(out)
 }
 
-/// Refuses a restore (or restore check) of `tenant` as of `moment_ms`
-/// (`None`: its newest state) when its rebuilt unit holds a split job
-/// (`split`: a table split into shard units by then), or a partition
-/// group carried its stream records by then: a marker says so, or the
-/// tenant has groups on `engine` now (counted as first seen now).
+/// Refuses a restore of `tenant` as of `moment_ms` that would lack units
+/// (SE1676): a partition group a marker says carried records by then, or a
+/// split's target unit a rebuilt split state names as cut over, that
+/// neither the backup nor the archive holds (`covered`, the tenant's unit
+/// ids the rebuild found). Backups taken before every unit was backed up
+/// lack them.
 ///
 /// # Errors
-/// 39560; or the storage failed reading the markers.
-pub fn refuse_restore(
-    engine: Option<&Engine>,
+/// 39560, naming the missing units; or the storage failed reading the
+/// markers.
+pub fn refuse_uncovered(
     target: &dyn BackupTarget,
     key: &DataKey,
     tenant: u64,
     moment_ms: Option<u64>,
-    split: bool,
+    covered: &[u64],
+    cut_targets: &[u64],
 ) -> Result<()> {
-    let now = crate::now_ms();
-    let mut seen: Vec<Marker> = markers(target, key, tenant)?;
-    if let Some(e) = engine {
-        seen.extend(
-            beyond_own(e, tenant)
-                .0
-                .into_iter()
-                .filter(|(_, k)| matches!(k, Extra::Group(_)))
-                .map(|(u, _)| Marker {
-                    unit: u.0,
-                    first_seen_ms: now,
-                }),
-        );
-    }
     let moment = moment_ms.unwrap_or(u64::MAX);
-    let mut extra: Vec<(UnitId, Extra)> = Vec::new();
-    for m in seen {
-        if m.first_seen_ms.saturating_sub(MARKER_MARGIN_MS) <= moment
-            && let Some((t, k)) = owner(UnitId(m.unit))
+    let mut missing: Vec<(UnitId, Extra)> = Vec::new();
+    let mut note = |u: u64| {
+        if !covered.contains(&u)
+            && !missing.iter().any(|(m, _)| m.0 == u)
+            && let Some((t, k)) = owner(UnitId(u))
             && t == tenant
-            && !extra.iter().any(|(u, _)| u.0 == m.unit)
         {
-            extra.push((UnitId(m.unit), k));
+            missing.push((UnitId(u), k));
+        }
+    };
+    for m in markers(target, key, tenant)? {
+        if m.first_seen_ms.saturating_sub(MARKER_MARGIN_MS) <= moment {
+            note(m.unit);
         }
     }
-    if extra.is_empty() && !split {
+    for u in cut_targets {
+        note(*u);
+    }
+    if missing.is_empty() {
         return Ok(());
     }
-    Err(refusal(tenant, &describe(&extra, split), "a restore"))
+    Err(SprigError::new(
+        SprigCode::BackupUnitsNotCovered,
+        format!(
+            "a restore of tenant {tenant} to that moment refused: it had {}, which its backup \
+             and archive don't hold (a backup taken before every unit was backed up); choose a \
+             moment covered by a later backup. See ER_SPRIG_BACKUP_UNITS_NOT_COVERED",
+            describe(&missing, false)
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -307,13 +328,23 @@ mod tests {
             owner(Engine::unit_of_tenant(sprig_engine::keys::META_TENANT)),
             None
         );
-        assert!(!crate::archive::is_tenant_unit(shard));
-        assert!(!crate::archive::is_tenant_unit(group));
+        // Every unit of a tenant is archived, under its tenant (SE1677).
+        assert!(crate::archive::is_tenant_unit(shard));
+        assert!(crate::archive::is_tenant_unit(group));
         assert!(crate::archive::is_tenant_unit(UnitId(t)));
+        assert_eq!(crate::archive::tenant_of(shard), t);
+        assert_eq!(crate::archive::tenant_of(group), t);
+        assert_eq!(
+            renumber(shard.0, t, 9).unwrap(),
+            sprig_engine::shards::shard_unit(9, 3).unwrap().0
+        );
+        assert_eq!(renumber(group.0, t, 9).unwrap(), GROUP_UNIT | (9 << 8) | 2);
+        assert_eq!(renumber(t, t, 9).unwrap(), 9);
+        assert!(renumber(group.0, t + 1, 9).is_err());
     }
 
     #[test]
-    fn the_refusal_names_what_is_missing_and_m17() {
+    fn the_refusal_names_what_is_missing() {
         let t = 7;
         let x = vec![
             (
@@ -326,10 +357,8 @@ mod tests {
             ),
             (UnitId(GROUP_UNIT | (t << 8)), Extra::Group(0)),
         ];
-        let e = refusal(t, &describe(&x, true), "a backup");
-        assert_eq!(e.code(), Some(SprigCode::BackupUnitsNotCovered));
-        let m = e.to_string();
-        for want in ["shard 2, shard 3", "1 partition group", "M17", "tenant 7"] {
+        let m = describe(&x, true);
+        for want in ["shard 2, shard 3", "1 partition group"] {
             assert!(m.contains(want), "{want}: {m}");
         }
         assert_eq!(describe(&[], true), "a table being split into shard units");

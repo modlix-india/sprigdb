@@ -19,6 +19,7 @@
 //! | `SPRIG CHECK REFERENCES t [WHERE e]` | [`Stmt::CheckRefs`] (what refuses a delete of those rows) |
 //! | `SHOW CREATE SHARE n` | [`Stmt::ShowCreateShare`] (with the share's foreign-key group) |
 //! | `SHOW INHERITABLE TABLES` | [`Stmt::ShowInheritable`] (each table's origin level and group) |
+//! | `SHOW INHERITABLE LAYERS` | [`Stmt::ShowLayers`] (per table and space, the count of each layer state) |
 //! | `CREATE TABLE t (... REFERENCES ...)` | [`Stmt::CreateTable`] (foreign keys onto inheritable tables) |
 
 use sprig_common::{SprigCode, SprigError};
@@ -188,6 +189,8 @@ pub enum Stmt {
     ShowCreateShare(String),
     /// `SHOW INHERITABLE TABLES`.
     ShowInheritable,
+    /// `SHOW INHERITABLE LAYERS`.
+    ShowLayers,
     /// Anything else.
     Other,
 }
@@ -432,6 +435,9 @@ pub fn classify(sql: &[u8], lex_opts: &LexOptions) -> Result<Stmt, SprigError> {
     }
     if first("SHOW") && t.len() == 3 && t.is(1, "INHERITABLE") && t.is(2, "TABLES") {
         return Ok(Stmt::ShowInheritable);
+    }
+    if first("SHOW") && t.len() == 3 && t.is(1, "INHERITABLE") && t.is(2, "LAYERS") {
+        return Ok(Stmt::ShowLayers);
     }
     if first("SHOW") && t.is(1, "CREATE") && t.is(2, "TABLE") {
         if let Some((n, next)) = t.name(3)
@@ -1018,6 +1024,7 @@ mod tests {
             Stmt::ShowCreateShare("s1".into())
         );
         assert_eq!(c("show inheritable tables"), Stmt::ShowInheritable);
+        assert_eq!(c("SHOW INHERITABLE LAYERS"), Stmt::ShowLayers);
         assert!(is_extension(
             b"SPRIG CHECK REFERENCES t2",
             &LexOptions::mariadb()

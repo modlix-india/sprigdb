@@ -57,7 +57,7 @@ pub fn is_tombstone(raw: &[u8]) -> bool {
 /// worker when called on one: the worker's other sessions move to another
 /// thread for the read's time. A read the memtables or the block cache
 /// answer never gets here (SE1547).
-fn off_worker<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn off_worker<R>(f: impl FnOnce() -> R) -> R {
     let multi = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
     if multi {
@@ -157,6 +157,12 @@ pub struct VersionScan<'a> {
     multi: bool,
     /// The cursor's own range end (multi scans).
     outer_end: Option<Vec<u8>>,
+    /// A cache-only scan ([`VersionScan::new_cached`]) reached a block
+    /// outside the block cache: it stopped there, and what it returned is
+    /// incomplete.
+    missed: bool,
+    /// Where the cursor (and the edge lookup) may read.
+    tier: ReadTier,
 }
 
 /// The logical key whose versions straddle the range's end.
@@ -205,16 +211,55 @@ impl<'a> VersionScan<'a> {
         at: Ts,
         fill: bool,
     ) -> Self {
+        Self::with_opts(
+            store,
+            range,
+            dir,
+            at,
+            IterOpts {
+                no_cache_fill: !fill,
+                ..IterOpts::range(range)
+            },
+        )
+    }
+
+    /// [`VersionScan::new`] over the memtables and the block cache only: at
+    /// the first block it would have to read from disk it stops, returns
+    /// `None`, and [`VersionScan::missed`] says so (SE1550). The caller then
+    /// reads the range again with a scan that may use the disk.
+    #[must_use]
+    pub fn new_cached(store: &'a dyn SortedStore, range: &KeyRange, dir: Dir, at: Ts) -> Self {
+        Self::with_opts(
+            store,
+            range,
+            dir,
+            at,
+            IterOpts {
+                tier: ReadTier::CacheOnly,
+                ..IterOpts::range(range)
+            },
+        )
+    }
+
+    /// Whether a cache-only scan stopped at a block outside the cache (its
+    /// rows so far are not the whole answer).
+    #[must_use]
+    pub fn missed(&self) -> bool {
+        self.missed
+    }
+
+    fn with_opts(
+        store: &'a dyn SortedStore,
+        range: &KeyRange,
+        dir: Dir,
+        at: Ts,
+        opts: IterOpts,
+    ) -> Self {
         let edge_from = edge_from(&range.start, range.end.as_deref());
+        let tier = opts.tier;
         Self {
             store,
-            it: store.iter(
-                Cf::Data,
-                IterOpts {
-                    no_cache_fill: !fill,
-                    ..IterOpts::range(range)
-                },
-            ),
+            it: store.iter(Cf::Data, opts),
             dir,
             at,
             started: false,
@@ -228,6 +273,8 @@ impl<'a> VersionScan<'a> {
             },
             multi: false,
             outer_end: None,
+            missed: false,
+            tier,
         }
     }
 
@@ -290,22 +337,26 @@ impl<'a> VersionScan<'a> {
     /// (prefix-free keys allow only one) or to a logical key at or after
     /// `end`, and the first group sorts before the second; so the first
     /// stored key at or after `end` tells.
-    fn find_edge(&self) -> Result<Option<(Vec<u8>, Option<Version>)>> {
+    fn find_edge(&mut self) -> Result<Option<(Vec<u8>, Option<Version>)>> {
         let (Some(from), Some(end)) = (self.edge_from, self.end.as_deref()) else {
             return Ok(None);
         };
+        let store = self.store;
         let found = {
-            let mut it = self.store.iter(
+            let mut it = store.iter(
                 Cf::Data,
                 IterOpts {
                     lower: Some(end.to_vec()),
                     upper: keys::prefix_end(&end[..from]),
+                    tier: self.tier,
                     ..IterOpts::default()
                 },
             );
             it.seek_to_first();
             if !it.valid() {
-                it.status()?.expect_ready()?;
+                if it.status()?.ready().is_none() {
+                    self.missed = true;
+                }
                 return Ok(None);
             }
             match keys::split_version(it.key()) {
@@ -344,13 +395,20 @@ impl<'a> VersionScan<'a> {
                                 return Ok(Some((Bytes::from(k), v)));
                             }
                         }
+                        if self.missed {
+                            return Ok(None);
+                        }
                     }
                 }
             }
         }
         loop {
             if !self.it.valid() {
-                self.it.status()?.expect_ready()?;
+                if self.it.status()?.ready().is_none() {
+                    // A cache-only cursor met a block on disk.
+                    self.missed = true;
+                    return Ok(None);
+                }
                 // In ascending order the key straddling the end comes last.
                 if self.dir == Dir::Forward && matches!(self.edge, Edge::Pending) {
                     self.edge = Edge::Done;
@@ -389,6 +447,13 @@ impl<'a> VersionScan<'a> {
                     _ => break,
                 }
                 self.step();
+            }
+            if !self.it.valid() && self.it.status()?.ready().is_none() {
+                // The group may go on in a block on disk: what it gave so
+                // far can't be trusted (a reverse scan meets the oldest
+                // versions first).
+                self.missed = true;
+                return Ok(None);
             }
             if let Some(b) = best {
                 if self.dir == Dir::Forward && self.is_edge_key(&logical) {

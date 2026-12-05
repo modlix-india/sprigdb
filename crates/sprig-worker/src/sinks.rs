@@ -10,10 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mysql_async::Pool;
 use serde_json::{Value, json};
+use sprig_common::Result;
 use sprig_common::ids::TenantId;
-use sprig_common::{Result, SprigCode, SprigError};
 use sprig_controller::dispatch::JobClass;
 use sprig_meta::MetaStore;
 use sprig_sinks::job::{SinkEnv, run_sink_task_of};
@@ -247,32 +246,14 @@ impl SinksEnv {
     }
 }
 
-/// 39070 for a tenant's MariaDB catalog or shard: there is none.
-fn no_mariadb(tenant: TenantId) -> SprigError {
-    SprigError::new(
-        SprigCode::CatalogUnavailable,
-        format!("catalog unavailable: tenant {tenant}'s catalog is engine records only"),
-    )
-}
-
 #[async_trait]
 impl SinkEnv for SinksEnv {
-    // No tenant has a MariaDB catalog or shards (SE445): the answer an
-    // engine tenant's never-connecting pool gave, at once (SE924).
-    async fn catalog(&self, tenant: TenantId) -> Result<(Pool, String)> {
-        Err(no_mariadb(tenant))
-    }
-
     fn records(&self) -> Arc<dyn sprig_catalog::RecordStore> {
         catalog_records()
     }
 
     fn peer(&self) -> Option<Arc<dyn sprig_sinks::peer::SinkPeer>> {
         self.peer.clone()
-    }
-
-    async fn shard_pool(&self, tenant: TenantId) -> Result<Pool> {
-        Err(no_mariadb(tenant))
     }
 
     fn dc(&self) -> Arc<dyn MetaStore> {

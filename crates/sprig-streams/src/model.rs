@@ -210,20 +210,6 @@ impl Source {
             }
         }
     }
-
-    /// The feed's event id as `source_event` bytes (at most 64).
-    #[must_use]
-    pub fn of_event(id: &sprig_feed::EventId) -> Self {
-        let c = id.cluster.to_string();
-        let mut v = Vec::with_capacity(c.len() + 21);
-        v.push(u8::try_from(c.len().min(40)).unwrap_or(40));
-        v.extend_from_slice(&c.as_bytes()[..c.len().min(40)]);
-        v.extend_from_slice(&id.gtid.domain.to_be_bytes());
-        v.extend_from_slice(&id.gtid.server.to_be_bytes());
-        v.extend_from_slice(&id.gtid.seq.to_be_bytes());
-        v.extend_from_slice(&id.row.to_be_bytes());
-        Source::Change(v)
-    }
 }
 
 /// A record before sequencing: what the sequencer appends.

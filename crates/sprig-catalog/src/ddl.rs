@@ -72,10 +72,6 @@ mod repair;
 pub mod shards;
 
 #[cfg(test)]
-mod live_tests;
-#[cfg(test)]
-mod shard_live_tests;
-#[cfg(test)]
 mod shard_sim;
 #[cfg(test)]
 mod tests;
@@ -95,8 +91,8 @@ use sprig_settings::{Apply, HardBounds, Scopes, Setting};
 
 pub use backend::{DdlBackend, DdlTx};
 pub use exec::{
-    DdlExecutor, Effect, MariaExecutor, PhysicalDdl, PhysicalObject, RoutedExecutor, SchemaInfo,
-    ShardTarget, drop_sql, kind_keyword, outcome_unknown,
+    DdlExecutor, Effect, PhysicalDdl, PhysicalObject, SchemaInfo, ShardTarget, drop_sql,
+    kind_keyword, outcome_unknown,
 };
 pub use multi::{ShardRef, ShardSet, jobs_on_shards};
 pub use owners::{
@@ -230,42 +226,6 @@ pub fn object_key(kind: ObjectKind, name: &str, lower_case_table_names: bool) ->
         }
         Namespace::Trigger => name.to_owned(),
         _ => name.to_lowercase(),
-    }
-}
-
-/// The distributed-transaction decision table, in every schema a distributed
-/// transaction's decision can be anchored in (each shard schema, the
-/// database's own schema).
-pub const DTX_TABLE: &str = "__sprig_dtx";
-
-/// `CREATE TABLE IF NOT EXISTS` of [`DTX_TABLE`] in `schema`
-/// (the old 2PC crate's decision table was this one).
-#[must_use]
-pub fn dtx_table_sql(schema: &str) -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS `{}`.`{DTX_TABLE}` (\
-         dtid BINARY(16) NOT NULL, \
-         outcome ENUM('commit','abort','pending') NOT NULL, \
-         decider BINARY(16) NULL, \
-         coordinator VARCHAR(64) NOT NULL, \
-         participants VARBINARY(4096) NULL, \
-         created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), \
-         PRIMARY KEY (dtid), KEY (created_at)) ENGINE=InnoDB",
-        schema.replace('`', "``")
-    )
-}
-
-/// The statement creating [`DTX_TABLE`] in `schema`, run with the schema
-/// itself (`CREATE DATABASE`, its repair).
-#[must_use]
-pub fn dtx_table_ddl(schema: SchemaName) -> PhysicalDdl {
-    PhysicalDdl {
-        schema,
-        sql: dtx_table_sql(&schema.to_string()),
-        effect: Effect::Create {
-            kind: ObjectKind::Table,
-            name: DTX_TABLE.to_owned(),
-        },
     }
 }
 
@@ -1620,20 +1580,14 @@ where
                 Ok(Planned::Go(Box::new(Plan {
                     fanout: None,
                     intent: it,
-                    physical: vec![
-                        PhysicalDdl {
-                            schema,
-                            sql: format!(
-                                "CREATE DATABASE IF NOT EXISTS {}{clause}",
-                                quote(&schema.to_string())
-                            ),
-                            effect: Effect::CreateSchema,
-                        },
-                        // The database's schema anchors the
-                        // decisions of transactions that start on its
-                        // unsharded tables.
-                        dtx_table_ddl(schema),
-                    ],
+                    physical: vec![PhysicalDdl {
+                        schema,
+                        sql: format!(
+                            "CREATE DATABASE IF NOT EXISTS {}{clause}",
+                            quote(&schema.to_string())
+                        ),
+                        effect: Effect::CreateSchema,
+                    }],
                     targets: Vec::new(),
                     schema: Some(schema),
                     names: vec![(db, name.clone())],

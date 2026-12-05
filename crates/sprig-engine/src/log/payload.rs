@@ -17,6 +17,25 @@ use sprig_common::{Result, SprigError};
 
 use crate::store::{Cf, StoreBatch};
 
+/// Rewrites a payload note for a restore into another tenant (`from` to
+/// `to`): `None` leaves it as it is. Set once by the notes' owner (the
+/// stream log), SE1679.
+pub type NoteRetenant = fn(&[u8], u64, u64) -> Option<Vec<u8>>;
+
+static NOTE_RETENANT: std::sync::OnceLock<NoteRetenant> = std::sync::OnceLock::new();
+
+/// Sets how notes move to another tenant (the stream log, when it opens).
+pub fn set_note_retenant(f: NoteRetenant) {
+    let _ = NOTE_RETENANT.set(f);
+}
+
+/// A note moved from tenant `from` to tenant `to` by its owner; `None`
+/// when it stays as it is (another owner's note, or no owner registered).
+#[must_use]
+pub fn retenant_note(note: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    NOTE_RETENANT.get().and_then(|f| f(note, from, to))
+}
+
 pub(crate) const FORMAT: u8 = 1;
 const PUT: u8 = 1;
 const DELETE: u8 = 2;

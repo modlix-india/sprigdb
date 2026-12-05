@@ -27,8 +27,8 @@
 //! or an override with the parent's bit; a hide drops the record), else
 //! p's merged view's, read inside p's transaction. The layers are read as
 //! the provisioning account, committed: they can't change while their
-//! tenants' locks are held. Once p commits, the copy worker brings each
-//! tenant's paths up to date ([`crate::copy::Maintainer::on_keys`]).
+//! tenants' locks are held. Once p commits, the gateway's copy pass brings
+//! each tenant's paths up to date (`sprig-gateway`'s `inherit_hier`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -624,112 +624,4 @@ pub fn is_conflict(e: &SprigError) -> bool {
                 | SprigCode::SubtreeTooLarge
         )
     )
-}
-
-/// The runners' statements on one provisioning connection, physical names
-/// (the copy worker's [`super::reconcile_tenant`]).
-pub struct ConnRunner {
-    conn: mysql_async::Conn,
-}
-
-impl ConnRunner {
-    /// A runner on `conn`.
-    #[must_use]
-    pub fn new(conn: mysql_async::Conn) -> Self {
-        Self { conn }
-    }
-}
-
-#[allow(clippy::needless_pass_by_value)] // `map_err(conn_err)`
-fn conn_err(e: mysql_async::Error) -> SprigError {
-    match &e {
-        mysql_async::Error::Server(s) => {
-            let mut state = *b"HY000";
-            if s.state.len() == 5 {
-                state.copy_from_slice(s.state.as_bytes());
-            }
-            let mut x = SprigError::backend(s.code, state, format!("{} ({})", s.message, s.code));
-            x.retryable = matches!(s.code, 1205 | 1213);
-            x
-        }
-        other => {
-            let mut x = SprigError::new(SprigCode::BackendUnavailable, other.to_string());
-            x.retryable = true;
-            x
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl sprig_types::Runner for ConnRunner {
-    async fn query(&mut self, sql: &str) -> Result<Rows> {
-        use mysql_async::prelude::Queryable;
-        let rows: Vec<mysql_async::Row> = self.conn.query(sql).await.map_err(conn_err)?;
-        Ok(Rows {
-            columns: Vec::new(),
-            rows: rows
-                .into_iter()
-                .map(|r| {
-                    r.unwrap()
-                        .into_iter()
-                        .map(|v| match v {
-                            mysql_async::Value::NULL => None,
-                            mysql_async::Value::Bytes(b) => Some(b),
-                            other => {
-                                Some(other.as_sql(true).trim_matches('\'').as_bytes().to_vec())
-                            }
-                        })
-                        .collect()
-                })
-                .collect(),
-        })
-    }
-
-    async fn exec(&mut self, sql: &str) -> Result<sprig_types::Done> {
-        use mysql_async::prelude::Queryable;
-        self.conn.query_drop(sql).await.map_err(conn_err)?;
-        Ok(sprig_types::Done {
-            affected_rows: self.conn.affected_rows(),
-            ..sprig_types::Done::default()
-        })
-    }
-
-    fn in_transaction(&self) -> bool {
-        false
-    }
-
-    fn found_rows(&self) -> bool {
-        false
-    }
-
-    async fn object_id(
-        &mut self,
-        _db: Option<&str>,
-        _table: &str,
-    ) -> Result<Option<(sprig_common::ids::DbId, sprig_common::ids::ObjectId)>> {
-        Err(SprigError::internal("no catalog in this runner"))
-    }
-
-    async fn commit_types(&mut self, _change: &sprig_types::TypesChange) -> Result<()> {
-        Err(SprigError::internal("no catalog in this runner"))
-    }
-}
-
-#[async_trait::async_trait]
-impl Runner for ConnRunner {
-    async fn commit(&mut self, _change: &crate::InheritChange) -> Result<()> {
-        Err(SprigError::internal("no catalog in this runner"))
-    }
-
-    async fn ctl(&mut self, sql: &str) -> Result<()> {
-        sprig_types::Runner::exec(self, sql).await.map(|_| ())
-    }
-
-    async fn child_tenant(&mut self, _name: &str) -> Result<Option<TenantId>> {
-        Ok(None)
-    }
-
-    fn user_id(&self, _name: &str) -> Option<u32> {
-        None
-    }
 }

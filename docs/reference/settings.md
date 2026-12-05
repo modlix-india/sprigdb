@@ -9,7 +9,7 @@ source: the settings registry (sprig-settings)
 
 Every setting SprigDB declares, with its default, the scopes that may set it, hard bounds and when a change applies. Settings resolve from the most specific scope: object, database, tenant and its ancestors, cluster, data center, global, then the built-in default. Read them with `SHOW SPRIG SETTINGS`, change them with `ALTER TENANT|DATABASE|TABLE … SPRIG SET (key = value)` or `sprigctl settings`.
 
-571 settings in 56 groups.
+578 settings in 56 groups.
 
 ## `advisor`
 
@@ -497,6 +497,11 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `listener.mysql.client_cert` | text | `off` | dc, global | required, optional, off | rebind | Client certificates on the mysql listener: off, optional or required (checked against tls.bundles.default.client_ca_path) |
 | `listener.mysql.enabled` | bool | `true` | dc, global | - | rebind | Serve the mysql listener |
 | `listener.mysql.tls` | text | `required` | dc, global | required, optional, off | rebind | TLS mode of the mysql listener: required, optional or off |
+| `listener.native.bind` | text | `0.0.0.0:54726` | dc, global | - | rebind | Address and port of the native listener |
+| `listener.native.cert` | text | `default` | dc, global | - | rebind | Certificate bundle of the native listener |
+| `listener.native.client_cert` | text | `off` | dc, global | required, optional, off | rebind | Client certificates on the native listener: off, optional or required (checked against tls.bundles.default.client_ca_path) |
+| `listener.native.enabled` | bool | `false` | dc, global | - | rebind | Serve the native listener |
+| `listener.native.tls` | text | `required` | dc, global | required, optional, off | rebind | TLS mode of the native listener: required, optional or off |
 | `listener.peer.bind` | text | `0.0.0.0:7403` | dc, global (operator only) | - | rebind | Address of the internal peer service (always mutual TLS); read at start |
 | `listener.redis.bind` | text | `0.0.0.0:6379` | dc, global | - | rebind | Address and port of the redis listener |
 | `listener.redis.cert` | text | `default` | dc, global | - | rebind | Certificate bundle of the redis listener |
@@ -527,16 +532,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `logic.trigger_retry_initial_ms` | int | `1000` | object, database, tenant, global | 1 to 3600000 | live | First backoff |
 | `logic.trigger_retry_max_ms` | int | `300000` | object, database, tenant, global | 1 to 86400000 | live | Backoff cap |
 | `logic.validation_budget_ms` | int | `50` | object, database, tenant, global | 1 to 3600000 | live | Wall time of one validation on one row |
-
-## `lookup`
-
-| Key | Type | Default | Scopes | Bounds | Applies | Description |
-|---|---|---|---|---|---|---|
-| `lookup.backfill_chunk_rows` | int | `1000` | tenant, dc, global | 10 to 100000 | live | Owner rows per back-fill and verification chunk |
-| `lookup.build_lease_seconds` | int | `30` | tenant, dc, global | 5 to 3600 | live | A lookup build untouched this long is taken over |
-| `lookup.lock_wait_seconds` | int | `5` | object, database, tenant, global | 1 to 3600 | live | Lock wait for claims and owner checks |
-| `lookup.orphan_scan_hours` | int | `24` | tenant, dc, global | 0 to 8760 | live | Hours between orphan scans of each lookup (0: off) |
-| `lookup.publish_timeout_ms` | int | `10000` | tenant, dc, global | 100 to 600000 | live | Wait for every gateway to acknowledge a lookup state change |
 
 ## `memory`
 
@@ -579,6 +574,18 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `names.lower_case_table_names` | int | `0` | tenant, global (operator only) | 0 to 1 | new sessions | 1 lowercases database and table names in the rewrite |
+
+## `native`
+
+| Key | Type | Default | Scopes | Bounds | Applies | Description |
+|---|---|---|---|---|---|---|
+| `native.batch_rows` | int | `500` | dc, global | 1 to 100000 | live | Rows per native RowBatch frame (a batch also ends at 1 MiB) |
+| `native.compression` | text | `lz4,zstd` | dc, global | lz4,zstd, lz4, zstd, none | live | Frame compression the native listener accepts; the client picks among them |
+| `native.idle_timeout_seconds` | int | `28800` | dc, global | 10 to 604800 | live | Seconds a native connection with nothing in flight may stay silent before it closes (4031) |
+| `native.initial_window_kb` | int | `1024` | dc, global | 16 to 65536 | live | Bytes of a native result sent before the client's first Credit, in KiB |
+| `native.max_channels` | int | `64` | dc, global | 1 to 1024 | live | Channels (sessions) one native connection may have open |
+| `native.max_frame_mb` | int | `16` | dc, global | 1 to 256 | live | Largest native-protocol frame body, both ways, in MiB |
+| `native.max_pipelined` | int | `128` | dc, global | 1 to 4096 | live | Requests in flight per native channel; more are refused one by one |
 
 ## `operators`
 
@@ -657,7 +664,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 |---|---|---|---|---|---|---|
 | `replication.dead_node_minutes` | float | `5` | dc, global (operator only) | 0 to 10080 | live | Minutes a node may be gone before its units are re-replicated elsewhere |
 | `replication.global_snapshot` | bool | `false` | dc, global (operator only) | - | live | Snapshot reads of a shard led on another node are served by that node at the transaction's read timestamp (UnitPeer); off: they read this node's copy after a read barrier |
-| `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing |
+| `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing (and, with replication.global_snapshot on, serves nothing: 38702) until back under half |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
 
 ## `residency`

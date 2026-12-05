@@ -20,15 +20,13 @@ use crate::ddl::{DdlBackend, DdlTx};
 use crate::records::RecordStore;
 use crate::records::mem::MemRecords;
 use crate::rows::{SettingsBackend, SettingsTx};
-use crate::store::{StaticLocator, Store};
 use crate::version::{MariaBackend, VersionBackend, VersionKind};
 
 const T: TenantId = TenantId(7);
 
 fn backend() -> (MariaBackend, Arc<MemRecords>) {
     let recs = Arc::new(MemRecords::new());
-    let b = MariaBackend::new(StaticLocator::new().shared())
-        .with_records(Arc::clone(&recs) as Arc<dyn RecordStore>);
+    let b = MariaBackend::records_only(Arc::clone(&recs) as Arc<dyn RecordStore>);
     (b, recs)
 }
 
@@ -319,7 +317,7 @@ async fn differential(seed: u64) {
         assert_eq!(full_m.versions.purged, full_r.versions.purged);
         for &since in &versions {
             let a = sorted(mem.tables(T).unwrap().snapshot(Some(since)));
-            let mut rtx = rec.records().unwrap().begin(T).await.unwrap();
+            let mut rtx = rec.records().begin(T).await.unwrap();
             let b = sorted(CoreRecords::snapshot(&mut *rtx, Some(since)).await.unwrap());
             assert_eq!(a, b, "incremental since {since}, round {round}");
         }
@@ -447,10 +445,6 @@ async fn a_rolled_back_change_leaves_nothing() {
         .unwrap();
     b.rollback(tx).await.unwrap();
     assert!(recs.dump(T).is_empty());
-    // A MariaDB-only catalog has no records.
-    let maria = MariaBackend::new(StaticLocator::new().shared());
-    assert!(maria.records().is_none());
-    let _ = Store::for_tenant(T);
 }
 
 #[tokio::test]
@@ -499,21 +493,11 @@ fn namespace_bytes_are_fixed_and_distinct() {
 async fn a_records_only_backend_needs_no_mariadb_catalog() {
     let recs = Arc::new(MemRecords::new());
     let b = MariaBackend::records_only(Arc::clone(&recs) as Arc<dyn RecordStore>);
-    assert!(b.records().is_some());
     let (mut tx, v) = b.begin_locked(T, VersionKind::Catalog).await.unwrap();
-    assert!(tx.on_records());
     DdlTx::insert_database(&mut tx, &db(1, "x", DbState::Active, v + 1))
         .await
         .unwrap();
-    // The catalog schema's MariaDB tables: refused at once with 39070,
-    // as an engine tenant's never-connecting pool refused them.
-    let sql = tx.sql().await.map(|_| ());
-    assert_eq!(
-        sql.as_ref().err().and_then(sprig_common::SprigError::code),
-        Some(sprig_common::SprigCode::CatalogUnavailable)
-    );
-    let rows = DdlTx::query_rows(&mut tx, "SELECT 1 FROM {catalog}.t").await;
-    assert_eq!(code(&rows), code(&sql));
+    assert!(DdlTx::catalog_records(&mut tx).await.unwrap().is_some());
     b.commit(tx, VersionKind::Catalog, v + 1).await.unwrap();
     assert!(!recs.dump(T).is_empty());
     let first = b.next_ids(T, Counter::Object, 2).await.unwrap();

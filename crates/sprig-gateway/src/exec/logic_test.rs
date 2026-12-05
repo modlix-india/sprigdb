@@ -21,7 +21,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use sprig_catalog::CatalogLocator;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic::engine::bridge::{self as eb, DbBridge, DbOp, Reply};
 use sprig_logic::engine::kirun::Host;
@@ -254,8 +253,8 @@ impl PassSession {
                 || on_db(Action::AlterRoutine);
             (admin, admin || on_db(Action::Execute))
         };
-        let ep = svc.locator.writer(tenant).await?;
-        let store = sprig_logic::LogicStore::new(ep.store.schema());
+        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
+        let store = sprig_logic::LogicStore::new(&catalog_schema);
         let subject = if let Some((d, program)) = draft {
             if !may_create {
                 return Err(denied(&user, &row.name));

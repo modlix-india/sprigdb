@@ -3,11 +3,11 @@
 //!
 //! - A table split into three shard units (rows written after the
 //!   cutover) and a 3-partition stream with records (on three gateways
-//!   its partitions commit through the tenant's partition groups): a
-//!   backup either restores into a new tenant with every row and record,
-//!   or is refused with 39560 (`ER_SPRIG_BACKUP_UNITS_NOT_COVERED`), and
-//!   so is a restore of the tenant. The archive doesn't stall on the
-//!   shard units or partition groups.
+//!   its partitions commit through the tenant's partition groups): the
+//!   backup holds every unit and restores into a new tenant with every row
+//!   and record (SE1676; it was refused with 39560 before, SE1690), and a
+//!   restore check goes through. The archive doesn't stall on the shard
+//!   units or partition groups.
 //! - A split never takes a MongoDB collection, a native graph's objects or
 //!   a stream (39471), and `largest` picks only SQL tables.
 //!
@@ -516,86 +516,33 @@ async fn a_tenant_with_shard_units_and_partition_groups_is_backed_up_whole_or_re
     .await;
     println!("backup: {st} {v}");
     let as_name = format!("{name}-nbu{}", std::process::id());
-    if st == 200 {
-        // Taken: the restore must hold everything.
-        let (ok, out) = restore(&name, &as_name);
-        println!("restore as {as_name}: {out}");
-        assert!(ok, "{out}");
-        let user = format!("{as_name}.app");
-        let into = tenant_id(&as_name);
-        let n = leader_of(&h, into).await;
-        let got = held(&h, n, &user).await;
-        println!("restored: {got:?}");
-        assert_eq!(
-            got.as_ref().ok(),
-            Some(&want),
-            "the restore lacks data: {got:?}"
-        );
-    } else {
-        // Refused, with 39560 and what to do.
-        assert!(
-            code_of(&v).contains("39560"),
-            "refused, but not with 39560: {v}"
-        );
-        assert!(code_of(&v).contains("M17"), "the refusal names M17: {v}");
-        // A restore of the tenant (from any older backup) is refused too.
-        let (ok, out) = restore(&name, &as_name);
-        println!("restore as {as_name}: {out}");
-        assert!(
-            !ok,
-            "a restore of a tenant with shard units went through: {out}"
-        );
-        assert!(
-            out.contains("39560") || out.contains("no backup"),
-            "the restore is refused with 39560 (or finds no backup): {out}"
-        );
-        // A restore check likewise.
-        let (st, v) = admin(
-            &h,
-            home,
-            "/admin/v1/engine/backups:verify",
-            &json!({"tenant": tenant}),
-        )
-        .await;
-        println!("verify: {st} {v}");
-        assert_ne!(
-            st, 200,
-            "a restore check of a tenant with shard units went through: {v}"
-        );
-        // The refusal is counted for the alert (the gauge is refreshed
-        // every 30 s).
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            let (_, m) = call(
-                &h,
-                "GET",
-                &format!("http://127.0.0.1:{}/metrics", base() + 90 + home),
-                None,
-                &Value::Null,
-            )
-            .await;
-            let m = text(&m);
-            let line = m
-                .lines()
-                .find(|l| l.starts_with("sprig_backup_units_not_covered"))
-                .unwrap_or_default()
-                .to_owned();
-            let n: f64 = line
-                .rsplit(' ')
-                .next()
-                .and_then(|x| x.parse().ok())
-                .unwrap_or(0.0);
-            if n >= 1.0 {
-                println!("gauge: {line}");
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "sprig_backup_units_not_covered doesn't count the tenant: {line:?}"
-            );
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
+    // Every unit is backed up (SE1676): the restore holds everything.
+    assert_eq!(st, 200, "the backup was refused: {v}");
+    let units = v["manifest"]["units"].as_array().map_or(0, Vec::len);
+    assert_eq!(units, mine.len(), "the backup's units vs the tenant's: {v}");
+    let (ok, out) = restore(&name, &as_name);
+    println!("restore as {as_name}: {out}");
+    assert!(ok, "{out}");
+    let user = format!("{as_name}.app");
+    let into = tenant_id(&as_name);
+    let n = leader_of(&h, into).await;
+    let got = held(&h, n, &user).await;
+    println!("restored: {got:?}");
+    assert_eq!(
+        got.as_ref().ok(),
+        Some(&want),
+        "the restore lacks data: {got:?}"
+    );
+    // A restore check of the tenant goes through too.
+    let (st, v) = admin(
+        &h,
+        home,
+        "/admin/v1/engine/backups:verify",
+        &json!({"tenant": tenant}),
+    )
+    .await;
+    println!("verify: {st} {v}");
+    assert_eq!(st, 200, "the restore check was refused: {v}");
     archive.extend(archive_failures(&h).await);
     assert!(
         archive.is_empty(),

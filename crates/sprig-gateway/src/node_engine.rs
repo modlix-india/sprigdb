@@ -439,6 +439,14 @@ pub fn start_placement(
             // Off the watch's task: dropping clears the units' keys.
             tokio::task::spawn_blocking(move || drop_tenant_units(unit));
         });
+        // Tenant units made while placement was off: their leaders write
+        // descriptors of where they are (SE1618). Nothing moves.
+        tokio::spawn(crate::adopt::follow(
+            Arc::clone(&dir),
+            Arc::clone(&dc),
+            Arc::clone(&global),
+            stop.clone(),
+        ));
         tokio::spawn(sweep_deleted(
             Arc::clone(&dir),
             Arc::clone(&dc),

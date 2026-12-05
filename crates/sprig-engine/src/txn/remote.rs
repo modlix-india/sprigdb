@@ -25,9 +25,20 @@
 //! [`crate::Engine::set_unit_reader`] and turns routing on with
 //! [`crate::Engine::set_global_snapshot`]. Locking reads, writes and
 //! SERIALIZABLE keep the one-node rule (SE142) until S2.
+//!
+//! **Uncertainty (M12 steps 3 and 5, SE1612, SE1613).** With routing on, a
+//! read view records `uncertainty_limit = hlc.now() + max_offset` when it
+//! opens (its timestamp stays the node's `visible_ts`). Each remote read
+//! sends the limit, capped by the `observed` timestamp the unit's leader
+//! last reported to this view. An `Uncertain(ts)` answer restarts the
+//! statement with the view moved to `ts` when no earlier statement read at
+//! the view (so nothing read at the old timestamp reached the client) and
+//! the caller has sent none of the statement's rows (the gateway's
+//! [`crate::txn::Txn::restart_statement`]); otherwise the transaction ends
+//! with 1213.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -57,6 +68,17 @@ pub const MAX_SCAN_LIMIT: usize = 4096;
 /// early with `more`.
 pub const SCAN_PAGE_BYTES: usize = 4 << 20;
 
+/// `replication.max_offset_ms`'s default: the uncertainty window a read
+/// view takes until the gateway sets the node's value
+/// ([`crate::Engine::set_max_offset_ms`]).
+pub const DEFAULT_MAX_OFFSET_MS: u64 = 250;
+
+/// Restarts one statement may make after uncertainty conflicts before it
+/// gives up with 1213. Each restart moves the view up to a version inside
+/// the window, so the window shrinks; commits keep landing in it only while
+/// the leaders' clocks are below the limit (about twice the bound).
+pub const MAX_UNCERTAIN_RESTARTS: u32 = 64;
+
 /// Who reads, and at which timestamp: one read of one unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadAt {
@@ -73,11 +95,12 @@ pub struct ReadAt {
     pub rts: Ts,
     /// The view's uncertainty limit: a version in `(rts, limit]` on a key
     /// read answers [`ReadOutcome::Uncertain`]. `Ts(0)` (or anything at or
-    /// below `rts`): no window. Step 3 of M12 sets it; today it is 0.
+    /// below `rts`): no window. The view's limit (SE1612), already capped
+    /// by `observed` (SE1613).
     pub uncertainty_limit: Ts,
-    /// The newest timestamp this unit's leader reported to this
-    /// transaction (`Ts(0)`: none yet). Not sent: step 5 caps
-    /// `uncertainty_limit` with it before the read.
+    /// The newest timestamp this unit's leader reported to this read view
+    /// (`Ts(0)`: none yet). Not sent: the limit is capped with it before
+    /// the read.
     pub observed: Ts,
 }
 
@@ -187,6 +210,8 @@ pub trait UnitReader: Send + Sync {
 pub(crate) struct RemoteSlot {
     on: AtomicBool,
     reader: RwLock<Option<Arc<dyn UnitReader>>>,
+    /// `replication.max_offset_ms` (0: [`DEFAULT_MAX_OFFSET_MS`]).
+    max_offset_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for RemoteSlot {
@@ -212,6 +237,65 @@ pub fn uncertain_of(e: &SprigError) -> Option<&Uncertain> {
     e.source
         .as_deref()
         .and_then(|s| s.downcast_ref::<Uncertain>())
+}
+
+/// The view's uncertainty limit when a view opens now on `shared`'s node
+/// with a bound of `max_offset_ms` (SE1612): every commit acknowledged
+/// anywhere before now took a timestamp at or below it, while every two
+/// nodes' clocks are within the bound.
+#[must_use]
+pub(crate) fn limit_now(shared: &super::TxnShared, max_offset_ms: u64) -> Ts {
+    Ts(shared.now().0.saturating_add(max_offset_ms << 16))
+}
+
+/// The limit a read of a unit sends: the view's `limit`, capped by the
+/// unit's leader's `observed` timestamp (SE1613), and none when that is not
+/// above `rts`.
+#[must_use]
+pub(crate) fn capped_limit(rts: Ts, limit: Ts, observed: Ts) -> Ts {
+    let l = if observed > Ts(0) {
+        limit.min(observed)
+    } else {
+        limit
+    };
+    if l > rts { l } else { Ts(0) }
+}
+
+/// Moves `shared`'s node to `ts` for a read there: its clock goes to at least
+/// `ts` (so every commit it makes afterwards is above it, the coarse
+/// timestamp cache of N2P-2), then it waits until every commit that took a
+/// timestamp at or below `ts` is published (`visible_ts >= ts`), up to
+/// `wait`.
+///
+/// # Errors
+/// Commits at or below `ts` didn't finish within `wait` (39110, retryable);
+/// `what` names the reader in the message.
+pub(crate) fn catch_up(
+    shared: &super::TxnShared,
+    ts: Ts,
+    wait: Duration,
+    what: &str,
+) -> Result<()> {
+    shared.observe(ts);
+    if shared.visible_ts() >= ts {
+        return Ok(());
+    }
+    let deadline = Instant::now() + wait;
+    let mut pause = Duration::from_micros(20);
+    while shared.visible_ts() < ts {
+        if Instant::now() >= deadline {
+            return Err(SprigError::new(
+                SprigCode::ShardMoved,
+                format!(
+                    "ER_SPRIG_SHARD_MOVED: commits at or below the read timestamp didn't finish on {what} in time ({} s); retry",
+                    READ_AT_WAIT.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 /// 39110 (retryable): this node doesn't lead `unit` now.
@@ -329,6 +413,25 @@ impl crate::Engine {
     #[must_use]
     pub fn global_snapshot(&self) -> bool {
         self.remote_slot().on.load(Ordering::Acquire)
+    }
+
+    /// Sets the bound on any two nodes' clocks (`replication.max_offset_ms`)
+    /// that read views with remote reads take as their uncertainty window
+    /// (SE1612). Views opened from now on take it.
+    pub fn set_max_offset_ms(&self, ms: u64) {
+        self.remote_slot()
+            .max_offset_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// The bound views take ([`crate::Engine::set_max_offset_ms`];
+    /// [`DEFAULT_MAX_OFFSET_MS`] until set).
+    #[must_use]
+    pub fn max_offset_ms(&self) -> u64 {
+        match self.remote_slot().max_offset_ms.load(Ordering::Relaxed) {
+            0 => DEFAULT_MAX_OFFSET_MS,
+            ms => ms,
+        }
     }
 
     /// The reader for `unit` when a snapshot read of it goes to its leader
@@ -490,28 +593,16 @@ impl crate::Engine {
         if self.follower_read(unit)?.is_some() {
             return Err(not_led(at.unit));
         }
-        let shared = self.txn_shared();
         // The timestamp cache (N2P-2): every commit this node makes from
-        // now on takes a timestamp above rts.
-        shared.observe(at.rts);
-        // Commits that took a timestamp at or below rts before that are in
-        // flight: wait until the views see them.
-        let deadline = started + READ_AT_WAIT;
-        let mut pause = Duration::from_micros(20);
-        while shared.visible_ts() < at.rts {
-            if Instant::now() >= deadline {
-                return Err(SprigError::new(
-                    SprigCode::ShardMoved,
-                    format!(
-                        "ER_SPRIG_SHARD_MOVED: commits at or below the read timestamp didn't finish on unit {}'s leader within {} s; retry",
-                        at.unit,
-                        READ_AT_WAIT.as_secs()
-                    ),
-                ));
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(1));
-        }
+        // now on takes a timestamp above rts. Commits that took a timestamp
+        // at or below rts before that are in flight: wait until the views
+        // see them.
+        catch_up(
+            self.txn_shared(),
+            at.rts,
+            READ_AT_WAIT.saturating_sub(started.elapsed()),
+            &format!("unit {}'s leader", at.unit),
+        )?;
         Ok((t, started.elapsed()))
     }
 
@@ -640,3 +731,6 @@ impl super::transaction::Visible for RemoteScan {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restart_tests;

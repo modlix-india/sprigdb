@@ -859,7 +859,7 @@ mod tests {
     }
 
     fn event(op: Op, delta: Option<&[&str]>) -> ChangeEvent {
-        let gtid = sprig_binlog::Gtid {
+        let gtid = sprig_feed::Gtid {
             domain: 0,
             server: 0,
             seq: 1,
@@ -876,7 +876,7 @@ mod tests {
                 clamp: 0,
                 cluster,
                 segment: 0,
-                pos: sprig_binlog::GtidPos::default(),
+                pos: sprig_feed::GtidPos::default(),
                 until: None,
                 progress: true,
             },
@@ -897,7 +897,6 @@ mod tests {
             hlc: 1,
             txn: gtid,
             ddl: None,
-            hint: None,
         }
     }
 

@@ -12,9 +12,7 @@
 //!
 //! Every type DDL commits its rows in one catalog change
 //! ([`TypesStore::apply`] on the change's records), and every gateway's
-//! snapshot reloads the rows whole (they are few). A catalog whose record
-//! log isn't there yet loads as [`TypesState::unmigrated`]; the first type
-//! DDL migrates it ([`migrate`]).
+//! snapshot reloads the rows whole (they are few).
 //!
 //! Names are never stored here: a type's or hierarchy's table name comes
 //! from its `objects` row at load time, so `objects` stays the one source of
@@ -24,13 +22,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mysql_async::Conn;
 use serde::{Deserialize, Serialize};
+use sprig_catalog::CatalogExtension;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
-use sprig_catalog::migrate::{MigrateOpts, Migration, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::{Pk, RecordTx, RowTable};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogExtension, Migrator};
 use sprig_common::ids::{DbId, ObjectId};
 use sprig_common::{Result, SprigError};
 
@@ -60,18 +57,6 @@ pub const TYPES_MODULE: Module = Module {
     name: MODULE,
     migrations: TYPES_MIGRATIONS,
 };
-
-/// Makes sure catalog `schema` can take the module's records (its core
-/// migrations, which create the record log), under the migrator's lock.
-///
-/// # Errors
-/// The migrator's.
-pub async fn migrate(c: &mut Conn, schema: &str) -> Result<()> {
-    Migrator::new(&[])?
-        .run(c, schema, &MigrateOpts::default())
-        .await?;
-    Ok(())
-}
 
 /// A type: what `types` held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,9 +526,6 @@ impl CatalogExtension for TypesExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(TypesState::unmigrated()));
-        }
         let (types, fields, hierarchies) = TypesStore::rows(tx.records()?).await?;
         let mut ids: Vec<ObjectId> = types.iter().map(|t| ObjectId(t.type_id)).collect();
         ids.extend(hierarchies.iter().map(|h| ObjectId(h.object_id)));
@@ -560,6 +542,7 @@ impl CatalogExtension for TypesExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sprig_catalog::Migrator;
     use sprig_catalog::records::RecordStore;
     use sprig_catalog::records::mem::MemRecords;
     use sprig_common::ids::TenantId;

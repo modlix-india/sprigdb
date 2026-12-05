@@ -1,4 +1,4 @@
-//! The engine-only locator and the catalog shard map's marker.
+//! The catalog shard map's marker.
 
 #![allow(clippy::unwrap_used)]
 
@@ -6,14 +6,6 @@ use sprig_common::ids::DcId;
 use sprig_meta::{MemStore, Op, Tier, Txn};
 
 use super::*;
-
-#[tokio::test]
-async fn no_tenant_has_a_mariadb_catalog() {
-    let e = EngineCatalogs.writer(TenantId(7)).await.unwrap_err();
-    assert_eq!(e.code(), Some(SprigCode::CatalogUnavailable));
-    assert!(EngineCatalogs.held_by(TenantId(7)).await.unwrap().is_none());
-    not_held(&EngineCatalogs, TenantId(7)).await.unwrap();
-}
 
 #[tokio::test]
 async fn the_catalog_map_names_its_cluster() {

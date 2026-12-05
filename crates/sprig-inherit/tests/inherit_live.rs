@@ -1712,7 +1712,7 @@ mod copyw {
             .iter()
             .map(sprig_controller::dispatch::StoredJob::job)
             .find(|j| {
-                j.kind == sprig_inherit::subs::JOB_KIND
+                j.kind == "inherit_copy"
                     && !j.state.is_final()
                     && j.owner.is_some()
                     && root.is_none_or(|r| j.spec["root"].as_u64() == Some(r))

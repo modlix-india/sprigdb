@@ -221,6 +221,7 @@ id	price
 SHOW SHARES
 SHOW CREATE SHARE share_name
 SHOW INHERITABLE TABLES
+SHOW INHERITABLE LAYERS
 ```
 
 | Statement | Columns |
@@ -228,6 +229,7 @@ SHOW INHERITABLE TABLES
 | `SHOW SHARES` | `Share`, `Role` (granted or received), `Object`, `From`, `To`, `Filter`, `Take`, `Columns`, `Reshare`, `Mode` (how the receiver reads it: read-through or a materialized copy), `Copy`, `Lag_ms` |
 | `SHOW CREATE SHARE` | `Share`, `Create Share`, `From`, `Mode`, `Group` (the foreign-key group shared with it) |
 | `SHOW INHERITABLE TABLES` | `Table`, `Key`, `Origin` (the level that declared it), `Levels_up`, `Own_columns`, `Group`, `Shares` |
+| `SHOW INHERITABLE LAYERS` | `Table`, `Space`, `Own`, `Ovr`, `Hide`, `Orphan` (the count of each layer state, per table and space) |
 
 How a child tenant reads a parent's share is set by `inherit.merge` (`auto`, `read_through` or `materialized`) and `inherit.read_through_max_depth`.
 

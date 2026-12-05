@@ -1351,7 +1351,9 @@ pub async fn truncate(table: &Name, ctx: &Ctx<'_>, r: &mut dyn Runner) -> Result
     let Some(res) = ctx.resolve(table)? else {
         return Ok(Handled::NotInherit);
     };
-    crate::guard::refuse_if_shared_now(ctx, r, &res.obj, "TRUNCATE").await?;
+    // The snapshot's shares (a statement's snapshot is the catalog at its
+    // start; MariaDB's catalog table is no longer read, SE1748).
+    crate::guard::refuse_if_shared(ctx, &res.obj, "TRUNCATE")?;
     if crate::links::deletes_need_check(ctx, &res.obj) {
         return Err(unsupported(
             "TRUNCATE of an inheritable table other tables reference: use DELETE, which checks \

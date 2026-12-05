@@ -176,6 +176,7 @@ impl Txn {
     /// log refused the record (the transaction is then rolled back, 1213).
     pub fn xa_prepare(&mut self, xid: &[u8]) -> Result<DurableTicket> {
         self.ensure_active()?;
+        self.check_uncertain()?;
         if xid.len() > MAX_XID_LEN {
             return Err(SprigError::internal("XID too long"));
         }

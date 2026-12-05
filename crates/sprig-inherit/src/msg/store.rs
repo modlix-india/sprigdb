@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sprig_catalog::CatalogExtension;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
-use sprig_catalog::migrate::{MigrateOpts, Migration, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::{Pk, RecordStore, RecordTx, RowTable};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogExtension, Migrator};
 use sprig_common::Result;
 use sprig_common::ids::TenantId;
 
@@ -46,23 +46,11 @@ pub const INSTANCES: RowTable = RowTable::new(MODULE, "instances");
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static MSG_MIGRATIONS: &[Migration] = &[];
 
-/// The `inherit_msg` module, for [`Migrator::new`].
+/// The `inherit_msg` module, for `Migrator::new`.
 pub const MSG_MODULE: Module = Module {
     name: MODULE,
     migrations: MSG_MIGRATIONS,
 };
-
-/// Makes sure catalog `schema` can take the module's records (its core
-/// migrations, which create the record log).
-///
-/// # Errors
-/// The migrator's.
-pub async fn migrate(c: &mut mysql_async::Conn, schema: &str) -> Result<()> {
-    Migrator::new(&[])?
-        .run(c, schema, &MigrateOpts::default())
-        .await?;
-    Ok(())
-}
 
 /// An instance row: the instance and when it was last used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -436,24 +424,9 @@ impl CatalogExtension for MsgExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(MsgState::default()));
-        }
-        let tenant = tenant_of_schema(tx.schema());
+        let tenant = tx.tenant();
         Ok(Arc::new(MsgStore::load(tx.records()?, tenant).await?))
     }
-}
-
-/// `t<tenant>_sprig` → the tenant.
-#[must_use]
-pub fn tenant_of_schema(schema: &str) -> TenantId {
-    TenantId(
-        schema
-            .strip_prefix('t')
-            .and_then(|s| s.strip_suffix("_sprig"))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
-    )
 }
 
 #[cfg(test)]

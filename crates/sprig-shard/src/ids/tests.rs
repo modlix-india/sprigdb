@@ -192,7 +192,7 @@ async fn explicit_values_keep_later_values_above_them() {
 type HeldBlock = (i128, i128, &'static str, std::time::Instant);
 
 /// A gateway's view of a shared [`MemSource`]: its blocks are recorded
-/// under its name and a lease, as `CatalogSequences::held_by` records them.
+/// under its name and a lease, as the records source records them.
 struct Held {
     src: Arc<MemSource>,
     name: &'static str,

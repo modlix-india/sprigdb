@@ -87,7 +87,7 @@ impl PassSession {
             // yet: wait for it rather than write to a replicating copy.
             let mut changes = locator.placement_changes_for(tenant);
             let _ = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
-            let _ = locator.placement_followed(tenant).await;
+            locator.follow_home(tenant).await;
         }
         if matches!(
             locator.followed_role(tenant),

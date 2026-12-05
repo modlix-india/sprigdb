@@ -256,6 +256,7 @@ A materialized copy changes a few tens of milliseconds after its source, typical
 | `SHOW SHARES` | `Share`, `Role`, `Object`, `From`, `To`, `Filter`, `Take`, `Columns`, `Reshare`, `Mode`, `Copy`, `Lag_ms` |
 | `SHOW CREATE SHARE name` | `Share`, `Create Share`, `From`, `Mode`, `Group` (39887 for an unknown share) |
 | `SHOW INHERITABLE TABLES` | `Table`, `Key`, `Origin` (the tenant at the top of its tree), `Levels_up`, `Own_columns` (columns this tenant added), `Group`, `Shares` |
+| `SHOW INHERITABLE LAYERS` | `Table`, `Space`, `Own`, `Ovr`, `Hide`, `Orphan`: per inheritable table and space, how many layer rows of each state the tenant holds (additions, overrides of inherited records, hidden inherited records, overrides whose inherited record was deleted) |
 | `SPRIG CHECK IDS t` | Ids held by more than one tenant of the tree |
 | `SPRIG CHECK REFERENCES t [WHERE e]` | What refuses a delete of those rows |
 | `EXPLAIN SELECT ...` | The merged view's plan; in a tenant that reads its parent through a share, it is refused (1345) |

@@ -459,6 +459,16 @@ impl EngineStreams {
         Ok(())
     }
 
+    /// Forgets what was read of `tenant`'s topic records: the next lookup
+    /// reads them again. A restore replaced them under this node (SE1684):
+    /// a read from before it (of a tenant emptied after a crash, say) would
+    /// hide the restored streams for as long as this node leads the unit.
+    pub fn forget_tenant(&self, tenant: u64) {
+        lock(&self.loaded).remove(&tenant);
+        lock(&self.read_at).remove(&tenant);
+        lock(&self.cache).retain(|(t, _), _| *t != tenant);
+    }
+
     /// Whether a lookup that found nothing should read the records again (a
     /// follower's reuse of a recent read may predate the topic).
     fn reread(&self, tenant: u64) -> Result<bool> {

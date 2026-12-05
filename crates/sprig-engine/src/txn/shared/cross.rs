@@ -286,6 +286,22 @@ pub(crate) struct Committed {
 
 // ----- records ---------------------------------------------------------------
 
+/// Whether `unit` holds a prepare record: its part of a commit across units
+/// that isn't resolved there yet, which lands later with the transaction's
+/// commit timestamp (the per-tenant change-feed merge holds the unit's
+/// frontier while one is there, SE1681).
+///
+/// # Errors
+/// The store failed.
+pub fn has_prepare_records(store: &dyn crate::store::SortedStore, unit: u64) -> Result<bool> {
+    let r = keys::KeyRange::prefix(&keys::unit_meta_key(unit, PREPARE));
+    let mut it = store.iter(crate::store::Cf::Data, crate::store::IterOpts::range(&r));
+    it.seek(&r.start);
+    let found = it.valid();
+    it.status()?.expect_ready()?;
+    Ok(found)
+}
+
 fn record_key(anchor: u64, txid: u64) -> Vec<u8> {
     let mut f = Vec::with_capacity(RECORD.len() + 8);
     f.extend_from_slice(RECORD);

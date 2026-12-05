@@ -14,7 +14,7 @@
 //!   until every gateway in doc-gw/ has an ack >= v: poll; the request is
 //!     written again every REPUT (a newer request of another writer with a
 //!     lower version may have replaced it)
-//!   past `timeout` (lookup.publish_timeout_ms): each gateway still missing
+//!   past `timeout` (the caller's; 5 s for the DDL barrier): each gateway still missing
 //!     is fenced: its lease is revoked, which removes its presence and
 //!     acks; then the job waits ACK_LEASE_TTL more, so a fenced gateway's
 //!     own view of its lease has run out too. A gateway whose lease ran

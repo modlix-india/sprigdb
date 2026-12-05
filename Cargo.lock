@@ -5682,23 +5682,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sprig-binlog"
-version = "0.0.1"
-dependencies = [
- "crc32fast",
- "flate2",
- "metrics",
- "mysql_async",
- "rustls",
- "sha1 0.10.7",
- "sprig-common",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots 1.0.11",
-]
-
-[[package]]
 name = "sprig-catalog"
 version = "0.0.1"
 dependencies = [
@@ -5760,7 +5743,6 @@ dependencies = [
  "gethostname",
  "hyper",
  "metrics",
- "mysql_async",
  "rcgen",
  "rustls",
  "serde",
@@ -5772,7 +5754,6 @@ dependencies = [
  "sprig-catalog",
  "sprig-common",
  "sprig-docs",
- "sprig-feed",
  "sprig-inherit",
  "sprig-logic",
  "sprig-meta",
@@ -5910,19 +5891,7 @@ dependencies = [
 name = "sprig-feed"
 version = "0.0.1"
 dependencies = [
- "async-trait",
- "metrics",
- "mysql_async",
- "serde",
- "serde_json",
- "sprig-binlog",
- "sprig-catalog",
  "sprig-common",
- "sprig-meta",
- "sprig-shard",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -5962,7 +5931,6 @@ dependencies = [
  "sprig-approvals",
  "sprig-auth",
  "sprig-backup",
- "sprig-binlog",
  "sprig-catalog",
  "sprig-common",
  "sprig-dim",
@@ -5985,6 +5953,7 @@ dependencies = [
  "sprig-proto-kafka",
  "sprig-proto-mongo",
  "sprig-proto-mysql",
+ "sprig-proto-native",
  "sprig-proto-redis",
  "sprig-queues",
  "sprig-raft",
@@ -6059,7 +6028,6 @@ dependencies = [
  "sprig-catalog",
  "sprig-common",
  "sprig-controller",
- "sprig-feed",
  "sprig-meta",
  "sprig-proto-mysql",
  "sprig-settings",
@@ -6090,14 +6058,11 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "crc32fast",
- "mysql_async",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sprig-binlog",
  "sprig-catalog",
  "sprig-common",
- "sprig-feed",
  "sprig-logic-compile",
  "sprig-logic-js",
  "sprig-meta",
@@ -6448,20 +6413,16 @@ dependencies = [
 name = "sprig-shard"
 version = "0.0.1"
 dependencies = [
- "arc-swap",
  "async-trait",
  "flate2",
  "metrics",
- "mysql_async",
  "proptest",
  "serde",
  "serde_json",
  "sprig-catalog",
  "sprig-common",
  "sprig-meta",
- "sprig-settings",
  "tokio",
- "tokio-util",
  "tracing",
  "twox-hash",
 ]
@@ -6567,12 +6528,9 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "metrics",
- "mysql_async",
  "proptest",
  "serde",
  "serde_json",
- "sprig-binlog",
- "sprig-catalog",
  "sprig-common",
  "sprig-engine",
  "sprig-feed",
@@ -6665,7 +6623,6 @@ dependencies = [
  "async-trait",
  "gethostname",
  "metrics",
- "mysql_async",
  "serde",
  "serde_json",
  "sprig-ai",

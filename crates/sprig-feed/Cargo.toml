@@ -1,6 +1,6 @@
 [package]
 name = "sprig-feed"
-description = "SprigDB: The change feed: change events decoded from the binlog, merging, resume tokens and subscriptions"
+description = "SprigDB: Change events, their values, transaction ids and resume tokens"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,22 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-async-trait.workspace = true
-metrics.workspace = true
-mysql_async.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sprig-binlog.workspace = true
-sprig-catalog.workspace = true
 sprig-common.workspace = true
-sprig-meta.workspace = true
-sprig-shard.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

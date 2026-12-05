@@ -23,6 +23,7 @@ Applications connect to SprigDB with the clients they already use: MySQL and Mar
 | [AMQP over TLS](amqp.md) | 5671 | no | required | As 5672 | Exchanges and queues |
 | [HTTP: REST and gRPC](rest-and-grpc.md) | 8080 | yes | off | HTTP Basic, API keys, session tokens, identity provider tokens | SQL, Cypher, MongoDB commands, key-value, search, vectors, change streams, logic |
 | [HTTPS: REST and gRPC](rest-and-grpc.md) | 8443 | yes | required | As 8080 | As 8080 |
+| [SprigDB native](native.md) | 54726 | no | required | SCRAM-SHA-256, bearer tokens and API keys, client certificates | Everything, through SQL; many sessions per connection |
 
 Port 9180 serves `/metrics`, `/healthz` and `/readyz` for monitoring; it takes no client logins. See [Monitoring](../operate/monitoring.md).
 
@@ -40,7 +41,7 @@ Each listener has five settings, at the `dc` and `global` scopes:
 | `listener.<name>.cert` | Certificate bundle; `default` unless you configure others |
 | `listener.<name>.client_cert` | Ask TLS clients for a certificate: `off` (default), `optional` or `required`. See [Client certificates](../security/tls.md#client-certificates) |
 
-The names are `mysql`, `mariadb`, `mongo`, `redis`, `bolt`, `kafka`, `amqp`, `amqps`, `http` and `https`. An operator changes them with `sprigctl`, for every gateway or for one data centre:
+The names are `mysql`, `mariadb`, `mongo`, `redis`, `bolt`, `kafka`, `amqp`, `amqps`, `http`, `https` and `native`. An operator changes them with `sprigctl`, for every gateway or for one data centre:
 
 ```sh
 sprigctl settings set listener.mongo.enabled true --scope global --reason "MongoDB drivers"

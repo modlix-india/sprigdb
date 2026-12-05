@@ -395,6 +395,23 @@ impl SessionTable {
             .collect()
     }
 
+    /// Marks `close_at_safe_point` with [`CloseReason::ClockOffset`] on
+    /// every session not marked yet: this node stopped serving because of
+    /// its clock (SE1610). Returns how many it marked.
+    pub fn close_for_clock(&self) -> usize {
+        self.mark(CloseReason::ClockOffset, |h| !h.flags().close_requested())
+    }
+
+    /// Withdraws [`CloseReason::ClockOffset`] from every session that still
+    /// has it: this node serves again. Returns how many.
+    pub fn withdraw_clock(&self) -> usize {
+        let handles: Vec<_> = self.read().values().cloned().collect();
+        handles
+            .iter()
+            .filter(|h| h.flags().withdraw_close(CloseReason::ClockOffset))
+            .count()
+    }
+
     /// Marks `close_at_safe_point` on every session (the gateway is
     /// draining). Returns how many.
     pub fn close_all_at_safe_point(&self) -> usize {

@@ -871,53 +871,6 @@ pub async fn deploy_shards(shards: &mut dyn ShardSessions, plan: &Plan) -> Resul
     Ok(who)
 }
 
-/// A [`Session`] over one `mysql_async` connection (a `sprig_ctl`
-/// connection to a shard's cluster, or a worker's).
-pub struct ConnSession(pub mysql_async::Conn);
-
-#[async_trait]
-impl Session for ConnSession {
-    async fn exec(&mut self, sql: &str) -> Result<()> {
-        use mysql_async::prelude::Queryable;
-        self.0.query_drop(sql).await.map_err(conn_err)
-    }
-
-    async fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        use mysql_async::prelude::Queryable;
-        let rows: Vec<mysql_async::Row> = self.0.query(sql).await.map_err(conn_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (0..r.len())
-                    .map(|i| match r.as_ref(i) {
-                        None | Some(mysql_async::Value::NULL) => None,
-                        Some(mysql_async::Value::Bytes(b)) => {
-                            Some(String::from_utf8_lossy(b).into_owned())
-                        }
-                        Some(v) => Some(v.as_sql(true).trim_matches('\'').to_owned()),
-                    })
-                    .collect()
-            })
-            .collect())
-    }
-}
-
-/// A server error as itself; anything else as 39030.
-#[must_use]
-pub fn conn_err(e: mysql_async::Error) -> SprigError {
-    match e {
-        mysql_async::Error::Server(s) => {
-            let mut state = *b"HY000";
-            if s.state.len() == 5 {
-                state.copy_from_slice(s.state.as_bytes());
-            }
-            SprigError::backend(s.code, state, s.message)
-        }
-        other => SprigError::new(SprigCode::BackendUnavailable, "a shard is unreachable")
-            .with_source(other),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

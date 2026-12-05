@@ -418,27 +418,11 @@ impl PassSession {
                         vec![vec![Some(routed.to_string().into_bytes())]],
                     ));
                 }
+                // Every tenant's messages are on the engine (SE445): only a
+                // session without a tenant gets here, and the store refuses
+                // it first.
                 v.ensure_store().await.map_err(|e| sql_error(&e))?;
-                let db = v.db().to_owned();
-                let routed = match v
-                    .publish_in_txn(m, mandatory)
-                    .await
-                    .map_err(|e| sql_error(&e))?
-                {
-                    TxnWrite::Outbox(row, n) => {
-                        self.mq_run(cx, &mq::outbox_sql(&db, &row), true).await?;
-                        n
-                    }
-                    TxnWrite::Delayed(row) => {
-                        self.mq_run(cx, &mq::delayed_sql(&db, &row), true).await?;
-                        1
-                    }
-                    TxnWrite::Nothing => 0,
-                };
-                Ok(Reply::Rows(
-                    vec!["routed"],
-                    vec![vec![Some(routed.to_string().into_bytes())]],
-                ))
+                Err(not_on_engine("sprig.mq_publish"))
             }
             MqCall::Get => {
                 let queue = text(0).unwrap_or_default();
@@ -703,50 +687,22 @@ impl PassSession {
                     v.ack(&t);
                     return Ok(Reply::Ok(1));
                 }
-                let deleted = match self.mq_run(cx, &mq::ack_sql(&db, &t), true).await {
-                    Ok(c) => c.affected.unwrap_or(0),
-                    // A user granted only the queue (not
-                    // DELETE on its database's tables), such as an
-                    // inherited queue sink's sprig_inherited, may consume
-                    // it (the engine checked the queue's rights at the
-                    // get). Outside a transaction the owner deletes the
-                    // message itself, as for an AMQP acknowledgement.
-                    Err(e)
-                        if !in_txn
-                            && matches!(e.protocol().mysql_errno, 1142 | 1143 | 1044)
-                            && v.may_consume(&t) =>
-                    {
-                        v.release(&t, false);
-                        v.ack(&t);
-                        metrics::counter!("sprig_queue_acked_by_owner_total").increment(1);
-                        return Ok(Reply::Ok(1));
-                    }
-                    Err(e) => {
-                        v.release(&t, false);
-                        return Err(e);
-                    }
-                };
-                if deleted == 0 {
-                    v.release(&t, false);
-                    if in_txn {
-                        let _ = self.mq_run(cx, "ROLLBACK", false).await;
-                    }
-                    return Err(sql_error(&MqError::new(
-                        MqCode::AlreadySettled,
-                        "the message was already settled (acknowledged, or returned after its lease); the transaction is rolled back",
-                    )));
-                }
-                if in_txn {
-                    // The session's commit hook tells the owner how the
-                    // transaction ended ([`PassSession::mq_after_request`]).
-                    engine.note_txn_hold(session, t);
-                } else {
-                    v.release(&t, true);
-                }
-                Ok(Reply::Ok(1))
+                // A token names a tenant's database, and every tenant's
+                // messages are on the engine (SE445).
+                v.release(&t, false);
+                Err(not_on_engine("sprig.mq_ack"))
             }
         }
     }
+}
+
+/// A queue call for a database whose messages aren't on the engine: none
+/// are, since every tenant's are (SE445), so this is 39960 (SE1731).
+fn not_on_engine(call: &str) -> SprigError {
+    SprigError::new(
+        SprigCode::NotOnEngine,
+        format!("'{call}' needs a tenant's database: queue messages are stored on the engine"),
+    )
 }
 
 /// A queue call inside a transaction on a vhost whose messages are on the

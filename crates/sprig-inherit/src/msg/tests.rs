@@ -7,7 +7,7 @@ use sprig_sql::lex::LexOptions;
 
 use super::grammar::{self, AlterOp, For, ShowInherited, Stmt, Target};
 use super::model::*;
-use super::store::{datetime, tenant_of_schema};
+use super::store::datetime;
 
 fn t(n: u64) -> TenantId {
     TenantId(n)
@@ -491,11 +491,9 @@ fn alter_and_show() {
 }
 
 #[test]
-fn times_and_schemas() {
+fn times() {
     assert_eq!(datetime(0), "1970-01-01 00:00:00.000");
     assert_eq!(datetime(1_762_646_400_123), "2025-11-09 00:00:00.123");
-    assert_eq!(tenant_of_schema("t2430600001_sprig"), t(2_430_600_001));
-    assert_eq!(tenant_of_schema("mysql"), t(0));
 }
 
 #[test]

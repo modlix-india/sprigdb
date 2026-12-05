@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sprig_catalog::records::{self, Pk, RecordTx};
 use sprig_catalog::{Migration, Module};
 use sprig_common::ids::UserId;
-use sprig_common::{Result, SprigCode, SprigError};
+use sprig_common::{Result, SprigError};
 
 use crate::rec::{LOGIN_STATE, USERS, VERIFIERS, duplicate, host_eq};
 
@@ -961,27 +961,6 @@ pub(crate) fn micros(t: SystemTime) -> i64 {
 /// The time `m` microseconds after the epoch.
 pub(crate) fn from_micros(m: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_micros(u64::try_from(m).unwrap_or(0))
-}
-
-/// Maps a driver error the way `sprig-catalog` does: lock waits and
-/// deadlocks are 39071, other server errors pass through with their number
-/// (the driver's text, which names the physical schema, stays in the
-/// source), anything else is 39070.
-pub(crate) fn map_err(e: mysql_async::Error) -> SprigError {
-    match &e {
-        mysql_async::Error::Server(s) => match s.code {
-            1205 | 1213 => SprigError::new(SprigCode::CatalogConflict, "catalog row busy; retry"),
-            code => {
-                let mut state = *b"HY000";
-                if s.state.len() == 5 {
-                    state.copy_from_slice(s.state.as_bytes());
-                }
-                SprigError::backend(code, state, format!("catalog statement failed ({code})"))
-            }
-        }
-        .with_source(e),
-        _ => SprigError::new(SprigCode::CatalogUnavailable, "catalog unavailable").with_source(e),
-    }
 }
 
 #[cfg(test)]

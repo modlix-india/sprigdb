@@ -1300,8 +1300,8 @@ enum Kind {
 }
 
 /// The JSON value as the feed's value (what `image_json` gives back).
-fn feed_value(v: &Value) -> sprig_binlog::Value {
-    use sprig_binlog::Value as B;
+fn feed_value(v: &Value) -> sprig_feed::Value {
+    use sprig_feed::Value as B;
     match v {
         Value::Null => B::Null,
         Value::Bool(b) => B::Int(i64::from(*b)),
@@ -1343,8 +1343,8 @@ fn live(v: Option<&Value>) -> Option<bool> {
 /// The engine's commit timestamp as a feed transaction id: one clock for
 /// every unit of the node, so the copies' handovers compare engine changes
 /// of any tenant (`0-0-<cts>`).
-fn engine_gtid(cts: u64) -> sprig_binlog::Gtid {
-    sprig_binlog::Gtid {
+fn engine_gtid(cts: u64) -> sprig_feed::Gtid {
+    sprig_feed::Gtid {
         domain: 0,
         server: 0,
         seq: cts,
@@ -1400,7 +1400,7 @@ fn feed_event(
             clamp: 0,
             cluster,
             segment: 0,
-            pos: sprig_binlog::GtidPos::default(),
+            pos: sprig_feed::GtidPos::default(),
             until: None,
             progress: true,
         },
@@ -1421,7 +1421,6 @@ fn feed_event(
         hlc: hlc_of(cts),
         txn: gtid,
         ddl: None,
-        hint: None,
     })
 }
 

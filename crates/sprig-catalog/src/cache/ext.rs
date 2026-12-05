@@ -22,15 +22,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use mysql_async::Transaction;
-use sprig_common::{Result, SprigError};
-
-use sprig_common::ids::ObjectId;
+use sprig_common::Result;
+use sprig_common::ids::{ObjectId, TenantId};
 
 use crate::migrate::{Migration, Module};
 use crate::records::RecordTx;
 use crate::store::rec::CoreRecords;
-use crate::store::{DatabaseRow, ObjectRow, SchemaVersionRow, Store, Versions};
+use crate::store::{DatabaseRow, ObjectRow, SchemaVersionRow, Versions};
 use crate::version::VersionKind;
 
 /// A module's state in a snapshot: immutable, shared through `Arc`.
@@ -42,24 +40,20 @@ pub trait ExtState: Any + Send + Sync + fmt::Debug {
 }
 
 /// The transaction a snapshot reads in: consistent, read-only, at the
-/// versions the core rows were read at. On a catalog on records, every
-/// module reads its rows through [`SnapshotTx::records`], the read-only
-/// engine transaction the core rows were read in, and the core rows
-/// through the typed calls ([`SnapshotTx::objects_by_ids`], ...);
-/// [`SnapshotTx::conn`] is a MariaDB snapshot of the catalog schema, for
-/// the tables the MariaDB data paths keep there.
+/// versions the core rows were read at. Every module reads its rows
+/// through [`SnapshotTx::records`], the read-only engine transaction the
+/// core rows were read in, and the core rows through the typed calls
+/// ([`SnapshotTx::objects_by_ids`], ...).
 pub struct SnapshotTx<'a> {
-    tx: Option<&'a mut Transaction<'static>>,
-    store: &'a Store,
+    tenant: TenantId,
     versions: Versions,
-    records: Option<&'a mut (dyn RecordTx + 'static)>,
-    rec_log: bool,
+    records: &'a mut (dyn RecordTx + 'static),
 }
 
 impl fmt::Debug for SnapshotTx<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnapshotTx")
-            .field("schema", &self.store.schema())
+            .field("tenant", &self.tenant)
             .field("versions", &self.versions)
             .finish_non_exhaustive()
     }
@@ -67,70 +61,30 @@ impl fmt::Debug for SnapshotTx<'_> {
 
 impl<'a> SnapshotTx<'a> {
     pub(crate) fn new(
-        tx: Option<&'a mut Transaction<'static>>,
-        store: &'a Store,
+        tenant: TenantId,
         versions: Versions,
-        records: Option<&'a mut (dyn RecordTx + 'static)>,
+        records: &'a mut (dyn RecordTx + 'static),
     ) -> Self {
         Self {
-            tx,
-            store,
+            tenant,
             versions,
             records,
-            rec_log: false,
         }
-    }
-
-    /// The same transaction, noting whether the catalog is on records
-    /// (the core rows and the modules' rows are engine records).
-    #[must_use]
-    pub(crate) fn with_rec_log(mut self, rec_log: bool) -> Self {
-        self.rec_log = rec_log;
-        self
-    }
-
-    /// Whether modules on the catalog version read their rows from
-    /// [`records`](Self::records): the catalog is on records (this process
-    /// has a record store).
-    #[must_use]
-    pub fn catalog_records(&self) -> bool {
-        self.rec_log && self.records.is_some()
     }
 
     /// The engine's catalog records, inside the snapshot (read-only).
     ///
     /// # Errors
-    /// 39070 when this process's catalog has no record store.
+    /// None today; callers keep the `Result` of the MariaDB era's check.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn records(&mut self) -> Result<&mut dyn RecordTx> {
-        match self.records.as_deref_mut() {
-            Some(r) => Ok(r),
-            None => Err(crate::records::unavailable(
-                "this process has no engine catalog records",
-            )),
-        }
+        Ok(&mut *self.records)
     }
 
-    /// The connection, inside the snapshot.
-    ///
-    /// # Errors
-    /// `Internal` when the load opened no MariaDB snapshot (a catalog on
-    /// records whose format is in its records reads nothing from MariaDB).
-    pub fn conn(&mut self) -> Result<&mut Transaction<'static>> {
-        self.tx
-            .as_deref_mut()
-            .ok_or_else(|| SprigError::internal("this catalog load opened no MariaDB snapshot"))
-    }
-
-    /// The catalog schema (`t<tenant>_sprig`), for qualifying tables.
+    /// The tenant whose catalog this is.
     #[must_use]
-    pub fn schema(&self) -> &str {
-        self.store.schema()
-    }
-
-    /// The core tables' store.
-    #[must_use]
-    pub fn store(&self) -> &Store {
-        self.store
+    pub fn tenant(&self) -> TenantId {
+        self.tenant
     }
 
     /// The versions in the snapshot.
@@ -139,24 +93,13 @@ impl<'a> SnapshotTx<'a> {
         self.versions
     }
 
-    fn core_records(&mut self) -> Option<&mut dyn RecordTx> {
-        if self.rec_log {
-            self.records.as_deref_mut().map(|r| r as &mut dyn RecordTx)
-        } else {
-            None
-        }
-    }
-
     /// The objects among `ids`, tombstones included, by id, in the
     /// snapshot (ids with no row are left out).
     ///
     /// # Errors
     /// The catalog's.
     pub async fn objects_by_ids(&mut self, ids: &[ObjectId]) -> Result<Vec<ObjectRow>> {
-        match self.core_records() {
-            Some(r) => CoreRecords::objects_by_ids(r, ids).await,
-            None => self.store.objects_by_ids(self.conn()?, ids).await,
-        }
+        CoreRecords::objects_by_ids(&mut *self.records, ids).await
     }
 
     /// Every object, tombstones included, by id, in the snapshot.
@@ -164,10 +107,7 @@ impl<'a> SnapshotTx<'a> {
     /// # Errors
     /// The catalog's.
     pub async fn objects(&mut self) -> Result<Vec<ObjectRow>> {
-        match self.core_records() {
-            Some(r) => CoreRecords::objects_since(r, None).await,
-            None => self.store.objects_since(self.conn()?, None).await,
-        }
+        CoreRecords::objects_since(&mut *self.records, None).await
     }
 
     /// Every database, tombstones included, by id, in the snapshot.
@@ -175,10 +115,7 @@ impl<'a> SnapshotTx<'a> {
     /// # Errors
     /// The catalog's.
     pub async fn databases(&mut self) -> Result<Vec<DatabaseRow>> {
-        match self.core_records() {
-            Some(r) => CoreRecords::databases_since(r, None).await,
-            None => self.store.databases_since(self.conn()?, None).await,
-        }
+        CoreRecords::databases_since(&mut *self.records, None).await
     }
 
     /// One schema version of an object, in the snapshot.
@@ -190,15 +127,7 @@ impl<'a> SnapshotTx<'a> {
         object: ObjectId,
         version: u64,
     ) -> Result<Option<SchemaVersionRow>> {
-        match self.core_records() {
-            Some(r) => CoreRecords::schema_version(r, object, version).await,
-            None => Ok(self
-                .store
-                .schema_versions(self.conn()?, object)
-                .await?
-                .into_iter()
-                .find(|v| v.version == version)),
-        }
+        CoreRecords::schema_version(&mut *self.records, object, version).await
     }
 }
 

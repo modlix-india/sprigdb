@@ -125,10 +125,11 @@ impl Catalog {
                     );
                     continue;
                 }
-                // | 39000 | `ER_SPRIG_...`<br>`Sprig...` | ...
+                // | 39000 | `ER_SPRIG_...`<br>`Sprig...` | ... (and 38000-38999,
+                // the engine chapters' codes)
                 if cells.len() >= 3
                     && let Ok(code) = cells[0].parse::<u32>()
-                    && (39_000..=39_999).contains(&code)
+                    && ((39_000..=39_999).contains(&code) || (38_000..=38_999).contains(&code))
                     && let Some(name) = ticked(&cells[1])
                 {
                     c.codes.insert(code, name.to_owned());

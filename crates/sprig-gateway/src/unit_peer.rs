@@ -102,7 +102,9 @@ fn env_override() -> Option<bool> {
 }
 
 /// Installs the `UnitPeer` reader on the node's engine and keeps the
-/// engine's switch in step with [`GLOBAL_SNAPSHOT`], until `stop`. Call
+/// engine's switch in step with [`GLOBAL_SNAPSHOT`] and its uncertainty
+/// window with `replication.max_offset_ms` (SE1612), and exports the
+/// engine's uncertainty restarts and 1213s (SE1613), until `stop`. Call
 /// once, on a replicated node.
 pub fn start(stop: sprig_common::CancellationToken) {
     tokio::spawn(async move {
@@ -118,6 +120,8 @@ pub fn start(stop: sprig_common::CancellationToken) {
                     tracing::info!(on, "replication.global_snapshot");
                     e.set_global_snapshot(on);
                 }
+                e.set_max_offset_ms(crate::ops::setting(&crate::ops::clock::MAX_OFFSET_MS));
+                export_uncertainty(&e);
             }
             tokio::select! {
                 () = stop.cancelled() => return,
@@ -125,6 +129,16 @@ pub fn start(stop: sprig_common::CancellationToken) {
             }
         }
     });
+}
+
+/// The engine's uncertainty counters as metrics (SE1613).
+fn export_uncertainty(e: &Engine) {
+    use std::sync::atomic::Ordering;
+    let s = &e.txn_shared().stats;
+    metrics::counter!("sprig_snapshot_uncertainty_restarts_total")
+        .absolute(s.uncertain_restarts.load(Ordering::Relaxed));
+    metrics::counter!("sprig_snapshot_uncertainty_aborts_total")
+        .absolute(s.uncertain_aborts.load(Ordering::Relaxed));
 }
 
 // ----- the coordinator's side ------------------------------------------------
@@ -488,6 +502,10 @@ type Reply = std::result::Result<tonic::Response<UnitReadReply>, tonic::Status>;
 #[async_trait::async_trait]
 impl UnitPeer for UnitPeerService {
     async fn get(&self, request: tonic::Request<UnitGetRequest>) -> Reply {
+        // A node beyond the clock bound serves no reads for others (SE1610):
+        // retryable UNAVAILABLE, so the reader looks for the unit's new leader.
+        crate::ops::clock::check_serving("unit_peer")
+            .map_err(|e| sprig_api::status::to_status(&e))?;
         let eng = node_engine::engine().map_err(|e| sprig_api::status::to_status(&e))?;
         serve_get(eng, request.into_inner())
             .await
@@ -495,6 +513,10 @@ impl UnitPeer for UnitPeerService {
     }
 
     async fn scan(&self, request: tonic::Request<UnitScanRequest>) -> Reply {
+        // A node beyond the clock bound serves no reads for others (SE1610):
+        // retryable UNAVAILABLE, so the reader looks for the unit's new leader.
+        crate::ops::clock::check_serving("unit_peer")
+            .map_err(|e| sprig_api::status::to_status(&e))?;
         let eng = node_engine::engine().map_err(|e| sprig_api::status::to_status(&e))?;
         serve_scan(eng, request.into_inner())
             .await

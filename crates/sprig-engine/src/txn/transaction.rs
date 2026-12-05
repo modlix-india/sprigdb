@@ -16,7 +16,7 @@ use super::durable::DurableTicket;
 use super::errors;
 use super::hlc::Ts;
 use super::mvcc::{self, VersionScan};
-use super::remote::{ReadAt, ReadOutcome, RemoteRead, RemoteScan, RemoteUnit};
+use super::remote::{ReadAt, ReadOutcome, RemoteRead, RemoteScan, RemoteUnit, Uncertain};
 use super::write_set::{Mark, WriteSet};
 use super::{CommitPath, Dir, Isolation, Persona, ReadMode, TxnOptions, TxnShared};
 use crate::Engine;
@@ -203,6 +203,11 @@ pub enum AbortReason {
     LockTableFull,
     /// The log refused the commit or failed; reported as 1213.
     LeaderChange,
+    /// A read of a shard on its leader elsewhere met a version inside the
+    /// view's uncertainty window, and the statement couldn't restart (an
+    /// earlier statement read at the view, or its rows had gone to the
+    /// client); reported as 1213 (SE1613).
+    Uncertain,
 }
 
 /// What the protocol layer needs for OK-packet status flags.
@@ -432,19 +437,34 @@ pub struct Txn {
     /// (a replicated engine).
     follows: bool,
     /// Units this read view has already caught up on (see
-    /// [`Txn::follow`]).
-    followed: Vec<u64>,
+    /// [`Txn::follow`]), each with this node's leader epoch of it then (0:
+    /// not led here). A unit read while led here whose epoch changes ends
+    /// the transaction at its next read ([`Txn::check_led`], SE1611).
+    followed: Vec<(u64, u64)>,
+    /// The engine's count of leadership changes on this node when the
+    /// epochs in `followed` were last known current: while it is unchanged,
+    /// [`Txn::check_led`] costs one atomic load.
+    lead_seen: u64,
     /// Whether snapshot reads of shards led on other nodes go to their
     /// leaders (`super::remote`, S3): the engine's switch when the
     /// transaction began, on a replicated engine, below SERIALIZABLE.
     remote_on: bool,
     /// Units this read view reads on their leaders elsewhere.
     pub(super) remote: Vec<RemoteUnit>,
-    /// Units this read view found it reads here (with `remote_on`), with
-    /// this node's leader epoch of each then: a unit whose epoch changed
-    /// is asked again (a node that stepped down dropped the unit's pending
-    /// versions, so its copy may lack commits the view must see).
-    local_units: Vec<(u64, u64)>,
+    /// With `remote_on`: the open view's uncertainty limit (SE1612), taken
+    /// when the view opens; `Ts(0)` without a view.
+    limit: Ts,
+    /// With `remote_on`: the statement (`stmt_seq`) that first read at the
+    /// open view; 0: none yet. A statement may restart after an uncertainty
+    /// conflict only while no earlier one read at the view (SE1613).
+    view_read: u32,
+    /// An uncertainty conflict the current statement may restart from
+    /// ([`Txn::restart_statement`]): the view moves up to it. Left pending
+    /// (the caller sent rows, or didn't restart), the transaction ends with
+    /// 1213 at the statement's rollback, the next statement or the commit.
+    restart_at: Option<Ts>,
+    /// Restarts of the current statement ([`MAX_UNCERTAIN_RESTARTS`]).
+    restarts: u32,
     /// A read-only transaction pinned at one timestamp
     /// (`Engine::begin_at`): writes and locks are refused.
     pinned: bool,
@@ -639,9 +659,13 @@ impl Txn {
             stmt_notes: 0,
             follows,
             followed: Vec::new(),
+            lead_seen: 0,
             remote_on,
             remote: Vec::new(),
-            local_units: Vec::new(),
+            limit: Ts(0),
+            view_read: 0,
+            restart_at: None,
+            restarts: 0,
             pinned: false,
             charge: None,
             admitted_seq: 0,
@@ -653,6 +677,7 @@ impl Txn {
         // `begin_statement`.)
         if opts.consistent_snapshot {
             t.view = Some(t.shared().open_view(id));
+            t.view_opened();
         }
         t
     }
@@ -709,14 +734,39 @@ impl Txn {
         self.view
     }
 
-    /// The read view's timestamp, opening the view if needed.
+    /// The read view's timestamp, opening the view if needed. Every read at
+    /// the view asks for it here.
     pub fn read_ts(&mut self) -> Ts {
         if let Some(ts) = self.view {
+            if self.remote_on && self.view_read == 0 {
+                self.view_read = self.stmt_seq;
+            }
             return ts;
         }
         let ts = self.shared().open_view(self.id);
         self.view = Some(ts);
+        if self.remote_on {
+            self.view_opened();
+            self.view_read = self.stmt_seq;
+        }
         ts
+    }
+
+    /// A read view just opened: with remote reads on, it takes its
+    /// uncertainty limit (SE1612). Its timestamp stays this node's
+    /// `visible_ts` (or a copy's applied timestamp), so reads of units led
+    /// here are as before; only reads on other nodes use the limit.
+    fn view_opened(&mut self) {
+        if self.remote_on {
+            self.limit = super::remote::limit_now(self.shared(), self.path.max_offset_ms());
+        }
+    }
+
+    /// The open view's uncertainty limit (`Ts(0)`: none: remote reads off,
+    /// or no view).
+    #[must_use]
+    pub fn uncertainty_limit(&self) -> Ts {
+        self.limit
     }
 
     /// State for OK-packet flags.
@@ -764,6 +814,11 @@ impl Txn {
     /// first statement, whatever that statement is (`BEGIN` alone opens
     /// none), so the snapshot check can fire from that statement on.
     pub fn begin_statement(&mut self) {
+        if self.restart_at.is_some() {
+            // The last statement's uncertainty conflict wasn't restarted.
+            self.give_up_uncertain(super::errors::deadlock());
+        }
+        self.restarts = 0;
         self.stmt_mark = self.writes.mark();
         self.stmt_notes = self.notes.len();
         self.stmt_seq = self.stmt_seq.wrapping_add(1).max(1);
@@ -777,6 +832,7 @@ impl Txn {
                     && self.phase == Phase::Active =>
             {
                 self.view = Some(self.shared().open_view(self.id));
+                self.view_opened();
             }
             Isolation::Serializable | Isolation::RepeatableRead => {}
         }
@@ -786,6 +842,12 @@ impl Txn {
     /// `InnoDB` keeps them, except the lock of a row the statement inserted
     /// (see [`Txn::undo_insert_locks`]).
     pub fn rollback_statement(&mut self) {
+        if self.restart_at.is_some() {
+            // An uncertainty conflict the caller didn't restart from: the
+            // transaction ends, as after a deadlock (SE1613).
+            self.give_up_uncertain(super::errors::deadlock());
+            return;
+        }
         self.writes.rollback_to(self.stmt_mark);
         self.notes.truncate(self.stmt_notes);
         self.undo_insert_locks(self.stmt_mark);
@@ -1038,7 +1100,8 @@ impl Txn {
     fn close_view(&mut self) {
         self.followed.clear();
         self.remote.clear();
-        self.local_units.clear();
+        self.limit = Ts(0);
+        self.view_read = 0;
         if let Some(ts) = self.view.take() {
             self.path.shared().close_view(self.id, ts);
         }
@@ -1051,18 +1114,23 @@ impl Txn {
     /// unit's applied timestamp, so the read sees every commit acknowledged
     /// before it started. Later units are caught up and read at the same
     /// view (reads across units see each unit's state at that timestamp,
-    /// as on the leader).
+    /// as on the leader). On a unit this node leads, it records the leader
+    /// epoch the view reads it under (see [`Txn::check_led`]).
     fn follow(&mut self, key: &[u8]) -> Result<()> {
         if !self.follows {
             return Ok(());
         }
         let unit = self.path.unit_of(key);
-        if self.followed.contains(&unit) {
+        if self.followed.iter().any(|(u, _)| *u == unit) {
             return Ok(());
         }
-        let ts = self.path.follower_read(unit)?;
         let first = self.followed.is_empty();
-        self.followed.push(unit);
+        if first {
+            // Before any epoch is read: a change after this is seen.
+            self.lead_seen = self.shared().leader_changes();
+        }
+        let (ts, epoch) = self.path.follower_read_epoch(unit)?;
+        self.followed.push((unit, epoch));
         let Some(mut ts) = ts else {
             return Ok(());
         };
@@ -1076,7 +1144,10 @@ impl Txn {
             ts = ts.max(self.shared().visible_ts());
         }
         match self.view {
-            None => self.view = Some(self.shared().open_view_at(self.id, ts)),
+            None => {
+                self.view = Some(self.shared().open_view_at(self.id, ts));
+                self.view_opened();
+            }
             Some(v) if v < ts && first && self.writes.is_empty() => {
                 self.shared().close_view(self.id, v);
                 self.view = Some(self.shared().open_view_at(self.id, ts));
@@ -1096,64 +1167,201 @@ impl Txn {
         if let Some(i) = self.remote.iter().position(|r| r.unit == unit) {
             return Some(i);
         }
-        let epoch = self.path.leader_epoch_of(unit);
-        if let Some(p) = self.local_units.iter().position(|(u, _)| *u == unit) {
-            if self.local_units[p].1 == epoch {
-                return None;
-            }
-            self.local_units.swap_remove(p);
+        // Read here under this node's leadership: stays here (a step-down
+        // ends the transaction, `check_led`).
+        if self.followed.iter().any(|&(u, e)| u == unit && e > 0) {
+            return None;
         }
-        if let Some(reader) = self.path.remote_reader(unit) {
-            self.remote.push(RemoteUnit {
-                unit,
-                reader,
-                observed: Ts(0),
-            });
-            Some(self.remote.len() - 1)
-        } else {
-            self.local_units.push((unit, epoch));
-            None
-        }
-    }
-
-    /// With remote reads on: whether `key`'s unit, read here, changed
-    /// leader epoch since this view found it local (the read just made may
-    /// have missed versions the node dropped at a step-down: read again).
-    fn local_moved(&self, key: &[u8]) -> bool {
-        if !self.remote_on {
-            return false;
-        }
-        let unit = self.path.unit_of(key);
-        self.local_units
-            .iter()
-            .find(|(u, _)| *u == unit)
-            .is_some_and(|(_, e)| *e != self.path.leader_epoch_of(unit))
-    }
-
-    /// The read of `remote[i]`'s unit at `rts`. Step 3 of M12 adds the
-    /// view's uncertainty limit (0 until then).
-    fn read_at_of(&self, i: usize, rts: Ts) -> ReadAt {
-        let unit = self.remote[i].unit;
-        ReadAt {
+        let reader = self.path.remote_reader(unit)?;
+        self.remote.push(RemoteUnit {
             unit,
-            tenant: crate::shards::unit_tenant(crate::log::UnitId(unit)),
+            reader,
+            observed: Ts(0),
+        });
+        Some(self.remote.len() - 1)
+    }
+
+    /// After a read from this node's state: ends the transaction with 1213
+    /// (retryable) when this node no longer leads, under the same epoch, a
+    /// unit this read view read while it led it (SE1611). A step-down drops
+    /// the unit's pending versions (proposed, not yet applied here), so the
+    /// view could read a row as the pending version and then as the store's
+    /// older one, or as the older one until the entry is applied here and
+    /// then as the newer one; a read already answered can't be taken back,
+    /// so the view ends (as a SERIALIZABLE transaction's locks do). Costs
+    /// one atomic load while no leadership changed on this node.
+    ///
+    /// # Errors
+    /// The leadership of a unit the view read here changed (1213).
+    fn check_led(&mut self) -> Result<()> {
+        if !self.follows {
+            return Ok(());
+        }
+        let now = self.shared().leader_changes();
+        if now == self.lead_seen {
+            return Ok(());
+        }
+        self.check_led_epochs(now)
+    }
+
+    #[cold]
+    fn check_led_epochs(&mut self, now: u64) -> Result<()> {
+        // `now` was read first: a step-down counted after it changes the
+        // count again, and its epoch is set before it is counted.
+        let moved = self
+            .followed
+            .iter()
+            .any(|&(u, e)| e > 0 && self.path.leader_epoch_of(u) != e);
+        if moved {
+            return Err(self.abort(AbortReason::LeaderChange, errors::leader_lost()));
+        }
+        self.lead_seen = now;
+        Ok(())
+    }
+
+    /// The read of `remote[i]`'s unit at `rts`, with the view's uncertainty
+    /// limit (SE1612) capped by the newest timestamp the unit's leader
+    /// reported to this view (SE1613: a version above it was committed after
+    /// that read, so after the view opened).
+    fn read_at_of(&self, i: usize, rts: Ts) -> ReadAt {
+        let r = &self.remote[i];
+        ReadAt {
+            unit: r.unit,
+            tenant: crate::shards::unit_tenant(crate::log::UnitId(r.unit)),
             txn: self.id,
             isolation: self.opts.isolation,
             rts,
-            uncertainty_limit: Ts(0),
-            observed: self.remote[i].observed,
+            uncertainty_limit: super::remote::capped_limit(rts, self.limit, r.observed),
+            observed: r.observed,
         }
     }
 
     /// A remote read's rows; an uncertainty conflict as its typed error
-    /// (`super::remote::uncertain_error`).
+    /// (`super::remote::uncertain_error`), after [`Txn::uncertain`].
     fn remote_rows<T>(&mut self, i: usize, r: RemoteRead<T>) -> Result<T> {
         let u = &mut self.remote[i];
         u.observed = u.observed.max(r.observed);
         match r.outcome {
             ReadOutcome::Rows(rows) => Ok(rows),
-            ReadOutcome::Uncertain(x) => Err(super::remote::uncertain_error(x)),
+            ReadOutcome::Uncertain(x) => Err(self.uncertain(x)),
         }
+    }
+
+    /// A read met a version inside the view's uncertainty window at `u.ts`
+    /// (SE1613). The current statement may restart with the view moved to
+    /// it when no earlier statement read at the view (nothing read at the
+    /// old timestamp reached the client) and it hasn't restarted
+    /// [`super::remote::MAX_UNCERTAIN_RESTARTS`] times: the conflict is
+    /// kept for [`Txn::restart_statement`] and the read fails with 1213
+    /// carrying the [`Uncertain`]. Otherwise the transaction ends with 1213.
+    fn uncertain(&mut self, u: Uncertain) -> SprigError {
+        let may_restart = self.phase == Phase::Active
+            && !self.pinned
+            && (self.view_read == 0 || self.view_read == self.stmt_seq)
+            && self.restarts < super::remote::MAX_UNCERTAIN_RESTARTS;
+        let ts = u.ts;
+        let e = super::remote::uncertain_error(u);
+        if may_restart {
+            self.restart_at = Some(self.restart_at.map_or(ts, |t| t.max(ts)));
+            e
+        } else {
+            self.give_up_uncertain(e)
+        }
+    }
+
+    /// An error from a read: an uncertainty conflict a remote scan raised
+    /// goes through [`Txn::uncertain`].
+    fn read_error(&mut self, e: SprigError) -> SprigError {
+        if self.remote_on
+            && let Some(u) = super::remote::uncertain_of(&e)
+        {
+            let u = u.clone();
+            return self.uncertain(u);
+        }
+        e
+    }
+
+    /// Ends the transaction with 1213 after an uncertainty conflict it
+    /// won't restart from (counted in `TxnStats::uncertain_aborts`).
+    fn give_up_uncertain(&mut self, e: SprigError) -> SprigError {
+        self.restart_at = None;
+        if self.phase == Phase::Active {
+            self.shared()
+                .stats
+                .uncertain_aborts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.abort(AbortReason::Uncertain, e)
+    }
+
+    /// Whether the current statement met an uncertainty conflict it may
+    /// restart from ([`Txn::restart_statement`]).
+    #[must_use]
+    pub fn restart_pending(&self) -> bool {
+        self.restart_at.is_some()
+    }
+
+    /// Before a commit (or `XA PREPARE`): a pending uncertainty conflict
+    /// ends the transaction with 1213.
+    ///
+    /// # Errors
+    /// 1213 when an uncertainty conflict is pending.
+    pub(super) fn check_uncertain(&mut self) -> Result<()> {
+        if self.restart_at.is_some() {
+            return Err(self.give_up_uncertain(super::errors::deadlock()));
+        }
+        Ok(())
+    }
+
+    /// Restarts the current statement after an uncertainty conflict
+    /// ([`Txn::restart_pending`]), for a caller that sent none of the
+    /// statement's rows to its client (SE1613): the statement's writes are
+    /// undone, its locks and every earlier statement's stay (as after any
+    /// failed statement), and the read view moves up to the conflicting
+    /// version's timestamp, keeping its uncertainty limit and the observed
+    /// timestamps. This node's clock first moves to that timestamp and the
+    /// views wait for every commit at or below it, so reads of units led
+    /// here see all of them and later commits here land above. The caller
+    /// then runs the statement again, without [`Txn::begin_statement`].
+    /// `None`: nothing to restart.
+    ///
+    /// # Errors
+    /// Commits at or below the new timestamp didn't finish here in time
+    /// (39110, retryable; the statement fails and the view stays where it
+    /// was).
+    pub fn restart_statement(&mut self) -> Result<Option<Ts>> {
+        let Some(ts) = self.restart_at.take() else {
+            return Ok(None);
+        };
+        if self.phase != Phase::Active {
+            return Ok(None);
+        }
+        // A view a step-down doomed (SE1611) ends with 1213; it never
+        // restarts as if only uncertain.
+        if let Err(e) = self.check_led() {
+            self.shared()
+                .stats
+                .uncertain_aborts
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        self.rollback_statement();
+        super::remote::catch_up(self.shared(), ts, super::remote::READ_AT_WAIT, "this node")?;
+        if let Some(v) = self.view.take() {
+            self.shared().close_view(self.id, v);
+        }
+        self.view = Some(self.shared().open_view_at(self.id, ts));
+        // Units caught up by a follower read are caught up again (the view
+        // may now be above what their copies had applied); units led here
+        // stay listed with their epochs (SE1611's check).
+        self.followed.retain(|&(_, e)| e > 0);
+        self.view_read = self.stmt_seq;
+        self.restarts += 1;
+        self.shared()
+            .stats
+            .uncertain_restarts
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(Some(ts))
     }
 
     /// Snapshot reads of `keys` (all of `remote[i]`'s unit) on its leader.
@@ -1211,18 +1419,10 @@ impl Txn {
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
         }
-        if !self.remote_on {
-            return self.get_local(key);
+        if let Some(i) = self.remote_of(key) {
+            return Ok(self.get_remote(i, &[key])?.pop().flatten());
         }
-        loop {
-            if let Some(i) = self.remote_of(key) {
-                return Ok(self.get_remote(i, &[key])?.pop().flatten());
-            }
-            let v = self.get_local(key)?;
-            if !self.local_moved(key) {
-                return Ok(v);
-            }
-        }
+        self.get_local(key)
     }
 
     /// [`Txn::get_snapshot`] of a physical key from this node's state.
@@ -1233,10 +1433,13 @@ impl Txn {
             self.shared().prune(&*self.path);
             if let Some(p) = self.shared().overlay.read_at(key, rts) {
                 self.note_pending(&p.ticket);
+                self.check_led()?;
                 return Ok(p.value);
             }
         }
-        Ok(mvcc::read_at(self.store(), key, rts)?.and_then(|v| v.value))
+        let v = mvcc::read_at(self.store(), key, rts)?.and_then(|v| v.value);
+        self.check_led()?;
+        Ok(v)
     }
 
     /// [`Txn::get_snapshot`] for several keys, in the order given: this
@@ -1295,20 +1498,10 @@ impl Txn {
         rest.sort_by(|a, b| keys[*a].cmp(keys[*b]));
         let sorted: Vec<&[u8]> = rest.iter().map(|&i| keys[i]).collect();
         let got = mvcc::read_many_at(self.store(), &sorted, rts)?;
-        for (i, v) in rest.iter().copied().zip(got) {
+        for (i, v) in rest.into_iter().zip(got) {
             out[i] = v.and_then(|v| v.value);
         }
-        if self.remote_on {
-            // Read here, but the unit's leadership changed meanwhile: again.
-            let moved: Vec<usize> = rest
-                .iter()
-                .copied()
-                .filter(|&i| self.local_moved(keys[i]))
-                .collect();
-            for i in moved {
-                out[i] = self.get_snapshot(keys[i])?;
-            }
-        }
+        self.check_led()?;
         Ok(out)
     }
 
@@ -1464,7 +1657,13 @@ impl Txn {
 
     /// [`Txn::scan_rows`], through `ext`'s store cursor when given (a multi
     /// scan retargeted to `range`, [`Txn::scan_many`]).
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// A scan with its own cursor reads the memtables and the block cache
+    /// first; when it meets a block on disk it reads the range again, off
+    /// the runtime's worker, so the worker's other sessions move to another
+    /// thread for the disk's time, as point reads do (SE1547, SE1550). A
+    /// scan that keeps blocks out of the cache (statistics) reads the disk
+    /// at once.
     fn scan_rows_on(
         &mut self,
         range: &KeyRange,
@@ -1474,14 +1673,49 @@ impl Txn {
         want_dead: bool,
         ext: Option<&mut VersionScan<'_>>,
     ) -> Result<(Vec<Seen>, bool)> {
+        let got = match ext {
+            Some(ext) => self.scan_rows_with(range, dir, limit, at, want_dead, Src::Ext(ext)),
+            None if self.fill_cache => {
+                match self.scan_rows_with(range, dir, limit, at, want_dead, Src::Cached) {
+                    Ok(None) => mvcc::off_worker(|| {
+                        self.scan_rows_with(range, dir, limit, at, want_dead, Src::Disk)
+                    }),
+                    r => r,
+                }
+            }
+            None => self.scan_rows_with(range, dir, limit, at, want_dead, Src::Disk),
+        };
+        match got {
+            // Only a cache-only pass comes back empty-handed.
+            Ok(got) => Ok(got.unwrap_or_default()),
+            // An uncertainty conflict a remote scan raised (SE1613).
+            Err(e) => Err(self.read_error(e)),
+        }
+    }
+
+    /// [`Txn::scan_rows_on`] from one source; `None` when a cache-only
+    /// cursor met a block on disk (nothing was taken from the scan then).
+    #[allow(clippy::too_many_lines)]
+    fn scan_rows_with(
+        &mut self,
+        range: &KeyRange,
+        dir: Dir,
+        limit: usize,
+        at: Ts,
+        want_dead: bool,
+        src: Src<'_, '_>,
+    ) -> Result<Option<(Vec<Seen>, bool)>> {
         self.ensure_active()?;
         if range.end.as_ref().is_some_and(|e| *e <= range.start) {
-            return Ok((Vec::new(), true));
+            return Ok(Some((Vec::new(), true)));
         }
         // A snapshot scan of a shard led elsewhere reads on its leader
         // (`super::remote`); current and locking reads stay here (SE142).
-        let routable =
-            self.remote_on && ext.is_none() && !want_dead && at != Ts::MAX && range.end.is_some();
+        let routable = self.remote_on
+            && !matches!(src, Src::Ext(_))
+            && !want_dead
+            && at != Ts::MAX
+            && range.end.is_some();
         let remote = if routable {
             self.remote_of(&range.start)
         } else {
@@ -1526,16 +1760,23 @@ impl Txn {
             };
             let mut own = own.peekable();
             let mut local;
-            let store: &mut dyn Visible = if let Some(v) = ext {
+            let cached = matches!(src, Src::Cached);
+            let store: &mut dyn Visible = if let Src::Ext(v) = src {
                 v
             } else if let Some(r) = remote_scan.as_mut() {
                 r
+            } else if cached {
+                local = VersionScan::new_cached(self.path.store(), range, dir, at);
+                &mut local
             } else {
                 local =
                     VersionScan::new_filling(self.path.store(), range, dir, at, self.fill_cache);
                 &mut local
             };
             let mut store_head = store.next_visible()?;
+            if cached && store.missed() {
+                return Ok(None);
+            }
             while live < limit {
                 // The first key (in scan order) among the three heads.
                 let mut key: Option<Bytes> = None;
@@ -1564,6 +1805,9 @@ impl Txn {
                         best = Some((v.ts, v.value));
                     }
                     store_head = store.next_visible()?;
+                    if cached && store.missed() {
+                        return Ok(None);
+                    }
                 }
                 if pending.peek().is_some_and(|(k, _)| *k == key)
                     && let Some((_, p)) = pending.next()
@@ -1594,11 +1838,10 @@ impl Txn {
         if let (Some(i), Some(r)) = (remote, remote_scan) {
             let u = &mut self.remote[i];
             u.observed = u.observed.max(r.observed);
-        } else if routable && self.local_moved(&range.start) {
-            // Read here, but the unit's leadership changed meanwhile: again.
-            return self.scan_rows_on(range, dir, limit, at, want_dead, None);
+        } else {
+            self.check_led()?;
         }
-        Ok((out, exhausted))
+        Ok(Some((out, exhausted)))
     }
 
     // ----- reads at a timestamp for another node (`super::remote`) -------
@@ -2911,6 +3154,7 @@ impl Txn {
     pub fn commit(mut self) -> Result<CommitTicket> {
         self.ensure_active()?;
         self.check_doomed()?;
+        self.check_uncertain()?;
         let token = self.view.unwrap_or_else(|| self.shared().visible_ts());
         self.close_view();
         if self.writes.is_empty() && self.notes.is_empty() {
@@ -2966,6 +3210,14 @@ impl Txn {
     }
 
     fn rollback_inner(&mut self) {
+        if self.restart_at.take().is_some() {
+            // An uncertainty conflict its caller didn't restart from: the
+            // transaction ends as after 1213 (SE1613).
+            self.shared()
+                .stats
+                .uncertain_aborts
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.writes = WriteSet::default();
         self.notes.clear();
         self.xlocked.clear();
@@ -3012,6 +3264,11 @@ impl Txn {
 /// ([`Txn::scan_many`]) are used alike.
 pub(super) trait Visible {
     fn next_visible(&mut self) -> Result<Option<(Bytes, super::mvcc::Version)>>;
+    /// A cache-only cursor stopped at a block on disk (SE1550): only a
+    /// [`VersionScan::new_cached`] cursor does.
+    fn missed(&self) -> bool {
+        false
+    }
 }
 
 /// Rows of a sharded object read shard by shard, as one scan would give
@@ -3035,6 +3292,19 @@ impl Visible for VersionScan<'_> {
     fn next_visible(&mut self) -> Result<Option<(Bytes, super::mvcc::Version)>> {
         VersionScan::next_visible(self)
     }
+    fn missed(&self) -> bool {
+        VersionScan::missed(self)
+    }
+}
+
+/// Where [`Txn::scan_rows_with`] reads the store from.
+enum Src<'a, 'b> {
+    /// A multi scan's cursor, retargeted to the range.
+    Ext(&'b mut VersionScan<'a>),
+    /// Its own cursor over the memtables and the block cache only.
+    Cached,
+    /// Its own cursor, disk included.
+    Disk,
 }
 
 impl Drop for Txn {

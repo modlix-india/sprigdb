@@ -1,15 +1,13 @@
 //! `sprig-queues`: the queue engine behind AMQP: exchanges, queues and bindings in the tenant catalog, messages
-//! in MariaDB, one owner per queue.
+//! on the node's storage engine, one owner per queue.
 //!
 //! Layer: 2 data layer.
 //!
 //! - [`topology`]: the model and routing (every exchange type,
 //!   exchange-to-exchange bindings, alternate exchanges, policies);
 //! - [`store`]: what owners write ([`store::MsgStore`]), served by
-//!   [`maria`] (the `__sprig_q*` shard tables), [`enginestore`] (the
-//!   node's storage engine) and [`memstore`];
-//! - [`catalog`]: the `mq_*` catalog tables, their migration and the
-//!   snapshot loader;
+//!   [`enginestore`] (the node's storage engine) and [`memstore`];
+//! - [`catalog`]: the `mq` catalog records and the snapshot loader;
 //! - [`owner`]: the queue owner: head cache, credit dispatch, unacked
 //!   tracking, consumer timeouts, TTL, length limits, priorities,
 //!   dead-lettering, batched writes fenced by the owner epoch;
@@ -40,7 +38,6 @@ pub mod catalog;
 pub mod engine;
 pub mod enginestore;
 mod idle;
-pub mod maria;
 pub mod mem;
 pub mod memstore;
 pub mod msg;

@@ -1,0 +1,433 @@
+//! The executor's [`ResultSink`] for a native-protocol request: results
+//! become `ResultHeader`, `RowBatch` and `Done` frames, errors an `Error`
+//! frame.
+//!
+//! The executor sees a MySQL 8.4 client with `DEPRECATE_EOF`,
+//! `MULTI_RESULTS` and `SESSION_TRACK` (as HTTP's sink does), so it runs
+//! every statement as for a wire client. Rows are batched by
+//! `native.batch_rows` or 1 MiB, whichever comes first, and each batch
+//! waits for the request's window: the client grants bytes with `Credit`
+//! frames, so a slow reader holds back only its own result.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use sprig_common::{Result, SprigCode, SprigError};
+use sprig_proto_mysql::packets::OkPacket;
+use sprig_proto_mysql::resultset::decode_text_row;
+use sprig_proto_mysql::{ColumnDef, Persona, StatusFlags};
+use sprig_proto_native::frame::{Frame, Kind};
+use sprig_proto_native::messages::{Done, ResultHeader};
+use sprig_proto_native::rows::{RowEncoder, Value};
+use tokio::sync::{Notify, mpsc};
+
+use super::convert::{self, ColumnWire};
+use crate::http::sink::http_caps;
+use crate::pipeline::{EndOfRows, ResultSink, RowFormat, RowValues, Wire};
+
+/// Largest row batch, in bytes of row format.
+pub(super) const BATCH_BYTES: usize = 1 << 20;
+
+/// What the connection's writer task takes.
+#[derive(Debug)]
+pub(super) enum Outbound {
+    /// A frame to send.
+    Frame(Frame),
+    /// Body compression for the frames after this one.
+    Compression(sprig_proto_native::frame::Compression),
+}
+
+/// The sending half of the connection's writer.
+#[derive(Debug, Clone)]
+pub(super) struct Out(pub(super) mpsc::Sender<Outbound>);
+
+impl Out {
+    /// Queues `frame`.
+    ///
+    /// # Errors
+    /// 2013 when the connection is gone.
+    pub(super) async fn send(&self, frame: Frame) -> Result<()> {
+        self.0
+            .send(Outbound::Frame(frame))
+            .await
+            .map_err(|_| gone())
+    }
+
+    /// Resolves when the writer is gone (the connection closed).
+    pub(super) fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let tx = self.0.clone();
+        async move { tx.closed().await }
+    }
+}
+
+/// The connection is gone.
+pub(super) fn gone() -> SprigError {
+    SprigError::standard(2013, *b"HY000", "the native client went away")
+}
+
+/// The byte window of the request a channel is running.
+#[derive(Debug, Default)]
+pub(super) struct Window {
+    /// The request it belongs to; 0 between requests.
+    request: AtomicU32,
+    /// Bytes the server may still send (below zero after a batch larger
+    /// than what was left).
+    avail: AtomicI64,
+    more: Notify,
+}
+
+impl Window {
+    /// Starts `request` with `bytes` of window.
+    pub(super) fn start(&self, request: u32, bytes: u32) {
+        self.avail.store(i64::from(bytes), Ordering::Release);
+        self.request.store(request, Ordering::Release);
+    }
+
+    /// Ends the running request: later credit for it is ignored.
+    pub(super) fn end(&self) {
+        self.request.store(0, Ordering::Release);
+    }
+
+    /// The client's `Credit` for `request`; ignored unless it is running.
+    pub(super) fn credit(&self, request: u32, bytes: u32) {
+        if request != 0 && self.request.load(Ordering::Acquire) == request {
+            self.avail.fetch_add(i64::from(bytes), Ordering::AcqRel);
+            self.more.notify_one();
+        }
+    }
+
+    /// Waits until some window is left, then takes `len` bytes of it (a
+    /// batch may overdraw what is left). Whether it had to wait.
+    async fn take(&self, len: usize) -> bool {
+        let mut waited = false;
+        loop {
+            let notified = self.more.notified();
+            if self.avail.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            waited = true;
+            notified.await;
+        }
+        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        self.avail.fetch_sub(len, Ordering::AcqRel);
+        waited
+    }
+}
+
+/// A [`ResultSink`] writing one request's frames.
+#[derive(Debug)]
+pub(super) struct NativeSink {
+    out: Out,
+    channel: u16,
+    request: u32,
+    window: Arc<Window>,
+    batch_rows: usize,
+    /// The open result's columns and rows.
+    cols: Vec<ColumnWire>,
+    rows: Option<RowEncoder>,
+    finished: bool,
+    /// The status of the last OK or terminator.
+    pub(super) last_status: Option<StatusFlags>,
+    /// Caps per result (`Request.max_rows`, `max_bytes`): 0 for none.
+    cap_rows: u64,
+    cap_bytes: u64,
+    rows_in_result: u64,
+    bytes_in_result: u64,
+    capped: bool,
+    /// Batches that waited for the window.
+    pub(super) stalls: u64,
+    /// The largest frame body the connection sends.
+    max_frame: usize,
+}
+
+impl NativeSink {
+    /// A sink for `request` on `channel`.
+    pub(super) fn new(
+        out: Out,
+        channel: u16,
+        request: u32,
+        window: Arc<Window>,
+        batch_rows: usize,
+    ) -> Self {
+        Self {
+            out,
+            channel,
+            request,
+            window,
+            batch_rows: batch_rows.max(1),
+            cols: Vec::new(),
+            rows: None,
+            finished: false,
+            last_status: None,
+            cap_rows: 0,
+            cap_bytes: 0,
+            rows_in_result: 0,
+            bytes_in_result: 0,
+            capped: false,
+            stalls: 0,
+            max_frame: usize::MAX,
+        }
+    }
+
+    /// With the connection's largest frame body.
+    pub(super) fn with_max_frame(mut self, max_frame_bytes: u32) -> Self {
+        self.max_frame = usize::try_from(max_frame_bytes).unwrap_or(usize::MAX);
+        self
+    }
+
+    /// With caps per result (0: none).
+    pub(super) fn with_caps(mut self, max_rows: u64, max_bytes: u64) -> Self {
+        self.cap_rows = max_rows;
+        self.cap_bytes = max_bytes;
+        self
+    }
+
+    /// A result reached its cap: the rest was left out, and the statement
+    /// should be stopped.
+    pub(super) fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// Resolves when the connection is gone.
+    pub(super) fn reader_gone(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.out.closed()
+    }
+
+    async fn frame(&self, frame: Frame) -> Result<()> {
+        self.out.send(frame).await
+    }
+
+    /// Sends a `Done` for this request: the response's last frame unless
+    /// `more_results`.
+    pub(super) async fn done(&mut self, done: Done) -> Result<()> {
+        let more = done.more_results;
+        let mut f = Frame::message(Kind::Done, self.channel, self.request, &done);
+        if !more {
+            f = f.last();
+            self.finished = true;
+        }
+        self.frame(f).await
+    }
+
+    /// Sends a `ResultHeader` (a prepare's parameters and columns).
+    pub(super) async fn header(&mut self, header: &ResultHeader) -> Result<()> {
+        self.frame(Frame::message(
+            Kind::ResultHeader,
+            self.channel,
+            self.request,
+            header,
+        ))
+        .await
+    }
+
+    async fn flush_batch(&mut self) -> Result<()> {
+        let Some(enc) = self.rows.as_mut().filter(|e| !e.is_empty()) else {
+            return Ok(());
+        };
+        let body = enc.finish();
+        if body.len() > self.max_frame {
+            return Err(SprigError::new(
+                SprigCode::NativeProtocol,
+                format!(
+                    "a row of the result is larger than native.max_frame_bytes ({})",
+                    self.max_frame
+                ),
+            ));
+        }
+        if self.window.take(body.len()).await {
+            self.stalls += 1;
+        }
+        self.frame(Frame::new(Kind::RowBatch, self.channel, self.request, body))
+            .await
+    }
+
+    async fn push(&mut self, row: Vec<Value>, bytes: usize) -> Result<()> {
+        let bytes64 = bytes as u64;
+        if (self.cap_rows > 0 && self.rows_in_result >= self.cap_rows)
+            || (self.cap_bytes > 0 && self.bytes_in_result + bytes64 > self.cap_bytes)
+        {
+            // The cap: what was kept goes out, then a `Done` marked
+            // truncated; the caller stops the statement.
+            self.flush_batch().await?;
+            self.capped = true;
+            self.rows = None;
+            self.done(Done {
+                truncated: true,
+                ..Done::default()
+            })
+            .await?;
+            return Err(SprigError::standard(
+                1317,
+                *b"70100",
+                "the result reached its cap: the statement was stopped",
+            ));
+        }
+        self.rows_in_result += 1;
+        self.bytes_in_result += bytes64;
+        let enc = self
+            .rows
+            .as_mut()
+            .ok_or_else(|| SprigError::internal("a row outside a result"))?;
+        enc.push(&row).map_err(|e| {
+            SprigError::new(
+                SprigCode::NativeProtocol,
+                format!("a row didn't encode: {e}"),
+            )
+        })?;
+        let batch_bytes = BATCH_BYTES.min(self.max_frame / 2).max(1);
+        if usize::try_from(enc.rows()).unwrap_or(usize::MAX) >= self.batch_rows
+            || enc.len() >= batch_bytes
+        {
+            self.flush_batch().await?;
+        }
+        Ok(())
+    }
+
+    fn text_row(&self, vals: &[Option<&[u8]>]) -> Result<(Vec<Value>, usize)> {
+        let mut bytes = 0;
+        let mut row = Vec::with_capacity(vals.len());
+        for (i, v) in vals.iter().enumerate() {
+            bytes += v.map_or(0, <[u8]>::len);
+            let c = self.col(i)?;
+            row.push(convert::from_text(c, *v).map_err(|m| Self::misfit(i, &m))?);
+        }
+        Ok((row, bytes))
+    }
+
+    fn col(&self, i: usize) -> Result<ColumnWire> {
+        self.cols
+            .get(i)
+            .copied()
+            .ok_or_else(|| SprigError::internal("a row with more values than columns"))
+    }
+
+    fn misfit(i: usize, m: &str) -> SprigError {
+        SprigError::new(
+            SprigCode::NativeProtocol,
+            format!("column {} of the result: {m}", i + 1),
+        )
+    }
+
+    async fn end_result(&mut self, done: Done) -> Result<()> {
+        self.flush_batch().await?;
+        self.rows = None;
+        self.cols.clear();
+        self.done(done).await
+    }
+}
+
+fn status_done(status: StatusFlags) -> Done {
+    Done {
+        in_transaction: status.contains(StatusFlags::IN_TRANS),
+        more_results: status.contains(StatusFlags::MORE_RESULTS_EXISTS),
+        ..Done::default()
+    }
+}
+
+#[async_trait]
+impl ResultSink for NativeSink {
+    fn wire(&self) -> Wire {
+        Wire {
+            persona: Persona::MySql84,
+            caps: http_caps(),
+        }
+    }
+
+    async fn begin_rows(&mut self, columns: &[ColumnDef], _format: RowFormat) -> Result<()> {
+        self.cols = columns.iter().map(convert::column_wire).collect();
+        self.rows = Some(RowEncoder::new(self.cols.iter().map(|c| c.wire).collect()));
+        self.rows_in_result = 0;
+        self.bytes_in_result = 0;
+        let header = ResultHeader {
+            columns: columns.iter().map(convert::column).collect(),
+            params: Vec::new(),
+        };
+        self.header(&header).await
+    }
+
+    async fn row(&mut self, values: RowValues<'_>) -> Result<()> {
+        let (row, bytes) = match values {
+            RowValues::Text(vals) => self.text_row(vals)?,
+            RowValues::Binary(vals) => {
+                let mut bytes = 0;
+                let mut row = Vec::with_capacity(vals.len());
+                for (i, v) in vals.iter().enumerate() {
+                    if let sprig_proto_mysql::Value::Bytes(b) = v {
+                        bytes += b.len();
+                    } else {
+                        bytes += 8;
+                    }
+                    let c = self.col(i)?;
+                    row.push(convert::from_binary(c, v).map_err(|m| Self::misfit(i, &m))?);
+                }
+                (row, bytes)
+            }
+        };
+        self.push(row, bytes).await
+    }
+
+    async fn raw_row(&mut self, payload: Bytes) -> Result<()> {
+        let vals = decode_text_row(&payload, self.cols.len())
+            .map_err(|e| SprigError::internal(format!("a backend row didn't decode: {e}")))?;
+        let (row, _) = self.text_row(&vals)?;
+        self.push(row, payload.len()).await
+    }
+
+    async fn end_rows(&mut self, end: EndOfRows) -> Result<()> {
+        self.last_status = Some(end.status);
+        let done = Done {
+            warnings: u32::from(end.warnings),
+            ..status_done(end.status)
+        };
+        self.end_result(done).await
+    }
+
+    async fn ok(&mut self, ok: OkPacket) -> Result<()> {
+        self.last_status = Some(ok.status);
+        let done = Done {
+            affected_rows: ok.affected_rows,
+            last_insert_id: ok.last_insert_id,
+            warnings: u32::from(ok.warnings),
+            ..status_done(ok.status)
+        };
+        self.end_result(done).await
+    }
+
+    async fn error(&mut self, err: &SprigError) -> Result<()> {
+        self.flush_batch().await?;
+        self.rows = None;
+        self.cols.clear();
+        self.finished = true;
+        let msg = convert::error_message(err);
+        self.frame(Frame::message(Kind::Error, self.channel, self.request, &msg).last())
+            .await
+    }
+
+    async fn column_list(&mut self, _columns: &[ColumnDef], _end: EndOfRows) -> Result<()> {
+        Err(SprigError::internal(
+            "COM_FIELD_LIST has no native-protocol form",
+        ))
+    }
+
+    async fn local_infile_request(&mut self, _file_name: &[u8]) -> Result<()> {
+        Err(SprigError::standard(
+            3948,
+            *b"42000",
+            "Loading local data is disabled; this must be enabled on both the client and server sides",
+        ))
+    }
+
+    async fn local_infile_read(&mut self) -> Result<Bytes> {
+        Ok(Bytes::new())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        self.finished
+    }
+}

@@ -22,9 +22,10 @@
 
 use std::fmt::Write as _;
 
-use sprig_binlog::{Gtid, GtidPos};
 use sprig_common::ids::{ClusterId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
+
+use crate::gtid::{Gtid, GtidPos};
 
 /// `until.row` for "the whole transaction was delivered".
 pub const AFTER_TXN: u32 = u32::MAX;

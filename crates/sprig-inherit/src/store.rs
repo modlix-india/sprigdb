@@ -19,13 +19,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mysql_async::Conn;
 use serde::{Deserialize, Serialize};
+use sprig_catalog::CatalogExtension;
 use sprig_catalog::cache::{ExtState, SnapshotTx};
-use sprig_catalog::migrate::{MigrateOpts, Migration, Module};
+use sprig_catalog::migrate::{Migration, Module};
 use sprig_catalog::records::{Pk, RecordTx, RowTable};
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogExtension, Migrator};
 use sprig_common::ids::{ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 
@@ -57,23 +56,11 @@ const RECEIVED: u8 = 2;
 /// The module's MariaDB migrations: none, its rows are engine records.
 pub static INHERIT_MIGRATIONS: &[Migration] = &[];
 
-/// The `inherit` module, for [`Migrator::new`].
+/// The `inherit` module, for `Migrator::new`.
 pub const INHERIT_MODULE: Module = Module {
     name: MODULE,
     migrations: INHERIT_MIGRATIONS,
 };
-
-/// Makes sure catalog `schema` can take the module's records (its core
-/// migrations, which create the record log).
-///
-/// # Errors
-/// The migrator's.
-pub async fn migrate(c: &mut Conn, schema: &str) -> Result<()> {
-    Migrator::new(&[])?
-        .run(c, schema, &MigrateOpts::default())
-        .await?;
-    Ok(())
-}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -386,12 +373,12 @@ impl InheritStore {
     /// The state of the tenant whose catalog schema is `schema`, read the
     /// way an operator's tool can: the records (object names included)
     /// through the engine node's peer service (`SPRIGDB_CATALOG_NODE`).
-    /// `_c` (a catalog connection) is no longer read.
+    /// `_c` (the caller's catalog connection) is no longer read.
     ///
     /// # Errors
     /// `Internal` when `schema` isn't `t<id>_sprig`; 39070 when the
     /// engine node can't be reached; the catalog's.
-    pub async fn load_remote(_c: &mut Conn, schema: &str) -> Result<InheritState> {
+    pub async fn load_remote<C: Send + ?Sized>(_c: &mut C, schema: &str) -> Result<InheritState> {
         let tenant = schema
             .strip_prefix('t')
             .and_then(|s| s.strip_suffix("_sprig"))
@@ -683,9 +670,6 @@ impl CatalogExtension for InheritExtension {
         _since: Option<u64>,
         _prev: Option<&Arc<dyn ExtState>>,
     ) -> Result<Arc<dyn ExtState>> {
-        if !tx.catalog_records() {
-            return Ok(Arc::new(InheritState::unmigrated()));
-        }
         let ids = InheritStore::object_ids(tx.records()?).await?;
         let names = sprig_types::store::snapshot_object_names(tx, &ids).await?;
         Ok(Arc::new(InheritStore::load(tx.records()?, &names).await?))

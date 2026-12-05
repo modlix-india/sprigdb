@@ -59,7 +59,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sprig_auth::authz::{Action, Target as AuthzTarget};
-use sprig_catalog::CatalogLocator;
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::ObjectKind;
 use sprig_common::{Result, SprigCode, SprigError};
@@ -365,13 +364,13 @@ impl PassSession {
             ..src
         });
         let svc = Arc::clone(ts.services());
-        let ep = svc.locator.writer(tenant).await?;
+        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let mut conn = svc.records.begin(tenant).await?;
         let deployed = messages::deploy(
             &d,
             messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: ep.store.schema(),
+                catalog_schema: &catalog_schema,
                 catalog_version: cat.version,
                 db_id: row.db_id.0,
                 user_id: user.0,
@@ -562,13 +561,13 @@ impl PassSession {
             ..src
         });
         let svc = Arc::clone(ts.services());
-        let ep = svc.locator.writer(tenant).await?;
+        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let mut conn = svc.records.begin(tenant).await?;
         let deployed = messages::deploy(
             &d,
             messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: ep.store.schema(),
+                catalog_schema: &catalog_schema,
                 catalog_version: cat.version,
                 db_id: row.db_id.0,
                 user_id: user.0,

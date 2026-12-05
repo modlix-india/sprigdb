@@ -19,9 +19,9 @@
 //! in a short engine transaction of its own: every acknowledged one must
 //! be there afterwards, and no two ID blocks may ever overlap.
 //!
-//! `SPRIG_TEST_MARIADB_SINGLE` (`mysql://root:...@127.0.0.1:<port>`) names
-//! the MariaDB the loader reads the catalog format from; without it the
-//! test reports what it needs and passes.
+//! The catalog format is in the records too (written once, as bootstrap
+//! writes it): the loader is the server processes' `RecordsSource`, with
+//! no MariaDB anywhere (SE1720).
 
 #![allow(
     clippy::unwrap_used,
@@ -36,19 +36,16 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use mysql_async::prelude::Queryable;
 use serde_json::json;
 use sprig_approvals::store::RecStore as _;
-use sprig_catalog::cache::{CatalogExtension, CatalogSource, ExtensionStates, MariaSource, Node};
+use sprig_catalog::cache::{CatalogExtension, CatalogSource, ExtensionStates, Node, RecordsSource};
 use sprig_catalog::ddl::DdlTx;
 use sprig_catalog::decisions::DecisionLog as _;
-use sprig_catalog::migrate::MigrateOpts;
 use sprig_catalog::records::RecordStore;
 use sprig_catalog::rows::SettingsTx;
 use sprig_catalog::store::rec::CoreRecords;
 use sprig_catalog::store::{
-    CatalogEndpoint, CatalogLocator, Namespace, ObjectFlags, ObjectKind, ObjectRow, ObjectState,
-    SettingRow, SettingScope, Snapshot, StaticLocator, Store,
+    Namespace, ObjectFlags, ObjectKind, ObjectRow, ObjectState, SettingRow, SettingScope, Snapshot,
 };
 use sprig_catalog::{
     DirectoryAllocator, MariaBackend, MariaCatalog, Migrator, VersionKind, Versioner,
@@ -75,18 +72,6 @@ fn open(dir: &Path) -> sprig_engine::Engine {
     let mut cfg = EngineConfig::new(dir);
     cfg.store = StoreKind::Rocks;
     sprig_engine::Engine::open(cfg).unwrap()
-}
-
-fn locator(pool: &mysql_async::Pool, schema: &str) -> Arc<dyn CatalogLocator> {
-    StaticLocator::new()
-        .with(
-            T,
-            CatalogEndpoint {
-                pool: pool.clone(),
-                store: Store::new(schema),
-            },
-        )
-        .shared()
 }
 
 /// A directory whose catalog version starts at the catalog's.
@@ -354,12 +339,11 @@ fn extensions() -> Vec<Arc<dyn CatalogExtension>> {
 }
 
 /// The child: changes until killed, printing each acknowledged version.
-async fn child(url: &str, schema: &str, dir: &Path) {
-    let pool = mysql_async::Pool::new(url);
+async fn child(dir: &Path) {
     let records: Arc<dyn RecordStore> = Arc::new(EngineRecords::on(open(dir)));
     let at = catalog_version(&records).await;
     let cat: MariaCatalog = Versioner::new(
-        MariaBackend::new(locator(&pool, schema)).with_records(Arc::clone(&records)),
+        MariaBackend::records_only(Arc::clone(&records)),
         Arc::new(DirectoryAllocator::new(directory(at).await)),
     );
     let seqs = sequences(&records);
@@ -464,30 +448,26 @@ fn policy() -> sprig_approvals::policy::Policy {
     )
 }
 
-#[ignore = "live: needs SPRIG_TEST_MARIADB_SINGLE; tools/live/README.md"]
+#[ignore = "slow: kill -9 rounds of a child process on RocksDB; run with --ignored"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_module_catalogs_survive_kill_9() {
-    let Ok(url) = std::env::var("SPRIG_TEST_MARIADB_SINGLE") else {
-        eprintln!("skipped: set SPRIG_TEST_MARIADB_SINGLE to run it");
-        panic!("live test run without its environment: see tools/live/README.md");
-    };
-    if let Ok(c) = std::env::var(CHILD) {
-        let (schema, dir) = c.split_once('|').unwrap();
-        child(&url, schema, Path::new(dir)).await;
+    if let Ok(dir) = std::env::var(CHILD) {
+        child(Path::new(&dir)).await;
         return;
     }
-    let schema = format!("__sprig_test_modules_kill_{}", std::process::id());
     let dir = std::env::temp_dir().join(format!("sprig-modules-kill-{}", std::process::id()));
-    let pool = mysql_async::Pool::new(url.as_str());
+    std::fs::create_dir_all(&dir).unwrap();
     {
-        let mut c = pool.get_conn().await.unwrap();
+        // The catalog's format in its records, as bootstrap writes it.
+        let records: Arc<dyn RecordStore> = Arc::new(EngineRecords::on(open(&dir)));
         Migrator::new(&[])
             .unwrap()
-            .run(&mut c, &schema, &MigrateOpts::default())
+            .bootstrap_records(&*records, T, "modules-kill")
             .await
             .unwrap();
     }
-    std::fs::create_dir_all(&dir).unwrap();
+    // The engine closes before the first child opens it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let rounds: u64 = std::env::var("SPRIG_MODULES_KILL_ROUNDS")
         .ok()
         .and_then(|r| r.parse().ok())
@@ -500,13 +480,14 @@ async fn live_module_catalogs_survive_kill_9() {
         let exe = std::env::current_exe().unwrap();
         let mut ch = Command::new(exe)
             .args([
+                "--ignored",
                 "--exact",
                 "tenant::catalog_records::modules_kill::live_module_catalogs_survive_kill_9",
                 "--nocapture",
                 "--test-threads",
                 "1",
             ])
-            .env(CHILD, format!("{schema}|{}", dir.display()))
+            .env(CHILD, dir.display().to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -555,10 +536,7 @@ async fn live_module_catalogs_survive_kill_9() {
         // Reopen, load through the modules' own extensions, and check.
         let eng = open(&dir);
         let records: Arc<dyn RecordStore> = Arc::new(EngineRecords::on(eng.clone()));
-        let loc = locator(&pool, &schema);
-        let source = MariaSource::new(Arc::clone(&loc), extensions())
-            .unwrap()
-            .with_records(Arc::clone(&records));
+        let source = RecordsSource::new(Arc::clone(&records), extensions()).unwrap();
         let l = source.load(T, None, Node::Writer).await.unwrap();
         let at = l.snapshot.versions.catalog;
         assert_eq!(at, catalog_version(&records).await);
@@ -618,7 +596,7 @@ async fn live_module_catalogs_survive_kill_9() {
         // The next change commits on top; a load after it agrees, and an
         // incremental load from the crash's version equals a full one.
         let cat: MariaCatalog = Versioner::new(
-            MariaBackend::new(Arc::clone(&loc)).with_records(Arc::clone(&records)),
+            MariaBackend::records_only(Arc::clone(&records)),
             Arc::new(DirectoryAllocator::new(directory(at).await)),
         );
         let v = change(&cat).await;
@@ -661,9 +639,5 @@ async fn live_module_catalogs_survive_kill_9() {
         eprintln!("{r}");
     }
     eprintln!("{rounds} rounds, {acked_total} acknowledged changes, 0 inconsistencies");
-    let mut c = pool.get_conn().await.unwrap();
-    c.query_drop(format!("DROP DATABASE `{schema}`"))
-        .await
-        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

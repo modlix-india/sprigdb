@@ -13,9 +13,13 @@
 //! each account's write order. Uncertainty restarts and 1213s are counted.
 //!
 //! Runs today's paths: every shard is served by the tenant's home node
-//! (SE584), clients on the other nodes forward to it. The spread owners
-//! (seam S1a) and remote reads at one timestamp (seam S3) join as options of
-//! `SnapshotSimConfig` when they land.
+//! (SE584), clients on the other nodes forward to it.
+//!
+//! `global_snapshot_reads_see_acknowledged_transfers_under_skew`: the same
+//! bank with the shards owned round robin (seam S1a) and readers on the
+//! home reading the shards owned elsewhere at their view's timestamp on the
+//! owners (seam S3), with the uncertainty window and restarts (M12 steps 3
+//! and 5, SE1612, SE1613), clocks kept inside the bound.
 //!
 //! `SPRIG_SIM_SEEDS=10000 cargo test -p sprig-testkit --test sim_snapshot`
 //! runs the gate's 10,000 seeds; CI runs the default (its
@@ -61,30 +65,108 @@ fn bank_reads_see_whole_transfers_under_skew() {
 }
 
 /// The modes that need seams S1a and S3 refuse to start until they land.
+/// Seams S1a and S3 with M12 steps 3 and 5 (SE1612, SE1613): shards owned
+/// round robin by the three nodes, readers on the home reading the shards
+/// owned elsewhere at their view's timestamp with its uncertainty window,
+/// under skewed and drifting clocks kept inside the bound (the plan's clock
+/// steps within 100 ms either way, at most 200 ms between two nodes against
+/// a 250 ms bound). Every invariant holds, including that a read started
+/// after a transfer was acknowledged sees it, which needs the window: the
+/// owners' clocks run ahead of the home's.
 #[test]
-fn spread_and_global_snapshot_are_not_available_yet() {
-    for (spread, global_snapshot) in [(true, false), (false, true), (true, true)] {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let r = rt.block_on(async {
-            let w = sprig_testkit::sim::World::new(1);
-            let cfg = SnapshotSimConfig {
-                spread,
-                global_snapshot,
-                ..SnapshotSimConfig::default()
-            };
-            body(w, FaultPlan::default(), cfg, None).await
-        });
-        let e = r.unwrap_err().to_string();
-        assert!(e.contains("not available yet"), "{e}");
+fn global_snapshot_reads_see_acknowledged_transfers_under_skew() {
+    let totals = Arc::new(Mutex::new((0u64, SnapshotRunStats::default())));
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        skew_ms: 100,
+        drift_ppm: 500,
+        beyond_bound: 0.0,
+        ..SnapshotSimConfig::default()
+    };
+    let plan_cfg = SnapshotSimConfig {
+        max_offset_ms: 200,
+        ..cfg.clone()
+    };
+    let t = Arc::clone(&totals);
+    Sim::new("snapshot_global")
+        .seeds(200)
+        .max_time(Duration::from_secs(600))
+        .run_with_faults(
+            move |rng| SnapshotCluster::plan(rng, &plan_cfg),
+            move |world, plan| body(world, plan, cfg.clone(), Some(Arc::clone(&t))),
+        );
+    let t = totals.lock().unwrap();
+    eprintln!("sim snapshot global: {} runs, totals {:?}", t.0, t.1);
+    if t.0 >= 10 {
+        let s = &t.1;
+        assert!(
+            s.acked_cross > 0 && s.reads > 0 && s.reads_overlapped > 0,
+            "a part of the workload never ran: {s:?}"
+        );
+        assert!(s.restarts > 0, "no node was ever killed: {s:?}");
+        assert!(
+            s.uncertainty_restarts > 0,
+            "no read met a version inside its window: {s:?}"
+        );
     }
 }
 
-/// The checker catches what it is there for: with each point read in a
-/// transaction of its own, reads see transfers in part and the run fails.
+/// The window has teeth: with no bound (`max_offset_ms` 0, so a view's
+/// limit is the home's own clock) a read on the home misses transfers that
+/// owners with clocks ahead acknowledged before it started.
+#[test]
+fn without_the_window_stale_reads_are_caught() {
+    let cfg = SnapshotSimConfig {
+        spread: true,
+        global_snapshot: true,
+        skew_ms: 100,
+        drift_ppm: 0,
+        max_offset_ms: 0,
+        workload: Duration::from_secs(4),
+        faults: 0,
+        ..SnapshotSimConfig::default()
+    };
+    let sim = Sim::new("snapshot_nowindow").max_time(Duration::from_secs(600));
+    let body = |world, plan| body(world, plan, cfg.clone(), None);
+    let failed: Vec<String> = (1..=10)
+        .filter_map(|seed| {
+            sim.run_once(seed, &FaultPlan::default(), &body)
+                .result
+                .err()
+        })
+        .collect();
+    assert!(!failed.is_empty(), "no stale read was caught in 10 seeds");
+    // A stale read shows as a missed acknowledged write, or, early on, as
+    // accounts missing (the opening balances an owner ahead wrote above the
+    // view).
+    assert!(
+        failed
+            .iter()
+            .all(|f| f.contains("a stale read") || f.contains("accounts missing")),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn spread_needs_the_global_snapshot() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let r = rt.block_on(async {
+        let w = sprig_testkit::sim::World::new(1);
+        let cfg = SnapshotSimConfig {
+            spread: true,
+            ..SnapshotSimConfig::default()
+        };
+        body(w, FaultPlan::default(), cfg, None).await
+    });
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("need reads at one timestamp"), "{e}");
+}
+
 #[test]
 fn torn_reads_are_caught() {
     let cfg = SnapshotSimConfig {

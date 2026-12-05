@@ -2,8 +2,8 @@
 //!
 //! The listener manager accepts a socket, applies the PROXY header and the
 //! listener's TLS mode, and hands the front end a [`ClientConn`]. Front ends
-//! (MySQL and MariaDB, MongoDB, Redis, HTTP, Bolt, Kafka and AMQP) implement
-//! [`Frontend`].
+//! (MySQL and MariaDB, MongoDB, Redis, HTTP, Bolt, Kafka, AMQP and the
+//! native protocol) implement [`Frontend`].
 
 use std::fmt;
 use std::io;
@@ -42,6 +42,8 @@ pub enum Protocol {
     Kafka,
     /// AMQP 0-9-1 and 1.0, 5672 and 5671.
     Amqp,
+    /// The SprigDB native protocol, 54726.
+    Native,
 }
 
 impl Protocol {
@@ -75,6 +77,7 @@ impl Protocol {
             Protocol::Bolt => "bolt",
             Protocol::Kafka => "kafka",
             Protocol::Amqp => "amqp",
+            Protocol::Native => "native",
         }
     }
 }

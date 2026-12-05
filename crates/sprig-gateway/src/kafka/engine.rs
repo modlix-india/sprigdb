@@ -159,6 +159,7 @@ impl Gate for GatewayGate {
         stream: &str,
         needs: &[Need],
     ) -> Result<Vec<bool>, TopicError> {
+        clock_stop()?;
         let cat = match self.data.catalog_res(p).await {
             Ok(c) => c,
             Err(e) => return catalog_unreadable(&e, needs.len()),
@@ -201,6 +202,17 @@ fn action_of(need: Need) -> Action {
         Need::Alter => Action::Alter,
         Need::Drop => Action::Drop,
     }
+}
+
+/// The clock stop (SE1610, SE1820): while this node serves nothing because
+/// of its clock, every engine-topic request that names a topic (Produce,
+/// Fetch, ListOffsets, OffsetForLeaderEpoch, topic admin: all ask
+/// [`Gate::check`]) gets `NOT_LEADER_OR_FOLLOWER`, a retriable error that
+/// sends the client to Metadata, which names the partitions' leaders (never
+/// this node: it leads nothing). Metadata itself is still answered.
+fn clock_stop() -> Result<(), TopicError> {
+    crate::ops::clock::check_serving("kafka")
+        .map_err(|e| TopicError::new(err::NOT_LEADER_OR_FOLLOWER, e.to_string()))
 }
 
 /// The tenant's catalog couldn't be read. While it moves with its unit's
@@ -250,6 +262,20 @@ pub fn wrap(d: &mut super::KafkaDeps) {
 #[cfg(test)]
 mod tests {
     use super::Tenants;
+
+    /// A node that serves nothing because of its clock answers every
+    /// engine-topic request `NOT_LEADER_OR_FOLLOWER` (SE1820).
+    #[test]
+    fn a_node_that_serves_nothing_answers_not_leader() {
+        use sprig_proto_kafka::protocol::err;
+        crate::ops::clock::force_not_serving(Some(true));
+        let e = super::clock_stop().unwrap_err();
+        assert_eq!(e.code, err::NOT_LEADER_OR_FOLLOWER);
+        assert!(e.to_string().contains("38702"), "{e}");
+        crate::ops::clock::force_not_serving(Some(false));
+        assert!(super::clock_stop().is_ok());
+        crate::ops::clock::force_not_serving(None);
+    }
 
     /// A catalog that can't be read while it moves with its unit's leader
     /// answers a retriable Kafka error, never a denial; other failures deny.

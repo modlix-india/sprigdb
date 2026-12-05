@@ -6,6 +6,12 @@
 //!   at accept ([`Limiter::try_connection`]; MySQL gets 1040 in place of the
 //!   greeting, HTTP a 503); `limits.tenant_connections` sessions per tenant,
 //!   checked after login ([`Limiter::attach`]; 39001).
+//! - **The clock stop (SE1610):** while this node serves nothing because of
+//!   its clock (`ops::clock`, with `replication.global_snapshot` on), every
+//!   statement is refused here with 38702 before anything else, except a
+//!   `ROLLBACK` and statement housekeeping (close, reset, long data), and
+//!   the session is asked to close at its next command. One relaxed load
+//!   per statement otherwise.
 //! - **Statements:** `limits.tenant_active_statements` and
 //!   `limits.user_active_statements` running at once ([`Limited`], a wrapper
 //!   around the executor, so the MySQL wire and HTTP share it):
@@ -66,7 +72,7 @@ use crate::pipeline::{
     Abandon, ExecCtx, ExecSummary, Executor, LoginInfo, Request, ResultSink, SessionExec,
     SharedExecutor,
 };
-use crate::session::SessionState;
+use crate::session::{CloseReason, Session, SessionState};
 
 macro_rules! key {
     ($NAME:ident, $key:literal, $default:expr, $scopes:expr, $op:expr, $min:expr, $max:expr, $doc:literal) => {
@@ -1143,6 +1149,38 @@ fn free_pass(req: &Request) -> bool {
     }
 }
 
+/// Requests a node that serves nothing still takes: a `ROLLBACK` (it ends
+/// work) and statement housekeeping. A `COMMIT` is refused: its timestamp
+/// would come from a clock out of bounds.
+fn clock_pass(req: &Request) -> bool {
+    match req {
+        Request::CloseStmt { .. } | Request::LongData { .. } | Request::ResetStmt { .. } => true,
+        Request::Query { sql, .. } => {
+            let head: Vec<u8> = sql
+                .iter()
+                .skip_while(|b| b.is_ascii_whitespace())
+                .take(8)
+                .map(u8::to_ascii_uppercase)
+                .collect();
+            head.starts_with(b"ROLLBACK")
+        }
+        _ => false,
+    }
+}
+
+/// The clock stop at admission (SE1610): while this node serves nothing,
+/// refuses `req` (`None`: a point read) with 38702 and asks the session to
+/// close at its next command.
+fn clock_gate(session: &Session, req: Option<&Request>) -> Result<()> {
+    if !crate::ops::clock::not_serving() || req.is_some_and(clock_pass) {
+        return Ok(());
+    }
+    session
+        .flags()
+        .close_at_safe_point(CloseReason::ClockOffset);
+    crate::ops::clock::check_serving("statement")
+}
+
 /// The executor behind admission control.
 pub struct Limited {
     inner: SharedExecutor,
@@ -1189,6 +1227,7 @@ impl SessionExec for LimitedSession {
         stmt: crate::pipeline::StmtRef,
         params: &sprig_proto_mysql::command::ExecuteParams,
     ) -> Result<crate::pipeline::PointRead> {
+        clock_gate(cx.session, None)?;
         let high = cx.session.state() == SessionState::InTransaction;
         let _permit = self.gate.admit(high).await?;
         self.inner.point_read(cx, stmt, params).await
@@ -1215,6 +1254,7 @@ impl SessionExec for LimitedSession {
         // Every walker after the parser recurses once per operator of a
         // chain: a statement deeper than a worker's stack would abort the
         // gateway, so it is refused here, before anything parses it.
+        clock_gate(cx.session, Some(&req))?;
         if let Request::Query { sql, .. } | Request::Prepare { sql } = &req {
             too_deep(sql)?;
         }

@@ -70,8 +70,6 @@ pub mod rewrite;
 pub mod settings;
 pub mod show;
 pub mod store;
-pub mod subs;
-pub mod sweep;
 pub mod unshare;
 pub mod upstream;
 pub mod view;
@@ -314,6 +312,7 @@ pub async fn handle(sql: &str, ctx: &Ctx<'_>, r: &mut dyn Runner) -> Result<Hand
         Stmt::ShowShares => return Ok(Handled::Rows(show::shares(ctx))),
         Stmt::ShowCreateShare(name) => return show::create_share(ctx, &name).map(Handled::Rows),
         Stmt::ShowInheritable => return show::inheritable(ctx).map(Handled::Rows),
+        Stmt::ShowLayers => return Box::pin(show::layers(ctx, r)).await.map(Handled::Rows),
         Stmt::CheckRefs { table, filter } => {
             return Box::pin(links::check_refs(ctx, r, &table, filter.as_deref()))
                 .await

@@ -65,7 +65,6 @@ pub struct ControllerApprovals {
     scopes: Option<Arc<TenantScopes>>,
     appliers: RwLock<BTreeMap<Kind, Arc<dyn Applier>>>,
     producers: RwLock<Vec<Arc<dyn Producer>>>,
-    locator: Option<Arc<dyn sprig_catalog::CatalogLocator>>,
     records: Option<Arc<dyn sprig_catalog::RecordStore>>,
 }
 
@@ -94,7 +93,6 @@ impl ControllerApprovals {
             scopes: None,
             appliers: RwLock::new(BTreeMap::new()),
             producers: RwLock::new(Vec::new()),
-            locator: None,
             records: None,
         }
     }
@@ -103,13 +101,6 @@ impl ControllerApprovals {
     #[must_use]
     pub fn with_tenant_scopes(mut self, s: Arc<TenantScopes>) -> Self {
         self.scopes = Some(s);
-        self
-    }
-
-    /// Tenant catalogs, for email subscriptions.
-    #[must_use]
-    pub fn with_locator(mut self, l: Arc<dyn sprig_catalog::CatalogLocator>) -> Self {
-        self.locator = Some(l);
         self
     }
 
@@ -127,18 +118,6 @@ impl ControllerApprovals {
         self.records
             .clone()
             .unwrap_or_else(|| Arc::new(sprig_catalog::records::mem::MemRecords::new()))
-    }
-
-    /// The catalog locator.
-    ///
-    /// # Panics
-    /// Never in the controller, which always sets one; tests without one
-    /// get a static locator that knows no tenant.
-    #[must_use]
-    pub fn locator(&self) -> Arc<dyn sprig_catalog::CatalogLocator> {
-        self.locator
-            .clone()
-            .unwrap_or_else(|| Arc::new(sprig_catalog::StaticLocator::new()))
     }
 
     /// Registers the applier of `kind`.

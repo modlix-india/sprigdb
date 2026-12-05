@@ -229,6 +229,45 @@ fn kill_flags_and_safe_points() {
 }
 
 #[test]
+fn a_clock_stop_closes_inside_transactions_gives_way_and_is_withdrawn() {
+    let t = table();
+    let mut busy = open(&t, "mysql", 1);
+    busy.set_state(SessionState::InTransaction);
+    let mut idle = open(&t, "mysql", 1);
+    idle.set_state(SessionState::Ready);
+    let moved = open(&t, "mysql", 1);
+    moved.flags().close_at_safe_point(CloseReason::Moved);
+    // Only sessions not marked yet are marked.
+    assert_eq!(t.close_for_clock(), 2);
+    assert_eq!(moved.flags().close_reason(), Some(CloseReason::Moved));
+    assert!(
+        busy.should_close(),
+        "a clock stop closes inside a transaction"
+    );
+    assert!(idle.should_close());
+    let e = CloseReason::ClockOffset.error();
+    assert_eq!(e.code(), Some(SprigCode::ClockOffset));
+    assert_eq!(e.protocol().mysql_errno, 38702);
+    assert!(e.retryable);
+    // Withdrawn when the node serves again: the sessions stay.
+    assert_eq!(t.withdraw_clock(), 2);
+    assert!(!busy.should_close() && !idle.should_close());
+    assert_eq!(moved.flags().close_reason(), Some(CloseReason::Moved));
+    // Any other reason replaces it, and is not withdrawn with it.
+    assert_eq!(t.close_for_clock(), 2);
+    assert_eq!(t.close_all_at_safe_point(), 3);
+    assert_eq!(idle.flags().close_reason(), Some(CloseReason::Drain));
+    assert_eq!(t.withdraw_clock(), 0);
+    assert!(
+        !busy.should_close(),
+        "a drain waits for the transaction's end"
+    );
+    // ...and a clock stop doesn't replace another reason.
+    busy.flags().close_at_safe_point(CloseReason::ClockOffset);
+    assert_eq!(busy.flags().close_reason(), Some(CloseReason::Drain));
+}
+
+#[test]
 fn counts_and_closes_by_listener_generation() {
     let t = table();
     let old = [open(&t, "mysql", 1), open(&t, "mysql", 1)];

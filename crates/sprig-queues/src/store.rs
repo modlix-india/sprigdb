@@ -1,6 +1,6 @@
 //! What the queue owner keeps durable: the
-//! [`MsgStore`] boundary, served by MariaDB ([`crate::maria::MariaStore`],
-//! the `__sprig_q*` tables of a shard schema) and by memory
+//! [`MsgStore`] boundary, served by the node's storage engine
+//! ([`crate::enginestore`]) and by memory
 //! ([`crate::memstore::MemStore`]: temporary queues, tests and the
 //! simulation).
 //!

@@ -86,26 +86,11 @@ async fn shares_of(tx: &mut dyn DdlTx, objects: &[u64]) -> sprig_common::Result<
     if objects.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(rec) = tx.catalog_records().await? {
-        return InheritStore::granted_share_names(rec, objects, true).await;
+    // The in-memory catalog of unit tests keeps no shares.
+    match tx.catalog_records().await? {
+        Some(rec) => InheritStore::granted_share_names(rec, objects, true).await,
+        None => Ok(Vec::new()),
     }
-    let list = objects
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rows = tx
-        .query_rows(&format!(
-            "SELECT s.name FROM {{catalog}}.shares s JOIN {{catalog}}.inheritable_objects i \
-             ON i.object_id = s.object_id WHERE s.object_id IN ({list}) AND s.role = 'granted' \
-             AND s.state = 'active' ORDER BY s.share_id"
-        ))
-        .await?
-        .unwrap_or_default();
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| r.into_iter().next().flatten())
-        .collect())
 }
 
 #[async_trait::async_trait]
@@ -143,20 +128,9 @@ impl PrepareCheck for SharedCheck {
                     .iter()
                     .map(|o| o.object_id.0)
                     .collect();
-                let names: Vec<String> = if let Some(rec) = tx.catalog_records().await? {
-                    InheritStore::granted_share_names(rec, &in_db, false).await?
-                } else {
-                    tx.query_rows(&format!(
-                        "SELECT s.name FROM {{catalog}}.shares s JOIN {{catalog}}.objects o ON \
-                         o.object_id = s.object_id WHERE o.db_id = {} AND s.role = 'granted' \
-                         AND s.state = 'active' ORDER BY s.share_id",
-                        d.db_id.0
-                    ))
-                    .await?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|r| r.into_iter().next().flatten())
-                    .collect()
+                let names: Vec<String> = match tx.catalog_records().await? {
+                    Some(rec) => InheritStore::granted_share_names(rec, &in_db, false).await?,
+                    None => Vec::new(),
                 };
                 return refusal("DROP DATABASE", name, &names);
             }
@@ -230,46 +204,6 @@ pub fn refuse_if_received(ctx: &Ctx<'_>, o: &InheritableObject, what: &str) -> R
             o.table
         ),
     ))
-}
-
-/// [`refuse_if_shared`], reading the catalog itself (as the provisioning
-/// account) rather than the snapshot: for statements no DDL prepare phase
-/// sees (`TRUNCATE` of an inheritable object runs as a `DELETE`), so a
-/// share made in between by another session is seen.
-///
-/// # Errors
-/// 39895; the catalog's.
-pub async fn refuse_if_shared_now(
-    ctx: &Ctx<'_>,
-    r: &mut dyn Runner,
-    o: &InheritableObject,
-    what: &str,
-) -> Result<()> {
-    refuse_if_shared(ctx, o, what)?;
-    let t = ctx.cat.tenant;
-    let Ok(rows) = r
-        .ctl_query(
-            t,
-            &format!(
-                "SELECT name FROM `t{t}_sprig`.shares WHERE object_id = {} AND role = 'granted' \
-                 AND state = 'active' ORDER BY share_id",
-                o.object_id.0
-            ),
-        )
-        .await
-    else {
-        // A runner without provisioning access: the snapshot's answer.
-        return Ok(());
-    };
-    let names: Vec<String> = rows
-        .into_iter()
-        .filter_map(|row| row.into_iter().next().flatten())
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
-        .collect();
-    if names.is_empty() {
-        return Ok(());
-    }
-    refusal(what, &o.table, &names)
 }
 
 /// `DROP TABLE`: refused for a shared object, and for one this tenant

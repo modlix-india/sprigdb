@@ -10,32 +10,26 @@
 //!   queued and nothing running   → fire the queued run now
 //!   late by more than logic.schedule_misfire_seconds → misfired
 //!   else, compare-and-set in the catalog: running_job_id NULL → a new
-//!        job id, next_fire_at → the next cron time; then submit worker job
-//!        logic_schedule with that id
-//! worker (run): only if running_job_id is still its own job id: CALL the
-//!   schedule's routine under logic.job_budget_ms; running_job_id := NULL,
-//!   last_outcome; a queued run makes the index due at once
+//!        job id, next_fire_at → the next cron time; then the run
+//! run (the gateway's engine schedules, `engine_schedules.rs`): CALL the
+//!   schedule's target under logic.job_budget_ms; running_job_id := NULL,
+//!   last_outcome; a queued run makes the schedule due at once
 //! ```
 //!
 //! The compare-and-set in the catalog is what makes one run per fire: a
 //! second leader (after a failover) or a second tick finds the slot taken
-//! or `next_fire_at` moved, and a job whose id isn't in the slot (a
-//! duplicate claim, a submit retried) exits without running.
+//! or `next_fire_at` moved.
 
 use sprig_catalog::records::RecordTx;
 use std::time::Duration;
 
-use mysql_async::Conn;
-use mysql_async::prelude::Queryable;
 use serde::{Deserialize, Serialize};
+use sprig_common::Result;
 use sprig_common::ids::{JobId, TenantId};
-use sprig_common::names::quote;
-use sprig_common::{Result, SprigError};
 use sprig_meta::{Key, MetaStore, Record, Versioned};
 
 use crate::catalog::LogicStore;
 use crate::cron::Cron;
-use crate::deploy::conn_err;
 
 /// The worker job kind of one run.
 pub const JOB_KIND: &str = "logic_schedule";
@@ -217,101 +211,6 @@ pub async fn tick(
     } else {
         Ok((Tick::Nothing, Some(next)))
     }
-}
-
-/// How a run ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunEnd {
-    /// `ok`, `error`, `budget`, or `superseded` (not this job's run).
-    pub outcome: String,
-    /// The error, if any.
-    pub error: Option<String>,
-    /// A queued run waits.
-    pub queued: bool,
-}
-
-/// Runs schedule `module_id`'s run `job` (see the module docs): `catalog`
-/// is the tenant's catalog, `shard` a `sprig_ctl` connection to the
-/// cluster holding `schema`.
-///
-/// # Errors
-/// Catalog errors (the run's own error is in [`RunEnd`]).
-pub async fn run(
-    catalog: &mut dyn RecordTx,
-    store: &LogicStore,
-    shard: &mut Conn,
-    schema: &str,
-    module_id: u64,
-    job: JobId,
-    budget: Duration,
-) -> Result<RunEnd> {
-    let id = job.to_bytes();
-    if !store.is_running(catalog, module_id, &id).await? {
-        return Ok(RunEnd {
-            outcome: "superseded".into(),
-            error: None,
-            queued: false,
-        });
-    }
-    let m = store.module_by_id(catalog, module_id).await?;
-    let version = m.and_then(|m| m.active_version).unwrap_or(0);
-    let started = std::time::Instant::now();
-    let secs = budget.as_secs_f64().max(0.001);
-    let sql = format!(
-        "SET STATEMENT max_statement_time = {secs} FOR CALL {}.`__sprig_l{module_id}_v{version}`()",
-        quote(schema)
-    );
-    let r: std::result::Result<(), SprigError> = async {
-        let mut q = shard.query_iter(sql).await.map_err(conn_err)?;
-        while !q.is_empty() {
-            let _: Vec<mysql_async::Row> = q.collect().await.map_err(conn_err)?;
-        }
-        Ok(())
-    }
-    .await;
-    let (outcome, error) = match &r {
-        Ok(()) => ("ok", None),
-        Err(e)
-            if e.message.contains("max_statement_time")
-                || matches!(
-                    e.kind,
-                    sprig_common::ErrorKind::Backend {
-                        errno: 1969 | 39864,
-                        ..
-                    }
-                ) =>
-        {
-            ("budget", Some(e.to_string()))
-        }
-        Err(e) => ("error", Some(e.to_string())),
-    };
-    store.run_ended(catalog, module_id, &id, outcome).await?;
-    let queued = store
-        .schedule(catalog, module_id)
-        .await?
-        .is_some_and(|s| s.queued);
-    let msg = match &error {
-        None => format!(
-            "run {job} of version {version} ok in {} ms",
-            started.elapsed().as_millis()
-        ),
-        Some(e) => format!("run {job} of version {version} failed: {e}"),
-    };
-    let _ = store
-        .log(
-            catalog,
-            module_id,
-            Some(version),
-            if error.is_some() { "error" } else { "info" },
-            "schedule",
-            &msg,
-        )
-        .await;
-    Ok(RunEnd {
-        outcome: outcome.to_owned(),
-        error,
-        queued,
-    })
 }
 
 #[cfg(test)]

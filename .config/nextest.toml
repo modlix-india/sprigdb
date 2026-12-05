@@ -52,9 +52,6 @@ serial-search = { max-threads = 1 }
 serial-sinks-db = { max-threads = 1 }
 serial-sinks-kafka = { max-threads = 1 }
 serial-types = { max-threads = 1 }
-# The binlog scratch servers: tests change their globals
-# (log_bin_compress, binlog_row_event_fragment_threshold).
-binlog-scratch = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'binary_id(sprig-advisor) & test(/^autoindex::rollout::live_tests::/)'
@@ -177,13 +174,6 @@ test-group = 'serial-sinks-kafka'
 filter = 'binary_id(sprig-types::types_live)'
 test-group = 'serial-types'
 
-[[profile.default.overrides]]
-filter = '''
-binary_id(sprig-binlog::live_stream)
-| (test(/scratch/) & (binary_id(sprig-binlog::live_groups) | binary_id(sprig-binlog::live_types)))
-'''
-test-group = 'binlog-scratch'
-
 # --- CI S1 integration ---------------------------------------------------
 #
 # The job's first pass runs everything except two sets.
@@ -216,9 +206,6 @@ test-group = 'binlog-scratch'
 #   worker process. Covered nowhere.
 # - docs_live: the docs pack built (sprig-docs-gen, release) and loaded
 #   on the clusters first. Covered nowhere.
-# - binlog live_tls and live_resume's promoted-replica case: a TLS-only
-#   scratch server with its CA and a second CA, and a scratch primary and
-#   replica pair. Covered nowhere.
 [profile.ci-s1]
 fail-fast = false
 # A hung live test shows as such instead of eating the job's timeout.
@@ -239,8 +226,6 @@ not (
   | binary_id(sprig-gateway::sink_test_live)
   | binary_id(sprig-inherit::inherit_live)
   | binary_id(sprig-gateway::docs_live)
-  | binary_id(sprig-binlog::live_tls)
-  | (binary_id(sprig-binlog::live_resume) & test(=follow_a_promoted_replica_and_refuse_a_lost_position))
 )
 '''
 

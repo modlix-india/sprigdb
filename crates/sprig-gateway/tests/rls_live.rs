@@ -626,148 +626,12 @@ async fn writes(ck: &mut Checks, c: &mut Conn, admin: &mut Conn, user: &str, tag
     });
 }
 
-/// Straight to MariaDB as a bound user's backend account:
-/// the account can't read the protected table, and its policy view shows
-/// only the rows the session's context allows. Needs
-/// `SPRIG_TEST_RLS_DIRECT=host:port` (a cluster holding the tenant),
-/// `SPRIG_TEST_RLS_TENANT_ID`, and the dev root password and backend
-/// secret (`SPRIG_TEST_RLS_ROOT_PW`, `SPRIG_TEST_RLS_SECRET`).
-async fn direct_probe(ck: &mut Checks, db: &str) {
-    let (Ok(addr), Ok(tid)) = (
-        std::env::var("SPRIG_TEST_RLS_DIRECT"),
-        std::env::var("SPRIG_TEST_RLS_TENANT_ID"),
-    ) else {
-        eprintln!("direct MariaDB probe skipped (SPRIG_TEST_RLS_DIRECT, SPRIG_TEST_RLS_TENANT_ID)");
-        return;
-    };
-    let _ = db;
-    let root_pw =
-        std::env::var("SPRIG_TEST_RLS_ROOT_PW").unwrap_or_else(|_| "sprig-dev-root".into());
-    let secret = std::env::var("SPRIG_TEST_RLS_SECRET")
-        .unwrap_or_else(|_| "sprig-dev-backend-accounts-secret".into());
-    let mut root = conn(&addr, "root", &root_pw, None).await;
-    let uid: u64 = root
-        .query_first(format!(
-            "SELECT MAX(user_id) FROM t{tid}_sprig.users WHERE name = 'rls_alice'"
-        ))
-        .await
-        .unwrap()
-        .expect("rls_alice's id");
-    let pids: Vec<u64> = root
-        .query(format!(
-            "SELECT p.policy_id FROM t{tid}_sprig.row_policies p WHERE p.name IN ('own', 'small')"
-        ))
-        .await
-        .unwrap();
-    let schemas: Vec<String> = root
-        .query(format!(
-            "SELECT DISTINCT v.TABLE_SCHEMA FROM information_schema.TABLES v JOIN \
-             information_schema.TABLES t ON t.TABLE_SCHEMA = v.TABLE_SCHEMA AND t.TABLE_NAME = 'docs' \
-             WHERE v.TABLE_SCHEMA LIKE 't{tid}\\_d%' AND v.TABLE_NAME = '__sprig_rls_docs'"
-        ))
-        .await
-        .unwrap();
-    // `docs` has invisible columns (`hid`, and `_sprig_rk` once split):
-    // its policy views name their columns, so it has views too.
-    ck.ok("policy views exist", !schemas.is_empty(), || "none".into());
-    let account = format!("t{tid}_u{uid}");
-    let pw = sprig_auth::authz::backend::BackendKey::new(secret.as_bytes())
-        .unwrap()
-        .password(&account)
-        .to_string();
-    let mut b = conn(&addr, &account, &pw, None).await;
-    let ctx = serde_json::json!({
-        "b": 0, "x": [], "p": pids,
-        "s": {"user": "rls_alice@%", "uid": uid, "tid": tid.parse::<u64>().unwrap()}
-    })
-    .to_string();
-    let mut seen = BTreeSet::new();
-    for s in &schemas {
-        let e = ids(&mut b, &format!("SELECT id FROM `{s}`.docs")).await;
-        ck.ok(
-            &format!("direct: base table refused in {s}"),
-            e.as_ref().is_err_and(|e| e.contains("1142")),
-            || format!("{e:?}"),
-        );
-        let none = ids(&mut b, &format!("SELECT id FROM `{s}`.__sprig_rls_docs")).await;
-        ck.ok(
-            &format!("direct: no context, no rows in {s}"),
-            none == Ok(BTreeSet::new()),
-            || format!("{none:?}"),
-        );
-        b.query_drop(format!("SET @sprig_rls = '{ctx}'"))
-            .await
-            .unwrap();
-        let got = ids(&mut b, &format!("SELECT id FROM `{s}`.__sprig_rls_docs")).await;
-        ck.ok(&format!("direct: view read in {s}"), got.is_ok(), || {
-            format!("{got:?}")
-        });
-        // The policy view has the visible columns only; the
-        // all-columns view has the invisible ones and the same rows.
-        let cols: Result<Vec<Row>, String> = b
-            .query(format!("SELECT * FROM `{s}`.__sprig_rls_docs LIMIT 1"))
-            .await
-            .map_err(|e| e.to_string());
-        let names: Vec<String> = cols
-            .as_ref()
-            .ok()
-            .and_then(|r| r.first())
-            .map(|r| {
-                r.columns_ref()
-                    .iter()
-                    .map(|c| c.name_str().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        ck.ok(
-            &format!("direct: view columns visible only in {s}"),
-            names.len() == 5 && !names.iter().any(|n| n == "hid" || n.starts_with("_sprig")),
-            || format!("{cols:?}"),
-        );
-        let full = ids(
-            &mut b,
-            &format!("SELECT id FROM `{s}`.__sprig_rlsh_docs WHERE hid = 7"),
-        )
-        .await;
-        ck.ok(
-            &format!("direct: all-columns view filtered in {s}"),
-            full == got,
-            || format!("{full:?} vs {got:?}"),
-        );
-        seen.extend(got.unwrap_or_default());
-        b.query_drop("SET @sprig_rls = NULL").await.unwrap();
-    }
-    let want = visible("rls_alice", false);
-    ck.ok("direct: the view shows alice's rows", seen == want, || {
-        format!("{seen:?} vs {want:?}")
-    });
-}
-
-/// `rls.backend_enforcement` applies at the next statement:
-/// `triggers` drops the policy views (the rewrite still filters), and back
-/// to `views` they return.
+/// `rls.backend_enforcement` is still accepted at the database (a MariaDB-era
+/// key; nothing is deployed for it on the engine), and reads stay filtered
+/// whatever its value.
 async fn enforcement_switch(ck: &mut Checks, admin: &mut Conn, a: &mut Conn, db: &str) {
-    let views = || async {
-        let (Ok(addr), Ok(tid)) = (
-            std::env::var("SPRIG_TEST_RLS_DIRECT"),
-            std::env::var("SPRIG_TEST_RLS_TENANT_ID"),
-        ) else {
-            return None;
-        };
-        let root_pw =
-            std::env::var("SPRIG_TEST_RLS_ROOT_PW").unwrap_or_else(|_| "sprig-dev-root".into());
-        let mut root = conn(&addr, "root", &root_pw, None).await;
-        let n: Option<i64> = root
-            .query_first(format!(
-                "SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA LIKE 't{tid}\\_d%' \
-                 AND TABLE_NAME IN ('__sprig_rls_docs', '__sprig_rlsh_docs')"
-            ))
-            .await
-            .unwrap();
-        n
-    };
     let want = visible("rls_alice", false);
-    for (value, has_views) in [("'triggers'", false), ("DEFAULT", true)] {
+    for value in ["'triggers'", "DEFAULT"] {
         let set = if value == "DEFAULT" {
             format!("ALTER DATABASE {db} SPRIG RESET (rls.backend_enforcement)")
         } else {
@@ -779,11 +643,9 @@ async fn enforcement_switch(ck: &mut Checks, admin: &mut Conn, a: &mut Conn, db:
         });
         // The settings reach the gateway's catalog within moments.
         let mut got = Err(String::new());
-        let mut n = None;
         for _ in 0..20 {
             got = ids(a, "SELECT id FROM docs").await;
-            n = views().await;
-            if got.as_ref() == Ok(&want) && n.is_none_or(|n| (n > 0) == has_views) {
+            if got.as_ref() == Ok(&want) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -792,11 +654,6 @@ async fn enforcement_switch(ck: &mut Checks, admin: &mut Conn, a: &mut Conn, db:
             &format!("enforcement {value}: reads filtered"),
             got == Ok(want.clone()),
             || format!("{got:?}"),
-        );
-        ck.ok(
-            &format!("enforcement {value}: policy views present = {has_views}"),
-            n.is_none_or(|n| (n > 0) == has_views),
-            || format!("{n:?} views"),
         );
     }
 }
@@ -1138,7 +995,6 @@ async fn row_level_security_suite() {
             || format!("{got:?}"),
         );
     }
-    direct_probe(&mut ck, &db).await;
     enforcement_switch(&mut ck, &mut admin_db, &mut a, &db).await;
     // Disabling security opens the table again.
     admin_db

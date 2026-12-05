@@ -16,9 +16,7 @@
 //! - [`partition`]: Kafka's murmur2 partitioner;
 //! - [`envelope`]: change records of SQL tables;
 //! - [`model`], [`publish`], [`read`], [`offsets`], [`settings`]: the
-//!   records, checks, small parsers and `stream.*` keys those share;
-//! - [`maria`]: the MariaDB error mapper the remaining MariaDB-backed
-//!   messaging code shares.
+//!   records, checks, small parsers and `stream.*` keys those share.
 
 // Statements read best as text built with format!, and the short
 // pseudocode names (s, p, o, q) are kept.
@@ -31,7 +29,6 @@
 pub mod changes;
 pub mod envelope;
 pub mod grammar;
-pub mod maria;
 pub mod measure;
 pub mod model;
 pub mod offsets;

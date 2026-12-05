@@ -574,3 +574,77 @@ fn a_restore_into_another_tenant_moves_split_values() {
     assert!(retenant_value(b"born", b"x", T, 9).is_none());
     assert!(retenant_value(b"split/4", &st.encode(), T, T).is_none());
 }
+
+/// A restore through the log (SE1685): a retired split's state, moved to
+/// another tenant and written as a plain key through that tenant's unit's
+/// log, becomes the unit's split state on apply, so the sharded table's
+/// keys route to the new tenant's shard units; removing the states (a
+/// restore's first entry) forgets them. Only a retired state is carried.
+#[test]
+fn a_split_state_written_through_the_log_routes_the_table() {
+    let dir = TempDir::new("shards-restore");
+    let e = Engine::open(cfg(dir.path())).unwrap();
+    let tu = UnitId(T);
+    for i in 0..50 {
+        put(&e, key(0, 1, i), &format!("a{i}")).unwrap();
+    }
+    let spec = SplitSpec {
+        job: 1,
+        tenant: T,
+        sources: vec![0],
+        objects: vec![1],
+        targets: vec![
+            Target { lo: 0, shard: 2 },
+            Target {
+                lo: 1 << 63,
+                shard: 3,
+            },
+        ],
+    };
+    step(&e, tu, &SplitCmd::Build(spec.clone()));
+    let building = e.split_state(tu).unwrap().encode();
+    assert!(!restore_carries(tu, &split_key(tu, 1), &building));
+    copy_all(&e, tu, 1, 2_000);
+    cutover(&e, tu, 1);
+    let retired = e.split_state(tu).unwrap();
+    assert_eq!(retired.phase, Phase::Retired);
+    assert!(restore_carries(tu, &split_key(tu, 1), &retired.encode()));
+    assert!(!restore_carries(
+        tu,
+        &keys::unit_meta_key(T, BORN),
+        &retired.encode()
+    ));
+    // Tenant 9 gets the state as a plain write, as a restore writes it.
+    let (to, nu) = (9u64, UnitId(9));
+    let moved = retenant_value(b"split/x", &retired.encode(), T, to).unwrap();
+    let logical = |i: i32| {
+        let mut k = key(0, 1, i);
+        k[..8].copy_from_slice(&to.to_be_bytes());
+        k
+    };
+    assert!(e.shards().place(&logical(7)).is_none());
+    let mut p = crate::log::Payload::new();
+    p.put(Cf::Data, &split_key(nu, 1), &moved);
+    let t = e
+        .consensus()
+        .propose(nu, p.into_bytes(), Durability::Local)
+        .unwrap();
+    settle(&e, &t);
+    assert_eq!(e.split_state(nu).unwrap().spec.tenant, to);
+    for i in 0..50 {
+        let k = logical(i);
+        let shard = target_of(&spec, &key(0, 1, i));
+        assert_eq!(e.shards().place(&k), Some(with_shard(&k, shard)), "row {i}");
+    }
+    // The states removed: the table isn't sharded there any more.
+    let r = split_states_range(nu);
+    let mut p = crate::log::Payload::new();
+    p.delete_range(Cf::Data, &r.start, r.end.as_deref().unwrap_or_default());
+    let t = e
+        .consensus()
+        .propose(nu, p.into_bytes(), Durability::Local)
+        .unwrap();
+    settle(&e, &t);
+    assert!(e.split_state(nu).is_none());
+    assert!(e.shards().place(&logical(7)).is_none());
+}

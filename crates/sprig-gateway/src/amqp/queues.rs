@@ -31,7 +31,7 @@ use sprig_auth::authz::{Action, SessionGrants, Target};
 use sprig_catalog::ddl::{database_key, object_key};
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::VersionKind;
-use sprig_catalog::{CatalogLocator, Freshness, TenantCatalog};
+use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::CancellationToken;
 use sprig_common::ids::{DbId, TenantId};
 use sprig_meta::{Cmp, Key, LeaseId, MetaStore, Op, OpResult, Txn};
@@ -203,27 +203,10 @@ impl GatewayMq {
             .unwrap_or_default()
     }
 
-    /// The `mq` tables and the token key, once per tenant per process.
+    /// The token key, once per tenant per process.
     async fn prepare(&self, tenant: u64) -> Result<(), MqError> {
         if lock(&self.migrated).contains(&tenant) {
             return Ok(());
-        }
-        let ep = self
-            .svc
-            .locator
-            .writer(TenantId(tenant))
-            .await
-            .map_err(unavailable)?;
-        // A catalog of engine records only needs no MariaDB run; no tenant
-        // has a MariaDB catalog (SE445).
-        let schema = ep.store.schema().to_owned();
-        if !sprig_catalog::migrate::records_catalog(&schema)
-            .await
-            .map_err(unavailable)?
-        {
-            return Err(unavailable(
-                "the tenant's catalog isn't engine records (no MariaDB catalog)",
-            ));
         }
         // Made on first use: on the unit's leader (connections stay on a
         // node after the tenant's leadership moves).

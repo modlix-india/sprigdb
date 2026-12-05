@@ -25,7 +25,8 @@
 //!   allocate through the leader's `Global` service instead: another
 //!   implementation of the same trait.
 //! - [`VersionBackend`] is the catalog side: begin a transaction holding the
-//!   version row, then set the row and commit. [`MariaBackend`] is MariaDB;
+//!   version row, then set the row and commit. [`MariaBackend`] is the engine's
+//!   catalog records;
 //!   [`mem::MemBackend`] is an in-memory model for unit and property tests.
 //! - [`Versioner::change`] runs the protocol and hands back a [`Change`]:
 //!   the open transaction and its version `v`. The caller writes its rows
@@ -39,8 +40,8 @@
 //!   directory restored from an old backup can't hand out a version the
 //!   catalog already used.
 //! - **Readers never see a half-applied change.** A change's rows and its
-//!   version row commit in one MariaDB transaction; loaders read in one
-//!   consistent snapshot ([`Store::snapshot`]). Commits happen in version
+//!   version commit in one engine transaction; loaders read in one
+//!   consistent snapshot (`CoreRecords::snapshot`). Commits happen in version
 //!   order because the next allocation waits for the lock.
 //! - **No lost invalidation.** The directory moves before the catalog
 //!   commits, so a gateway watching it reloads after every commit.
@@ -66,18 +67,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mysql_async::{Transaction, TxOpts};
 use serde::{Deserialize, Serialize};
 use sprig_common::ids::{ObjectId, TenantId};
 use sprig_common::time::{Clock, SystemClock};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_meta::{Cmp, Consistency, Key, Leadership, MetaStore, Op, Record, Txn, Versioned};
 
-use crate::pool_wait::Bounded as _;
 use crate::records::{RecBackend, RecTx, RecordStore, RecordTx};
-use crate::sql::{map_err, timed};
+use crate::sql::timed;
 use crate::store::rec::CoreRecords;
-use crate::store::{CatalogLocator, Counter, ObjectRow, ObjectState, PurgeReport, Snapshot, Store};
+use crate::store::{Counter, ObjectRow, ObjectState, PurgeReport, Snapshot};
 
 pub mod mem;
 #[cfg(test)]
@@ -911,84 +910,34 @@ impl<B: VersionBackend> Change<B> {
 
 // ---- the catalog writer ----
 
-/// Timeouts of the MariaDB backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MariaOpts {
-    /// Longest wait for another change's version row lock.
-    pub lock_wait: Duration,
-    /// Deadline of each round trip other than the lock wait.
-    pub statement_timeout: Duration,
-}
+/// How long one catalog round trip may take before it fails.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-impl Default for MariaOpts {
-    fn default() -> Self {
-        Self {
-            lock_wait: Duration::from_secs(10),
-            statement_timeout: Duration::from_secs(5),
-        }
-    }
-}
-
-/// The catalog writer. With a record store ([`with_records`](Self::with_records),
-/// every server process) the catalog — the core rows, the version and
-/// every module's rows — is the engine's catalog records and a change is
-/// one engine transaction ([`RecBackend`]); MariaDB is reached only for
-/// the tables the MariaDB data paths still keep in the tenant's catalog
-/// schema ([`MariaTx::sql`]). Without one (MariaDB-only tests and tools),
-/// the core rows and the version row are the catalog schema's tables.
+/// The catalog writer: the catalog (the core rows, the version and every
+/// module's rows) is the engine's catalog records, and a change is one
+/// engine transaction ([`RecBackend`]). There is no other catalog (SE445,
+/// SE1720).
 #[derive(Clone)]
 pub struct MariaBackend {
-    locator: Arc<dyn CatalogLocator>,
     clock: Arc<dyn Clock>,
-    opts: MariaOpts,
-    records: Option<Arc<dyn RecordStore>>,
+    records: Arc<dyn RecordStore>,
 }
 
 impl std::fmt::Debug for MariaBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MariaBackend")
-            .field("opts", &self.opts)
-            .field("records", &self.records.is_some())
-            .finish_non_exhaustive()
+        f.debug_struct("MariaBackend").finish_non_exhaustive()
     }
 }
 
 impl MariaBackend {
-    /// Finds catalogs with `locator`.
-    #[must_use]
-    pub fn new(locator: Arc<dyn CatalogLocator>) -> Self {
-        Self {
-            locator,
-            clock: Arc::new(SystemClock),
-            opts: MariaOpts::default(),
-            records: None,
-        }
-    }
-
-    /// The catalog on the engine's catalog records (`records`) and nowhere
-    /// else: every change is one engine transaction, and no MariaDB catalog
-    /// is ever reached. What still asks a change for the catalog schema's
-    /// MariaDB tables ([`MariaTx::sql`]) gets 39070 at once, as it got
-    /// from an engine tenant's never-connecting pool before (SE911). The
-    /// server processes' catalogs are built this way.
+    /// The catalog on the engine's catalog records (`records`): every
+    /// change is one engine transaction.
     #[must_use]
     pub fn records_only(records: Arc<dyn RecordStore>) -> Self {
-        Self::new(Arc::new(RecordsOnly)).with_records(records)
-    }
-
-    /// The same backend with the catalog on the engine's catalog records
-    /// (`records`): every change is one engine transaction.
-    #[must_use]
-    pub fn with_records(mut self, records: Arc<dyn RecordStore>) -> Self {
-        self.records = Some(records);
-        self
-    }
-
-    /// The same backend with other timeouts.
-    #[must_use]
-    pub fn with_opts(mut self, opts: MariaOpts) -> Self {
-        self.opts = opts;
-        self
+        Self {
+            clock: Arc::new(SystemClock),
+            records,
+        }
     }
 
     /// The same backend with catalog timestamps from `clock`.
@@ -998,57 +947,33 @@ impl MariaBackend {
         self
     }
 
-    /// The locator.
+    /// The catalog's record store.
     #[must_use]
-    pub fn locator(&self) -> &Arc<dyn CatalogLocator> {
-        &self.locator
+    pub fn records(&self) -> &Arc<dyn RecordStore> {
+        &self.records
     }
 
-    /// The timeouts.
-    #[must_use]
-    pub fn opts(&self) -> MariaOpts {
-        self.opts
-    }
-
-    /// The catalog's record store, when the catalog is on records.
-    #[must_use]
-    pub fn records(&self) -> Option<&Arc<dyn RecordStore>> {
-        self.records.as_ref()
-    }
-
-    fn rec(&self) -> Option<RecBackend> {
-        self.records
-            .as_ref()
-            .map(|r| RecBackend::new(Arc::clone(r)).with_clock(Arc::clone(&self.clock)))
+    fn rec(&self) -> RecBackend {
+        RecBackend::new(Arc::clone(&self.records)).with_clock(Arc::clone(&self.clock))
     }
 
     /// Reserves `n` ids from `counter` outside any change (ids are never
     /// handed out twice and never reused); the first of them.
     ///
     /// # Errors
-    /// 39070 when the catalog can't be reached; 39071 when the counter
-    /// stays locked; 39072 for a MariaDB catalog without the counter.
+    /// The records' errors (39070 when they can't be reached).
     pub async fn next_ids(&self, tenant: TenantId, counter: Counter, n: u64) -> Result<u64> {
-        if let Some(r) = &self.records {
-            let mut tx = r.begin(tenant).await?;
-            let first = CoreRecords::next_ids(&mut *tx, counter, n).await;
-            return match first {
-                Ok(first) => {
-                    tx.commit().await?;
-                    Ok(first)
-                }
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    Err(e)
-                }
-            };
+        let mut tx = self.records.begin(tenant).await?;
+        match CoreRecords::next_ids(&mut *tx, counter, n).await {
+            Ok(first) => {
+                tx.commit().await?;
+                Ok(first)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        let ep = self.locator.writer(tenant).await?;
-        timed(self.opts.statement_timeout, "next ids", async {
-            let mut c = ep.pool.get_conn_bounded().await.map_err(map_err)?;
-            ep.store.next_ids(&mut c, counter, n).await
-        })
-        .await
     }
 
     /// The next object id, outside any change.
@@ -1060,48 +985,16 @@ impl MariaBackend {
     }
 }
 
-/// The locator of a catalog kept only in engine records
-/// ([`MariaBackend::records_only`]): there is no MariaDB catalog to find.
-#[derive(Debug)]
-struct RecordsOnly;
-
-#[async_trait::async_trait]
-impl CatalogLocator for RecordsOnly {
-    async fn writer(&self, tenant: TenantId) -> Result<crate::store::CatalogEndpoint> {
-        Err(SprigError::new(
-            SprigCode::CatalogUnavailable,
-            format!("catalog unavailable: tenant {tenant}'s catalog is engine records only"),
-        ))
-    }
-}
-
-/// An open transaction on a tenant's catalog, holding a version row.
+/// An open transaction on a tenant's catalog records, holding its version.
 pub struct MariaTx {
     tenant: TenantId,
-    inner: Inner,
-}
-
-enum Inner {
-    /// The core rows and the version row in the catalog schema.
-    Maria {
-        tx: Transaction<'static>,
-        store: Store,
-    },
-    /// The catalog on records; a MariaDB transaction on the catalog schema
-    /// once a MariaDB data path's own tables are written.
-    Engine {
-        rec: RecTx,
-        sql: Option<(Transaction<'static>, Store)>,
-        locator: Arc<dyn CatalogLocator>,
-        timeout: Duration,
-    },
+    rec: RecTx,
 }
 
 impl std::fmt::Debug for MariaTx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MariaTx")
             .field("tenant", &self.tenant)
-            .field("records", &self.on_records())
             .finish_non_exhaustive()
     }
 }
@@ -1111,22 +1004,10 @@ impl MariaTx {
     /// module's rows on the catalog version.
     ///
     /// # Errors
-    /// 39070 when this process's catalog isn't on records (a MariaDB-only
-    /// test or tool).
+    /// None today; callers keep the `Result` of the MariaDB era's check.
     #[allow(clippy::unused_async)] // callers await it, as when it caught up a log
     pub async fn records(&mut self) -> Result<&mut dyn RecordTx> {
-        match &mut self.inner {
-            Inner::Engine { rec, .. } => Ok(rec.records()),
-            Inner::Maria { .. } => Err(crate::records::unavailable(
-                "this process has no engine catalog records",
-            )),
-        }
-    }
-
-    /// Whether the catalog is on records.
-    #[must_use]
-    pub fn on_records(&self) -> bool {
-        matches!(self.inner, Inner::Engine { .. })
+        Ok(self.rec.records())
     }
 
     /// The tenant.
@@ -1135,52 +1016,12 @@ impl MariaTx {
         self.tenant
     }
 
-    /// The catalog schema's store and a MariaDB transaction on it, for the
-    /// tables the MariaDB data paths keep there (their table groups, stream
-    /// and graph tables). On records, the transaction opens on first use
-    /// and commits just before the change's engine transaction: the two
-    /// are not one commit, which only those MariaDB paths depend on.
-    ///
-    /// # Errors
-    /// 39070 when the catalog's MariaDB writer can't be reached.
-    pub async fn sql(&mut self) -> Result<(&Store, &mut Transaction<'static>)> {
-        let tenant = self.tenant;
-        if let Inner::Engine {
-            sql: sql @ None,
-            locator,
-            timeout,
-            ..
-        } = &mut self.inner
-        {
-            let ep = locator.writer(tenant).await?;
-            let tx = timed(*timeout, "begin", async {
-                ep.pool
-                    .start_transaction_bounded(TxOpts::default())
-                    .await
-                    .map_err(map_err)
-            })
-            .await?;
-            *sql = Some((tx, ep.store));
-        }
-        match &mut self.inner {
-            Inner::Maria { tx, store }
-            | Inner::Engine {
-                sql: Some((tx, store)),
-                ..
-            } => Ok((&*store, tx)),
-            Inner::Engine { sql: None, .. } => Err(SprigError::internal("catalog SQL missing")),
-        }
-    }
-
     /// The objects among `ids`, tombstones included, by id.
     ///
     /// # Errors
     /// The catalog's.
     pub async fn objects_by_ids(&mut self, ids: &[ObjectId]) -> Result<Vec<ObjectRow>> {
-        match &mut self.inner {
-            Inner::Engine { rec, .. } => CoreRecords::objects_by_ids(rec.records(), ids).await,
-            Inner::Maria { tx, store } => store.objects_by_ids(tx, ids).await,
-        }
+        CoreRecords::objects_by_ids(self.rec.records(), ids).await
     }
 
     /// Moves an object to `state` with `version` (a drop: `Dropped`, which
@@ -1194,29 +1035,13 @@ impl MariaTx {
         state: ObjectState,
         version: u64,
     ) -> Result<bool> {
-        match &mut self.inner {
-            Inner::Engine { rec, .. } => {
-                CoreRecords::set_object_state(rec.records(), object, state, version).await
-            }
-            Inner::Maria { tx, store } => store.set_object_state(tx, object, state, version).await,
-        }
+        CoreRecords::set_object_state(self.rec.records(), object, state, version).await
     }
 
-    /// Where this change's core rows are, for the core calls.
-    pub(crate) fn core(&mut self) -> Core<'_> {
-        match &mut self.inner {
-            Inner::Engine { rec, .. } => Core::Rec(rec.records()),
-            Inner::Maria { tx, store } => Core::Sql(store, tx),
-        }
+    /// This change's core rows, for the core calls.
+    pub(crate) fn core(&mut self) -> &mut dyn RecordTx {
+        self.rec.records()
     }
-}
-
-/// Where a change's core rows are.
-pub(crate) enum Core<'a> {
-    /// Engine records.
-    Rec(&'a mut dyn RecordTx),
-    /// The catalog schema.
-    Sql(&'a Store, &'a mut Transaction<'static>),
 }
 
 #[async_trait::async_trait]
@@ -1224,95 +1049,16 @@ impl VersionBackend for MariaBackend {
     type Tx = MariaTx;
 
     async fn begin_locked(&self, tenant: TenantId, kind: VersionKind) -> Result<(MariaTx, u64)> {
-        if let Some(rb) = self.rec() {
-            let (rec, v) = rb.begin_locked(tenant, kind).await?;
-            return Ok((
-                MariaTx {
-                    tenant,
-                    inner: Inner::Engine {
-                        rec,
-                        sql: None,
-                        locator: Arc::clone(&self.locator),
-                        timeout: self.opts.statement_timeout,
-                    },
-                },
-                v,
-            ));
-        }
-        let ep = self.locator.writer(tenant).await?;
-        let mut tx = timed(self.opts.statement_timeout, "begin", async {
-            ep.pool
-                .start_transaction_bounded(TxOpts::default())
-                .await
-                .map_err(map_err)
-        })
-        .await?;
-        let wait = self.opts.lock_wait.as_secs().max(1);
-        let v = timed(
-            self.opts.lock_wait + self.opts.statement_timeout,
-            "version lock",
-            ep.store.lock_version(&mut tx, kind, wait),
-        )
-        .await?;
-        Ok((
-            MariaTx {
-                tenant,
-                inner: Inner::Maria {
-                    tx,
-                    store: ep.store,
-                },
-            },
-            v,
-        ))
+        let (rec, v) = self.rec().begin_locked(tenant, kind).await?;
+        Ok((MariaTx { tenant, rec }, v))
     }
 
     async fn commit(&self, tx: MariaTx, kind: VersionKind, version: u64) -> Result<()> {
-        let now = self.clock.wall();
-        match tx.inner {
-            Inner::Maria { mut tx, store } => {
-                timed(self.opts.statement_timeout, "commit", async {
-                    store.set_version(&mut tx, kind, version, now).await?;
-                    tx.commit().await.map_err(map_err)
-                })
-                .await
-            }
-            Inner::Engine { rec, sql, .. } => {
-                if let Some((sql, _)) = sql {
-                    let committed = timed(self.opts.statement_timeout, "commit", async {
-                        sql.commit().await.map_err(map_err)
-                    })
-                    .await;
-                    if let Err(e) = committed {
-                        let _ = rec.into_records().rollback().await;
-                        return Err(e);
-                    }
-                }
-                match self.rec() {
-                    Some(rb) => rb.commit(rec, kind, version).await,
-                    None => Err(SprigError::internal("catalog records missing")),
-                }
-            }
-        }
+        self.rec().commit(tx.rec, kind, version).await
     }
 
     async fn rollback(&self, tx: MariaTx) -> Result<()> {
-        match tx.inner {
-            Inner::Maria { tx, .. } => {
-                timed(self.opts.statement_timeout, "rollback", async {
-                    tx.rollback().await.map_err(map_err)
-                })
-                .await
-            }
-            Inner::Engine { rec, sql, .. } => {
-                if let Some((sql, _)) = sql {
-                    let _ = timed(self.opts.statement_timeout, "rollback", async {
-                        sql.rollback().await.map_err(map_err)
-                    })
-                    .await;
-                }
-                rec.into_records().rollback().await
-            }
-        }
+        tx.rec.into_records().rollback().await
     }
 }
 
@@ -1340,25 +1086,16 @@ impl CatalogStore for MariaCatalog {
     }
 
     async fn snapshot(&self, t: TenantId, since: Option<u64>) -> Result<Snapshot> {
-        if let Some(r) = self.backend().records() {
-            let mut tx = r.begin(t).await?;
-            let snap = CoreRecords::snapshot(&mut *tx, since).await;
-            let _ = tx.rollback().await;
-            return snap;
-        }
-        let ep = self.backend().locator().reader(t).await?;
-        timed(
-            self.backend().opts.statement_timeout * 4,
-            "snapshot",
-            ep.store.snapshot(&ep.pool, since),
-        )
-        .await
+        let mut tx = self.backend().records().begin(t).await?;
+        let snap = CoreRecords::snapshot(&mut *tx, since).await;
+        let _ = tx.rollback().await;
+        snap
     }
 }
 
 impl MariaCatalog {
     /// Purges tombstones changed at or before `up_to` (clamped to the
-    /// committed catalog version), holding the catalog version row so no
+    /// committed catalog version), holding the catalog version so no
     /// change commits meanwhile. Allocates no version: caches at or above
     /// the new purged version have already applied every purged
     /// tombstone. The reconciler picks `up_to` as the newest version
@@ -1372,36 +1109,24 @@ impl MariaCatalog {
             .begin_locked(tenant, VersionKind::Catalog)
             .await?;
         let up_to = up_to.min(committed);
-        let limit = self.backend.opts.statement_timeout * 4;
-        if tx.on_records() {
-            let r = timed(
-                limit,
-                "purge",
-                CoreRecords::purge(tx.records().await?, up_to),
-            )
-            .await;
-            return match r {
-                Ok(report) => {
-                    // Committing at the same version allocates nothing.
-                    self.backend
-                        .commit(tx, VersionKind::Catalog, committed)
-                        .await?;
-                    Ok(report)
-                }
-                Err(e) => {
-                    let _ = self.backend.rollback(tx).await;
-                    Err(e)
-                }
-            };
+        let r = timed(
+            STATEMENT_TIMEOUT * 4,
+            "purge",
+            CoreRecords::purge(tx.core(), up_to),
+        )
+        .await;
+        match r {
+            Ok(report) => {
+                // Committing at the same version allocates nothing.
+                self.backend
+                    .commit(tx, VersionKind::Catalog, committed)
+                    .await?;
+                Ok(report)
+            }
+            Err(e) => {
+                let _ = self.backend.rollback(tx).await;
+                Err(e)
+            }
         }
-        let Inner::Maria { tx: mut mtx, store } = tx.inner else {
-            return Err(SprigError::internal("catalog transaction kind"));
-        };
-        timed(limit, "purge", async {
-            let report = store.purge(&mut mtx, up_to).await?;
-            mtx.commit().await.map_err(map_err)?;
-            Ok(report)
-        })
-        .await
     }
 }

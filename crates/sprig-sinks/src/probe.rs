@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
+use sprig_common::Result;
 use sprig_common::ids::TenantId;
-use sprig_common::{Result, SprigCode, SprigError};
 
 use crate::filter::SinkPrepare;
 use crate::job::{SinkEnv, open_conn, over_global, resolve_opts};
@@ -74,15 +74,6 @@ pub struct DryRow {
     pub payload: Option<String>,
 }
 
-/// The catalog's pool, schema and a connection.
-async fn catalog(env: &dyn SinkEnv, tenant: TenantId) -> Result<(mysql_async::Conn, String)> {
-    let (pool, schema) = env.catalog(tenant).await?;
-    let c = pool.get_conn().await.map_err(|e| {
-        SprigError::new(SprigCode::CatalogUnavailable, "catalog unavailable").with_source(e)
-    })?;
-    Ok((c, schema))
-}
-
 /// A sink definition standing in for "any sink of database `db_id`", for
 /// options and target contexts outside a sink.
 #[must_use]
@@ -118,8 +109,8 @@ pub fn stand_in(db_id: u32, name: &str, target: TargetSpec) -> SinkDef {
 /// # Errors
 /// The catalog's.
 pub async fn options(env: &dyn SinkEnv, tenant: TenantId, def: &SinkDef) -> Result<Opts> {
-    let (mut c, schema) = catalog(env, tenant).await?;
-    let opts = resolve_opts(&mut c, &schema, def).await?;
+    let store = SinksStore::new(env.records(), tenant);
+    let opts = resolve_opts(&store, def).await?;
     Ok(match env.settings() {
         Some((etcd, dc)) => over_global(opts, &etcd, &dc),
         None => opts,

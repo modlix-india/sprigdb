@@ -26,7 +26,7 @@ use sprig_catalog::ddl::{
 };
 use sprig_catalog::store::ObjectKind;
 use sprig_catalog::version::MariaTx;
-use sprig_catalog::{CatalogLocator, ExtState, Freshness, TenantCatalog};
+use sprig_catalog::{ExtState, Freshness, TenantCatalog};
 use sprig_common::ids::{ObjectId, TenantId};
 use sprig_common::names::SchemaName;
 use sprig_common::{ErrorKind, Result, SprigCode, SprigError};
@@ -74,33 +74,28 @@ pub(crate) async fn ctl_query(
 /// Runs `op` on tree root `root`'s reference index: its catalog records.
 ///
 /// # Errors
-/// The catalog's; 39960 for a root whose catalog schema is on MariaDB
-/// (not served, SE1216).
+/// The catalog's.
 pub(crate) async fn refs(
     svc: &TenantServices,
     root: TenantId,
     op: &sprig_inherit::refs::RefsOp<'_>,
 ) -> Result<RawRows> {
-    let schema = SchemaName::catalog(root).to_string();
-    if sprig_catalog::migrate::records_catalog(&schema).await? {
-        // The root's records: on its unit's leader (another tenant's unit,
-        // led elsewhere or not held here at all).
-        let mut tx = svc.writers.begin(root).await?;
-        let rows = match sprig_inherit::refs::run(&mut *tx, op).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
-        };
-        if op.reads() {
+    // The root's records: on its unit's leader (another tenant's unit,
+    // led elsewhere or not held here at all).
+    let mut tx = svc.writers.begin(root).await?;
+    let rows = match sprig_inherit::refs::run(&mut *tx, op).await {
+        Ok(rows) => rows,
+        Err(e) => {
             let _ = tx.rollback().await;
-        } else {
-            tx.commit().await?;
+            return Err(e);
         }
-        return Ok(rows);
+    };
+    if op.reads() {
+        let _ = tx.rollback().await;
+    } else {
+        tx.commit().await?;
     }
-    Err(super::no_backend())
+    Ok(rows)
 }
 
 /// The record-hierarchy lock of `object` (physical schema `schema`) on a
@@ -1165,13 +1160,6 @@ impl sprig_catalog::ddl::DdlExecutor for NoMaria {
                 .insert(stmt.schema, info);
             return Ok(());
         }
-        // Nor the decision table of transactions on MariaDB a new database
-        // gets (no transaction of an engine database uses it).
-        if matches!(&stmt.effect, Effect::Create { kind: ObjectKind::Table, name }
-            if name == sprig_catalog::ddl::DTX_TABLE)
-        {
-            return Ok(());
-        }
         Err(SprigError::internal(
             "inheritance: this statement has no physical side outside the engine",
         ))
@@ -1316,22 +1304,6 @@ impl PublishWith<MariaTx> for Records {
         }
         Ok(())
     }
-}
-
-/// Makes sure tenant `t`'s catalog has the module tables `records`
-/// writes. Each migration takes its own catalog connection and gives it
-/// back before the publish takes the version lock.
-async fn migrate_for(svc: &TenantServices, t: TenantId, records: &Records) -> Result<()> {
-    if records.inherit.is_empty() && records.types.is_empty() {
-        return Ok(());
-    }
-    let ep = svc.locator.writer(t).await?;
-    // A catalog of engine records only needs no MariaDB run; any other
-    // catalog was on MariaDB, which isn't served (SE1216).
-    if sprig_catalog::migrate::records_catalog(ep.store.schema()).await? {
-        return Ok(());
-    }
-    Err(super::no_backend())
 }
 
 /// The table's key in an adoption's maps (database and table, case
@@ -1617,7 +1589,6 @@ async fn sync_staged(
         inherit: change,
         types,
     };
-    migrate_for(svc, t, &records).await?;
     let v = svc.ddl.publish(t, staged, &records).await?;
     remember_widened(t, &widen);
     metrics::counter!("sprig_inherit_adopted_tables_total").increment(new_tables);

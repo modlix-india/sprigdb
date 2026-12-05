@@ -1,39 +1,18 @@
-//! A tenant's home DC and the commit that changes it at the end of a
-//! move between DCs.
+//! A tenant's home DC: its directory entry (`/sprig/g/tenants/<id>`),
+//! read and changed by compare-and-swap.
 //!
-//! The home DC is the directory entry's `home_dc` (`/sprig/g/tenants/<id>`);
-//! its tier holds the tenant's map `shardmaps/<tenant>/0` with
-//! role `home`. A move between DCs ends in one etcd transaction, the
-//! commit point, which in single-etcd mode can span both DC tiers and
-//! the global tier:
-//!
-//! ```text
-//! when [ModRev(X map), ModRev(directory entry), Y map missing or ModRev(Y map)]
-//! then X map: held by the job -> flipped to the target cluster, epoch + 1,
-//!             role quarantined (a forwarding record: sessions still
-//!             following it follow the move; new lookups read the directory)
-//!      Y map: role home, the same ranges, tenant_epoch = e + 1
-//!      directory: home_dc = Y, epoch = e + 1, state active, migration
-//!                 cleared, last_move {at_ms, from, to, job, moves_back}
-//! ```
-//!
-//! This stands in for `Global.CommitHomeChange`, used once the tiers have
-//! their own etcds: the global leader writes the directory there, and the DC tiers' maps are written before
-//! it. With one etcd, one transaction makes the three writes atomic, so no
-//! reader ever sees a directory that names Y without Y's map.
+//! The home DC is the entry's `home_dc`; that DC's tier holds the tenant's
+//! map `shardmaps/<tenant>/0` with role `home`. The MariaDB mover's commit
+//! of a move between DCs (both DCs' maps and the entry in one transaction)
+//! is gone with the mover (SE1710).
 //!
 //! Directory fields this crate doesn't model are kept: the entry is edited
 //! as JSON.
 
-use std::sync::Arc;
-
-use serde_json::{Map, Value, json};
-use sprig_catalog::placement::{MapRole, ShardMap};
-use sprig_common::ids::{ClusterId, DcId, TenantId};
+use serde_json::{Map, Value};
+use sprig_common::ids::{DcId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_meta::{Cmp, Consistency, Key, MetaStore, Op, Record, Revision, Tier, TierView, Txn};
-
-use crate::map::{self, Placement, TenantMaps};
+use sprig_meta::{Cmp, Consistency, Key, MetaStore, Op, Revision, Tier, Txn};
 
 /// `tenants/<id>` in the global tier.
 ///
@@ -41,12 +20,6 @@ use crate::map::{self, Placement, TenantMaps};
 /// Internal never in practice.
 pub fn directory_key(tenant: TenantId) -> Result<Key> {
     Tier::Global.key(&format!("tenants/{tenant}"))
-}
-
-/// The tenant maps of DC `dc`, over `store` (any tier of the same etcd).
-#[must_use]
-pub fn maps_in(store: &Arc<dyn MetaStore>, dc: &DcId) -> TenantMaps {
-    TenantMaps::new(TierView::over(store, Tier::Dc(dc.clone())))
 }
 
 /// What the routing and the move need from a directory entry.
@@ -213,181 +186,6 @@ where
     Err(SprigError::new(
         SprigCode::CatalogConflict,
         format!("tenant {tenant}'s directory entry kept changing"),
-    ))
-}
-
-/// One home change, as the mover's commit names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HomeChange {
-    /// The tenant.
-    pub tenant: TenantId,
-    /// The source DC, whose map the job holds.
-    pub from: DcId,
-    /// The new home.
-    pub to: DcId,
-    /// The target cluster, in `to`.
-    pub cluster: ClusterId,
-    /// The hold's holder text (`<job>#<token>`, as the mover writes it).
-    pub holder: String,
-    /// Wall-clock milliseconds, for `last_move.at_ms`.
-    pub now_ms: u64,
-}
-
-/// What [`commit`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HomeCommit {
-    /// The three writes committed (now or by an earlier call whose reply
-    /// was lost); the new epoch.
-    Committed(u64),
-    /// Nothing changed: the map isn't held by this holder, or the
-    /// directory isn't migrating to `to`. The reason, for the log.
-    Rejected(String),
-}
-
-/// The job part of a holder text.
-fn job_of(holder: &str) -> &str {
-    holder.split_once('#').map_or(holder, |(j, _)| j)
-}
-
-/// The map already shows the job's flip.
-fn moved_by_job(m: &ShardMap, holder: &str) -> Result<bool> {
-    let p = Placement::of(m)?;
-    Ok(p.hold.is_none() && p.moved_by.as_deref().map(job_of) == Some(job_of(holder)))
-}
-
-/// The commit point of a move between DCs (see the module docs). `store`
-/// is any tier of the one etcd.
-///
-/// # Errors
-/// The store's errors (the outcome is then unknown: read the maps again);
-/// internal for bad records.
-#[allow(clippy::too_many_lines)] // the checks, then one transaction
-pub async fn commit(store: &Arc<dyn MetaStore>, c: &HomeChange) -> Result<HomeCommit> {
-    let src = maps_in(store, &c.from);
-    let dst = maps_in(store, &c.to);
-    let global = TierView::over(store, Tier::Global);
-    for _ in 0..8 {
-        let (x, xrev) = src.load(c.tenant).await?;
-        let dir = read_home(&*global, c.tenant)
-            .await?
-            .ok_or_else(|| SprigError::new(SprigCode::TenantNotReady, "no directory entry"))?;
-        if moved_by_job(&x, &c.holder)? {
-            return Ok(if dir.home_dc == c.to {
-                HomeCommit::Committed(dir.epoch)
-            } else {
-                HomeCommit::Rejected(format!(
-                    "the source map shows the flip but the home is {}",
-                    dir.home_dc
-                ))
-            });
-        }
-        if dir.home_dc != c.from {
-            return Ok(HomeCommit::Rejected(format!(
-                "home is {}, not {}",
-                dir.home_dc, c.from
-            )));
-        }
-        // Residency, checked at the commit point against the
-        // entry this transaction compares: a policy tightened during the
-        // move stops it here.
-        if !dir.residency_allows(&c.to) {
-            return Ok(HomeCommit::Rejected(format!(
-                "residency doesn't allow {} for the tenant",
-                c.to
-            )));
-        }
-        if dir.state != "migrating" || dir.migration_to().as_ref() != Some(&c.to) {
-            return Ok(HomeCommit::Rejected(format!(
-                "the directory isn't migrating to {} (state {})",
-                c.to, dir.state
-            )));
-        }
-        let existing = match dst.load(c.tenant).await {
-            Ok((m, rev)) => Some((m, rev)),
-            Err(e) if e.code() == Some(SprigCode::TenantNotReady) => None,
-            Err(e) => return Err(e),
-        };
-        if let Some((m, _)) = &existing
-            && m.role == MapRole::Home
-        {
-            return Ok(HomeCommit::Rejected(format!(
-                "{} already holds a home map for the tenant",
-                c.to
-            )));
-        }
-        let epoch = dir.epoch + 1;
-        let mut flipped = x.clone();
-        if let Err(e) = map::flip(&mut flipped, &c.holder, &c.cluster) {
-            return Ok(HomeCommit::Rejected(e.message));
-        }
-        flipped.tenant_epoch = epoch;
-        let mut home = flipped.clone();
-        home.role = MapRole::Home;
-        home.map_version = existing
-            .as_ref()
-            .map_or(1, |(m, _)| m.map_version.max(flipped.map_version) + 1);
-        flipped.role = MapRole::Quarantined;
-        let mut entry = dir.clone();
-        let moves_back = match &dir.last_move {
-            Some(lm) if lm.get("from").and_then(Value::as_str) == Some(c.to.as_str()) => {
-                lm.get("moves_back").and_then(Value::as_u64).unwrap_or(0) + 1
-            }
-            _ => 0,
-        };
-        entry.raw.insert("home_dc".into(), json!(c.to.as_str()));
-        entry.raw.insert("epoch".into(), json!(epoch));
-        entry.raw.insert("state".into(), json!("active"));
-        entry.raw.insert("migration".into(), Value::Null);
-        entry.raw.insert(
-            "last_move".into(),
-            json!({"at_ms": c.now_ms, "from": c.from.as_str(), "to": c.to.as_str(),
-                   "job": job_of(&c.holder), "moves_back": moves_back,
-                   "migration": dir.migration.clone().unwrap_or(Value::Null)}),
-        );
-        let xkey = ShardMap::catalog_key(src.store().tier(), c.tenant)?;
-        let ykey = ShardMap::catalog_key(dst.store().tier(), c.tenant)?;
-        let dkey = directory_key(c.tenant)?;
-        let mut when = vec![
-            Cmp::ModRev(xkey.clone(), xrev),
-            Cmp::ModRev(dkey.clone(), dir.rev),
-        ];
-        when.push(match &existing {
-            Some((_, rev)) => Cmp::ModRev(ykey.clone(), *rev),
-            None => Cmp::Missing(ykey.clone()),
-        });
-        map::validate(&flipped)?;
-        map::validate(&home)?;
-        let r = store
-            .txn(Txn {
-                when,
-                then: vec![
-                    Op::Put {
-                        key: xkey,
-                        value: Record::new(flipped).encode()?,
-                        lease: None,
-                    },
-                    Op::Put {
-                        key: ykey,
-                        value: Record::new(home).encode()?,
-                        lease: None,
-                    },
-                    Op::Put {
-                        key: dkey,
-                        value: entry.encode()?,
-                        lease: None,
-                    },
-                ],
-                otherwise: Vec::new(),
-            })
-            .await?;
-        if r.succeeded {
-            return Ok(HomeCommit::Committed(epoch));
-        }
-        // Something changed in between (a hold renewal, a version bump on
-        // the directory): read again.
-    }
-    Ok(HomeCommit::Rejected(
-        "the maps or the directory kept changing".to_owned(),
     ))
 }
 

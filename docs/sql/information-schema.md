@@ -137,7 +137,7 @@ SHOW ENGINE INNODB MUTEX;
 | `SHOW CONNECTIONS`, `SHOW CREATE CONNECTION`, `SHOW PLATFORM CONNECTIONS` | Sink connections | [Streams, queues and sinks](streams-queues-sinks.md#show-connections) |
 | `SHOW SINKS`, `SHOW CREATE SINK`, `SHOW SINK STATUS` | Sinks and their tasks | [Streams, queues and sinks](streams-queues-sinks.md#show-sinks-and-show-sink-status) |
 | `SHOW INHERITED DEFINITIONS \| INSTANCES \| OVERRIDES \| BROADCASTS` | `FOR EACH TENANT` objects | [Streams, queues and sinks](streams-queues-sinks.md#show-inherited) |
-| `SHOW SPACES`, `SHOW SHARES`, `SHOW CREATE SHARE`, `SHOW INHERITABLE TABLES` | Data inheritance | [Inheritance](inheritance.md#show-shares-show-create-share-and-show-inheritable-tables) |
+| `SHOW SPACES`, `SHOW SHARES`, `SHOW CREATE SHARE`, `SHOW INHERITABLE TABLES`, `SHOW INHERITABLE LAYERS` | Data inheritance | [Inheritance](inheritance.md#show-shares-show-create-share-and-show-inheritable-tables) |
 
 ## SprigDB's information_schema views
 

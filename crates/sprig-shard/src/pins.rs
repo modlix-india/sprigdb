@@ -1,6 +1,6 @@
-//! Sharding pins: the `group_pins` catalog table, the conflict rules
-//! (39410) and the rule that a split group's tables keep their key
-//! (39411).
+//! Sharding pins: the pin types, the conflict rules (39410) and the rule
+//! that a split group's tables keep their key (39411). The MariaDB
+//! `group_pins` table they were stored in is gone (SE1711).
 //!
 //! A pin fixes one table's place in every design the advisor makes:
 //!
@@ -10,12 +10,6 @@
 //! | `COLOCATE WITH p ON (cols)` | is a column member of `p`'s group, its `cols` holding the group's key |
 //! | `REFERENCE` | is a reference table; for now it stays unsharded (no reference copies yet) |
 //! | `UNSHARDED` | stays in its database's default group |
-//!
-//! Pins can be set before the first design exists, so they have their own
-//! table rather than living only on `group_members` rows; once a pinned
-//! table is a member placed as its pin says, `group_members.pinned` is 1
-//! too, and a group whose root is pinned by `SHARD KEY` has `origin =
-//! 'pinned'`.
 //!
 //! Conflict rules ([`check_pin`]), 39410 `ER_SPRIG_PIN_CONFLICT`:
 //!
@@ -36,29 +30,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mysql_async::Row;
-use mysql_async::prelude::Queryable;
 use sprig_common::ids::{DbId, GroupId, ObjectId};
 use sprig_common::{Result, SprigCode, SprigError};
 
 use crate::collation::{self, collation_by_name};
-use crate::groups::db_err;
 use crate::key::{KeyClass, KeySpec, MemberRouting};
-
-/// `group_pins` (the `sharding` catalog module, format 3): one row per
-/// pinned table.
-pub const DDL_GROUP_PINS: &str = "CREATE TABLE IF NOT EXISTS group_pins (
-  object_id        BIGINT UNSIGNED NOT NULL,
-  db_id            INT UNSIGNED NOT NULL,
-  kind             ENUM('shard_key','colocate','reference','unsharded') NOT NULL,
-  key_columns      JSON NULL,
-  parent_object_id BIGINT UNSIGNED NULL,
-  pinned_by        VARCHAR(128) NULL,
-  pinned_at        DATETIME(6) NOT NULL,
-  row_version      BIGINT UNSIGNED NOT NULL DEFAULT 1,
-  PRIMARY KEY (object_id),
-  KEY by_parent (parent_object_id)
-) ENGINE=InnoDB";
 
 /// What a pin fixes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,17 +96,6 @@ pub struct Pin {
     pub kind: PinKind,
 }
 
-/// A `group_pins` row with who set it and when.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PinRow {
-    /// The pin.
-    pub pin: Pin,
-    /// The user who set it.
-    pub by: Option<String>,
-    /// When, `YYYY-MM-DD hh:mm:ss.ffffff` UTC.
-    pub at: String,
-}
-
 /// A table's current place in a sharded group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placed {
@@ -188,251 +153,6 @@ fn classes_text(cs: &[KeyClass]) -> String {
         .map(|c| class_name(*c))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Reads and writes `group_pins` in catalog `schema`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PinStore;
-
-fn missing_table(e: &mysql_async::Error) -> bool {
-    matches!(e, mysql_async::Error::Server(s) if s.code == 1146)
-}
-
-impl PinStore {
-    /// Every pin, by object id; empty before the module's format 3.
-    ///
-    /// # Errors
-    /// MariaDB's; `Internal` for rows that don't parse.
-    pub async fn load<Q: Queryable + Send>(&self, c: &mut Q, schema: &str) -> Result<Vec<Pin>> {
-        Ok(self
-            .rows(c, schema, false)
-            .await?
-            .into_iter()
-            .map(|r| r.pin)
-            .collect())
-    }
-
-    /// Every row; `lock` reads them `FOR UPDATE` (inside a transaction, so
-    /// two pin statements check one after the other).
-    ///
-    /// # Errors
-    /// MariaDB's; `Internal` for rows that don't parse.
-    pub async fn rows<Q: Queryable + Send>(
-        &self,
-        c: &mut Q,
-        schema: &str,
-        lock: bool,
-    ) -> Result<Vec<PinRow>> {
-        let q = schema.replace('`', "``");
-        let r: std::result::Result<Vec<Row>, _> = c
-            .query(format!(
-                "SELECT object_id, db_id, kind, CAST(key_columns AS CHAR), parent_object_id, \
-                 pinned_by, DATE_FORMAT(pinned_at, '%Y-%m-%d %H:%i:%s.%f') \
-                 FROM `{q}`.group_pins ORDER BY object_id{}",
-                if lock { " FOR UPDATE" } else { "" }
-            ))
-            .await;
-        let rows = match r {
-            Ok(rows) => rows,
-            Err(e) if missing_table(&e) => return Ok(Vec::new()),
-            Err(e) => return Err(db_err(e)),
-        };
-        rows.into_iter().map(pin_from_row).collect()
-    }
-
-    /// Inserts or replaces `p`.
-    ///
-    /// # Errors
-    /// MariaDB's.
-    pub async fn put<Q: Queryable + Send>(
-        &self,
-        c: &mut Q,
-        schema: &str,
-        p: &Pin,
-        by: &str,
-    ) -> Result<()> {
-        let q = schema.replace('`', "``");
-        let cols = match &p.kind {
-            PinKind::ShardKey { columns } | PinKind::Colocate { columns, .. } => {
-                Some(serde_json::to_string(columns).unwrap_or_default())
-            }
-            PinKind::Reference | PinKind::Unsharded => None,
-        };
-        let parent = match &p.kind {
-            PinKind::Colocate { parent, .. } => Some(parent.0),
-            _ => None,
-        };
-        c.exec_drop(
-            format!(
-                "INSERT INTO `{q}`.group_pins (object_id, db_id, kind, key_columns, \
-                 parent_object_id, pinned_by, pinned_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6)) \
-                 ON DUPLICATE KEY UPDATE db_id = VALUES(db_id), kind = VALUES(kind), \
-                 key_columns = VALUES(key_columns), parent_object_id = VALUES(parent_object_id), \
-                 pinned_by = VALUES(pinned_by), pinned_at = VALUES(pinned_at), \
-                 row_version = row_version + 1"
-            ),
-            (p.object.0, p.db.0, p.kind.as_str(), cols, parent, by),
-        )
-        .await
-        .map_err(db_err)
-    }
-
-    /// Removes `object`'s pin; whether there was one.
-    ///
-    /// # Errors
-    /// MariaDB's.
-    pub async fn remove<Q: Queryable + Send>(
-        &self,
-        c: &mut Q,
-        schema: &str,
-        object: ObjectId,
-    ) -> Result<bool> {
-        let q = schema.replace('`', "``");
-        let r = c
-            .exec_drop(
-                format!("DELETE FROM `{q}`.group_pins WHERE object_id = ?"),
-                (object.0,),
-            )
-            .await;
-        match r {
-            Ok(()) => {}
-            Err(e) if missing_table(&e) => return Ok(false),
-            Err(e) => return Err(db_err(e)),
-        }
-        let n: Option<i64> = c.query_first("SELECT ROW_COUNT()").await.map_err(db_err)?;
-        Ok(n.unwrap_or(0) > 0)
-    }
-
-    /// Sets `group_members.pinned` of `object` (no row: nothing).
-    ///
-    /// # Errors
-    /// MariaDB's.
-    pub async fn mark_member<Q: Queryable + Send>(
-        &self,
-        c: &mut Q,
-        schema: &str,
-        object: ObjectId,
-        pinned: bool,
-    ) -> Result<()> {
-        let q = schema.replace('`', "``");
-        let r = c
-            .exec_drop(
-                format!(
-                    "UPDATE `{q}`.group_members SET pinned = ?, row_version = row_version + 1 \
-                     WHERE object_id = ? AND pinned <> ?"
-                ),
-                (pinned, object.0, pinned),
-            )
-            .await;
-        match r {
-            Ok(()) => Ok(()),
-            Err(e) if missing_table(&e) => Ok(()),
-            Err(e) => Err(db_err(e)),
-        }
-    }
-
-    /// Every member of a live sharded group with its group's key
-    /// (`shards` left 0: the shard maps are in etcd).
-    ///
-    /// # Errors
-    /// MariaDB's; `Internal` for rows that don't parse.
-    pub async fn placements<Q: Queryable + Send>(
-        &self,
-        c: &mut Q,
-        schema: &str,
-    ) -> Result<Vec<Placed>> {
-        let q = schema.replace('`', "``");
-        let r: std::result::Result<Vec<Row>, _> = c
-            .query(format!(
-                "SELECT m.object_id, m.group_id, m.routing, CAST(m.key_columns AS CHAR), \
-                 m.parent_object_id, m.parent_fk, CAST(g.key_spec AS CHAR) \
-                 FROM `{q}`.group_members m JOIN `{q}`.table_groups g ON g.group_id = m.group_id \
-                 WHERE g.kind = 'sharded' AND g.state <> 'retired' ORDER BY m.object_id"
-            ))
-            .await;
-        let rows = match r {
-            Ok(rows) => rows,
-            Err(e) if missing_table(&e) => return Ok(Vec::new()),
-            Err(e) => return Err(db_err(e)),
-        };
-        rows.into_iter().map(placed_from_row).collect()
-    }
-}
-
-fn bad_row(what: &str) -> SprigError {
-    SprigError::internal(format!("unreadable {what} row"))
-}
-
-fn pin_from_row(mut r: Row) -> Result<PinRow> {
-    let e = || bad_row("group_pins");
-    let object: u64 = r.take(0).ok_or_else(e)?;
-    let db: u32 = r.take(1).ok_or_else(e)?;
-    let kind: String = r.take(2).ok_or_else(e)?;
-    let cols: Option<String> = r.take(3).ok_or_else(e)?;
-    let parent: Option<u64> = r.take(4).ok_or_else(e)?;
-    let by: Option<String> = r.take(5).ok_or_else(e)?;
-    let at: String = r.take(6).ok_or_else(e)?;
-    let columns = || -> Result<Vec<String>> {
-        serde_json::from_str(cols.as_deref().unwrap_or("[]")).map_err(|_| e())
-    };
-    let kind = match kind.as_str() {
-        "shard_key" => PinKind::ShardKey {
-            columns: columns()?,
-        },
-        "colocate" => PinKind::Colocate {
-            parent: ObjectId(parent.ok_or_else(e)?),
-            columns: columns()?,
-        },
-        "reference" => PinKind::Reference,
-        "unsharded" => PinKind::Unsharded,
-        _ => return Err(e()),
-    };
-    Ok(PinRow {
-        pin: Pin {
-            object: ObjectId(object),
-            db: DbId(db),
-            kind,
-        },
-        by,
-        at,
-    })
-}
-
-fn placed_from_row(mut r: Row) -> Result<Placed> {
-    let e = || bad_row("group_members");
-    let object: u64 = r.take(0).ok_or_else(e)?;
-    let group: u32 = r.take(1).ok_or_else(e)?;
-    let routing: String = r.take(2).ok_or_else(e)?;
-    let cols: Option<String> = r.take(3).ok_or_else(e)?;
-    let parent: Option<u64> = r.take(4).ok_or_else(e)?;
-    let fk: Option<String> = r.take(5).ok_or_else(e)?;
-    let spec: Option<String> = r.take(6).ok_or_else(e)?;
-    let routing = match routing.as_str() {
-        "columns" => MemberRouting::Columns(
-            serde_json::from_str(cols.as_deref().unwrap_or("[]")).map_err(|_| e())?,
-        ),
-        "parent" => MemberRouting::Parent {
-            parent: ObjectId(parent.ok_or_else(e)?),
-            fk: fk.unwrap_or_default(),
-        },
-        "lookup" => MemberRouting::Lookup,
-        _ => MemberRouting::None,
-    };
-    let key = match spec {
-        Some(s) => {
-            let v: serde_json::Value = serde_json::from_str(&s).map_err(|_| e())?;
-            Some(KeySpec::from_json(&v)?)
-        }
-        None => None,
-    };
-    Ok(Placed {
-        object: ObjectId(object),
-        group: GroupId(group),
-        routing,
-        key,
-        shards: 0,
-    })
 }
 
 /// A table's columns: lower-case name and key class (`None`: not a key

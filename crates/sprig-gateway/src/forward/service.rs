@@ -96,11 +96,11 @@ fn redirect_to(tenant: u64, hops: u32, reader: bool) -> Option<u64> {
         return None;
     }
     if reader {
-        if super::holds_replica(tenant) && crate::reader::replica_ready(tenant) {
+        if super::serves_readers(tenant) {
             return None;
         }
-        // No replica here, or one still catching up: another copy, else
-        // the leader.
+        // No replica here, one still catching up, or this node serves
+        // nothing (its clock, SE1820): another copy, else the leader.
         if let Some(n) = super::reader_target(tenant, u64::from(hops)) {
             return Some(n);
         }

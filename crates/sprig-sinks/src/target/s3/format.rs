@@ -333,7 +333,7 @@ fn cell(c: &Column, row: &Value) -> std::result::Result<Option<Cell>, String> {
 }
 
 /// One JSON Lines line: the row's members (or `{"value": v}` when the row
-/// isn't an object) and `_sprig` with `key` (the idempotency key), `op`
+/// isn't an object) and a _sprig member with `key` (the idempotency key), `op`
 /// and `ts`, plus the record key.
 #[must_use]
 pub fn jsonl_line(r: &SinkRecord) -> Value {

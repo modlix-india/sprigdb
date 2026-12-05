@@ -87,6 +87,27 @@ fn raft_gates_with_chunked_snapshots() {
 }
 
 /// Many groups, mostly idle: quiescence and store liveness under faults.
+/// A frozen VM: a node held with its monotonic clock stopped, thawing
+/// behind true time (pausefailover, SE1843). No two leases of different
+/// terms may overlap in true time and no read may be stale after a thaw.
+///
+/// Fails today (SE1843): a leader thawing with its clock behind serves a
+/// read under its old lease before it steps the new term's messages (seed
+/// 561890326: n2 frozen 12.48–15.11 s, n5 led from 13.51 s). Runs again
+/// once the lease handles a stopped clock.
+#[test]
+#[ignore = "SE1843: a frozen leader's stopped clock outlives its lease; open with the lease code"]
+fn raft_gates_with_frozen_clocks() {
+    suite(
+        "raft_frozen",
+        RaftSimConfig {
+            freezes: true,
+            faults: 14,
+            ..RaftSimConfig::default()
+        },
+    );
+}
+
 #[test]
 fn raft_many_idle_groups() {
     suite(

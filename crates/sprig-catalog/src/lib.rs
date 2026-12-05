@@ -68,7 +68,6 @@ pub mod infoschema;
 pub mod migrate;
 pub mod node_ca;
 pub mod placement;
-pub mod pool_wait;
 pub mod readers;
 pub mod records;
 pub mod rows;
@@ -81,8 +80,8 @@ pub mod version;
 pub use ancestry::{AncestorRows, AncestryReport, AncestryState};
 pub use cache::{
     CacheConfig, CatalogExtension, CatalogLoaded, CatalogSource, DirectoryFeed, DirectoryWatch,
-    ExtState, ExtensionStates, Freshness, MariaSource, Node, RecordsSource, SnapshotTx,
-    TenantCache, TenantCatalog, TenantPin, TenantRef,
+    ExtState, ExtensionStates, Freshness, Node, RecordsSource, SnapshotTx, TenantCache,
+    TenantCatalog, TenantPin, TenantRef,
 };
 pub use migrate::{FormatState, Migration, Migrator, Module, ModuleFormat, Phase};
 pub use records::{AuthCatalog, AuthTx, Pk, RecBackend, RecTx, RecordStore, RecordTx, RowTable};
@@ -92,15 +91,11 @@ pub use settings::{
     SetRequest, SettingAuthorizer, SettingDecision, Target, TenantSettingsWriter,
 };
 pub use store::{
-    CatalogEndpoint, CatalogLocator, Counter, DatabaseRow, DbState, Namespace, ObjectFlags,
-    ObjectKind, ObjectRow, ObjectState, SchemaVersionRow, SettingRow, SettingScope, Snapshot,
-    StaticLocator, Store, Versions,
+    Counter, DatabaseRow, DbState, Namespace, ObjectFlags, ObjectKind, ObjectRow, ObjectState,
+    SchemaVersionRow, SettingRow, SettingScope, Snapshot, Versions,
 };
 pub use version::{
     CatalogStore, CatalogTx, Change, ChangeOpts, DirectoryAllocator, DirectoryVersions, Locked,
-    MariaBackend, MariaCatalog, MariaOpts, MariaTx, Step, VersionAllocator, VersionBackend,
-    VersionKind, Versioner,
+    MariaBackend, MariaCatalog, MariaTx, Step, VersionAllocator, VersionBackend, VersionKind,
+    Versioner,
 };
-
-#[cfg(test)]
-mod live_tests;

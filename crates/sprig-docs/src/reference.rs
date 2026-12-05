@@ -245,7 +245,7 @@ pub fn settings_page(settings: &[SettingDoc]) -> String {
 /// One error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorDoc {
-    /// 39000–39999.
+    /// 39000–39999, or 38000–38999 for the engine chapters.
     pub number: u16,
     /// `ER_SPRIG_…`.
     pub name: String,
@@ -289,7 +289,8 @@ pub fn errors_page(errors: &[ErrorDoc], help: &BTreeMap<String, ErrorHelp>) -> S
         "SprigCode::ALL (sprig-common) and docs/errors-what-to-do.toml",
     );
     out.push_str(
-        "SprigDB's own errors use numbers 39000–39999. MySQL and MariaDB clients receive the \
+        "SprigDB's own errors use numbers 39000–39999, and 38000–38999 for the storage \
+         engine's cluster errors. MySQL and MariaDB clients receive the \
          number and SQLSTATE; MongoDB clients receive the same number with the `codeName`; \
          the REST API answers with the HTTP status and the gRPC API with the status shown. \
          Errors marked retryable are safe to retry as they are. Some drivers show these \
