@@ -57,61 +57,31 @@ The parameter list and `RETURNS` of the declaration are the function's signature
 
 The code has no file system, network, timers, workers or `std` and `os` modules. `fetch` is the only way out, through the outbound allowlist.
 
-Compiled JavaScript keeps JavaScript's order of evaluation: operands are read left to right, also when a helper function changes a variable the same expression reads. With `function bump() { n = n + 2; return 1; }`, `n + bump()` adds the value `n` had before the call, as QuickJS does. A `db.call` or `db.publish` inside an operand of `&&`, `||`, `??` or `?:`, which JavaScript may skip, keeps the code in the engine tier with the reason `js.db`: make the call in a statement of its own first.
-
 ### Lua
 
 Lua is Lua 5.1 in Redis's dialect, in a sandbox: the base library, `string`, `table`, `math`, `coroutine` and `cjson` are loaded; `io`, `os`, `debug`, `package`, `require`, `module`, `dofile`, `loadfile`, `load` and `string.dump` are removed, and `loadstring` refuses binary chunks. `print` writes to the run's log.
 
 A Lua body is a chunk run with the arguments: the declared parameters are locals by name, `...` holds them all, and the first return value is the result. Values cross as JSON: `nil` and `sprig.null` are `null`, tables with keys 1 to n are arrays, other tables are objects, and whole numbers come back as integers.
 
-Lua code compiles into MariaDB when it stays inside the subset listed under [Two tiers](#two-tiers-mariadb-or-the-engine), and otherwise runs in the engine, with a `lua.*` reason in the deploy's notes. Compiled Lua keeps Lua 5.1's meaning:
-
-- **`nil` and `sprig.null` stay apart.** A SQL `NULL` (an argument, a column, a field of a call's result) is `sprig.null`, which is true in a condition, where `nil` is false. `db.sqlOne` with no row gives `sprig.null`. A field a called function returns as `NULL` is `sprig.null`; one it doesn't return is `nil`.
-- **Runtime errors.** Arithmetic, `..`, `<` and friends, `#` and library calls on `nil` or `sprig.null` fail with 39865, as Lua's error does. The error number is the same; the text can differ from Lua's.
-- **Numbers.** Whole numbers stay integers while they provably stay whole; `/` and `^` give doubles, and `%` takes the divisor's sign (`-7 % 3` is 2). Known differences: a whole number past 2^63 fails with 39866 where Lua loses precision; division by zero and other infinite or not-a-number results fail with 39866 where Lua gives `inf` or `nan`; a fraction written as text has MariaDB's shortest digits (`0.1 + 0.2` is `0.30000000000000004`), where Lua writes 14 significant digits (`0.3`).
-- **Text is bytes.** `#s` and `string.len` count UTF-8 bytes (`#'José'` is 5), and `string.upper` and `string.lower` change ASCII letters only, as in Lua.
-- **Tables.** A table built with names (`local r = {total = 0}`, `r.count = 1`) compiles as a record, and becomes an event's fields or a JSON object. `db.sql` rows are read with `ipairs` and `#`. A field that may be `nil` where the record leaves the code keeps it in the engine tier (`lua.nil_field`): give it a value or `sprig.null`.
-- **Helpers.** `local function` helpers are inlined. A helper that changes a variable of its caller compiles only as a whole statement (`bump(1)`, `local r = bump(1)`, `return bump(1)`); inside a larger expression, such as `count + bump(1)`, it keeps the code in the engine tier with the reason `lua.helper`. Call it in a statement of its own first.
-- **Data calls inside expressions.** `db.call`, `db.publish` and `db.sql` compile where they stand, also in an operand that runs only sometimes: in `x > 7 and db.call('price', x).fields.price or -1`, the call runs only when `x > 7`, as in Lua. A `db.sqlOne` result needs a local of its own first (`lua.db`).
-- **`pcall`, `error` and `assert`.** `pcall` of a helper or a function literal compiles. It catches what the engine tier's `pcall` catches: `error`, `assert`, Lua's runtime errors and errors of data operations, but never `sprig.reject` or a budget. `error('m')` raises `name:line: m` (39865), and `error('m', 0)` raises `m`. Testing `pcall`'s first result always compiles; reading its second compiles only when the body raises nothing but its own `error` and `assert` messages (otherwise `lua.pcall_value`).
+A SQL `NULL` (an argument, a column, a field of a call's result) is `sprig.null`, which is true in a condition, where `nil` is false. `db.sqlOne` with no row gives `sprig.null`. A field a called function returns as `NULL` is `sprig.null`; one it doesn't return is `nil`. Text is bytes: `#s` and `string.len` count UTF-8 bytes (`#'José'` is 5), and `string.upper` and `string.lower` change ASCII letters only.
 
 ### SQL
 
 `CREATE FUNCTION` or `CREATE PROCEDURE` with `LANGUAGE sql`, or with no `LANGUAGE`, is an ordinary SQL stored routine. So are `CREATE TRIGGER … FOR EACH ROW` and `CREATE EVENT`. They follow each port's rules, with your account as their definer, and run on SprigDB's own bytecode for stored programs; events are run by the node that leads the tenant's data, as their definer. A stored body that writes a MongoDB collection is refused with 39602; see [Documents](documents.md).
 
-## Two tiers: MariaDB or the engine
+## Where code runs
 
-**On SprigDB's storage engine, every version runs in the engine tier.** Every database of a tenant is stored on the engine, so there is no MariaDB to compile into: `SPRIG_TIER = 'auto'` places every version in the engine tier, and `SPRIG_TIER = 'mariadb'` fails with 39868 `ER_SPRIG_LOGIC_TIER_UNAVAILABLE`. The rest of this section describes the two tiers as they work for databases of SprigDB's earlier MariaDB-based layout.
+Every version of every kind of code runs in the engine tier: the native KIRun runtime, QuickJS or Lua, in the gateway (or, for triggers and schedules, in a session a worker's job asks the node for). Each `db` call it makes runs through the caller's own session, with the caller's names, privileges, row-level security and transaction, exactly as if the client had sent the statement. Nothing is created outside SprigDB's own records.
 
-Each version of a function, a procedure, or a trigger on a stream or queue runs in one of two tiers:
+SprigDB also compiles each version, to read what it can ahead of a run: its signature, the tables it reads and writes, a static cost, and the parts of the language outside the compiled subset. The compiled form is what a [computed column](#computed-columns) is made from, and what lets a validation also be the table's own `CHECK` constraint. It never decides where the code runs.
 
-- **The MariaDB tier.** SprigDB compiles the code into MariaDB routines (PL/SQL under `sql_mode=ORACLE`), deploys them into every shard schema of the database, and the code runs inside MariaDB, in the caller's transaction. This is the fastest path: a call is one round trip.
-- **The engine tier.** The code runs in the gateway: the native KIRun runtime, QuickJS or Lua. Each `db` call it makes runs through the caller's own session, with the caller's names, privileges, row-level security and transaction, exactly as if the client had sent the statement.
+After a declaration, `SHOW WARNINGS` lists one note per line of the placement: the module, the version, the tier (`tier engine`), the cost, and each reason the code has no compiled form, with where in the source it is. `POST /v1/databases/{database}/logic:compile` does the same as a dry run, without recording anything.
 
-SprigDB places each version (`SPRIG_TIER = 'auto'`, the default). The version compiles when every part of it is in the compilable subset:
+`WITH (SPRIG_TIER = …)` takes `'auto'` (the default) or `'engine'`; both mean the engine tier. `'mariadb'` named an earlier tier that compiled code into MariaDB routines; that tier was removed, so `SPRIG_TIER = 'mariadb'` fails with 39868 `ER_SPRIG_LOGIC_TIER_UNAVAILABLE` for every kind of code.
 
-| Language | Compiles into MariaDB |
-|---|---|
-| KIRun | `System.If`, `System.GenerateEvent`, `System.Context.Create`, `Get` and `Set`, `System.Loop.RangeLoop`, `CountLoop`, `ForEachLoop` and `Break`, `System.Math.Add`, `Maximum`, `Minimum`, `Absolute`, `Floor`, `Ceiling`, `Round`, `SquareRoot` and `Power`, `System.String.Concatenate`, `Length`, `UpperCase`, `LowerCase`, `Contains`, `StartsWith`, `EndsWith` and `IndexOf`, and `Sprig.Db.QueryOne`, `Query` and `Exec` |
-| JavaScript | `const`, `let`, `var`; `if`, `while`, `for`, `for … of` over rows, `break`, `continue`, `switch` without fall-through, `return`, `throw`; literals, templates, arithmetic, comparisons, `&&`, `\|\|`, `??`, `?:`; `db.sql`, `db.sqlOne` and `db.exec` with literal SQL and an array literal of arguments; `Math.abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `max`, `min`; `length`, `toUpperCase`, `toLowerCase`, `includes`, `startsWith`, `endsWith`, `indexOf`, `String(x)`; `return {…}`, `sprig.event`, `sprig.reject` |
-| Lua | `local`, `if`, `while`, `repeat`, numeric `for`, `for … in ipairs` over `db.sql` rows, `break`, `return`; literals, arithmetic, `..`, comparisons, `and`, `or`, `not`, `#`; records; `local function` helpers; `db.sql`, `db.sqlOne`, `db.exec`, `db.call` and `db.publish`; `pcall`, `error`, `assert`; `math.abs`, `floor`, `ceil`, `max`, `min`, `pow`, `fmod`; `string.len`, `upper`, `lower`; `tostring`, `type`; `sprig.event`, `sprig.reject`; `cjson.decode` in triggers on streams and queues |
+The engine tier has three limits:
 
-Anything else sends the version to the engine tier, among them: outbound `fetch`, `db.commitOffset` and `db.mq.*`, a `try`/`catch` that reads the error it caught, a helper function that calls itself, `db.call` or `db.publish` in the cases [SQL logic](../sql/logic.md) lists (another database, a name that isn't a literal, an engine-tier callee, nesting deeper than 8, JSON arguments, or, in JavaScript, the call in an operand of `&&`, `||`, `??` or `?:`), KIRun functions outside the list, Lua's `string.format`, `string.sub` and patterns, `pairs`, `table.*`, metatables, coroutines and `math.random`, and code that reads or writes tables in a database that has more than one shard. Compiled JavaScript keeps JavaScript's meaning where MariaDB's differs: a possibly-`null` number reads as 0, `''` is false, and reading a column of a `sqlOne` row that may be `null` fails with 39865, as the `TypeError` would.
-
-After a declaration, `SHOW WARNINGS` lists one note per line of the placement: the module, the version, the tier, and each reason the code went to the engine tier, with where in the source it is. `POST /v1/databases/{database}/logic:compile` does the same placement as a dry run, without recording or deploying anything.
-
-Choose the tier yourself with `WITH (SPRIG_TIER = …)`:
-
-| Value | Meaning |
-|---|---|
-| `'auto'` | SprigDB decides (the default) |
-| `'mariadb'` | Compile or refuse: code that can't compile fails with 39868 `ER_SPRIG_LOGIC_TIER_UNAVAILABLE`, listing the reasons |
-| `'engine'` | Always the engine tier |
-
-The engine tier has three limits that the MariaDB tier doesn't:
-
-- It can't run `SQL SECURITY DEFINER` code: such a version is refused at deploy with 39862. Deploy it `SQL SECURITY INVOKER`, or make it compile.
+- It can't run `SQL SECURITY DEFINER` functions and procedures: such a version is refused at deploy with 39862. Deploy it `SQL SECURITY INVOKER`.
 - `SELECT f(…)` works only in a `SELECT` without `FROM`, with constant arguments. Other calls fail with 39876 `ER_SPRIG_LOGIC_ENGINE_UNAVAILABLE`; use `CALL`.
 - A prepared `CALL` (the binary protocol) fails with 39876. Send `CALL` as text.
 
@@ -189,7 +159,7 @@ SELECT order_quote(7, 1000);
 CALL order_quote(7, 3);
 ```
 
-In the earlier MariaDB layout, a compiled function that writes nothing also gets a MariaDB stored function, so `SELECT f(…)` works anywhere a function call does there. On the storage engine, the engine tier's limits above apply: `CALL` the function.
+`SELECT f(…)` of a logic function works in a `SELECT` without `FROM`, with constant arguments (see [Where code runs](#where-code-runs)); otherwise `CALL` the function.
 
 ### Call over REST and gRPC
 
@@ -230,7 +200,7 @@ A plain name means a function in the tenant's `redis.logical_database`; `db.name
 ### Exposure, rights and transactions
 
 - **Exposure.** `EXPOSE (…)` lists the protocols that may call the function: `sql`, `http`, `grpc`, `mongo`, `redis`. The default is `(sql)`, and SQL callers are never restricted by it. A call over a protocol not in the list fails with 39789 `ER_SPRIG_FUNCTION_NOT_EXPOSED`.
-- **Rights.** Every protocol needs `EXECUTE`. With `SQL SECURITY INVOKER` (the default) the code's statements run with the caller's privileges, so a caller without `SELECT` on a table gets 1142 from inside the function. `SQL SECURITY DEFINER` runs a compiled version with its creator's privileges.
+- **Rights.** Every protocol needs `EXECUTE`. With `SQL SECURITY INVOKER` (the default) the code's statements run with the caller's privileges, so a caller without `SELECT` on a table gets 1142 from inside the function. Functions and procedures can't be `SQL SECURITY DEFINER` (39862); triggers, validations and schedules always run with their definer's rights.
 - **Transactions.** A call in autocommit runs in its own transaction, rolled back if the call fails. A call inside a SQL or REST transaction joins it, and its writes commit or roll back with the transaction. A MongoDB transaction and Redis `MULTI` refuse a call (see above).
 - **Nesting.** `db.call` runs `CALL` through the same session, so `EXECUTE` is checked again and an engine-tier callee runs nested. Nesting deeper than 8 calls fails with 39872 `ER_SPRIG_LOGIC_CALL_DEPTH`.
 
@@ -265,22 +235,22 @@ Rules for `db` statements:
 
 An error from a `db` or `fetch` call that the code doesn't catch fails the call with the original error, so a missing privilege is still 1142. Caught in JavaScript, it is an `Error` with `code` and `sqlState`; in Lua, an error value whose text is the message. An exception the code throws and doesn't catch fails the call with 39865 and its text. KIRun's `catchErrors` steps can catch `db` and outbound errors, but never a budget error.
 
-Lines your code logs are kept only where a run has a log of its own: a trigger on a stream or queue, and a test run. Every other kind drops them, and its deploy notes say so (`js.log` or `lua.log`: "log lines are dropped in the compiled tier").
+Lines your code logs are kept only where a run has a log of its own: a trigger on a stream or queue, and a test run. Every other kind drops them.
 
-| Kind | In the engine tier | Compiled into MariaDB | When the run fails |
-|---|---|---|---|
-| Function or procedure | Dropped (only the gateway's own log has them, at debug level) | Dropped, with a deploy note | The same |
-| Validation | (always compiled) | Dropped, with a deploy note | The same |
-| After-commit trigger | (always compiled) | Dropped, with a deploy note | The same |
-| Trigger on a stream or queue | The module's log, at level `info`, with the record's partition and offset or the message's id | The same | Kept, in both tiers |
-| Computed column | (always compiled) | Dropped, with a deploy note | |
-| Any kind in a test run | The report's `logs`, up to 1,000 lines | (test runs use the engine tier) | Kept |
+| Kind | Where its log lines go |
+|---|---|
+| Function or procedure | Dropped (only the gateway's own log has them, at debug level) |
+| Validation | Dropped |
+| After-commit trigger | Dropped |
+| Trigger on a stream or queue | The module's log, at level `info`, with the record's partition and offset or the message's id, also when the run fails |
+| Computed column | None: a computed column is one SQL expression |
+| Any kind in a test run | The report's `logs`, up to 1,000 lines, also when the run fails |
 
 A stream or queue trigger keeps at most 100 lines per run and 60 a minute per trigger; then one line says how many more were dropped. KIRun code has no log lines (`System.Print` is refused).
 
 ## Validations
 
-A validation checks each row before it is written. It is enforced in the write path, so it applies to every write to the table: SQL on either port, REST, logic code, and functions called from MongoDB or Redis.
+A validation checks each row before it is written. It is enforced in the write path, so it applies to every write to the table: SQL on either port, REST, logic code, and functions called from MongoDB or Redis. A validation can also be declared on a MongoDB collection; see [Validations on collections](#validations-on-collections).
 
 To refuse orders with a quantity of zero or less:
 
@@ -341,6 +311,30 @@ INSERT INTO orders (product_id, qty, total) VALUES (7, 1, -5);
 ```
 
 Test a validation without writing anything with `TEST VALIDATION order_rules WITH '{"row": {…}, "old": {…}, "op": "update"}'`; see [Logic in SQL](../sql/logic.md#test).
+
+### Validations on collections
+
+`CREATE VALIDATION v ON name` binds to a MongoDB collection when the database has no table `name` but the MongoDB database of the same name has a collection `name` (a table of that name wins). The collection must exist. Every document written to it is checked first, by every writer: MongoDB's `insert`, `update` (replacements and upserts too), `findAndModify`, `bulkWrite`, `$merge` and `$out`, and SQL's `INSERT`, `REPLACE` and `UPDATE` of the collection read as a table. Deletes aren't checked.
+
+```sql
+CREATE VALIDATION qty_positive ON orders FOR INSERT, UPDATE LANGUAGE javascript AS $$
+export default function (row, old) {
+  if (!(row.qty > 0)) sprig.reject(`qty ${row.qty} must be positive`);
+}
+$$;
+```
+
+```js
+db.orders.insertOne({ _id: 2, qty: 0 })
+// MongoServerError: qty 0 must be positive  (code 121, DocumentValidationFailure)
+```
+
+- **Reading the document.** It is bound as a row is: KIRun parameters by top-level field name (`old_<field>` and `op` too), JavaScript `(row, old)`, `(ctx)`, field names or a body alone, Lua `ctx.row` and `ctx.old`. The document is in relaxed Extended JSON: numbers are numbers, an `ObjectId` is `{"$oid": "…"}`, a date `{"$date": "…"}`. A field the document doesn't have is `undefined` in JavaScript and `null` for a KIRun parameter (a KIRun parameter whose schema refuses `NULL` then fails with 39866, so test such fields in JavaScript or Lua). `ctx.user` is the definer.
+- **Answers.** A MongoDB writer gets 121 `DocumentValidationFailure` with the validation's message as `errmsg` and `errInfo: {failingDocumentId, details: {operatorName: "sprigValidation", validationName, reason}}`. An SQL writer gets 39863 with the message, as on tables. A thrown error (39865), the budget (39864) and a write from the code (39862) keep their numbers on both.
+- **Order.** The collection's validations run in the order they were created, before its own `validator`, so a document both refuse gets the validation's answer. `bypassDocumentValidation` skips only the `validator`.
+- **Reads.** `db` reads run as the definer, each in a session of its own, outside the writer's transaction: they see committed data, not the writer's uncommitted documents. Nothing may be written (39862).
+- **Rights.** Creating a validation on a collection needs `TRIGGER` on the collection (`GRANT TRIGGER ON db.orders`) or on its database.
+- **Dropping.** `DROP VALIDATION v`. A validation whose collection is dropped stays in the logic records and never fires again, as one of a dropped table does.
 
 ## Computed columns
 
@@ -433,7 +427,7 @@ A `CREATE TRIGGER` without `AFTER COMMIT`, `ON STREAM` or `ON QUEUE` is an ordin
 
 ## Triggers on streams and queues
 
-A trigger `ON STREAM` runs for every record of a [stream](streams.md); a trigger `ON QUEUE` runs for every message of a durable [queue](queues.md). Both are written in KIRun, JavaScript or Lua, run as their definer, and commit their writes together with their position, so each record's or message's effects happen exactly once. JavaScript and Lua triggers compile into MariaDB when they can (see [Compiled triggers](#compiled-triggers)); KIRun triggers run in the engine tier.
+A trigger `ON STREAM` runs for every record of a [stream](streams.md); a trigger `ON QUEUE` runs for every message of a durable [queue](queues.md). Both are written in KIRun, JavaScript or Lua, run as their definer, and commit their writes together with their position, so each record's or message's effects happen exactly once. They run in the engine tier, in a session as their definer.
 
 ```sql test
 CREATE STREAM order_events PARTITIONS 4;
@@ -488,22 +482,6 @@ A KIRun definition's parameters bind by name to the fields of the record or mess
 - **Failures.** A failure is retried as for after-commit triggers; transient failures never count. A stream record that fails `logic.trigger_max_attempts` times goes to the dead letters, and the offset moves past it. A queue message's attempts are counted by its delivery count; at the limit it goes to the dead letters and is then rejected, so a queue with a dead-letter exchange gets it there as well. A queue's own `x-delivery-limit` still applies.
 - **Changes.** Each running trigger picks up a new active version within about 5 seconds, and stops when the trigger, its stream or queue, or its database is dropped. A new version can be staged by record key; see [Staged rollout of triggers](#staged-rollout-of-triggers).
 
-### Compiled triggers
-
-In the earlier MariaDB layout, a JavaScript or Lua trigger compiles into MariaDB when its code stays in the compilable subset, and the deploy's note says `tier mariadb`. On the storage engine every trigger runs in the engine tier. The version's entry procedure takes the fields of the record or message that the code reads, and runs in the run's transaction, after a savepoint, under `logic.trigger_budget_ms`. An `error` or `reject` event fails the run with 39865, as in the engine tier.
-
-Parsed JSON (`JSON.parse` in JavaScript, `cjson.decode` in Lua) compiles only in these triggers. JSON has no types until it runs, so compiled code reads a parsed value as the kind its use needs (a number in arithmetic, text in a template or `..`, the column's type as a bind argument) and checks the kind as it reads it. When a record holds something the compiled code can't read as the language would, that one record runs in the engine tier instead, in the same transaction, so it ends exactly as it would have there. Examples: a value of another kind than its use needs, text that isn't JSON or that MariaDB reads and the language refuses (`1.`), an object that repeats a member, a number past a double's range, and, in Lua, text that Lua would convert in arithmetic or a fraction joined with `..`. The other records keep running compiled.
-
-These keep a trigger in the engine tier, with the reason in the deploy's notes:
-
-- KIRun code, and the instances of an inherited trigger;
-- `ctx.user`, `ctx.tenant`, `ctx.database` and `ctx.trigger`;
-- in JavaScript: a parsed value inside an object or array literal or returned as a field, comparing two parsed values, logging an object, `?.length`, and members every object inherits (`toString`, `constructor`);
-- in Lua: a decoded value used whole (a local holding one is fine), inside a table, as a helper's argument, in `db.call` or `db.publish`, or assigned again (`lua.json`);
-- everything that keeps a function in the engine tier.
-
-`WITH (SPRIG_TIER = 'engine')` keeps a trigger in the engine tier; `SPRIG_TIER = 'mariadb'` refuses one that can't compile, with 39868. Compiled and engine-tier triggers give the same results, except that a compiled failure's message is cut to 128 characters (the error number is the same).
-
 Creating a trigger on a stream needs `CREATE ROUTINE` on the trigger's database and `SELECT` on the stream; on a queue, `SELECT` and `DELETE` on the queue. The stream must exist (39940) and the queue must be a durable queue of that virtual host (39860). `SQL SECURITY INVOKER` fails with 39861.
 
 ### Triggers across tenants
@@ -537,7 +515,7 @@ Creating a schedule needs `CREATE ROUTINE` on the database.
 
 ## Budgets and limits
 
-Code runs under budgets. Each is a setting; a run that exceeds one fails with 39864 `ER_SPRIG_LOGIC_BUDGET_EXCEEDED`, and no `catch` or `pcall` can catch it. The wall-time budgets apply in both tiers; the others are the engine tier's.
+Code runs under budgets. Each is a setting; a run that exceeds one fails with 39864 `ER_SPRIG_LOGIC_BUDGET_EXCEEDED`, and no `catch` or `pcall` can catch it.
 
 | Setting | Default | Scopes | Limits |
 |---|---|---|---|
@@ -561,12 +539,11 @@ See the [settings reference](../reference/settings.md#logic).
 
 Some limits are fixed:
 
-- **Compiled code** stops at its wall budget with 39864, however many short statements it runs: it checks the time before every data operation and at every loop iteration. Functions, procedures and validations (per row) get `logic.function_budget_ms`, or your session's `max_statement_time` when that is smaller; triggers get `logic.trigger_budget_ms`, and schedules `logic.job_budget_ms`. For functions, procedures and validations the value is read when the version is deployed, so deploy the code again after changing the setting. A trigger takes the value in force when each run starts, so it needs no new deploy. A compiled `db.call` shares what is left of its caller's budget. The message says how much time was left when the code was called. When `logic.function_budget_ms` is the tighter limit, the call fails with 39864. When your session's own `max_statement_time` is the tighter one, MariaDB's timer may fire first and you get MariaDB's 3024, as on plain MySQL or MariaDB. Either way the call stops and its writes roll back. One difference from the engine tier: a single statement that is already running isn't interrupted, so a call from SQL whose last statement runs past the budget succeeds late. Loops without a static bound are also stopped at `logic.max_loop_iterations` (39864).
 - **Engine threads.** JavaScript and Lua calls in the engine tier run on as many threads as the gateway has cores; up to 16 calls per thread may wait for one, and beyond that a call fails at once with 39871 `ER_SPRIG_LOGIC_ENGINE_BUSY`, which you can retry.
 - **Memory.** QuickJS and Lua count their real heap. The KIRun runtime estimates the size of the values each step holds.
 - **Cancellation.** When the client goes away or runs `KILL QUERY`, the run stops.
 
-To give one database a tighter time budget (the procedure is kept in the engine tier; compiled, the same loop would stop at `logic.max_loop_iterations` instead):
+To give one database a tighter time budget:
 
 ```sql test
 ALTER DATABASE SPRIG SET (logic.function_budget_ms = 500);
@@ -583,7 +560,7 @@ ALTER DATABASE SPRIG RESET (logic.function_budget_ms);
 DROP PROCEDURE spin;
 ```
 
-A Lua `pcall` around the loop wouldn't help: once a budget trips, `pcall`, `xpcall` and `coroutine.resume` pass the error on. The same holds for compiled code, where neither `catch` nor `pcall` sees 39864.
+A Lua `pcall` around the loop wouldn't help: once a budget trips, `pcall`, `xpcall` and `coroutine.resume` pass the error on.
 
 ## Outbound HTTP
 
@@ -636,7 +613,7 @@ How a test run works:
 - **Drafts.** `source` runs a whole `CREATE … AS …` declaration without recording or deploying it; the name in the statement is then only a label.
 - **`fetch`** is never sent. It is checked against the allowlist and answered from the mocks in `fetch` (`method`, `url` or a prefix ending in `*`, `status`, `headers`, `body`), or fails.
 - **Refused statements.** Anything that could end the transaction or reach outside it is refused with 39862 and shows as `refused`: `COMMIT`, DDL, `SET`, `LOCK`, plain stored procedures, and `db.mq.get`, `ack` and `nack`, which settle real messages. Reads, writes, `db.publish`, `db.mq.publish`, `db.commitOffset` and calls of logic functions run and are rolled back.
-- **Tier and rights.** A test always runs on the engine tier, even for a version compiled into MariaDB, as you: triggers and validations run with your rights, not their definer's, and the report says so.
+- **Tier and rights.** A test runs on the engine tier, as every run does, as you: triggers and validations run with your rights, not their definer's, and the report says so.
 - **Privileges.** Testing a deployed version needs `EXECUTE`, `CREATE ROUTINE` or `ALTER ROUTINE` on the database; a draft needs `CREATE ROUTINE` or `ALTER ROUTINE` (1044 otherwise).
 
 The same run is `POST /v1/databases/{database}/logic:testRun` with the options as a JSON body (plus `name`, `kind` and `version`), and gRPC `sprig.v1.Logic/TestRun`. Studio's logic editor uses it for its test panel.
@@ -664,7 +641,7 @@ net
 
 - The new version is the **candidate** for n percent of callers (1 to 99; 100 is an ordinary deploy), and the active version answers the rest.
 - **Who gets it.** `SPRIG_ROLLOUT_BY = 'user'` (the default) picks by a hash of the caller's account and the module, so a caller keeps its version while a stage lasts, and a larger stage keeps everyone the smaller one had. `'tenant'` decides once for the whole tenant. `'key:<parameter>'` picks by the value of that argument of the call, so one key (a customer, a tenant id passed in) keeps one version whoever calls; the parameter must be a whole number or text (39870 otherwise, or when no parameter has that name), and a call with `NULL` there counts as the empty key.
-- **Every path follows the pick:** `CALL`, REST, gRPC, MongoDB, Redis and `db.call`, compiled or not. `SELECT f(…)` keeps the active version until the candidate is promoted.
+- **Every path follows the pick:** `CALL`, REST, gRPC, MongoDB, Redis and `db.call`. `SELECT f(…)` keeps the active version until the candidate is promoted.
 - `ALTER FUNCTION f ROLLOUT TO n [PERCENT] [BY USER | TENANT | KEY]` sets another stage, and keeps the stage's key when `BY` is left out; `ROLLOUT PROMOTE` (or `TO 100`) makes the candidate active; `ROLLOUT ABORT` (or `TO 0`) ends the rollout. `BY KEY` keeps the parameter chosen at deploy, so after `BY USER` or `BY TENANT` it fails with 39861: deploy the candidate again with `SPRIG_ROLLOUT_BY = 'key:<parameter>'`. A deploy without `SPRIG_ROLLOUT`, or a rollback, ends a rollout too. Stages don't advance on their own.
 - **The candidate must keep** the active version's parameters (names and types), language and `SQL SECURITY`; otherwise the deploy fails with 39870 `ER_SPRIG_LOGIC_ROLLOUT_BLOCKED`. The first version of a module deploys at once.
 
@@ -683,7 +660,7 @@ ALTER FUNCTION price_for ROLLOUT TO 60 PERCENT;
 CREATE OR REPLACE FUNCTION price_for(customer BIGINT, amount DOUBLE) RETURNS DOUBLE LANGUAGE javascript
   WITH (SPRIG_ROLLOUT = 30, SPRIG_ROLLOUT_BY = 'key:amount') AS $$ return amount * 0.9 $$;
 ```
-- **Automatic rollback.** Gateways count each version's calls, errors and latency, and add them to the catalog every 5 seconds. With at least 20 candidate calls, a candidate whose error rate is above 1% and above twice the active version's, or (both with 20 calls) whose p95 latency is above twice the active version's, is rolled back by SprigDB, and the module's log says why. Only calls the gateway sees are counted: SQL `CALL`, REST, gRPC, MongoDB, Redis, and `db.call` from code that runs in the engine tier. A `db.call` from compiled code runs inside MariaDB and isn't counted.
+- **Automatic rollback.** Gateways count each version's calls, errors and latency, and add them to the catalog every 5 seconds. With at least 20 candidate calls, a candidate whose error rate is above 1% and above twice the active version's, or (both with 20 calls) whose p95 latency is above twice the active version's, is rolled back by SprigDB, and the module's log says why. Every call is counted: SQL `CALL`, REST, gRPC, MongoDB, Redis and `db.call`.
 
 Studio's **Rollout** tab, on a function, procedure or trigger, shows the stage (the active and candidate versions, the share and what picks it) and each version's calls (a trigger's runs), errors, error rate, mean, p95 and latency histogram, from `GET /v1/databases/{database}/logic/{kind}/{name}/rollout`. **Move…**, **Promote…** and **Abort…** run the `ALTER ... ROLLOUT` statements above, shown before they run. A trigger's tab has no **Pick by**, since a trigger always picks by key. Functions, procedures and triggers can be staged; `SPRIG_ROLLOUT` on a validation, computed column or schedule fails with 39861.
 
@@ -795,7 +772,7 @@ audited
 
 ## Dropping logic
 
-`DROP {FUNCTION | PROCEDURE | VALIDATION | TRIGGER | SCHEDULE} [IF EXISTS] name [RESTRICT | CASCADE]` removes a module, every version's routines and MariaDB triggers on every shard, and a validation's `CHECK` constraint. A trigger or schedule stops at its next check. The name can be used again, starting at version 1.
+`DROP {FUNCTION | PROCEDURE | VALIDATION | TRIGGER | SCHEDULE} [IF EXISTS] name [RESTRICT | CASCADE]` removes a module and its versions, and a validation's `CHECK` constraint. A trigger or schedule stops at its next check. The name can be used again, starting at version 1.
 
 ```sql test
 DROP FUNCTION ping;
@@ -840,13 +817,13 @@ The `sprigctl` commands also take `--tenant`, and go through the Admin API. Logs
 | 39789 | `ER_SPRIG_FUNCTION_NOT_EXPOSED` | A call over a protocol the function's `EXPOSE` doesn't list |
 | 39860 | `ER_SPRIG_LOGIC_NOT_FOUND` | Unknown function, version, queue or schedule target |
 | 39861 | `ER_SPRIG_LOGIC_SYNTAX` | The declaration or body doesn't parse; `OUT` parameters; `INVOKER` on a kind that always runs as its definer |
-| 39862 | `ER_SPRIG_LOGIC_UNSUPPORTED` | No tier can run it: a validation, after-commit trigger or computed column that doesn't compile, `SQL SECURITY DEFINER` in the engine tier, `System.Wait` or `System.Print`; a statement refused in a test run |
+| 39862 | `ER_SPRIG_LOGIC_UNSUPPORTED` | The engine tier can't run it: a computed column whose function has no expression form, a `SQL SECURITY DEFINER` function or procedure, `System.Wait` or `System.Print`; a statement refused in a test run |
 | 39863 | `ER_SPRIG_LOGIC_VALIDATION_FAILED` | A validation or `sprig.reject` refused it (MongoDB 121) |
 | 39864 | `ER_SPRIG_LOGIC_BUDGET_EXCEEDED` | A budget ran out; the message names the setting |
 | 39865 | `ER_SPRIG_LOGIC_USER_ERROR` | The code threw, or a call ended in an event other than `output` where a value was needed |
 | 39866 | `ER_SPRIG_LOGIC_RUNTIME_ERROR` | A type error, overflow, division by zero, `NaN` or infinity, `sqlOne` with many rows, a statement of the wrong kind |
 | 39867 | `ER_SPRIG_LOGIC_OUTBOUND_DENIED` | `fetch` to a host not on the allowlist, or to an internal address |
-| 39868 | `ER_SPRIG_LOGIC_TIER_UNAVAILABLE` | `SPRIG_TIER = 'mariadb'` for code that can't compile, or on a database stored on the engine |
+| 39868 | `ER_SPRIG_LOGIC_TIER_UNAVAILABLE` | `SPRIG_TIER = 'mariadb'`: the MariaDB tier was removed, and code runs on the engine tier |
 | 39869 | `ER_SPRIG_LOGIC_VERSION_CONFLICT` | Two deploys of one module at once; retry |
 | 39870 | `ER_SPRIG_LOGIC_ROLLOUT_BLOCKED` | A candidate that can't be staged: other parameters, language or rights; a key that isn't a whole-number or text parameter; a trigger's candidate on another stream, queue or table, or with other events or `UPDATE OF` columns. Also an automatic rollback |
 | 39871 | `ER_SPRIG_LOGIC_ENGINE_BUSY` | No engine thread free and the queue full; retry |
@@ -863,9 +840,9 @@ Missing privileges are MySQL's 1044 (database level), 1142 (table level) and 137
 
 - **Triggers on collections, key-value namespaces, Redis structures or graphs.** Triggers bind to SQL tables, streams and queues. To react to document or key changes, publish to a stream from your application or from logic.
 - **Collections, key-value and search from code.** The `db` interface runs SQL, stream and queue calls only.
-- **`SQL SECURITY DEFINER` in the engine tier**, `SELECT f(…)` of engine-tier functions with non-constant arguments or in queries with `FROM`, and prepared `CALL` of engine-tier versions.
+- **`SQL SECURITY DEFINER` functions and procedures**, `SELECT f(…)` of logic functions with non-constant arguments or in queries with `FROM`, and prepared `CALL` of logic functions and procedures.
 - **Rollout of validations, computed columns and schedules**, rollout by session, and automatic stages: those kinds switch at once, and stages move by hand.
-- **Compiled KIRun triggers on streams and queues.** They run in the engine tier.
+- **The MariaDB tier.** Code compiled into MariaDB routines was the earlier MariaDB-based layout's; `SPRIG_TIER = 'mariadb'` fails with 39868.
 - **Resuming a paused trigger from the current position.** `ENABLE` always runs what was committed while the trigger was off. To skip it, drop and re-create the trigger: a re-created stream trigger starts at the end of the stream.
 - **Keeping your code's log lines** for functions, procedures, validations, after-commit triggers and computed columns. Only triggers on streams and queues, and test runs, keep them.
 - **`System.Wait` and `System.Print`** in KIRun code.

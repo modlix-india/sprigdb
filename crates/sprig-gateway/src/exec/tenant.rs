@@ -303,28 +303,27 @@ fn mysql_only_set(text: &[u8], lex: LexOptions) -> bool {
 
 /// `FLUSH [NO_WRITE_TO_BINLOG | LOCAL] {TABLES | PRIVILEGES}` and nothing
 /// else (one trailing `;` allowed): no table list, no `WITH READ LOCK`.
-fn noop_flush(text: &[u8], lex: LexOptions) -> bool {
+fn noop_flush(text: &[u8], lex: LexOptions) -> Option<bool> {
     let Ok(tokens) = sprig_sql::lex::lex(text, &lex) else {
-        return false;
+        return None;
     };
     let mut w: Vec<String> = Vec::new();
     for t in tokens.iter().filter(|t| !t.kind.is_trivia()) {
         match t.kind {
             TokenKind::Word => w.push(String::from_utf8_lossy(t.bytes(text)).to_ascii_uppercase()),
             _ if t.bytes(text) == b";" => {}
-            _ => return false,
+            _ => return None,
         }
     }
     let w: Vec<&str> = w.iter().map(String::as_str).collect();
-    matches!(
-        w.as_slice(),
-        ["FLUSH", "TABLES" | "PRIVILEGES"]
-            | [
-                "FLUSH",
-                "NO_WRITE_TO_BINLOG" | "LOCAL",
-                "TABLES" | "PRIVILEGES"
-            ]
-    )
+    match w.as_slice() {
+        ["FLUSH", what] | ["FLUSH", "NO_WRITE_TO_BINLOG" | "LOCAL", what]
+            if matches!(*what, "TABLES" | "PRIVILEGES") =>
+        {
+            Some(*what == "PRIVILEGES")
+        }
+        _ => None,
+    }
 }
 
 /// DDL kinds: a statement of one without a target is refused (39051).
@@ -862,6 +861,7 @@ impl PassSession {
                     discard_old: false,
                     actor: None,
                     persona: self.persona,
+                    plugin: None,
                 },
             )
             .await;
@@ -893,12 +893,19 @@ impl PassSession {
             });
         }
 
-        // A tenant's bare `FLUSH TABLES` and `FLUSH PRIVILEGES`: nothing to
-        // do (privileges apply at once; tables are the cluster's), so OK on
-        // both ports, as for a user holding RELOAD. Test suites and tools
-        // run them before their work (MariaDB Connector/J's suite in nearly
-        // every class); MariaDB would refuse the backend account with 1227.
-        if self.tenant.is_some() && noop_flush(text, lex) {
+        // A tenant's bare `FLUSH TABLES` and `FLUSH PRIVILEGES`: OK on both
+        // ports, as for a user holding RELOAD (privileges apply at once;
+        // tables are the cluster's). Test suites and tools run them before
+        // their work (MariaDB Connector/J's suite in nearly every class).
+        // `FLUSH PRIVILEGES` empties the tenant's caching_sha2_password
+        // fast cache, as MySQL's does: the next login without TLS takes the
+        // full path.
+        if let Some(ts) = self.tenant.as_deref()
+            && let Some(privileges) = noop_flush(text, lex)
+        {
+            if privileges {
+                sprig_auth::fast_cache::flush_tenant(ts.tenant);
+            }
             let s = status(self.status());
             out.ok(OkPacket::new(s)).await?;
             return Ok(Step {
@@ -1367,6 +1374,11 @@ impl PassSession {
         }
         // A run of an SQL event (from this process's scheduler only).
         if let Some(step) = Box::pin(self.engine_sql_event_run(cx, text, more, out)).await? {
+            return Ok(step);
+        }
+        // A read of a validation of a collection, as its definer (from
+        // this process's document write hook only).
+        if let Some(step) = Box::pin(self.doc_validation_read(cx, text, more, out)).await? {
             return Ok(step);
         }
         // Row-level security: an image check for a change stream or a
@@ -2955,13 +2967,17 @@ mod tests {
     #[test]
     fn noop_flushes_are_recognized() {
         let lex = LexOptions::mysql84();
-        assert!(noop_flush(b"FLUSH TABLES", lex));
-        assert!(noop_flush(b"flush privileges;", lex));
-        assert!(noop_flush(b"FLUSH LOCAL TABLES", lex));
-        assert!(!noop_flush(b"FLUSH TABLES WITH READ LOCK", lex));
-        assert!(!noop_flush(b"FLUSH TABLES t1", lex));
-        assert!(!noop_flush(b"FLUSH LOGS", lex));
-        assert!(!noop_flush(b"FLUSH TABLES; DROP TABLE t", lex));
+        assert_eq!(noop_flush(b"FLUSH TABLES", lex), Some(false));
+        assert_eq!(noop_flush(b"flush privileges;", lex), Some(true));
+        assert_eq!(
+            noop_flush(b"FLUSH NO_WRITE_TO_BINLOG PRIVILEGES", lex),
+            Some(true)
+        );
+        assert_eq!(noop_flush(b"FLUSH LOCAL TABLES", lex), Some(false));
+        assert_eq!(noop_flush(b"FLUSH TABLES WITH READ LOCK", lex), None);
+        assert_eq!(noop_flush(b"FLUSH TABLES t1", lex), None);
+        assert_eq!(noop_flush(b"FLUSH LOGS", lex), None);
+        assert_eq!(noop_flush(b"FLUSH TABLES; DROP TABLE t", lex), None);
     }
 
     #[test]

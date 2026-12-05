@@ -60,13 +60,12 @@ pub fn cleanup_of(kind: &str, binding: Option<&BindingRow>) -> Cleanup {
 /// dropped (a retry finds only the rest).
 pub async fn database_dropped(
     c: &mut dyn RecordTx,
-    schema: &str,
     dc: &Arc<dyn MetaStore>,
     tenant: TenantId,
     db_id: u32,
     catalog_version: u64,
 ) -> Result<Vec<ModuleRow>> {
-    let store = LogicStore::new(schema);
+    let store = LogicStore::new();
     let modules = store.modules(c, Some(db_id)).await?;
     for m in &modules {
         let binding = store.binding(c, m.module_id).await?;

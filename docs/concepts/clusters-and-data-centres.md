@@ -48,10 +48,6 @@ A node not seen for `replication.dead_node_minutes` (5) is marked `dead`, and th
 
 `sprigctl unit list` shows the units a gateway holds and their Raft state, and `sprigctl unit move` moves one copy of a tenant's unit to another node. See [Clusters](../operate/clusters.md).
 
-### MariaDB clusters
-
-The `sprigctl cluster` commands register MariaDB clusters, which belonged to SprigDB's earlier MariaDB-based design. Tenants on the storage engine don't use them: in a data centre with no registered MariaDB cluster, every tenant is created on the engine only.
-
 ## Data centres
 
 A **data centre** (DC) is a site: a region, a zone or a building. Each has an id such as `mum1`, `fra1` or `iad1`, and holds:
@@ -76,7 +72,7 @@ Tags such as `country` and `jurisdiction` are what [data residency](../security/
 
 Every tenant has a **home DC**: the DC whose control plane holds its directory entry and the descriptor of its unit. A tenant is created in the DC of the controller that `sprigctl` talks to (`--dc` chooses another).
 
-On the storage engine, a tenant's data stays in its home DC. Moving tenants between data centres, standby data centres and the `migration.*` loop work only for the earlier MariaDB layout today.
+A tenant's data stays in its home DC. Moving a tenant to another DC, and standby copies in other DCs, aren't available yet.
 
 ### Naming the client's DC
 
@@ -90,7 +86,7 @@ A gateway learns which DC a client is in from a hint:
 | MongoDB | An `appName` ending in `~<dc>`, such as `orders~fra1` |
 | Redis | A client name ending in `~<dc>`: `CLIENT SETNAME orders~fra1`, or `HELLO ... SETNAME orders~fra1` |
 
-Each statement or command of a session with a known hint counts as a read or a write from that DC, in the traffic that `sprigctl tenant traffic` shows. `SET @sprig_dc` to a DC that isn't registered answers OK with warning 39503 `ER_SPRIG_UNKNOWN_DC`, and the hint is ignored; on MongoDB and Redis an unknown DC is ignored silently. `sprig_gateway_dc_hints_total` counts hints by `protocol` and `result` (`known`, `unknown` or `missing`). Hints only feed the traffic counts: they never choose which copy serves a read, and never grant access.
+Each statement or command of a session with a known hint counts as a read or a write from that DC, in the traffic counts each gateway sends to the tenant's home DC. `SET @sprig_dc` to a DC that isn't registered answers OK with warning 39503 `ER_SPRIG_UNKNOWN_DC`, and the hint is ignored; on MongoDB and Redis an unknown DC is ignored silently. `sprig_gateway_dc_hints_total` counts hints by `protocol` and `result` (`known`, `unknown` or `missing`). Hints only feed the traffic counts: they never choose which copy serves a read, and never grant access.
 
 ## The control plane
 
@@ -119,7 +115,7 @@ Reads go to the leader of the tenant's unit unless the client asks to read from 
 
 ## Not supported yet
 
-- Moving a tenant to another data centre, standby data centres and data-centre failover, on the storage engine.
+- Moving a tenant to another data centre, standby data centres and data-centre failover.
 - Splitting a tenant across nodes, except a table an operator splits into shards. See [Shards and table groups](shards-and-table-groups.md).
 
 ## Related

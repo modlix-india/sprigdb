@@ -247,6 +247,7 @@ pub(crate) fn open_on(e: &Engine) {
             let log = sprig_streams::seg::SegLog::open(scratch, dir.join("streams"), cfg)?;
             Ok(Box::new(log) as Box<dyn std::any::Any + Send>)
         }));
+        let shared_location = std::env::var(LOCATION_VAR).is_ok_and(|v| !v.trim().is_empty());
         let cfg = ServiceConfig {
             work_dir: e.data_dir().join("backup-work"),
             default_location,
@@ -256,8 +257,10 @@ pub(crate) fn open_on(e: &Engine) {
             daily_hour: Arc::new(daily_hour),
             rate_mb_per_sec: Arc::new(rate_mb_per_sec),
             leads: None,
+            // Followers keep no archive floor for tenants archiving to this
+            // node's own directory (SE1536).
+            default_is_local: !shared_location,
         };
-        let shared_location = std::env::var(LOCATION_VAR).is_ok_and(|v| !v.trim().is_empty());
         match BackupService::open(e.clone(), cfg, Arc::new(keys)) {
             Ok(s) => {
                 // One voter leads every unit: only a cluster of several

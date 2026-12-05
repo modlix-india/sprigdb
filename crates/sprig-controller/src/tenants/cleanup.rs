@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cleanup(T), state deleting, every step idempotent (a crash resumes):
-//! 1. (mover jobs, gone with sprig-mover in P3 slice 13)
+//! 1. (mover jobs, gone with the MariaDB mover in P3 slice 13)
 //! 2. hooks.dropping; drop the databases the catalog still lists through
 //!    the DDL path (waiting while they resist)
 //! 3. delete the catalog records

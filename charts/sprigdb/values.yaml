@@ -52,14 +52,13 @@ gateway:
     # SUBJECT or ISSUER). When clientCa below is set, the settings job sets
     # listener.<name>.client_cert on every listener at this DC's scope (and
     # nothing when it isn't, so values set by hand with sprigctl stay): off
-    # (no certificate asked for),
-    # optional (checked when the client sends one) or required (a TLS
-    # handshake without one fails). default covers the listeners with TLS:
-    # mysql, mariadb, https, mongo, redis, bolt, kafka and amqps. listeners
-    # sets one listener, e.g. {mysql: required, https: optional}; http and
-    # amqp take a value only from there, and need their TLS turned on
-    # (settings.dc) first. Quote "off": YAML reads a bare off as false (the
-    # chart treats both as off).
+    # (no certificate asked for), optional (checked when the client sends one)
+    # or required (a TLS handshake without one fails). default covers the
+    # listeners with TLS: mysql, mariadb, https, mongo, redis, bolt, kafka,
+    # amqps and native. listeners sets one listener, e.g. {mysql: required,
+    # https: optional}; http and amqp take a value only from there, and need
+    # their TLS turned on (settings.dc) first. Quote "off": YAML reads a bare
+    # off as false (the chart treats both as off).
     clientCert:
       default: "off"
       listeners: {}
@@ -75,8 +74,9 @@ gateway:
   # Client listeners besides MySQL (3306), MariaDB (3307), HTTP (8080) and
   # HTTPS (8443), which are always on. A toggle sets listener.<name>.enabled
   # (and listener.<name>.bind to its port) at this DC's scope through the
-  # settings job, and publishes the port on the gateway Service. amqp is
-  # AMQP without TLS; amqps is AMQP over TLS. Kafka clients also connect to
+  # settings job, and publishes the port on the gateway Service. amqp is AMQP
+  # without TLS; amqps is AMQP over TLS. native is the SprigDB native protocol
+  # (TLS from the first byte, ALPN sprig/1). Kafka clients also connect to
   # every gateway directly, at the address Kafka's metadata names: each
   # gateway's registered address, <pod IP, dashed>.sprigdb-gateway-pods.
   # <namespace>.svc, unless [gateway] kafka_advertise_host is set. Clients
@@ -90,10 +90,13 @@ gateway:
     kafka: {enabled: false, port: 9092}
     amqp: {enabled: false, port: 5672}
     amqps: {enabled: false, port: 5671}
+    native: {enabled: false, port: 54726}
 # Storage engine nodes (templates/node.yaml): a StatefulSet on local
 # volumes, one Raft node per pod (id = ordinal + 1), units placed on three
-# nodes in distinct failure domains. Off until the engine nodes replace the
-# gateway Deployment in this chart.
+# nodes in distinct failure domains. On, they replace the gateway
+# Deployment: no gateway Deployment, autoscaler or gateway Services are
+# rendered, the Service sprigdb-node takes the clients, and
+# gateway.listeners and gateway.clientTls configure the nodes' listeners.
 node:
   enabled: false
   replicas: 5
@@ -110,6 +113,9 @@ node:
   service: {type: LoadBalancer}
   # The secret with ca.pem, node.pem and node-key.pem for Raft's mutual TLS
   # (each node's certificate names it node-<raft id>), with tls.enabled.
+  # Every pod mounts this one secret, so it serves one node id: with TLS,
+  # more than one replica needs a certificate per pod, which the chart
+  # doesn't provide yet.
   raftTlsSecret: sprigdb-node-raft-tls
 worker:
   replicas: 2

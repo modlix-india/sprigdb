@@ -119,11 +119,27 @@ pub static CACHING_SHA2_RSA_KEY: Setting<Text> = Setting {
     apply: Apply::NewSessions,
     operator_only: false,
     owner: 5,
-    doc: "PEM RSA private key file (PKCS#1 or PKCS#8) for caching_sha2_password logins without TLS; \
-          the same file on every gateway of a DC; empty: each gateway generates its own at start; \
-          watched for changes",
+    doc: "PEM RSA private key file (PKCS#1 or PKCS#8) for caching_sha2_password and sha256_password \
+          logins without TLS; the same file on every gateway of a DC; empty: each gateway's own key \
+          (see tls.caching_sha2_auto_generate_rsa_keys); watched for changes",
 };
 sprig_settings::register!(CACHING_SHA2_RSA_KEY);
+
+/// `tls.caching_sha2_auto_generate_rsa_keys`: MySQL's
+/// `caching_sha2_password_auto_generate_rsa_keys`.
+pub static CACHING_SHA2_AUTO_GENERATE_RSA_KEYS: Setting<bool> = Setting {
+    key: "tls.caching_sha2_auto_generate_rsa_keys",
+    default: true,
+    scopes: Scopes::PROCESS,
+    hard: HardBounds::NONE,
+    apply: Apply::NewSessions,
+    operator_only: false,
+    owner: 5,
+    doc: "Without tls.caching_sha2_rsa_key: each gateway uses its own RSA key, generated once and kept \
+          in keys/private_key.pem (mode 0600) and keys/public_key.pem under its engine directory; \
+          off: no key, so a full authentication without TLS is refused",
+};
+sprig_settings::register!(CACHING_SHA2_AUTO_GENERATE_RSA_KEYS);
 
 /// What one connection reads from the settings when its greeting is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +162,8 @@ pub struct FrontendSettings {
     pub large_statement: usize,
     /// `tls.caching_sha2_rsa_key` ([`super::rsa`]).
     pub rsa_key_path: String,
+    /// `tls.caching_sha2_auto_generate_rsa_keys` ([`super::rsa`]).
+    pub rsa_auto_generate: bool,
 }
 
 impl Default for FrontendSettings {
@@ -160,6 +178,7 @@ impl Default for FrontendSettings {
             relay_buffer: to_usize(RELAY_BUFFER_KB.default) * 1024,
             large_statement: to_usize(crate::offload::LARGE_STATEMENT_BYTES.default),
             rsa_key_path: String::new(),
+            rsa_auto_generate: CACHING_SHA2_AUTO_GENERATE_RSA_KEYS.default,
         }
     }
 }
@@ -193,6 +212,7 @@ impl FrontendSettings {
             relay_buffer: to_usize(snap.get(&RELAY_BUFFER_KB, &ctx)).saturating_mul(1024),
             large_statement: to_usize(snap.get(&crate::offload::LARGE_STATEMENT_BYTES, &ctx)),
             rsa_key_path: snap.get(&CACHING_SHA2_RSA_KEY, &ctx).into_owned(),
+            rsa_auto_generate: snap.get(&CACHING_SHA2_AUTO_GENERATE_RSA_KEYS, &ctx),
         }
     }
 }

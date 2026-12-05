@@ -7,7 +7,7 @@ sidebar:
 
 # Shards and table groups
 
-A tenant's data is one **placement unit**: one Raft group, copied to other nodes when there are three or more. An operator can split a large table out of that unit into **shards**, each a unit of its own, while clients keep reading and writing. Read this page to understand units and shards on SprigDB's storage engine, and what is not built on it yet.
+A tenant's data is one **placement unit**: one Raft group, copied to other nodes when there are three or more. An operator can split a large table out of that unit into **shards**, each a unit of its own, while clients keep reading and writing. Read this page to understand units and shards, and what isn't available yet.
 
 ## The short version
 
@@ -16,7 +16,7 @@ A tenant's data is one **placement unit**: one Raft group, copied to other nodes
 - An operator splits one table into 2 to 4 shards with `sprigctl shard split`, splits a shard again, and merges two neighbouring shards.
 - A split copies nothing between nodes. Each copy of the unit copies the table into its new shards from its own data, and the switch-over is one small entry in the unit's log.
 - SQL doesn't change: a split table answers every statement as before.
-- SprigDB doesn't split tables by itself yet, and there are no table groups or distribution keys on the storage engine.
+- SprigDB doesn't split tables by itself yet, and there are no table groups or distribution keys.
 
 ## Units
 
@@ -67,14 +67,12 @@ A write that meets the cut-over fails with the retryable error 39110 `ER_SPRIG_S
 
 `DROP DATABASE` drops every object of the database, split tables included, with their shards.
 
-## Not on the storage engine yet
+## Not available yet
 
-SprigDB's earlier design spread tenants over MariaDB clusters. These parts of it aren't built on the storage engine:
-
-- table groups and distribution keys, and keeping related rows of several tables on one shard;
-- the sharding advisor, `SPRIG PIN`, `SPRIG SHOW ADVICE` and global lookup indexes (see [Sharding in SQL](../sql/sharding.md));
-- splitting tables automatically as they grow, and moving shards between clusters with the mover;
-- placing a split table's shards on different nodes from the rest of the tenant: today they are led on the tenant's home node.
+- Table groups and distribution keys, and keeping related rows of several tables on one shard.
+- The sharding advisor, `SPRIG PIN`, `SPRIG SHOW ADVICE` and global lookup indexes (see [Sharding in SQL](../sql/sharding.md)).
+- Splitting tables automatically as they grow.
+- Placing a split table's shards on different nodes from the rest of the tenant: today they are led on the tenant's home node. `sprigctl unit move` moves one copy of a tenant's unit to another node (see [Clusters](../operate/clusters.md#units)).
 
 ## Related
 

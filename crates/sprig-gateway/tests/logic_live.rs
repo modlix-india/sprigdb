@@ -1,6 +1,6 @@
 //! Logic functions through a live gateway: the same
-//! function written in KIRun (compiled into MariaDB), JavaScript (QuickJS)
-//! and Lua (Lua 5.1) called with `CALL`, `SELECT f(...)`, REST and gRPC;
+//! function written in KIRun (the native KIRun runtime), JavaScript
+//! (QuickJS) and Lua (Lua 5.1), all on the engine tier, called with `CALL`, `SELECT f(...)`, REST and gRPC;
 //! transactions; exposure; the caller's rights; budgets and the sandbox.
 //!
 //! Needs a gateway with an HTTP listener and a tenant user who may create

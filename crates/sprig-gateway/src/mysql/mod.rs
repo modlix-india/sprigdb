@@ -167,12 +167,12 @@ impl MySqlStack {
     pub fn start(cfg: StackConfig, stop: sprig_common::CancellationToken) -> Result<Self> {
         let mut tasks = Vec::new();
         let login = cfg.login;
-        // The RSA key for logins without TLS: generated now, unless
+        // The RSA key for logins without TLS: the gateway's own (kept in
+        // the engine directory), read or generated now, unless
         // tls.caching_sha2_rsa_key names a file.
-        if FrontendSettings::read(&cfg.live, &cfg.dc)
-            .rsa_key_path
-            .is_empty()
-        {
+        rsa::set_key_dir(crate::node_engine::data_dir().join("keys"));
+        let fs = FrontendSettings::read(&cfg.live, &cfg.dc);
+        if fs.rsa_key_path.is_empty() && fs.rsa_auto_generate {
             rsa::start_generating();
         }
         let hooks = ListenerHooks::new();
@@ -555,7 +555,7 @@ async fn login_phase(
                 // The first login after a start waits for the generated key:
                 // the gateway's wait, not the client's.
                 let _wait = sprig_auth::login_waits::begin_wait();
-                rsa::key_for(&settings.rsa_key_path).await
+                rsa::key_for(&settings.rsa_key_path, settings.rsa_auto_generate).await
             };
             let mut raw = RawIo::new(&mut conn.stream, seq);
             let mut io = AuthIo {

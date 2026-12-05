@@ -1,8 +1,7 @@
 //! The JavaScript front end and the JavaScript subset it compiles.
 //!
 //! `oxc_parser` reads the source; this module lowers the compilable subset
-//! into the shared IR, which the checks and the PL/SQL generator then
-//! treat exactly as KIRun's. Anything outside the subset is a placement
+//! into the shared IR, which the checks then treat exactly as KIRun's. Anything outside the subset is a placement
 //! reason (`js.*`), never an error: the version then runs in the engine
 //! tier on QuickJS (`sprig-logic-js::js`), which defines the language.
 //!
@@ -230,7 +229,6 @@ fn refused(r: Reason) -> Compiled {
     Compiled {
         ir: None,
         analysis: Analysis::refused(r),
-        plsql: None,
     }
 }
 

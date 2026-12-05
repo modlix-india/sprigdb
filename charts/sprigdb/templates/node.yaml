@@ -12,6 +12,8 @@
 {{- $n := int .Values.node.replicas }}
 {{- $ns := .Release.Namespace }}
 {{- $listeners := .Values.gateway.listeners | default dict }}
+{{- $clientTls := .Values.gateway.clientTls | default dict }}
+{{- $clientCa := $clientTls.clientCa | default dict }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -122,6 +124,14 @@ spec:
             {{- if .Values.tls.enabled }}
             - {name: raft-tls, mountPath: /etc/sprigdb/raft-tls, readOnly: true}
             {{- end }}
+            {{- if $clientTls.secretName }}
+            # The certificate clients see (gateway.clientTls).
+            - {name: client-tls, mountPath: {{ $clientTls.mountPath | default "/etc/sprigdb/client-tls" }}, readOnly: true}
+            {{- end }}
+            {{- if or $clientCa.secretName $clientCa.configMap }}
+            # The CAs that sign client certificates (gateway.clientTls.clientCa).
+            - {name: client-ca, mountPath: {{ $clientCa.mountPath | default "/etc/sprigdb/client-ca" }}, readOnly: true}
+            {{- end }}
       volumes:
         {{- include "sprigdb.tlsVolumes" (dict "root" . "role" "gateway" "secret" "sprigdb-node-tls") | nindent 8 }}
         - name: backends
@@ -129,6 +139,17 @@ spec:
         {{- if .Values.tls.enabled }}
         - name: raft-tls
           secret: {secretName: {{ .Values.node.raftTlsSecret }}}
+        {{- end }}
+        {{- if $clientTls.secretName }}
+        - name: client-tls
+          secret: {secretName: {{ $clientTls.secretName }}}
+        {{- end }}
+        {{- if $clientCa.secretName }}
+        - name: client-ca
+          secret: {secretName: {{ $clientCa.secretName }}}
+        {{- else if $clientCa.configMap }}
+        - name: client-ca
+          configMap: {name: {{ $clientCa.configMap }}}
         {{- end }}
   volumeClaimTemplates:
     - metadata:

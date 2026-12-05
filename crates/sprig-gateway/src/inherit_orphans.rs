@@ -36,6 +36,14 @@
 //!     hierarchy lock keeps the keys for the next look
 //! ```
 //!
+//! Each tick also sweeps the `dropping` shares of the tenants led here
+//! (SE1883): a `DROP SHARE` whose cleanup in the children was cut off (its
+//! gateway stopped in between) is finished once it has waited
+//! `SPRIGDB_INHERIT_UNSHARE_GRACE_MS` (60 s;
+//! [`sprig_inherit::unshare::sweep_dropped`]), and its row removed, even
+//! when no statement of the tree comes (a statement finishes it too:
+//! [`sprig_inherit::unshare::sweep`]).
+//!
 //! Both passes recompute from the current state, so a change seen twice is
 //! harmless, and one the task missed (a lost reader place, a process that
 //! stopped) is caught by the full pass that follows. A key changed in any
@@ -68,6 +76,11 @@ use crate::tenant::TenantServices;
 
 /// The tick, in milliseconds (tests shorten it).
 const TICK_VAR: &str = "SPRIGDB_INHERIT_ORPHANS_TICK_MS";
+
+/// How long a dropped share waits before the sweep finishes its cleanup,
+/// in milliseconds (tests shorten it; default
+/// [`sprig_inherit::unshare::SWEEP_GRACE_MS`]).
+const GRACE_VAR: &str = "SPRIGDB_INHERIT_UNSHARE_GRACE_MS";
 
 /// How long a family's list of tenants is kept before it is looked up again.
 const TREE_TTL: Duration = Duration::from_secs(30);
@@ -119,8 +132,16 @@ pub(crate) fn spawn(
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(Duration::from_secs(1), Duration::from_millis);
     let mut led = crate::led::Led::new(&svc);
+    let sweeper = Sweeper {
+        svc: Arc::clone(&svc),
+        grace_ms: std::env::var(GRACE_VAR)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(sprig_inherit::unshare::SWEEP_GRACE_MS),
+    };
     tokio::spawn(async move {
         let mut known: BTreeMap<Family, Known> = BTreeMap::new();
+        let mut dropping_seen = sprig_inherit::unshare::DroppingSeen::new();
         let mut last_load = Instant::now();
         let mut timer = tokio::time::interval(tick);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -137,9 +158,25 @@ pub(crate) fn spawn(
                 () = crate::inherit_lag::nudged() => wait_wanted().await,
                 _ = timer.tick() => {}
             }
-            let families: BTreeSet<Family> = led
-                .catalogs(&svc, |cat| !families_of(cat).is_empty())
-                .await
+            let wanted = led
+                .catalogs(&svc, |cat| {
+                    !families_of(cat).is_empty() || has_dropping(cat)
+                })
+                .await;
+            let dropping: Vec<Arc<TenantCatalog>> = wanted
+                .iter()
+                .filter(|cat| has_dropping(cat))
+                .cloned()
+                .collect();
+            if !dropping.is_empty() || !dropping_seen.is_empty() {
+                let s =
+                    sprig_inherit::unshare::sweep_dropped(&sweeper, &dropping, &mut dropping_seen)
+                        .await;
+                if s.shares + s.failed > 0 {
+                    tracing::debug!(shares = s.shares, failed = s.failed, "dropped shares swept");
+                }
+            }
+            let families: BTreeSet<Family> = wanted
                 .iter()
                 .flat_map(|cat| families_of(cat.as_ref()))
                 .collect();
@@ -225,6 +262,64 @@ fn families_of(cat: &TenantCatalog) -> Vec<Family> {
         out.push((root, db, o.table.clone()));
     }
     out
+}
+
+/// Whether `cat`'s tenant, with only engine databases, has dropped shares
+/// whose cleanup isn't recorded done (`dropping` rows).
+fn has_dropping(cat: &TenantCatalog) -> bool {
+    crate::engine::catalog::of(cat).is_some()
+        && crate::exec::inherit_tree::all_engine(cat)
+        && sprig_inherit::plan::state_of(cat).is_some_and(|st| st.dropping().next().is_some())
+}
+
+/// The process side of the dropped shares' sweep: the cleanup's statements
+/// as the system ([`SysRunner`]), and the `dropping` row's removal in the
+/// parent's catalog.
+struct Sweeper {
+    svc: Arc<TenantServices>,
+    grace_ms: u64,
+}
+
+#[async_trait::async_trait]
+impl sprig_inherit::unshare::SweepEnv for Sweeper {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn grace_ms(&self) -> u64 {
+        self.grace_ms
+    }
+
+    fn runner(&self, cat: &TenantCatalog) -> (Box<dyn sprig_inherit::Runner>, bool) {
+        let lctn = crate::inherited::lctn(&self.svc, cat);
+        let r = SysRunner {
+            svc: Arc::clone(&self.svc),
+            lctn,
+        };
+        (Box::new(r), lctn)
+    }
+
+    async fn purge(&self, t: TenantId, id: u64) -> Result<()> {
+        use sprig_catalog::version::VersionKind;
+        let change = sprig_inherit::InheritChange {
+            purge_shares: vec![id],
+            ..sprig_inherit::InheritChange::default()
+        };
+        let mut c = self.svc.catalog.change(t, VersionKind::Catalog).await?;
+        let version = c.version();
+        let applied = match c.tx().records().await {
+            Ok(rec) => sprig_inherit::InheritStore::apply(rec, &change, version).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = applied {
+            let _ = c.rollback().await;
+            return Err(e);
+        }
+        c.commit().await?;
+        Ok(())
+    }
 }
 
 /// One look at family `f`: its tenants' changes, then the passes when due.
@@ -329,7 +424,10 @@ async fn look(
                         k.tokens.insert(tt.tenant.0, b.next.clone());
                         token = Some(b.next);
                         if b.at_end {
-                            places.push((tt.tenant.0, applied_of(b.pos)));
+                            places.push((
+                                tt.tenant.0,
+                                applied_of(crate::table_changes::unit_pos(&b.place)),
+                            ));
                             break;
                         }
                     }

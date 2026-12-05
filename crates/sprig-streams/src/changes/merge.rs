@@ -134,6 +134,9 @@ pub struct Batch {
     /// The unit holding the frontier back for longer than the stall time,
     /// while changes wait.
     pub stalled: Option<u64>,
+    /// Changes at or below `resolved` are still buffered (the batch stopped
+    /// at its `max`): poll again before taking `resolved` as a position.
+    pub more: bool,
 }
 
 /// One unit's input.
@@ -175,7 +178,7 @@ impl std::fmt::Debug for Merge {
 
 /// The tenant's units that hold changes on `log`'s engine: its own unit and
 /// its shard units, in id order.
-fn change_units(log: &ChangeLog, tenant: u64) -> Vec<u64> {
+pub(crate) fn change_units(log: &ChangeLog, tenant: u64) -> Vec<u64> {
     let own = sprig_engine::Engine::unit_of_tenant(tenant).0;
     let mut out: Vec<u64> = log
         .engine()
@@ -365,6 +368,12 @@ impl Merge {
             self.after = Some(k);
             out.push(Merged { key: k, change: c });
         }
+        Ok(self.finish(out, bound, holder))
+    }
+
+    /// The batch of `out`, with the lowest frontier `bound` held by unit
+    /// `holder`: notes progress, and names a stalled unit.
+    fn finish(&mut self, out: Vec<Merged>, bound: u64, holder: u64) -> Batch {
         if bound > self.resolved {
             self.resolved = bound;
             self.moved_at = Instant::now();
@@ -373,11 +382,16 @@ impl Merge {
         }
         let stalled = (!self.buffer.is_empty() && self.moved_at.elapsed() >= self.cfg.stall)
             .then_some(holder);
-        Ok(Batch {
+        let more = self
+            .buffer
+            .first_key_value()
+            .is_some_and(|(k, _)| k.cts <= bound);
+        Batch {
             changes: out,
             resolved: bound,
             stalled,
-        })
+            more,
+        }
     }
 
     /// The last key given, for a resume token.

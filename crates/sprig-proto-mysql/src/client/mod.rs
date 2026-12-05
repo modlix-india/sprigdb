@@ -46,7 +46,7 @@
 //!
 //! **No RSA.** Without TLS, the `caching_sha2_password` full path needs the
 //! server's RSA key; this client has no RSA, so it fails with
-//! [`ClientError::Auth`] asking for TLS. Backends always use TLS.
+//! [`ClientError::Auth`] asking for TLS; connect with TLS.
 
 pub mod auth;
 mod config;

@@ -639,58 +639,38 @@ async fn a_drop_cut_off_by_a_gateway_crash_is_finished_by_the_next_statement() {
     ok(&mut c, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }
 
-/// A root connection to the backend `SPRIG_TEST_NEWSHARE_BACKEND` names,
-/// with the schema pattern, when set.
-async fn backend() -> Option<(Conn, String)> {
-    let addr = std::env::var("SPRIG_TEST_NEWSHARE_BACKEND").ok()?;
-    let pw = std::env::var("SPRIG_TEST_NEWSHARE_BACKEND_PASSWORD").ok()?;
-    let like = std::env::var("SPRIG_TEST_NEWSHARE_BACKEND_SCHEMAS").ok()?;
-    let (host, port) = addr.rsplit_once(':').unwrap();
-    let b = Conn::new(
-        OptsBuilder::default()
-            .ip_or_hostname(host)
-            .tcp_port(port.parse().unwrap())
-            .user(Some("root"))
-            .pass(Some(pw)),
-    )
-    .await
-    .expect("backend login");
-    Some((b, like.replace('\'', "")))
-}
-
-/// The states of the granted share `name` in the catalogs matching the
-/// backend's schema pattern, read on the backend (no gateway statement).
-async fn share_states(b: &mut Conn, like: &str, name: &str) -> Vec<String> {
-    let schemas: Vec<String> = b
-        .query(format!(
-            "SELECT TABLE_SCHEMA FROM information_schema.TABLES WHERE TABLE_NAME = 'shares' \
-             AND TABLE_SCHEMA LIKE '{like}'"
-        ))
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    for sc in schemas {
-        let v: Vec<String> = b
-            .exec(
-                format!("SELECT state FROM `{sc}`.shares WHERE name = ? AND role = 'granted'"),
-                (name,),
-            )
-            .await
-            .unwrap();
-        out.extend(v);
-    }
-    out
+/// The parent's dropped shares not yet cleaned up (`dropping` rows), as
+/// the Admin API reads them from its catalog records (`sprigctl space show
+/// -o json` through `SPRIG_TEST_NEWSHARE_CTL`): no statement of the tree.
+fn dropping_shares(ctl: &str, parent: &str) -> Vec<String> {
+    let out = std::process::Command::new(ctl)
+        .args(["-o", "json", "space", "show", "--tenant", parent])
+        .output()
+        .expect("sprigctl wrapper");
+    assert!(
+        out.status.success(),
+        "sprigctl space show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    v["dropping"]
+        .as_array()
+        .expect("the answer lists dropped shares")
+        .iter()
+        .filter_map(|s| s["share"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// The same crash as above, but nobody runs a statement afterwards: the
-/// tree's copy worker finishes the drop by itself, a minute after it
-/// first sees the share `dropping`, and removes the share's row. Checked
-/// on the backend only until the row is gone, so no gateway statement can
-/// have done it. Needs `SPRIG_TEST_NEWSHARE_RESTART`, the backend variables
-/// and a worker.
-#[ignore = "live: needs SPRIG_TEST_NEWSHARE_GATEWAY, SPRIG_TEST_NEWSHARE_PARENT, SPRIG_TEST_NEWSHARE_BACKEND, ...; tools/live/README.md"]
+/// gateway's background sweep (SE1883) finishes the drop by itself, a
+/// minute after it first sees the share `dropping`, and removes the share's
+/// row. Checked through the Admin API only until the row is gone, so no
+/// statement of the tree can have done it. Needs
+/// `SPRIG_TEST_NEWSHARE_RESTART` and `SPRIG_TEST_NEWSHARE_CTL` (a
+/// `sprigctl` wrapper for the deployment).
+#[ignore = "live: needs SPRIG_TEST_NEWSHARE_GATEWAY, SPRIG_TEST_NEWSHARE_PARENT, SPRIG_TEST_NEWSHARE_RESTART, SPRIG_TEST_NEWSHARE_CTL; tools/live/README.md"]
 #[tokio::test]
-async fn a_drop_cut_off_by_a_gateway_crash_is_finished_by_the_copy_worker() {
+async fn a_drop_cut_off_by_a_gateway_crash_is_finished_without_a_statement() {
     let Some(e) = env() else {
         eprintln!("SPRIG_TEST_NEWSHARE_* not set; skipped");
         panic!("live test run without its environment: see tools/live/README.md");
@@ -699,8 +679,11 @@ async fn a_drop_cut_off_by_a_gateway_crash_is_finished_by_the_copy_worker() {
         eprintln!("SPRIG_TEST_NEWSHARE_RESTART not set; skipped");
         return;
     }
-    let Some((mut b, like)) = backend().await else {
-        eprintln!("SPRIG_TEST_NEWSHARE_BACKEND* not set; skipped");
+    let Some(ctl) = std::env::var("SPRIG_TEST_NEWSHARE_CTL")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        eprintln!("SPRIG_TEST_NEWSHARE_CTL not set; skipped");
         return;
     };
     let db = format!("wkdc{}", suffix());
@@ -714,7 +697,9 @@ async fn a_drop_cut_off_by_a_gateway_crash_is_finished_by_the_copy_worker() {
     ok(&mut c, "UPDATE t1 SET v = 'kid ovr' WHERE id = 1").await;
     ok(&mut c, "DELETE FROM t1 WHERE id = 2").await;
     assert_eq!(rows_of(&mut c, &db).await, pairs(&[("1", "kid ovr")]));
-    assert_eq!(share_states(&mut b, &like, &name).await, ["active"]);
+    // (Shares other tests dropped may still be listed: only this one counts.)
+    let before = dropping_shares(&ctl, &e.parent);
+    assert!(!before.contains(&name), "{before:?}");
     // The child holds its override's row lock, so the drop's cleanup waits;
     // the gateway is killed while it does.
     let mut held = conn(&e.addr, &e.child).await;
@@ -738,12 +723,13 @@ async fn a_drop_cut_off_by_a_gateway_crash_is_finished_by_the_copy_worker() {
     let _ = drop.await;
     drop_conns(vec![p, c, held]).await;
     // The drop committed and its cleanup didn't run.
-    assert_eq!(share_states(&mut b, &like, &name).await, ["dropping"]);
+    let after = dropping_shares(&ctl, &e.parent);
+    assert!(after.contains(&name), "{after:?}");
     let started = std::time::Instant::now();
-    let mut left = Vec::new();
+    let mut left = after;
     while started.elapsed() < std::time::Duration::from_secs(150) {
-        left = share_states(&mut b, &like, &name).await;
-        if left.is_empty() {
+        left = dropping_shares(&ctl, &e.parent);
+        if !left.contains(&name) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -752,8 +738,7 @@ async fn a_drop_cut_off_by_a_gateway_crash_is_finished_by_the_copy_worker() {
         "the share's row went after {:.1} s with no statement: {left:?}",
         started.elapsed().as_secs_f64()
     );
-    assert!(left.is_empty(), "still there: {left:?}");
-    std::mem::drop(b);
+    assert!(!left.contains(&name), "still there: {left:?}");
     // The child's override is its own row, and the hide went with the share.
     let mut c = conn(&e.addr, &e.child).await;
     ok(&mut c, &format!("USE {db}")).await;

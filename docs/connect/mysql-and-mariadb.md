@@ -83,29 +83,56 @@ An account with the `token` login method can also log in with a token from the t
 
 | Plugin | Supported | Notes |
 |---|---|---|
-| `caching_sha2_password` | yes | The default on both personas, announced in the greeting |
-| `mysql_native_password` | when the tenant allows it | Off unless `auth.mysql_native_password` is `true` |
+| `caching_sha2_password` | yes | The default on both personas, announced in the greeting. Works without TLS: see below |
+| `mysql_native_password` | when the tenant allows it | Off unless `auth.mysql_native_password` is `true`, as MySQL 8.4 loads it only with `--mysql-native-password=ON` |
+| `sha256_password` | yes, on accounts created with it on 3306 | The password at every login: over TLS, or encrypted with the server's RSA key without TLS |
 | `mysql_clear_password` | over TLS only | Refused with 3159 without TLS |
-| `sha256_password` | no | |
-| `client_ed25519`, `parsec` | no | |
+| `client_ed25519`, `parsec` | no | `CREATE USER ... IDENTIFIED VIA ed25519` gets 1524, as on a MariaDB server without the plugin installed |
 | `auth_gssapi_client`, `authentication_ldap_*` | no | |
 
 When a client starts with another plugin, the gateway sends an authentication switch request to the plugin the account uses. MariaDB clients that start with `mysql_native_password` switch to `caching_sha2_password` this way; MariaDB Connector/J, Connector/C and the `mariadb` command-line client all handle it.
 
-### `caching_sha2_password` needs TLS for the first login
-
-`caching_sha2_password` has two paths. The fast path checks a scramble against a cached hash and works with or without TLS. The full path sends the password itself, which is only safe over TLS. MySQL offers an RSA key exchange for the full path without TLS; **SprigDB doesn't support the RSA key exchange.**
-
-The full path runs at the first login of a user on a gateway, after a password change, and whenever the gateway's cache doesn't hold the user. On a plaintext connection that login fails with 1045 and this hint:
+`CREATE USER` and `ALTER USER` take `IDENTIFIED WITH plugin BY 'password'` (MySQL) and `IDENTIFIED VIA plugin USING PASSWORD('password')` (MariaDB) and set the account's plugin. A plugin SprigDB doesn't have, `mysql_native_password` in a tenant where `auth.mysql_native_password` is off, and `sha256_password` on 3307 get the error both servers give for a plugin they haven't loaded:
 
 ```text
-ERROR 1045 (28000): Access denied for user 'acme.app'@'203.0.113.7' (using password: YES); caching_sha2_password needs TLS for a full authentication (RSA key exchange is not supported): connect with TLS
+ERROR 1524 (HY000): Plugin 'mysql_native_password' is not loaded
 ```
 
-What to do:
+`ALTER USER ... IDENTIFIED BY` without a plugin keeps the account's plugin, as in MySQL. `SHOW CREATE USER` shows it.
 
-- Connect with TLS. This is the default, because both listeners require it.
-- If a client can't use TLS, turn on `mysql_native_password` for its tenant and create the user with that plugin. Native logins don't need the full path.
+### Authentication without TLS
+
+Both servers' rules apply, and SprigDB answers each case as MySQL 8.4 and MariaDB 11.8 do.
+
+`caching_sha2_password` has two paths. The **fast path** checks a scramble against a cache of recent successful logins, and works with or without TLS. The **full path** needs the password itself: over TLS the client sends it, and without TLS it encrypts it with the server's RSA public key (RSA-OAEP).
+
+The full path runs at an account's first login on a gateway, after a password change, after `FLUSH PRIVILEGES`, after the gateway restarts, and when an entry is older than 24 hours. Without TLS, what happens depends on the client:
+
+| Client | Cold login without TLS |
+|---|---|
+| `mariadb` command-line client, MariaDB Connector/C | Asks for the key by itself and logs in |
+| `mysql` command-line client 8.x, libmysqlclient (sysbench, Python's `mysqlclient`) | Logs in with `--get-server-public-key` (`MYSQL_OPT_GET_SERVER_PUBLIC_KEY`) or `--server-public-key-path`. Without either, the client refuses on its own side: `ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.` |
+| MySQL Connector/J | Logs in with `allowPublicKeyRetrieval=true`. Without it: "Public Key Retrieval is not allowed" |
+| MariaDB Connector/J | Logs in with `allowPublicKeyRetrieval=true` |
+
+Once one login of the account has succeeded on the gateway (with TLS, or with the key), later logins take the fast path, so even clients without a key option log in. A wrong password never fills the cache. On a cluster, the gateway that leads the tenant checks its logins, so the cache that counts is the leader's: after the tenant's leadership moves, the next login of each account takes the full path again.
+
+To pin a client to the key (`--server-public-key-path`), read it from `SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'` (`Rsa_public_key` shows the same key, which `sha256_password` uses).
+
+**The RSA key.** By default each gateway uses its own 2048-bit key, generated at its first start and kept in its engine directory, as MySQL keeps `private_key.pem` and `public_key.pem` in its data directory: `keys/private_key.pem` (mode 0600, never logged) and `keys/public_key.pem`. It survives restarts. Clients that ask for the key work with any gateway. A pinned client works only with the gateway whose key it holds, so for pinned clients give every gateway of a DC the same key file:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `tls.caching_sha2_rsa_key` | empty | A PEM RSA private key file (PKCS#1 or unencrypted PKCS#8, 2048 bits or more), the same on every gateway of a DC; read again when it changes. Empty: each gateway's own key |
+| `tls.caching_sha2_auto_generate_rsa_keys` | `true` | MySQL's `caching_sha2_password_auto_generate_rsa_keys`. Off, with no key file: no RSA key, so a full authentication without TLS is refused |
+
+Without a key (the file can't be read, or generation is off), a full authentication without TLS fails with 1045 and this hint:
+
+```text
+ERROR 1045 (28000): Access denied for user 'acme.app'@'203.0.113.7' (using password: YES); a full authentication without TLS needs the server's RSA public key: connect with TLS, or let the client request the key (--get-server-public-key; allowPublicKeyRetrieval=true in Connector/J)
+```
+
+`mysql_native_password` needs no key: its scramble works without TLS. Turn it on for a tenant whose clients can do neither TLS nor the key exchange, and create their users with it:
 
 ```sh
 sprigctl settings set auth.mysql_native_password true --scope tenant:acme --reason "plaintext reporting tool"
@@ -115,7 +142,7 @@ sprigctl settings set auth.mysql_native_password true --scope tenant:acme --reas
 CREATE USER 'report' IDENTIFIED WITH mysql_native_password BY 's3cret-Passw0rd';
 ```
 
-Options such as `--get-server-public-key` and `allowPublicKeyRetrieval=true` don't help: the gateway refuses the key request in the same way.
+The listeners require TLS by default (`listener.mysql.tls`, `listener.mariadb.tls`), so all of this matters only where an operator has set them to `optional` or `off`. With `optional`, libmysqlclient uses TLS when it's offered even with sysbench's `--mysql-ssl=off`.
 
 ### What a login checks
 
@@ -348,12 +375,13 @@ ALTER TABLE ranges RENAME COLUMN lo TO low;
 |---|---|---|---|
 | 1040 | `ER_CON_COUNT_ERROR` | The gateway has `gateway.max_connections` connections | Retry, or add gateways |
 | 1043 | `ER_HANDSHAKE_ERROR` | TLS requested on a listener with TLS `off` | Connect without TLS, or change the listener |
-| 1045 | `ER_ACCESS_DENIED_ERROR` | Wrong credentials, or a full `caching_sha2_password` login without TLS | Check the login name `tenant.user`; use TLS |
+| 1045 | `ER_ACCESS_DENIED_ERROR` | Wrong credentials, or a full authentication without TLS on a gateway without an RSA key | Check the login name `tenant.user`; use TLS |
 | 1047 | `ER_UNKNOWN_COM_ERROR` | An unsupported protocol command | |
 | 1227 | `ER_SPECIFIC_ACCESS_DENIED_ERROR` | Replication or server-administration commands; `SET GLOBAL` without `SYSTEM_VARIABLES_ADMIN`, or of a variable a tenant can't set | |
 | 1243 | `ER_UNKNOWN_STMT_HANDLER` | `EXECUTE` or `DEALLOCATE PREPARE` of a name the session hasn't prepared | `PREPARE` it first |
 | 1251 | `ER_NOT_SUPPORTED_AUTH_MODE` | A client without 4.1 authentication | Upgrade the client |
 | 1317 | `ER_QUERY_INTERRUPTED` | `KILL QUERY` stopped the statement | |
+| 1524 | `ER_PLUGIN_IS_NOT_LOADED` | `IDENTIFIED WITH` or `VIA` a plugin SprigDB doesn't have, `mysql_native_password` while the tenant's `auth.mysql_native_password` is off, or `sha256_password` on 3307 | Use `caching_sha2_password`, or turn on `auth.mysql_native_password` |
 | 3159 | `ER_SECURE_TRANSPORT_REQUIRED` | No TLS on a listener that requires it | Enable TLS in the client |
 | 3948 / 4166 | Local files disabled | `LOAD DATA LOCAL` without the client option, or with `sql.local_infile` off | Enable local files in the client |
 | 39000 | `ER_SPRIG_GATEWAY_DRAINING` | The gateway is shutting down | Reconnect |

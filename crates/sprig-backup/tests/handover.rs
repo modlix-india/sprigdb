@@ -4,7 +4,8 @@
 //! no range twice, and a restore across the handover is whole. (One
 //! engine stands for both nodes: `leads` says which role the service
 //! plays, and the floor is set back to what a follower's last head read
-//! would have left.)
+//! would have left.) A follower that can't read the head holds no floor
+//! (SE1536).
 
 #![allow(clippy::unwrap_used, clippy::many_single_char_names)]
 
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{Dir, backup_cfg, commit, get, key, open_engine, settle};
 use sprig_backup::archive::{ArchiveConfig, read_head, segments};
-use sprig_backup::service::BackupService;
+use sprig_backup::service::{BackupService, Policy};
 use sprig_engine::{StoreKind, UnitId};
 
 const T: u64 = 7;
@@ -100,6 +101,61 @@ fn a_new_leader_continues_after_the_head_with_no_gap_and_no_overlap() {
     for i in 0..400u32 {
         assert_eq!(get(&e, &key(9, i)), get(&e, &key(T, i)), "key {i}");
     }
+}
+
+/// SE1536: when the default location is this node's own directory (no
+/// shared location), a follower can never read the leader's head there, so
+/// it holds no archive floor for a tenant archiving to it (its log isn't
+/// kept for 1 GiB or an hour, SE1150); a tenant with its own location keeps
+/// the follower floor, and with a shared default every tenant does.
+#[test]
+fn a_follower_holds_no_floor_for_a_tenant_on_its_own_directory() {
+    const U: u64 = 8;
+    let d = Dir::new("follower-local");
+    let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+    let mut cfg = backup_cfg(&d);
+    cfg.archive = ArchiveConfig {
+        follow_every: std::time::Duration::ZERO,
+        ..ArchiveConfig::default()
+    };
+    cfg.leads = Some(Arc::new(|_| false));
+    let own = d.0.join("own").display().to_string();
+    cfg.policy = Arc::new(move |t| {
+        Ok(Policy {
+            location: if t == U { own.clone() } else { String::new() },
+            ..Policy::default()
+        })
+    });
+    let mut local = cfg.clone();
+    local.default_is_local = true;
+    let svc = BackupService::open(e.clone(), local, Arc::new(common::TestKeys)).unwrap();
+    for round in 0..3u32 {
+        for i in 0..20u32 {
+            commit(&e, &[(key(T, round * 100 + i), Some("t".into()))]);
+            commit(&e, &[(key(U, round * 100 + i), Some("u".into()))]);
+        }
+        settle(&e, T);
+        settle(&e, U);
+        let p = svc.archive_pass(false).unwrap();
+        assert_eq!(
+            (p.segments, p.followed, p.floors_let_go),
+            (0, 2, 0),
+            "{p:?}"
+        );
+        assert_eq!(e.log_floor_of(UnitId(T), "backup"), None, "round {round}");
+        assert!(
+            e.log_floor_of(UnitId(U), "backup").is_some(),
+            "round {round}"
+        );
+    }
+
+    // The same node with a shared default location holds T's log too.
+    drop(svc);
+    let svc = BackupService::open(e.clone(), cfg, Arc::new(common::TestKeys)).unwrap();
+    commit(&e, &[(key(T, 1000), Some("t".into()))]);
+    settle(&e, T);
+    svc.archive_pass(false).unwrap();
+    assert!(e.log_floor_of(UnitId(T), "backup").is_some());
 }
 
 #[test]

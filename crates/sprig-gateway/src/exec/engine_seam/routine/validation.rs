@@ -25,6 +25,10 @@
 //!         39863 m (MongoDB shows 121); any other error as it is
 //! ```
 //!
+//! A validation `ON` a name that is no table of the database but a
+//! collection of the MongoDB database of the same name binds the
+//! collection's writes instead ([`doc`], ER-906).
+//!
 //! Every writer meets them: SQL on both ports (text and prepared), HTTP's
 //! `Sql.Execute`, and logic code called from MongoDB (`sprigCall`), Redis
 //! (`FCALL`) or HTTP, whose `db` statements go through a session. A
@@ -49,6 +53,10 @@ use sprig_logic::engine::kirun::Host;
 use sprig_logic::engine::outbound::HttpOutbound;
 use sprig_logic::engine::{ParamTy, Program, ScriptSig};
 use tokio::sync::mpsc;
+
+mod doc;
+
+pub(crate) use doc::{DocHook, init as doc_init, sql_error_of as doc_sql_error};
 
 use super::{Datum, ExecCtx, ObjectId, PassSession, Result, SprigError, database_key};
 use crate::engine::table::TableDef;
@@ -133,6 +141,7 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 /// (after this node's own logic DDL).
 fn invalidate(tenant: u64) {
     cache().remove(&tenant);
+    doc::invalidate(tenant);
 }
 
 /// Runs `fut` with `vals` as the validations its writes check.
@@ -544,15 +553,7 @@ impl PassSession {
         decl: Declaration,
         db: &str,
     ) -> Result<Vec<String>> {
-        if decl.tier == TierPref::Mariadb {
-            return Err(SprigError::new(
-                SprigCode::LogicTierUnavailable,
-                format!(
-                    "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where code \
-                     runs on the engine tier"
-                ),
-            ));
-        }
+        decl.tier.refuse_mariadb()?;
         let t = decl
             .table
             .clone()
@@ -582,14 +583,30 @@ impl PassSession {
                 &object_key(ObjectKind::Table, &t.name, lctn),
             )
             .filter(|o| o.state == ObjectState::Active)
-            .cloned()
-            .ok_or_else(|| {
-                SprigError::standard(
-                    1146,
-                    *b"42S02",
-                    format!("Table '{db}.{}' doesn't exist", t.name),
+            .cloned();
+        // No table of that name, or the catalog's object of a collection
+        // (`mongo::collcat`): a collection of the MongoDB database of the
+        // same name (ER-906).
+        let Some(o) = o.filter(|o| o.kind != ObjectKind::Collection) else {
+            let coll = crate::node_engine::engine().ok().and_then(|eng| {
+                crate::engine::collection::find(
+                    &eng,
+                    ts.tenant.0,
+                    row.db_id,
+                    &row.name,
+                    &t.name,
+                    lctn,
                 )
-            })?;
+            });
+            if let Some(coll) = coll {
+                return Box::pin(self.logic_deploy_doc_validation(decl, &row, &coll)).await;
+            }
+            return Err(SprigError::standard(
+                1146,
+                *b"42S02",
+                format!("Table '{db}.{}' doesn't exist", t.name),
+            ));
+        };
         let def = crate::engine::catalog::of(&catalog)
             .and_then(|e| e.tables.get(&o.object_id))
             .and_then(|p| p.as_ref().as_ref().ok())

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end smoke test of charts/sprigdb on a local kind cluster.
+# End-to-end smoke test of charts/sprigdb on a local kind cluster: the
+# storage engine nodes (node.enabled), the controllers, etcd and a worker.
 #
 #   deploy/kind/smoke.sh                 # every phase
 #   SMOKE_PHASES="lint install" deploy/kind/smoke.sh
@@ -7,45 +8,50 @@
 # Phases (in this order; SMOKE_PHASES picks a subset, each phase after
 # "install" needs the release it leaves behind):
 #   lint      helm lint and helm template: the defaults, every listener and
-#             clientTls on, and the render-time refusals.
-#   install   kind cluster, images, certificates, a test MariaDB, then
-#             helm install with values-smoke.yaml (TLS on, every optional
-#             listener on, two controllers).
+#             clientTls on, values-smoke.yaml (engine nodes in place of the
+#             gateway Deployment), and the render-time refusals.
+#   install   kind cluster, image, certificates (the node's Raft
+#             certificate too), then helm install with values-smoke.yaml
+#             (TLS on, every optional listener on, one engine node, two
+#             controllers).
 #   admin     the controller StatefulSet and its headless Service, each
 #             controller's registered Admin address, HTTPS with
-#             `sprigctl --ca-file`, the NetworkPolicy on the Admin port.
-#   clients   a cluster registered, a tenant made, logins on the MySQL and
-#             MariaDB ports, the Service's ports, and REST, gRPC, Redis,
-#             Bolt, Kafka and AMQP (TLS and plain) clients.
+#             `sprigctl --ca-file`, the NetworkPolicy on the Admin port;
+#             the engine node StatefulSet and the node in the registry.
+#   clients   a tenant and its login made with sprigctl (as
+#             tools/live/stack.sh makes them), logins on the MySQL and
+#             MariaDB ports, the node Service's ports, and REST, gRPC,
+#             Redis, Bolt, Kafka and AMQP (TLS and plain) clients; Kafka's
+#             broker address and a KILL from another session.
 #   mtls      helm upgrade with a client CA and client_cert required on the
 #             MySQL port: with a client certificate a login works, without
 #             one it is refused; a hand-set client_cert survives an upgrade
-#             without clientCa.
-#   metrics   the controller, gateway and worker telemetry Services and
-#             each pod's /metrics.
-#   upgrade   a fresh install of the previous chart layout (controllers as a
-#             Deployment, plain-HTTP Admin API), then helm upgrade to this
-#             chart: the StatefulSet replaces the Deployment, the data stays.
+#             without clientCa. The node pod is replaced by hand for the new
+#             mounts (the StatefulSet's updateStrategy is OnDelete), and the
+#             data is still there after.
+#   metrics   the controller, node and worker telemetry Services and each
+#             pod's /metrics.
 #
 # cert-manager, trust-manager and Prometheus Operator are not installed:
 # stub CRDs (stub-crds.yaml) take their objects, and the
 # script makes the Secrets each Certificate names with openssl, from the
 # chart's own rendered Certificates (names, subject, DNS names).
 #
-# Needs: docker, kind, helm, kubectl, openssl, jq, git (read-only: the
-# previous chart comes from `git archive`). Images: the SprigDB image
-# ($SMOKE_IMAGE; built with deploy/compose-vm/build-image.sh when missing
-# and SMOKE_BUILD=1), mariadb:11.8, quay.io/coreos/etcd:v3.6.5 and
-# node:22-bookworm-slim (pulled by docker when missing).
+# Needs: docker, kind, helm, kubectl, openssl, jq. Images: the SprigDB
+# image ($SMOKE_IMAGE; built with deploy/kind/image/build.sh when missing
+# and SMOKE_BUILD=1), mariadb:11.8 (only its mariadb command-line client,
+# in a test pod), quay.io/coreos/etcd:v3.6.5 and node:22-bookworm-slim
+# (pulled by docker when missing).
 #
 # Environment:
 #   SMOKE_CLUSTER   kind cluster name (sprigdb-smoke); created when missing,
 #                   deleted at the end unless SMOKE_KEEP=1 or it existed.
 #   SMOKE_IMAGE     the SprigDB image (sprigdb:kind-smoke).
 #   SMOKE_BUILD     1: build SMOKE_IMAGE when it is missing.
+#   SMOKE_BIN       for SMOKE_BUILD: a directory with release builds of
+#                   sprigdb and sprigctl (unset: build.sh runs cargo here).
 #   SMOKE_NODE_IMAGE kind's node image (kindest/node:v1.36.4).
 #   SMOKE_NODE_MEMORY cap on the kind node container (6g).
-#   SMOKE_OLD_REF   git ref of the previous chart layout (38e7122).
 #   SMOKE_WORK      work directory (a new temporary one).
 #   KIND, HELM, KUBECTL  the binaries (from PATH).
 #
@@ -61,8 +67,7 @@ KUBECTL=${KUBECTL:-kubectl}
 cluster=${SMOKE_CLUSTER:-sprigdb-smoke}
 image=${SMOKE_IMAGE:-sprigdb:kind-smoke}
 node_image=${SMOKE_NODE_IMAGE:-kindest/node:v1.36.4}
-old_ref=${SMOKE_OLD_REF:-38e7122}
-phases=${SMOKE_PHASES:-lint install admin clients mtls metrics upgrade}
+phases=${SMOKE_PHASES:-lint install admin clients mtls metrics}
 work=${SMOKE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sprig-kind-smoke.XXXXXX")}
 mkdir -p "$work"
 ns=sprigdb
@@ -70,7 +75,8 @@ dc=kind1
 chart=$repo/charts/sprigdb
 values=$here/values-smoke.yaml
 kcfg=$work/kubeconfig
-gw=sprigdb-gateway.$ns.svc
+# The engine nodes' client Service.
+svc=sprigdb-node.$ns.svc
 ctl_svc=sprigdb-controller.$ns.svc
 tenant=smoke
 user=app
@@ -87,44 +93,43 @@ k() { "$KUBECTL" --kubeconfig "$kcfg" -n "$ns" "$@"; }
 h() { "$HELM" --kubeconfig "$kcfg" -n "$ns" "$@"; }
 # Runs a command in one of the test pods.
 in_ctl() { k exec smoke-ctl -- "$@"; }
-in_node() { k exec smoke-node -- "$@"; }
+in_js() { k exec smoke-js -- "$@"; }
 in_sql() { k exec smoke-sql -- "$@"; }
 # sprigctl through the controller Service; a call only the DC leader serves
 # is refused elsewhere with 39504 naming the leader, and is then sent to
 # the leader's own name under the headless Service (as the settings Job
-# does). SMOKE_ADMIN_SCHEME=http for the previous chart's plain Admin API.
+# does).
 sprigctl() {
-    local s=${SMOKE_ADMIN_SCHEME:-https} out leader
-    local tls=(--ca-file /ca/ca.crt)
-    [[ $s == http ]] && tls=()
-    if out=$(in_ctl sprigctl --endpoint "$s://$ctl_svc:7480" ${tls[@]+"${tls[@]}"} "$@" 2>&1); then
+    local out leader
+    if out=$(in_ctl sprigctl --endpoint "https://$ctl_svc:7480" --ca-file /ca/ca.crt "$@" 2>&1); then
         [[ -z $out ]] || printf '%s\n' "$out"
         return 0
     fi
     leader=$(sed -n 's/.*send the request to the leader, \([A-Za-z0-9._-]*\).*/\1/p' <<<"$out" | head -1)
     if [[ -n $leader ]]; then
-        if [[ $s == https ]]; then
-            in_ctl sprigctl --endpoint "$s://$leader.sprigdb-controller-pods.$ns.svc:7480" ${tls[@]+"${tls[@]}"} "$@" 2>&1
-            return
-        fi
-        # The previous layout's controllers have no names other pods
-        # resolve: try the Service again until it lands on the leader.
-        local i
-        for i in $(seq 1 12); do
-            out=$(in_ctl sprigctl --endpoint "$s://$ctl_svc:7480" "$@" 2>&1) && { printf '%s\n' "$out"; return 0; }
-            grep -q 'send the request to the leader' <<<"$out" || break
-        done
+        in_ctl sprigctl --endpoint "https://$leader.sprigdb-controller-pods.$ns.svc:7480" --ca-file /ca/ca.crt "$@" 2>&1
+        return
     fi
     printf '%s\n' "$out"
     return 1
 }
 pw_file=$work/app-password
 
-for b in docker "$KIND" "$HELM" "$KUBECTL" openssl jq git; do
+for b in docker "$KIND" "$HELM" "$KUBECTL" openssl jq; do
     command -v "$b" >/dev/null || die "$b is not on PATH"
 done
 
 # --- lint -------------------------------------------------------------------------
+
+# One rendered object: <file> <kind> <name> -> its YAML (empty when absent).
+rendered() {
+    awk -v k="kind: $2" -v n="  name: $3" '
+        /^---/ { if (m && f) printf "%s", buf; buf = ""; m = 0; f = 0; next }
+        { buf = buf $0 "\n" }
+        $0 == k { m = 1 }
+        $0 == n { f = 1 }
+        END { if (m && f) printf "%s", buf }' "$1"
+}
 
 phase_lint() {
     say "helm lint and helm template"
@@ -160,6 +165,22 @@ EOF
         if [[ $ports == 10 && $n == 10 ]]; then pass "helm template (all listeners, clientTls)" "10 Service ports, 10 client_cert settings"
         else bad "helm template (all listeners, clientTls)" "Service ports $ports, client_cert settings $n (want 10, 10)"; fi
     else bad "helm template (all listeners, clientTls)" "$(cat "$work/all-on.out")"; fi
+    # The engine nodes take the gateway Deployment's place: their Service
+    # publishes every listener, their pods mount the client certificate,
+    # and their certificate names each pod's registered address.
+    if "$HELM" template sprigdb "$chart" -n "$ns" -f "$values" >"$work/smoke.out" 2>&1; then
+        local sts nsvc cert why=()
+        sts=$(rendered "$work/smoke.out" StatefulSet sprigdb-node)
+        nsvc=$(rendered "$work/smoke.out" Service sprigdb-node | grep -c 'port:')
+        cert=$(rendered "$work/smoke.out" Certificate sprigdb-node-tls)
+        [[ -n $sts ]] || why+=("no StatefulSet sprigdb-node")
+        grep -q 'name: client-tls' <<<"$sts" || why+=("node pods without client-tls")
+        [[ -z $(rendered "$work/smoke.out" Deployment sprigdb-gateway) ]] || why+=("a gateway Deployment")
+        [[ $nsvc == 10 ]] || why+=("Service sprigdb-node has $nsvc ports (want 10)")
+        grep -q "\*.sprigdb-node-pods.$ns.svc" <<<"$cert" || why+=("no Certificate sprigdb-node-tls naming *.sprigdb-node-pods")
+        if [[ ${#why[@]} == 0 ]]; then pass "helm template (values-smoke.yaml)" "node StatefulSet, 10 Service ports, node certificate, no gateway Deployment"
+        else bad "helm template (values-smoke.yaml)" "$(printf '%s; ' "${why[@]}")"; fi
+    else bad "helm template (values-smoke.yaml)" "$(cat "$work/smoke.out")"; fi
     if out=$("$HELM" template t "$chart" -n "$ns" --set tls.enabled=false 2>&1); then
         bad "refuses plain Admin API" "rendered without allowPlain"
     elif grep -q allowPlain <<<"$out"; then pass "refuses plain Admin API" "names controller.adminApi.allowPlain"
@@ -212,12 +233,27 @@ certificates_for() {
 ensure_image() {
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         [[ ${SMOKE_BUILD:-0} == 1 ]] || die "image $image is missing (set SMOKE_BUILD=1 to build it)"
-        "$repo/deploy/compose-vm/build-image.sh" "$image" "$repo" || die "image build failed"
+        "$here/image/build.sh" "$image" ${SMOKE_BIN:+"$SMOKE_BIN"} || die "image build failed"
     fi
     local i
     for i in mariadb:11.8 quay.io/coreos/etcd:v3.6.5 node:22-bookworm-slim; do
         docker image inspect "$i" >/dev/null 2>&1 || docker pull -q "$i" >/dev/null || die "pull $i"
     done
+}
+
+# Loads a docker image into the kind node. With Docker's containerd image
+# store a pulled multi-platform image holds only this machine's platform,
+# and `kind load docker-image` fails on the missing ones ("content digest
+# ... not found"): then save that one platform and load the archive.
+load_image() {
+    "$KIND" load docker-image --name "$cluster" "$1" >/dev/null 2>&1 && return 0
+    local platform
+    platform=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$1") || return 1
+    docker save --platform "$platform" -o "$work/image.tar" "$1" &&
+        "$KIND" load image-archive --name "$cluster" "$work/image.tar" >/dev/null
+    local rc=$?
+    rm -f "$work/image.tar"
+    return $rc
 }
 
 test_pods() {
@@ -246,12 +282,12 @@ spec:
 apiVersion: v1
 kind: Pod
 metadata:
-  name: smoke-node
+  name: smoke-js
   labels: {app.kubernetes.io/name: sprigdb, app.kubernetes.io/component: smoke}
 spec:
   enableServiceLinks: false
   containers:
-    - name: node
+    - name: js
       image: node:22-bookworm-slim
       imagePullPolicy: Never
       command: [sleep, infinity]
@@ -265,7 +301,8 @@ spec:
 apiVersion: v1
 kind: Pod
 metadata:
-  # No chart labels: a client outside SprigDB.
+  # No chart labels: a client outside SprigDB. Only the image's mariadb
+  # command-line client runs here.
   name: smoke-sql
 spec:
   enableServiceLinks: false
@@ -281,7 +318,7 @@ spec:
     - {name: ca, configMap: {name: sprigdb-ca-bundle}}
     - {name: cc, secret: {secretName: smoke-client-cert}}
 EOF
-    k wait --for=condition=Ready pod/smoke-ctl pod/smoke-node pod/smoke-sql --timeout=180s >/dev/null || die "test pods not ready"
+    k wait --for=condition=Ready pod/smoke-ctl pod/smoke-js pod/smoke-sql --timeout=180s >/dev/null || die "test pods not ready"
 }
 
 phase_install() {
@@ -306,7 +343,7 @@ EOF
     fi
     local i
     for i in "$image" mariadb:11.8 quay.io/coreos/etcd:v3.6.5 node:22-bookworm-slim; do
-        "$KIND" load docker-image --name "$cluster" "$i" >/dev/null || die "kind load $i"
+        load_image "$i" || die "kind load $i"
     done
     # The chart's image reference must name the image as loaded.
     image_values=(--set "image.repository=${image%:*}" --set "image.tag=${image##*:}")
@@ -315,7 +352,6 @@ EOF
     "$KUBECTL" --kubeconfig "$kcfg" create namespace "$ns" --dry-run=client -o yaml |
         "$KUBECTL" --kubeconfig "$kcfg" apply -f - >/dev/null
     "$KUBECTL" --kubeconfig "$kcfg" apply -f "$here/stub-crds.yaml" >/dev/null
-    "$KUBECTL" --kubeconfig "$kcfg" apply -f "$chart/crds" >/dev/null
     "$KUBECTL" --kubeconfig "$kcfg" wait --for=condition=Established crd --all --timeout=60s >/dev/null
     if [[ ! -f $work/ca.crt ]]; then
         openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/ca.key" 2>/dev/null
@@ -332,40 +368,30 @@ EOF
         printf 'extendedKeyUsage=clientAuth\nbasicConstraints=critical,CA:FALSE\n' >"$work/client.ext"
         openssl x509 -req -in "$work/client.csr" -CA "$work/client-ca.crt" -CAkey "$work/client-ca.key" \
             -CAcreateserial -days 30 -sha256 -extfile "$work/client.ext" -out "$work/client.crt" 2>/dev/null
-        # A client certificate from a CA the gateway doesn't trust.
+        # A client certificate from a CA the node doesn't trust.
         sign "$work/stranger" "/CN=stranger" "DNS:stranger"
         openssl rand -hex 16 >"$pw_file"
     fi
     k create configmap sprigdb-ca-bundle --from-file=ca.crt="$work/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
     certificates_for "$chart"
-    sign "$work/gateway-public" "/O=sprigdb smoke/CN=$gw" \
-        "DNS:sprigdb-gateway,DNS:$gw,DNS:$gw.cluster.local,DNS:*.sprigdb-gateway-pods.$ns.svc,DNS:localhost,IP:127.0.0.1"
-    tls_secret smoke-gateway-public-tls "$work/gateway-public"
-    sign "$work/mariadb" "/CN=smoke-mariadb" "DNS:smoke-mariadb,DNS:smoke-mariadb.$ns.svc"
-    tls_secret smoke-mariadb-tls "$work/mariadb"
+    # The certificate clients see (gateway.clientTls): the node Service
+    # and each node's registered address, where Kafka's metadata sends
+    # clients.
+    sign "$work/node-public" "/O=sprigdb smoke/CN=$svc" \
+        "DNS:sprigdb-node,DNS:$svc,DNS:$svc.cluster.local,DNS:*.sprigdb-node-pods.$ns.svc,DNS:localhost,IP:127.0.0.1"
+    tls_secret smoke-node-public-tls "$work/node-public"
+    # Raft's mutual TLS (node.raftTlsSecret): node 1's certificate names
+    # it node-1 (its first DNS name).
+    sign "$work/raft-node-1" "/CN=node-1" "DNS:node-1"
+    k create secret generic sprigdb-node-raft-tls --from-file=ca.pem="$work/ca.crt" \
+        --from-file=node.pem="$work/raft-node-1.crt" --from-file=node-key.pem="$work/raft-node-1.key" \
+        --dry-run=client -o yaml | k apply -f - >/dev/null
     k create secret generic smoke-client-ca --from-file=ca.crt="$work/client-ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
     k create secret generic smoke-client-cert --from-file=tls.crt="$work/client.crt" --from-file=tls.key="$work/client.key" \
         --from-file=stranger.crt="$work/stranger.crt" --from-file=stranger.key="$work/stranger.key" \
         --dry-run=client -o yaml | k apply -f - >/dev/null
-    k create configmap smoke-js --from-file=smoke.mjs="$repo/deploy/compose-vm/smoke/smoke.mjs" \
+    k create configmap smoke-js --from-file=smoke.mjs="$here/smoke.mjs" \
         --from-file=amqp-plain.mjs="$here/amqp-plain.mjs" --dry-run=client -o yaml | k apply -f - >/dev/null
-
-    say "test MariaDB (external single-node cluster)"
-    if ! k get secret smoke-mariadb-pw >/dev/null 2>&1; then
-        k create secret generic smoke-mariadb-pw --from-literal=root="$(openssl rand -hex 16)" \
-            --from-literal=ctl="$(openssl rand -hex 16)" --from-literal=repl="$(openssl rand -hex 16)" >/dev/null
-    fi
-    local ctlpw replpw
-    ctlpw=$(k get secret smoke-mariadb-pw -o jsonpath='{.data.ctl}' | base64 -d)
-    replpw=$(k get secret smoke-mariadb-pw -o jsonpath='{.data.repl}' | base64 -d)
-    # The controllers, workers and gateways mount this Secret at
-    # /etc/sprigdb/creds.
-    printf '[sprig_ctl]\nuser = "sprig_ctl"\npassword = "%s"\ntls = "verify"\nca_file = "/etc/sprigdb/ca/ca.crt"\n[sprig_repl]\npassword = "%s"\ntls = "verify"\nca_file = "/etc/sprigdb/ca/ca.crt"\n' \
-        "$ctlpw" "$replpw" >"$work/smoke1.toml"
-    k create secret generic sprigdb-cluster-credentials --from-file=smoke1.toml="$work/smoke1.toml" \
-        --dry-run=client -o yaml | k apply -f - >/dev/null
-    k apply -f "$here/mariadb.yaml" >/dev/null
-    k rollout status statefulset/smoke-mariadb --timeout=300s >/dev/null || die "test MariaDB not ready"
 
     say "helm install"
     local t0=$SECONDS
@@ -383,18 +409,18 @@ EOF
 
 phase_admin() {
     say "controllers: StatefulSet, headless Service, Admin API over HTTPS"
-    local kind svc
+    local kind svcs
     kind=$(k get statefulset sprigdb-controller -o jsonpath='{.spec.serviceName}/{.status.readyReplicas}/{.spec.replicas}' 2>&1)
     if [[ $kind == sprigdb-controller-pods/2/2 ]]; then pass "controller StatefulSet" "serviceName sprigdb-controller-pods, 2/2 ready"
     else bad "controller StatefulSet" "$kind"; fi
     if k get deployment sprigdb-controller >/dev/null 2>&1; then bad "no controller Deployment" "still there"; else pass "no controller Deployment"; fi
-    svc=$(k get svc sprigdb-controller-pods -o jsonpath='{.spec.clusterIP} {.spec.publishNotReadyAddresses} {.spec.ports[*].port}')
-    if [[ $svc == "None true 7480 9180" ]]; then pass "headless Service sprigdb-controller-pods" "$svc"; else bad "headless Service sprigdb-controller-pods" "$svc"; fi
+    svcs=$(k get svc sprigdb-controller-pods -o jsonpath='{.spec.clusterIP} {.spec.publishNotReadyAddresses} {.spec.ports[*].port}')
+    if [[ $svcs == "None true 7480 9180" ]]; then pass "headless Service sprigdb-controller-pods" "$svcs"; else bad "headless Service sprigdb-controller-pods" "$svcs"; fi
 
     # Each controller's registration in the DC tier.
     local etcd=(k exec sprigdb-etcd-dc-0 -- etcdctl --endpoints="https://sprigdb-etcd-dc-0.sprigdb-etcd-dc.$ns.svc:2379"
         --cacert=/etc/etcd/ca/ca.crt --cert=/etc/etcd/tls/tls.crt --key=/etc/etcd/tls/tls.key)
-    local regs i want got
+    local regs i want got out
     regs=$("${etcd[@]}" get --prefix "" 2>&1 | grep -a -A1 'controllers/sprigdb-controller-' | grep -a -v '^--$')
     printf '%s\n' "$regs" >"$work/controller-registrations.txt"
     for i in 0 1; do
@@ -408,7 +434,6 @@ phase_admin() {
         else bad "Admin API at controller-$i's address" "${out:0:300}"; fi
     done
 
-    local out
     if out=$(sprigctl dc list 2>&1) && grep -q "$dc" <<<"$out"; then pass "sprigctl --ca-file dc list" "$(tr -s ' \n' ' ' <<<"$out" | cut -c1-80)"
     else bad "sprigctl --ca-file dc list" "${out:0:300}"; fi
     if out=$(in_ctl sprigctl --endpoint "https://$ctl_svc:7480" dc list 2>&1); then
@@ -421,6 +446,21 @@ phase_admin() {
     if in_sql timeout 5 bash -c "</dev/tcp/$ctl_svc/7480" 2>/dev/null; then
         bad "NetworkPolicy closes 7480 to other pods" "an unlabelled pod connected (CNI without NetworkPolicy?)"
     else pass "NetworkPolicy closes 7480 to other pods"; fi
+
+    say "engine node: StatefulSet, registry"
+    kind=$(k get statefulset sprigdb-node -o jsonpath='{.spec.serviceName}/{.status.readyReplicas}/{.spec.replicas}' 2>&1)
+    if [[ $kind == sprigdb-node-pods/1/1 ]]; then pass "node StatefulSet" "serviceName sprigdb-node-pods, 1/1 ready"
+    else bad "node StatefulSet" "$kind"; fi
+    if k get deployment sprigdb-gateway >/dev/null 2>&1; then bad "no gateway Deployment" "still there"; else pass "no gateway Deployment"; fi
+    # The node registers for placement and reports ready.
+    local ok=0
+    for i in $(seq 1 30); do
+        out=$(sprigctl -o json node list 2>&1)
+        jq -e '.[] | select(.id == 1 and .state == "active" and .ready == true)' <<<"$out" >/dev/null 2>&1 && { ok=1; break; }
+        sleep 2
+    done
+    if [[ $ok == 1 ]]; then pass "node 1 in the registry" "$(jq -c '.[] | select(.id == 1) | {id, state, ready, version}' <<<"$out")"
+    else bad "node 1 in the registry" "${out:0:300}"; fi
 }
 
 # --- clients ----------------------------------------------------------------------
@@ -428,26 +468,27 @@ phase_admin() {
 sql() { # <port> [mariadb client options...] -e <sql>
     local port=$1
     shift
-    in_sql mariadb -h "$gw" -P "$port" -u "$login" "-p$(cat "$pw_file")" --ssl --ssl-ca=/ca/ca.crt \
+    in_sql mariadb -h "$svc" -P "$port" -u "$login" "-p$(cat "$pw_file")" --ssl --ssl-ca=/ca/ca.crt \
         --ssl-verify-server-cert -N -B "$@" 2>&1
 }
 
 phase_clients() {
-    say "cluster, tenant, logins"
-    local out
-    if ! sprigctl -o json cluster list 2>/dev/null | jq -e '.clusters[]? | select(.name == "smoke1")' >/dev/null; then
-        out=$(sprigctl -o json cluster register smoke1 --dc "$dc" --topology single \
-            --node "smoke-mariadb.$ns.svc:3306" --credentials file:/etc/sprigdb/creds/smoke1.toml \
-            --memory-gb 1 --storage-gb 2 --yes 2>&1)
-        if jq -e '.cluster.cluster_id' <<<"$out" >/dev/null 2>&1; then pass "cluster register (TLS verified)" "$(jq -r '.cluster.cluster_id' <<<"$out")"
-        else bad "cluster register (TLS verified)" "${out:0:400}"; return 1; fi
-    fi
-    out=$(sprigctl tenant create "$tenant" --yes) || grep -qi 'exists' <<<"$out" || { bad "tenant create" "${out:0:300}"; return 1; }
-    out=$(sprigctl tenant user add "$tenant" "$user" --password "$(cat "$pw_file")" --if-not-exists --yes) ||
-        { bad "tenant user add" "${out:0:300}"; return 1; }
+    say "tenant and login"
+    local out i ok=0
+    out=$(sprigctl tenant create "$tenant" --yes 2>&1) || grep -qi 'exists' <<<"$out" || { bad "tenant create" "${out:0:300}"; return 1; }
+    # The tenant's unit may still be starting on the node: retry a while.
+    for i in $(seq 1 20); do
+        out=$(sprigctl tenant user add "$tenant" "$user" --password "$(cat "$pw_file")" --if-not-exists --yes 2>&1) && { ok=1; break; }
+        sleep 2
+    done
+    [[ $ok == 1 ]] || { bad "tenant user add" "${out:0:300}"; return 1; }
     pass "tenant $tenant, user $login"
 
-    out=$(sql 3306 -e "CREATE DATABASE IF NOT EXISTS smoke_db; CREATE TABLE IF NOT EXISTS smoke_db.t (id INT PRIMARY KEY, v VARCHAR(20)); REPLACE INTO smoke_db.t VALUES (1,'mysql'),(2,'persona'); SELECT COUNT(*) FROM smoke_db.t; SELECT @@version")
+    for i in $(seq 1 20); do
+        out=$(sql 3306 -e "CREATE DATABASE IF NOT EXISTS smoke_db; CREATE TABLE IF NOT EXISTS smoke_db.t (id INT PRIMARY KEY, v VARCHAR(20)); REPLACE INTO smoke_db.t VALUES (1,'mysql'),(2,'persona'); SELECT COUNT(*) FROM smoke_db.t; SELECT @@version")
+        [[ $(sed -n 1p <<<"$out") == 2 ]] && break
+        sleep 3
+    done
     if [[ $(sed -n 1p <<<"$out") == 2 ]]; then pass "MySQL login (3306, TLS)" "2 rows, version $(sed -n 2p <<<"$out")"
     else bad "MySQL login (3306, TLS)" "${out:0:300}"; fi
     out=$(sql 3307 -e "SELECT GROUP_CONCAT(v ORDER BY id) FROM smoke_db.t; SELECT @@version")
@@ -456,50 +497,45 @@ phase_clients() {
     # Bolt's default graph and AMQP's vhost / live in these databases.
     sql 3306 -e "CREATE DATABASE IF NOT EXISTS graph; CREATE DATABASE IF NOT EXISTS mq" >/dev/null
 
-    say "gateway Service ports and the other protocols"
-    out=$(k get svc sprigdb-gateway -o jsonpath='{range .spec.ports[*]}{.name}={.port} {end}')
+    say "node Service ports and the other protocols"
+    out=$(k get svc sprigdb-node -o jsonpath='{range .spec.ports[*]}{.name}={.port} {end}')
     if [[ $out == "mysql=3306 mariadb=3307 http=8080 https=8443 mongo=27017 redis=6379 bolt=7687 kafka=9092 amqp=5672 amqps=5671 " ]]; then
-        pass "gateway Service publishes every toggle" "$out"
-    else bad "gateway Service publishes every toggle" "$out"; fi
-    out=$(k get deploy sprigdb-gateway -o jsonpath='{range .spec.template.spec.containers[0].ports[*]}{.name}={.containerPort} {end}')
-    [[ $out == *"amqps=5671"* && $out == *"bolt=7687"* ]] && pass "gateway pod ports" "$out" || bad "gateway pod ports" "$out"
-    out=$(in_node node /js/smoke.mjs "$gw" /ca/ca.crt "$login" "$(cat "$pw_file")" \
+        pass "node Service publishes every toggle" "$out"
+    else bad "node Service publishes every toggle" "$out"; fi
+    out=$(k get statefulset sprigdb-node -o jsonpath='{range .spec.template.spec.containers[0].ports[*]}{.name}={.containerPort} {end}')
+    [[ $out == *"amqps=5671"* && $out == *"bolt=7687"* && $out == *"raft=7404"* ]] && pass "node pod ports" "$out" || bad "node pod ports" "$out"
+    out=$(in_js node /js/smoke.mjs "$svc" /ca/ca.crt "$login" "$(cat "$pw_file")" \
         '{"https":8443,"redis":6379,"bolt":7687,"kafka":9092,"amqps":5671}' 2>&1)
     printf '%s\n' "$out" | sed 's/^/      /'
     grep -q '^FAIL' <<<"$out" && fail=1
     grep -q '^PASS  Bolt' <<<"$out" && grep -q '^PASS  Kafka' <<<"$out" && grep -q '^PASS  AMQP' <<<"$out" &&
         pass "Bolt, Kafka and AMQP (TLS) clients" || bad "Bolt, Kafka and AMQP (TLS) clients"
-    out=$(in_node node /js/amqp-plain.mjs "$gw" 5672 "$login" "$(cat "$pw_file")" 2>&1)
+    out=$(in_js node /js/amqp-plain.mjs "$svc" 5672 "$login" "$(cat "$pw_file")" 2>&1)
     if [[ $? == 0 ]]; then pass "AMQP 0-9-1 (plain, 5672)" "$out"; else bad "AMQP 0-9-1 (plain, 5672)" "$out"; fi
-    gateway_addresses
+    node_addresses
 }
 
-# Each gateway registers <pod IP, dashed>.sprigdb-gateway-pods.<ns>.svc:
-# Kafka's metadata names it, and the other gateways reach its peer service
-# there (a KILL from another gateway).
-gateway_addresses() {
-    say "gateway addresses: Kafka brokers and the peer service"
-    local out host ips a b id i
-    out=$(in_node node /js/smoke.mjs "$gw" /ca/ca.crt "$login" "$(cat "$pw_file")" '{"kafka":9092}' 2>&1 | grep 'Kafka')
+# The node registers <pod>.sprigdb-node-pods.<ns>.svc: Kafka's metadata
+# names it, and clients inside the cluster resolve it and verify it.
+node_addresses() {
+    say "node address: Kafka broker, KILL"
+    local out host id i
+    out=$(in_js node /js/smoke.mjs "$svc" /ca/ca.crt "$login" "$(cat "$pw_file")" '{"kafka":9092}' 2>&1 | grep 'Kafka')
     host=$(sed -n 's/.*brokers [0-9]*@\([^:,]*\):9092.*/\1/p' <<<"$out")
-    if [[ $host == *.sprigdb-gateway-pods.$ns.svc ]]; then pass "Kafka advertises a resolvable name" "$host"
-    else bad "Kafka advertises a resolvable name" "${out:0:200}"; fi
-    out=$(in_node node -e "const s=require('tls').connect({host:'$host',port:9092,ca:require('fs').readFileSync('/ca/ca.crt'),servername:'$host'},()=>{console.log(s.authorized?'verified':'not verified: '+s.authorizationError);s.end()});s.on('error',e=>{console.log(String(e));process.exit(1)})" 2>&1)
+    if [[ $host == sprigdb-node-0.sprigdb-node-pods.$ns.svc ]]; then pass "Kafka advertises the node's name" "$host"
+    else bad "Kafka advertises the node's name" "${out:0:200}"; fi
+    out=$(in_js node -e "const s=require('tls').connect({host:'$host',port:9092,ca:require('fs').readFileSync('/ca/ca.crt'),servername:'$host'},()=>{console.log(s.authorized?'verified':'not verified: '+s.authorizationError);s.end()});s.on('error',e=>{console.log(String(e));process.exit(1)})" 2>&1)
     [[ $out == verified ]] && pass "Kafka broker address: TLS, name verified" "$host:9092" || bad "Kafka broker address: TLS, name verified" "$out"
-    read -r -a ips <<<"$(k get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[*].status.podIP}')"
-    if [[ ${#ips[@]} -lt 2 ]]; then bad "KILL across gateways" "needs two gateways, found ${#ips[@]}"; return; fi
-    a=$(tr '.:' '--' <<<"${ips[0]}").sprigdb-gateway-pods.$ns.svc
-    b=$(tr '.:' '--' <<<"${ips[1]}").sprigdb-gateway-pods.$ns.svc
-    # A statement on gateway A, killed from gateway B.
-    in_sql sh -c "rm -f /tmp/kill.out; nohup mariadb -h $a -P 3307 -u $login -p$(cat "$pw_file") --ssl --ssl-ca=/ca/ca.crt --ssl-verify-server-cert -N -B -n -e 'SELECT CONNECTION_ID(); SELECT SLEEP(60)' >/tmp/kill.out 2>&1 &"
+    # A statement in one session, killed from another.
+    in_sql sh -c "rm -f /tmp/kill.out; nohup mariadb -h $svc -P 3307 -u $login -p$(cat "$pw_file") --ssl --ssl-ca=/ca/ca.crt --ssl-verify-server-cert -N -B -n -e 'SELECT CONNECTION_ID(); SELECT SLEEP(60)' >/tmp/kill.out 2>&1 &"
     for i in $(seq 1 20); do id=$(in_sql sh -c 'head -1 /tmp/kill.out 2>/dev/null'); [[ $id =~ ^[0-9]+$ ]] && break; sleep 0.5; done
-    [[ $id =~ ^[0-9]+$ ]] || { bad "KILL across gateways" "no connection id on gateway A: $(in_sql cat /tmp/kill.out)"; return; }
+    [[ $id =~ ^[0-9]+$ ]] || { bad "KILL QUERY from another session" "no connection id: $(in_sql cat /tmp/kill.out)"; return; }
     sleep 1
-    out=$(in_sql mariadb -h "$b" -P 3307 -u "$login" "-p$(cat "$pw_file")" --ssl --ssl-ca=/ca/ca.crt --ssl-verify-server-cert -e "KILL QUERY $id" 2>&1)
+    out=$(sql 3307 -e "KILL QUERY $id")
     for i in $(seq 1 20); do [[ $(in_sql sh -c 'wc -l </tmp/kill.out') -ge 2 ]] && break; sleep 0.5; done
     if [[ $(in_sql sh -c 'wc -l </tmp/kill.out') -ge 2 ]]; then
-        pass "KILL across gateways (peer service)" "connection $id on $a ended by KILL QUERY through $b"
-    else bad "KILL across gateways (peer service)" "KILL: ${out:0:200}; A still running: $(in_sql cat /tmp/kill.out | tr '\n' ' ')"; fi
+        pass "KILL QUERY from another session" "connection $id's SLEEP(60) ended"
+    else bad "KILL QUERY from another session" "KILL: ${out:0:200}; still running: $(in_sql cat /tmp/kill.out | tr '\n' ' ')"; fi
 }
 
 # --- mtls -------------------------------------------------------------------------
@@ -508,9 +544,30 @@ setting() { # <key>: the effective value at the DC's scope
     sprigctl -o json settings get "$1" --scope "dc:$dc" 2>/dev/null | jq -r '.value // .effective.value // empty' | tr -d '"'
 }
 
+# The node StatefulSet's updateStrategy is OnDelete: after an upgrade that
+# changes its pod template, replace each pod still on the old revision, one
+# at a time, as `sprigctl node rollout` would. Prints how many it replaced.
+roll_nodes() {
+    local rev pod n=0 i ok
+    rev=$(k get statefulset sprigdb-node -o jsonpath='{.status.updateRevision}')
+    for pod in $(k get pods -l app.kubernetes.io/component=node -o jsonpath='{.items[*].metadata.name}'); do
+        [[ $(k get pod "$pod" -o jsonpath='{.metadata.labels.controller-revision-hash}') == "$rev" ]] && continue
+        k delete pod "$pod" --wait=true >/dev/null || return 1
+        ok=0
+        for i in $(seq 1 100); do
+            [[ $(k get pod "$pod" -o jsonpath='{.metadata.labels.controller-revision-hash}' 2>/dev/null) == "$rev" ]] &&
+                k wait --for=condition=Ready "pod/$pod" --timeout=5s >/dev/null 2>&1 && { ok=1; break; }
+            sleep 3
+        done
+        [[ $ok == 1 ]] || return 1
+        n=$((n + 1))
+    done
+    echo "$n"
+}
+
 phase_mtls() {
     say "client certificates"
-    local out v
+    local out v n
     # A value set by hand while the chart has no clientCa.
     sprigctl settings set listener.mariadb.client_cert optional --scope "dc:$dc" --reason smoke --yes >/dev/null 2>&1
     h upgrade sprigdb "$chart" -f "$values" "${image_values[@]}" --wait --timeout 10m >"$work/upgrade-noca.log" 2>&1 ||
@@ -525,19 +582,23 @@ phase_mtls() {
         --set gateway.clientTls.clientCert.listeners.mysql=required \
         --wait --timeout 10m >"$work/upgrade-mtls.log" 2>&1 || { bad "helm upgrade with clientCa" "$(tail -3 "$work/upgrade-mtls.log")"; return 1; }
     pass "helm upgrade with clientCa, mysql required"
+    # The client CA is a new mount on the node pod.
+    if n=$(roll_nodes) && [[ $n -ge 1 ]]; then pass "node pod replaced for the client CA mount" "$n pod(s), OnDelete"
+    else bad "node pod replaced for the client CA mount" "replaced ${n:-none}"; k get pods -o wide; fi
     for kv in "tls.bundles.default.client_ca_path=/etc/sprigdb/client-ca/ca.crt" listener.mysql.client_cert=required \
         listener.mariadb.client_cert=off listener.https.client_cert=off; do
         v=$(setting "${kv%%=*}")
         [[ $v == "${kv#*=}" ]] && pass "settings Job set ${kv%%=*}" "$v" || bad "settings Job set ${kv%%=*}" "got '$v', want ${kv#*=}"
     done
-    # The gateways pick the settings up live; give them a few seconds.
+    # The node picks the settings up live; give it a few seconds. The rows
+    # written before the pod was replaced must still be there.
     local i ok=0
     for i in $(seq 1 20); do
         out=$(sql 3306 --ssl-cert=/client/tls.crt --ssl-key=/client/tls.key -e "SELECT COUNT(*) FROM smoke_db.t")
         [[ $out == 2 ]] && { ok=1; break; }
         sleep 3
     done
-    [[ $ok == 1 ]] && pass "3306 with a client certificate" "login works" || bad "3306 with a client certificate" "${out:0:300}"
+    [[ $ok == 1 ]] && pass "3306 with a client certificate" "login works, 2 rows kept across the pod's replacement" || bad "3306 with a client certificate" "${out:0:300}"
     out=$(sql 3306 -e "SELECT 1")
     if [[ $out == 1 ]]; then bad "3306 without a client certificate" "login worked"
     else pass "3306 without a client certificate" "refused: $(grep -m1 ERROR <<<"$out" | cut -c1-90)"; fi
@@ -557,22 +618,22 @@ phase_mtls() {
 
 # --- metrics ----------------------------------------------------------------------
 
-metric_get() { # <ip> -> "HTTP <status>" and the /metrics body (from the labelled node pod)
-    in_node node -e "fetch('http://$1:9180/metrics').then(async r=>{const t=await r.text();process.stdout.write('HTTP '+r.status+'\\n'+t)}).catch(e=>{console.error(String(e));process.exit(1)})"
+metric_get() { # <ip> -> "HTTP <status>" and the /metrics body (from the labelled js pod)
+    in_js node -e "fetch('http://$1:9180/metrics').then(async r=>{const t=await r.text();process.stdout.write('HTTP '+r.status+'\\n'+t)}).catch(e=>{console.error(String(e));process.exit(1)})"
 }
 
 phase_metrics() {
     say "telemetry Services and /metrics"
-    local svc ips ip body n
-    for svc in sprigdb-controller-pods sprigdb-gateway-health sprigdb-worker-telemetry; do
-        if ! k get svc "$svc" >/dev/null 2>&1; then bad "Service $svc" "missing"; continue; fi
-        ips=$(k get endpointslices -l "kubernetes.io/service-name=$svc" -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} {end}')
+    local s ips ip body n
+    for s in sprigdb-controller-pods sprigdb-node-pods sprigdb-worker-telemetry; do
+        if ! k get svc "$s" >/dev/null 2>&1; then bad "Service $s" "missing"; continue; fi
+        ips=$(k get endpointslices -l "kubernetes.io/service-name=$s" -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} {end}')
         n=0
         for ip in $ips; do
             body=$(metric_get "$ip" 2>&1)
-            if [[ $(head -1 <<<"$body") == "HTTP 200" ]]; then n=$((n + 1)); else bad "$svc $ip /metrics" "${body:0:200}"; fi
+            if [[ $(head -1 <<<"$body") == "HTTP 200" ]]; then n=$((n + 1)); else bad "$s $ip /metrics" "${body:0:200}"; fi
         done
-        [[ $n -gt 0 ]] && pass "$svc /metrics" "$n pod(s) answer 200, $(grep -c '^# TYPE sprig_' <<<"$body") sprig_ families on the last" || bad "$svc /metrics" "no endpoint answered"
+        [[ $n -gt 0 ]] && pass "$s /metrics" "$n pod(s) answer 200, $(grep -c '^# TYPE sprig_' <<<"$body") sprig_ families on the last" || bad "$s /metrics" "no endpoint answered"
     done
     # With monitoring.serviceMonitor off, only SprigDB's own pods reach a
     # controller's telemetry port.
@@ -580,86 +641,6 @@ phase_metrics() {
     if in_sql timeout 5 bash -c "</dev/tcp/$ip/9180" 2>/dev/null; then
         bad "controller 9180 closed to other pods (no ServiceMonitor)" "connected"
     else pass "controller 9180 closed to other pods (no ServiceMonitor)"; fi
-}
-
-# --- upgrade ----------------------------------------------------------------------
-
-phase_upgrade() {
-    say "upgrade from the previous chart layout ($old_ref: controllers as a Deployment)"
-    local old=$work/oldchart out
-    rm -rf "$old" && mkdir -p "$old"
-    git -C "$repo" archive "$old_ref" charts/sprigdb | tar -x -C "$old" || { bad "previous chart" "git archive $old_ref"; return 1; }
-    old=$old/charts/sprigdb
-    grep -q '^kind: Deployment' "$old/templates/controller.yaml" || { bad "previous chart" "$old_ref has no controller Deployment"; return 1; }
-
-    # A fresh deployment: no release, no etcd data, an empty MariaDB.
-    h uninstall sprigdb --wait --timeout 5m >/dev/null 2>&1
-    k delete pod smoke-ctl smoke-node smoke-sql --ignore-not-found --wait=true >/dev/null
-    k delete pvc data-sprigdb-etcd-dc-0 --ignore-not-found --wait=true >/dev/null
-    k delete statefulset smoke-mariadb --wait=true >/dev/null
-    k delete pvc data-smoke-mariadb-0 --ignore-not-found --wait=true >/dev/null
-    k delete job -l app.kubernetes.io/name=sprigdb --ignore-not-found >/dev/null
-    k apply -f "$here/mariadb.yaml" >/dev/null
-    k rollout status statefulset/smoke-mariadb --timeout=300s >/dev/null || { bad "test MariaDB" "not ready"; return 1; }
-    certificates_for "$old"
-
-    # --no-hooks: the previous settings Job can't finish here (its pods
-    # lack the labels the controller NetworkPolicy admits, and its calls
-    # aren't sent on to the leader); this chart's Job runs at the upgrade.
-    local t0=$SECONDS
-    # The previous layout still had the Kubernetes operator and MariaDB
-    # pools: neither is wanted here.
-    if h install sprigdb "$old" -f "$values" "${image_values[@]}" --set-json 'pools=[]' \
-        --set operator.replicas=1 --set operator.agentSidecar=false --no-hooks --wait --timeout 10m >"$work/old-install.log" 2>&1; then
-        pass "helm install $old_ref" "$((SECONDS - t0)) s"
-    else bad "helm install $old_ref" "$(tail -5 "$work/old-install.log")"; return 1; fi
-    test_pods
-    # The previous Admin API is plain HTTP inside the cluster.
-    out=$(SMOKE_ADMIN_SCHEME=http sprigctl -o json cluster register smoke1 --dc "$dc" --topology single \
-        --node "smoke-mariadb.$ns.svc:3306" --credentials file:/etc/sprigdb/creds/smoke1.toml \
-        --memory-gb 1 --storage-gb 2 --yes) || { bad "register on $old_ref" "${out:0:300}"; return 1; }
-    SMOKE_ADMIN_SCHEME=http sprigctl tenant create "$tenant" --yes >/dev/null
-    SMOKE_ADMIN_SCHEME=http sprigctl tenant user add "$tenant" "$user" --password "$(cat "$pw_file")" --if-not-exists --yes >/dev/null
-    # The previous chart mounted no client certificate: an operator set the
-    # TLS listeners' files by hand (here, the gateways' own certificate).
-    SMOKE_ADMIN_SCHEME=http sprigctl settings set tls.bundles.default.cert_path /etc/sprigdb/tls/tls.crt --scope "dc:$dc" --reason smoke >/dev/null
-    SMOKE_ADMIN_SCHEME=http sprigctl settings set tls.bundles.default.key_path /etc/sprigdb/tls/tls.key --scope "dc:$dc" --reason smoke >/dev/null
-    local i
-    for i in $(seq 1 20); do
-        out=$(sql 3306 -e "CREATE DATABASE IF NOT EXISTS up_db; CREATE TABLE IF NOT EXISTS up_db.t (id INT PRIMARY KEY); REPLACE INTO up_db.t VALUES (1),(2),(3); SELECT COUNT(*) FROM up_db.t")
-        [[ $out == 3 ]] && break
-        sleep 3
-    done
-    [[ $out == 3 ]] && pass "data on $old_ref" "3 rows" || { bad "data on $old_ref" "${out:0:300}"; return 1; }
-    k get pods -l app.kubernetes.io/component=controller -o name | sed 's|pod/||' >"$work/old-controllers.txt"
-
-    # This chart's Certificates name more hosts (the controllers' pod
-    # names): cert-manager reissues them; here the script does.
-    certificates_for "$chart"
-    t0=$SECONDS
-    if h upgrade sprigdb "$chart" -f "$values" "${image_values[@]}" --wait --timeout 10m >"$work/upgrade.log" 2>&1; then
-        pass "helm upgrade to this chart" "$((SECONDS - t0)) s, settings Job done"
-    else bad "helm upgrade to this chart" "$(tail -5 "$work/upgrade.log")"; k get pods; return 1; fi
-    if k get deployment sprigdb-controller >/dev/null 2>&1; then bad "Deployment removed" "still there"; else pass "Deployment removed"; fi
-    out=$(k get statefulset sprigdb-controller -o jsonpath='{.status.readyReplicas}/{.spec.replicas}')
-    [[ $out == 2/2 ]] && pass "StatefulSet ready" "$out" || bad "StatefulSet ready" "$out"
-    out=$(sql 3306 -e "SELECT COUNT(*) FROM up_db.t")
-    [[ $out == 3 ]] && pass "data after the upgrade" "3 rows" || bad "data after the upgrade" "${out:0:300}"
-    out=$(sprigctl dc list 2>&1) && pass "Admin API over HTTPS after the upgrade" || bad "Admin API over HTTPS after the upgrade" "${out:0:300}"
-    # The Deployment's controllers registered under their pod names; their
-    # records go when their etcd leases lapse.
-    local keys left t1=$SECONDS
-    for i in $(seq 1 40); do
-        keys=$(k exec sprigdb-etcd-dc-0 -- etcdctl --endpoints="https://sprigdb-etcd-dc-0.sprigdb-etcd-dc.$ns.svc:2379" \
-            --cacert=/etc/etcd/ca/ca.crt --cert=/etc/etcd/tls/tls.crt --key=/etc/etcd/tls/tls.key \
-            get --prefix "" --keys-only 2>/dev/null | grep -a 'controllers/')
-        left=$(grep -c -f "$work/old-controllers.txt" <<<"$keys")
-        [[ $left == 0 ]] && break
-        sleep 3
-    done
-    if [[ $left == 0 ]]; then pass "old controllers' registrations gone" "within $((SECONDS - t1)) s of the upgrade finishing; now $(tr '\n' ' ' <<<"$keys" | sed 's|[^ ]*/controllers/||g')"
-    else bad "old controllers' registrations gone" "$left still registered after $((SECONDS - t1)) s"; fi
-    out=$(sql 3306 -e "DROP DATABASE up_db" 2>&1)
 }
 
 # --- run --------------------------------------------------------------------------
@@ -676,7 +657,7 @@ image_values=(--set "image.repository=${image%:*}" --set "image.tag=${image##*:}
 if [[ " $phases " != *" install "* ]] && [[ $phases != lint ]]; then
     "$KIND" get kubeconfig --name "$cluster" >"$kcfg" 2>/dev/null || die "no kind cluster $cluster (run the install phase)"
 fi
-for p in lint install admin clients mtls metrics upgrade; do
+for p in lint install admin clients mtls metrics; do
     want "$p" || continue
     "phase_$p" || fail=1
 done

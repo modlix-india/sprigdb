@@ -193,6 +193,36 @@ pub fn eval(e: &Bson, vars: &Vars) -> Result<Bson, MongoError> {
     }
 }
 
+/// The first operator of expression `e` the evaluator doesn't know, if
+/// any: MongoDB refuses one when it parses the expression (168), before
+/// any document is read.
+#[must_use]
+pub fn unknown_operator(e: &Bson) -> Option<String> {
+    match e {
+        Bson::Array(a) => a.iter().find_map(unknown_operator),
+        Bson::Document(d) => {
+            let (op, arg) = d.iter().next()?;
+            if !op.starts_with('$') || d.len() > 1 {
+                return d.values().find_map(unknown_operator);
+            }
+            if matches!(op.as_str(), "$literal" | "$meta") {
+                return None;
+            }
+            // Asked of the evaluator itself, so the two never disagree.
+            let empty = Vars {
+                vars: HashMap::new(),
+            };
+            match op_eval(op, &Bson::Array(Vec::new()), &empty) {
+                Err(x) if x.code == 168 && x.message.starts_with("Unrecognized expression") => {
+                    Some(op.clone())
+                }
+                _ => unknown_operator(arg),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn evals(arg: &Bson, vars: &Vars) -> Result<Vec<Bson>, MongoError> {
     args(arg).into_iter().map(|a| eval(a, vars)).collect()
 }

@@ -15,7 +15,7 @@ Your application connects to SprigDB with the driver it already uses for MySQL o
 2. **Use TLS.** Both MySQL listeners require it by default, and the first login of a user needs it (see [below](#the-caching_sha2_password-note)).
 3. **Pick a port.** 3306 behaves as MySQL 8.4 and 3307 as MariaDB 11.8, with the same data behind both. Use 3306 with MySQL drivers and 3307 with MariaDB drivers, or whichever dialect your SQL is written in. See [MySQL and MariaDB](../connect/mysql-and-mariadb.md).
 
-The examples use the host `db.example.com`, the database `shop`, a CA certificate in `ca.pem`, and read the password from the environment. On the [Quick start](quick-start.md) stack, use `127.0.0.1`, ports 45106 and 45107, and `deploy/compose/gateway-certs/ca.pem`.
+The examples use the host `db.example.com`, the database `shop`, a CA certificate in `ca.pem`, and read the password from the environment. On a [Quick start](quick-start.md) node, use `127.0.0.1`, ports 3306 and 3307, the user `demo.app` and the password it printed; TLS is optional there; its development certificate is signed by `quickstart/certs/ca.pem` in the node's data directory and names the node (`node-1`), not the host, so verify the CA only. On the quick start's [from-source stack](quick-start.md#run-from-source), use ports 45106 and 45107 and `deploy/compose/gateway-certs/ca.pem`.
 
 ## Tested drivers
 
@@ -244,17 +244,11 @@ $db->real_connect('db.example.com', 'acme.app', getenv('DB_PASSWORD'), 'shop', 3
 `caching_sha2_password` is the default authentication plugin on both ports. It has two paths:
 
 - **Fast:** the client proves it knows the password against a hash the gateway has cached. This works with or without TLS.
-- **Full:** the client sends the password itself. This happens at a user's first login on a gateway, after a password change, and whenever the gateway's cache doesn't hold the user. SprigDB accepts the full path **only over TLS**.
+- **Full:** the client needs the password. This happens at a user's first login on a gateway, after a password change, and whenever the gateway's cache doesn't hold the user. Over TLS the client sends it; without TLS it encrypts it with the gateway's RSA public key, as with MySQL.
 
-MySQL offers an RSA key exchange for the full path without TLS. SprigDB doesn't support it, so `allowPublicKeyRetrieval=true`, `--get-server-public-key` and similar options don't help. A plaintext connection that needs the full path fails with:
+Without TLS, MySQL's drivers fetch the key only when told to: `allowPublicKeyRetrieval=true` for Connector/J, `--get-server-public-key` for `mysql` and libmysqlclient. Without it they stop with "Public Key Retrieval is not allowed" or `ERROR 2061 ... Authentication requires secure connection.`, as against MySQL 8.4. MariaDB's drivers fetch it by themselves. Connecting with TLS avoids the question. See [Authentication without TLS](../connect/mysql-and-mariadb.md#authentication-without-tls).
 
-```text
-ERROR 1045 (28000): Access denied for user 'acme.app'@'203.0.113.7' (using password: YES); caching_sha2_password needs TLS for a full authentication (RSA key exchange is not supported): connect with TLS
-```
-
-The fix is to connect with TLS. If a client truly can't, a tenant administrator can ask an operator to turn on `mysql_native_password` for the tenant (`auth.mysql_native_password = true`); passwords set afterwards also store a native verifier, which doesn't need the full path. See [Accounts and logins](../security/accounts-and-logins.md).
-
-Other plugins: `mysql_clear_password` works over TLS only, and `sha256_password`, `client_ed25519` and the Kerberos and LDAP plugins aren't supported.
+Other plugins: `mysql_native_password` where the tenant allows it, `sha256_password` for accounts created with it, `mysql_clear_password` over TLS only; `client_ed25519`, `parsec` and the Kerberos and LDAP plugins aren't supported.
 
 ## Telling SprigDB where the client runs
 

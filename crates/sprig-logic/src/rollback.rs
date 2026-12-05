@@ -1,12 +1,9 @@
 //! `ALTER FUNCTION | PROCEDURE [db.]f ROLLBACK [TO VERSION n]`.
 //!
-//! A rollback makes an earlier version the active one again, at once. Older
-//! versions are recompiled and redeployed: the
-//! version's own source is compiled again against today's tables, placed,
-//! and its routines (entry, wrapper, `SELECT` function) re-created under
-//! the same version number on every shard of the database, then that
-//! version is activated and the one it replaces is `superseded`. No
-//! version number is used up. Without `TO VERSION`, the target is the
+//! A rollback makes an earlier version the active one again, at once: the
+//! version's own source is compiled and placed again (the engine tier)
+//! under the same version number, then that version is activated and the
+//! one it replaces is `superseded`. No version number is used up. Without `TO VERSION`, the target is the
 //! newest earlier version that ever deployed (state `superseded` or
 //! `active`, never `failed`).
 //!
@@ -285,8 +282,9 @@ pub async fn resolve(
         definer_security: module.security == "definer",
         deterministic: false,
         exposure,
+        // A module last deployed with `SPRIG_TIER = 'mariadb'` (the
+        // removed tier) rolls back on the engine tier, as `auto` does.
         tier: match module.tier_pref.as_str() {
-            "mariadb" => TierPref::Mariadb,
             "engine" => TierPref::Engine,
             _ => TierPref::Auto,
         },

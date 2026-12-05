@@ -26,7 +26,8 @@
 #   SPRIG_LIVE_PORT   port base B (default 45000). Ports, all on 127.0.0.1:
 #                       etcd B+79; controller admin B+80, readyz B+81;
 #                       gateway n (1..5): bolt B+100n, http +1, kafka +2, peer +3,
-#                       mongo +4, amqp +5, mysql +6, mariadb +7, native +8, redis +9;
+#                       mongo +4, amqp +5, mysql +6, mariadb +7, https +8 (run.sh,
+#                       gateway 1), redis +9, native +10;
 #                       Raft B+70+n; readyz B+90+n; worker readyz B+82
 #   SPRIG_LIVE_GW1_LISTEN  gateway 1's port for some listeners instead, as
 #                     listener=port pairs separated by commas (mongo=28017,redis=26379):
@@ -75,7 +76,8 @@ port() { # port <gateway n> <listener>
     fi
     case $2 in
     bolt) off=0 ;; http) off=1 ;; kafka) off=2 ;; peer) off=3 ;; mongo) off=4 ;;
-    amqp) off=5 ;; mysql) off=6 ;; mariadb) off=7 ;; native) off=8 ;; redis) off=9 ;;
+    amqp) off=5 ;; mysql) off=6 ;; mariadb) off=7 ;; https) off=8 ;; redis) off=9 ;;
+    native) off=10 ;;
     raft) echo $((B + 70 + n)); return ;; readyz) echo $((B + 90 + n)); return ;;
     *) die "unknown listener $2" ;;
     esac

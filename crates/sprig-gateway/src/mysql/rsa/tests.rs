@@ -168,12 +168,66 @@ async fn a_key_file_is_read_again_when_it_changes() {
     let path = dir.join("key.pem");
     let path_s = path.to_str().expect("utf8").to_owned();
     // Missing: no key.
-    assert!(key_for(&path_s).await.is_none());
+    assert!(key_for(&path_s, true).await.is_none());
     std::fs::write(&path, pem("RSA PRIVATE KEY", &pkcs1_der(key()))).expect("write");
-    let got = key_for(&path_s).await.expect("loaded");
+    let got = key_for(&path_s, true).await.expect("loaded");
     assert_eq!(got.public_pem(), key().public_pem());
     // Replaced by garbage of another length: refused until fixed.
     std::fs::write(&path, "not a key").expect("write");
-    assert!(key_for(&path_s).await.is_none());
+    assert!(key_for(&path_s, true).await.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_private_pem_reads_back_as_the_same_key() {
+    let pem = key().private_pem().expect("pem");
+    assert!(pem.starts_with("-----BEGIN RSA PRIVATE KEY-----\n"));
+    let back = RsaKeyPair::from_pem(pem.as_bytes()).expect("parse");
+    assert_eq!(back.public_pem(), key().public_pem());
+    // What a client encrypts for the original decrypts with the copy.
+    let c = mysql_common::crypto::encrypt(b"pw\0", &key().public_pem());
+    assert_eq!(back.decrypt(&c).expect("decrypt").as_slice(), b"pw\0");
+}
+
+#[test]
+fn the_gateways_own_key_is_written_once_kept_private_and_read_back() {
+    let dir = std::env::temp_dir().join(format!("sprig-rsa-own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let keys = dir.join("keys");
+    let first = load_or_create(&keys).expect("generated");
+    let private = keys.join(PRIVATE_KEY_FILE);
+    let public = keys.join(PUBLIC_KEY_FILE);
+    assert!(private.is_file() && public.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&private), 0o600, "private key: owner only");
+        assert_eq!(mode(&public), 0o644);
+        assert_eq!(mode(&keys), 0o700);
+    }
+    assert_eq!(
+        std::fs::read(&public).expect("public"),
+        first.public_pem().to_vec()
+    );
+    // The next start reads the same key instead of making one.
+    let again = load_or_create(&keys).expect("read");
+    assert_eq!(again.public_pem(), first.public_pem());
+    // A key file left readable by others is made private again.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let _ = load_or_create(&keys).expect("read");
+        let mode = std::fs::metadata(&private)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    // A damaged file is left alone and not used (a key for this run only).
+    std::fs::write(&private, "damaged").expect("write");
+    assert!(load_or_create(&keys).is_none());
+    assert_eq!(std::fs::read(&private).expect("read"), b"damaged");
     let _ = std::fs::remove_dir_all(&dir);
 }

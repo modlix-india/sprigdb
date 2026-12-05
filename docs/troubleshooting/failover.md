@@ -7,9 +7,9 @@ sidebar:
 
 # Failover problems
 
-This page covers failover problems on SprigDB's storage engine: units with no leader, units short of copies, sessions that keep moving, and fencing errors. Failing a tenant over to another data centre is planned for N3. For how failover works, see [Failover](../operate/failover.md).
+This page covers failover problems: units with no leader, units short of copies, sessions that keep moving, and fencing errors. Failing a tenant over to another data centre is planned for N3. For how failover works, see [Failover](../operate/failover.md).
 
-## On the storage engine
+## Units and leaders
 
 Each tenant's data is a Raft group of three or more voters. A new leader is elected within seconds of the old one stopping, and writes need a majority of the voters.
 

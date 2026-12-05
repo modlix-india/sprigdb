@@ -265,6 +265,7 @@ async fn new_password_checks_in_order() {
             discard_old: false,
             actor,
             persona: Persona::MySql84,
+            plugin: None,
         };
     let check = async |c: PasswordChange<'_>| check_new_password(&rules, &r, &v, &c, now).await;
     assert_eq!(

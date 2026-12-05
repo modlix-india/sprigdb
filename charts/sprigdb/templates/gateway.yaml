@@ -1,5 +1,8 @@
 {{- /* Gateways: Deployment, HorizontalPodAutoscaler, Service; no
-     service-account token. */}}
+     service-account token. With node.enabled the storage engine nodes
+     (node.yaml) take every client connection instead: a gateway here would
+     open an engine of its own, without the tenants' data. */}}
+{{- if not .Values.node.enabled }}
 {{- $listeners := .Values.gateway.listeners | default dict }}
 {{- $clientTls := .Values.gateway.clientTls | default dict }}
 {{- $clientCa := $clientTls.clientCa | default dict }}
@@ -153,3 +156,4 @@ spec:
   selector: {app.kubernetes.io/component: gateway}
   ports:
     - {name: telemetry, port: 9180}
+{{- end }}

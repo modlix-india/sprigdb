@@ -194,7 +194,6 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `auth.password_policy` | text | `off` | tenant, dc, global | off, low, medium, strong | live | off, low, medium or strong: password strength checks |
 | `auth.password_require_current` | bool | `false` | tenant, dc, global | - | live | Password changes must name the current password (REPLACE) |
 | `auth.password_reuse_interval_days` | int | `0` | tenant, dc, global | 0 to 4294967295 | live | Days within which a password may not be reused |
-| `auth.reconcile_interval_seconds` | int | `300` | dc, global (operator only) | 10 to 86400 | live | Drift sweep of backend grants per tenant and cluster, seconds |
 | `auth.refresh_ttl_hours` | int | `168` | tenant, dc, global | 1 to 8760 | live | Token-session lifetime |
 | `auth.require_tls` | bool | `false` | tenant, dc, global | - | live | Refuse users who connected without TLS |
 | `auth.scram_sha256_iterations` | int | `15000` | tenant, dc, global | 5000 to 1000000 | live | PBKDF2 iterations of new SCRAM-SHA-256 verifiers |
@@ -663,7 +662,7 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | Key | Type | Default | Scopes | Bounds | Applies | Description |
 |---|---|---|---|---|---|---|
 | `replication.dead_node_minutes` | float | `5` | dc, global (operator only) | 0 to 10080 | live | Minutes a node may be gone before its units are re-replicated elsewhere |
-| `replication.global_snapshot` | bool | `false` | dc, global (operator only) | - | live | Snapshot reads of a shard led on another node are served by that node at the transaction's read timestamp (UnitPeer); off: they read this node's copy after a read barrier |
+| `replication.global_snapshot` | bool | `true` | dc, global (operator only) | - | live | Snapshot reads of a shard led on another node are served by that node at the transaction's read timestamp (UnitPeer); off: they read this node's copy after a read barrier |
 | `replication.max_offset_ms` | int | `250` | dc, global (operator only) | 10 to 10000 | live | Largest clock offset between nodes; above half a node warns, above 80% it leads nothing (and, with replication.global_snapshot on, serves nothing: 38702) until back under half |
 | `replication.snapshot_mb_per_second` | int | `160` | dc, global (operator only) | 0 to 100000 | live | MB per second a node sends unit snapshots at, over all its transfers (0: no limit) |
 
@@ -823,7 +822,8 @@ Every setting SprigDB declares, with its default, the scopes that may set it, ha
 | `tls.bundles.default.cert_path` | text | `` | dc, global | - | live | PEM certificate chain of the default bundle, leaf first; watched for changes |
 | `tls.bundles.default.client_ca_path` | text | `` | dc, global | - | rebind | PEM CA certificates that sign client certificates (listener.<name>.client_cert); watched for changes |
 | `tls.bundles.default.key_path` | text | `` | dc, global | - | live | PEM private key of the default bundle; watched for changes |
-| `tls.caching_sha2_rsa_key` | text | `` | dc, global | - | new sessions | PEM RSA private key file (PKCS#1 or PKCS#8) for caching_sha2_password logins without TLS; the same file on every gateway of a DC; empty: each gateway generates its own at start; watched for changes |
+| `tls.caching_sha2_auto_generate_rsa_keys` | bool | `true` | dc, global | - | new sessions | Without tls.caching_sha2_rsa_key: each gateway uses its own RSA key, generated once and kept in keys/private_key.pem (mode 0600) and keys/public_key.pem under its engine directory; off: no key, so a full authentication without TLS is refused |
+| `tls.caching_sha2_rsa_key` | text | `` | dc, global | - | new sessions | PEM RSA private key file (PKCS#1 or PKCS#8) for caching_sha2_password and sha256_password logins without TLS; the same file on every gateway of a DC; empty: each gateway's own key (see tls.caching_sha2_auto_generate_rsa_keys); watched for changes |
 | `tls.min_version` | text | `1.2` | dc, global | 1.2, 1.3 | rebind | Lowest TLS version client listeners accept |
 
 ## `types`

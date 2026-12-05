@@ -1,9 +1,9 @@
 //! `sprigctl logic`:
 //!
 //! - `compile <file>`: compiles a KIRun definition offline and prints its
-//!   IR, placement and PL/SQL (what `EXPLAIN FUNCTION ... FORMAT=SQL`
-//!   will show); `--table name:col=type,...` declares the tables its SQL
-//!   reads (types `int`, `float`, `str`, `json`, `bool`);
+//!   IR and placement (what `EXPLAIN FUNCTION` will show); `--table
+//!   name:col=type,...` declares the tables its SQL reads (types `int`,
+//!   `float`, `str`, `json`, `bool`);
 //! - `deploy <file> --db <db> --gateway <url>`: sends `CREATE OR REPLACE
 //!   PROCEDURE ... LANGUAGE kirun AS '...'` through a gateway as the user
 //!   in the URL, and prints the notes the deploy left;
@@ -54,7 +54,7 @@ pub(crate) fn group() -> Command {
         .arg_required_else_help(true)
         .subcommand(
             Command::new("compile")
-                .about("Compile a KIRun definition and print its IR, placement and PL/SQL")
+                .about("Compile a KIRun definition and print its IR and placement")
                 .arg(file())
                 .arg(
                     Arg::new("table")
@@ -78,8 +78,9 @@ pub(crate) fn group() -> Command {
                 .arg(
                     Arg::new("tier")
                         .long("tier")
-                        .value_parser(["auto", "mariadb", "engine"])
-                        .default_value("auto"),
+                        .value_parser(tier_value)
+                        .default_value("auto")
+                        .help("auto or engine (code runs on the engine tier)"),
                 )
                 .arg(
                     Arg::new("definer")
@@ -236,6 +237,18 @@ async fn conn(url: &str) -> Result<Conn, Failed> {
     Conn::new(opts).await.map_err(|e| Failed(e.to_string()))
 }
 
+/// `--tier`: `auto` or `engine`; `mariadb`, the removed tier, says so.
+fn tier_value(s: &str) -> Result<String, String> {
+    match s.to_ascii_lowercase().as_str() {
+        t @ ("auto" | "engine") => Ok(t.to_owned()),
+        "mariadb" => Err(
+            "the MariaDB tier was removed; code runs on the engine tier (use auto or engine)"
+                .to_owned(),
+        ),
+        _ => Err("auto or engine".to_owned()),
+    }
+}
+
 /// Runs `sprigctl logic <sub>`.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run(api: &AdminClient, sub: &ArgMatches, out: Output) -> Result<(), Failed> {
@@ -244,13 +257,12 @@ pub(crate) async fn run(api: &AdminClient, sub: &ArgMatches, out: Output) -> Res
             let (_, text) = read(m)?;
             let c = compile(Runtime::Kirun, &text, &tables(m)?, &Options::default())
                 .map_err(|e| e.to_string())?;
-            let placed = sprig_logic::placement::place(&c, TierPref::Auto, true)
-                .map_err(|e| e.to_string())?;
+            let placed =
+                sprig_logic::placement::place(&c, TierPref::Auto).map_err(|e| e.to_string())?;
             if out == Output::Json {
                 let v = serde_json::json!({
                     "placement": placed,
                     "ir": c.ir.as_ref().map(ToString::to_string),
-                    "plsql": c.plsql.as_ref().map(|p| p.statements.clone()),
                 });
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 return Ok(());
@@ -258,10 +270,7 @@ pub(crate) async fn run(api: &AdminClient, sub: &ArgMatches, out: Output) -> Res
             if let Some(f) = &c.ir {
                 println!("{f}");
             }
-            println!("{}\n", sprig_logic::placement::explain(&placed));
-            if let Some(p) = &c.plsql {
-                println!("{};", p.statements.join(";\n\n"));
-            }
+            println!("{}", sprig_logic::placement::explain(&placed));
             Ok(())
         }
         Some(("deploy", m)) => {
@@ -545,5 +554,18 @@ async fn dead_letters(api: &AdminClient, m: &ArgMatches, out: Output) -> Result<
         _ => Err("dead-letters takes list, replay or discard"
             .to_owned()
             .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tier_value;
+
+    #[test]
+    fn the_mariadb_tier_is_refused() {
+        assert_eq!(tier_value("auto").as_deref(), Ok("auto"));
+        assert_eq!(tier_value("Engine").as_deref(), Ok("engine"));
+        assert!(tier_value("mariadb").is_err_and(|e| e.contains("was removed")));
+        assert!(tier_value("fast").is_err());
     }
 }

@@ -33,6 +33,12 @@ Data files checked in to this repository
   the Unicode Collation Algorithm's allkeys.txt and other Unicode Character
   Database files. Copyright Unicode, Inc. Unicode License v3.
 
+Bundled in the quick-start tarball and image (deploy/quickstart), not in the
+sprigdb binary
+- etcd and etcdctl, copied unchanged from the etcd release image
+  (quay.io/coreos/etcd). Copyright The etcd Authors. Apache-2.0. Source:
+  https://github.com/etcd-io/etcd.
+
 Compatibility
 SprigDB speaks the wire protocols of MySQL, MariaDB, MongoDB, Redis, Neo4j
 Bolt, Apache Kafka and AMQP so that their clients connect unchanged.

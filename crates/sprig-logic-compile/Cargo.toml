@@ -1,6 +1,6 @@
 [package]
 name = "sprig-logic-compile"
-description = "SprigDB: The JavaScript and KIRun to MariaDB PL/SQL compiler: parser front ends, shared IR, checks and code generation"
+description = "SprigDB: The JavaScript, KIRun and Lua front ends, shared IR and checks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,11 +24,9 @@ oxc_span = "=0.135.0"
 oxc_syntax = "=0.135.0"
 
 [dev-dependencies]
-# The differential test runs compiled routines on the Compose single node.
-mysql_async.workspace = true
+# The Lua test runs the reference interpreter against the engine tier's
+# runtime.
 tokio = { workspace = true, features = ["rt"] }
-# ... and the same definitions on the fallback tier's native KIRun runtime.
-async-trait.workspace = true
 sprig-logic-js.workspace = true
 
 [lints]

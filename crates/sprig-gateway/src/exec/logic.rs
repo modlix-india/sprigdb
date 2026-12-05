@@ -1,29 +1,24 @@
 //! Logic declarations in a tenant session: `CREATE FUNCTION | PROCEDURE
-//! ... LANGUAGE kirun | javascript AS ...` is compiled, placed, recorded in the tenant's logic
-//! catalog and deployed into the database's shard schema by
-//! `sprig_logic::service`, on this session's own backend connection, so
-//! the routines' definer is the session's backend account and MariaDB
-//! checks its `CREATE ROUTINE` right.
+//! ... LANGUAGE kirun | javascript | lua AS ...` is compiled (for its
+//! signature and the compiler's notes), placed on the engine tier and
+//! recorded in the tenant's logic catalog by `sprig_logic::service`.
+//! Nothing is created outside the records.
 //!
 //! The client gets OK with one note per placement line (`SHOW WARNINGS`):
-//! the module, version, tier, and each reason the code runs in the engine
-//! tier.
+//! the module, version, tier, and each reason the compiler gave.
 //!
-//! **Engine-tier calls** (`sprig_logic::invoke`): a `CALL`
-//! goes to MariaDB as always. When the routine is an engine-tier wrapper,
-//! its first resultset is the marker row; [`Tap`] holds it back, with the
-//! wrapper's 39876, and the gateway runs the version on the native KIRun
-//! runtime. Each `Sprig.Db.*` statement runs through this same tenant
-//! session ([`PassSession::tenant_text`]): name virtualization, the
-//! authorization checks, the caller's backend connection and transaction. The
-//! client gets the row a compiled wrapper returns, then OK.
+//! **Engine-tier calls** (`sprig_logic::invoke`): a `CALL` of a logic
+//! function or procedure of an engine database runs its version on the
+//! engine tier. Each `Sprig.Db.*` statement runs through this same
+//! tenant session ([`PassSession::tenant_text`]): name virtualization,
+//! the authorization checks, the caller's transaction. The client gets
+//! one row (`event`, then the event's fields), then OK.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_logic::deploy::Session;
 use sprig_logic::engine::bridge::{self as eb, ColKind, Column, DbBridge, DbOp, Reply};
 use sprig_logic::engine::kirun::Host;
 use sprig_logic::engine::outbound::HttpOutbound;
@@ -53,25 +48,6 @@ tokio::task_local! {
 const MAX_LOOP_ITERATIONS: u64 = 100_000;
 /// `logic.compile_max_cost`'s default.
 const COMPILE_MAX_COST: u64 = 100_000;
-
-/// A deploy's MariaDB session: none, since every database is the
-/// engine's (its routines get nothing on MariaDB: an empty column list,
-/// and 39960 for a statement; SE1216).
-struct NoCtl;
-
-#[async_trait]
-impl Session for NoCtl {
-    async fn exec(&mut self, _sql: &str) -> Result<()> {
-        Err(SprigError::new(
-            SprigCode::NotOnEngine,
-            "an engine database's routines have nothing on MariaDB",
-        ))
-    }
-
-    async fn rows(&mut self, _sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        Ok(Vec::new())
-    }
-}
 
 /// The columns of engine database `db`'s tables, as (table, column) in
 /// lower case: which computed columns still exist (SE1783).
@@ -156,9 +132,8 @@ impl PassSession {
 
     /// [`Self::logic_deploy`]; with `auto`, SprigDB itself runs the
     /// statement for that user (the module's owner): an automatic
-    /// rollback of a staged rollout. Rights aren't checked
-    /// then, and the columns are read as `sprig_ctl` sees them.
-    #[allow(clippy::too_many_lines)] // the deploy, then the SELECT function
+    /// rollback of a staged rollout. Rights aren't checked then.
+    #[allow(clippy::too_many_lines)] // the checks, the deploy, then the notes
     pub(super) async fn logic_deploy_with(
         &mut self,
         cx: &mut ExecCtx<'_>,
@@ -209,37 +184,14 @@ impl PassSession {
             .ok_or_else(|| {
                 SprigError::standard(1049, *b"42000", format!("Unknown database '{db}'"))
             })?;
-        // An engine database's code runs on the engine tier: its tables
-        // aren't in MariaDB, where a compiled version would run (SE79).
+        // Code runs on the engine tier, which serves engine databases only
+        // (any other database's code was on MariaDB, which isn't served).
         let mut decl = decl;
-        // A database that isn't the engine's had its code on MariaDB,
-        // which isn't served (SE1216).
         if !crate::engine::catalog::of(&catalog).is_some_and(|e| e.dbs.contains(&row.db_id)) {
             return Err(super::no_backend());
         }
-        if decl.tier == sprig_logic::declare::TierPref::Mariadb {
-            return Err(SprigError::new(
-                SprigCode::LogicTierUnavailable,
-                format!(
-                    "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where \
-                     code runs on the engine tier"
-                ),
-            ));
-        }
+        decl.tier.refuse_mariadb()?;
         decl.tier = sprig_logic::declare::TierPref::Engine;
-        // Every shard of the database:
-        // a sharded database gets the routines on each, all or nothing.
-        let shard_list = shard_list(
-            ts,
-            &crate::tenant::locator::engine_only_cluster(),
-            &db,
-            &row,
-        )?;
-        // Compiled code publishes to no stream: streams are stored on the
-        // engine, which compiled routines can't reach.
-        let streams = service::StreamList::new();
-        let schema = shard_list[0].0.clone();
-        let single_shard = shard_list.len() == 1;
         let user = match auto {
             Some(u) => u,
             None => ts
@@ -247,8 +199,7 @@ impl PassSession {
                 .user_id
                 .ok_or_else(|| SprigError::internal("a logic deploy without a user"))?,
         };
-        // `CREATE ROUTINE` on the database: the routines are
-        // created through `sprig_ctl` (below), so MariaDB doesn't check it.
+        // `CREATE ROUTINE` (`ALTER ROUTINE` for a rollback) on the database.
         if auto.is_none() {
             let grants = crate::tenant::authz::privileges(ts, &catalog);
             let db_key = sprig_catalog::ddl::database_key(&db, ts.lower_case_table_names());
@@ -275,33 +226,11 @@ impl PassSession {
         }
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         // The logic catalog's records: one transaction for the deploy.
         let mut rtx = svc.records.begin(tenant).await?;
-        // The routines are created as `sprig_ctl` with the user as
-        // `DEFINER`, as the DDL path creates stored programs: the session's
-        // own connection can't hold `sql_mode=ORACLE` between statements on
-        // the MySQL persona (its `sql_mode` tracking resets it).
-        let account = sprig_auth::authz::backend::account(tenant, user);
-        let definer = format!("`{}`@`%`", account.replace('`', "``"));
-        // No MariaDB session: the routines' creator and the columns'
-        // reader have nothing on MariaDB (an engine database).
-        let mut ctl = NoCtl;
-        let mut ctl_cols = NoCtl;
-        let session: &mut dyn Session = &mut ctl_cols;
-        // The wall budget a compiled version's wrapper sets for each call:
-        // `logic.function_budget_ms` for the database, as the engine tier
-        // reads it per call (a later change reaches compiled code when it
-        // is deployed again). Calls it makes into other compiled code run
-        // inside that budget, as an engine-tier call's nested calls do.
-        let budget_ms = svc.settings.get(
-            &sprig_logic::settings::FUNCTION_BUDGET_MS,
-            &catalog.setting_ctx(&svc.dc).with_db(row.db_id),
-            Some(&catalog.settings),
-        );
         let (decl, fixed) = match &rollback {
             Some(r) => {
-                let store = sprig_logic::LogicStore::new(&catalog_schema);
+                let store = sprig_logic::LogicStore::new();
                 let (d, v) =
                     sprig_logic::rollback::resolve(&store, &mut *rtx, row.db_id.0, r).await?;
                 (d, Some(v))
@@ -312,28 +241,15 @@ impl PassSession {
             &decl,
             Target {
                 catalog: &mut *rtx,
-                catalog_schema: &catalog_schema,
                 catalog_version: catalog.version,
                 db_id: row.db_id.0,
-                shard_schema: &schema,
-                single_shard,
                 user_id: user.0,
-                budget_ms,
                 max_loop_iterations: MAX_LOOP_ITERATIONS,
                 compile_max_cost: COMPILE_MAX_COST,
             },
-            session,
-            Some(service::Creator {
-                session: &mut ctl,
-                definer: definer.clone(),
-            }),
             service::At {
                 version: fixed,
-                shards: None,
                 tenant: tenant.0,
-                db_name: &row.name,
-                streams,
-                no_mariadb: true,
                 engine_columns: Some(engine_columns(&catalog, row.db_id)),
             },
         )
@@ -364,9 +280,6 @@ impl PassSession {
             };
             notes.insert(0, what);
         }
-        if !single_shard {
-            notes.push(format!("deployed on {} shards", shard_list.len()));
-        }
         // `SELECT db.f(args)`: answered by the gateway from the records
         // (`select_rewrite`); a staged rollout's active version keeps it.
         if outcome.staged.is_some() {
@@ -379,23 +292,6 @@ impl PassSession {
             notes.push(format!("SELECT {}(...) is available", decl.name));
         }
         Ok(notes)
-    }
-}
-
-/// The schema of database `db` this session's statements go to.
-pub(super) fn shard_list(
-    ts: &crate::tenant::session::TenantSession,
-    cluster: &sprig_common::ids::ClusterId,
-    db: &str,
-    row: &sprig_catalog::DatabaseRow,
-) -> Result<Vec<(String, sprig_common::ids::ClusterId)>> {
-    let _ = row;
-    match ts.schema_of(Some(db)) {
-        Some(t) => Ok(vec![(t, cluster.clone())]),
-        None => Err(SprigError::new(
-            SprigCode::LogicUnsupported,
-            format!("database {db} has no shard this gateway can find"),
-        )),
     }
 }
 
@@ -441,188 +337,6 @@ fn row_text(values: RowValues<'_>) -> Vec<Option<String>> {
     match values {
         RowValues::Text(v) => v.iter().map(|c| c.map(lossy)).collect(),
         RowValues::Binary(v) => v.iter().map(value_text).collect(),
-    }
-}
-
-fn is_marker(columns: &[ColumnDef]) -> bool {
-    columns
-        .first()
-        .is_some_and(|c| c.name.as_ref() == invoke::MARKER.as_bytes())
-}
-
-/// What [`Tap`] has seen of a `CALL`'s response.
-enum TapState {
-    /// Nothing yet.
-    Idle,
-    /// An ordinary response: everything passes.
-    Passing,
-    /// The marker resultset is arriving.
-    Capturing {
-        names: Vec<String>,
-        types: Vec<(u8, bool)>,
-        format: RowFormat,
-        row: Option<Vec<Option<String>>>,
-    },
-    /// The marker is complete: the rest (39876, or an OK) is dropped.
-    Done(Option<Marker>),
-}
-
-/// A sink in front of the client's for a `CALL`: passes an ordinary
-/// response through, and holds back an engine-tier wrapper's marker and
-/// error.
-struct Tap<'a> {
-    inner: &'a mut dyn ResultSink,
-    state: TapState,
-}
-
-impl Tap<'_> {
-    fn captured(&self) -> bool {
-        matches!(self.state, TapState::Capturing { .. } | TapState::Done(_))
-    }
-
-    fn finish_capture(&mut self) {
-        if let TapState::Capturing { names, row, .. } = &self.state {
-            let m = row.as_ref().and_then(|r| Marker::parse(names, r));
-            self.state = TapState::Done(m);
-        }
-    }
-
-    fn into_marker(mut self) -> Option<Marker> {
-        self.finish_capture();
-        match self.state {
-            TapState::Done(m) => m,
-            _ => None,
-        }
-    }
-}
-
-#[async_trait]
-impl ResultSink for Tap<'_> {
-    fn wire(&self) -> Wire {
-        self.inner.wire()
-    }
-
-    async fn begin_rows(&mut self, columns: &[ColumnDef], format: RowFormat) -> Result<()> {
-        if matches!(self.state, TapState::Idle) {
-            if is_marker(columns) {
-                self.state = TapState::Capturing {
-                    names: columns.iter().map(|c| lossy(&c.name)).collect(),
-                    types: columns
-                        .iter()
-                        .map(|c| (c.col_type, c.flags & ColumnFlags::UNSIGNED.bits() != 0))
-                        .collect(),
-                    format,
-                    row: None,
-                };
-                return Ok(());
-            }
-            self.state = TapState::Passing;
-        }
-        if self.captured() {
-            return Ok(());
-        }
-        self.inner.begin_rows(columns, format).await
-    }
-
-    async fn begin_rows_raw(&mut self, defs: &[Bytes], format: RowFormat) -> Result<()> {
-        if matches!(self.state, TapState::Idle) {
-            let caps = self.wire().caps;
-            let mut cols = Vec::with_capacity(defs.len());
-            for d in defs {
-                cols.push(ColumnDef::decode(d, caps)?);
-            }
-            if is_marker(&cols) {
-                return self.begin_rows(&cols, format).await;
-            }
-            self.state = TapState::Passing;
-        }
-        if self.captured() {
-            return Ok(());
-        }
-        self.inner.begin_rows_raw(defs, format).await
-    }
-
-    async fn row(&mut self, values: RowValues<'_>) -> Result<()> {
-        match &mut self.state {
-            TapState::Capturing { row, .. } => {
-                *row = Some(row_text(values));
-                Ok(())
-            }
-            TapState::Done(_) => Ok(()),
-            _ => self.inner.row(values).await,
-        }
-    }
-
-    async fn raw_row(&mut self, payload: Bytes) -> Result<()> {
-        match &mut self.state {
-            TapState::Capturing {
-                names,
-                types,
-                format,
-                row,
-            } => {
-                *row = Some(match format {
-                    RowFormat::Text => {
-                        sprig_proto_mysql::resultset::decode_text_row(&payload, names.len())?
-                            .into_iter()
-                            .map(|c| c.map(lossy))
-                            .collect()
-                    }
-                    RowFormat::Binary => {
-                        sprig_proto_mysql::resultset::decode_binary_row_types(&payload, types)?
-                            .iter()
-                            .map(value_text)
-                            .collect()
-                    }
-                });
-                Ok(())
-            }
-            TapState::Done(_) => Ok(()),
-            _ => self.inner.raw_row(payload).await,
-        }
-    }
-
-    async fn end_rows(&mut self, end: EndOfRows) -> Result<()> {
-        if self.captured() {
-            self.finish_capture();
-            return Ok(());
-        }
-        self.inner.end_rows(end).await
-    }
-
-    async fn ok(&mut self, ok: OkPacket) -> Result<()> {
-        if self.captured() {
-            return Ok(());
-        }
-        self.inner.ok(ok).await
-    }
-
-    async fn error(&mut self, err: &SprigError) -> Result<()> {
-        if self.captured() {
-            self.finish_capture();
-            return Ok(());
-        }
-        self.inner.error(err).await
-    }
-
-    async fn column_list(&mut self, columns: &[ColumnDef], end: EndOfRows) -> Result<()> {
-        self.inner.column_list(columns, end).await
-    }
-
-    async fn local_infile_request(&mut self, file_name: &[u8]) -> Result<()> {
-        self.inner.local_infile_request(file_name).await
-    }
-
-    async fn local_infile_read(&mut self) -> Result<Bytes> {
-        self.inner.local_infile_read().await
-    }
-
-    async fn flush(&mut self) -> Result<()> {
-        self.inner.flush().await
-    }
-
-    fn finished(&self) -> bool {
-        self.inner.finished()
     }
 }
 
@@ -719,7 +433,7 @@ impl ResultSink for Collect {
     }
 }
 
-/// The wrapper's column for an output column.
+/// The result column for an output column.
 pub(super) fn out_column(c: &invoke::OutCol, charset: u16) -> ColumnDef {
     let name = Bytes::copy_from_slice(c.name.as_bytes());
     match c.ty {
@@ -773,11 +487,11 @@ pub(super) fn binary_value(text: Option<&String>, ty: OutTy) -> Value {
 }
 
 impl PassSession {
-    /// A `CALL` in a tenant session (see the module docs): relayed as
-    /// always, unless the routine is an engine-tier wrapper, which the
-    /// gateway answers by running the version.
+    /// A `CALL` in a tenant session (see the module docs): an engine
+    /// database's SQL procedure or logic module runs here; anything else is
+    /// relayed as always.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)] // SQL routines, engine-tier wrappers, the relay
+    #[allow(clippy::too_many_lines)] // SQL routines, logic modules, the relay
     pub(super) async fn tenant_call(
         &mut self,
         cx: &mut ExecCtx<'_>,
@@ -798,19 +512,13 @@ impl PassSession {
         // counted per version (`exec::logic_rollout`).
         let pick = self.rollout_pick(original).await;
         let called = std::time::Instant::now();
-        // An engine database has no MariaDB schema, so no wrapper routine
-        // to forward to: the gateway runs its engine-tier routine directly.
+        // A logic module of an engine database: the gateway runs its
+        // version on the engine tier.
         let direct = match self.engine_db_marker(original, pick).await {
             Ok(m) => m,
             Err(e) => return self.fail(out, &e).await,
         };
-        let marker = if let Some(m) = direct {
-            Some(m)
-        } else {
-            let mut tap = Tap {
-                inner: &mut *out,
-                state: TapState::Idle,
-            };
+        let Some(marker) = direct else {
             let step = Box::pin(self.forward(
                 cx,
                 Bytes::from(sql),
@@ -819,25 +527,14 @@ impl PassSession {
                 format,
                 mapper,
                 map,
-                &mut tap,
+                out,
             ))
             .await?;
-            if !tap.captured() {
-                if let Some((m, v)) = pick {
-                    self.rollout_count(cx, m, v, called.elapsed(), step.errored)
-                        .await;
-                }
-                return Ok(step);
+            if let Some((m, v)) = pick {
+                self.rollout_count(cx, m, v, called.elapsed(), step.errored)
+                    .await;
             }
-            tap.into_marker()
-        };
-        let Some(marker) = marker else {
-            return self
-                .fail(
-                    out,
-                    &SprigError::internal("an engine-tier wrapper returned an unreadable marker"),
-                )
-                .await;
+            return Ok(step);
         };
         let charset = cx.proto.collation;
         let started = std::time::Instant::now();
@@ -896,10 +593,10 @@ impl PassSession {
         }
     }
 
-    /// A `CALL` of an engine-tier function or procedure of an engine
-    /// database: the marker the gateway runs itself, with the version a
-    /// staged rollout picked (`pick`). `None` when the call names anything
-    /// else (it is forwarded as before).
+    /// A `CALL` of a function or procedure of an engine database: the
+    /// version the gateway runs, with the version a staged rollout picked
+    /// (`pick`). `None` when the call names anything else (it is forwarded
+    /// as before).
     ///
     /// # Errors
     /// 39960 for arguments other than constants; 1305 for a routine the
@@ -939,8 +636,7 @@ impl PassSession {
                 .callable(&mut *conn, row.db_id.0, &name)
                 .await?
         };
-        // An engine database holds no MariaDB routines: a name the logic
-        // records don't know doesn't exist, as MariaDB would say.
+        // A name the logic records don't know doesn't exist (1305).
         let Some(f) = callable else {
             return Err(SprigError::standard(
                 1305,
@@ -962,7 +658,7 @@ impl PassSession {
         }))
     }
 
-    /// Runs the version a marker names: loads it (cached), resolves the
+    /// Runs the version a call names: loads it (cached), resolves the
     /// budgets for the session's tenant and database, and runs it with
     /// this session as its `db`.
     async fn engine_call(
@@ -1010,7 +706,7 @@ impl PassSession {
         let program = v.runnable()?;
         let args = program.coerce(&v.name, marker.args.clone())?;
         // The code's own database: its budgets, and the default database
-        // of its statements (a compiled routine runs in its own schema).
+        // of its statements.
         let db_row = cat.databases.get(sprig_common::ids::DbId(v.db_id)).cloned();
         let mut ctx = cat.setting_ctx(&svc.dc);
         if let Some(r) = &db_row {
@@ -1178,120 +874,11 @@ fn call_args(original: &[u8]) -> Result<Vec<serde_json::Value>> {
 
 // ---- SELECT f(constants) of engine-tier functions --------------------------
 
-/// Held column definitions of a `SELECT` whose result may be replaced.
-enum Held {
-    Defs(Vec<ColumnDef>, RowFormat),
-    Raw(Vec<Bytes>, RowFormat),
-}
-
-/// A sink in front of the client's for a `SELECT` without `FROM`: holds
-/// the column definitions until a row or the end, and catches an
-/// engine-tier SQL function's 39876 (which MariaDB sends after them).
-struct SelectTap<'a> {
-    inner: &'a mut dyn ResultSink,
-    held: Option<Held>,
-    caught: Option<SprigError>,
-}
-
-impl SelectTap<'_> {
-    async fn release(&mut self) -> Result<()> {
-        match self.held.take() {
-            Some(Held::Defs(d, f)) => self.inner.begin_rows(&d, f).await,
-            Some(Held::Raw(d, f)) => self.inner.begin_rows_raw(&d, f).await,
-            None => Ok(()),
-        }
-    }
-}
-
-fn select_marked(e: &SprigError) -> bool {
-    let errno = match e.kind {
-        sprig_common::ErrorKind::Sprig(c) => c.number(),
-        sprig_common::ErrorKind::Backend { errno, .. }
-        | sprig_common::ErrorKind::Standard { errno, .. } => errno,
-    };
-    errno == SprigCode::LogicEngineUnavailable.number()
-        && sprig_logic::deploy::select_mark(&e.message).is_some()
-}
-
-#[async_trait]
-impl ResultSink for SelectTap<'_> {
-    fn wire(&self) -> Wire {
-        self.inner.wire()
-    }
-
-    async fn begin_rows(&mut self, columns: &[ColumnDef], format: RowFormat) -> Result<()> {
-        self.held = Some(Held::Defs(columns.to_vec(), format));
-        Ok(())
-    }
-
-    async fn begin_rows_raw(&mut self, defs: &[Bytes], format: RowFormat) -> Result<()> {
-        self.held = Some(Held::Raw(defs.to_vec(), format));
-        Ok(())
-    }
-
-    async fn row(&mut self, values: RowValues<'_>) -> Result<()> {
-        self.release().await?;
-        self.inner.row(values).await
-    }
-
-    async fn raw_row(&mut self, payload: Bytes) -> Result<()> {
-        self.release().await?;
-        self.inner.raw_row(payload).await
-    }
-
-    async fn end_rows(&mut self, end: EndOfRows) -> Result<()> {
-        self.release().await?;
-        self.inner.end_rows(end).await
-    }
-
-    async fn ok(&mut self, ok: OkPacket) -> Result<()> {
-        self.release().await?;
-        self.inner.ok(ok).await
-    }
-
-    async fn error(&mut self, err: &SprigError) -> Result<()> {
-        if self.caught.is_none() && select_marked(err) {
-            self.held = None;
-            self.caught = Some(SprigError {
-                kind: err.kind,
-                message: err.message.clone(),
-                retryable: err.retryable,
-                source: None,
-            });
-            return Ok(());
-        }
-        self.release().await?;
-        self.inner.error(err).await
-    }
-
-    async fn column_list(&mut self, columns: &[ColumnDef], end: EndOfRows) -> Result<()> {
-        self.inner.column_list(columns, end).await
-    }
-
-    async fn local_infile_request(&mut self, file_name: &[u8]) -> Result<()> {
-        self.inner.local_infile_request(file_name).await
-    }
-
-    async fn local_infile_read(&mut self) -> Result<Bytes> {
-        self.inner.local_infile_read().await
-    }
-
-    async fn flush(&mut self) -> Result<()> {
-        self.inner.flush().await
-    }
-
-    fn finished(&self) -> bool {
-        self.caught.is_some() || self.inner.finished()
-    }
-}
-
 impl PassSession {
-    /// A `SELECT` without `FROM` that may call engine-tier functions. It
-    /// runs as always; when an engine-tier function's SQL form refuses with
-    /// its mark, the gateway runs that function for each of its calls with constant
-    /// arguments (MariaDB has just checked `EXECUTE` on it), puts the
-    /// values in their place as literals, and runs the statement again.
-    /// One function per round; calls with other arguments get the 39876.
+    /// A `SELECT` without `FROM` that may call engine-tier functions: the
+    /// gateway runs each call with constant arguments of an engine
+    /// database's function, puts the values in their place as literals,
+    /// and runs the statement. Anything else runs as always.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn tenant_select(
         &mut self,
@@ -1304,65 +891,36 @@ impl PassSession {
         map: &dyn NameMap,
         out: &mut dyn ResultSink,
     ) -> Result<Step> {
-        // An engine database's functions have no MariaDB wrapper: their
-        // constant calls are answered here first.
-        match self.select_rewrite(cx, original, None).await {
-            Ok(Some(text)) => {
-                let text = Bytes::from(text.into_bytes());
-                let attrs = QueryAttrs::default();
-                return Box::pin(self.tenant_text(cx, &text, &attrs, more, format, out)).await;
-            }
-            Ok(None) => {}
-            Err(e) => return self.fail(out, &e).await,
-        }
-        let caught = {
-            let mut tap = SelectTap {
-                inner: &mut *out,
-                held: None,
-                caught: None,
-            };
-            let step = Box::pin(self.forward(
-                cx,
-                Bytes::from(sql),
-                Some(original),
-                more,
-                format,
-                mapper,
-                map,
-                &mut tap,
-            ))
-            .await?;
-            match tap.caught.take() {
-                None => {
-                    tap.release().await?;
-                    return Ok(step);
-                }
-                Some(e) => e,
-            }
-        };
-        let Some(mark) = sprig_logic::deploy::select_mark(&caught.message) else {
-            return self.fail(out, &caught).await;
-        };
-        match self.select_rewrite(cx, original, Some(mark)).await {
+        match self.select_rewrite(cx, original).await {
             Ok(Some(text)) => {
                 let text = Bytes::from(text.into_bytes());
                 let attrs = QueryAttrs::default();
                 Box::pin(self.tenant_text(cx, &text, &attrs, more, format, out)).await
             }
-            Ok(None) => self.fail(out, &caught).await,
+            Ok(None) => {
+                Box::pin(self.forward(
+                    cx,
+                    Bytes::from(sql),
+                    Some(original),
+                    more,
+                    format,
+                    mapper,
+                    map,
+                    out,
+                ))
+                .await
+            }
             Err(e) => self.fail(out, &e).await,
         }
     }
 
-    /// The statement with the marked function's constant calls replaced
-    /// by their values; `None` when there is nothing to replace. With no
-    /// `mark` (module, version), the calls of engine-tier functions of
-    /// engine databases, at their active versions.
+    /// The statement with the constant calls of engine databases'
+    /// engine-tier functions replaced by their values (at their active
+    /// versions); `None` when there is nothing to replace.
     async fn select_rewrite(
         &mut self,
         cx: &mut ExecCtx<'_>,
         original: &[u8],
-        mark: Option<(u64, u64)>,
     ) -> Result<Option<String>> {
         let text = String::from_utf8_lossy(original).into_owned();
         let Some(calls) = invoke::select_calls(&text) else {
@@ -1394,7 +952,7 @@ impl PassSession {
             else {
                 continue;
             };
-            if mark.is_none() && !engine_dbs.as_ref().is_some_and(|e| e.contains(&row.db_id)) {
+            if !engine_dbs.as_ref().is_some_and(|e| e.contains(&row.db_id)) {
                 continue;
             }
             let Some(f) = store.callable(&mut *conn, row.db_id.0, &c.name).await? else {
@@ -1403,10 +961,8 @@ impl PassSession {
             if f.kind != "function" {
                 continue;
             }
-            match (mark, f.version, f.tier.as_deref()) {
-                (Some((m, v)), _, _) if f.module_id == m => mine.push((c, m, v)),
-                (None, Some(v), Some("engine")) => mine.push((c, f.module_id, v)),
-                _ => {}
+            if let (Some(v), Some("engine")) = (f.version, f.tier.as_deref()) {
+                mine.push((c, f.module_id, v));
             }
         }
         drop(conn);

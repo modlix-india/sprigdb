@@ -76,9 +76,6 @@ impl sprig_logic::engine::bridge::DbBridge for LoggedDb {
     }
 }
 
-/// Where a compiled trigger keeps its log lines.
-const LOG_VAR: &str = sprig_logic::compiler::plsql::LOG_VAR;
-
 /// The marked statement's start.
 pub(crate) const MARK: &str = "/* sprig message trigger ";
 
@@ -126,23 +123,14 @@ pub(crate) fn statement(req: &RunRequest) -> Result<String> {
     Ok(format!("{MARK}{} */ {j}", nonce()))
 }
 
-/// A trigger on engine database `db` takes the engine tier, as an engine
-/// database's functions do; `SPRIG_TIER = 'mariadb'` can't be met (39868).
+/// A trigger takes the engine tier, as functions do; `SPRIG_TIER =
+/// 'mariadb'` is refused (39868: the MariaDB tier was removed).
 ///
 /// # Errors
 /// 39868 for `SPRIG_TIER = 'mariadb'`.
-fn engine_tier(decl: &mut Declaration, db: &str) -> Result<()> {
-    use sprig_logic::declare::TierPref;
-    if decl.tier == TierPref::Mariadb {
-        return Err(SprigError::new(
-            SprigCode::LogicTierUnavailable,
-            format!(
-                "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where code runs \
-                 on the engine tier"
-            ),
-        ));
-    }
-    decl.tier = TierPref::Engine;
+fn engine_tier(decl: &mut Declaration) -> Result<()> {
+    decl.tier.refuse_mariadb()?;
+    decl.tier = sprig_logic::declare::TierPref::Engine;
     Ok(())
 }
 
@@ -195,16 +183,13 @@ impl PassSession {
             .ok_or_else(|| {
                 SprigError::standard(1049, *b"42000", format!("Unknown database '{db}'"))
             })?;
-        // An engine database's trigger runs in the engine tier: its tables
-        // aren't in MariaDB, where a compiled version would run (SE79,
-        // SE1316).
-        // Any other database's trigger was compiled into MariaDB, which
-        // isn't served (SE1216).
+        // Code runs on the engine tier, which serves engine databases only
+        // (any other database's trigger was on MariaDB, which isn't served).
         if !crate::engine::catalog::of(&cat).is_some_and(|e| e.dbs.contains(&row.db_id)) {
             return Err(super::no_backend());
         }
         let mut decl = decl;
-        engine_tier(&mut decl, &db)?;
+        engine_tier(&mut decl)?;
         let user = ts
             .principal
             .user_id
@@ -245,7 +230,6 @@ impl PassSession {
         }
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let source_db = src.db.clone().unwrap_or_else(|| db.clone());
         let (source_db_row, object_id) = match src.kind {
             SourceKind::Stream => {
@@ -295,7 +279,6 @@ impl PassSession {
             &decl,
             sprig_logic::messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: &catalog_schema,
                 catalog_version: cat.version,
                 db_id: row.db_id.0,
                 user_id: user.0,
@@ -303,9 +286,6 @@ impl PassSession {
                 source_db: (source_db_row.db_id.0, &source_db_row.name),
                 object_id,
                 fanin_declarer: 0,
-                // An engine database's trigger compiles nothing (the
-                // engine tier).
-                compile: None,
             },
         )
         .await?;
@@ -467,20 +447,6 @@ impl PassSession {
             sprig_logic::invoke::load_any(&mut *conn, tenant.0, req.source.module_id, req.version)
                 .await?
         };
-        // A compiled version runs in MariaDB; a record it hands back (39876)
-        // runs below, in the engine tier.
-        if v.tier == "mariadb"
-            && let Some(entry) = messages::CompiledEntry::of(&v.signature)
-            && let Some(db) = cat.databases.get(sprig_common::ids::DbId(v.db_id))
-        {
-            let db = db.name.clone();
-            if self
-                .run_compiled(cx, req, &entry, &db, &event, &lines)
-                .await?
-            {
-                return Ok(());
-            }
-        }
         let program = v.program.as_ref().ok_or_else(|| {
             SprigError::new(
                 SprigCode::LogicEngineUnavailable,
@@ -657,103 +623,6 @@ impl PassSession {
             self.rollout_count(cx, module, req.version, started.elapsed(), failed)
                 .await;
         }
-    }
-
-    /// A compiled trigger version, in this session's transaction: its
-    /// entry procedure with the event's fields, after a savepoint, under
-    /// `logic.trigger_budget_ms`. `Ok(false)` when the code handed the
-    /// record back (39876): the savepoint is rolled back and the caller
-    /// runs it in the engine tier.
-    async fn run_compiled(
-        &mut self,
-        cx: &mut ExecCtx<'_>,
-        req: &RunRequest,
-        entry: &messages::CompiledEntry,
-        db: &str,
-        event: &Value,
-        lines: &Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> Result<bool> {
-        const SAVEPOINT: &str = "__sprig_compiled";
-        self.trigger_stmt(cx, &format!("SAVEPOINT {SAVEPOINT}"))
-            .await?;
-        let call = entry.call(db, req.source.module_id, req.version, event);
-        let budget = req.budget_ms.max(1);
-        let timed = format!(
-            "SET STATEMENT max_statement_time = {} FOR {call}",
-            Duration::from_millis(budget).as_secs_f64()
-        );
-        // The entry procedure's name is reserved (`__sprig_`): only the
-        // gateway's own statements may name it.
-        if let Err(e) = self.run_checked(cx, &timed, true).await.map(|_| ()) {
-            let n = messages::error_number(&e);
-            if n == messages::ENGINE_RERUN {
-                tracing::debug!(binding = req.source.binding_id, reason = %e.message, "compiled trigger: this record runs in the engine tier");
-                self.trigger_stmt(cx, &format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
-                    .await?;
-                return Ok(false);
-            }
-            // The lines written before the error, as the engine tier
-            // keeps a failed run's: the entry keeps them in the variable as
-            // it goes, emptied when it starts.
-            if entry.log
-                && let Ok(mut got) = self
-                    .run_checked(cx, &format!("SELECT {LOG_VAR}"), false)
-                    .await
-                && let Some(Some(l)) = got.rows.pop().and_then(|r| r.into_iter().next())
-            {
-                let logged: Vec<String> = serde_json::from_slice(&l).unwrap_or_default();
-                let mut v = lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                v.extend(logged);
-                v.truncate(sprig_logic::engine::engine::MAX_LOG_LINES);
-            }
-            if matches!(n, 1969 | 3024) {
-                return Err(SprigError::new(
-                    SprigCode::LogicBudgetExceeded,
-                    format!("the run ran past logic.trigger_budget_ms = {budget} ms"),
-                ));
-            }
-            return Err(e);
-        }
-        let read = if entry.log {
-            "SELECT @__sprig_e, @__sprig_r, @__sprig_l"
-        } else {
-            "SELECT @__sprig_e, @__sprig_r"
-        };
-        let mut got = self.run_checked(cx, read, false).await?;
-        let row = got.rows.pop().unwrap_or_default();
-        let text = |i: usize| {
-            row.get(i)
-                .cloned()
-                .flatten()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-        };
-        if let Some(l) = text(2) {
-            let logged: Vec<String> = serde_json::from_str(&l).unwrap_or_default();
-            let mut v = lines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            v.extend(logged);
-            v.truncate(sprig_logic::engine::engine::MAX_LOG_LINES);
-        }
-        let ev = text(0).unwrap_or_else(|| "output".to_owned());
-        // An `error` or `reject` event fails the run, as in the engine
-        // tier (39865).
-        if matches!(ev.as_str(), "error" | "reject") {
-            let result: Value = text(1)
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or(Value::Null);
-            let msg = result
-                .get("message")
-                .and_then(Value::as_str)
-                .map_or_else(|| result.to_string(), str::to_owned);
-            return Err(SprigError::new(
-                SprigCode::LogicUserError,
-                format!("{ev}: {msg}"),
-            ));
-        }
-        Ok(true)
     }
 
     /// A dead letter's replay: its event with the active version, in
@@ -1115,19 +984,15 @@ $$"
         let mut d = queue_trigger("");
         assert_eq!(d.tier, TierPref::Auto);
         assert!(d.source.is_some());
-        engine_tier(&mut d, "shop").unwrap();
+        engine_tier(&mut d).unwrap();
         assert_eq!(d.tier, TierPref::Engine);
         let mut d = queue_trigger("WITH (SPRIG_TIER = 'engine')");
-        engine_tier(&mut d, "shop").unwrap();
+        engine_tier(&mut d).unwrap();
         assert_eq!(d.tier, TierPref::Engine);
         let mut d = queue_trigger("WITH (SPRIG_TIER = 'mariadb')");
         assert_eq!(d.tier, TierPref::Mariadb);
-        let e = engine_tier(&mut d, "shop").unwrap_err();
+        let e = engine_tier(&mut d).unwrap_err();
         assert_eq!(e.code(), Some(SprigCode::LogicTierUnavailable));
-        assert!(
-            e.message.contains("shop is stored on the engine"),
-            "{}",
-            e.message
-        );
+        assert!(e.message.contains("was removed"), "{}", e.message);
     }
 }

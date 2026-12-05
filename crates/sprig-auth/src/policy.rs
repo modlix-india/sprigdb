@@ -799,6 +799,9 @@ pub struct PasswordChange<'a> {
     pub actor: Option<Actor>,
     /// The listener's persona, for the errors.
     pub persona: Persona,
+    /// `IDENTIFIED WITH plugin`: the account's new MySQL plugin, checked
+    /// by the caller; `None` keeps the current one.
+    pub plugin: Option<&'static str>,
 }
 
 impl std::fmt::Debug for PasswordChange<'_> {
@@ -898,6 +901,7 @@ pub async fn change_password(
             discard_old: change.discard_old,
             keep_history: rules.keep_history(),
             hashing,
+            plugin: change.plugin,
         },
         ctx.clock,
     )

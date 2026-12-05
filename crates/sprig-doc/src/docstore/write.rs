@@ -293,7 +293,8 @@ impl DocStore {
     ///
     /// # Errors
     /// 11000 for a duplicate `_id` or unique key; 121 for a document the
-    /// validator refuses; 53, 10334, 171, 16766.
+    /// validator or a validation ([`super::hook`]) refuses; a validation's
+    /// own error; 53, 10334, 171, 16766.
     pub async fn insert_doc(
         &self,
         t: &mut DocTxn,
@@ -302,6 +303,9 @@ impl DocStore {
     ) -> Result<Bson, MongoError> {
         let d = with_id(d);
         let ns = c.ns();
+        // SprigDB's validations of the collection, then its own validator
+        // (`hook`).
+        self.hook_check(c, None, &d).await?;
         if let Some(r) = crate::validate::Rules::of(&c.meta.options)? {
             r.check_insert(&ns, &d)?;
         }
@@ -338,6 +342,7 @@ impl DocStore {
         op: HintOp,
     ) -> Result<(), MongoError> {
         let ns = c.ns();
+        self.hook_check(c, Some(old), new).await?;
         if let Some(r) = crate::validate::Rules::of(&c.meta.options)? {
             r.check_update(&ns, old, new)?;
         }

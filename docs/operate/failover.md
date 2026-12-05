@@ -7,9 +7,9 @@ sidebar:
 
 # Failover
 
-On SprigDB's storage engine, failover is Raft's: each tenant's data is one placement unit, replicated to three or more nodes, and the unit's voters elect a new leader when its leader stops. This page explains that, then the DC lease and fencing. Failing a tenant over to another data centre, with standby copies there, is planned for N3.
+Failover in SprigDB is Raft's: each tenant's data is one placement unit, replicated to three or more nodes, and the unit's voters elect a new leader when its leader stops. This page explains that, then the DC lease and fencing. Failing a tenant over to another data centre, with standby copies there, is planned for N3.
 
-## Failover on the storage engine
+## Failover of a unit
 
 - **A leader that stops.** The unit's other voters elect a new leader, usually within a few seconds. A write commits only once a majority of the voters have it, so a commit that was acknowledged is never lost by a failover.
 - **Reads on a leader** are served only while its leader lease holds, so a cut-off old leader can't answer reads with stale data.
@@ -20,7 +20,7 @@ On SprigDB's storage engine, failover is Raft's: each tenant's data is one place
 
 A unit with no majority of its voters up takes no writes until enough of them return. Supported shapes are one node (no failover), or three and more.
 
-**Planned for N3:** data-centre failover, standby copies of a tenant in other data centres and the stepped return of a data centre after an outage. The earlier MariaDB-based versions (cluster failover, job standbys, the global DC failover decision, `sprigctl tenant failover|standby`) were removed.
+**Planned for N3:** data-centre failover, standby copies of a tenant in other data centres and the stepped return of a data centre after an outage.
 
 ## Leases and fencing
 

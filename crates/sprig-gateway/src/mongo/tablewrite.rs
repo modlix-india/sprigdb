@@ -30,7 +30,8 @@
 //!   as bytes, documents and arrays as JSON text into a `JSON` column. A
 //!   value with no SQL form (a regex, a timestamp, ...) is refused (2).
 //! - **Errors** become MongoDB's: a duplicate key 11000, a failed check
-//!   constraint 121, a deadlock or snapshot conflict 112; other SQL errors
+//!   constraint 121, a validation's refusal (39863) 121 with its message
+//!   alone, a deadlock or snapshot conflict 112; other SQL errors
 //!   are write errors with code 2 and the SQL error's text.
 //! - **Atomicity.** Outside a MongoDB transaction each inserted document is
 //!   one SQL statement, and each update or delete statement (all its rows)
@@ -344,6 +345,13 @@ fn sql_write_failure(index: usize, e: &sprig_doc::engine::SqlError) -> Failure {
             index,
             code::DUPLICATE_KEY,
             format!("E11000 duplicate key error: {}", e.message),
+        )),
+        // A validation of the table (ER-662): MongoDB's 121 with the
+        // validation's message alone.
+        Some(39863) => Failure::Write(write_error(
+            index,
+            code::DOCUMENT_VALIDATION_FAILURE,
+            e.message.clone(),
         )),
         Some(3819 | 4025) => Failure::Write(write_error(
             index,

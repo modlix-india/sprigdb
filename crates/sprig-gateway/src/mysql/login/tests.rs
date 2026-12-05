@@ -90,11 +90,17 @@ async fn golden_sha2_scramble_takes_the_fast_path_after_a_full_login() {
     let d = deps();
     let mut l = login(&d, "app").await;
     assert_eq!(l.method(Some("caching_sha2_password")), Method::CachingSha2);
-    // Cold cache: the fast path misses, the full path verifies and fills.
+    // Cold cache: the fast path misses, the full path verifies, and the
+    // accepted login fills the cache (a match alone doesn't).
     assert!(!l.check_fast(NONCE, &unhex(GOLDEN_SHA2)));
     assert!(!l.check_password(Zeroizing::new(b"wrong".to_vec())).await);
     assert!(d.fast_cache().is_empty());
     assert!(l.check_password(Zeroizing::new(b"secret".to_vec())).await);
+    assert!(d.fast_cache().is_empty());
+    assert_eq!(
+        l.decide(Outcome::Verified, AuthPath::Full).await,
+        AuthVerdict::Accept
+    );
     assert_eq!(d.fast_cache().len(), 1);
     // The next login's golden scramble matches the cached stage 2.
     let mut l = login(&d, "app").await;

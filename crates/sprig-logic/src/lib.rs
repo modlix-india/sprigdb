@@ -9,23 +9,21 @@
 //!   `logic_dead_letters`) and [`catalog::LogicStore`];
 //! - [`declare`]: `CREATE FUNCTION | PROCEDURE ... LANGUAGE kirun |
 //!   javascript AS ...`;
-//! - [`placement`]: the tier and its reasons;
-//! - [`deploy`]: routines into one shard schema as the deploying user,
-//!   with a wrapper under the logical name;
-//! - [`service`]: a deploy end to end, which the gateway runs for a
-//!   declaration.
+//! - [`placement`]: the tier (always the engine tier) and the
+//!   compiler's reasons;
+//! - [`service`]: a deploy end to end (the catalog records), which the
+//!   gateway runs for a declaration.
 //!
-//! - [`invoke`]: calling an engine-tier version through its wrapper's
-//!   marker row, on the fallback runtime ([`engine`]);
+//! - [`invoke`]: calling an engine-tier version on the runtime
+//!   ([`engine`]);
 //! - [`settings`]: the fallback tier's budgets and outbound allowlist;
 //! - [`messages`]: triggers on streams and queues;
 //! - [`testrun`]: `Logic.TestRun`, a run that never writes;
 //! - [`rollout`]: staged rollout by percentage;
 //! - [`drop`](mod@drop): `DROP FUNCTION | PROCEDURE` and their dependents.
 //!
-//! Not yet: validations, triggers, schedules, computed fields, QuickJS
-//! for JavaScript, invocation from other protocols, rollout and rollback,
-//! deploys through the schema-change engine.
+//! Code runs on the engine tier only: the compiled MariaDB tier was
+//! removed, and `SPRIG_TIER = 'mariadb'` is refused with 39868.
 
 // Hand-written lexers and parsers read best with short names.
 #![allow(
@@ -36,12 +34,9 @@
     clippy::assigning_clones
 )]
 
-pub mod calls;
 pub mod catalog;
 pub mod cron;
 pub mod declare;
-pub mod dependent;
-pub mod deploy;
 pub mod drop;
 pub mod dropdb;
 pub mod enforce;

@@ -887,6 +887,7 @@ impl LoginService {
             reason: None,
             front,
             backfill: None,
+            fill: None,
             token_protocol: (front == Front::Mysql).then_some(TokenProtocol::Mysql),
             token: None,
             token_refusal: None,
@@ -916,6 +917,14 @@ struct Backfill {
     /// The `caching_sha2_password` or native verifier it matched.
     verifier_id: u64,
     password: Zeroizing<Vec<u8>>,
+}
+
+/// A fast-cache entry a matched full authentication earns, written only
+/// once the login is accepted: a refused login (wrong password, locked
+/// account, missing TLS, expired) never fills the cache.
+enum PendingFill {
+    Catalog(FastKey, Zeroizing<Vec<u8>>),
+    File(Arc<Account>, Zeroizing<Vec<u8>>),
 }
 
 /// Whether the generation of `user`'s verifier in `slot` lacks a SCRAM
@@ -987,6 +996,8 @@ pub struct MysqlLogin {
     front: Front,
     /// SCRAM verifiers to store once the login is accepted.
     backfill: Option<Backfill>,
+    /// The fast-cache entry to fill once the login is accepted.
+    fill: Option<PendingFill>,
     /// Whether a clear-text password may be an issuer's token, and over
     /// which protocol (MySQL always; Redis when its front end asks).
     token_protocol: Option<TokenProtocol>,
@@ -1353,6 +1364,15 @@ impl LoginFlow for MysqlLogin {
         }
         let native = self.native_allowed();
         let (has_sha2, native_plugin) = match &self.target {
+            // An account created `IDENTIFIED WITH sha256_password`: the
+            // password at every login (checked against its
+            // `caching_sha2_password` verifier, the same SHA-256 crypt).
+            Target::Catalog(c)
+                if c.user.row.plugin == Method::Sha256.plugin_name()
+                    && !c.user.caching_sha2.is_empty() =>
+            {
+                return Method::Sha256;
+            }
             Target::Catalog(c) => (
                 !c.user.caching_sha2.is_empty(),
                 c.user.row.plugin == Method::Native.plugin_name(),
@@ -1457,7 +1477,6 @@ impl LoginFlow for MysqlLogin {
             self.slot_timeout = true;
             return false;
         };
-        let cache = Arc::clone(&self.svc.fast_cache);
         let pw = password.clone();
         let matched = tokio::task::spawn_blocking(move || match work {
             Work::Catalog(u, tenant, native) => {
@@ -1468,8 +1487,7 @@ impl LoginFlow for MysqlLogin {
                             user: u.row.user_id,
                             verifier: v.id,
                         };
-                        cache.fill_key(&key, &pw);
-                        return Some(Some(v.id));
+                        return Some((Some(v.id), Some(PendingFill::Catalog(key, pw))));
                     }
                 }
                 if u.caching_sha2.is_empty() {
@@ -1478,24 +1496,26 @@ impl LoginFlow for MysqlLogin {
                             .native
                             .iter()
                             .find(|v| v.verifier.verify(&pw))
-                            .map(|v| Some(v.id));
+                            .map(|v| (Some(v.id), None));
                     }
                     // No verifier this login can use: the same cost as one.
-                    return decoy_verify(&pw).then_some(None);
+                    return decoy_verify(&pw).then_some((None, None));
                 }
                 None
             }
             Work::File(a) => {
                 let ok = a.verify_password(&pw);
-                if ok && a.caching_sha2.is_some() {
-                    cache.fill(&a, &pw);
-                }
-                ok.then_some(None)
+                let fill = (ok && a.caching_sha2.is_some()).then(|| PendingFill::File(a, pw));
+                ok.then_some((None, fill))
             }
-            Work::Decoy => decoy_verify(&pw).then_some(None),
+            Work::Decoy => decoy_verify(&pw).then_some((None, None)),
         })
         .await
         .unwrap_or(None);
+        let matched = matched.map(|(id, fill)| {
+            self.fill = fill;
+            id
+        });
         if let Some(Some(id)) = matched {
             self.note_backfill(id, &password);
         }
@@ -1635,7 +1655,13 @@ impl MysqlLogin {
                 e.user = Some(self.shown.clone());
             }
         }
+        let fill = self.fill.take();
         if *verdict == AuthVerdict::Accept {
+            match fill {
+                Some(PendingFill::Catalog(k, pw)) => svc.fast_cache.fill_key(&k, &pw),
+                Some(PendingFill::File(a, pw)) => svc.fast_cache.fill(&a, &pw),
+                None => {}
+            }
             if let Target::Catalog(c) = &self.target {
                 let lock = c.lock.filter(|l| l.locked_until <= now);
                 svc.after_success(&c.tenant, &c.user, lock, &c.catalog, protocol);
@@ -1752,9 +1778,9 @@ fn needs_tls_hint(e: &ErrPacket) -> ErrPacket {
         e.code,
         e.sqlstate,
         format!(
-            "{}; caching_sha2_password needs TLS, or the server's RSA public key, \
-             for a full authentication: connect with TLS, or let the client \
-             request the key (--get-server-public-key)",
+            "{}; a full authentication without TLS needs the server's RSA public \
+             key: connect with TLS, or let the client request the key \
+             (--get-server-public-key; allowPublicKeyRetrieval=true in Connector/J)",
             e.message
         ),
     )

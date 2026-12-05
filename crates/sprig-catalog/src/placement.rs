@@ -2,7 +2,7 @@
 //!
 //! The catalog is a shard of reserved table group 0:
 //! `/sprig/dc/<dc_id>/shardmaps/<tenant_id>/0` in the tenant's home DC
-//! tier maps the whole range to `t<tenant>_sprig` on one cluster. The
+//! tier maps the whole range to the tenant's catalog. The
 //! record is an ordinary shard map in its JSON form: one range at
 //! `lo = "0"` with `hi: null` (2^64), so every gateway uses one code path
 //! for the catalog and for data groups.

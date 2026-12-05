@@ -11,10 +11,17 @@
 //!
 //! Where the key comes from (`tls.caching_sha2_rsa_key`):
 //!
-//! - **empty** (the default): the gateway generates a 2048-bit pair when it
-//!   starts, as MySQL does (`caching_sha2_password_auto_generate_rsa_keys`).
-//!   Clients that fetch the key work with any gateway; a client pinned to a
-//!   key file doesn't, since each gateway has its own key.
+//! - **empty** (the default): the gateway's own pair, as MySQL's
+//!   `caching_sha2_password_auto_generate_rsa_keys`: read from
+//!   `private_key.pem` in the engine directory's `keys/` (MySQL's file
+//!   names), or generated (2048 bits) when it starts and written there,
+//!   the private key with mode 0600 and the public key beside it, so the
+//!   key survives restarts and a client pinned to it
+//!   (`--server-public-key-path`) keeps working. Clients that fetch the key
+//!   work with any gateway; a pinned client works with one gateway only,
+//!   since each gateway has its own key (configure a file for a DC). With
+//!   `tls.caching_sha2_auto_generate_rsa_keys` off there is no key: the
+//!   full path without TLS is refused with the TLS hint.
 //! - **a path**: a PEM RSA private key (PKCS#1 `RSA PRIVATE KEY` or
 //!   unencrypted PKCS#8 `PRIVATE KEY`), the same file on every gateway of a
 //!   DC, so a pinned client reaches any of them. The file is checked again
@@ -23,6 +30,11 @@
 //!   logged once per change, and plain-TCP full logins are refused with the
 //!   TLS hint until it's fixed: the generated key is never used in its place,
 //!   as a pinned client's key wouldn't match it.
+//!
+//! The key in effect is published for `SHOW STATUS LIKE
+//! 'Caching_sha2_password_rsa_public_key'` (and `Rsa_public_key`, the
+//! same key for `sha256_password`), as MySQL shows it ([`published_pem`]).
+//! The private key is never logged.
 //!
 //! Decryption uses the Chinese remainder theorem with blinding (a random
 //! factor folded into the ciphertext and taken out of the result), so its
@@ -36,6 +48,7 @@
 //! variables keep RSA's usual one-letter names (`n`, `e`, `d`, `p`, `q`).
 #![allow(clippy::many_single_char_names)]
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -273,6 +286,36 @@ impl RsaKeyPair {
     #[must_use]
     pub fn public_pem(&self) -> Bytes {
         self.pem.clone()
+    }
+
+    /// The private key as PKCS#1 PEM (`-----BEGIN RSA PRIVATE KEY-----`),
+    /// what [`Self::from_pem`] reads. Secret: written only to a 0600 file.
+    fn private_pem(&self) -> Option<Zeroizing<String>> {
+        let phi = (&self.p - 1u32) * (&self.q - 1u32);
+        let d = self.e.modinv(&phi)?;
+        let body = Zeroizing::new(
+            [
+                der_uint(&BigUint::from(0u32)),
+                der_uint(&self.n),
+                der_uint(&self.e),
+                der_uint(&d),
+                der_uint(&self.p),
+                der_uint(&self.q),
+                der_uint(&self.dp),
+                der_uint(&self.dq),
+                der_uint(&self.qinv),
+            ]
+            .concat(),
+        );
+        let der = Zeroizing::new(der_tlv(0x30, &body));
+        let b64 = Zeroizing::new(STANDARD.encode(&*der));
+        let mut pem = Zeroizing::new(String::from("-----BEGIN RSA PRIVATE KEY-----\n"));
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).ok()?);
+            pem.push('\n');
+        }
+        pem.push_str("-----END RSA PRIVATE KEY-----\n");
+        Some(pem)
     }
 
     /// The modulus length in bytes.
@@ -547,12 +590,54 @@ impl ServerRsaKey for GatewayRsaKey {
     }
 }
 
-/// The key generated at start, for every listener of the process.
+/// The gateway's own key (generated, or read from [`KEY_DIR`]), for every
+/// listener of the process.
 static GENERATED: OnceLock<Option<Arc<RsaKeyPair>>> = OnceLock::new();
+
+/// Where the gateway's own key is kept: `<engine dir>/keys`, set once by
+/// the MySQL stack at start. Unset (tests): generated in memory only.
+static KEY_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The gateway's own private key file in [`KEY_DIR`] (MySQL's name).
+pub const PRIVATE_KEY_FILE: &str = "private_key.pem";
+/// Its public key, beside it (MySQL's name).
+pub const PUBLIC_KEY_FILE: &str = "public_key.pem";
+
+/// The public key of the key in effect, for `SHOW STATUS`.
+static PUBLISHED: Mutex<Option<Bytes>> = Mutex::new(None);
+
+fn publish(key: Option<&Arc<RsaKeyPair>>) {
+    *PUBLISHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = key.map(|k| k.public_pem());
+}
+
+/// The PEM public key of the key logins without TLS use now (the last one
+/// resolved), or empty when there is none: MySQL's
+/// `Caching_sha2_password_rsa_public_key` and `Rsa_public_key`.
+#[must_use]
+pub fn published_pem() -> String {
+    PUBLISHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+
+/// Keeps the gateway's own key in `dir` (the first call wins).
+pub fn set_key_dir(dir: PathBuf) {
+    let _ = KEY_DIR.set(dir);
+}
 
 fn generated_now() -> Option<Arc<RsaKeyPair>> {
     GENERATED
         .get_or_init(|| {
+            if let Some(dir) = KEY_DIR.get()
+                && let Some(k) = load_or_create(dir)
+            {
+                return Some(k);
+            }
             let t = std::time::Instant::now();
             let k = RsaKeyPair::generate(GENERATED_BITS).map(Arc::new);
             if k.is_some() {
@@ -572,11 +657,129 @@ fn generated_now() -> Option<Arc<RsaKeyPair>> {
         .clone()
 }
 
-/// Starts generating the process's key in the background, so the first
-/// plain-TCP login doesn't wait for it.
+/// The gateway's own key in `dir`: read from [`PRIVATE_KEY_FILE`], or
+/// generated and written there (0600; the public key beside it, 0644).
+/// `None` when the file exists but can't be used (left as it is; the
+/// caller generates a key for this run only).
+fn load_or_create(dir: &Path) -> Option<Arc<RsaKeyPair>> {
+    let path = dir.join(PRIVATE_KEY_FILE);
+    let shown = path.display().to_string();
+    match std::fs::read(&path) {
+        Ok(pem) => {
+            return match RsaKeyPair::from_pem(&Zeroizing::new(pem)) {
+                Ok(k) => {
+                    keep_private(&path);
+                    tracing::info!(
+                        path = %shown,
+                        bits = k.n.bits(),
+                        "loaded the gateway's RSA key for caching_sha2_password logins without TLS"
+                    );
+                    Some(Arc::new(k))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        path = %shown,
+                        error = %e,
+                        "the gateway's RSA key file can't be used; using a key generated for \
+                         this run only (remove the file to have a new one written)"
+                    );
+                    None
+                }
+            };
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(
+                path = %shown,
+                error = %e,
+                "can't read the gateway's RSA key file; using a key generated for this run only"
+            );
+            return None;
+        }
+    }
+    let t = std::time::Instant::now();
+    let k = Arc::new(RsaKeyPair::generate(GENERATED_BITS)?);
+    match write_key(dir, &k) {
+        Ok(()) => tracing::info!(
+            path = %shown,
+            bits = GENERATED_BITS,
+            ms = t.elapsed().as_millis(),
+            "generated the gateway's RSA key for caching_sha2_password logins without TLS \
+             and stored it"
+        ),
+        Err(e) => tracing::warn!(
+            path = %shown,
+            error = %e,
+            "generated the gateway's RSA key but couldn't store it: it lasts until the \
+             gateway stops"
+        ),
+    }
+    Some(k)
+}
+
+/// Makes a key file readable by its owner only, as written.
+fn keep_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(m) = std::fs::metadata(path)
+            && m.permissions().mode() & 0o077 != 0
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            tracing::warn!(
+                path = %path.display(),
+                "the gateway's RSA key file was readable by others: its mode is now 0600"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Writes `key`'s two files into `dir` (created 0700), each through a
+/// temporary file and a rename: the private key with mode 0600 from the
+/// start, the public key 0644.
+fn write_key(dir: &Path, key: &RsaKeyPair) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    b.create(dir)?;
+    let private = key
+        .private_pem()
+        .ok_or_else(|| std::io::Error::other("the key's private exponent"))?;
+    write_file(&dir.join(PRIVATE_KEY_FILE), private.as_bytes(), 0o600)?;
+    write_file(&dir.join(PUBLIC_KEY_FILE), &key.public_pem(), 0o644)
+}
+
+fn write_file(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = o.open(&tmp)?;
+    f.write_all(body)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Starts generating (or reading) the process's key in the background,
+/// so the first plain-TCP login doesn't wait for it.
 pub fn start_generating() {
     if GENERATED.get().is_none() {
-        tokio::task::spawn_blocking(generated_now);
+        tokio::task::spawn_blocking(|| publish(generated_now().as_ref()));
     }
 }
 
@@ -663,7 +866,8 @@ fn load_file(path: &str) -> Option<Arc<RsaKeyPair>> {
 }
 
 /// The key for a login on a connection without TLS (`None` with TLS,
-/// where it isn't used), under `settings`' `tls.caching_sha2_rsa_key`.
+/// where it isn't used), under `settings`' `tls.caching_sha2_rsa_key` and
+/// `tls.caching_sha2_auto_generate_rsa_keys`.
 pub async fn key(
     tls: bool,
     settings: &super::settings::SettingsSource,
@@ -671,19 +875,25 @@ pub async fn key(
     if tls {
         return None;
     }
-    key_for(&settings.current().rsa_key_path).await
+    let s = settings.current();
+    key_for(&s.rsa_key_path, s.rsa_auto_generate).await
 }
 
 /// The key for a login without TLS, under `tls.caching_sha2_rsa_key` =
-/// `path` (empty: the generated key, waited for if it isn't ready yet).
-pub async fn key_for(path: &str) -> Option<Arc<dyn ServerRsaKey>> {
+/// `path` (empty: the gateway's own key, waited for if it isn't ready yet,
+/// when `auto_generate` is on; none when it's off).
+pub async fn key_for(path: &str, auto_generate: bool) -> Option<Arc<dyn ServerRsaKey>> {
     let key = if path.is_empty() {
-        match GENERATED.get() {
-            Some(k) => k.clone(),
-            None => tokio::task::spawn_blocking(generated_now)
-                .await
-                .ok()
-                .flatten(),
+        if auto_generate {
+            match GENERATED.get() {
+                Some(k) => k.clone(),
+                None => tokio::task::spawn_blocking(generated_now)
+                    .await
+                    .ok()
+                    .flatten(),
+            }
+        } else {
+            None
         }
     } else {
         let path = path.to_owned();
@@ -691,8 +901,9 @@ pub async fn key_for(path: &str) -> Option<Arc<dyn ServerRsaKey>> {
             .await
             .ok()
             .flatten()
-    }?;
-    Some(Arc::new(GatewayRsaKey(key)))
+    };
+    publish(key.as_ref());
+    Some(Arc::new(GatewayRsaKey(key?)))
 }
 
 #[cfg(test)]

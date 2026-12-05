@@ -54,11 +54,11 @@ http
 {{- end -}}
 {{/* The gateway's optional client listeners, in Service order. */}}
 {{- define "sprigdb.optionalListeners" -}}
-mongo,redis,bolt,kafka,amqp,amqps
+mongo,redis,bolt,kafka,amqp,amqps,native
 {{- end -}}
 {{/* Every client listener the gateway runs, in its order. */}}
 {{- define "sprigdb.allListeners" -}}
-mysql,mariadb,http,https,mongo,redis,bolt,kafka,amqp,amqps
+mysql,mariadb,http,https,mongo,redis,bolt,kafka,amqp,amqps,native
 {{- end -}}
 {{/* Listeners whose TLS is off by default (plain HTTP and plain AMQP):
      gateway.clientTls.clientCert.default skips them; name one under

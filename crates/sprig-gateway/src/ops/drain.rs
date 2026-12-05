@@ -62,6 +62,32 @@ pub fn leading() -> usize {
         .count()
 }
 
+/// Units this node leads that have another voter to hand them to, by the
+/// test [`shed_once`] uses. A unit whose only voter is this node (one node
+/// alone, or a unit placed on it alone), or whose other voters are lost or
+/// take no leadership, has nobody to take it, so a stop doesn't wait for it.
+#[must_use]
+pub fn sheddable() -> usize {
+    let Some(raft) = node_engine::engine_raft() else {
+        return 0;
+    };
+    let node = raft.node();
+    let me = node.id();
+    node.groups()
+        .into_iter()
+        .filter(|g| *g < sprig_engine::NODE_UNIT.0)
+        .filter(|g| {
+            node.status(*g)
+                .is_some_and(|s| s.is_leader && s.voters.iter().copied().any(|v| can_take(v, me)))
+        })
+        .count()
+}
+
+/// Whether voter `v` can take a unit's leadership from this node, `me`.
+fn can_take(v: u64, me: u64) -> bool {
+    v != me && nodes::takes_leadership(v) && !nodes::is_lost(v)
+}
+
 /// One round of transfers away from this node. Returns how many it asked.
 pub fn shed_once() -> usize {
     let Some(raft) = node_engine::engine_raft() else {
@@ -91,7 +117,7 @@ pub fn shed_once() -> usize {
             .voters
             .iter()
             .copied()
-            .filter(|v| *v != me && nodes::takes_leadership(*v) && !nodes::is_lost(*v))
+            .filter(|v| can_take(*v, me))
             .max_by_key(|v| (node.matched(g, *v).unwrap_or(0), std::cmp::Reverse(*v)));
         let Some(to) = to else { continue };
         asked.insert(g, now);
@@ -207,17 +233,19 @@ pub async fn undrain_local(dc: &dyn sprig_meta::MetaStore) -> sprig_common::Resu
     Ok(r.map_or_else(|| NODE_ACTIVE.to_owned(), |r| r.state))
 }
 
-/// At a graceful stop: hands away every unit this node leads, waiting until
-/// it leads none or `deadline` passes. Unlike [`drain_local`] it doesn't
-/// mark the node `draining` in the registry, so the node is `active` again
-/// when it restarts.
+/// At a graceful stop: hands away every unit this node leads that another
+/// voter can take ([`sheddable`]), waiting until none is left or `deadline`
+/// passes. Units with no other voter stay led here: one node alone stops at
+/// once instead of waiting out the deadline. Unlike [`drain_local`] it
+/// doesn't mark the node `draining` in the registry, so the node is `active`
+/// again when it restarts.
 pub async fn shed_for_stop(deadline: Duration) {
     if node_engine::engine_raft().is_none() {
         return;
     }
     nodes::set_local_drain(true);
     let started = Instant::now();
-    let before = tokio::task::spawn_blocking(leading).await.unwrap_or(0);
+    let before = tokio::task::spawn_blocking(sheddable).await.unwrap_or(0);
     if before == 0 {
         return;
     }
@@ -225,7 +253,7 @@ pub async fn shed_for_stop(deadline: Duration) {
     while started.elapsed() < deadline {
         now_leading = tokio::task::spawn_blocking(|| {
             shed_once();
-            leading()
+            sheddable()
         })
         .await
         .unwrap_or(0);

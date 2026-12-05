@@ -97,9 +97,9 @@ Verifiers live in the tenant's catalog, which no tenant account can read. Changi
 
 Logins with tokens from an identity provider need an issuer registered for the tenant and the account's `token` login method; see [Logins with identity provider tokens](external-tokens.md).
 
-### caching_sha2_password needs TLS for a full login
+### caching_sha2_password without TLS
 
-`caching_sha2_password` has two paths. The fast path checks a scramble against a cache of recent successful logins and needs no TLS. The full path, used for the first login of an account on a gateway, sends the password and needs TLS: SprigDB doesn't support the RSA key exchange that MySQL offers on plain connections. A full login without TLS fails with error 1045 and the hint "caching_sha2_password needs TLS for a full authentication (RSA key exchange is not supported): connect with TLS". The MySQL listeners require TLS by default, so this only matters when you turn TLS off; see [TLS](tls.md).
+`caching_sha2_password` has two paths. The fast path checks a scramble against a cache of recent successful logins and needs no TLS. The full path, used for the first login of an account on a gateway, needs the password: over TLS the client sends it, and without TLS it encrypts it with the gateway's RSA public key, as with MySQL. MySQL's own clients ask for the key only with `--get-server-public-key` (Connector/J: `allowPublicKeyRetrieval=true`) and otherwise refuse by themselves with 2061; MariaDB's clients ask by default. A wrong password never fills the cache, and `FLUSH PRIVILEGES` empties it. Each gateway keeps its key in its engine directory (`keys/private_key.pem`, mode 0600), or uses the file `tls.caching_sha2_rsa_key` names. The MySQL listeners require TLS by default, so this only matters when you turn TLS off; see [Authentication without TLS](../connect/mysql-and-mariadb.md#authentication-without-tls).
 
 ### Unknown accounts
 
@@ -293,7 +293,7 @@ All accept the tenant, data-centre and global scopes, except `auth.ip_failures_p
 
 - WebAuthn and passkeys as a second factor (TOTP only).
 - SCRAM-SHA-1 for MongoDB clients (SCRAM-SHA-256 only).
-- The RSA key exchange of `caching_sha2_password` on connections without TLS.
+- `client_ed25519` and `parsec` (MariaDB) logins: `IDENTIFIED VIA ed25519` gets 1524.
 - MySQL resource limits on accounts (`MAX_QUERIES_PER_HOUR` and the like).
 
 ## Related

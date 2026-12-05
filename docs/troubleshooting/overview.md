@@ -139,7 +139,7 @@ From SQL, `EXPLAIN` shows a statement's plan, and `SHOW SPRIG SETTINGS` shows th
 
 | Symptom | Page |
 |---|---|
-| A table split or merge fails or takes long | [Shard split and merge problems](sharding-and-moves.md#splits-and-merges-on-the-storage-engine) |
+| A table split or merge fails or takes long | [Shard split and merge problems](sharding-and-moves.md#splits-and-merges) |
 
 ### Failover
 

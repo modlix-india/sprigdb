@@ -1,7 +1,7 @@
 //! Column values of change events.
 //!
 //! These are the value shapes the change feed's events carry (moved here
-//! from the MariaDB binlog reader, `sprig-binlog`, which P3 removed with
+//! from the MariaDB binlog reader, which P3 removed with
 //! its decoding). Choices kept from then: `ENUM` and `SET` are numbers;
 //! `TIMESTAMP` is epoch seconds (UTC); `DECIMAL` is a string. Strings stay
 //! bytes; [`Value::as_str`] gives a `&str` when they are UTF-8.

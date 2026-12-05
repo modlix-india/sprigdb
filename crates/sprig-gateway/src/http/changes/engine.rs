@@ -51,7 +51,9 @@ use sprig_catalog::ddl::database_key;
 use sprig_common::ids::{ObjectId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::keys::kind;
-use sprig_streams::changes::{Change, ChangeLog, Page, Reader, Token};
+use sprig_streams::changes::feed::{self as feed, FeedPage, FeedPos, FeedStart, TenantFeed};
+use sprig_streams::changes::merge::MergeConfig;
+use sprig_streams::changes::{Change, ChangeLog, Token};
 use tokio::sync::mpsc;
 
 use super::super::Core;
@@ -161,16 +163,16 @@ pub(super) async fn open(
     };
     let unit = sprig_engine::Engine::unit_of_tenant(tenant.0).0;
     let mut from_cts = 0u64;
-    let (pos, hold, token) = if !spec.start_after.is_empty() {
+    let (start, hold, token) = if !spec.start_after.is_empty() {
         let t = Token::from_hex(spec.start_after.trim())
             .ok_or_else(|| bad_token("not a change-log token of an engine database"))?;
         if t.tenant != tenant.0 {
             return Err(bad_token("the resume token is another tenant's"));
         }
-        (t.pos(), t.cts.max(1), true)
+        (FeedStart::After(FeedPos::of_token(&t)), t.cts.max(1), true)
     } else if spec.start_at_hlc != 0 {
         from_cts = cts_of_hlc(spec.start_at_hlc);
-        (log.place_at(unit, from_cts), from_cts.max(1), false)
+        (FeedStart::At(from_cts), from_cts.max(1), false)
     } else {
         // Now: after every commit acknowledged before the stream opened
         // (the change log writes on the apply step; wait for it briefly).
@@ -180,18 +182,24 @@ pub(super) async fn open(
         while log.head(unit).0.index < want && tokio::time::Instant::now() < until {
             let _ = tokio::time::timeout_at(until, w.changed()).await;
         }
-        let (p, c) = log.head(unit);
-        (p, c.max(raw.txn_shared().visible_ts().0), false)
+        let (_, c) = log.head(unit);
+        (
+            FeedStart::Now,
+            c.max(raw.txn_shared().visible_ts().0),
+            false,
+        )
     };
-    let reader = log.reader(unit, pos, Some(hold)).map_err(|e| {
-        if !sprig_streams::changes::is_history_lost(&e) {
-            e
-        } else if token {
-            bad_token("the change log no longer holds the token's place; start again")
-        } else {
-            history_lost("start_at_hlc is older than the change log keeps; start later")
-        }
-    })?;
+    let reader = TenantFeed::open(&log, tenant.0, start, Some(hold), MergeConfig::default())
+        .map_err(|e| {
+            if !sprig_streams::changes::is_history_lost(&e) {
+                e
+            } else if token {
+                bad_token("the change log no longer holds the token's place; start again")
+            } else {
+                history_lost("start_at_hlc is older than the change log keeps; start later")
+            }
+        })?;
+    let last = reader.pos().token(tenant.0, true).to_hex();
     let eng = crate::engine::engine()?;
     let svc = core
         .engine
@@ -207,21 +215,10 @@ pub(super) async fn open(
         tables: Tables::default(),
         at_end: false,
     }];
-    for p in parent_line(&svc, tenant, &spec.database).await {
-        let pu = sprig_engine::Engine::unit_of_tenant(p.0).0;
-        match log.reader(pu, log.head(pu).0, None) {
-            Ok(r) => sources.push(Source {
-                tenant: p,
-                own: false,
-                reader: Some(r),
-                tables: Tables::default(),
-                at_end: false,
-            }),
-            Err(e) => {
-                tracing::warn!(tenant = %p, error = %e, "a parent tenant's change log can't be read for a change stream");
-            }
-        }
-    }
+    sources.extend(parent_sources(
+        &log,
+        parent_line(&svc, tenant, &spec.database).await,
+    ));
     let (tx, rx) = mpsc::channel(limits.buffer.max(16) + 1);
     let core = Arc::clone(core);
     let space = spec.space.clone();
@@ -235,7 +232,7 @@ pub(super) async fn open(
         tenant,
         from_cts,
         heartbeat: limits.heartbeat,
-        last: Token::at(tenant.0, hold, pos, true).to_hex(),
+        last,
         held: Vec::new(),
         readable: HashSet::new(),
         known: inherit::Seen::default(),
@@ -335,9 +332,30 @@ struct Tables {
 struct Source {
     tenant: TenantId,
     own: bool,
-    reader: Option<Reader>,
+    reader: Option<TenantFeed>,
     tables: Tables,
     at_end: bool,
+}
+
+/// The parent tenants' feeds from now (one that can't be read is left out,
+/// logged).
+fn parent_sources(log: &ChangeLog, parents: Vec<TenantId>) -> Vec<Source> {
+    let mut out = Vec::new();
+    for p in parents {
+        match TenantFeed::open(log, p.0, FeedStart::Now, None, MergeConfig::default()) {
+            Ok(r) => out.push(Source {
+                tenant: p,
+                own: false,
+                reader: Some(r),
+                tables: Tables::default(),
+                at_end: false,
+            }),
+            Err(e) => {
+                tracing::warn!(tenant = %p, error = %e, "a parent tenant's change log can't be read for a change stream");
+            }
+        }
+    }
+    out
 }
 
 /// One change before the subscriber's check (a batch holds at most a
@@ -385,6 +403,7 @@ enum Item {
         object: u32,
         ddl: String,
         change: Change,
+        place: FeedPos,
     },
     /// Table `object` was dropped (its object row turned `dropped`, or
     /// went).
@@ -392,10 +411,15 @@ enum Item {
         object: u32,
         name: String,
         change: Change,
+        place: FeedPos,
     },
     /// Table `object` was emptied by `TRUNCATE` (its layout record moved
     /// to a new row generation, marked truncated).
-    Truncated { object: u32, change: Change },
+    Truncated {
+        object: u32,
+        change: Change,
+        place: FeedPos,
+    },
 }
 
 impl Item {
@@ -412,16 +436,17 @@ impl Item {
 /// One page of the log and what in it may be the stream's.
 fn page(
     log: &ChangeLog,
-    reader: &mut Reader,
+    reader: &mut TenantFeed,
     tenant: u64,
     want: &dyn Fn(u32) -> bool,
-) -> Result<(Page, Vec<Item>)> {
+) -> Result<(FeedPage, Vec<Item>)> {
     let mut p = reader.read(PAGE_BYTES)?;
     let mut out = Vec::new();
     // Each table's row generation as of the change being looked at (see
     // `table_changes`): rows a table rewrite copies aren't changes.
     let mut gens: HashMap<u32, u16> = HashMap::new();
-    for c in std::mem::take(&mut p.changes) {
+    for fc in std::mem::take(&mut p.changes) {
+        let c = &fc.change;
         let Some((pre, user)) = c.prefix() else {
             continue;
         };
@@ -430,7 +455,7 @@ fn page(
         }
         if pre.object == 0 {
             if pre.kind == kind::META
-                && let Some(it) = catalog_item(log, &c, user, want)?
+                && let Some(it) = catalog_item(log, c, user, want, fc.place)?
             {
                 out.push(it);
             }
@@ -448,7 +473,7 @@ fn page(
             {
                 gens.insert(pre.object, l.row_gen);
                 let was = log
-                    .before_image(&c)?
+                    .before_image(c)?
                     .as_deref()
                     .and_then(crate::engine::layout::LayoutRecord::decode)
                     .map_or(0, |o| o.truncated);
@@ -456,6 +481,7 @@ fn page(
                     out.push(Item::Truncated {
                         object: pre.object,
                         change: c.clone(),
+                        place: fc.place,
                     });
                 }
             }
@@ -474,10 +500,14 @@ fn page(
         if pre.index != g {
             continue;
         }
-        let before = log.before_image(&c)?;
+        let before = feed::before_image(log, &fc)?;
+        let object = pre.object;
         out.push(Item::Row(Raw {
-            object: pre.object,
-            change: c,
+            object,
+            unit: fc.key.unit,
+            place: fc.place,
+            offset: None,
+            change: fc.change,
             before,
         }));
     }
@@ -497,6 +527,7 @@ fn catalog_item(
     c: &Change,
     user: &[u8],
     want: &dyn Fn(u32) -> bool,
+    place: FeedPos,
 ) -> Result<Option<Item>> {
     if user.starts_with(SCHEMA_VERSIONS) {
         let Some(object) = object_after(user, SCHEMA_VERSIONS).filter(|o| want(*o)) else {
@@ -513,6 +544,7 @@ fn catalog_item(
             object,
             ddl,
             change: c.clone(),
+            place,
         }));
     }
     if user.starts_with(OBJECTS) {
@@ -544,6 +576,7 @@ fn catalog_item(
             object,
             name,
             change: c.clone(),
+            place,
         }));
     }
     Ok(None)
@@ -583,18 +616,20 @@ impl Stream {
         mut sources: Vec<Source>,
         tx: &mpsc::Sender<Result<WatchEvent>>,
     ) -> Result<()> {
-        let unit = sources[0].reader.as_ref().map_or(0, Reader::unit);
         let tenant = self.tenant.0;
-        let mut watch = self.log.watch(unit);
         let mut quiet = tokio::time::Instant::now();
         for s in &mut sources {
             self.refresh(s).await?;
         }
         self.readable.clone_from(&sources[0].tables.readable);
         loop {
-            watch.borrow_and_update();
+            let mut watches = sources[0]
+                .reader
+                .as_ref()
+                .map(TenantFeed::watches)
+                .unwrap_or_default();
             let mut entries = Vec::new();
-            let mut own_page: Option<Page> = None;
+            let mut own_page: Option<FeedPage> = None;
             for s in &mut sources {
                 let Some(mut reader) = s.reader.take() else {
                     continue;
@@ -665,7 +700,16 @@ impl Stream {
                 }
             }
             if let Some(pg) = own_page {
-                self.last = Token::at(tenant, pg.cts, pg.pos, true).to_hex();
+                self.last = pg.pos.token(tenant, true).to_hex();
+                if let Some(u) = pg.stalled {
+                    return Err(SprigError::new(
+                        SprigCode::FeedStalled,
+                        format!(
+                            "ER_SPRIG_FEED_STALLED: unit {u} of the tenant held its merged change \
+                             feed back past feed.stall_seconds; resume from the last token"
+                        ),
+                    ));
+                }
             }
             if sources.iter().any(|s| s.reader.is_some() && !s.at_end) {
                 continue;
@@ -692,7 +736,10 @@ impl Stream {
             }
             tokio::select! {
                 () = tx.closed() => return Ok(()),
-                _ = tokio::time::timeout_at(until, watch.changed()) => {}
+                () = feed::wait_any(
+                    &mut watches,
+                    until.saturating_duration_since(tokio::time::Instant::now()),
+                ) => {}
             }
         }
     }
@@ -832,6 +879,7 @@ impl Stream {
 
     /// Item `it` of source `s` as an entry of the stream, before the
     /// subscriber's check; `None` when it isn't the stream's.
+    #[allow(clippy::too_many_lines)] // one arm per kind of item
     async fn entry(&self, s: &mut Source, it: Item) -> Result<Option<Entry>> {
         let object = it.object();
         let Some((w, kind)) = s.tables.known.get(&object).cloned() else {
@@ -839,7 +887,7 @@ impl Stream {
             s.tables.ignored.insert(object);
             return Ok(None);
         };
-        let (change, op, ddl) = match it {
+        let (change, op, ddl, place) = match it {
             Item::Row(r) => {
                 if r.change.cts < self.from_cts {
                     return Ok(None);
@@ -896,7 +944,9 @@ impl Stream {
             // A copy's or a parent's definition changes aren't the
             // subscriber's.
             _ if kind == Kind::Copy || !s.own => return Ok(None),
-            Item::Ddl { ddl, change, .. } => {
+            Item::Ddl {
+                ddl, change, place, ..
+            } => {
                 // A change of hidden columns alone (an embedded column's new
                 // generation) isn't the subscriber's to see.
                 let Some(ddl) = visible_ddl(&ddl) else {
@@ -907,30 +957,35 @@ impl Stream {
                 } else {
                     "ddl"
                 };
-                (change, op, ddl)
+                (change, op, ddl, place)
             }
-            Item::Truncated { change, .. } => {
+            Item::Truncated { change, place, .. } => {
                 let ddl = format!(
                     "TRUNCATE TABLE `{}`.`{}`",
                     w.db.replace('`', "``"),
                     w.def.name.replace('`', "``")
                 );
-                (change, "truncate", ddl)
+                (change, "truncate", ddl, place)
             }
-            Item::Dropped { name, change, .. } => {
+            Item::Dropped {
+                name,
+                change,
+                place,
+                ..
+            } => {
                 let ddl = format!(
                     "DROP TABLE `{}`.`{}`",
                     w.db.replace('`', "``"),
                     name.replace('`', "``")
                 );
-                (change, "ddl", ddl)
+                (change, "ddl", ddl, place)
             }
         };
         if change.cts < self.from_cts {
             return Ok(None);
         }
         let ev = WatchEvent {
-            resume_token: Token::at(self.tenant.0, change.cts, change.pos(), false).to_hex(),
+            resume_token: place.token(self.tenant.0, false).to_hex(),
             commit_hlc: hlc_of(change.cts),
             object: w.def.name.clone(),
             op: op.into(),
@@ -1393,7 +1448,7 @@ fn feed_event(
         id: sprig_feed::EventId {
             cluster: cluster.clone(),
             gtid,
-            row: e.pos.seq,
+            row: table_changes::unit_pos(&e.place).seq,
         },
         token: sprig_feed::ResumeToken {
             tenant,

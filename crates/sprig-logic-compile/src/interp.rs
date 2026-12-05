@@ -1,7 +1,6 @@
-//! A reference interpreter of the IR: the meaning the PL/SQL generator
-//! must reproduce, run directly in Rust. The differential suite runs the
-//! same functions here and as compiled routines in MariaDB and compares
-//! events, results, errors and table contents.
+//! A reference interpreter of the IR: the meaning of the compiled form,
+//! run directly in Rust. Tests run the same functions here and on the
+//! engine tier's runtimes and compare events, results and errors.
 //!
 //! Data access goes through [`Db`], statement by statement, with the
 //! statement text of [`crate::ir::BoundSql::with_placeholders`] and its

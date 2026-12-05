@@ -8,9 +8,9 @@ use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes};
-use futures::Stream;
-use sprig_api::proto::internal::{SpliceDown, SpliceUp, splice_down, splice_up};
+use bytes::{Buf, Bytes, BytesMut};
+use futures::{Stream, StreamExt as _};
+use sprig_api::proto::internal::{SpliceDown, SpliceMoved, SpliceUp, splice_down, splice_up};
 use sprig_common::CancellationToken;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -42,7 +42,14 @@ pub struct Spliced {
     resume: Mutex<Option<String>>,
     from_node: u64,
     gone: CancellationToken,
+    /// The accepting node takes a moved session (`SpliceOpen.can_move`).
+    can_move: bool,
 }
+
+/// How long a moving session waits for the accepting node to end its up
+/// stream (it does on `moved` at once): past it the session closes as an
+/// unmovable one would.
+const MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl fmt::Debug for Spliced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,7 +81,72 @@ impl Spliced {
             resume: Mutex::new((!resume.is_empty()).then_some(resume)),
             from_node,
             gone: CancellationToken::new(),
+            can_move: false,
         }
+    }
+
+    /// Whether the accepting node takes a moved session (SE1537).
+    #[must_use]
+    pub fn with_can_move(mut self, can: bool) -> Self {
+        self.can_move = can;
+        self
+    }
+
+    /// Whether the accepting node takes a moved session (SE1537).
+    #[must_use]
+    pub fn can_move(&self) -> bool {
+        self.can_move
+    }
+
+    /// Moves the session to `leader` (SE1537): tells the accepting node
+    /// (`moved`, with the session as `resume_json`), takes the client bytes
+    /// that reach here until it ends its up stream, and hands them back
+    /// after `head` (what the front end had read but not run) as `unread`.
+    /// The session is then over here; the caller drops the stream.
+    ///
+    /// # Errors
+    /// The accepting node is gone, or didn't end its up stream in time:
+    /// the connection then closes as before.
+    pub async fn move_to(
+        &mut self,
+        leader: u64,
+        resume_json: String,
+        head: &[u8],
+    ) -> io::Result<()> {
+        let moved = SpliceDown {
+            msg: Some(splice_down::Msg::Moved(SpliceMoved {
+                leader,
+                resume_json,
+            })),
+        };
+        self.down.send(Ok(moved)).await.map_err(|_| closed())?;
+        let mut unread = BytesMut::from(head);
+        unread.extend_from_slice(&self.pending);
+        self.pending = Bytes::new();
+        let eof = self.eof;
+        let up = self.up.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let rest = async {
+            if eof {
+                return;
+            }
+            while let Some(Ok(SpliceUp {
+                msg: Some(splice_up::Msg::Data(d)),
+            })) = up.next().await
+            {
+                unread.extend_from_slice(&d);
+            }
+        };
+        tokio::time::timeout(MOVE_WAIT, rest).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "the accepting node kept sending")
+        })?;
+        self.eof = true;
+        self.gone.cancel();
+        self.down
+            .send(Ok(SpliceDown {
+                msg: Some(splice_down::Msg::Unread(unread.to_vec())),
+            }))
+            .await
+            .map_err(|_| closed())
     }
 
     /// The client's TLS as the accepting node negotiated it.

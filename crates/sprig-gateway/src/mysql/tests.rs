@@ -825,7 +825,14 @@ async fn raw_empty_password_is_one_nul() {
 /// first, before any attempt is timed.
 #[tokio::test]
 async fn delayed_refusals_outlast_the_handshake_timeout() {
-    assert!(super::rsa::key_for("").await.is_some(), "RSA key generated");
+    assert!(
+        super::rsa::key_for("", true).await.is_some(),
+        "RSA key generated"
+    );
+    assert!(
+        super::rsa::key_for("", false).await.is_none(),
+        "no key without auto-generation"
+    );
     let gw = Gateway::start(TlsMode::Off).await;
     let mut specs = gw.specs.clone();
     for s in &mut specs {

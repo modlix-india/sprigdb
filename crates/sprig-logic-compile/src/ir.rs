@@ -1,6 +1,7 @@
 //! The shared IR: what every front end lowers to,
-//! what the checks and placement read, what the PL/SQL generator emits
-//! from, and what the reference interpreter ([`crate::interp`]) runs.
+//! what the checks and placement read, what plain SQL forms
+//! ([`crate::pure`]) are written from, and what the reference interpreter
+//! ([`crate::interp`]) runs.
 //!
 //! As built, the IR is a typed, structured program over scalar and JSON
 //! values:

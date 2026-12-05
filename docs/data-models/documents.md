@@ -362,14 +362,18 @@ db.runCommand({ collMod: "orders_log", validationLevel: "moderate", validationAc
 
 | Option | Values |
 |---|---|
-| `validationLevel` | `strict` (default), `moderate` (only updates of documents that were valid), `off`, and `constraint` |
-| `validationAction` | `error` (default), `warn` (logs and writes), `errorAndLog` |
+| `validationLevel` | `strict` (default), `moderate` (only updates of documents that were valid), `off` |
+| `validationAction` | `error` (default), `warn` (logs and writes) |
 
-The gateway checks each document before an insert and after an update is applied, so inserts, updates, replacements, upserts, `findAndModify`, `bulkWrite`, `$merge` and `$out` are all covered. A refused document fails with 121 `DocumentValidationFailure` and MongoDB's `errInfo`: `failingDocumentId`, and `details` clause by clause. In an unordered insert, the valid documents are kept.
+The gateway checks each document before an insert and after an update is applied, so inserts, updates, replacements, upserts, `findAndModify`, `bulkWrite`, `$merge` and `$out` are all covered. A refused document fails with 121 `DocumentValidationFailure` and MongoDB's `errInfo`: `failingDocumentId`, and `details` clause by clause. In an unordered insert, the valid documents are kept. Inside `findAndModify` the message reads `Plan executor error during findAndModify :: caused by :: Document failed validation`, and inside `$merge` or `$out` `PlanExecutor error during aggregation :: caused by :: …`, as MongoDB words them.
 
-`bypassDocumentValidation: true` on a command skips the rules. The level `constraint` needs `collMod` with `prepareConstraintValidationLevel: true` first; raising the level scans for an invalid document and refuses with its 121. At `constraint`, the validator can't change and bypassing is ignored.
+`bypassDocumentValidation: true` on a command, `aggregate` with `$out` or `$merge` included, skips the rules. Once `collMod` sets a validator, a level or an action, `listCollections` shows both `validationLevel` and `validationAction`; `validator: {}` removes the validator.
 
-A malformed `$jsonSchema` fails at `create` with 9 `FailedToParse`, and `$where` in a validator with 2 `BadValue`. `$jsonSchema` also works as a query operator in `find` and `$match`.
+MongoDB 9.0's level `constraint` (with `collMod`'s `prepareConstraintValidationLevel`) and 8.1's action `errorAndLog` are taken only when the gateway reports at least that version (`mongo.server_version`, a DC or global setting). With the default, 8.0.0, they are refused as MongoDB 8.0 and 7.0 refuse them: 2 `BadValue` for the enumeration value, 40415 `IDLUnknownField` for `prepareConstraintValidationLevel`. On the storage engine `prepareConstraintValidationLevel` isn't built yet (72 `InvalidOptions`).
+
+To check documents with your own code (JavaScript, KIRun or Lua, with reads of other data), declare a validation on the collection with SQL: `CREATE VALIDATION v ON <collection>`. See [Validations on collections](logic.md#validations-on-collections).
+
+A malformed `$jsonSchema` fails at `create` with 9 `FailedToParse`, `$where` or `$text` in a validator with 2 `BadValue`, `$near` with 5626500, and an unknown operator inside `$expr` with 168 `InvalidPipelineOperator`. `collMod` puts `Parsing of collection validator failed :: caused by ::` before the same messages. `$jsonSchema` also works as a query operator in `find` and `$match`.
 
 ## Transactions
 

@@ -2,9 +2,8 @@
 //!
 //! Layer: 2 data layer.
 //!
-//! Each tenant has one catalog, the schema `t<tenant>_sprig`. This crate
-//! owns its four core tables (`databases`, `objects`, `settings`,
-//! `schema_versions`) and the per-tenant catalog and auth versions that are
+//! Each tenant has one catalog, kept as engine records. This crate owns
+//! its core records (databases, objects, settings, schema versions) and the per-tenant catalog and auth versions that are
 //! allocated in the global tier, so caches invalidate reliably.
 //!
 //! What exists:
@@ -64,7 +63,6 @@ pub mod cache;
 pub mod cluster_version;
 pub mod ddl;
 pub mod decisions;
-pub mod infoschema;
 pub mod migrate;
 pub mod node_ca;
 pub mod placement;

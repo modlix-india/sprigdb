@@ -1,8 +1,11 @@
 # Values for deploy/kind/smoke.sh: the chart on one kind node, with TLS on
-# (certificates made by the script in place of cert-manager), every
-# optional listener on, and one replica of each role except the
-# controllers and gateways (two each: each controller registers its own
-# Admin address, and a KILL crosses from one gateway to the other).
+# (certificates made by the script in place of cert-manager) and every
+# optional listener on. One storage engine node takes the clients (with
+# node.enabled the chart renders no gateway Deployment). One replica: the
+# node pods want distinct Kubernetes nodes (required anti-affinity on the
+# hostname) and share one Raft certificate (node.raftTlsSecret names one
+# node id). Two controllers: each registers its own Admin address. One
+# worker, one etcd member.
 dc: {id: kind1, tags: {}}
 deploymentId: 0b7c5e2a-6d0e-4f4e-9c1a-5a6b2f1d9e31
 global:
@@ -14,11 +17,10 @@ etcd:
 controller:
   replicas: 2
   bootstrap: true
+# The listeners and client certificate the nodes serve.
 gateway:
-  autoscaling: {minReplicas: 2, maxReplicas: 2, targetCPUUtilizationPercentage: 80}
-  service: {type: ClusterIP}
   clientTls:
-    secretName: smoke-gateway-public-tls
+    secretName: smoke-node-public-tls
   listeners:
     mongo: {enabled: true, port: 27017}
     redis: {enabled: true, port: 6379}
@@ -26,6 +28,16 @@ gateway:
     kafka: {enabled: true, port: 9092}
     amqp: {enabled: true, port: 5672}
     amqps: {enabled: true, port: 5671}
+node:
+  enabled: true
+  replicas: 1
+  engineMb: 512
+  # kind's default StorageClass (local-path).
+  storage: {size: 2Gi, storageClassName: ""}
+  resources: {requests: {cpu: 250m, memory: 1Gi}}
+  terminationGracePeriodSeconds: 30
+  service: {type: ClusterIP}
+  raftTlsSecret: sprigdb-node-raft-tls
 worker: {replicas: 1}
 tls:
   enabled: true

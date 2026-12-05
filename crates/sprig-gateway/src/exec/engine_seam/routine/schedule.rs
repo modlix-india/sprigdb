@@ -116,15 +116,7 @@ impl PassSession {
         decl: Declaration,
         db: &str,
     ) -> Result<Vec<String>> {
-        if decl.tier == TierPref::Mariadb {
-            return Err(SprigError::new(
-                SprigCode::LogicTierUnavailable,
-                format!(
-                    "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where code \
-                     runs on the engine tier"
-                ),
-            ));
-        }
+        decl.tier.refuse_mariadb()?;
         let spec = decl
             .schedule
             .clone()

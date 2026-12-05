@@ -49,6 +49,7 @@ pub(crate) fn open_on(e: &Engine) {
             match ChangeLog::open(e, &dir, cfg.clone()) {
                 Ok(l) => {
                     l.spawn_background();
+                    crate::kafka::changes::spawn_lag_metric(l.clone());
                     tracing::info!(dir = %dir.display(), tries, "change log open");
                     return Some(l);
                 }

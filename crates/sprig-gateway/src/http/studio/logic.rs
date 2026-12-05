@@ -4,9 +4,9 @@
 //! | Route | Does |
 //! |---|---|
 //! | `GET /v1/databases/{db}/logic` | The database's modules (`logic_modules`): kind, runtime, security, tier preference, active version, state |
-//! | `GET /v1/databases/{db}/logic/{kind}/{name}` | One module with its versions (tier, placement, state, compiler), the active version's source, its binding and schedule, and, for routine administrators, the generated PL/SQL |
-//! | `GET /v1/databases/{db}/logic/{kind}/{name}/versions/{v}` | One version's source (and PL/SQL for routine administrators) |
-//! | `POST /v1/databases/{db}/logic:compile` | `Logic.Compile`: a dry run of a `CREATE FUNCTION | PROCEDURE ... LANGUAGE ...` declaration against the database's columns: tier, reasons with where they are, lints, cost, tables read and written, the signature, and the PL/SQL for routine administrators; a `CREATE VALIDATION` or `CREATE TRIGGER ... AFTER COMMIT` gets the deploy's checks against its table (it compiles into MariaDB, its parameters name columns) and how it would be enforced. Nothing is recorded or deployed |
+//! | `GET /v1/databases/{db}/logic/{kind}/{name}` | One module with its versions (tier, placement, state, compiler), the active version's source, its binding and schedule, and, for routine administrators, the PL/SQL stored with a version compiled before the MariaDB tier was removed (`null` otherwise) |
+//! | `GET /v1/databases/{db}/logic/{kind}/{name}/versions/{v}` | One version's source (and its stored PL/SQL, as above, for routine administrators) |
+//! | `POST /v1/databases/{db}/logic:compile` | `Logic.Compile`: a dry run of a `CREATE FUNCTION | PROCEDURE ... LANGUAGE ...` declaration against the database's columns: tier (always `engine`), reasons with where they are, lints, cost, tables read and written, and the signature (`plsql` is always `null`); a `CREATE VALIDATION` or `CREATE TRIGGER ... AFTER COMMIT` gets the deploy's checks against its table (its runtime accepts it, its parameters name columns) and how it would run. Nothing is recorded or deployed |
 //! | `GET .../{kind}/{name}/rollout` | A function's or procedure's staged rollout (active and candidate versions, share, key) and each version's calls, errors, mean, p95 and latency histogram |
 //! | `GET .../{kind}/{name}/logs?after=&limit=` | `Logic.TailLogs`: what the module's triggers and schedules did (`logic_log`), newest first, after an id (Studio polls it) |
 //! | `GET .../{kind}/{name}/deadLetters?state=` | The module's dead letters (`logic_dead_letters` of its binding) |
@@ -21,10 +21,9 @@
 //!
 //! Who may see what: a module shows to a caller with a grant on its
 //! database (or `*.*`, or `SPRIG_TENANT_ADMIN`), as the workload views
-//! decide. Source, PL/SQL, logs and dead letters (which hold row data) need
-//! `ALTER ROUTINE`, `CREATE ROUTINE` or `ALL` on the database or `*.*`, or
-//! `SPRIG_TENANT_ADMIN` (1044 otherwise): Studio shows the generated PL/SQL
-//! only to users with alter routine.
+//! decide. Source, stored PL/SQL, logs and dead letters (which hold row
+//! data) need `ALTER ROUTINE`, `CREATE ROUTINE` or `ALL` on the database or
+//! `*.*`, or `SPRIG_TENANT_ADMIN` (1044 otherwise).
 
 use std::sync::Arc;
 
@@ -667,7 +666,7 @@ pub(super) async fn compile(
         let v = match sprig_logic::service::check_bound(&decl, tdb, &t.name, &cols, &opts) {
             Ok(notes) => json!({
                 "ok": true, "kind": decl.kind.as_str(), "name": decl.name,
-                "runtime": decl.runtime.as_str(), "table": t.name, "tier": "mariadb",
+                "runtime": decl.runtime.as_str(), "table": t.name, "tier": "engine",
                 "notes": notes, "diagnostics": [],
             }),
             Err(e) => json!({
@@ -688,7 +687,9 @@ pub(super) async fn compile(
 }
 
 /// Compiles and places `d` as a deploy would, without recording anything.
-pub async fn dry_run(d: &Declaration, cols: &StaticColumns, show_plsql: bool) -> Value {
+/// `_routines` (the caller may see routine source) changes nothing since
+/// the MariaDB tier, whose PL/SQL it showed, was removed.
+pub async fn dry_run(d: &Declaration, cols: &StaticColumns, _routines: bool) -> Value {
     let opts = Options {
         module_id: 0,
         version: 0,
@@ -725,37 +726,17 @@ pub async fn dry_run(d: &Declaration, cols: &StaticColumns, show_plsql: bool) ->
     if script && !compiled.compilable() {
         compiled.ir = Some(sprig_logic::service::script_function(d));
     }
-    // A dry run doesn't know the shard layout: placed as for one shard,
-    // which only changes the route, never whether the code compiles.
-    let placed = match sprig_logic::placement::place(&compiled, d.tier, true) {
+    let placed = match sprig_logic::placement::place(&compiled, d.tier) {
         Ok(p) => p,
         Err(e) => return json!({"ok": false, "diagnostics": [diagnostic(&e)]}),
     };
-    let engine = placed.tier == sprig_logic::placement::Tier::Engine;
     let mut diagnostics = Vec::new();
-    if engine
-        && d.runtime == Runtime::Kirun
+    if d.runtime == Runtime::Kirun
         && let Err(e) = sprig_logic::service::engine_check(d).await
     {
         diagnostics.push(diagnostic(&e));
     }
-    if engine
-        && script
-        && let Err(e) = sprig_logic::service::script_check(d)
-    {
-        diagnostics.push(diagnostic(&e));
-    }
-    // Compiled into MariaDB: a deploy still has the engine's runtime accept
-    // the source, since the engine tier defines the language.
-    if !engine
-        && script
-        && let Err(e) = sprig_logic_js::Program::new(
-            d.runtime.as_str(),
-            &d.name,
-            &d.body,
-            sprig_logic::service::script_sig(d),
-        )
-    {
+    if script && let Err(e) = sprig_logic::service::script_check(d) {
         diagnostics.push(diagnostic(&e));
     }
     let signature = compiled.ir.as_ref().map_or(Value::Null, |f| {
@@ -767,14 +748,6 @@ pub async fn dry_run(d: &Declaration, cols: &StaticColumns, show_plsql: bool) ->
             })).collect::<Vec<_>>(),
         })
     });
-    let plsql = if show_plsql {
-        compiled
-            .plsql
-            .as_ref()
-            .map_or(Value::Null, |p| Value::String(p.statements.join(";\n\n")))
-    } else {
-        Value::Null
-    };
     json!({
         "ok": diagnostics.is_empty(),
         "kind": d.kind.as_str(),
@@ -783,8 +756,8 @@ pub async fn dry_run(d: &Declaration, cols: &StaticColumns, show_plsql: bool) ->
         "tier": placed.tier.as_str(),
         "placement": serde_json::to_value(&placed).unwrap_or(Value::Null),
         "signature": signature,
-        "plsql": plsql,
-        "plsql_hidden": !show_plsql && compiled.plsql.is_some(),
+        "plsql": Value::Null,
+        "plsql_hidden": false,
         "diagnostics": diagnostics,
     })
 }
@@ -849,8 +822,8 @@ mod tests {
     async fn a_dry_run_places_and_shows_reasons_without_recording() {
         let mut cols = StaticColumns::new();
         cols.add("orders", "id", sprig_logic::compiler::ir::Ty::Int);
-        // A JavaScript function the compiled tier can't take (a string
-        // method the subset lacks): engine tier, with a reason and where.
+        // A JavaScript function outside the compiled subset (a string
+        // method it lacks): engine tier, with a reason and where.
         let d = sprig_logic::declare::parse(
             "CREATE FUNCTION shout(s VARCHAR(20)) RETURNS VARCHAR(40) LANGUAGE javascript AS $$ return s.toUpperCase().padEnd(30, '!'); $$",
         )
@@ -858,18 +831,17 @@ mod tests {
         let v = dry_run(&d, &cols, true).await;
         assert_eq!(v["kind"], "function");
         assert_eq!(v["runtime"], "javascript");
-        assert!(v["tier"] == "engine" || v["tier"] == "mariadb", "{v}");
-        if v["tier"] == "engine" {
-            assert!(
-                !v["placement"]["reasons"].as_array().unwrap().is_empty(),
-                "{v}"
-            );
-        }
-        // Not shown without the routine privilege.
+        assert_eq!(v["tier"], "engine", "{v}");
+        assert!(
+            !v["placement"]["reasons"].as_array().unwrap().is_empty(),
+            "{v}"
+        );
+        // No PL/SQL any more, with or without the routine privilege.
+        assert!(v["plsql"].is_null() && v["plsql_hidden"] == false, "{v}");
         let hidden = dry_run(&d, &cols, false).await;
         assert!(hidden["plsql"].is_null());
-        // Lua compiles into MariaDB with the declaration's signature, as a
-        // deploy does: the mariadb tier, its parameters and the routine.
+        // Lua compiles with the declaration's signature, as a deploy does:
+        // the engine tier and its parameters.
         let lua = sprig_logic::declare::parse(
             "CREATE FUNCTION add_tax(p INT, rate INT) RETURNS INT LANGUAGE lua AS $$ \
              local t = p * rate \
@@ -880,10 +852,22 @@ mod tests {
         let v = dry_run(&lua, &cols, true).await;
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["runtime"], "lua");
-        assert_eq!(v["tier"], "mariadb", "{v}");
+        assert_eq!(v["tier"], "engine", "{v}");
+        assert!(
+            v["placement"]["reasons"].as_array().unwrap().is_empty(),
+            "{v}"
+        );
         assert_eq!(v["signature"]["params"][1]["name"], "rate", "{v}");
         assert_eq!(v["signature"]["params"][0]["type"], "i64", "{v}");
-        assert!(v["plsql"].as_str().is_some_and(|p| !p.is_empty()), "{v}");
+        assert!(v["plsql"].is_null(), "{v}");
+        // SPRIG_TIER = 'mariadb' is refused: the tier was removed.
+        let m = sprig_logic::declare::parse(
+            "CREATE FUNCTION m(p INT) RETURNS INT LANGUAGE lua WITH (SPRIG_TIER = 'mariadb') AS $$ return p $$",
+        )
+        .unwrap();
+        let v = dry_run(&m, &cols, true).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["diagnostics"][0]["code"], 39868, "{v}");
         // Outside the subset: the engine tier with the parser's reason.
         let lua = sprig_logic::declare::parse(
             "CREATE FUNCTION co() RETURNS INT LANGUAGE lua AS $$ return coroutine.wrap(function() end) and 1 $$",

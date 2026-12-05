@@ -67,6 +67,10 @@ fn check_forms_alter(
     db: &str,
     b: &sprig_logic::catalog::BindingRow,
 ) -> Option<String> {
+    // A collection's validation has no constraint (ER-906).
+    if b.enforcement.as_deref() == Some(sprig_logic::catalog::DOCUMENT) {
+        return None;
+    }
     let obj = sprig_common::ids::ObjectId(b.object_id?);
     let table = catalog.objects.get(obj)?.name.clone();
     let def = crate::engine::catalog::of(catalog)?
@@ -610,16 +614,9 @@ async fn alter_rollout(
     let op = op
         .clone()
         .map_err(|msg| SprigError::new(SprigCode::LogicSyntax, msg))?;
-    let note = sprig_logic::messages::rollout_change(
-        conn,
-        "",
-        module_id,
-        &a.name,
-        op,
-        catalog_version,
-        who,
-    )
-    .await?;
+    let note =
+        sprig_logic::messages::rollout_change(conn, module_id, &a.name, op, catalog_version, who)
+            .await?;
     super::msg_trigger::forget_rollout(tenant, module_id);
     Ok(vec![note])
 }

@@ -30,7 +30,7 @@ sprigctl --endpoint https://ctl.fra1.internal:7480 --ca-file /etc/sprigdb/tls/ca
 | `--dry-run` | | | Show what would change, without changing it |
 | `--yes` | | | Don't ask for confirmation |
 
-Each controller answers for its own data centre. Point `--endpoint` at a controller of the DC you are working on. Calls that write cluster records run on the DC leader; any other controller answers 39504 `ER_SPRIG_NOT_LEADER` and names the leader. Moves and failovers say which DC to call below.
+Each controller answers for its own data centre. Point `--endpoint` at a controller of the DC you are working on. Calls that write DC records run on the DC leader; any other controller answers 39504 `ER_SPRIG_NOT_LEADER` and names the leader. Commands that act on one node's engine (`unit list`, `shard`, `tenant backup`, `gateway replace-replica`) go to a gateway's HTTP endpoint instead, named with `--endpoint`.
 
 ## Sign in
 
@@ -79,7 +79,7 @@ sprigctl operator set-password alice --current-file ~/old.pass --password-file ~
 | Role | May |
 |---|---|
 | `platform` | Everything |
-| `dc` | Read everything on its DCs' controllers, and change clusters, mover and other jobs, in-doubt transactions, recommendations at its level, its DCs' drains, and settings at `dc` and `cluster` scope |
+| `dc` | Read everything on its DCs' controllers, and change their engine nodes (`node drain`, `undrain`, `remove`, `restore`), units (`unit move`, `unit home`) and balancer, jobs, recommendations at its level, its DCs' drains, and settings at `dc` and `cluster` scope |
 
 A DC operator calling another DC's controller, or a call its role doesn't allow, gets 39313 `ER_SPRIG_OPERATOR_FORBIDDEN` with the reason.
 
@@ -88,13 +88,13 @@ A DC operator calling another DC's controller, or a call its role doesn't allow,
 Scripts and services use tokens, issued from a login session:
 
 ```sh
-sprigctl token create --scope clusters:read --scope tenants:read --days 30 --label "dashboard"
+sprigctl token create --scope nodes:read --scope tenants:read --days 30 --label "dashboard"
 sprigctl token create --service deploy-bot --kind ci --scope '*:write' --never-expires --reason "CI deploys"
 sprigctl token list [--owner bob | --all]
 sprigctl token revoke <key_id> --reason "rotated"
 ```
 
-- `--scope <area>:read` or `<area>:write` narrows what the token may do. The area is the first part of the Admin API path, such as `clusters`, `tenants`, `settings`, `dcs`, `jobs`, `mover` or `recommendations`; `*` means every area. A token never has more rights than its owner.
+- `--scope <area>:read` or `<area>:write` narrows what the token may do. The area is the first part of the Admin API path, such as `nodes`, `units`, `tenants`, `settings`, `dcs`, `jobs` or `recommendations`; `*` means every area. A token never has more rights than its owner.
 - `--days` (default 30) is the lifetime, at most `operators.token_max_days` (90). `--dcs` limits it to some DCs.
 - `--service <name>` issues a service identity (`sprigsvc_...`) instead of a personal token; `--kind` is `ci` (default) or `gateway`, and only a service identity may be `--never-expires`.
 
@@ -102,8 +102,8 @@ The token is printed once. Save it in a file and pass it with `--token-file`.
 
 ## Conventions
 
-- **Confirmations.** `cluster drain`, `cluster retire`, `tenant delete` and `index drop` ask you to type the object's name. Without a terminal they fail unless you pass `--yes`.
-- **Dry runs.** `--dry-run` checks and prints the plan for most writes, including registrations, drains, moves and failovers.
+- **Confirmations.** `tenant delete` asks you to type the tenant's name. Without a terminal it fails unless you pass `--yes`.
+- **Dry runs.** `--dry-run` checks and prints the plan for most writes.
 - **Reasons and actors.** Writes that are logged as decisions take `--reason`, and record who made them as `op:<actor>`, from `--actor`, `SPRIGCTL_ACTOR` or `$USER`.
 - **Tenant default.** Commands with `--tenant` read `SPRIGCTL_TENANT` when it is missing.
 - **Errors.** A failed call prints `sprigctl <group> <command>: <code> <name>: <message>` on standard error. The codes are in [Error codes](../reference/errors.md).
@@ -117,23 +117,21 @@ The token is printed once. Save it in a file and pass it with `--token-file`.
 | `node` | Storage-engine nodes: list, show, drain, undrain, remove, restore; versions and rolling upgrades |
 | `unit` | Storage-engine units: list a gateway's units, move a copy, name a home, read copies, the balancer's view |
 | `ca` | The internal CA for the links between nodes |
-| `cluster` | Register, probe, drain, retire MariaDB clusters of the earlier layout; extract and rebuild nodes |
-| `tenant` | Create, list, show, delete tenants; users, export and import, backups and restore, settings, pins, residency; moves between DCs, failover and standbys of the earlier layout |
+| `tenant` | Create, list, show, delete tenants; users, identity provider issuers, export and import, backups and restore, settings, suspension, residency |
 | `settings` (alias `config`) | See and change settings at every scope |
 | `index` | Automatic indexes, their events, and an operator's drop, pin, unpin and restore |
 | `recommendations` | The approvals inbox and its policies |
 | `explain` | A decision |
-| `shard` | Split and merge a table's shards on the storage engine, and list them; `move` moves a tenant between MariaDB clusters of the earlier layout |
-| `job` | Mover jobs of the earlier layout |
-| `gateway` | The DC's gateways, and draining one |
+| `shard` | Split and merge a table's shards, and list them |
+| `gateway` | The DC's gateways, draining one, and replacing a lost engine node |
 | `check` | Operational checks |
 | `logic` | Compile, deploy and roll back logic; logs and dead letters |
 | `space` | Spaces and shares |
 | `inherit` | Inherited tables, shares, tree-wide ids and delete blockers |
 | `catalog` | Catalog contract migrations |
 | `sink` | Sinks, their dead letters and connections |
-| `graph` | Graphs and their partitioning |
-| `search` | Search index copies on workers (earlier MariaDB layout) |
+| `graph` | A tenant's graphs |
+| `ai` | AI providers, and the administration agent's incidents, health checks, write-ups and upgrade checks |
 | `login`, `logout`, `whoami`, `operator`, `token` | Operators and their credentials (above) |
 
 ### dc
@@ -149,16 +147,12 @@ sprigctl dc undrain ams1
 
 `register` writes the DC as `joining`; the global leader activates it once it holds its lease and latency is measured. `--kind witness` registers a site that runs no tenants. See [Data centres](../operate/data-centres.md).
 
-### cluster
-
-`sprigctl cluster` registered and managed MariaDB clusters. It went with the MariaDB backend: a tenant's data lives on SprigDB's own nodes (see `sprigctl node`, `sprigctl unit` and [Data centres](../operate/data-centres.md)).
-
 ### tenant
 
 ```sh
-sprigctl tenant create acme [--under platform] [--cluster fra1-c1]   # returns once active
+sprigctl tenant create acme [--under platform]   # returns once active
 sprigctl tenant list
-sprigctl tenant show acme              # state, ancestry, catalog cluster, versions
+sprigctl tenant show acme              # state, ancestry, versions
 sprigctl tenant delete acme            # a leaf tenant; drops its catalog
 sprigctl tenant user add acme admin --password 's3cret-Passw0rd' [--host '%'] [--native] [--if-not-exists]
 sprigctl tenant issuer put acme --spec issuer.json   # register or replace an identity provider issuer
@@ -170,7 +164,8 @@ sprigctl tenant suspend acme --reason "invoice overdue"   # it and its subtree: 
 sprigctl tenant resume acme
 ```
 
-- `create` without `--cluster` homes the tenant in the least busy DC its parent's residency allows; with `--cluster`, on that cluster of the controller's DC. Least-busy homing counts MariaDB clusters only: on an engine-only deployment the tenant is homed in the DC of the controller you call (not built yet across engine-only DCs).
+- `create` homes the tenant in the least busy DC its parent's residency allows, and in the DC of the controller you call while no DC has published its load (see [Data centres](../operate/data-centres.md#tenant-homes)). The tenant's unit is placed on that DC's nodes. `--cluster` (also on `tenant import --create`) is still accepted by the command line, but the controller refuses a new tenant with it: 39120 `ER_SPRIG_PLACEMENT_UNAVAILABLE`, `cluster <id> is not an active cluster of dc <dc>`.
+- `show` still prints a catalog cluster; it is `engine-only` for every tenant.
 - `user add` creates a user in the tenant's catalog; the user logs in as `acme.admin`. `--native` also stores a `mysql_native_password` verifier, used where the tenant's `auth.mysql_native_password` is on. Inside a tenant, administrators can also use `CREATE USER`; see [Accounts and logins](../security/accounts-and-logins.md).
 - `issuer` registers the OIDC providers and other JWT issuers whose tokens log in to the tenant, with the claim mappings that name accounts; `token-login` lets an account log in with their tokens. See [Logins with identity provider tokens](../security/external-tokens.md).
 - `delete` refuses a tenant with children (39362).
@@ -187,7 +182,16 @@ sprigctl tenant import /backups/acme --into acme --verify-only --gateway gw.fra1
 
 See [Backups and moves](../operate/backups-and-moves.md).
 
-(`tenant pin` and `tenant unpin`, which pinned a tenant to its MariaDB cluster, went with the cluster balancer; `tenant move`, `tenant traffic`, `tenant failover` and `tenant standby` went with the DC moves and the tenant DC failover.) See [Data centres](../operate/data-centres.md) and [Failover](../operate/failover.md).
+Backups, against a gateway whose engine holds the tenant:
+
+```sh
+sprigctl --endpoint https://node1.example.com:8443 tenant backup acme
+sprigctl --endpoint https://node1.example.com:8443 tenant backups acme
+sprigctl --endpoint https://node1.example.com:8443 tenant restore acme --to -2h --as acme-restored
+sprigctl --endpoint https://node1.example.com:8443 tenant backup-check acme --to -2h
+```
+
+See [Backups and moves](../operate/backups-and-moves.md#back-up-a-tenant). Moving a tenant to another DC isn't available yet; see [Data centres](../operate/data-centres.md).
 
 Residency:
 
@@ -249,7 +253,7 @@ sprigctl recommendations policy --tenant acme [--db shop] [--object orders]
 
 Ids are `t<tenant>.<n>`, `dc.<dc>.<n>` or `g.<n>`. Levels are `table`, `database`, `tenant`, `dc` and `platform`. An approved item is applied on the deciding loop's next cycle, inside `--window` if given (RFC 3339, UTC, at most 30 days). See [Approvals](../concepts/approvals.md).
 
-### shard and job
+### shard
 
 ```sh
 sprigctl --endpoint https://node1.example.com:8443 shard split 42 --object largest --ways 2
@@ -279,7 +283,10 @@ See [Clusters](../operate/clusters.md#storage-engine-nodes) and [Upgrades](../op
 sprigctl gateway list
 sprigctl gateway show gw-1
 sprigctl gateway drain gw-1        # readiness off, listeners closed, work finished, exit
+sprigctl --endpoint https://node1.example.com:8443 gateway replace-replica --dead 3 --new 4 --new-addr 10.0.0.14:7404
 ```
+
+`replace-replica` replaces a lost engine node with a new one started with `SPRIGDB_ENGINE_RAFT_JOIN=true`: the gateway at `--endpoint` takes the leadership of each unit and puts the new node in place of the lost one. Run it against each surviving gateway, so every one learns the new node's address; the first does the work. `--timeout` (seconds) bounds the whole replacement.
 
 A gateway whose peer listener for calls from other processes is down shows `ready (degraded)`, with the reason on the next lines; in `-o json` it has `degraded`. It still serves clients, but workers can't reach it to run triggers.
 
@@ -297,8 +304,8 @@ Changes settings, listener addresses and certificates under load, and proves the
 ### logic
 
 ```sh
-sprigctl logic compile discount.json [--table orders:id=int,total=float]   # IR, placement and SQL, offline
-sprigctl logic deploy discount.json --db shop --gateway mysql://acme.admin:PASSWORD@gw:3306 [--tier auto|mariadb|engine] [--definer]
+sprigctl logic compile discount.json [--table orders:id=int,total=float]   # IR and placement, offline
+sprigctl logic deploy discount.json --db shop --gateway mysql://acme.admin:PASSWORD@gw:3306 [--tier auto|engine] [--definer]
 sprigctl logic rollback discount --db shop [--to-version 3] [--procedure] --gateway mysql://acme.admin:PASSWORD@gw:3306
 sprigctl logic list --tenant acme
 sprigctl logic show discount --tenant acme
@@ -354,17 +361,14 @@ sprigctl sink platform-connections list --etcd https://etcd-g-fra1:2379
 
 Most commands run the SQL statements through a gateway (`--gateway`, or `SPRIGCTL_GATEWAY`). Dead letters go through the Admin API (`/admin/v1/tenants/{name}/sinks/{db.sink}/dead-letters`), which reads and marks them in the tenant's catalog records; a replay sends them back to the sink's task with their original idempotency keys. Platform connections, shared with tenants by the operator, live in the global etcd tier (`--etcd`, or `SPRIGCTL_ETCD`); `register` takes secrets only as `file:` references. See [Sinks](../data-models/sinks.md).
 
-### graph and search
+### graph
 
 ```sh
 sprigctl graph list acme
-sprigctl graph show acme social.friends          # labels, types, indexes, shards, row counts
-sprigctl graph partition acme social.friends     # the share of relationships that cross shards
+sprigctl graph show acme social.friends          # labels, types and indexes
 ```
 
-`sprigctl search list|show|rebuild` managed the copies of search indexes of the earlier MariaDB layout and went with them. On the storage engine each node builds a table's search indexes itself: use `SHOW SEARCH INDEXES` and `ALTER SEARCH INDEX ... REBUILD`.
-
-See [Graphs](../data-models/graphs.md) and [Search](../data-models/search.md).
+See [Graphs](../data-models/graphs.md).
 
 ## Not supported yet
 

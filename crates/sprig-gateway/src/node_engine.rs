@@ -1254,6 +1254,16 @@ pub const ENGINE_SHARE_OF_LIMIT_PCT: u64 = 40;
 /// warned about, percent.
 pub const ENGINE_SHARE_WARN_PCT: u64 = 60;
 
+/// The engine's directory as [`config_from`] resolves it
+/// (`SPRIGDB_ENGINE_DIR`, default `/var/lib/sprigdb/engine`), without
+/// opening the engine: the MySQL front end keeps its RSA key under it.
+pub(crate) fn data_dir() -> PathBuf {
+    std::env::var(DIR_VAR)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map_or_else(|| PathBuf::from("/var/lib/sprigdb/engine"), PathBuf::from)
+}
+
 /// The engine's settings from `lookup` (a variable's value by name).
 fn config_from(
     lookup: impl Fn(&str) -> Option<String>,

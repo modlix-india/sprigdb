@@ -11,6 +11,8 @@
 //!
 //! Clauses may come in any order before `AS`. A KIRun procedure's
 //! signature comes from its definition, so its parameter list is ignored.
+//! Code runs on the engine tier: `SPRIG_TIER = 'mariadb'` still parses,
+//! and every deploy refuses it with 39868 ([`TierPref::refuse_mariadb`]).
 //! `LANGUAGE sql` (or no `LANGUAGE`) is ordinary DDL and not parsed here.
 
 use serde::Serialize;
@@ -119,9 +121,9 @@ pub struct ScheduleSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TierPref {
-    /// Placement decides.
+    /// Placement decides (the engine tier).
     Auto,
-    /// MariaDB or refuse (39868).
+    /// The MariaDB tier, which was removed: always refused (39868).
     Mariadb,
     /// Always the engine tier.
     Engine,
@@ -136,6 +138,21 @@ impl TierPref {
             TierPref::Mariadb => "mariadb",
             TierPref::Engine => "engine",
         }
+    }
+
+    /// 39868 for `SPRIG_TIER = 'mariadb'`: the MariaDB tier was removed.
+    /// Every other preference runs on the engine tier.
+    ///
+    /// # Errors
+    /// 39868 for [`TierPref::Mariadb`].
+    pub fn refuse_mariadb(self) -> Result<()> {
+        if self == TierPref::Mariadb {
+            return Err(SprigError::new(
+                SprigCode::LogicTierUnavailable,
+                "SPRIG_TIER = 'mariadb': the MariaDB tier was removed; code runs on the engine tier",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1075,6 +1092,10 @@ mod tests {
         assert_eq!(d.runtime, Runtime::Kirun);
         assert!(d.definer_security);
         assert_eq!(d.tier, TierPref::Mariadb);
+        let e = d.tier.refuse_mariadb().unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::LogicTierUnavailable));
+        assert!(e.message.contains("was removed"), "{}", e.message);
+        assert!(TierPref::Auto.refuse_mariadb().is_ok());
         assert_eq!(d.exposure, vec!["sql", "http"]);
         assert_eq!(d.body, "{\"name\": \"Q\", \"x\": \"it's\"}");
     }

@@ -1,6 +1,5 @@
-//! Unit tests of the KIRun front end, the IR, the checks, the generator
-//! and the interpreter. Golden files (IR and PL/SQL per fixture) are in
-//! `tests/golden/`; `SPRIG_UPDATE_GOLDEN=1` rewrites them.
+//! Unit tests of the KIRun front end, the IR, the checks and the
+//! interpreter.
 
 #![allow(
     clippy::unwrap_used,
@@ -54,28 +53,6 @@ fn ok(src: &str) -> Compiled {
     c
 }
 
-fn golden(name: &str, c: &Compiled) {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden");
-    let text = format!(
-        "{}\n-- cost {} reads {:?} writes {:?} guarded {}\n\n{}\n",
-        c.ir.as_ref().unwrap(),
-        c.analysis.cost,
-        c.analysis.reads,
-        c.analysis.writes,
-        c.analysis.guarded_loops,
-        c.plsql.as_ref().unwrap().statements.join(";\n\n")
-    );
-    let path = format!("{dir}/{name}.txt");
-    if std::env::var_os("SPRIG_UPDATE_GOLDEN").is_some() {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(&path, &text).unwrap();
-        return;
-    }
-    let want = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| panic!("{path} is missing; run with SPRIG_UPDATE_GOLDEN=1"));
-    assert_eq!(text, want, "{name} differs from its golden file");
-}
-
 fn call(c: &Compiled, args: Vec<Value>) -> (String, serde_json::Value) {
     let o = run(c.ir.as_ref().unwrap(), &args, &mut NoDb, &Limits::default()).unwrap();
     (o.event, o.result)
@@ -93,27 +70,6 @@ fn chapter_example_2_lowers_as_the_book_shows() {
     assert_eq!(f.events[0].name, "output");
     assert_eq!(c.analysis.reads, vec!["products".to_owned()]);
     assert_eq!(c.analysis.cost, 1);
-    let p = c.plsql.as_ref().unwrap();
-    assert_eq!(p.entry, "__sprig_l44_v1");
-    assert!(
-        p.procedure.contains("p_productid IN BIGINT"),
-        "{}",
-        p.procedure
-    );
-    assert!(
-        p.procedure
-            .contains("FROM (SELECT price, stock FROM products WHERE id = (p_productid)) q")
-    );
-    assert!(
-        p.procedure
-            .contains("WHEN NO_DATA_FOUND THEN v_item_found := FALSE;")
-    );
-    assert!(p.procedure.contains("p__event := 'error';"));
-    // The package carries only the helpers the procedure uses.
-    let spec = p.package_spec.as_ref().unwrap();
-    assert!(spec.contains("PROCEDURE fail"));
-    assert!(!spec.contains("num_str"));
-    golden("quote", &c);
 }
 
 #[test]
@@ -156,7 +112,6 @@ fn arithmetic_in_the_interpreter() {
     )
     .unwrap_err();
     assert_eq!(e.code(), Some(SprigCode::LogicRuntimeError));
-    golden("arith", &c);
 }
 
 #[test]
@@ -198,16 +153,6 @@ fn strings_in_the_interpreter() {
         "{:?}",
         c2.analysis.reasons
     );
-    assert!(
-        c.plsql
-            .as_ref()
-            .unwrap()
-            .package_spec
-            .as_ref()
-            .unwrap()
-            .contains("num_str")
-    );
-    golden("strings", &c);
 }
 
 #[test]
@@ -234,7 +179,6 @@ fn branches_follow_kirun() {
     )
     .unwrap_err();
     assert_eq!(e.code(), Some(SprigCode::LogicRuntimeError));
-    golden("branches", &c);
 }
 
 #[test]
@@ -251,7 +195,6 @@ fn loops_follow_kirun() {
     // `n` has a maximum, so the range loop is statically bounded; the
     // for-each loop is guarded.
     assert_eq!(c.analysis.guarded_loops, 1);
-    golden("loops", &c);
 }
 
 #[test]
@@ -267,13 +210,6 @@ fn guarded_loops_stop_at_the_budget() {
     assert_eq!(o.result, json!({"steps": 10, "ratio": 2.5}));
     let e = run(f, &[Value::Int(11), Value::Int(4)], &mut NoDb, &lim).unwrap_err();
     assert_eq!(e.code(), Some(SprigCode::LogicBudgetExceeded));
-    assert!(
-        c.plsql
-            .as_ref()
-            .unwrap()
-            .procedure
-            .contains("IF v__guard0 > 100000 THEN")
-    );
 }
 
 #[test]
@@ -283,13 +219,6 @@ fn writes_compile() {
         c.analysis.writes,
         vec!["orders".to_owned(), "products".to_owned()]
     );
-    let p = c.plsql.as_ref().unwrap();
-    assert!(p.procedure.contains("v_take_affected := ROW_COUNT();"));
-    assert!(
-        p.procedure
-            .contains("CURSOR c_list_rows IS SELECT id, qty, note FROM orders")
-    );
-    golden("orders", &c);
 }
 
 #[test]
@@ -305,7 +234,6 @@ fn unsupported_functions_become_reasons() {
     let c = compile(Runtime::Kirun, src, &shop(), &opts()).unwrap();
     let codes: Vec<&str> = c.analysis.reasons.iter().map(|r| r.code.as_str()).collect();
     assert!(codes.contains(&"kirun.function"), "{codes:?}");
-    assert!(c.plsql.is_none());
     assert!(!c.compilable());
 }
 
@@ -375,9 +303,4 @@ fn cost_over_the_limit_is_a_reason() {
     let c = compile(Runtime::Kirun, src, &shop(), &o).unwrap();
     assert_eq!(c.analysis.cost, 100_000);
     assert_eq!(c.analysis.reasons[0].code, "bounds.cost");
-}
-
-#[test]
-fn literals_quote_safely() {
-    assert_eq!(plsql::quote("it's a \\ test"), "'it''s a \\\\ test'");
 }

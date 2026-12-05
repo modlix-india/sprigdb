@@ -185,6 +185,57 @@ pub fn utc_ms(text: &str) -> i64 {
     days_from_civil(y, m, d) * 86_400_000 + ((h * 60 + mi) * 60 + s) * 1000 + ms
 }
 
+/// Record `offset` of partition `partition` of stream `stream_id` as a
+/// sink reads it: `ts` the stream's UTC text, `headers` its JSON object;
+/// positioned by (stream, partition, offset).
+fn record(
+    stream_id: u64,
+    partition: u32,
+    offset: u64,
+    ts: Option<&str>,
+    key: Option<Vec<u8>>,
+    value: Option<Vec<u8>>,
+    headers: Option<Vec<u8>>,
+) -> SinkRecord {
+    SinkRecord {
+        key,
+        value,
+        headers: headers_of(headers),
+        op: None,
+        before: None,
+        after: None,
+        ts_ms: ts.map_or(0, utc_ms),
+        idem_key: format!("s/{stream_id}/{partition}/{offset}"),
+        pos: Position::Stream {
+            stream: stream_id,
+            partition,
+            offset,
+            epoch: 0,
+        },
+    }
+}
+
+/// A row of stream `stream_id` read as a table, cells as bytes in the
+/// columns' order `(partition_no, offset_no, ts, key, value, headers)`,
+/// as the record a sink task reads (`TEST SINK`'s samples). `None` for a
+/// row without a partition or an offset.
+#[must_use]
+pub fn record_of_row(stream_id: u64, row: &[Option<Vec<u8>>]) -> Option<SinkRecord> {
+    let cell = |i: usize| row.get(i).cloned().flatten();
+    let text = |i: usize| cell(i).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let partition = u32::try_from(text(0)?.parse::<u64>().ok()?).ok()?;
+    let offset = text(1)?.parse::<u64>().ok()?;
+    Some(record(
+        stream_id,
+        partition,
+        offset,
+        text(2).as_deref(),
+        cell(3),
+        cell(4),
+        cell(5),
+    ))
+}
+
 /// A record's headers from the stream's `headers` JSON object.
 fn headers_of(raw: Option<Vec<u8>>) -> Vec<(String, Vec<u8>)> {
     let Some(v) = raw.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
@@ -284,22 +335,15 @@ impl StreamSource {
             };
             let next = self.next.entry(part).or_default();
             *next = Some(next.map_or(offset + 1, |n| n.max(offset + 1)));
-            out.push(SinkRecord {
-                key: SqlResult::bytes(row, k),
-                value: SqlResult::bytes(row, v),
-                headers: headers_of(SqlResult::bytes(row, h)),
-                op: None,
-                before: None,
-                after: None,
-                ts_ms: SqlResult::text(row, ts).map_or(0, |t| utc_ms(&t)),
-                idem_key: format!("s/{}/{part}/{offset}", self.stream_id),
-                pos: Position::Stream {
-                    stream: self.stream_id,
-                    partition: part,
-                    offset,
-                    epoch: 0,
-                },
-            });
+            out.push(record(
+                self.stream_id,
+                part,
+                offset,
+                SqlResult::text(row, ts).as_deref(),
+                SqlResult::bytes(row, k),
+                SqlResult::bytes(row, v),
+                SqlResult::bytes(row, h),
+            ));
         }
         out
     }
@@ -429,6 +473,40 @@ mod tests {
         for ms in [0, 86_399_999, 951_782_400_000, 4_102_444_800_000] {
             assert_eq!(utc_ms(&utc_text(ms)), ms);
         }
+    }
+
+    /// `TEST SINK`'s rows of a stream read as a table become the records a
+    /// task reads (SE1882).
+    #[test]
+    fn a_stream_row_is_the_record_a_task_reads() {
+        let b = |s: &str| Some(s.as_bytes().to_vec());
+        let row = [
+            b("1"),
+            b("7"),
+            b("2025-11-26 09:40:00.123"),
+            b("k7"),
+            b("{\"n\": 7}"),
+            b("{\"h\": \"v\"}"),
+        ];
+        let r = record_of_row(42, &row).unwrap();
+        assert_eq!(r.key.as_deref(), Some(&b"k7"[..]));
+        assert_eq!(r.value.as_deref(), Some(&b"{\"n\": 7}"[..]));
+        assert_eq!(r.headers, vec![("h".to_owned(), b"v".to_vec())]);
+        assert_eq!(r.ts_ms, 1_764_150_000_123);
+        assert_eq!(r.idem_key, "s/42/1/7");
+        assert_eq!(
+            r.pos,
+            Position::Stream {
+                stream: 42,
+                partition: 1,
+                offset: 7,
+                epoch: 0
+            }
+        );
+        // No headers, no key; a row without an offset is no record.
+        let r = record_of_row(42, &[b("0"), b("0"), None, None, b("v"), None]).unwrap();
+        assert!(r.headers.is_empty() && r.key.is_none() && r.ts_ms == 0);
+        assert!(record_of_row(42, &[b("0"), None, None, None, None, None]).is_none());
     }
 
     /// A gateway answering from per-partition record lists.

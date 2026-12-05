@@ -265,6 +265,7 @@ pub enum AccountStmt {
         /// The account.
         account: UserSpec,
     },
-    /// `FLUSH PRIVILEGES`: a no-op.
+    /// `FLUSH PRIVILEGES`: empties the tenant's `caching_sha2_password`
+    /// fast cache; privileges themselves apply at once.
     FlushPrivileges,
 }

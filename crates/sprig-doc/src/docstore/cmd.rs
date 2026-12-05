@@ -235,6 +235,21 @@ pub fn shell(v: &Bson) -> String {
             }
         }
         Bson::ObjectId(o) => format!("ObjectId('{o}')"),
+        Bson::Binary(b) if b.subtype == bson::spec::BinarySubtype::Uuid && b.bytes.len() == 16 => {
+            let h = b.bytes.iter().fold(String::new(), |mut h, x| {
+                use std::fmt::Write as _;
+                let _ = write!(h, "{x:02x}");
+                h
+            });
+            format!(
+                "UUID(\"{}-{}-{}-{}-{}\")",
+                &h[..8],
+                &h[8..12],
+                &h[12..16],
+                &h[16..20],
+                &h[20..]
+            )
+        }
         Bson::Null => "null".to_owned(),
         Bson::Boolean(b) => b.to_string(),
         Bson::Document(d) => {
@@ -254,6 +269,19 @@ pub fn shell(v: &Bson) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// A write's refusal (121) or duplicate key (11000) raised while a plan
+/// runs, as MongoDB words it: after `prefix`.
+pub(crate) fn plan_error(mut e: MongoError, prefix: &str) -> MongoError {
+    if matches!(
+        e.code,
+        crate::validate::DOCUMENT_VALIDATION_FAILURE | code::DUPLICATE_KEY
+    ) && !e.message.starts_with(prefix)
+    {
+        e.message = format!("{prefix}{}", e.message);
+    }
+    e
 }
 
 fn lsid_of(body: &Document) -> Option<Vec<u8>> {
@@ -454,6 +482,17 @@ impl DocStore {
         name: &str,
         body: &Document,
     ) -> Result<Reply, MongoError> {
+        // `$out` and `$merge` with `bypassDocumentValidation`.
+        if name == "aggregate"
+            && body.get_bool("bypassDocumentValidation") == Ok(true)
+            && !crate::validate::bypassed()
+        {
+            return crate::validate::bypass(
+                true,
+                Box::pin(self.command(tenant, user, db, name, body)),
+            )
+            .await;
+        }
         let lsid = lsid_of(body);
         let txn_number = i64_of(body, "txnNumber");
         if matches!(name, "commitTransaction" | "abortTransaction") {
@@ -1052,6 +1091,12 @@ impl DocStore {
                 crate::collation::scope(dc, Box::pin(self.find_and_modify(tenant, &ns, body, t)))
                     .await
                     .map(Reply::Doc)
+                    .map_err(|e| {
+                        plan_error(
+                            e,
+                            "Plan executor error during findAndModify :: caused by :: ",
+                        )
+                    })
             }
         }
     }
@@ -1321,6 +1366,20 @@ impl DocStore {
                 | "dropSearchIndex"
         ) && let Some(Bson::String(c)) = body.get(name)
         {
+            // A view takes no validation options (72), as MongoDB says.
+            if name == "collMod"
+                && let Some(k) = ["validator", "validationLevel", "validationAction"]
+                    .into_iter()
+                    .find(|k| body.contains_key(*k))
+                && self
+                    .coll(tenant, &Name::new(db, c))?
+                    .is_some_and(|x| x.meta.view().is_some())
+            {
+                return Err(MongoError::new(
+                    code::INVALID_OPTIONS,
+                    format!("option not supported on a view: {k}"),
+                ));
+            }
             self.not_a_view(tenant, db, c)?;
         }
         match name {
@@ -1476,6 +1535,8 @@ impl DocStore {
                 } else {
                     crate::validate::check_create(&opts)?;
                 }
+                // As MongoDB keeps them (an empty validator is none).
+                let opts = crate::validate::ordered(opts);
                 // Inside a transaction (which holds the writers' side of
                 // the lock) a new collection is created at once, outside
                 // it, as a write creates one.
@@ -1489,13 +1550,27 @@ impl DocStore {
                     Some(_) => Ok(Reply::Doc(doc! {"ok": 1.0})),
                     None => {
                         let c = self.coll(tenant, &ns)?;
-                        if c.is_some_and(|c| c.meta.options == opts) {
-                            Ok(Reply::Doc(doc! {"ok": 1.0}))
-                        } else {
-                            Err(MongoError::new(
+                        match c {
+                            Some(c) if c.meta.options == opts => Ok(Reply::Doc(doc! {"ok": 1.0})),
+                            // MongoDB's text: the existing options, as the
+                            // shell prints them, its uuid first.
+                            Some(c) => {
+                                let mut shown = doc! {"uuid": c.meta.uuid_bson()};
+                                for (k, v) in &c.meta.options {
+                                    shown.insert(k.clone(), v.clone());
+                                }
+                                Err(MongoError::new(
+                                    code::NAMESPACE_EXISTS,
+                                    format!(
+                                        "namespace {ns} already exists, but with different options: {}",
+                                        shell(&Bson::Document(shown))
+                                    ),
+                                ))
+                            }
+                            None => Err(MongoError::new(
                                 code::NAMESPACE_EXISTS,
                                 format!("Collection {ns} already exists. NS: {ns}"),
-                            ))
+                            )),
                         }
                     }
                 }
@@ -1743,6 +1818,7 @@ impl DocStore {
             }
             "collMod" => {
                 let cname = coll_of(body, "collMod")?;
+                crate::validate::check_coll_mod(body)?;
                 let _g = self.ddl_guard(tenant).await;
                 let mut d = self
                     .coll_mod_locked(tenant, &Name::new(db, &cname), body)

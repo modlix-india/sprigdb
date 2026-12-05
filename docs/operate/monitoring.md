@@ -23,7 +23,7 @@ Each process serves its telemetry endpoints on `[telemetry] bootstrap_addr`, by 
 
 The port is bound before the role starts, so `/healthz` answers at once and `/readyz` reports `starting` until the role is ready. On SIGTERM a process turns `/readyz` to `draining` first, so load balancers stop sending it work before it closes anything. A draining process never becomes ready again.
 
-Use `/healthz` for liveness probes (restart a process that fails it) and `/readyz` for load-balancer health checks and readiness probes. Every deployment SprigDB ships does this: the Helm chart's probes, the Compose healthchecks, and Envoy's health check in the VM bundle.
+Use `/healthz` for liveness probes (restart a process that fails it) and `/readyz` for load-balancer health checks and readiness probes. The Helm chart's probes do this.
 
 ### Verbose readiness
 
@@ -62,13 +62,13 @@ Every request on every protocol is counted once in `sprig_gateway_statements_tot
 | `ok` | Succeeded |
 | `client` | The application caused the error: a syntax error, a duplicate key, a permission refusal |
 | `sprig` | SprigDB failed |
-| `backend` | A MariaDB backend of the earlier layout was unreachable or failed mid-statement (for example errors 1040, 1053, 2006, 2013) |
+| `backend` | A server the request depends on was unreachable or failed mid-statement: errors 39012, 39030, 39031, 39034 (`ER_SPRIG_BACKEND_*`) and 39100, or a server error such as 1040, 1053, 2006 or 2013 |
 
 Availability is the share of statements that aren't `sprig` or `backend`. Requests cancelled by `KILL` or a client hang-up aren't counted.
 
 To keep the number of series bounded, a tenant gets its own `tenant` label value only once its statements reach `telemetry.tenant_series_min_rps` (10 per second) over its last full minute. Every other statement has `tenant=""`, which PromQL treats as no label.
 
-`sprig_gateway_overhead_seconds` is the time a request spent in the gateway itself, excluding the time waiting on MariaDB. Watching it separately from `sprig_gateway_query_duration_seconds` tells you whether slowness is SprigDB's or the database's.
+`sprig_gateway_overhead_seconds` is a request's time in the gateway minus the time it waited on another server. The storage engine runs inside the node, so nothing is subtracted: today it records the same time as `sprig_gateway_query_duration_seconds`, engine work included, without the `tenant` label.
 
 ### What to watch
 
@@ -101,7 +101,7 @@ scrape_configs:
         labels: {dc: fra1, role: controller}
 ```
 
-On Kubernetes, set `monitoring.serviceMonitor: true` in the Helm chart: its ServiceMonitor scrapes the gateways, controllers and workers (not etcd); see [Deploy on Kubernetes](deploy-kubernetes.md#monitoring). In the Compose VM bundle, `docker compose --profile monitoring up -d prometheus` starts Prometheus on 127.0.0.1:9090 with the rules loaded; with three VMs, set `SPRIG_PROMETHEUS_CONFIG=prometheus.ha.yml` and `SPRIG_VM_HOSTS`, and run `./sprig-vm.sh monitoring-config` to write targets for every VM's gateway, controller, worker and agent. MariaDB itself has no exporter in the bundle; add `prom/mysqld-exporter` if you want server internals.
+On Kubernetes, set `monitoring.serviceMonitor: true` in the Helm chart: its ServiceMonitor scrapes every Service of the release with a port named `telemetry`: the engine nodes, gateways, controllers and workers, not etcd. See [Deploy on Kubernetes](deploy-kubernetes.md#monitoring).
 
 Scrape etcd's own `/metrics` too: two of the alert rules read etcd's metrics.
 
@@ -122,7 +122,7 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | Objective | Target | Measured from |
 |---|---|---|
 | Availability | 99.95% over 30 days | Statements whose result isn't `sprig` or `backend` |
-| Gateway overhead | 99% of statements under 2 ms in the gateway | `sprig_gateway_overhead_seconds` |
+| Gateway overhead | 99% of statements under 2 ms in the gateway | `sprig_gateway_overhead_seconds` (today a statement's whole time; see [Statements and their result](#statements-and-their-result)) |
 
 | Alert | Severity | Fires when |
 |---|---|---|
@@ -148,18 +148,19 @@ Two objectives per data centre, with recording rules (`sprig:availability_errors
 | `EtcdDbLarge` | ticket | An etcd database is above 512 MiB for 30 minutes |
 | `EtcdDbFragmented` | ticket | An etcd database above 128 MiB is more than half free space for 2 hours (defrag isn't running) |
 | `EtcdDbGrowing` | ticket | Live etcd data grew more than 16 MiB in 6 hours (compaction off, or keys leak) |
-| `BackupMissed` | page | A cluster has no full backup younger than 26 hours |
+| `BackupMissed` | page | A node (its `cluster` label) leads a tenant with no full backup younger than 26 hours |
 | `BackupArchiveStalled` | ticket | A node's backup archive hasn't been able to upload for 15 minutes. The units it leads keep their Raft log until the upload succeeds, for up to 1 GiB or one hour. `sprigctl unit list` shows `backup (archive stalled N s)` under HELD BY |
 | `BackupArchiveGap` | page | A stalled archive passed that limit and skipped part of a unit's log: moments in the gap can't be restored. A new backup is taken as soon as the backup location answers |
+| `BackupUnitsNotCovered` | page | A tenant's backups have been refused with 39560 for 5 minutes. This shouldn't happen, since a backup covers every unit of a tenant: report it as a bug, and keep a separate copy of the tenant's data meanwhile |
 | `SprigTracesDropped` | ticket | More than 1,000 spans dropped in 15 minutes |
 | `SprigUnitUnderReplicated` | page | Units have run short of copies for 15 minutes |
 | `SprigUnitLeaderless` | page | A node holds units with no known leader for 2 minutes |
 | `SprigClockOffsetHigh` | ticket | A node's clock is more than half the allowed offset from the others' for 2 minutes |
 | `SprigNodeDeclaredDead` | ticket | An engine node was declared dead; its units are being copied to other nodes |
 
-`BackupMissed` reads `sprig_backup_last_success_timestamp_seconds{cluster, kind}`, the time of each cluster's newest successful backup. In the Compose VM bundle, `sprig-vm.sh backup` records each completed backup in etcd, and every controller reads the records once a minute and exports the metric.
+`BackupMissed` reads `sprig_backup_last_success_timestamp_seconds{cluster, kind}`. Every engine node exports it every 30 seconds with `kind="full"` and `cluster="engine-n<raft id>"` (`engine-<engine dir>` on a node without Raft): the oldest of the newest backups of the tenants it leads, or the current time when it leads none. See [Backups and moves](backups-and-moves.md).
 
-With other backup tooling, export the metric yourself with a `cluster` label, or the alert stays silent. The storage engine's own tenant backups (`sprigctl tenant backup`) don't export this metric yet, so `BackupMissed` doesn't watch them.
+Controllers also export the metric for each record under `backups/<cluster>/<kind>` in the DC tier of etcd (`{"v":1,"finished_at":<unix seconds>,"name":"<backup name>"}`), so backups taken by other tools can feed the same alert.
 
 ### Approvals (`sprig-approvals.rules.yaml`)
 
@@ -182,7 +183,7 @@ See [Approvals](../concepts/approvals.md).
 | SprigDB tenant | `tenant.json` | `tenant` | One tenant's statements, errors and latency (for tenants above the series threshold), automatic indexes, jobs per hour |
 | SprigDB approvals | `approvals.json` | `dc` | Waiting recommendations, decisions, time to decision, notifications, applied changes |
 
-The files are generated by `deploy/dashboards/gen.py`; `gen.py --check` fails if a file is stale or names a metric no component records.
+The files are generated by `deploy/dashboards/gen.py`; `gen.py --check` fails if a file is stale or names a metric no component records. No dashboard shows the engine nodes yet: watch them with the `sprig_node_*` metrics above and the `sprig-nodes` alerts.
 
 ## Logs
 
@@ -197,7 +198,7 @@ Both are process settings, read at start. A JSON line carries the timestamp, lev
 
 ```sh
 journalctl -u sprigdb-gateway -o cat | jq 'select(.level == "WARN" or .level == "ERROR")'
-docker compose logs -f gateway | jq .
+kubectl -n sprigdb logs -f sprigdb-node-0 | jq .
 ```
 
 [Error codes](../reference/errors.md) explains each SprigDB error number you find in a log line or a client error.
@@ -218,7 +219,7 @@ SprigDB traces each request across the layers it passes through, inside one proc
 
 - **Head sampling.** A request is traced with probability `telemetry.trace_sample_ratio` (1%), or when an incoming W3C `traceparent` says it was sampled upstream.
 - **Tail sampling.** Every failed request, and every request slower than `telemetry.trace_slow_ms` (500 ms), is kept as well.
-- **Propagation.** A statement on the MySQL listener (3306) takes its trace context from a query attribute named `traceparent`, which MySQL 8 clients can send. On a sampled statement, the gateway sends the context to MariaDB as a `/* traceparent='...' */` comment, so you can match slow-query-log entries to traces.
+- **Propagation.** A statement on the MySQL listener (3306) takes its trace context from a query attribute named `traceparent`, which MySQL 8 clients can send.
 - **Where traces go.** The last 64 kept traces are served at `/debug/traces`. With `telemetry.otlp_endpoint` set, kept traces are sent once a second to `<endpoint>/v1/traces` as OTLP over HTTP with JSON encoding, which any OpenTelemetry collector accepts on port 4318. Up to 1,024 traces queue in memory; when the collector is down, a batch is retried for 30 seconds, then dropped and counted in `sprig_telemetry_spans_dropped_total`. The export is plain HTTP, so run the collector inside the data centre.
 
 Spans carry ids and query fingerprints, never SQL text or values.

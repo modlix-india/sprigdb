@@ -4,7 +4,7 @@
 //! The one slot key left is automatic indexing's build key,
 //! `auto_index.max_builds_per_cluster`, `sprig-advisor`'s
 //! ([`MAX_BUILDS_PER_CLUSTER`]), registered there once. (The mover's copy
-//! key went with sprig-mover in P3 slice 13, the recovery key in slice
+//! key went with the MariaDB mover in P3 slice 13, the recovery key in slice
 //! 5d.)
 //!
 //! The engine balancer's and least-busy placement's keys (the

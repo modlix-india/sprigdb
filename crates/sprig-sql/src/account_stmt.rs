@@ -19,7 +19,8 @@
 //! SET DEFAULT ROLE NONE | ALL | roles TO accts      (MySQL)
 //! SET DEFAULT ROLE role | NONE [FOR acct]           (MariaDB)
 //! SHOW GRANTS [FOR acct [USING roles]];  FLUSH PRIVILEGES
-//! auth   := IDENTIFIED BY 'pw' | IDENTIFIED WITH plugin [BY 'pw']
+//! auth   := IDENTIFIED BY 'pw' | IDENTIFIED {WITH | VIA} plugin
+//!           [BY 'pw' | {USING | AS} PASSWORD('pw')]
 //! acct   := name ['@' host] | CURRENT_USER [()]
 //! target := *.* | * | db.* | db.obj | obj
 //! ```
@@ -27,7 +28,10 @@
 //! [`parse`] returns `None` for text that isn't one of these, so other
 //! paths keep it (a user's own password change). Shapes
 //! SprigDB doesn't take (`GRANT PROXY`, `IDENTIFIED ... AS 'hash'`,
-//! `RENAME USER`, password and resource options) fail with 1235.
+//! `RENAME USER`, password and resource options) fail with 1235. A plugin
+//! SprigDB doesn't have (`ed25519`, `parsec`, `auth_socket`, ...) fails
+//! with 1524 "Plugin 'x' is not loaded", as both servers answer for a
+//! plugin they haven't loaded.
 
 use sprig_auth::authz::ObjectType;
 use sprig_auth::authz::stmt::{
@@ -58,6 +62,22 @@ fn syntax(near: &str) -> SprigError {
              server version for the right syntax to use near '{near}'"
         ),
     )
+}
+
+/// The account plugins a statement may name; the executor checks the
+/// tenant's settings and the persona (`mysql_native_password` needs
+/// `auth.mysql_native_password`, `sha256_password` is MySQL's).
+pub const ACCOUNT_PLUGINS: &[&str] = &[
+    "caching_sha2_password",
+    "mysql_native_password",
+    "sha256_password",
+];
+
+/// 1524 for a plugin the server doesn't have, worded as both servers word
+/// it.
+#[must_use]
+pub fn plugin_not_loaded(plugin: &str) -> SprigError {
+    SprigError::standard(1524, *b"HY000", format!("Plugin '{plugin}' is not loaded"))
 }
 
 fn unsupported(what: &str) -> SprigError {
@@ -426,14 +446,32 @@ fn user_items(p: &mut P<'_>, alter: bool) -> R<Vec<UserItem>> {
         let mut identified = None;
         if p.eat_word("IDENTIFIED") {
             let mut plugin = None;
-            if p.eat_word("WITH") {
-                plugin = Some(p.name()?.to_ascii_lowercase());
+            if p.eat_word("WITH") || p.eat_word("VIA") {
+                let name = p.name()?.to_ascii_lowercase();
+                if !ACCOUNT_PLUGINS.contains(&name.as_str()) {
+                    return Err(plugin_not_loaded(&name));
+                }
+                plugin = Some(name);
             }
             let password = if p.eat_word("BY") {
                 if p.eat_word("PASSWORD") {
                     return Err(unsupported("IDENTIFIED BY PASSWORD 'hash'"));
                 }
                 p.string()?
+            } else if plugin.is_some()
+                && (p.word("USING") || p.word("AS"))
+                && p.is_word(p.at + 1, "PASSWORD")
+            {
+                // MariaDB: `IDENTIFIED VIA plugin USING PASSWORD('pw')`.
+                p.at += 2;
+                if !p.eat_punct("(") {
+                    return Err(p.err());
+                }
+                let pw = p.string()?;
+                if !p.eat_punct(")") {
+                    return Err(p.err());
+                }
+                pw
             } else if p.word("AS") || p.word("USING") {
                 return Err(unsupported("IDENTIFIED WITH ... AS 'hash'"));
             } else if plugin.is_some() {
@@ -441,6 +479,10 @@ fn user_items(p: &mut P<'_>, alter: bool) -> R<Vec<UserItem>> {
             } else {
                 return Err(p.err());
             };
+            if p.word("OR") {
+                // MariaDB's `VIA a OR b`: one plugin per account here.
+                return Err(unsupported("IDENTIFIED VIA ... OR ..."));
+            }
             let retain_current = p.eat_words(&["RETAIN", "CURRENT", "PASSWORD"]);
             identified = Some(Identified {
                 password: Zeroizing::new(password),
@@ -1123,6 +1165,80 @@ mod tests {
             .unwrap()
             .is_err()
         );
+    }
+
+    #[test]
+    fn identified_with_or_via_a_plugin() {
+        let first = |sql: &str| match parse_ok(sql) {
+            AccountStmt::CreateUser { users, .. } | AccountStmt::AlterUser { users, .. } => {
+                let i = users[0].identified.as_ref().expect("identified");
+                (i.plugin.clone(), i.password.to_vec())
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            first("CREATE USER u IDENTIFIED WITH Sha256_Password BY 'x'"),
+            (Some("sha256_password".to_owned()), b"x".to_vec())
+        );
+        assert_eq!(
+            first("CREATE USER u IDENTIFIED WITH 'mysql_native_password' BY 'x'"),
+            (Some("mysql_native_password".to_owned()), b"x".to_vec())
+        );
+        // MariaDB's forms.
+        assert_eq!(
+            first("CREATE USER u IDENTIFIED VIA mysql_native_password USING PASSWORD('y')"),
+            (Some("mysql_native_password".to_owned()), b"y".to_vec())
+        );
+        assert_eq!(
+            first("ALTER USER u IDENTIFIED VIA caching_sha2_password AS PASSWORD('z')"),
+            (Some("caching_sha2_password".to_owned()), b"z".to_vec())
+        );
+        // A plugin without a password: the empty password, as in MySQL.
+        assert_eq!(
+            first("CREATE USER u IDENTIFIED WITH sha256_password"),
+            (Some("sha256_password".to_owned()), Vec::new())
+        );
+        let err = |sql: &str| {
+            parse(sql.as_bytes(), &LexOptions::for_persona(Persona::MySql84))
+                .expect("ours")
+                .expect_err("refused")
+        };
+        // Plugins SprigDB doesn't have: 1524, as an unloaded plugin.
+        for (sql, plugin) in [
+            (
+                "CREATE USER u IDENTIFIED VIA ed25519 USING PASSWORD('x')",
+                "ed25519",
+            ),
+            (
+                "CREATE USER u IDENTIFIED VIA parsec USING PASSWORD('x')",
+                "parsec",
+            ),
+            ("CREATE USER u IDENTIFIED VIA ed25519", "ed25519"),
+            (
+                "ALTER USER u IDENTIFIED WITH foo_plugin BY 'x'",
+                "foo_plugin",
+            ),
+            (
+                "CREATE USER u IDENTIFIED WITH mysql_clear_password BY 'x'",
+                "mysql_clear_password",
+            ),
+            ("CREATE USER u IDENTIFIED WITH auth_socket", "auth_socket"),
+        ] {
+            let e = err(sql);
+            assert_eq!(e.protocol().mysql_errno, 1524, "{sql}");
+            assert_eq!(
+                e.message,
+                format!("Plugin '{plugin}' is not loaded"),
+                "{sql}"
+            );
+        }
+        // Hashes and plugin chains stay unsupported.
+        for sql in [
+            "CREATE USER u IDENTIFIED VIA mysql_native_password USING 'x'",
+            "CREATE USER u IDENTIFIED VIA mysql_native_password OR caching_sha2_password",
+        ] {
+            assert_eq!(err(sql).protocol().mysql_errno, 1235, "{sql}");
+        }
     }
 
     #[test]

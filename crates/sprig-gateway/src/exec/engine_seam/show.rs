@@ -1356,6 +1356,17 @@ impl PassSession {
                 .into_iter()
                 .map(|(n, v)| (n.to_owned(), v)),
         );
+        // MySQL's: the RSA public key of logins without TLS
+        // (`caching_sha2_password`, and `sha256_password`'s, the same key),
+        // so a client can be pinned to it (`--server-public-key-path`).
+        if self.persona == sprig_proto_mysql::Persona::MySql84 {
+            let pem = crate::mysql::rsa::published_pem();
+            status.push((
+                "Caching_sha2_password_rsa_public_key".to_owned(),
+                pem.clone(),
+            ));
+            status.push(("Rsa_public_key".to_owned(), pem));
+        }
         let mut f = crate::engine::infoschema::SessionFacts {
             vars,
             status,

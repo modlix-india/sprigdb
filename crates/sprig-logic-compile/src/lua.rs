@@ -2,8 +2,8 @@
 //!
 //! [`ast`] parses Lua 5.1 (our own parser: `mlua`, the engine tier's
 //! runtime, has no syntax tree); this module lowers the compilable subset
-//! into the shared IR, which the checks and the PL/SQL generator then
-//! treat as KIRun's and JavaScript's. Anything outside the subset is a
+//! into the shared IR, which the checks then treat as KIRun's and
+//! JavaScript's. Anything outside the subset is a
 //! placement reason (`lua.*`), never an error: the version then runs in the
 //! engine tier on the shared Lua runtime (`sprig-logic-js::lua`), which
 //! defines the language.
@@ -104,7 +104,6 @@ fn refused(r: Reason) -> Compiled {
     Compiled {
         ir: None,
         analysis: Analysis::refused(r),
-        plsql: None,
     }
 }
 

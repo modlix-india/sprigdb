@@ -527,6 +527,136 @@ pub async fn finish_dropped(
     after_drop(b, r, &carried).await
 }
 
+/// How long a share must have been `dropping` before the background sweep
+/// ([`sweep_dropped`]) cleans up after it: past the dropping gateway's own
+/// cleanup, its retries and a lock wait or two.
+pub const SWEEP_GRACE_MS: u64 = 60_000;
+
+/// Dropped shares the background sweep has seen, by (parent, share id):
+/// when it first saw each one, or last failed to clean up after it (ms).
+pub type DroppingSeen = BTreeMap<(TenantId, u64), u64>;
+
+/// What one background sweep did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepCount {
+    /// Shares whose cleanup ran and whose `dropping` row went.
+    pub shares: u64,
+    /// The cleanups' work, summed.
+    pub done: Unshared,
+    /// Shares whose cleanup failed (tried again a grace period later).
+    pub failed: u64,
+}
+
+/// What [`sweep_dropped`] needs from the process that runs it.
+#[async_trait::async_trait]
+pub trait SweepEnv: Send + Sync {
+    /// Now, in milliseconds.
+    fn now_ms(&self) -> u64;
+    /// How long a share waits after it is first seen ([`SWEEP_GRACE_MS`]).
+    fn grace_ms(&self) -> u64 {
+        SWEEP_GRACE_MS
+    }
+    /// The runner of the cleanup's statements (as the system) for the
+    /// shares of `cat`'s tenant, with whether its names compare in lower
+    /// case.
+    fn runner(&self, cat: &TenantCatalog) -> (Box<dyn Runner>, bool);
+    /// Records the cleanup of share `id` of tenant `t` done: its `dropping`
+    /// row goes (only while it is still `dropping`).
+    ///
+    /// # Errors
+    /// The catalog's.
+    async fn purge(&self, t: TenantId, id: u64) -> Result<()>;
+}
+
+/// The background sweep of dropped shares whose cleanup was cut off
+/// (SE1748, SE1883): [`sweep`] finishes them when a statement of the
+/// parent or a tenant below it comes, which a tree nobody uses never
+/// sends. Over the catalogs `cats` (the tenants a node acts for that
+/// hold `dropping` shares):
+///
+/// ```text
+/// each `dropping` share:
+///   first seen less than the grace ago → left alone (the dropping
+///     gateway is probably still cleaning up; its cleanup waits on locks)
+///   the parent's catalog read again; no longer `dropping` there (finished
+///     meanwhile) → forgotten
+///   the cleanup run from it (finish_dropped: every step can run again),
+///   then the row removed (only while still `dropping`)
+///   a failure → logged and counted, tried again a grace period later
+/// ```
+///
+/// `seen` is the caller's memory across sweeps; shares no longer
+/// `dropping` in `cats` are forgotten. A failure is never returned, so
+/// the caller's loop goes on.
+pub async fn sweep_dropped(
+    env: &dyn SweepEnv,
+    cats: &[std::sync::Arc<TenantCatalog>],
+    seen: &mut DroppingSeen,
+) -> SweepCount {
+    let now = env.now_ms();
+    let mut out = SweepCount::default();
+    let mut live: BTreeSet<(TenantId, u64)> = BTreeSet::new();
+    for cat in cats {
+        let Some(st) = state_of(cat) else {
+            continue;
+        };
+        for sh in st.dropping() {
+            let key = (cat.tenant, sh.id);
+            live.insert(key);
+            let first = *seen.entry(key).or_insert(now);
+            if now.saturating_sub(first) < env.grace_ms() {
+                continue;
+            }
+            match finish_in_background(env, cat, sh.id).await {
+                Ok(None) => {
+                    seen.remove(&key);
+                }
+                Ok(Some(u)) => {
+                    seen.remove(&key);
+                    swept()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(key, None);
+                    out.shares += 1;
+                    out.done.views += u.views;
+                    out.done.orphaned += u.orphaned;
+                    out.done.unhidden += u.unhidden;
+                    out.done.copies += u.copies;
+                    tracing::info!(tenant = %cat.tenant, share = %sh.name, views = u.views, orphaned = u.orphaned, unhidden = u.unhidden, copies = u.copies, "the background sweep finished a dropped share's cleanup that its drop didn't");
+                    metrics::counter!("sprig_inherit_unshare_swept_total").increment(1);
+                }
+                Err(e) => {
+                    seen.insert(key, now);
+                    out.failed += 1;
+                    tracing::warn!(tenant = %cat.tenant, share = %sh.name, error = %e, "a dropped share's cleanup failed in the background sweep; tried again later");
+                }
+            }
+        }
+    }
+    seen.retain(|k, _| live.contains(k));
+    out
+}
+
+/// One share of the background sweep: `None` when it is no longer
+/// `dropping` in the parent's catalog read now.
+async fn finish_in_background(
+    env: &dyn SweepEnv,
+    cat: &TenantCatalog,
+    id: u64,
+) -> Result<Option<Unshared>> {
+    let (mut r, lctn) = env.runner(cat);
+    let fresh = r.tenant_catalog(cat.tenant).await?;
+    let Some(st) = state_of(&fresh) else {
+        return Ok(None);
+    };
+    let Some(sh) = st.dropping().find(|s| s.id == id).map(|s| (**s).clone()) else {
+        return Ok(None);
+    };
+    let u = finish_dropped(&fresh, st, &sh, lctn, r.as_mut()).await?;
+    env.purge(cat.tenant, id).await?;
+    Ok(Some(u))
+}
+
 /// Tenant `t`'s inheritable table of `c` (`schema`.`table`), its key and
 /// its object.
 async fn table_of(
@@ -801,6 +931,221 @@ mod tests {
         assert_eq!(r.again(), Some(Duration::from_secs(1)));
         assert_eq!(r.again(), None);
         assert_eq!(r.failed(), ATTEMPTS);
+    }
+
+    mod background {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use sprig_common::{SprigCode, SprigError};
+        use sprig_settings::Registry;
+        use sprig_types::{Done, Rows, TypesChange};
+
+        use super::super::*;
+        use crate::model::{MergeMode, ROOT_SPACE, Share, ShareTarget};
+
+        const PARENT: TenantId = TenantId(7);
+
+        fn share(id: u64) -> Share {
+            Share {
+                id,
+                name: format!("s{id}"),
+                // No object of the state: the cleanup carries nothing, so
+                // it runs no statement.
+                object_id: ObjectId(99),
+                from: ROOT_SPACE,
+                to: ShareTarget::AllChildren,
+                filter: None,
+                columns: None,
+                take: None,
+                reshare: false,
+                version: 1,
+                created_by: 0,
+                mode: MergeMode::ReadThrough,
+                via: None,
+            }
+        }
+
+        fn catalog(dropping: &[u64]) -> Arc<TenantCatalog> {
+            let mut st =
+                InheritState::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            st.set_dropping(dropping.iter().map(|id| share(*id)));
+            let mut c = TenantCatalog::empty(Registry::global().unwrap(), PARENT);
+            c.ext = c
+                .ext
+                .with(vec![(crate::store::MODULE, Arc::new(st) as Arc<_>)]);
+            Arc::new(c)
+        }
+
+        /// The process: its clock, the parent's catalog as its writer has
+        /// it now (`None`: unreachable), the reads of it and the purges.
+        #[derive(Default)]
+        struct Env {
+            now: AtomicU64,
+            writer: Arc<Mutex<Option<Arc<TenantCatalog>>>>,
+            reads: Arc<AtomicU64>,
+            purged: Mutex<Vec<(TenantId, u64)>>,
+        }
+
+        impl Env {
+            fn new(writer: Option<Arc<TenantCatalog>>) -> Self {
+                let e = Self::default();
+                e.now.store(1_000_000, Ordering::Relaxed);
+                *e.writer.lock().unwrap() = writer;
+                e
+            }
+
+            fn later(&self, ms: u64) {
+                self.now.fetch_add(ms, Ordering::Relaxed);
+            }
+        }
+
+        struct R {
+            writer: Arc<Mutex<Option<Arc<TenantCatalog>>>>,
+            reads: Arc<AtomicU64>,
+        }
+
+        fn none<T>() -> Result<T> {
+            Err(SprigError::internal("no statements in this test"))
+        }
+
+        #[async_trait::async_trait]
+        impl sprig_types::Runner for R {
+            async fn query(&mut self, _sql: &str) -> Result<Rows> {
+                none()
+            }
+            async fn exec(&mut self, _sql: &str) -> Result<Done> {
+                none()
+            }
+            fn in_transaction(&self) -> bool {
+                false
+            }
+            fn found_rows(&self) -> bool {
+                false
+            }
+            async fn object_id(
+                &mut self,
+                _db: Option<&str>,
+                _table: &str,
+            ) -> Result<Option<(sprig_common::ids::DbId, ObjectId)>> {
+                none()
+            }
+            async fn commit_types(&mut self, _change: &TypesChange) -> Result<()> {
+                none()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Runner for R {
+            async fn commit(&mut self, _change: &crate::InheritChange) -> Result<()> {
+                none()
+            }
+            async fn ctl(&mut self, _sql: &str) -> Result<()> {
+                none()
+            }
+            async fn child_tenant(&mut self, _name: &str) -> Result<Option<TenantId>> {
+                Ok(None)
+            }
+            fn user_id(&self, _name: &str) -> Option<u32> {
+                None
+            }
+            async fn tenant_catalog(&mut self, _t: TenantId) -> Result<Arc<TenantCatalog>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.writer
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| SprigError::new(SprigCode::CatalogUnavailable, "unreachable"))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SweepEnv for Env {
+            fn now_ms(&self) -> u64 {
+                self.now.load(Ordering::Relaxed)
+            }
+            fn runner(&self, _cat: &TenantCatalog) -> (Box<dyn Runner>, bool) {
+                let r = R {
+                    writer: Arc::clone(&self.writer),
+                    reads: Arc::clone(&self.reads),
+                };
+                (Box::new(r), false)
+            }
+            async fn purge(&self, t: TenantId, id: u64) -> Result<()> {
+                self.purged.lock().unwrap().push((t, id));
+                Ok(())
+            }
+        }
+
+        /// SE1883: a dropped share is left alone for the grace period (its
+        /// gateway may still be cleaning up), then cleaned up and its row
+        /// removed, with no statement of the tree.
+        #[tokio::test]
+        async fn waits_out_the_grace_then_finishes_and_purges() {
+            let cats = [catalog(&[5])];
+            let env = Env::new(Some(catalog(&[5])));
+            let mut seen = DroppingSeen::new();
+            assert_eq!(
+                sweep_dropped(&env, &cats, &mut seen).await,
+                SweepCount::default()
+            );
+            env.later(SWEEP_GRACE_MS - 1);
+            assert_eq!(
+                sweep_dropped(&env, &cats, &mut seen).await,
+                SweepCount::default()
+            );
+            assert_eq!(
+                env.reads.load(Ordering::Relaxed),
+                0,
+                "read before the grace"
+            );
+            env.later(1);
+            let s = sweep_dropped(&env, &cats, &mut seen).await;
+            assert_eq!((s.shares, s.failed), (1, 0));
+            assert_eq!(*env.purged.lock().unwrap(), vec![(PARENT, 5)]);
+            assert!(seen.is_empty());
+        }
+
+        /// A share finished elsewhere meanwhile (a statement's sweep, the
+        /// drop itself) is forgotten, and nothing is purged.
+        #[tokio::test]
+        async fn a_share_finished_meanwhile_is_left_alone() {
+            let cats = [catalog(&[5])];
+            let env = Env::new(Some(catalog(&[])));
+            let mut seen = DroppingSeen::new();
+            sweep_dropped(&env, &cats, &mut seen).await;
+            env.later(SWEEP_GRACE_MS);
+            assert_eq!(
+                sweep_dropped(&env, &cats, &mut seen).await,
+                SweepCount::default()
+            );
+            assert_eq!(env.reads.load(Ordering::Relaxed), 1);
+            assert!(env.purged.lock().unwrap().is_empty());
+            assert!(seen.is_empty());
+            // And catalogs where it no longer shows forget it too.
+            seen.insert((PARENT, 6), 0);
+            sweep_dropped(&env, &[catalog(&[])], &mut seen).await;
+            assert!(seen.is_empty());
+        }
+
+        /// A failure is counted and tried again a grace period later, not
+        /// at the next sweep.
+        #[tokio::test]
+        async fn a_failure_is_tried_again_after_the_grace() {
+            let cats = [catalog(&[5])];
+            let env = Env::new(None);
+            let mut seen = DroppingSeen::new();
+            sweep_dropped(&env, &cats, &mut seen).await;
+            env.later(SWEEP_GRACE_MS);
+            assert_eq!(sweep_dropped(&env, &cats, &mut seen).await.failed, 1);
+            env.later(2_000);
+            assert_eq!(sweep_dropped(&env, &cats, &mut seen).await.failed, 0);
+            assert_eq!(env.reads.load(Ordering::Relaxed), 1);
+            *env.writer.lock().unwrap() = Some(catalog(&[5]));
+            env.later(SWEEP_GRACE_MS);
+            assert_eq!(sweep_dropped(&env, &cats, &mut seen).await.shares, 1);
+            assert_eq!(*env.purged.lock().unwrap(), vec![(PARENT, 5)]);
+        }
     }
 
     #[test]

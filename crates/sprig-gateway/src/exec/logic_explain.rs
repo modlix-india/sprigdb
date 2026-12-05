@@ -4,7 +4,8 @@
 //! placement (the reasons with their source locations, the route, the
 //! tables read and written, the cost), as `sprigctl logic compile` prints
 //! a fresh one ([`sprig_logic::placement::explain_stored`]). `FORMAT = SQL`
-//! adds the generated PL/SQL.
+//! adds the PL/SQL stored with a version compiled before the MariaDB tier
+//! was removed (`NULL` for every other version).
 //!
 //! ```text
 //! the module of that kind and name in the database (none: 39860)

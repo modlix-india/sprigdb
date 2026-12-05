@@ -400,18 +400,13 @@ impl Frontend for RedisFrontend {
             reader: std::sync::atomic::AtomicBool::new(false),
             node: Arc::clone(&self.node),
             guard: std::sync::Mutex::new(None),
+            identity: std::sync::Mutex::new(None),
         });
         let peer = conn.peer;
         // A reader connection handed here: its `READONLY` came before the
-        // login, on the node that handed it over.
-        let reader = match &conn.stream {
-            crate::frontend::MaybeTls::Forwarded(f) => f
-                .take_resume()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
-                .and_then(|v| v.get("reader").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false),
-            _ => false,
-        };
+        // login, on the node that handed it over. A session moved here from
+        // the tenant's former leader (SE1537): its identity and set-up.
+        let (reader, moved_here) = resumed(&conn);
         if reader {
             auth.reader
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -424,16 +419,22 @@ impl Frontend for RedisFrontend {
         if reader {
             sess.set_reader();
         }
+        if let Some(m) = &moved_here
+            && !auth.resume_into(&mut sess, m).await
+        {
+            return Ok(());
+        }
         let stop = conn.close_soon.clone();
         metrics::gauge!("sprig_redis_connections", "dc" => self.d.dc.to_string()).increment(1.0);
         let mut conn = conn;
         // Closes between commands on a drain or a listener change, or when
         // another node leads the tenant's unit now (the client reconnects).
+        // Or, idle and holding nothing that lives only here, moves (SE1537).
         let served =
-            sprig_redis::conn::serve_until_handoff(&mut conn.stream, sess, limits, async move {
+            sprig_redis::conn::serve_until_moved(&mut conn.stream, sess, limits, async move {
                 tokio::select! {
-                    () = stop.cancelled() => {}
-                    () = moved.cancelled() => {}
+                    () = stop.cancelled() => false,
+                    () = moved.cancelled() => true,
                 }
             });
         // A reader connection (`READONLY` before its login) reads the copy
@@ -457,7 +458,10 @@ impl Frontend for RedisFrontend {
         done.cancel();
         metrics::gauge!("sprig_redis_connections", "dc" => self.d.dc.to_string()).decrement(1.0);
         match r {
-            Ok(Some((h, rest))) => {
+            Ok(sprig_redis::conn::Ended::Moved(m, rest)) => {
+                move_session(&mut conn, &auth, &m, rest.freeze()).await;
+            }
+            Ok(sprig_redis::conn::Ended::HandOff(h, rest)) => {
                 let handoff = crate::forward::Handoff {
                     listener: conn.listener.name,
                     protocol: Protocol::Redis,
@@ -483,10 +487,105 @@ impl Frontend for RedisFrontend {
                     let _ = conn.stream.flush().await;
                 }
             }
-            Ok(None) => {}
+            Ok(sprig_redis::conn::Ended::Closed) => {}
             Err(e) => tracing::debug!(%peer, error = %e, "redis connection ended"),
         }
         Ok(())
+    }
+}
+
+/// What the node that handed this connection here said about it: a reader
+/// connection (its `READONLY` came before the login, there), or a session
+/// moved here from the tenant's former leader (SE1537).
+fn resumed(conn: &ClientConn) -> (bool, Option<MovedResume>) {
+    let resume = match &conn.stream {
+        crate::frontend::MaybeTls::Forwarded(f) => f.take_resume(),
+        _ => None,
+    };
+    let reader = resume
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v.get("reader").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    let moved = resume
+        .as_deref()
+        .filter(|j| j.contains("\"moved\""))
+        .and_then(|j| serde_json::from_str::<MovedResume>(j).ok());
+    (reader, moved)
+}
+
+/// How long a moving session waits for this node to know the tenant's new
+/// leader (a planned hand-off names it at once).
+const MOVE_LEADER_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a node a session moved to waits for the tenant's catalog
+/// before it takes the session (SE1537).
+const MOVE_CATALOG_WAIT: Duration = Duration::from_secs(2);
+
+/// Moves a Redis session that this node no longer serves to the tenant's
+/// new leader (SE1537), its identity going as a login hand-off's does: a
+/// forwarded connection through the node that accepted it (`moved`), a
+/// connection made here through a splice from here. When neither can (no
+/// leader known, an accepting node of an older build), the connection
+/// closes as before and the client reconnects.
+async fn move_session(
+    conn: &mut ClientConn,
+    auth: &GatewayAuth,
+    m: &sprig_redis::Moving,
+    rest: Bytes,
+) {
+    let peer = conn.peer;
+    let Some(resume) = auth.moved_resume(m) else {
+        return;
+    };
+    let Some(tenant) = auth
+        .identity
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|w| w.tenant)
+    else {
+        return;
+    };
+    let me = crate::node_engine::raft_id_from_env().unwrap_or(0);
+    let deadline = std::time::Instant::now() + MOVE_LEADER_WAIT;
+    let leader = loop {
+        match crate::node_engine::tenant_leader(tenant) {
+            crate::node_engine::UnitLeader::Node(n) if n != me => break n,
+            _ if std::time::Instant::now() >= deadline => {
+                tracing::info!(%peer, tenant, "redis: no new leader known for a moving session; the connection closes");
+                return;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    if let crate::frontend::MaybeTls::Forwarded(f) = &mut conn.stream {
+        if !f.can_move() {
+            // An accepting node of an older build: close, as before.
+            return;
+        }
+        match f.move_to(leader, resume, &rest).await {
+            Ok(()) => {
+                tracing::debug!(%peer, tenant, leader, "redis: a forwarded session moved to the tenant's new leader");
+            }
+            Err(e) => {
+                tracing::info!(%peer, tenant, error = %e, "redis: a session didn't move; the connection closes");
+            }
+        }
+    } else {
+        let handoff = crate::forward::Handoff {
+            listener: conn.listener.name,
+            protocol: Protocol::Redis,
+            peer,
+            tls: conn.tls_info(),
+            tenant,
+            resume,
+            prelude: rest,
+            to: leader,
+        };
+        if let Err(e) = crate::forward::splice(&mut conn.stream, handoff).await {
+            tracing::info!(%peer, tenant, error = %e, "redis: a session didn't move; the connection closes");
+        }
     }
 }
 
@@ -508,6 +607,44 @@ struct GatewayAuth {
     node: Arc<engine::NodeEngine>,
     /// Row-level security per key for the last login ([`rls`], SE1191).
     guard: std::sync::Mutex<Option<Arc<rls::RedisRls>>>,
+    /// The last login's identity as a login hand-off carries it (its
+    /// principal and verified token), for moving the session to the
+    /// tenant's new leader (SE1537). Never a credential.
+    identity: std::sync::Mutex<Option<sprig_auth::handoff::PrincipalWire>>,
+}
+
+/// A Redis session moving to the tenant's new leader, as the resume JSON
+/// of its hand-off (SE1537): the login's identity, taken from the mutually
+/// authenticated peer as a login hand-off's principal is, and what the
+/// client set up.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct MovedResume {
+    moved: sprig_auth::handoff::PrincipalWire,
+    #[serde(default)]
+    resp3: bool,
+    #[serde(default)]
+    db: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lib_name: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lib_ver: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dc_hint: Option<String>,
+}
+
+impl MovedResume {
+    fn session(&self) -> sprig_redis::Moving {
+        sprig_redis::Moving {
+            resp3: self.resp3,
+            db: self.db,
+            name: self.name.clone(),
+            lib_name: self.lib_name.clone(),
+            lib_ver: self.lib_ver.clone(),
+            dc_hint: self.dc_hint.clone(),
+        }
+    }
 }
 
 impl GatewayAuth {
@@ -692,6 +829,28 @@ impl Auth for GatewayAuth {
             }
         };
         metrics::counter!("sprig_redis_auth_total", "result" => "ok").increment(1);
+        *self
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+            sprig_auth::handoff::PrincipalWire::accepted(&principal, login.token()),
+        );
+        // SPRIG_CLAIM(): the claims of the issuer's token the login used.
+        let claims = login.token().map(|t| std::sync::Arc::clone(&t.claims));
+        self.open_login(&principal, claims)
+    }
+}
+
+impl GatewayAuth {
+    /// The session of a login as `principal` (decided here, or a moved
+    /// session's identity): its executor session, its claims, its
+    /// row-level security, and the watch that moves it when another node
+    /// leads its tenant's unit.
+    fn open_login(
+        &self,
+        principal: &crate::session::Principal,
+        claims: Option<Arc<serde_json::Value>>,
+    ) -> std::result::Result<Login, Frame> {
         if let Some(t) = principal.tenant
             && crate::forward::enabled()
             && !self.reader.load(std::sync::atomic::Ordering::Relaxed)
@@ -712,26 +871,93 @@ impl Auth for GatewayAuth {
         let mut sql = SqlSession::open(
             &self.d.sessions,
             &self.d.executor,
-            &principal,
+            principal,
             self.listener,
             self.generation,
             self.peer,
             self.tls.clone(),
         )
         .map_err(|e| Frame::err(&e.message))?;
-        // SPRIG_CLAIM(): the claims of the issuer's token the login used.
-        let claims = login.token().map(|t| std::sync::Arc::clone(&t.claims));
         sql.exec.set_claims(claims.clone());
         // Row-level security per key on its Redis databases (SE1191).
         *self
             .guard
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.rls_of(&principal, claims);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.rls_of(principal, claims);
         Ok(Login {
             sql: Box::new(sql),
             scope,
             user: user_name,
         })
+    }
+
+    /// The login of a session moved here from the tenant's former leader
+    /// (SE1537): the identity it carries, as a login hand-off's (the same
+    /// principal and token, so the same privileges and row-level security).
+    fn moved_login(
+        &self,
+        wire: &sprig_auth::handoff::PrincipalWire,
+    ) -> std::result::Result<Login, Frame> {
+        let principal = wire.principal().map_err(|e| Frame::err(&e.to_string()))?;
+        if principal.tenant.is_none() {
+            return Err(wrongpass());
+        }
+        let claims = wire
+            .verified_token()
+            .ok()
+            .flatten()
+            .map(|t| std::sync::Arc::clone(&t.claims));
+        *self
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wire.clone());
+        self.open_login(&principal, claims)
+    }
+
+    /// Starts `sess` as the session `m` moved here (SE1537). False when its
+    /// identity is refused here: the connection closes.
+    async fn resume_into(&self, sess: &mut sprig_redis::Session, m: &MovedResume) -> bool {
+        // The tenant's catalog first, as a login has it read: on a node the
+        // tenant just came to, every privilege check answers "can't tell",
+        // which is no (NOPERM), until it is.
+        if let (Ok(p), Some(svc)) = (m.moved.principal(), self.node.services())
+            && let Some(t) = p.tenant
+        {
+            let got = tokio::time::timeout(
+                MOVE_CATALOG_WAIT,
+                svc.cache.get(t, sprig_catalog::Freshness::Latest),
+            )
+            .await;
+            if !matches!(got, Ok(Ok(_))) {
+                tracing::info!(peer = %self.peer, tenant = t.0, "redis: a moved session's tenant catalog wasn't read here; the connection closes");
+                return false;
+            }
+        }
+        let Ok(login) = self.moved_login(&m.moved) else {
+            tracing::info!(peer = %self.peer, "redis: a moved session's identity was refused here; the connection closes");
+            return false;
+        };
+        sess.resume_moved(login, &m.session()).await;
+        true
+    }
+
+    /// The resume of this session moving with `m` (SE1537).
+    fn moved_resume(&self, m: &sprig_redis::Moving) -> Option<String> {
+        let wire = self
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        serde_json::to_string(&MovedResume {
+            moved: wire,
+            resp3: m.resp3,
+            db: m.db,
+            name: m.name.clone(),
+            lib_name: m.lib_name.clone(),
+            lib_ver: m.lib_ver.clone(),
+            dc_hint: m.dc_hint.clone(),
+        })
+        .ok()
     }
 }
 

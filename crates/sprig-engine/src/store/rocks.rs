@@ -41,9 +41,13 @@ use super::{
 };
 use crate::keys::{self, KeyRange, Ts, VERSION_LEN, strip_version};
 
-/// `SPRIGDB_ENGINE_COMPACTION_MBPS`: flush and compaction writes capped at
-/// this many MB/s (SE1524; unset or 0: no cap); `auto:N`: RocksDB's
-/// auto-tuned limiter, between N/20 and N MB/s by the recent demand.
+/// `SPRIGDB_ENGINE_COMPACTION_MBPS`: RocksDB's flush and compaction writes
+/// paced (SE1524, SE1539). Unset or `auto`: at most [`PACE_PCT`] percent of
+/// the engine volume's sequential write rate, measured once at start
+/// ([`measured_write_mbps`]); `N`: at most N MB/s; `auto:N`: RocksDB's
+/// auto-tuned limiter up to N MB/s (it slows to N/20 while the node idles,
+/// flushes included, so a burst after an idle spell stalls writes: not a
+/// default); `off` or `0`: no cap.
 const COMPACTION_MBPS_VAR: &str = "SPRIGDB_ENGINE_COMPACTION_MBPS";
 
 /// A cap on RocksDB's flush and compaction writes ([`COMPACTION_MBPS_VAR`]).
@@ -52,13 +56,21 @@ enum CompactionCap {
     None,
     Fixed(i64),
     Auto(i64),
+    /// A share of the volume's measured write rate.
+    Measure,
 }
 
 impl CompactionCap {
     fn parse(v: Option<&str>) -> Self {
-        let Some(v) = v.map(str::trim) else {
-            return CompactionCap::None;
+        let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
+            return CompactionCap::Measure;
         };
+        if v.eq_ignore_ascii_case("auto") {
+            return CompactionCap::Measure;
+        }
+        if v.eq_ignore_ascii_case("off") {
+            return CompactionCap::None;
+        }
         let (auto, n) = match v.strip_prefix("auto:") {
             Some(n) => (true, n),
             None => (false, v),
@@ -66,9 +78,161 @@ impl CompactionCap {
         match n.trim().parse::<i64>() {
             Ok(mb) if mb > 0 && auto => CompactionCap::Auto(mb),
             Ok(mb) if mb > 0 => CompactionCap::Fixed(mb),
-            _ => CompactionCap::None,
+            Ok(0) => CompactionCap::None,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "engine: {COMPACTION_MBPS_VAR} isn't a number, auto, auto:N or off; measuring the volume instead"
+                );
+                CompactionCap::Measure
+            }
         }
     }
+
+    /// The cap for a store at `dir`: [`CompactionCap::Measure`] turned into
+    /// a fixed cap at [`PACE_PCT`] percent of the volume's rate, or no cap
+    /// when it can't be measured (said once per volume in the log).
+    fn resolve(self, dir: &Path) -> Self {
+        if self != CompactionCap::Measure {
+            return self;
+        }
+        match measured_write_mbps(dir) {
+            Ok(mb) => CompactionCap::Fixed((mb * PACE_PCT / 100).max(1)),
+            Err(_) => CompactionCap::None,
+        }
+    }
+}
+
+/// The share of the volume's measured write rate RocksDB's flushes and
+/// compactions may take by default (SE1539, SE1870): the rest stays the
+/// Raft log's. On a 120 MB/s volume, 60% loaded 3 GB no slower than no
+/// cap, with its worst log-sync wait at 0.4-0.5 s against 1.6-2.5 s; 80%
+/// left longer Raft write windows (up to 300 ms against 75 ms).
+const PACE_PCT: i64 = 60;
+
+/// The probe's size: its writes in 1 MiB pieces, synced every 8 MiB.
+const PROBE_BYTES: usize = 32 << 20;
+/// The probe stops after this long, whatever it wrote (startup never waits
+/// longer for it).
+const PROBE_MAX: std::time::Duration = std::time::Duration::from_millis(750);
+/// The least a probe must write to count.
+const PROBE_MIN_BYTES: usize = 4 << 20;
+/// Rates outside these are taken for a wrong measurement (a cache that
+/// absorbed it, a stalled disk): no cap then.
+const PROBE_PLAUSIBLE_MBPS: std::ops::RangeInclusive<i64> = 5..=50_000;
+/// Volumes smaller than this aren't probed (a test's or a laptop's small
+/// disk image): no cap.
+const PROBE_MIN_VOLUME: u64 = 8 << 30;
+
+/// The sequential write rate of the volume holding `dir`, in MB/s,
+/// measured once per volume in this process (SE1539): 32 MiB written in
+/// 1 MiB pieces, synced every 8 MiB, for at most 750 ms. Only block-device
+/// file systems of 8 GiB or more on Linux are measured; tmpfs, small or
+/// unknown volumes and other systems get an error (no cap), as does a
+/// failed or implausible measurement. Logged once per volume.
+fn measured_write_mbps(dir: &Path) -> std::result::Result<i64, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    static SEEN: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<u64, std::result::Result<i64, String>>>,
+    > = std::sync::OnceLock::new();
+    let dev = std::fs::metadata(dir).map_err(|e| format!("{e}"))?.dev();
+    let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(r) = seen.get(&dev) {
+        return r.clone();
+    }
+    let began = std::time::Instant::now();
+    let r = probe_volume(dir).and_then(|()| probe_writes(dir));
+    match &r {
+        Ok(mb) => tracing::info!(
+            dir = %dir.display(),
+            mb_per_s = mb,
+            probe_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "engine: compactions paced to a share of the engine volume's measured write rate ({COMPACTION_MBPS_VAR} overrides)"
+        ),
+        Err(why) => tracing::info!(
+            dir = %dir.display(),
+            reason = %why,
+            "engine: compactions not paced: the engine volume's write rate wasn't measured ({COMPACTION_MBPS_VAR} sets a cap)"
+        ),
+    }
+    seen.insert(dev, r.clone());
+    r
+}
+
+/// Whether the volume holding `dir` is worth measuring: a block-device
+/// file system (ext4, XFS, btrfs, F2FS) of [`PROBE_MIN_VOLUME`] or more,
+/// read from `/proc/self/mounts` and `/sys/class/block` (Linux only).
+fn probe_volume(dir: &Path) -> std::result::Result<(), String> {
+    let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let mounts = std::fs::read_to_string("/proc/self/mounts")
+        .map_err(|_| "no /proc/self/mounts (not Linux)".to_owned())?;
+    // The mount whose point is the longest prefix of `dir`.
+    let (src, fstype) = mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (src, at, fstype) = (f.next()?, f.next()?, f.next()?);
+            let at = at.replace("\\040", " ");
+            dir.starts_with(&at)
+                .then(|| (at.len(), src.to_owned(), fstype.to_owned()))
+        })
+        .max_by_key(|(n, _, _)| *n)
+        .map(|(_, src, fstype)| (src, fstype))
+        .ok_or_else(|| "no mount holds the engine directory".to_owned())?;
+    if !matches!(fstype.as_str(), "ext4" | "ext3" | "xfs" | "btrfs" | "f2fs") {
+        return Err(format!("a {fstype} file system"));
+    }
+    let dev = std::fs::canonicalize(&src).map_err(|_| format!("device {src} not found"))?;
+    let name = dev
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("device {src}"))?;
+    let sectors: u64 = std::fs::read_to_string(format!("/sys/class/block/{name}/size"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| format!("no size for device {name}"))?;
+    let bytes = sectors.saturating_mul(512);
+    if bytes < PROBE_MIN_VOLUME {
+        return Err(format!("a small volume ({} MiB)", bytes >> 20));
+    }
+    Ok(())
+}
+
+/// Writes the probe file in `dir` and returns the rate (see
+/// [`measured_write_mbps`]); the file goes in any case.
+fn probe_writes(dir: &Path) -> std::result::Result<i64, String> {
+    use std::io::Write as _;
+    let path = dir.join(".sprig-write-probe");
+    let run = || -> std::io::Result<(usize, std::time::Duration)> {
+        let mut f = std::fs::File::create(&path)?;
+        let piece: Vec<u8> = (0..1u32 << 20)
+            .map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[2])
+            .collect();
+        let began = std::time::Instant::now();
+        let mut written = 0;
+        while written < PROBE_BYTES && began.elapsed() < PROBE_MAX {
+            f.write_all(&piece)?;
+            written += piece.len();
+            if written % (8 << 20) == 0 {
+                f.sync_data()?;
+            }
+        }
+        f.sync_data()?;
+        Ok((written, began.elapsed()))
+    };
+    let r = run();
+    let _ = std::fs::remove_file(&path);
+    let (written, took) = r.map_err(|e| format!("the probe failed: {e}"))?;
+    if written < PROBE_MIN_BYTES {
+        return Err(format!("the probe wrote only {} MiB", written >> 20));
+    }
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let mb = (written as f64 / 1e6 / took.as_secs_f64().max(1e-6)).round() as i64;
+    if !PROBE_PLAUSIBLE_MBPS.contains(&mb) {
+        return Err(format!("an implausible {mb} MB/s"));
+    }
+    Ok(mb)
 }
 
 /// What [`RocksStore::open`] needs.
@@ -375,12 +539,13 @@ impl RocksStore {
         db_opts.set_max_background_jobs(opts.tuning.background_jobs);
         db_opts.set_max_subcompactions(2);
         db_opts.set_bytes_per_sync(1 << 20);
-        // Flush and compaction writes capped at this many MB/s, when set
-        // (SE1524): on a volume with a bandwidth cap (OCI block volumes) an
-        // unpaced compaction takes the whole volume for seconds and the
-        // node's Raft log syncs wait behind it. Unset or 0: no cap.
-        match CompactionCap::parse(std::env::var(COMPACTION_MBPS_VAR).ok().as_deref()) {
-            CompactionCap::None => {}
+        // Flush and compaction writes paced (SE1524, SE1539): on a volume
+        // with a bandwidth cap (OCI block volumes) an unpaced compaction
+        // takes the whole volume for seconds and the node's Raft log syncs
+        // wait behind it. By default a share of the volume's measured rate.
+        match CompactionCap::parse(std::env::var(COMPACTION_MBPS_VAR).ok().as_deref()).resolve(path)
+        {
+            CompactionCap::None | CompactionCap::Measure => {}
             CompactionCap::Fixed(mb) => db_opts.set_ratelimiter(mb << 20, 100_000, 10),
             CompactionCap::Auto(mb) => db_opts.set_auto_tuned_ratelimiter(mb << 20, 100_000, 10),
         }
@@ -903,5 +1068,56 @@ impl StoreIter for RocksIter<'_> {
     }
     fn status(&self) -> Result<Read<()>> {
         read_result(self.it.status(), "iterate")
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    /// SE1539: unset and `auto` measure the volume; `auto:N`, `N`, `off`
+    /// and `0` are taken as given; anything else measures (and warns).
+    #[test]
+    fn the_compaction_setting_parses() {
+        assert_eq!(CompactionCap::parse(None), CompactionCap::Measure);
+        assert_eq!(CompactionCap::parse(Some(" ")), CompactionCap::Measure);
+        assert_eq!(CompactionCap::parse(Some("auto")), CompactionCap::Measure);
+        assert_eq!(
+            CompactionCap::parse(Some("auto:120")),
+            CompactionCap::Auto(120)
+        );
+        assert_eq!(CompactionCap::parse(Some("40")), CompactionCap::Fixed(40));
+        assert_eq!(CompactionCap::parse(Some("off")), CompactionCap::None);
+        assert_eq!(CompactionCap::parse(Some("0")), CompactionCap::None);
+        assert_eq!(CompactionCap::parse(Some("fast")), CompactionCap::Measure);
+        // Given caps aren't measured.
+        let d = std::env::temp_dir();
+        assert_eq!(CompactionCap::Fixed(7).resolve(&d), CompactionCap::Fixed(7));
+        assert_eq!(CompactionCap::None.resolve(&d), CompactionCap::None);
+    }
+
+    /// SE1539: a tmpfs (or any non-block) volume isn't measured, so a test's
+    /// or a laptop's store opens without a cap and without a probe; a
+    /// measurement, when there is one, is cached per volume and plausible.
+    #[test]
+    fn only_block_volumes_are_measured_once() {
+        if std::path::Path::new("/dev/shm").is_dir()
+            && std::fs::read_to_string("/proc/self/mounts")
+                .is_ok_and(|m| m.contains(" /dev/shm tmpfs"))
+        {
+            let e = probe_volume(std::path::Path::new("/dev/shm")).unwrap_err();
+            assert!(e.contains("tmpfs"), "{e}");
+        }
+        let d = std::env::temp_dir();
+        let a = measured_write_mbps(&d);
+        let b = measured_write_mbps(&d);
+        assert_eq!(a, b, "measured once per volume");
+        if let Ok(mb) = a {
+            assert!(PROBE_PLAUSIBLE_MBPS.contains(&mb));
+        }
+        assert!(
+            !d.join(".sprig-write-probe").exists(),
+            "the probe file goes"
+        );
     }
 }

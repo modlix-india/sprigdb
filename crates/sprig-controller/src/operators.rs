@@ -9,8 +9,8 @@
 //!   took over from the bootstrap token). Every change is a compare-and-swap
 //!   on the record's mod revision.
 //! - **Roles**: `platform_operator` (everything) and `dc_operator` of named
-//!   DCs (its DCs' controllers only; writes limited to clusters, jobs,
-//!   moves, in-doubt transactions, recommendations, its DCs' drains and
+//!   DCs (its DCs' controllers only; writes limited to that DC's engine
+//!   nodes, units and balancer, jobs, recommendations, its DCs' drains and
 //!   `dc`/`cluster` settings; see [`guard`]).
 //! - **Login**: password ([`sprig_auth::operator`]), then a TOTP code or a
 //!   recovery code ([`sprig_auth::mfa`]); without a factor while

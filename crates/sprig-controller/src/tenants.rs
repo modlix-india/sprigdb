@@ -43,13 +43,13 @@
 //! then runs the hooks' `dropping`, drops
 //! the databases the catalog still lists through the DDL path, deletes
 //! the catalog records and its keys in the DC tier, and finally the entry
-//! and its name. (Ending its mover jobs went with sprig-mover in P3 slice
+//! and its name. (Ending its mover jobs went with the MariaDB mover in P3 slice
 //! 13.)
 //!
 //! Ids are never reused: they come from the directory's counter, in
 //! `tenant.id_min..=tenant.id_max` (global keys; by default every id); a
-//! used-up range fails creation with 39080. (The MariaDB catalog schema
-//! `t<id>_sprig`, its owner-mark checks, the id reservation past schemas
+//! used-up range fails creation with 39080. (The MariaDB catalog schema,
+//! its owner-mark checks, the id reservation past schemas
 //! found on MariaDB clusters and the per-cluster cleanup by exact names
 //! went in P3 slice 6.)
 //!

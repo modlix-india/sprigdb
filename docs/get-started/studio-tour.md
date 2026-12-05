@@ -13,7 +13,7 @@ Studio is SprigDB's browser workspace, served by every gateway at `/studio`. Thi
 
 You need a gateway with its HTTP listener on, and a login. The gateway serves Studio only when Studio was built (`pnpm build` in `studio/`) before the server; otherwise `/studio` shows a "not built" page.
 
-On the [Quick start](quick-start.md) stack the HTTP listener is already on: Studio is at <http://127.0.0.1:45101/studio>, and you can sign in as `acme.app` with the development password `sprig-live-app`. That password is for local development only. The tour creates the tables it uses.
+On a [Quick start](quick-start.md) node the HTTP listener is already on: Studio is at <http://127.0.0.1:8080/studio>, and you can sign in as `demo.app` with the password the node printed. On the quick start's [from-source stack](quick-start.md#run-from-source) it is at <http://127.0.0.1:45101/studio>, for `acme.app` with the development password `sprig-live-app`. Both passwords are for local development only. The tour creates the tables it uses.
 
 On a deployment, Studio is at `https://<gateway>:8443/studio` (and `http://<gateway>:8080/studio`, which accepts sign-ins only from the gateway's own machine).
 

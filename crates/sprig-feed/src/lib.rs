@@ -12,7 +12,7 @@
 //! The storage engine's change streams (`sprig-streams`, the gateway's
 //! `/changes`) build these events. (The MariaDB-era feed, which decoded
 //! them from cluster binlogs with tails, merges, shared dumps and
-//! subscriptions, went in P3 with `sprig-binlog`.)
+//! subscriptions, went in P3 with the binlog reader.)
 
 pub mod event;
 pub mod gtid;

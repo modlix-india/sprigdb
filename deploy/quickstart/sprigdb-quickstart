@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# sprigdb-quickstart: one SprigDB node on this machine, for trying it out.
+#
+# It starts, in this order and all on this machine: etcd (the control plane's
+# store, bundled next to this script), a controller, one node (the gateway:
+# every protocol and the storage engine) and a worker. On the first start it
+# creates the tenant `demo` with the user `demo.app` and prints how to connect
+# with mysql, mariadb, mongosh, redis-cli and a Kafka client. Ctrl-C (or
+# SIGTERM, as `docker stop` sends) stops everything; the data stays in the data
+# directory, and the next start picks it up.
+#
+# Not for production: one node, no copies, a development certificate, and the
+# Raft and etcd links on loopback without TLS. See docs/get-started/quick-start.md.
+#
+#   sprigdb-quickstart            start (and stay in the foreground)
+#   sprigdb-quickstart --help     this text
+#
+# Needs only bash and coreutils. The binaries sprigdb, sprigctl, etcd and
+# etcdctl are found next to this script, then on the PATH.
+#
+# Variables (all optional):
+#   SPRIGDB_QS_DATA       data directory (default: ./sprigdb-data; the container
+#                         image uses /var/lib/sprigdb)
+#   SPRIGDB_QS_BIND       address the client listeners bind (default 127.0.0.1;
+#                         the image uses 0.0.0.0 so that `docker run -p` works)
+#   SPRIGDB_QS_ADVERTISE  host name clients use to reach this node, given to
+#                         Kafka clients in Metadata (default 127.0.0.1)
+#   SPRIGDB_QS_TENANT     tenant created on the first start (default demo)
+#   SPRIGDB_QS_PASSWORD   password of <tenant>.app on the first start (default:
+#                         random, printed once and kept in <data>/quickstart/password)
+#   SPRIGDB_QS_PORTS      other client ports, as listener=port pairs separated by
+#                         commas, e.g. mysql=13306,redis=16379. Listeners and
+#                         defaults: mysql 3306, mariadb 3307, mongo 27017,
+#                         redis 6379, kafka 9092, amqp 5672, bolt 7687, http 8080
+#   SPRIGDB_QS_WORKER     0: don't start the worker (sinks and schedules need it)
+#   SPRIGDB_ENGINE_MB     memory for the storage engine in MiB (default 1024)
+#   SPRIGDB_QS_LOG        log filter for the SprigDB processes (default info)
+set -euo pipefail
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
+    exit 0
+fi
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+find_bin() {
+    if [[ -x $HERE/$1 ]]; then echo "$HERE/$1"; return; fi
+    command -v "$1" 2>/dev/null || { echo "sprigdb-quickstart: $1 not found next to this script or on the PATH" >&2; exit 1; }
+}
+SPRIGDB=$(find_bin sprigdb)
+SPRIGCTL=$(find_bin sprigctl)
+ETCD=$(find_bin etcd)
+ETCDCTL=$(find_bin etcdctl)
+
+DATA=${SPRIGDB_QS_DATA:-$PWD/sprigdb-data}
+BIND=${SPRIGDB_QS_BIND:-127.0.0.1}
+ADVERTISE=${SPRIGDB_QS_ADVERTISE:-127.0.0.1}
+TENANT=${SPRIGDB_QS_TENANT:-demo}
+LOGF=${SPRIGDB_QS_LOG:-info}
+QS=$DATA/quickstart
+mkdir -p "$QS" "$DATA/etcd" "$DATA/engine" "$DATA/logs"
+chmod 700 "$QS"
+
+# Internal ports, all on loopback: etcd, the controller's admin API (7480,
+# sprigctl's default, so `sprigctl tenant list` works with no flags), the
+# processes' health ports, Raft and the peer service.
+ETCD_URL=http://127.0.0.1:12379
+ADMIN=http://127.0.0.1:7480
+declare -A READY=([controller]=17481 [gateway]=17482 [worker]=17483)
+
+declare -A PORT=([mysql]=3306 [mariadb]=3307 [mongo]=27017 [redis]=6379 [kafka]=9092
+    [amqp]=5672 [bolt]=7687 [http]=8080)
+if [[ -n ${SPRIGDB_QS_PORTS:-} ]]; then
+    for kv in ${SPRIGDB_QS_PORTS//,/ }; do
+        k=${kv%%=*} v=${kv#*=}
+        [[ -n ${PORT[$k]:-} && $v =~ ^[0-9]+$ ]] || { echo "sprigdb-quickstart: bad SPRIGDB_QS_PORTS entry '$kv'" >&2; exit 1; }
+        PORT[$k]=$v
+    done
+fi
+
+say() { printf 'sprigdb-quickstart: %s\n' "$*"; }
+die() { printf 'sprigdb-quickstart: %s\n' "$*" >&2; stop_all; exit 1; }
+
+# Pids of what this script started, stopped in reverse order.
+declare -A PID=()
+ORDER=(worker gateway controller etcd)
+stop_all() {
+    local n p
+    for n in "${ORDER[@]}"; do
+        p=${PID[$n]:-}
+        [[ -n $p ]] && kill -TERM "$p" 2>/dev/null || true
+        for _ in $(seq 1 100); do
+            [[ -z $p ]] || ! kill -0 "$p" 2>/dev/null && break
+            sleep 0.2
+        done
+        [[ -n $p ]] && kill -KILL "$p" 2>/dev/null || true
+        unset "PID[$n]"
+    done
+}
+on_signal() {
+    say "stopping"
+    stop_all
+    say "stopped; the data is in $DATA"
+    exit 0
+}
+trap on_signal TERM INT
+
+# GET /readyz on a health port, with bash's /dev/tcp (no curl needed).
+ready_once() {
+    local status
+    { exec 3<>"/dev/tcp/127.0.0.1/$1"; } 2>/dev/null || return 1
+    printf 'GET /readyz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' >&3
+    IFS= read -r -t 2 status <&3 || status=
+    exec 3<&- 3>&-
+    [[ $status == *" 200"* ]]
+}
+wait_ready() { # wait_ready <name> <port> <seconds>
+    local i
+    for ((i = 0; i < $3 * 5; i++)); do
+        ready_once "$2" && return 0
+        kill -0 "${PID[$1]}" 2>/dev/null || { tail -20 "$DATA/logs/$1.log" >&2; die "$1 stopped while starting (log: $DATA/logs/$1.log)"; }
+        sleep 0.2
+    done
+    tail -20 "$DATA/logs/$1.log" >&2
+    die "$1 didn't become ready in $3 s (log: $DATA/logs/$1.log)"
+}
+
+# Secrets made once and kept in the data directory: the workload sample key,
+# the tenant's password.
+umask 077
+[[ -s $QS/workload.key ]] || printf '1 %s\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >"$QS/workload.key"
+if [[ ! -s $QS/password ]]; then
+    printf '%s\n' "${SPRIGDB_QS_PASSWORD:-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')}" >"$QS/password"
+fi
+PW=$(cat "$QS/password")
+# A development certificate for the listeners that take TLS (optional on them:
+# clients may connect with or without it).
+[[ -s $QS/certs/node-1/node.pem ]] || "$SPRIGCTL" ca dev-certs "$QS/certs" 1 >/dev/null
+umask 022
+
+cat >"$QS/controller.toml" <<EOF
+[node]
+dc = "dc-a"
+id = "qs-controller"
+[meta]
+dc_seeds = ["$ETCD_URL"]
+global_seeds = []
+deployment_id = "sprig-quickstart"
+[controller]
+bootstrap = true
+workload_key_file = "$QS/workload.key"
+[telemetry]
+bootstrap_log_level = "$LOGF"
+log_format = "pretty"
+bootstrap_addr = "127.0.0.1:${READY[controller]}"
+EOF
+cat >"$QS/gateway.toml" <<EOF
+[node]
+dc = "dc-a"
+id = "qs-node-1"
+[meta]
+dc_seeds = ["$ETCD_URL"]
+global_seeds = []
+deployment_id = "sprig-quickstart"
+[gateway]
+login_mode = "catalog"
+advertise_addr = "$ADVERTISE"
+workload_key_file = "$QS/workload.key"
+[gateway.listen_override]
+peer = "127.0.0.1:17403"
+mysql = "$BIND:${PORT[mysql]}"
+mariadb = "$BIND:${PORT[mariadb]}"
+mongo = "$BIND:${PORT[mongo]}"
+redis = "$BIND:${PORT[redis]}"
+kafka = "$BIND:${PORT[kafka]}"
+amqp = "$BIND:${PORT[amqp]}"
+bolt = "$BIND:${PORT[bolt]}"
+http = "$BIND:${PORT[http]}"
+[telemetry]
+bootstrap_log_level = "$LOGF"
+log_format = "pretty"
+bootstrap_addr = "127.0.0.1:${READY[gateway]}"
+EOF
+
+start() { # start <name> <cmd...>: background, logs in <data>/logs/<name>.log
+    local name=$1
+    shift
+    "$@" >>"$DATA/logs/$name.log" 2>&1 </dev/null &
+    PID[$name]=$!
+}
+
+T0=$SECONDS
+say "data directory $DATA"
+
+# 1. etcd, on loopback only.
+start etcd "$ETCD" --name qs-etcd --data-dir "$DATA/etcd" \
+    --listen-client-urls "$ETCD_URL" --advertise-client-urls "$ETCD_URL" \
+    --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+    --initial-cluster qs-etcd=http://127.0.0.1:12380 \
+    --auto-compaction-mode=periodic --auto-compaction-retention=1h --log-level=warn
+for ((i = 0; ; i++)); do
+    "$ETCDCTL" --endpoints="$ETCD_URL" endpoint health >/dev/null 2>&1 && break
+    ((i < 150)) || die "etcd didn't start (log: $DATA/logs/etcd.log)"
+    kill -0 "${PID[etcd]}" 2>/dev/null || die "etcd stopped while starting (log: $DATA/logs/etcd.log)"
+    sleep 0.2
+done
+
+# 2. Settings for one node, written where the controller reads them.
+set_dc() {
+    "$ETCDCTL" --endpoints="$ETCD_URL" put "/sprig/dc/dc-a/settings/$1" \
+        "{\"v\":1,\"value\":$2,\"set_by\":\"op:quickstart\",\"reason\":\"sprigdb-quickstart defaults\"}" >/dev/null
+}
+set_dc tls.bundles.default.cert_path "\"$QS/certs/node-1/node.pem\""
+set_dc tls.bundles.default.key_path "\"$QS/certs/node-1/node-key.pem\""
+for l in mysql mariadb redis mongo bolt; do set_dc "listener.$l.tls" '"optional"'; done
+for l in redis http mongo kafka amqp bolt; do set_dc "listener.$l.enabled" true; done
+for l in http kafka amqp; do set_dc "listener.$l.tls" '"off"'; done
+set_dc listener.https.enabled false
+set_dc listener.amqps.enabled false
+set_dc failover.self_fence false
+# No load balancer to notice a stopping node: stop without the 10 s wait.
+set_dc gateway.drain_lb_delay_seconds 0
+# Listening beyond loopback (the image: Docker's port forwarding makes the
+# host's own browser look like another host), Studio takes password logins
+# over plain HTTP. Publish the ports on 127.0.0.1 only (docker run -p
+# 127.0.0.1:8080:8080) so that no other machine can reach them.
+case $BIND in
+127.* | localhost | ::1) INSECURE_HTTP=false ;;
+*) INSECURE_HTTP=true ;;
+esac
+set_dc studio.allow_insecure_http "$INSECURE_HTTP"
+
+# 3. The controller.
+start controller env SPRIGDB_CONTROLLER_ADMIN_ADDR=127.0.0.1:7480 \
+    "$SPRIGDB" --config "$QS/controller.toml" controller
+wait_ready controller "${READY[controller]}" 120
+for ((i = 0; ; i++)); do
+    out=$("$SPRIGCTL" --endpoint "$ADMIN" -o json dc show dc-a 2>/dev/null) || out=
+    [[ -n $out && $out != *'"leader": null'* && $out != *'"leader":null'* ]] && break
+    ((i < 150)) || die "the controller didn't take the lead of dc-a (log: $DATA/logs/controller.log)"
+    sleep 0.2
+done
+
+# 4. The node: every protocol and the storage engine, one Raft member on loopback.
+start gateway env SPRIGDB_GATEWAY_ADVERTISE_ADDR="$ADVERTISE" \
+    SPRIGDB_ENGINE_DIR="$DATA/engine" SPRIGDB_ENGINE_MB="${SPRIGDB_ENGINE_MB:-1024}" \
+    SPRIGDB_ENGINE_RAFT_ID=1 SPRIGDB_ENGINE_RAFT_PEERS=1=127.0.0.1:17470 \
+    SPRIGDB_ENGINE_RAFT_LISTEN=127.0.0.1:17470 \
+    SPRIGDB_ENGINE_BLOB_POOL_FILES="${SPRIGDB_ENGINE_BLOB_POOL_FILES:-4}" \
+    "$SPRIGDB" --config "$QS/gateway.toml" gateway
+wait_ready gateway "${READY[gateway]}" 240
+
+# 5. The worker (sinks, schedules, background jobs).
+if [[ ${SPRIGDB_QS_WORKER:-1} != 0 ]]; then
+    start worker env SPRIGDB_NODE_ID=qs-worker SPRIGDB_TELEMETRY_BOOTSTRAP_ADDR="127.0.0.1:${READY[worker]}" \
+        "$SPRIGDB" --config "$QS/controller.toml" worker
+    wait_ready worker "${READY[worker]}" 120
+fi
+
+# 6. The tenant and its user, once.
+ctl() { "$SPRIGCTL" --endpoint "$ADMIN" "$@"; }
+if [[ ! -e $QS/tenant-created ]]; then
+    ctl tenant create "$TENANT" --yes >/dev/null 2>&1 || true
+    ok=
+    for _ in $(seq 1 30); do
+        if ctl tenant user add "$TENANT" app --password "$PW" --native --if-not-exists --yes >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    [[ -n $ok ]] || die "couldn't create the user $TENANT.app (try: sprigctl --endpoint $ADMIN tenant show $TENANT)"
+    ctl settings set auth.mysql_native_password true --scope "tenant:$TENANT" \
+        --reason sprigdb-quickstart --yes >/dev/null 2>&1 || true
+    echo "$TENANT" >"$QS/tenant-created"
+fi
+TENANT=$(cat "$QS/tenant-created")
+U=$TENANT.app
+H=$ADVERTISE
+
+cat <<EOF
+
+  SprigDB is running: one node, ready in $((SECONDS - T0)) s. Not for production.
+
+  Tenant $TENANT, user $U, password $PW
+  (kept in $QS/password)
+
+  MySQL 8.4    mysql -h $H -P ${PORT[mysql]} -u $U -p'$PW'
+  MariaDB 11.8 mariadb -h $H -P ${PORT[mariadb]} -u $U -p'$PW'
+  MongoDB      mongosh "mongodb://$U:$PW@$H:${PORT[mongo]}/shop?authSource=admin"
+  Redis        redis-cli -h $H -p ${PORT[redis]} --user $U --pass '$PW'
+  Kafka        topics are streams; make one first, in SQL:
+                 CREATE DATABASE shop; CREATE STREAM shop.order_events PARTITIONS 1;
+               kcat -b $H:${PORT[kafka]} -X security.protocol=SASL_PLAINTEXT \\
+                 -X sasl.mechanisms=SCRAM-SHA-256 -X sasl.username=$U -X sasl.password='$PW' \\
+                 -P -t shop.order_events
+  Neo4j Bolt   bolt://$H:${PORT[bolt]} (user $U)
+  AMQP 0-9-1   amqp://$U:$PW@$H:${PORT[amqp]}/
+  HTTP         http://$H:${PORT[http]}/studio (Studio, when built in) and the REST API
+  Admin        sprigctl tenant list   (on this machine; in the container image:
+               docker exec <container> sprigctl tenant list)
+
+  TLS is optional on the SQL, MongoDB, Redis and Bolt ports, with a development
+  certificate ($QS/certs/ca.pem). Logs: $DATA/logs. Stop with Ctrl-C.
+EOF
+if [[ $INSECURE_HTTP == true ]]; then
+    cat <<EOF
+  The ports listen on $BIND inside, and Studio accepts passwords over plain
+  HTTP: publish them on 127.0.0.1 only (docker run -p 127.0.0.1:3306:3306 ...).
+EOF
+fi
+echo
+
+# Stay in the foreground; if any process stops, stop the rest and say so.
+while :; do
+    for n in "${ORDER[@]}"; do
+        p=${PID[$n]:-}
+        if [[ -n $p ]] && ! kill -0 "$p" 2>/dev/null; then
+            tail -20 "$DATA/logs/$n.log" >&2 || true
+            die "$n stopped (log: $DATA/logs/$n.log)"
+        fi
+    done
+    sleep 2 &
+    wait $! || true
+done

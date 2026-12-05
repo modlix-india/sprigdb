@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use sprig_api::proto::internal::node_forward_client::NodeForwardClient;
-use sprig_api::proto::internal::{SpliceOpen, SpliceTls, SpliceUp, splice_down, splice_up};
+use sprig_api::proto::internal::{
+    SpliceDown, SpliceMoved, SpliceOpen, SpliceTls, SpliceUp, splice_down, splice_up,
+};
 use sprig_common::{Result, SprigCode, SprigError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -652,6 +654,7 @@ async fn dial_from(host: &Host, h: &Handoff, start: u64) -> Result<(Opened, u64)
                 from_node: me,
                 resume_json: h.resume.clone(),
                 prelude: h.prelude.to_vec(),
+                can_move: true,
             })),
         };
         let _ = tx.send(open).await;
@@ -718,7 +721,7 @@ async fn dial_from(host: &Host, h: &Handoff, start: u64) -> Result<(Opened, u64)
                     .unwrap_or(SprigCode::ForwardFailed);
                 return Err(SprigError::new(code, r.message));
             }
-            Some(splice_down::Msg::Data(_)) | None => {
+            _ => {
                 count(h.protocol, "unreachable");
                 return Err(failed(format!(
                     "node {to} answered the hand-off out of turn"
@@ -743,32 +746,145 @@ where
     let host = HOST
         .get()
         .ok_or_else(|| failed("forwarding is not set up on this node"))?;
-    let ((up_tx, mut down), at) = dial(host, &h).await?;
+    let (mut opened, mut at) = dial(host, &h).await?;
     count(h.protocol, "ok");
-    let follow = follows_leader(&h, at);
     tracing::debug!(tenant = h.tenant, to = h.to, listener = h.listener, peer = %h.peer, "connection forwarded");
     let (mut rd, mut wr) = tokio::io::split(client);
+    let mut h = h;
+    loop {
+        let follow = follows_leader(&h, at);
+        // Only the Redis front end moves sessions (SE1537): no other
+        // protocol's closing waits for one.
+        let grace = if h.protocol == Protocol::Redis {
+            MOVE_GRACE
+        } else {
+            Duration::ZERO
+        };
+        let (up_tx, down) = opened;
+        let Some((moved, unread)) = relay(
+            &mut rd,
+            &mut wr,
+            (up_tx, down),
+            (h.tenant, at, follow, grace),
+        )
+        .await
+        else {
+            break;
+        };
+        count(h.protocol, "moved");
+        h.to = moved.leader;
+        h.resume = moved.resume_json;
+        h.prelude = unread;
+        match dial(host, &h).await {
+            Ok((o, n)) => {
+                tracing::debug!(tenant = h.tenant, to = n, peer = %h.peer,
+                    "forwarding: a session moved to the tenant's new leader");
+                opened = o;
+                at = n;
+            }
+            Err(e) => {
+                tracing::info!(tenant = h.tenant, to = h.to, peer = %h.peer, error = %e,
+                    "forwarding: a moved session found no node to go on; its connection closes");
+                break;
+            }
+        }
+    }
+    let _ = wr.shutdown().await;
+    Ok(())
+}
+
+/// How long a moving session's serving node may take to hand back the
+/// bytes it had not run (`unread`) once the up stream ended.
+const UNREAD_WAIT: Duration = Duration::from_secs(6);
+
+/// How long this node, having seen the tenant's leadership move, waits for
+/// the serving node to move a Redis session itself (SE1537) before closing
+/// the client's connection (SE1840): the serving node's own watcher looks
+/// every 200 ms and a move took 20 ms in M10's 3 GB run; a stopped node
+/// never answers, so this adds to a paused leader's failover (SE1872).
+const MOVE_GRACE: Duration = Duration::from_secs(1);
+
+/// What one down frame means for the relay.
+enum Down {
+    Go,
+    End,
+    Moved(SpliceMoved, Bytes),
+}
+
+/// How the down half of a relay ended.
+enum DownEnd {
+    /// The serving node ended its stream; `broke`: not cleanly (its
+    /// connection dropped, or it stopped answering pings, SE1841).
+    Ended { broke: bool },
+    /// The serving node moved the session (SE1537).
+    Moved(SpliceMoved, Bytes),
+}
+
+/// Copies bytes both ways over one opened splice (`opened`) until either
+/// side ends, or until the serving node moves the session (SE1537): then
+/// the move and the client bytes it hadn't run. `(tenant, at, follow,
+/// grace)`: the tenant, the serving node, whether this node watches the
+/// tenant's leadership for it (SE1840), and how long it then waits for the
+/// serving node to move the session ([`MOVE_GRACE`] or none).
+#[allow(clippy::too_many_lines)] // the two halves and their three endings
+async fn relay<R, W>(
+    rd: &mut R,
+    wr: &mut W,
+    (up_tx, mut down): Opened,
+    (tenant, at, follow, grace): (u64, u64, bool, Duration),
+) -> Option<(SpliceMoved, Bytes)>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let stop_up = sprig_common::CancellationToken::new();
+    let stopping = stop_up.clone();
     let upward = async move {
         let mut buf = vec![0u8; CHUNK];
         loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let m = SpliceUp {
-                        msg: Some(splice_up::Msg::Data(buf[..n].to_vec())),
-                    };
-                    if up_tx.send(m).await.is_err() {
-                        break;
-                    }
-                }
+            // Only the read is cut short by a move: bytes read always go
+            // up (the serving node hands back what it didn't run).
+            let n = tokio::select! {
+                biased;
+                () = stopping.cancelled() => break,
+                r = rd.read(&mut buf) => match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                },
+            };
+            let m = SpliceUp {
+                msg: Some(splice_up::Msg::Data(buf[..n].to_vec())),
+            };
+            if up_tx.send(m).await.is_err() {
+                break;
             }
         }
         // Dropping the sender ends the up stream: the home node sees the
-        // client's end of file.
+        // client's end of file (or, moving, that no more bytes come).
     };
-    let downward = async move {
-        // Whether the serving node's stream broke (not a clean end): its
-        // connection dropped, or it stopped answering pings (SE1841).
+    let downward = async {
+        let mut moved: Option<SpliceMoved> = None;
+        let mut take = async |m: SpliceDown, wr: &mut W| -> Down {
+            match m.msg {
+                Some(splice_down::Msg::Data(d)) => {
+                    if wr.write_all(&d).await.is_err() {
+                        return Down::End;
+                    }
+                    Down::Go
+                }
+                Some(splice_down::Msg::Moved(mv)) => {
+                    // No more client bytes go to this node.
+                    stop_up.cancel();
+                    moved = Some(mv);
+                    Down::Go
+                }
+                Some(splice_down::Msg::Unread(u)) => match moved.take() {
+                    Some(mv) => Down::Moved(mv, Bytes::from(u)),
+                    None => Down::End,
+                },
+                _ => Down::Go,
+            }
+        };
         let mut broke = false;
         'down: loop {
             let m = match down.message().await {
@@ -779,29 +895,29 @@ where
                     break;
                 }
             };
-            if let Some(splice_down::Msg::Data(d)) = m.msg
-                && wr.write_all(&d).await.is_err()
-            {
-                break;
+            match take(m, wr).await {
+                Down::Go => {}
+                Down::End => break,
+                Down::Moved(mv, u) => {
+                    let _ = wr.flush().await;
+                    return DownEnd::Moved(mv, u);
+                }
             }
             // Frames already here go out with this one: one flush (one TLS
             // record) for a result set the serving node wrote in pieces.
             while coalesce() {
                 match futures::FutureExt::now_or_never(down.message()) {
-                    Some(Ok(Some(m))) => {
-                        if let Some(splice_down::Msg::Data(d)) = m.msg
-                            && wr.write_all(&d).await.is_err()
-                        {
-                            break 'down;
+                    Some(Ok(Some(m))) => match take(m, wr).await {
+                        Down::Go => {}
+                        Down::End => break 'down,
+                        Down::Moved(mv, u) => {
+                            let _ = wr.flush().await;
+                            return DownEnd::Moved(mv, u);
                         }
-                    }
-                    Some(Ok(None)) => {
-                        let _ = wr.flush().await;
-                        break 'down;
-                    }
+                    },
+                    Some(Ok(None)) => break 'down,
                     Some(Err(_)) => {
                         broke = true;
-                        let _ = wr.flush().await;
                         break 'down;
                     }
                     None => break,
@@ -811,33 +927,75 @@ where
                 break;
             }
         }
-        let _ = wr.shutdown().await;
-        broke
+        let _ = wr.flush().await;
+        DownEnd::Ended { broke }
     };
+    let mut upward = std::pin::pin!(upward);
     let mut downward = std::pin::pin!(downward);
-    let tenant = h.tenant;
-    tokio::select! {
-        () = upward => {
-            // The client stopped sending: let the home node's last answer
-            // (and its close) through, briefly.
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut downward).await;
-        }
-        broke = &mut downward => {
+    let ended = |e: DownEnd| match e {
+        DownEnd::Moved(mv, u) => Some((mv, u)),
+        DownEnd::Ended { broke } => {
             if broke {
                 suspect(at, true);
-                tracing::info!(tenant, node = at, "a forwarded connection's serving node stopped answering: the client reconnects");
+                tracing::info!(
+                    tenant,
+                    node = at,
+                    "a forwarded connection's serving node stopped answering: the client reconnects"
+                );
             }
+            None
+        }
+    };
+    tokio::select! {
+        () = &mut upward => {
+            // The client stopped sending (let the home node's last answer
+            // and its close through, briefly), or the session is moving
+            // (its unread bytes come next).
+            tokio::time::timeout(UNREAD_WAIT, &mut downward).await.ok().and_then(ended)
+        }
+        e = &mut downward => {
+            let r = ended(e);
+            if r.is_some() {
+                // Moving: the up stream already ended (the serving node
+                // sends `unread` only after that).
+                upward.await;
+            }
+            r
         }
         () = moved(tenant, at), if follow => {
-            // The client's end closes (the splice's halves drop): it
-            // reconnects, through any node, to the new leader. A statement
-            // in flight on the old one ends as a lost connection: its
-            // outcome is unknown to the client, as after a crash.
+            // The serving node moves an idle session itself (SE1537) and
+            // closes a busy one; a stopped node does neither, so after a
+            // grace the client's end closes and it reconnects, through any
+            // node, to the new leader (SE1840). A statement in flight on
+            // the old one then ends as a lost connection: its outcome is
+            // unknown to the client, as after a crash.
+            if !grace.is_zero() {
+                // The up half keeps running meanwhile: a `moved` stops it,
+                // and only its end lets the serving node send `unread`.
+                let mut up_done = false;
+                let waited = tokio::time::timeout(grace, async {
+                    loop {
+                        tokio::select! {
+                            () = &mut upward, if !up_done => up_done = true,
+                            e = &mut downward => return e,
+                        }
+                    }
+                })
+                .await;
+                if let Ok(e) = waited
+                    && let Some(r) = ended(e)
+                {
+                    if !up_done {
+                        upward.await;
+                    }
+                    return Some(r);
+                }
+            }
             metrics::counter!("sprig_node_sessions_moved_total").increment(1);
             tracing::info!(tenant, node = at, "the tenant's unit is led elsewhere now: its forwarded connection here closes");
+            None
         }
     }
-    Ok(())
 }
 
 /// Whether the splice of `h`, accepted by node `at`, follows the tenant's

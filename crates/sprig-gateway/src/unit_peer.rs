@@ -52,10 +52,13 @@ use sprig_settings::{Apply, HardBounds, Scopes, Setting};
 use crate::node_engine::{self, UnitLeader};
 
 /// `replication.global_snapshot`: snapshot reads of shards led on other
-/// nodes go to their leaders at the transaction's timestamp.
+/// nodes go to their leaders at the transaction's timestamp. On by default
+/// since N2 M12's gate (SE1614); off, a shard led elsewhere is read from
+/// this node's copy after a read barrier, and a node beyond the clock
+/// bound only leads nothing (SE1610).
 pub static GLOBAL_SNAPSHOT: Setting<bool> = Setting {
     key: "replication.global_snapshot",
-    default: false,
+    default: true,
     scopes: Scopes::PROCESS,
     hard: HardBounds::NONE,
     apply: Apply::Live,

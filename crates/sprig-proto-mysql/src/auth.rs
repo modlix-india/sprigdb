@@ -14,6 +14,11 @@
 //!   that isn't a ciphertext of the server's key is refused with
 //!   [`Outcome::NeedsTls`], as is the whole path when the listener has no
 //!   key ([`AuthIo::rsa`]).
+//! - [`Sha256Password`]: `sha256_password` (MySQL persona accounts created
+//!   `WITH sha256_password`): the password itself at every login, no cache.
+//!   Over TLS in clear text; without TLS the same RSA exchange, except
+//!   that the client asks for the key with `0x01` (MySQL 8.4's server,
+//!   observed on the wire).
 //! - [`NativePassword`]: `mysql_native_password`, when the flow allows it.
 //! - [`ClearPassword`]: `mysql_clear_password`, refused with 3159 without
 //!   TLS.
@@ -45,9 +50,13 @@ pub const CACHING_SHA2_PASSWORD: &str = "caching_sha2_password";
 pub const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 /// `mysql_clear_password`.
 pub const MYSQL_CLEAR_PASSWORD: &str = "mysql_clear_password";
+/// `sha256_password`.
+pub const SHA256_PASSWORD: &str = "sha256_password";
 
 /// `AuthMoreData` byte: the client asks for the server's RSA public key.
 pub const REQUEST_PUBLIC_KEY: u8 = 0x02;
+/// `sha256_password`'s reply byte asking for the server's RSA public key.
+pub const SHA256_REQUEST_PUBLIC_KEY: u8 = 0x01;
 /// `AuthMoreData` byte: the fast path succeeded.
 pub const FAST_AUTH_SUCCESS: u8 = 0x03;
 /// `AuthMoreData` byte: send the password (full authentication).
@@ -65,6 +74,8 @@ pub enum Method {
     Native,
     /// `mysql_clear_password`.
     ClearText,
+    /// `sha256_password`.
+    Sha256,
 }
 
 impl Method {
@@ -75,6 +86,7 @@ impl Method {
             Method::CachingSha2 => CACHING_SHA2_PASSWORD,
             Method::Native => MYSQL_NATIVE_PASSWORD,
             Method::ClearText => MYSQL_CLEAR_PASSWORD,
+            Method::Sha256 => SHA256_PASSWORD,
         }
     }
 
@@ -85,6 +97,7 @@ impl Method {
             CACHING_SHA2_PASSWORD => Some(Method::CachingSha2),
             MYSQL_NATIVE_PASSWORD => Some(Method::Native),
             MYSQL_CLEAR_PASSWORD => Some(Method::ClearText),
+            SHA256_PASSWORD => Some(Method::Sha256),
             _ => None,
         }
     }
@@ -96,6 +109,7 @@ impl Method {
             Method::CachingSha2 => &CachingSha2Password,
             Method::Native => &NativePassword,
             Method::ClearText => &ClearPassword,
+            Method::Sha256 => &Sha256Password,
         }
     }
 }
@@ -116,6 +130,8 @@ pub enum AuthPath {
     Native,
     /// `mysql_clear_password`.
     Clear,
+    /// `sha256_password`, over TLS or with the RSA exchange.
+    Sha256,
 }
 
 impl AuthPath {
@@ -129,6 +145,7 @@ impl AuthPath {
             AuthPath::Rsa => "rsa",
             AuthPath::Native => "native",
             AuthPath::Clear => "clear",
+            AuthPath::Sha256 => "sha256",
         }
     }
 }
@@ -306,16 +323,17 @@ impl ServerAuthPlugin for CachingSha2Password {
         io.more_data(PERFORM_FULL_AUTHENTICATION).await?;
         let reply = io.io.read_packet().await?;
         if !io.tls {
-            return rsa_exchange(io, reply, flow).await;
+            return rsa_exchange(io, reply, REQUEST_PUBLIC_KEY, AuthPath::Rsa, flow).await;
         }
         let ok = flow.check_password(password_of(&reply)).await;
         Ok(flow.decide(verified(ok), AuthPath::Full).await)
     }
 }
 
-/// The full path without TLS, from the client's reply to `0x04`: the
-/// public-key request (`0x02`) answered with the PEM key, then the
-/// ciphertext; or the ciphertext at once (the client has the key).
+/// The full path without TLS, from the client's reply to `0x04` (or, for
+/// `sha256_password`, to the switch): the public-key request (`request`:
+/// `0x02`, or `0x01` for `sha256_password`) answered with the PEM key, then
+/// the ciphertext; or the ciphertext at once (the client has the key).
 ///
 /// A reply of any other length (a clear-text password, a key of another
 /// size) is refused with [`Outcome::NeedsTls`] and never checked. A
@@ -326,12 +344,14 @@ impl ServerAuthPlugin for CachingSha2Password {
 async fn rsa_exchange(
     io: &mut AuthIo<'_>,
     reply: Bytes,
+    request: u8,
+    path: AuthPath,
     flow: &mut dyn LoginFlow,
 ) -> ProtoResult<AuthVerdict> {
     let Some(key) = io.rsa.clone() else {
-        return Ok(flow.decide(Outcome::NeedsTls, AuthPath::Rsa).await);
+        return Ok(flow.decide(Outcome::NeedsTls, path).await);
     };
-    let ciphertext = if reply.as_ref() == [REQUEST_PUBLIC_KEY] {
+    let ciphertext = if reply.as_ref() == [request] {
         let p = AuthMoreData {
             data: key.public_pem(),
         };
@@ -341,7 +361,7 @@ async fn rsa_exchange(
         reply
     };
     if ciphertext.len() != key.size() {
-        return Ok(flow.decide(Outcome::NeedsTls, AuthPath::Rsa).await);
+        return Ok(flow.decide(Outcome::NeedsTls, path).await);
     }
     let password = match key.decrypt(ciphertext).await {
         Some(plain) => unscramble(&plain, &io.nonce),
@@ -352,10 +372,10 @@ async fn rsa_exchange(
         let _ = flow
             .check_password(Zeroizing::new(new_nonce()?.to_vec()))
             .await;
-        return Ok(flow.decide(Outcome::WrongCredentials, AuthPath::Rsa).await);
+        return Ok(flow.decide(Outcome::WrongCredentials, path).await);
     };
     let ok = flow.check_password(password).await;
-    Ok(flow.decide(verified(ok), AuthPath::Rsa).await)
+    Ok(flow.decide(verified(ok), path).await)
 }
 
 /// The password in an RSA plaintext: combined by XOR with the nonce repeated, then
@@ -374,6 +394,38 @@ fn unscramble(plain: &[u8], nonce: &[u8; NONCE_LEN]) -> Option<Zeroizing<Vec<u8>
     }
     p.pop();
     Some(p)
+}
+
+/// `sha256_password`: the password at every login. The client answers the
+/// switch with the empty password (no bytes or one NUL), the password
+/// itself over TLS, or without TLS the key request (`0x01`) or a
+/// ciphertext of the server's key ([`rsa_exchange`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sha256Password;
+
+#[async_trait]
+impl ServerAuthPlugin for Sha256Password {
+    fn name(&self) -> &'static str {
+        SHA256_PASSWORD
+    }
+
+    async fn run(
+        &self,
+        io: &mut AuthIo<'_>,
+        first: Bytes,
+        flow: &mut dyn LoginFlow,
+    ) -> ProtoResult<AuthVerdict> {
+        if is_empty_response(&first) {
+            let ok = flow.check_password(Zeroizing::new(Vec::new())).await;
+            return Ok(flow.decide(verified(ok), AuthPath::Empty).await);
+        }
+        if !io.tls {
+            return rsa_exchange(io, first, SHA256_REQUEST_PUBLIC_KEY, AuthPath::Sha256, flow)
+                .await;
+        }
+        let ok = flow.check_password(password_of(&first)).await;
+        Ok(flow.decide(verified(ok), AuthPath::Sha256).await)
+    }
 }
 
 /// `mysql_native_password`.

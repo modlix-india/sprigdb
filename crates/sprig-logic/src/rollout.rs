@@ -10,16 +10,14 @@
 //! ALTER FUNCTION f ROLLOUT ABORT          (or TO 0)   the active version alone again
 //! ```
 //!
-//! **Who gets the candidate.** The function's wrapper procedure (the one
-//! every caller reaches, whatever the protocol) holds both versions'
-//! bodies and picks one per call:
+//! **Who gets the candidate.** The gateway picks per call, whatever the
+//! protocol, by the [`bucket`] of a key:
 //!
 //! ```text
-//! BY USER (default): CRC32(CONCAT(<the caller's backend account>, ':', module)) % 100 < pct
-//! BY TENANT:         CRC32(CONCAT('t<tenant>', ':', module)) % 100 < pct, decided at deploy
-//! BY KEY p:          CRC32(CONCAT(COALESCE(CAST(<argument p> AS CHAR), ''), ':', module))
-//!                    % 100 < pct: one key (a customer, a tenant id passed in) keeps
-//!                    its version whoever calls
+//! BY USER (default): bucket(<the caller's backend account>, module) < pct
+//! BY TENANT:         bucket('t<tenant>', module) < pct, decided at deploy
+//! BY KEY p:          bucket(<argument p's text, '' for NULL>, module) < pct: one key
+//!                    (a customer, a tenant id passed in) keeps its version whoever calls
 //! ```
 //!
 //! **Triggers on streams and queues** roll out by key too: `CREATE OR
@@ -27,8 +25,7 @@
 //! makes the new version the candidate for the records whose key (a
 //! stream record's key; a queue message's `message-id` property, or its
 //! own id when it has none) falls in the first n buckets, by the same
-//! [`bucket`]. The gateway picks for each run, so a key gets the same
-//! version whichever tier each version runs in. A record without a key
+//! [`bucket`]. The gateway picks for each run. A record without a key
 //! gets the active version. `ALTER TRIGGER t ROLLOUT TO n | PROMOTE |
 //! ABORT` moves it on. After-commit triggers too: the worker picks per
 //! change by the row's primary key as the trigger runner writes it
@@ -186,8 +183,8 @@ pub fn parse_op(rest: &[String]) -> Result<RolloutOp> {
     }
 }
 
-/// The bucket, 0 to 99, of `key` for `module`: MariaDB's
-/// `CRC32(CONCAT(key, ':', module)) % 100`.
+/// The bucket, 0 to 99, of `key` for `module`: `CRC32('<key>:<module>') %
+/// 100`.
 #[must_use]
 pub fn bucket(key: &str, module_id: u64) -> u32 {
     crc32fast::hash(format!("{key}:{module_id}").as_bytes()) % 100
@@ -211,20 +208,6 @@ pub fn key_picks_candidate(spec: RolloutSpec, key: Option<&str>, module_id: u64)
     key.is_some_and(|k| bucket(k, module_id) < u32::from(spec.pct))
 }
 
-/// The SQL condition the wrapper uses for a `BY KEY` stage on parameter
-/// `param` (its routine name, `p_<name>`): the same [`bucket`] of the
-/// argument's text, the empty text for `NULL`.
-#[must_use]
-pub fn key_condition(module_id: u64, pct: u8, param: &str) -> String {
-    format!("CRC32(CONCAT(COALESCE(CAST({param} AS CHAR), ''), ':{module_id}')) % 100 < {pct}")
-}
-
-/// The SQL condition the wrapper uses for a `BY USER` stage.
-#[must_use]
-pub fn user_condition(module_id: u64, pct: u8) -> String {
-    format!("CRC32(CONCAT(SUBSTRING_INDEX(USER(), '@', 1), ':{module_id}')) % 100 < {pct}")
-}
-
 fn ty_of(name: &str) -> Ty {
     match name {
         "i64" => Ty::Int,
@@ -236,8 +219,8 @@ fn ty_of(name: &str) -> Ty {
     }
 }
 
-/// A version's wrapper signature (parameters and events) from its stored
-/// signature, as the wrapper generator needs it.
+/// A version's signature (parameters and events) from its stored
+/// signature, to compare with another version's.
 #[must_use]
 pub fn function_of(name: &str, signature: &Value) -> Function {
     Function {
@@ -277,7 +260,7 @@ pub fn function_of(name: &str, signature: &Value) -> Function {
     }
 }
 
-/// Whether two versions can share one wrapper: the same parameters, by
+/// Whether two versions can share one rollout: the same parameters, by
 /// name and type, in the same order.
 #[must_use]
 pub fn same_params(a: &Function, b: &Function) -> bool {
@@ -437,7 +420,7 @@ pub async fn get(c: &mut dyn RecordTx, module_id: u64) -> Result<Option<Rollout>
 /// # Errors
 /// The record store's.
 pub async fn all(c: &mut dyn RecordTx) -> Result<Vec<(u32, String, Rollout)>> {
-    let store = crate::LogicStore::new("");
+    let store = crate::LogicStore::new();
     let mut out = Vec::new();
     for r in ROLLOUTS.rows::<RollRec>(c, &Pk::new()).await? {
         if let Some(m) = store.module_by_id(c, r.module_id).await?
@@ -675,10 +658,6 @@ mod tests {
         };
         let a = picks_candidate(t, "t42_u1", 42, 1001);
         assert!(users.iter().all(|u| picks_candidate(t, u, 42, 1001) == a));
-        assert_eq!(
-            user_condition(1001, 10),
-            "CRC32(CONCAT(SUBSTRING_INDEX(USER(), '@', 1), ':1001')) % 100 < 10"
-        );
     }
 
     #[test]
@@ -696,10 +675,6 @@ mod tests {
         assert!(
             !key_picks_candidate(spec(99), None, 1001),
             "no key: the active version"
-        );
-        assert_eq!(
-            key_condition(1001, 13, "p_k"),
-            "CRC32(CONCAT(COALESCE(CAST(p_k AS CHAR), ''), ':1001')) % 100 < 13"
         );
         assert_eq!(
             RolloutBy::parse("key:customer_id"),

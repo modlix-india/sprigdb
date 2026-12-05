@@ -1669,6 +1669,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sprig-api"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "bytes",
+ "getrandom 0.3.4",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "sprig-common",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "sprig-auth"
 version = "0.0.1"
 dependencies = [
@@ -1681,7 +1697,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "metrics",
- "mysql_async",
  "regex",
  "ring",
  "rustls",
@@ -1693,7 +1708,6 @@ dependencies = [
  "sprig-common",
  "sprig-meta",
  "sprig-proto-mysql",
- "sprig-provision",
  "sprig-settings",
  "stringprep",
  "subtle",
@@ -1703,22 +1717,6 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zeroize",
-]
-
-[[package]]
-name = "sprig-binlog"
-version = "0.0.1"
-dependencies = [
- "crc32fast",
- "flate2",
- "metrics",
- "rustls",
- "sha1",
- "sprig-common",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1732,36 +1730,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sprig-api",
  "sprig-common",
  "sprig-meta",
  "sprig-settings",
  "tokio",
+ "tonic",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "sprig-cluster"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "futures",
- "getrandom 0.3.4",
- "metrics",
- "mysql_async",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "sprig-binlog",
- "sprig-common",
- "sprig-meta",
- "sprig-settings",
- "tokio",
- "tokio-rustls",
- "tracing",
- "twox-hash",
 ]
 
 [[package]]
@@ -1842,23 +1818,6 @@ dependencies = [
  "webpki-roots",
  "zeroize",
  "zstd",
-]
-
-[[package]]
-name = "sprig-provision"
-version = "0.0.1"
-dependencies = [
- "async-trait",
- "metrics",
- "mysql_async",
- "serde",
- "sha2",
- "sprig-cluster",
- "sprig-common",
- "sprig-meta",
- "toml",
- "tracing",
- "uuid",
 ]
 
 [[package]]

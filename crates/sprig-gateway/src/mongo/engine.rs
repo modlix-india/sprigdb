@@ -35,6 +35,8 @@ pub(crate) fn store() -> Option<Arc<DocStore>> {
             s.set_vector_host(Arc::new(crate::engine::vector::docs::DocGraphs));
             // The node's full-text indexes of collections (`$text`).
             s.set_text_host(Arc::new(crate::engine::fulltext::docs::DocTexts));
+            // SprigDB's validations of collections (`CREATE VALIDATION`).
+            s.set_write_hook(Arc::new(crate::exec::engine_seam::DocHook));
             // Graphs whose index another node dropped or redefined go.
             crate::engine::vector::docs::spawn_sweep(&s);
             drop(s.spawn_ttl(Duration::from_secs(60)));
@@ -1204,15 +1206,21 @@ async fn run_store(
         super::tables::command(c, s, name, body, db),
     )
     .await;
-    let reply = match tables {
-        Some(r) => r,
-        None => {
-            sprig_doc::docstore::guard::scope(
+    let reply = if let Some(r) = tables {
+        r
+    } else {
+        // Validation options newer than the version reported
+        // (`mongo.server_version`) are refused as that version does.
+        let version =
+            sprig_doc::validate::version_of(&c.shared.settings().server_version).unwrap_or((8, 0));
+        sprig_doc::validate::versioned(
+            version,
+            Box::pin(sprig_doc::docstore::guard::scope(
                 guard,
                 s.command(who.tenant, &who.user, db, name, body),
-            )
-            .await
-        }
+            )),
+        )
+        .await
     };
     // The catalog follows collections this command made, dropped or
     // renamed.

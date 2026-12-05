@@ -590,6 +590,29 @@ async fn preview_ctx(
     Ok(context(def.clone(), conn, opts.clone()))
 }
 
+/// How many of each partition's newest records `TEST SINK ... WITH SAMPLE
+/// n` reads from a stream of `partitions` partitions: `n` shared out, at
+/// least one each.
+#[must_use]
+pub fn per_partition(n: usize, partitions: u32) -> usize {
+    (n / usize::try_from(partitions.max(1)).unwrap_or(1)).max(1)
+}
+
+/// The newest `n` of a stream's sampled `records` (each partition's
+/// newest), oldest first.
+#[must_use]
+pub fn newest(mut records: Vec<SinkRecord>, n: usize) -> Vec<SinkRecord> {
+    let order = |r: &SinkRecord| match r.pos {
+        crate::model::Position::Stream {
+            partition, offset, ..
+        } => (r.ts_ms, partition, offset),
+        _ => (r.ts_ms, 0, 0),
+    };
+    records.sort_by_key(order);
+    let cut = records.len().saturating_sub(n);
+    records.split_off(cut)
+}
+
 /// `TEST SINK`'s dry run over `sample` (see the module docs): `WHERE`,
 /// columns and `TRANSFORM` as the sink's tasks run them, nothing
 /// delivered.
@@ -646,4 +669,45 @@ pub async fn dry_run(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(partition: u32, offset: u64, ts_ms: i64) -> SinkRecord {
+        crate::stream_source::record_of_row(
+            9,
+            &[
+                Some(partition.to_string().into_bytes()),
+                Some(offset.to_string().into_bytes()),
+                Some(crate::stream_source::utc_text(ts_ms).into_bytes()),
+                None,
+                Some(b"v".to_vec()),
+                None,
+            ],
+        )
+        .unwrap()
+    }
+
+    /// `TEST SINK s WITH SAMPLE n` on a stream: `n` shared out over the
+    /// partitions, then the newest `n` of what they gave, oldest first
+    /// (SE1882).
+    #[test]
+    fn a_stream_sample_is_the_newest_of_each_partition() {
+        assert_eq!(per_partition(10, 2), 5);
+        assert_eq!(per_partition(2, 2), 1);
+        assert_eq!(per_partition(1, 4), 1, "at least one each");
+        assert_eq!(per_partition(10, 0), 10);
+        let tail = vec![
+            rec(0, 4, 400),
+            rec(0, 5, 500),
+            rec(1, 2, 450),
+            rec(1, 3, 600),
+        ];
+        let at = |v: &[SinkRecord]| v.iter().map(|r| r.ts_ms).collect::<Vec<_>>();
+        assert_eq!(at(&newest(tail.clone(), 10)), [400, 450, 500, 600]);
+        assert_eq!(at(&newest(tail, 2)), [500, 600]);
+        assert!(newest(Vec::new(), 3).is_empty());
+    }
 }

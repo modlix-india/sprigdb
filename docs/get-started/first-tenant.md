@@ -7,17 +7,17 @@ sidebar:
 
 # Your first tenant
 
-This walk-through creates a tenant with an administrator, a database with tables, an application user with only the rights it needs, and a tenant-wide setting. It takes about ten minutes on the stack from the [Quick start](quick-start.md), and every step works the same on a production deployment.
+This walk-through creates a tenant with an administrator, a database with tables, an application user with only the rights it needs, and a tenant-wide setting. It takes about ten minutes on a node from the [Quick start](quick-start.md), and every step works the same on a production deployment.
 
-On the quick-start stack, the tenant `acme` already exists if you made it there. To follow along, pick a new name, such as `initech`, and use it wherever this page says `acme`.
+On the quick start's [from-source stack](quick-start.md#run-from-source), the tenant `acme` already exists if you made it there. To follow along, pick a new name, such as `initech`, and use it wherever this page says `acme`.
 
 ## What you need
 
-- A running SprigDB: the [Quick start](quick-start.md) stack, or a deployment you operate.
-- `sprigctl`, pointed at the controller's Admin API. Its default endpoint is `http://127.0.0.1:7480`. On the quick-start stack the controller listens on port 45080: run `tools/live/stack.sh ctl <arguments>`, which passes that endpoint, or `target/debug/sprigctl --endpoint http://127.0.0.1:45080`. Elsewhere, pass `--endpoint` and `--token-file`, or set `SPRIGCTL_ENDPOINT` and `SPRIGCTL_TOKEN_FILE`.
+- A running SprigDB: a [Quick start](quick-start.md) node, or a deployment you operate.
+- `sprigctl`, pointed at the controller's Admin API. Its default endpoint is `http://127.0.0.1:7480`, where the quick-start node's controller listens: with the tarball, run its `bin/sprigctl`; in the container, `docker exec -it sprigdb sprigctl <arguments>`. On the from-source stack the controller listens on port 45080: run `tools/live/stack.sh ctl <arguments>`, which passes that endpoint, or `target/debug/sprigctl --endpoint http://127.0.0.1:45080`. Elsewhere, pass `--endpoint` and `--token-file`, or set `SPRIGCTL_ENDPOINT` and `SPRIGCTL_TOKEN_FILE`.
 - A MySQL or MariaDB client.
 
-The local ports below are the quick-start's: the gateway's MySQL listener on 45106. On a production deployment it's 3306.
+The local ports below are the from-source stack's: the gateway's MySQL listener on 45106. On a quick-start node and on a production deployment it's 3306.
 
 ## 1. Create the tenant
 

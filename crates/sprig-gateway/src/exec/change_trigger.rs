@@ -80,10 +80,9 @@ use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic::LogicStore;
 use sprig_logic::declare::{Declaration, MessageSource, SourceKind, TierPref};
 use sprig_logic::messages::{self, MsgIndex, RunOutcome, RunReply, RunRequest, SourceRow};
-use sprig_streams::changes::Pos;
 
 use super::PassSession;
-use crate::kafka::changes::{STREAM_FLAG, next_offset, offset_of, pos_before};
+use crate::kafka::changes::STREAM_FLAG;
 use crate::pipeline::ExecCtx;
 use crate::table_changes::{Event, Watched};
 
@@ -241,7 +240,6 @@ struct LaneRun {
     object32: u32,
     secured: bool,
     filter: Filter,
-    unit: u64,
 }
 
 /// Whether a trigger's source is an engine table's changes.
@@ -299,7 +297,8 @@ fn field<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
 struct Pending {
     from: i64,
     events: VecDeque<Event>,
-    end: Pos,
+    /// The offset after the events.
+    end: i64,
     at_end: bool,
 }
 
@@ -429,8 +428,8 @@ fn event_json(binding: u64, db: &str, table: &str, e: &Event) -> Value {
         "u{}:{}:{}:{}",
         src["unit"].as_u64().unwrap_or(0),
         src["cts"].as_u64().unwrap_or(0),
-        e.pos.index,
-        e.pos.seq
+        e.envelope["source"]["index"].as_u64().unwrap_or(0),
+        e.envelope["source"]["seq"].as_u64().unwrap_or(0)
     );
     json!({
         "binding": binding,
@@ -532,15 +531,7 @@ impl PassSession {
                  stream records, which this node doesn't serve",
             ));
         };
-        if decl.tier == TierPref::Mariadb {
-            return Err(SprigError::new(
-                SprigCode::LogicTierUnavailable,
-                format!(
-                    "SPRIG_TIER = 'mariadb': database {db} is stored on the engine, where code \
-                     runs on the engine tier"
-                ),
-            ));
-        }
+        decl.tier.refuse_mariadb()?;
         let t = decl
             .table
             .clone()
@@ -629,7 +620,6 @@ impl PassSession {
         };
         let svc = Arc::clone(ts.services());
         let tenant = ts.tenant;
-        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let mut conn = svc.records.begin(tenant).await?;
         // A staged rollout (`SPRIG_ROLLOUT`) keeps the trigger's table,
         // events and `FOR UPDATE OF` columns: the two versions share the
@@ -637,7 +627,7 @@ impl PassSession {
         // rollouts"; SE1786). Without this check the candidate's events
         // replaced the active version's.
         if decl.rollout.is_some() {
-            let store = LogicStore::new(&catalog_schema);
+            let store = LogicStore::new();
             if let Some(m) = store
                 .module(&mut *conn, row.db_id.0, decl.kind.as_str(), &decl.name)
                 .await?
@@ -663,7 +653,6 @@ impl PassSession {
             signature,
             messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: &catalog_schema,
                 catalog_version: catalog.version,
                 db_id: row.db_id.0,
                 user_id: user.0,
@@ -671,7 +660,6 @@ impl PassSession {
                 source_db: (row.db_id.0, &row.name),
                 object_id: stream,
                 fanin_declarer: 0,
-                compile: None,
             },
         )
         .await?;
@@ -687,8 +675,7 @@ impl PassSession {
             .records()
             .offsets(tenant.0, &group, Some(&[(stream, 0)]))?;
         if deployed.created || have.is_empty() {
-            let unit = sprig_engine::Engine::unit_of_tenant(tenant.0).0;
-            let head = next_offset(log.head(unit).0);
+            let head = crate::kafka::changes::offset_bounds(&log, tenant.0).1;
             let o = sprig_proto_kafka::group::CommittedOffset {
                 stream_id: stream,
                 partition: 0,
@@ -1061,12 +1048,11 @@ impl PassSession {
         let object32 = u32::try_from(object)
             .map_err(|_| SprigError::internal(format!("table object {object}")))?;
         let group = messages::sprig_streams_group(binding);
-        let unit = sprig_engine::Engine::unit_of_tenant(tenant).0;
         let lanes = Lanes::read(streams.records(), tenant, &group, req.source.object_id)?;
         let layout = lanes.layout();
         if layout.generation == 0 && !lanes.at.contains_key(&0) {
             // Its deploy didn't get to write it: from the head.
-            let head = next_offset(log.head(unit).0);
+            let head = crate::kafka::changes::offset_bounds(&log, tenant).1;
             self.change_skip(cx, &db, req, &lanes, 0, 0, head).await?;
             return Ok(RunReply::of(RunOutcome::Moved));
         }
@@ -1078,7 +1064,6 @@ impl PassSession {
             object32,
             secured,
             filter,
-            unit,
         };
         if let Some(old) = lanes.draining() {
             let barrier = lanes.barrier();
@@ -1140,7 +1125,7 @@ impl PassSession {
             .ok_or_else(|| SprigError::internal("an after-commit trigger's lane partition"))?;
         let bkey: Key = (tenant, binding, part);
         let db = run.db.as_str();
-        let start = next_offset(log.oldest(run.unit));
+        let start = crate::kafka::changes::offset_bounds(&log, tenant).0;
         if cur < start {
             lock(&PENDING).remove(&bkey);
             let moved = self
@@ -1183,22 +1168,21 @@ impl PassSession {
                 &log,
                 tenant,
                 &tables,
-                pos_before(cur),
-                1,
+                crate::table_changes::ReadFrom::Offset(cur),
                 0,
                 PAGE_BYTES,
                 WAIT,
                 &key,
             )
             .await?;
-            crate::table_changes::rekey(&key, &consumer(bkey, next_offset(b.pos)));
+            crate::table_changes::rekey(&key, &consumer(bkey, b.next_offset.unwrap_or(cur)));
             if let Some(tk) = sprig_streams::changes::Token::from_hex(&b.next) {
                 keep_hold(bkey, tk.cts);
             }
             Pending {
                 from: cur,
                 events: b.events.into(),
-                end: b.pos,
+                end: b.next_offset.unwrap_or(cur),
                 at_end: b.at_end,
             }
         };
@@ -1208,8 +1192,8 @@ impl PassSession {
         let e = loop {
             match pend.events.pop_front() {
                 None => break None,
-                Some(e) if offset_of(e.pos) < cur => {}
-                Some(e) if limit.is_some_and(|l| offset_of(e.pos) >= l) => {
+                Some(e) if e.offset.unwrap_or(0) < cur => {}
+                Some(e) if limit.is_some_and(|l| e.offset.unwrap_or(0) >= l) => {
                     reached = true;
                     break None;
                 }
@@ -1234,7 +1218,7 @@ impl PassSession {
             }
         };
         let Some(e) = e else {
-            let to = limit.map_or(next_offset(pend.end), |l| next_offset(pend.end).min(l));
+            let to = limit.map_or(pend.end, |l| pend.end.min(l));
             if to > cur {
                 self.change_skip(cx, db, req, lanes, part, cur, to).await?;
             }
@@ -1246,8 +1230,8 @@ impl PassSession {
                 RunOutcome::Moved
             }));
         };
-        let at = offset_of(e.pos);
-        let next = next_offset(e.pos);
+        let at = e.offset.unwrap_or(0);
+        let next = at + 1;
         let event = event_json(binding, db, &run.def.name, &e);
         let event_key = event["eventKey"].as_str().unwrap_or_default().to_owned();
         let attempts = match lock(&FAILS).get(&bkey) {
@@ -1490,8 +1474,12 @@ mod tests {
             before,
             after,
             ts_ms: 5,
-            envelope: json!({"source": {"unit": 3, "cts": 99}}),
-            pos: Pos { index: 4, seq: 2 },
+            envelope: json!({"source": {"unit": 3, "cts": 99, "index": 4, "seq": 2}}),
+            place: sprig_streams::changes::feed::FeedPos::Unit {
+                pos: sprig_streams::changes::Pos { index: 4, seq: 2 },
+                cts: 99,
+            },
+            offset: Some((4 << crate::kafka::changes::SEQ_BITS) | 2),
         }
     }
 

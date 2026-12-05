@@ -6076,8 +6076,6 @@ dependencies = [
 name = "sprig-logic-compile"
 version = "0.0.1"
 dependencies = [
- "async-trait",
- "mysql_async",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",

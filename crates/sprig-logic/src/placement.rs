@@ -1,11 +1,10 @@
-//! Placement: the tier a version runs in, and why.
+//! Placement: the tier a version runs in, and what the compiler found.
 //!
-//! As built: language, effects, bounds and cost come from the compiler's
-//! analysis. Locality is answered only for groups that are always one
-//! shard (every unsharded tenant): the route is the whole group. Code
-//! with data access in a sharded group goes to the engine tier with
-//! `db.unrouted`. Gateway-only writes, kinds other than functions and
-//! cluster capabilities have nothing to check yet.
+//! Every version runs on the engine tier (the runtimes in gateways and
+//! workers); the compiled MariaDB tier was removed. A placement still
+//! records the compiler's analysis: the reasons the code has no compiled
+//! form, lints, the tables read and written, and the static cost, which
+//! deploy notes and `EXPLAIN FUNCTION` show.
 
 use serde::Serialize;
 use sprig_common::{Result, SprigCode, SprigError};
@@ -17,10 +16,7 @@ use crate::declare::TierPref;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// Compiled into MariaDB.
-    #[serde(rename = "mariadb")]
-    MariaDb,
-    /// The fallback runtime in gateways and workers.
+    /// The runtime in gateways and workers.
     Engine,
 }
 
@@ -29,20 +25,9 @@ impl Tier {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Tier::MariaDb => "mariadb",
             Tier::Engine => "engine",
         }
     }
-}
-
-/// Where a compiled call is sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Route {
-    /// No data access: any shard of the database's group.
-    Any,
-    /// The group is one shard: that shard.
-    WholeGroup,
 }
 
 /// A version's placement, stored as `logic_versions.placement`.
@@ -50,93 +35,33 @@ pub enum Route {
 pub struct Placement {
     /// The tier.
     pub tier: Tier,
-    /// Why not MariaDB; empty when compiled.
+    /// Why the code has no compiled form; empty when it has one.
     pub reasons: Vec<Reason>,
     /// Warnings.
     pub lints: Vec<Reason>,
-    /// The route, for the compiled tier.
-    pub route: Option<Route>,
     /// Tables read.
     pub reads: Vec<String>,
     /// Tables written.
     pub writes: Vec<String>,
     /// Static cost.
     pub cost: u64,
-    /// What compiled `db.call`s were compiled against ([`crate::calls`]).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub calls: Vec<sprig_logic_compile::link::CallDep>,
-    /// Modules those calls reach, directly or through others.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reaches: Vec<u64>,
-    /// The longest chain of compiled calls below this code.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub call_depth: u32,
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-/// Places a compiled version. `single_shard` says the database's group
-/// is always one shard.
+/// Places a compiled version: the engine tier, with the compiler's
+/// analysis.
 ///
 /// # Errors
-/// 39868 when `SPRIG_TIER = 'mariadb'` and the code can't compile.
-pub fn place(c: &Compiled, pref: TierPref, single_shard: bool) -> Result<Placement> {
+/// 39868 for `SPRIG_TIER = 'mariadb'` (the MariaDB tier was removed).
+pub fn place(c: &Compiled, pref: TierPref) -> Result<Placement> {
+    pref.refuse_mariadb()?;
     let a = &c.analysis;
-    let mut reasons = a.reasons.clone();
-    let touches_data = !a.reads.is_empty() || !a.writes.is_empty();
-    if touches_data && !single_shard {
-        reasons.push(Reason::new(
-            "db.unrouted",
-            "function",
-            "locality over sharded groups isn't built yet",
-        ));
-    }
-    let compilable = reasons.is_empty() && c.plsql.is_some();
-    if pref == TierPref::Mariadb && !compilable {
-        let why: Vec<String> = reasons.iter().map(ToString::to_string).collect();
-        return Err(SprigError::new(
-            SprigCode::LogicTierUnavailable,
-            format!(
-                "SPRIG_TIER = 'mariadb' but the code can't compile: {}",
-                why.join("; ")
-            ),
-        ));
-    }
-    let tier = if compilable && pref != TierPref::Engine {
-        Tier::MariaDb
-    } else {
-        Tier::Engine
-    };
     Ok(Placement {
-        tier,
-        reasons,
+        tier: Tier::Engine,
+        reasons: a.reasons.clone(),
         lints: a.lints.clone(),
-        route: (tier == Tier::MariaDb).then_some(if touches_data {
-            Route::WholeGroup
-        } else {
-            Route::Any
-        }),
         reads: a.reads.clone(),
         writes: a.writes.clone(),
         cost: a.cost,
-        calls: if tier == Tier::MariaDb {
-            a.calls.clone()
-        } else {
-            Vec::new()
-        },
-        reaches: if tier == Tier::MariaDb {
-            a.reaches.clone()
-        } else {
-            Vec::new()
-        },
-        call_depth: if tier == Tier::MariaDb {
-            a.call_depth
-        } else {
-            0
-        },
     })
 }
 
@@ -149,11 +74,13 @@ pub struct ExplainFunction {
     pub db: Option<String>,
     /// The module's name.
     pub name: String,
-    /// `FORMAT = SQL`: the generated PL/SQL too (`ALTER ROUTINE` only).
+    /// `FORMAT = SQL`: the PL/SQL stored with a version compiled before
+    /// the MariaDB tier was removed, too (`ALTER ROUTINE` only).
     pub sql: bool,
 }
 
-/// `EXPLAIN FUNCTION`'s columns; `PL/SQL` only with `FORMAT = SQL`.
+/// `EXPLAIN FUNCTION`'s columns; `PL/SQL` only with `FORMAT = SQL`
+/// (`NULL` for every version deployed since the MariaDB tier was removed).
 pub const EXPLAIN_COLUMNS: [&str; 5] = ["Version", "State", "Tier", "Placement", "PL/SQL"];
 
 /// Parses `EXPLAIN FUNCTION | PROCEDURE [db.]name [FORMAT [=] SQL |
@@ -247,7 +174,8 @@ pub fn parse_explain(sql: &str) -> Option<Result<ExplainFunction>> {
 
 /// `EXPLAIN FUNCTION`'s text for a stored version: its tier and its
 /// stored placement (`logic_versions.placement`, a [`Placement`] as JSON),
-/// as [`explain`] prints a fresh one.
+/// as [`explain`] prints a fresh one. A version placed in the removed
+/// MariaDB tier also shows its stored route.
 #[must_use]
 pub fn explain_stored(tier: &str, placement: &serde_json::Value) -> String {
     let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
@@ -289,15 +217,6 @@ pub fn explain_stored(tier: &str, placement: &serde_json::Value) -> String {
 #[must_use]
 pub fn explain(p: &Placement) -> String {
     let mut s = format!("tier {}", p.tier.as_str());
-    if let Some(r) = &p.route {
-        s.push_str(&format!(
-            ", route {}",
-            match r {
-                Route::Any => "any shard",
-                Route::WholeGroup => "the group's shard",
-            }
-        ));
-    }
     s.push_str(&format!(", cost {}", p.cost));
     if !p.reads.is_empty() {
         s.push_str(&format!(", reads {}", p.reads.join(", ")));
@@ -363,29 +282,36 @@ mod explain_tests {
             tier: Tier::Engine,
             reasons: vec![Reason::new("js.closure", "line 3", "a closure")],
             lints: Vec::new(),
-            route: None,
             reads: vec!["products".into()],
             writes: Vec::new(),
             cost: 4,
-            calls: Vec::new(),
-            reaches: Vec::new(),
-            call_depth: 0,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(explain_stored("engine", &v), explain(&p));
-        let m = Placement {
-            tier: Tier::MariaDb,
-            reasons: Vec::new(),
-            lints: Vec::new(),
-            route: Some(Route::WholeGroup),
-            reads: Vec::new(),
-            writes: vec!["orders".into()],
-            cost: 2,
-            calls: Vec::new(),
-            reaches: Vec::new(),
-            call_depth: 0,
-        };
-        let v = serde_json::to_value(&m).unwrap();
-        assert_eq!(explain_stored("mariadb", &v), explain(&m));
+        // A version placed in the removed MariaDB tier keeps its route.
+        let old = serde_json::json!({
+            "tier": "mariadb", "reasons": [], "lints": [], "route": "whole_group",
+            "reads": [], "writes": ["orders"], "cost": 2
+        });
+        assert_eq!(
+            explain_stored("mariadb", &old),
+            "tier mariadb, route the group's shard, cost 2, writes orders"
+        );
+    }
+
+    #[test]
+    fn the_mariadb_tier_is_refused() {
+        let c = sprig_logic_compile::compile(
+            sprig_logic_compile::Runtime::Javascript,
+            "export default () => 1",
+            &sprig_logic_compile::StaticColumns::new(),
+            &sprig_logic_compile::Options::default(),
+        )
+        .unwrap();
+        let e = place(&c, TierPref::Mariadb).unwrap_err();
+        assert_eq!(e.code(), Some(SprigCode::LogicTierUnavailable));
+        let p = place(&c, TierPref::Auto).unwrap();
+        assert_eq!(p.tier, Tier::Engine);
+        assert_eq!(p.reasons[0].code, "js.signature");
     }
 }

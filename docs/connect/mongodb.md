@@ -246,6 +246,16 @@ SprigDB's own AI operators, `$aiEmbed`, `$aiClassify`, `$aiExtract`, `$aiSummari
 
 On the storage engine, automatic indexing works from SQL statements only, so it creates no indexes for collections yet. (In the earlier MariaDB layout it did, and `listIndexes` hid them unless you passed `showAutoIndexes: true`.) See [Automatic indexing](../concepts/automatic-indexing.md).
 
+### Validation
+
+Collections take MongoDB's validators, query operators and `$jsonSchema`, with `validationLevel` (`strict`, `moderate`, `off`), `validationAction` (`error`, `warn`), `collMod`, `bypassDocumentValidation` and 121 `DocumentValidationFailure` with MongoDB's `errInfo`. They answer as MongoDB 7.0 does, checked live against `mongo:7.0.48`: the same replies and documents for `create`, `collMod`, `listCollections` and every write command, error texts included. The differences left:
+
+- `$merge` into a validated collection is all or nothing: a refused document leaves the target as it was. MongoDB keeps the documents its batches wrote before the failure (and, for a duplicate key, after it).
+- A malformed regex in a validator is refused with MongoDB's code (51091), but SprigDB's own text after `Regular expression is invalid:` for the rarer pattern errors.
+- MongoDB 9.0's `constraint` level and 8.1's `errorAndLog` action are refused unless `mongo.server_version` reports that version; capped collections aren't built on the storage engine (39662).
+
+SprigDB's own validations, written in JavaScript, KIRun or Lua and able to read other data, can also check a collection's documents: `CREATE VALIDATION v ON orders ...` from SQL binds to the collection `orders` of the MongoDB database with the SQL database's name. A refusal reaches MongoDB clients as 121 with the validation's message as `errmsg`. See [Documents](../data-models/documents.md#validation) and [Validations on collections](../data-models/logic.md#validations-on-collections).
+
 ### Transactions and sessions
 
 Multi-document transactions work through the drivers' session API, across collections and databases. A transaction is one transaction of SprigDB's storage engine; a driver that retries `commitTransaction` on another gateway gets the real outcome. `readConcern: "snapshot"` works inside transactions and for reads outside them. See [Documents](../data-models/documents.md#transactions).

@@ -47,7 +47,10 @@ use sprig_engine::keys::{KeyRange, kind};
 use sprig_engine::txn::Dir;
 use sprig_engine::{Engine, Ts};
 use sprig_proto_mongo::errors::{MongoError, code};
-use sprig_streams::changes::{Change, ChangeLog, HintOp, Page, Reader, Token};
+use sprig_streams::changes::feed::{FeedPage, FeedPos, FeedStart, TenantFeed, wait_any};
+use sprig_streams::changes::merge::MergeConfig;
+use sprig_streams::changes::record::TOKEN_MERGED;
+use sprig_streams::changes::{Change, ChangeLog, HintOp, Token};
 use tokio::sync::mpsc;
 
 use super::changes::{ChangeStream, Images, Item, StreamSpec, token_doc};
@@ -244,11 +247,10 @@ pub(crate) async fn open(
     let unit = Engine::unit_of_tenant(tenant).0;
     let mut from_cts = 0u64;
     let mut ends_now = false;
-    let (pos, cts, first) = match resume {
+    let (start, cts, first) = match resume {
         Some(Bson::Timestamp(t)) => {
             from_cts = cts_of(*t);
-            let p = log.place_at(unit, from_cts);
-            (p, from_cts, None)
+            (FeedStart::At(from_cts), from_cts, None)
         }
         Some(v) => {
             let hex = v
@@ -268,7 +270,11 @@ pub(crate) async fn open(
                 ));
             }
             ends_now = t.flags & ENDS != 0 && !start_after && spec.coll.is_some();
-            (t.pos(), t.cts, Some(hex.to_owned()))
+            (
+                FeedStart::After(FeedPos::of_token(&t)),
+                t.cts,
+                Some(hex.to_owned()),
+            )
         }
         None => {
             // "Now" is after every commit acknowledged before the stream
@@ -280,18 +286,23 @@ pub(crate) async fn open(
             while log.head(unit).0.index < want && tokio::time::Instant::now() < until {
                 let _ = tokio::time::timeout_at(until, w.changed()).await;
             }
-            let (p, c) = log.head(unit);
-            (p, c.max(engine.txn_shared().visible_ts().0), None)
+            let (_, c) = log.head(unit);
+            (
+                FeedStart::Now,
+                c.max(engine.txn_shared().visible_ts().0),
+                None,
+            )
         }
     };
-    let reader = log.reader(unit, pos, Some(cts)).map_err(|e| lost(&e))?;
+    let reader = TenantFeed::open(&log, tenant, start, Some(cts), MergeConfig::default())
+        .map_err(|e| lost(&e))?;
     let at = if cts == 0 {
         engine.txn_shared().visible_ts()
     } else {
         Ts(cts)
     };
     let colls = catalog_at(&engine, tenant, at);
-    let token = first.unwrap_or_else(|| Token::at(tenant, cts, pos, true).to_hex());
+    let token = first.unwrap_or_else(|| reader.pos().token(tenant, true).to_hex());
     let (tx, rx) = mpsc::channel(QUEUE);
     let stop = CancellationToken::new();
     let pipeline = spec.pipeline.clone();
@@ -305,6 +316,7 @@ pub(crate) async fn open(
         from_cts,
         ends_now,
         held: std::sync::Arc::clone(&held),
+        cur: None,
     };
     tokio::spawn(run.run(reader, tx, stop.clone()));
     metrics::gauge!("sprig_mongo_cursors_open", "kind" => "change_stream").increment(1.0);
@@ -320,6 +332,18 @@ pub(crate) async fn open(
     ))
 }
 
+/// A split tenant's merged feed stalled on unit `u` (39803, resumable).
+fn stalled(u: u64) -> MongoError {
+    MongoError::new(
+        i32::from(sprig_common::SprigCode::FeedStalled.number()),
+        format!(
+            "unit {u} of the tenant held its merged change feed back past \
+             feed.stall_seconds (ER_SPRIG_FEED_STALLED); resume from the last token"
+        ),
+    )
+    .label("ResumableChangeStreamError")
+}
+
 struct Run {
     spec: StreamSpec,
     log: ChangeLog,
@@ -328,6 +352,8 @@ struct Run {
     from_cts: u64,
     ends_now: bool,
     held: std::sync::Arc<Held>,
+    /// The feed place of the change being rendered (its events' `_id`).
+    cur: Option<FeedPos>,
 }
 
 /// One rendered change.
@@ -339,10 +365,15 @@ enum Out {
 }
 
 impl Run {
-    async fn run(mut self, mut reader: Reader, tx: mpsc::Sender<Item>, stop: CancellationToken) {
-        let mut watch = self.log.watch(reader.unit());
+    async fn run(
+        mut self,
+        mut reader: TenantFeed,
+        tx: mpsc::Sender<Item>,
+        stop: CancellationToken,
+    ) {
         if self.ends_now {
-            let t = Token::at(self.tenant, 0, reader.pos(), false);
+            let mut t = reader.pos().token(self.tenant, false);
+            t.cts = 0;
             let _ = tx
                 .send(Item::Invalidate(
                     Box::new(Document::new()),
@@ -353,7 +384,7 @@ impl Run {
             return;
         }
         loop {
-            watch.borrow_and_update();
+            let mut watches = reader.watches();
             let r = tokio::task::spawn_blocking(move || {
                 let p = reader.read(PAGE_BYTES);
                 (reader, p)
@@ -361,21 +392,33 @@ impl Run {
             .await;
             let Ok((r, page)) = r else { break };
             reader = r;
-            let page: Page = match page {
+            let page: FeedPage = match page {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(Item::Failed(lost(&e))).await;
                     break;
                 }
             };
+            if let Some(u) = page.stalled {
+                let _ = tx.send(Item::Failed(stalled(u))).await;
+                break;
+            }
+            let changes: Vec<Change> = page.changes.iter().map(|f| f.change.clone()).collect();
             let mut skip: HashSet<u32> = HashSet::new();
             let mut ended = false;
-            for (i, c) in page.changes.iter().enumerate() {
-                if skip.contains(&c.seq) && page.changes[..i].iter().any(|x| x.index == c.index) {
+            for (i, c) in changes.iter().enumerate() {
+                let fk = page.changes[i].key;
+                if skip.contains(&c.seq)
+                    && page.changes[..i]
+                        .iter()
+                        .any(|x| x.key.unit == fk.unit && x.key.txn == fk.txn)
+                {
                     continue;
                 }
-                let out = self.render(c, &page.changes[i + 1..], &mut skip);
-                let t = Token::at(self.tenant, c.cts, c.pos(), false);
+                let place = page.changes[i].place;
+                self.cur = Some(place);
+                let out = self.render(c, &changes[i + 1..], &mut skip);
+                let t = place.token(self.tenant, false);
                 let item = match out {
                     Ok(Out::Event(d)) if c.cts >= self.from_cts => {
                         // An event's share of the buffers: its change and
@@ -388,13 +431,13 @@ impl Run {
                     }
                     Ok(Out::Ends(d)) if c.cts >= self.from_cts => {
                         let mut it = t;
-                        it.flags = ENDS;
+                        it.flags |= ENDS;
                         let mut d = d;
                         d.insert("_id", token_doc(&it.to_hex()));
                         ended = true;
                         Item::Invalidate(Box::new(d), self.invalidate_token(it))
                     }
-                    Ok(_) => Item::Progress(Token::at(self.tenant, c.cts, c.pos(), true).to_hex()),
+                    Ok(_) => Item::Progress(place.token(self.tenant, true).to_hex()),
                     Err(e) => {
                         ended = true;
                         Item::Failed(e)
@@ -412,15 +455,14 @@ impl Run {
                 break;
             }
             if page.at_end {
-                let t = Token::at(self.tenant, page.cts, page.pos, true);
+                let t = page.pos.token(self.tenant, true);
                 if !Self::send(&tx, Item::Progress(t.to_hex())).await {
                     break;
                 }
                 tokio::select! {
                     () = stop.cancelled() => break,
                     () = tx.closed() => break,
-                    r = watch.changed() => if r.is_err() { break },
-                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    () = wait_any(&mut watches, Duration::from_millis(500)) => {}
                 }
             } else if stop.is_cancelled() || tx.is_closed() {
                 break;
@@ -434,7 +476,7 @@ impl Run {
     }
 
     fn invalidate_token(&self, mut t: Token) -> String {
-        t.flags = INVALIDATE;
+        t.flags = (t.flags & TOKEN_MERGED) | INVALIDATE;
         let _ = self;
         t.to_hex()
     }
@@ -451,7 +493,10 @@ impl Run {
 
     fn base(&self, c: &Change, op: &str) -> Document {
         let (ts, wall) = times(c.cts);
-        let t = Token::at(self.tenant, c.cts, c.pos(), false);
+        let t = self.cur.map_or_else(
+            || Token::at(self.tenant, c.cts, c.pos(), false),
+            |p| p.token(self.tenant, false),
+        );
         doc! {
             "_id": token_doc(&t.to_hex()),
             "operationType": op,
@@ -533,8 +578,21 @@ impl Run {
         let needs_before =
             matches!(op, HintOp::Update | HintOp::Delete | HintOp::Replace) || c.hint.is_none();
         let before = if needs_before {
+            // A shard unit's change carries the table's key: its version
+            // below is under the shard's.
+            let phys = match self.cur {
+                Some(FeedPos::Merged(k)) => sprig_engine::shards::shard_of_unit(
+                    sprig_engine::UnitId(k.unit),
+                )
+                .map(|(_, sh)| {
+                    let mut p = c.clone();
+                    p.key = sprig_engine::shards::with_shard(&c.key, sh);
+                    p
+                }),
+                _ => None,
+            };
             self.log
-                .before_image(c)
+                .before_image(phys.as_ref().unwrap_or(c))
                 .map_err(|e| MongoError::new(code::INTERNAL_ERROR, e.message.clone()))?
                 .and_then(|v| Self::doc_of(&v))
         } else {

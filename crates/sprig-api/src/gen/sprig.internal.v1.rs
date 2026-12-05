@@ -3073,6 +3073,10 @@ pub struct SpliceOpen {
     /// The client's bytes from its login message on, already read.
     #[prost(bytes = "vec", tag = "8")]
     pub prelude: ::prost::alloc::vec::Vec<u8>,
+    /// This node understands `SpliceDown.moved` (SE1537): the serving node may
+    /// move the session to a new leader instead of closing it.
+    #[prost(bool, tag = "9")]
+    pub can_move: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3104,7 +3108,7 @@ pub struct SpliceRefused {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SpliceDown {
-    #[prost(oneof = "splice_down::Msg", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "splice_down::Msg", tags = "1, 2, 3, 4, 5, 6")]
     pub msg: ::core::option::Option<splice_down::Msg>,
 }
 /// Nested message and enum types in `SpliceDown`.
@@ -3123,7 +3127,28 @@ pub mod splice_down {
         /// Bytes for the client.
         #[prost(bytes, tag = "4")]
         Data(::prost::alloc::vec::Vec<u8>),
+        /// The serving node no longer leads the tenant's unit and moves the idle
+        /// session there (only to an accepting node that said `can_move`).
+        #[prost(message, tag = "5")]
+        Moved(super::SpliceMoved),
+        /// After `moved`, once the up stream ended: the client bytes this node
+        /// received but didn't run, for the new leader. The last frame.
+        #[prost(bytes, tag = "6")]
+        Unread(::prost::alloc::vec::Vec<u8>),
     }
+}
+/// A session moving to the tenant's new leader (SE1537).
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SpliceMoved {
+    /// The new leader's Raft id.
+    #[prost(uint64, tag = "1")]
+    pub leader: u64,
+    /// The session as the protocol's resume JSON: its authenticated identity
+    /// (the principal and verified token, as a login hand-off carries them)
+    /// and the protocol state the client set up. No credential.
+    #[prost(string, tag = "2")]
+    pub resume_json: ::prost::alloc::string::String,
 }
 /// Generated client implementations.
 pub mod node_forward_client {
@@ -3208,7 +3233,11 @@ pub mod node_forward_client {
         /// One client connection. The first up frame is `open`; the first down
         /// frame answers it (`accepted`, `redirect` or `refused`). After an
         /// acceptance both directions carry the connection's bytes; either side
-        /// ending its stream closes the connection.
+        /// ending its stream closes the connection. A serving node that stops
+        /// leading the tenant's unit may move an idle session (`moved`, to an
+        /// accepting node that said `can_move`): the accepting node ends its up
+        /// stream, takes back the client bytes not run (`unread`) and opens a new
+        /// splice to the new leader with the moved session's resume.
         pub async fn splice(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::SpliceUp>,
@@ -3257,7 +3286,11 @@ pub mod node_forward_server {
         /// One client connection. The first up frame is `open`; the first down
         /// frame answers it (`accepted`, `redirect` or `refused`). After an
         /// acceptance both directions carry the connection's bytes; either side
-        /// ending its stream closes the connection.
+        /// ending its stream closes the connection. A serving node that stops
+        /// leading the tenant's unit may move an idle session (`moved`, to an
+        /// accepting node that said `can_move`): the accepting node ends its up
+        /// stream, takes back the client bytes not run (`unread`) and opens a new
+        /// splice to the new leader with the moved session's resume.
         async fn splice(
             &self,
             request: tonic::Request<tonic::Streaming<super::SpliceUp>>,

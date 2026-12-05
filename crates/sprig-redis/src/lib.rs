@@ -74,4 +74,4 @@ pub mod spec;
 pub mod stats;
 
 pub use env::{Config, Env};
-pub use session::{Auth, HandOff, Login, Session};
+pub use session::{Auth, HandOff, Login, Moving, Session};

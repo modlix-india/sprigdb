@@ -31,7 +31,9 @@
 //!   a warning, the row skipped); a document the validator or the store
 //!   refuses is 39667; `ON DUPLICATE KEY UPDATE`, a write of a table and a
 //!   collection in one statement, and the other forms not built answer
-//!   39960. `REPLACE` replaces the document with the same `_id`.
+//!   39960. `REPLACE` replaces the document with the same `_id`. A
+//!   validation of the collection (`CREATE VALIDATION ... ON` it) that
+//!   refuses a document is 39863 with its message, as on tables.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1059,6 +1061,11 @@ fn id_key_of(d: &Document) -> Result<Vec<u8>> {
 fn store_error(e: &MongoError, dt: &mut DocTxn) -> SprigError {
     if let Some(engine) = dt.take_engine_error() {
         return engine;
+    }
+    // A validation of the collection: 39863 with its message, or the
+    // code's own error (ER-906).
+    if let Some(v) = crate::exec::engine_seam::doc_sql_error(e) {
+        return v;
     }
     match e.code {
         code::DUPLICATE_KEY => duplicate(e),

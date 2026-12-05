@@ -5,7 +5,7 @@
 //! map in this DC's tier carries ([`crate::tenants::ENGINE_ONLY_CLUSTER`]
 //! for every tenant placed since the DC had no MariaDB cluster).
 //!
-//! The MariaDB cluster pools (`RegistryPools`, `StaticPools`) and the shard
+//! The MariaDB cluster pools (the registry and static pools) and the shard
 //! map locator that found a tenant's MariaDB catalog schema
 //! (`ShardMapLocator`) went in P3 slice 6; the engine-only catalog locator
 //! and the catalog connection limits in slice 20.

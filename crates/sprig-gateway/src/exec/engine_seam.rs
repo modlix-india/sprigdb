@@ -89,6 +89,8 @@ mod partition;
 // What a statement reads, from the engine's own parse and bind.
 mod relations;
 mod routine;
+// Validations on MongoDB collections: the document store's write hook (ER-906).
+pub(crate) use routine::{DocHook, doc_init, doc_sql_error};
 // `SET STATEMENT ... FOR`, 3306's SET_VAR hints, `sql_select_limit` (SE1560, SE1561).
 pub(super) mod scoped;
 mod setvars;

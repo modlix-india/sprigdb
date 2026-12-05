@@ -32,9 +32,8 @@
 //! as `Functions.Call` does; every form answers one row, `event`,
 //! `result` and `report` (JSON).
 //!
-//! Test runs always use the engine tier (QuickJS, Lua, the native KIRun
-//! runtime): the differential suite holds the compiled tier to the same
-//! answers, and only the engine tier lets each statement be seen. Code
+//! Test runs use the engine tier (QuickJS, Lua, the native KIRun
+//! runtime), where all code runs and each statement can be seen. Code
 //! that always runs as its definer (triggers, validations) runs as the
 //! caller here.
 
@@ -885,8 +884,9 @@ pub struct Report {
     pub draft: bool,
     /// `kirun`, `javascript`, `lua`.
     pub runtime: String,
-    /// The tier the deployed version runs in (`mariadb`, `engine`), or
-    /// what placement chose for a draft; the test ran on the engine tier.
+    /// The tier the deployed version runs in (`engine`; `mariadb` for a
+    /// version recorded before that tier was removed); the test ran on
+    /// the engine tier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployed_tier: Option<String>,
     /// The event raised.
@@ -957,34 +957,13 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// The version as an engine-tier program, whatever tier it deployed
-    /// to.
+    /// The version as an engine-tier program.
     ///
     /// # Errors
     /// 39861 for source the runtime refuses; 39876 for a runtime the
     /// engine tier lacks.
     pub fn program(&self) -> Result<sprig_logic_js::Program> {
-        // A JavaScript or Lua validation or after-commit trigger is
-        // compiled by name: its recorded parameters are the columns it
-        // reads, but its code takes the row by name (`row`, `old`, `ctx`,
-        // ...) or `ctx`.
-        let sig = if self.runtime == "javascript"
-            && matches!(self.kind.as_str(), "validation" | "trigger")
-            && self.tier == "mariadb"
-        {
-            js_row_sig(&self.source)
-        } else if self.runtime == "lua"
-            && matches!(self.kind.as_str(), "validation" | "trigger")
-            && self.tier == "mariadb"
-        {
-            // A Lua one takes `ctx` (`ctx.row`, `ctx.old`, `ctx.trigger`).
-            sprig_logic_js::ScriptSig {
-                params: vec![("ctx".to_owned(), sprig_logic_js::ParamTy::Json)],
-                scalar: false,
-            }
-        } else {
-            crate::invoke::script_sig(&self.signature)
-        };
+        let sig = crate::invoke::script_sig(&self.signature);
         sprig_logic_js::Program::new(&self.runtime, &self.name, &self.source, sig)
     }
 }
@@ -1075,30 +1054,6 @@ pub fn draft(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[test]
-    fn a_compiled_lua_validation_tests_with_ctx() {
-        let l = Loaded {
-            module_id: 1,
-            version: 1,
-            name: "ship".into(),
-            kind: "validation".into(),
-            runtime: "lua".into(),
-            tier: "mariadb".into(),
-            source: "if ctx.old ~= sprig.null and ctx.old.total ~= ctx.row.total then \
-                     sprig.reject('no') end"
-                .into(),
-            signature: json!({"params": [{"name": "old_total", "type": "f64"},
-                                         {"name": "total", "type": "f64"},
-                                         {"name": "op", "type": "str"}]}),
-        };
-        let p = l.program().unwrap();
-        assert!(p.coerce("ship", vec![json!({"row": {}})]).is_ok());
-        assert!(
-            p.coerce("ship", vec![json!(1), json!(2), json!("x")])
-                .is_err()
-        );
-    }
 
     #[test]
     fn sql_form() {

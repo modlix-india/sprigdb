@@ -7,23 +7,23 @@ audience: [user, dba, operator]
 
 SprigDB is announced in stages, each at a point where something real works. It is not ready for production until 1.0. This page says what each stage needs and where it stands. It gives no dates: each stage comes when its gates pass.
 
-State as of 30 November 2026.
+State as of 5 December 2026.
 
 ## How progress is measured
 
 - **Built** means the code is in the repository and its tests pass.
 - **Gate passed** means a milestone's gate was met under its own rules. Correctness gates (simulations with thousands of seeds, kill loops, isolation checkers) run on our own machines. Speed and endurance gates run on identical cloud VMs, against the named server at the same durability, from a committed build. A laptop result is recorded, never counted.
 - A milestone is done only when its gate passes. If a release's gate fails, the next release waits.
-- Benchmark numbers are published from the third alpha on, with their method and the build they ran on.
+- Benchmark numbers are published from the third alpha on, with their method and the build they ran on. Until then the public claim is compatibility: suites and differential tests against the real servers, with their dates.
 
 ## The stages
 
 | Stage | What it shows | What it needs | State |
 |---|---|---|---|
-| 0: groundwork | An honest README and this roadmap; GitHub Releases and Discussions to follow along | These pages | In progress |
-| Alpha 1: a single node | One process that speaks seven protocols, checked against the real servers; automatic indexing | The single-node finish, and a quick start that works on a clean machine in five minutes from one binary or one container image | In progress |
-| Alpha 2: copies and failover | A node dies and the data stays up | Every gate of release N1 (M0 to M10) | In progress |
-| Alpha 3: big tenants | One tenant larger than one machine, split and rebalanced online | Every gate of release N2 (M11 to M17) | Started (M11 built) |
+| 0: groundwork | An honest README and this roadmap; GitHub Releases and Discussions to follow along | These pages; nothing is announced before Alpha 1 | Drafted, waiting for review |
+| Alpha 1: a single node | One node that speaks seven protocols, checked against the real servers; automatic indexing for SQL | The single-node finish, and a quick start that works on a clean machine in five minutes from one binary or one container image | In progress: the quick start works (`deploy/quickstart`); the finish's last slices are landing |
+| Alpha 2: copies and failover | A node dies and the data stays up | Every gate of release N1 (M0 to M10) | In progress: most cloud gates passed; three lines open (below) |
+| Alpha 3: big tenants | One tenant larger than one machine, split and rebalanced online | Every gate of release N2 (M11 to M17) | Started: M11 built, M12 to M17 being built |
 | Several data centres, then 1.0 | The full scope: every protocol, sharding and several data centres, with the benchmark results and a production-readiness statement | Release N3 (M18 to M20), then the launch work | Planned |
 
 ## The single-node finish (for Alpha 1)
@@ -32,7 +32,8 @@ State as of 30 November 2026.
 |---|---|
 | The catalog stored in the engine; every database an engine database | Done |
 | New tenants created entirely on the engine | Done |
-| The code paths from SprigDB's earlier design on top of MariaDB removed from the node, the controller and the worker, then their crates deleted | Decided, next |
+| The code paths from SprigDB's earlier design on top of MariaDB removed from the node, the controller and the worker, then their crates deleted | Most done: the MariaDB-era crates are deleted; the last slices, and a CI guard that keeps MariaDB connections out, are landing |
+| A quick start on a clean machine in five minutes, from one container image or one tarball | Works: `deploy/quickstart` (image and tarball not published yet) |
 | Studio reading every moved table through the public API | In progress |
 | Any data from any connection: SQL over collections, MongoDB over tables, Redis queries, streams joined with tables | First slices built |
 | SQL views | Done |
@@ -47,13 +48,13 @@ Each tenant on three nodes, failover by election, tenants spread over the nodes 
 | M1 Change log | MongoDB change streams, sinks, triggers and change topics on engine data | Built on one node |
 | M2 Backups | Daily backups and restore to a moment | Built, on one node and on three |
 | M3 Atomic commit across units | A transaction across tenants commits whole | Built |
-| M4 Raft | Replication over Raft, simulated before use | Built; the write-throughput line against etcd is met on our build machine and waits for a cloud run |
-| M5 Replicated units | Three copies per tenant; a dead node fails over in seconds | In progress: Redis, MongoDB, AMQP, Kafka and the kill loops passed on cloud VMs; the SQL benchmark is still to pass |
+| M4 Raft | Replication over Raft, simulated before use | Built; the write-throughput line against etcd passed on cloud VMs |
+| M5 Replicated units | Three copies per tenant; a dead node fails over in seconds | In progress: Redis, MongoDB, AMQP, Kafka and the kill loops passed on cloud VMs; of the SQL benchmark, two of its three workloads passed, and the read-only one, fixed since and passing on our build VM, runs again in the next cloud window |
 | M6 Catalog and placement | Every node finds every tenant; new tenants on three nodes in distinct failure domains | Built; the creation-rate gate passed |
-| M7 Routing | Any node accepts any connection and hands it to the leader | Built; throughput and single-connection latency passed; latency at eight connections to be measured again |
+| M7 Routing | Any node accepts any connection and hands it to the leader | Built; throughput at saturation and the added latency at eight connections passed |
 | M8 Follower reads | Copies answer reads, never older than what the client last wrote | Built; the read-scaling gate passed |
-| M9 Operations | Re-replication, node drain and removal, rolling upgrades, clock checks, a Kubernetes chart | Built; recovery from a killed node passed; the 24-hour chaos soak on cloud VMs ran with no unsettled faults in its first 20 hours, but its final results were lost, so it runs again in the next cloud window |
-| M10 Placement and moves | Copies and leaders moved between nodes; a node added by starting it | Built; a sixth node joining passed; a large move with a pause under 50 ms is still to pass |
+| M9 Operations | Re-replication, node drain and removal, rolling upgrades, clock checks, a Kubernetes chart | Built; recovery from a killed node passed (p99 2.08 s, nothing lost); the 24-hour soak passed (850 faults, 0 of 5,470,833 acknowledged writes missing). A paused (not dead) leader now hands over within seconds; a lease fix for a whole frozen machine is being built |
+| M10 Placement and moves | Copies and leaders moved between nodes; a node added by starting it | Built; a sixth node joining and 50 MB moves passed; 3 GB and 50 GB moves missed their pause line, fixes landed and wait for the next cloud window |
 
 ## N2: big tenants (for Alpha 3)
 
@@ -62,12 +63,12 @@ One tenant across several nodes, with transactions and consistent reads across t
 | Milestone | What it gives | State |
 |---|---|---|
 | M11 Shards as units | Tables split and merged online, each shard a unit of its own | Built; its simulation gate passed; the large split on cloud VMs is still to run |
-| M12 Global snapshot | One consistent read across shards | Planned |
-| M13 SQL across shards | Queries, ids, unique and foreign keys across shards; reference tables | Planned |
-| M14 Deadlocks across nodes | A deadlock answered at once instead of a timeout | Planned |
+| M12 Global snapshot | One consistent read across shards | Being built |
+| M13 SQL across shards | Queries, ids, unique and foreign keys across shards; reference tables | Started: shard placement of its own |
+| M14 Deadlocks across nodes | A deadlock answered at once instead of a timeout | Built; its live gate is open |
 | M15 Every model across shards | Redis slots, graph shards, sharded collections, partitions, queues | Planned |
-| M16 Online schema changes across shards | Index builds and column changes over many shards | Planned |
-| M17 Feed and backups across shards | One change feed and one backup point per tenant | Planned |
+| M16 Online schema changes across shards | Index builds and column changes over many shards | Being built |
+| M17 Feed and backups across shards | One change feed and one backup point per tenant | Being built |
 
 ## N3: several data centres (then 1.0)
 
@@ -80,11 +81,11 @@ One tenant across several nodes, with transactions and consistent reads across t
 ## Beside the milestones
 
 - **The rest of SQL:** spatial indexes, analytic SQL on columnar storage, system versioning, engine cursors for prepared statements.
-- **Search:** full-text search from MongoDB (`$text`) and Redis (`FT.*`), `ngram`; vector indexes copied to every replica.
-- **Automatic indexing** for documents, and index usage recorded by the executor.
+- **Search:** `ngram`, Redis `FT.AGGREGATE`; vector indexes for Redis keys and graph nodes; vector indexes copied to every replica.
+- **Automatic indexing** for documents, index usage recorded by the executor, timed replay before a build.
 - **Security:** encryption at rest with per-tenant keys, before any customer data; a SQL firewall.
 - **Clients and data:** a native SprigDB driver, external tables, materialized views, immutable tables, refreshable clones, data sharing.
 
 ## Following along
 
-Releases and announcements go to the repository's GitHub Releases and Discussions.
+Releases and announcements will go to the repository's GitHub Releases and Discussions. Try the single node with the [quick start](get-started/quick-start.md).

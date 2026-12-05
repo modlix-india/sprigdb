@@ -260,7 +260,12 @@ pub fn crc_ok(body: &[u8], crc: u32) -> bool {
 /// `2 | flags u8 | tenant u64 | cts u64 | txn u128 | seq u32`, in hex.
 /// `txn` is the log entry's index in the tenant's unit; a resume is
 /// everything after `(txn, seq)`. Flag 1: a progress token (no event at
-/// this place; `seq` is `u32::MAX`, after the whole entry).
+/// this place; `seq` is `u32::MAX`, after the whole entry). Flag 8: a
+/// place in the tenant's merged feed (SE1687): `txn` is `unit << 64 |
+/// entry index`, so the token names a whole [`MergeKey`]
+/// (`cts, unit, txn, seq`); a resume is everything after that key.
+///
+/// [`MergeKey`]: super::merge::MergeKey
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
     /// The tenant.
@@ -279,6 +284,9 @@ pub struct Token {
 pub const TOKEN_V2: u8 = 2;
 /// [`Token::flags`]: no event at this place.
 pub const TOKEN_PROGRESS: u8 = 1;
+/// [`Token::flags`]: a place in the tenant's merged feed (SE1687). (MongoDB
+/// change streams use 2 and 4 for their own marks.)
+pub const TOKEN_MERGED: u8 = 8;
 
 impl Token {
     /// The token of a place.
@@ -293,7 +301,49 @@ impl Token {
         }
     }
 
-    /// The place it names.
+    /// The token of a place in the tenant's merged feed (SE1687).
+    #[must_use]
+    pub fn merged(tenant: u64, key: super::merge::MergeKey, progress: bool) -> Self {
+        Self {
+            tenant,
+            cts: key.cts,
+            txn: (u128::from(key.unit) << 64) | u128::from(key.txn),
+            seq: key.seq,
+            flags: TOKEN_MERGED | if progress { TOKEN_PROGRESS } else { 0 },
+        }
+    }
+
+    /// Whether it names a place in the merged feed.
+    #[must_use]
+    pub fn is_merged(&self) -> bool {
+        self.flags & TOKEN_MERGED != 0
+    }
+
+    /// The merge key it names: a merged token's own, or, for a token of
+    /// the tenant's own unit (from before its first split), that unit's
+    /// place at the token's timestamp. A resume after it gives what the
+    /// one-unit token's resume gave, plus every other unit's changes after
+    /// its timestamp.
+    #[must_use]
+    pub fn merge_key(&self) -> super::merge::MergeKey {
+        if self.is_merged() {
+            super::merge::MergeKey {
+                cts: self.cts,
+                unit: u64::try_from(self.txn >> 64).unwrap_or(u64::MAX),
+                txn: u64::try_from(self.txn & u128::from(u64::MAX)).unwrap_or(u64::MAX),
+                seq: self.seq,
+            }
+        } else {
+            super::merge::MergeKey {
+                cts: self.cts,
+                unit: sprig_engine::Engine::unit_of_tenant(self.tenant).0,
+                txn: u64::try_from(self.txn).unwrap_or(u64::MAX),
+                seq: self.seq,
+            }
+        }
+    }
+
+    /// The place it names (a token of the tenant's own unit).
     #[must_use]
     pub fn pos(&self) -> Pos {
         Pos {

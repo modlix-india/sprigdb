@@ -7,32 +7,15 @@
 //! `INSERT`); `op` gets `insert`, `update` or `delete`. Any other name is
 //! 39874.
 //!
-//! **Enforcement** of a compiled validation ([`plan_validation`]):
-//!
-//! ```text
-//! FOR INSERT, UPDATE, no old_ or op parameter, and the body is one
+//! **A validation's `CHECK` form** ([`plan_validation`]): `FOR INSERT,
+//! UPDATE`, no `old_` or `op` parameter, and a body that is one
 //! expression whose only failure is `reject` with one constant message
-//!     → CHECK (NOT (<reject condition>)) named sprig_lc<binding>_v<version>,
-//!       added through the ALTER TABLE path; the gateway maps 4025
-//!       on that name to 39863 with the message
-//! otherwise
-//!     → BEFORE INSERT / UPDATE triggers __sprig_lt<binding>_v<version>_b<i|u>
-//!       calling the entry procedure; a `reject` event (or an `error`
-//!       event) becomes SIGNAL 39863 with its `message`
-//! ```
-//!
-//! Triggers carry the version in their names
-//! (`__sprig_lt<b>_v<v>_b<i|u>`), so a new version's triggers are created next
-//! to the old ones and the old ones dropped once every shard has the new
-//! ones: for a moment both run, which is stricter, never weaker.
-//!
-//! A validation placed in the engine tier would need the transaction's
-//! pre-commit hook, which isn't built: it is refused with
-//! 39862.
+//! can also be the table's own `CHECK (NOT (<reject condition>))`, named
+//! `sprig_lc<binding>_v<version>` ([`check_name`]). Every validation runs
+//! on the engine tier in the write path either way.
 
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic_compile::ir::{Function, Ty};
-use sprig_logic_compile::plsql::quote;
 use sprig_logic_compile::pure::{self, Sql};
 use sprig_logic_compile::{Columns, StaticColumns};
 
@@ -82,7 +65,7 @@ fn bq(s: &str) -> String {
     format!("`{}`", s.replace('`', "``"))
 }
 
-/// How a validation is enforced.
+/// A validation's form.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Enforcement {
     /// A `CHECK` constraint: its name, expression and message.
@@ -94,7 +77,7 @@ pub enum Enforcement {
         /// The validation's message.
         message: String,
     },
-    /// `BEFORE` triggers: one per event.
+    /// Only the step in the write path (no `CHECK` form).
     Triggers,
 }
 
@@ -115,7 +98,8 @@ pub fn check_name(binding: u64, version: u64) -> String {
     format!("sprig_lc{binding}_v{version}")
 }
 
-/// Chooses a compiled validation's enforcement (see the module docs).
+/// Whether a compiled validation has a `CHECK` form (see the module
+/// docs), and why not when it hasn't.
 #[must_use]
 pub fn plan_validation(
     f: &Function,
@@ -157,92 +141,6 @@ pub fn plan_validation(
         ),
         Err(why) => (Enforcement::Triggers, Some(why)),
     }
-}
-
-/// `ALTER TABLE` text (logical names, for the schema-change path) that adds
-/// version `new`'s `CHECK` and drops `old` ones, in one statement.
-#[must_use]
-pub fn check_alter(db: &str, table: &str, add: Option<(&str, &str)>, drop: &[String]) -> String {
-    let mut parts: Vec<String> = drop
-        .iter()
-        .map(|n| format!("DROP CONSTRAINT IF EXISTS {}", bq(n)))
-        .collect();
-    if let Some((name, expr)) = add {
-        parts.push(format!("ADD CONSTRAINT {} CHECK ({expr})", bq(name)));
-    }
-    format!("ALTER TABLE {}.{} {}", bq(db), bq(table), parts.join(", "))
-}
-
-/// The validation triggers' names of a version, with their events.
-#[must_use]
-pub fn trigger_names(binding: u64, version: u64, events: &[String]) -> Vec<(String, &'static str)> {
-    let mut out = Vec::new();
-    for (ev, tag) in [("insert", "bi"), ("update", "bu"), ("delete", "bd")] {
-        if events.iter().any(|e| e == ev) {
-            out.push((format!("__sprig_lt{binding}_v{version}_{tag}"), ev));
-        }
-    }
-    out
-}
-
-/// One argument of the entry procedure, inside a `BEFORE` trigger.
-fn trigger_arg(b: &Bound, event: &str) -> String {
-    match (b, event) {
-        (Bound::Op, _) => format!("'{event}'"),
-        (Bound::New(c), "delete") | (Bound::Old(c), "update" | "delete") => {
-            format!("OLD.{}", bq(c))
-        }
-        (Bound::New(c), _) => format!("NEW.{}", bq(c)),
-        (Bound::Old(_), _) => "NULL".to_owned(),
-    }
-}
-
-/// A validation's `BEFORE` trigger (created in the default `sql_mode`):
-/// one `CALL` of the entry procedure under the wall budget `budget_ms`
-/// (or the client's `max_statement_time` when that is less), then `SIGNAL
-/// 39863` for a `reject` or `error` event.
-#[must_use]
-pub fn validation_trigger(
-    schema: &str,
-    name: &str,
-    table: &str,
-    event: &str,
-    entry: &str,
-    bound: &[Bound],
-    budget_ms: u64,
-) -> String {
-    let mut args: Vec<String> = bound.iter().map(|b| trigger_arg(b, event)).collect();
-    args.push("v__event".into());
-    args.push("v__result".into());
-    let (budget, lower) = crate::deploy::budget_lines(budget_ms);
-    format!(
-        "CREATE OR REPLACE TRIGGER {}.{} BEFORE {} ON {}.{} FOR EACH ROW\n\
-         BEGIN\n  DECLARE v__event VARCHAR(64);\n  DECLARE v__result LONGTEXT;\n  DECLARE v__msg VARCHAR(128);\n  \
-         {budget}\n  {lower}\n  \
-         SET STATEMENT max_statement_time = v__budget FOR CALL {}({});\n  IF v__event IN ('reject', 'error') THEN\n    \
-         SET v__msg = LEFT(COALESCE(JSON_VALUE(v__result, '$.message'), {}), 128);\n    \
-         SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = {}, MESSAGE_TEXT = v__msg;\n  END IF;\nEND",
-        bq(schema),
-        bq(name),
-        event.to_ascii_uppercase(),
-        bq(schema),
-        bq(table),
-        bq(entry),
-        args.join(", "),
-        quote(&format!("rejected by validation on {table}")),
-        SprigCode::LogicValidationFailed.number(),
-    )
-}
-
-/// The exactly-once markers of compiled after-commit triggers; the mover copies it with the shard.
-#[must_use]
-pub fn done_table(schema: &str) -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS {}.`__sprig_ldone` (\n  binding_id BIGINT UNSIGNED NOT NULL,\n  \
-         event_key VARBINARY(64) NOT NULL,\n  done_at DATETIME(6) NOT NULL,\n  \
-         PRIMARY KEY (binding_id, event_key),\n  KEY by_time (done_at)\n) ENGINE=InnoDB",
-        bq(schema)
-    )
 }
 
 /// A computed field: `ALTER TABLE t ADD [COLUMN] c TYPE AS
@@ -550,42 +448,5 @@ mod tests {
         assert!(is_computed_candidate(
             "ALTER TABLE t ADD COLUMN c INT AS (f(a))"
         ));
-    }
-
-    #[test]
-    fn checks_and_triggers() {
-        assert_eq!(
-            check_alter(
-                "shop",
-                "orders",
-                Some(("sprig_lc7_v2", "NOT (x)")),
-                &["sprig_lc7_v1".into()]
-            ),
-            "ALTER TABLE `shop`.`orders` DROP CONSTRAINT IF EXISTS `sprig_lc7_v1`, ADD CONSTRAINT `sprig_lc7_v2` CHECK (NOT (x))"
-        );
-        let names = trigger_names(7, 2, &["insert".into(), "update".into()]);
-        assert_eq!(names[0], ("__sprig_lt7_v2_bi".into(), "insert"));
-        let t = validation_trigger(
-            "t1_d1_g1_s1",
-            "__sprig_lt7_v2_bu",
-            "orders",
-            "update",
-            "__sprig_l31_v2",
-            &[
-                Bound::New("total".into()),
-                Bound::Old("status".into()),
-                Bound::Op,
-            ],
-            300,
-        );
-        assert!(t.contains("BEFORE UPDATE ON `t1_d1_g1_s1`.`orders`"), "{t}");
-        assert!(t.contains("DECLARE v__budget DOUBLE DEFAULT 0.3;"), "{t}");
-        assert!(
-            t.contains(
-                "SET STATEMENT max_statement_time = v__budget FOR CALL `__sprig_l31_v2`(NEW.`total`, OLD.`status`, 'update', v__event, v__result);"
-            ),
-            "{t}"
-        );
-        assert!(t.contains("MYSQL_ERRNO = 39863"), "{t}");
     }
 }

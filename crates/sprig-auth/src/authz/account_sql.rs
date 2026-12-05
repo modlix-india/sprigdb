@@ -841,7 +841,9 @@ pub async fn execute(cx: &AccountCtx<'_>, stmt: &AccountStmt) -> Result<Outcome>
     let mut notes = Vec::new();
     let mut version = None;
     match stmt {
-        AccountStmt::FlushPrivileges => {}
+        // The gateway answers a bare `FLUSH PRIVILEGES` before this; here
+        // too it empties the tenant's fast cache, as MySQL's does.
+        AccountStmt::FlushPrivileges => crate::fast_cache::flush_tenant(cx.tenant),
         AccountStmt::CreateUser {
             if_not_exists,
             users,
@@ -1343,6 +1345,31 @@ impl AccountCtx<'_> {
     }
 }
 
+/// The plugin an `IDENTIFIED WITH | VIA` clause names, as the account
+/// stores it: `caching_sha2_password`; `mysql_native_password` only where
+/// the tenant's `auth.mysql_native_password` is on (as MySQL 8.4 needs
+/// `--mysql-native-password=ON`); `sha256_password` only on the MySQL
+/// persona (MariaDB has none). Otherwise 1524, the error both servers give
+/// for a plugin they haven't loaded. The parser already refused plugins
+/// SprigDB doesn't have at all.
+fn account_plugin(cx: &AccountCtx<'_>, item: &UserItem) -> Result<Option<&'static str>> {
+    use sprig_proto_mysql::auth::{CACHING_SHA2_PASSWORD, MYSQL_NATIVE_PASSWORD, SHA256_PASSWORD};
+    let Some(p) = item.identified.as_ref().and_then(|i| i.plugin.as_deref()) else {
+        return Ok(None);
+    };
+    match p {
+        CACHING_SHA2_PASSWORD => Ok(Some(CACHING_SHA2_PASSWORD)),
+        MYSQL_NATIVE_PASSWORD if cx.hashing.native => Ok(Some(MYSQL_NATIVE_PASSWORD)),
+        SHA256_PASSWORD if cx.persona == Persona::MySql84 => Ok(Some(SHA256_PASSWORD)),
+        other => Err(SprigError::standard(
+            1524,
+            *b"HY000",
+            format!("Plugin '{other}' is not loaded"),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // the checks, then each account with its options
 async fn create_users(
     cx: &AccountCtx<'_>,
     state: &AuthzState,
@@ -1355,6 +1382,7 @@ async fn create_users(
     let mut failed = Vec::new();
     let mut todo = Vec::new();
     for u in users {
+        account_plugin(cx, u)?;
         let acc = cx.spec(&u.user);
         if cx.grantee(state, &acc).is_some() {
             if if_not_exists {
@@ -1408,6 +1436,7 @@ async fn create_users(
         new.host.clone_from(&acc.host);
         new.source = UserSource::Sql;
         new.hashing = cx.hashing;
+        new.plugin = account_plugin(cx, u)?;
         new.account_locked = options.lock.unwrap_or(false);
         new.password_expired = options.expire.unwrap_or(false);
         if let Some(r) = options.require {
@@ -1461,6 +1490,9 @@ async fn alter_users(
     notes: &mut Vec<Note>,
 ) -> Result<Option<u64>> {
     options.clauses.validate(cx.policy, cx.snapshot)?;
+    for u in users {
+        account_plugin(cx, u)?;
+    }
     let mut version = None;
     let mut targets = Vec::new();
     let mut failed = Vec::new();
@@ -1527,6 +1559,7 @@ async fn alter_users(
                     discard_old: options.discard_old,
                     actor: (id != cx.user).then(|| cx.actor()),
                     persona: cx.persona,
+                    plugin: account_plugin(cx, u)?,
                 },
             )
             .await?;

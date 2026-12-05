@@ -28,7 +28,7 @@ checkers in `tools/checkers`. Without Raft TLS (`SPRIGDB_ENGINE_RAFT_TLS_DIR`)
 they start only with `SPRIGDB_ENGINE_INSECURE_CLUSTER=true` in the
 environment, as on a development machine. Ports are on 127.0.0.1 from a base of 45000
 (`SPRIG_LIVE_PORT`): gateway n's MySQL port is 45000 + 100n + 6, MariaDB +7,
-Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0, native +8
+Redis +9, MongoDB +4, HTTP +1, Kafka +2, AMQP +5, Bolt +0, native +10
 (the SprigDB native protocol, enabled on the stack, TLS optional); `stack.sh port
 <n> <listener>` prints one. The script's header lists every variable. Two
 of them matter for CI's heavy suites:
@@ -52,6 +52,7 @@ tools/live/run.sh kafka            # + the stack and its Kafka port: sprig-proto
 tools/live/run.sh gateway          # one gateway and a worker: sprig-gateway's live tests that ran on the MariaDB Compose stack before (SE1501)
 tools/live/run.sh gateway3         # three gateways: the ones that need a second gateway (a forwarded Studio cursor, a drain)
 tools/live/run.sh soak             # soak_live for SPRIG_SOAK_SECONDS (default 600): rebinds, certificate rotation, live settings under load
+tools/live/run.sh logins-notls     # MySQL/MariaDB logins without TLS: mysql 8.4/8.0, mariadb, sysbench, Connector/J (SPRIG_LIVE_GATEWAYS=3: three gateways)
 ```
 
 The `gateway` suites make what those tests expected of a private

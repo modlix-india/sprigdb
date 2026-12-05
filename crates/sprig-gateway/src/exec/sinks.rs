@@ -416,6 +416,23 @@ impl Host for GwHost<'_> {
             .collect())
     }
 
+    async fn sample_stream(
+        &mut self,
+        db: &str,
+        stream: &str,
+        stream_id: u64,
+        partitions: u32,
+        per: usize,
+    ) -> Result<Vec<sprig_sinks::model::SinkRecord>> {
+        let rows = self
+            .sess
+            .sample_engine_stream(&self.cat, db, stream, partitions, per)?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| sprig_sinks::stream_source::record_of_row(stream_id, r))
+            .collect())
+    }
+
     fn user_by_name(&self, name: &str) -> Option<u32> {
         let auth = sprig_auth::TenantAuth::of(&self.cat)?;
         auth.accounts(name).first().map(|u| u.row.user_id.0)

@@ -1,7 +1,5 @@
-# Build context for deploy/compose-vm/Dockerfile (repository root).
+# For any image built with the repository root as its context.
 target/
 .git/
 **/node_modules/
 studio/e2e/
-deploy/compose-vm/secrets/
-deploy/compose-vm/backups/

@@ -969,10 +969,12 @@ impl Schema {
                 }
                 Kw::Required(spec, names) => {
                     if let Bson::Document(o) = v {
-                        let missing: Vec<&String> = names
+                        // In byte order, as MongoDB 7.0 lists them.
+                        let mut missing: Vec<&String> = names
                             .iter()
                             .filter(|n| !o.contains_key(n.as_str()))
                             .collect();
+                        missing.sort();
                         if !missing.is_empty() {
                             fail!(
                                 doc! {"operatorName": "required", "specifiedAs": {"required": spec.clone()}, "missingProperties": missing}

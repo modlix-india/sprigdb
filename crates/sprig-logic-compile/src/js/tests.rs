@@ -172,8 +172,6 @@ fn switch_and_continue_compile() {
         &s,
     );
     assert!(c.compilable(), "{:?}", c.analysis.reasons);
-    let text = c.plsql.as_ref().unwrap().statements.join("\n");
-    assert!(text.contains("CONTINUE;"), "{text}");
     let r = |n: i64, k: &str| run(&c, &[Value::Int(n), Value::Str(k.into())]);
     // 0 + 2 + 4 = 6 below 6; odd k in 1..=6: 1, 3, 5.
     assert_eq!(
@@ -220,19 +218,12 @@ fn rows_are_guarded_unless_tested() {
         &s,
     );
     assert!(quote.compilable(), "{:?}", quote.analysis.reasons);
-    let text = quote.plsql.as_ref().unwrap().statements.join("\n");
-    assert!(!text.contains("cannot read properties"), "{text}");
     let unguarded = js(
         "const p = db.sqlOne('SELECT price FROM products WHERE id = ?', [productId]);
          return { total: p.price * qty };",
         &s,
     );
     assert!(unguarded.compilable(), "{:?}", unguarded.analysis.reasons);
-    let text = unguarded.plsql.as_ref().unwrap().statements.join("\n");
-    assert!(
-        text.contains("cannot read properties of null (reading ''price'')"),
-        "{text}"
-    );
     let conditional = js(
         "const p = db.sqlOne('SELECT price FROM products WHERE id = ?', [productId]);
          return { total: qty > 1 ? p.price : 0 };",
@@ -679,9 +670,6 @@ fn try_catch_sees_the_error_objects_name_and_message() {
         run(&c, &[Value::Int(5)]),
         Ok(("output".into(), json!({"r": "ok"})))
     );
-    let p = c.plsql.unwrap().procedure;
-    assert!(p.contains("GET DIAGNOSTICS CONDITION 1"), "{p}");
-    assert!(p.contains("v__src INT := 0;"), "{p}");
 }
 
 #[test]
@@ -1014,19 +1002,6 @@ fn db_call_compiles_into_the_callee_call_entry() {
         9,
     );
     assert!(c.compilable(), "{:?}", c.analysis.reasons);
-    let p = c.plsql.as_ref().unwrap();
-    assert!(
-        p.procedure
-            .contains("CALL `__sprig_l31_call`((p_x), v_r_event, v_r_result);"),
-        "{}",
-        p.procedure
-    );
-    assert!(
-        p.procedure
-            .contains("v_r_price := CAST(JSON_VALUE(v_r_result, '$.\"price\"') AS DOUBLE);"),
-        "{}",
-        p.procedure
-    );
     assert_eq!(c.analysis.reads, vec!["products".to_owned()]);
     assert_eq!(c.analysis.calls.len(), 1);
     assert_eq!(c.analysis.calls[0].module, 31);
@@ -1114,16 +1089,6 @@ fn db_publish_writes_the_outbox_after_the_gateway_checks() {
         9,
     );
     assert!(c.compilable(), "{:?}", c.analysis.reasons);
-    let p = c.plsql.as_ref().unwrap();
-    assert!(
-        p.procedure
-            .contains("INSERT INTO `__sprig_eo_5` (k, v, headers) VALUES ("),
-        "{}",
-        p.procedure
-    );
-    assert!(p.procedure.contains("fail(39944"), "{}", p.procedure);
-    assert!(p.procedure.contains("fail(39955"), "{}", p.procedure);
-    assert!(p.procedure.contains("JSON_COMPACT("), "{}", p.procedure);
     assert_eq!(c.analysis.writes, vec!["orders_s".to_owned()]);
     let f = c.ir.as_ref().unwrap();
     // The first publish fits (key "7", value {"id":7} and headers
@@ -1295,17 +1260,6 @@ fn stream_triggers_read_the_record_and_parsed_json() {
         run_logs(&c, &record_args(&c, &rec(json!("{nope")))),
         Err(39876)
     );
-    // The generated code has the log parameter and the helpers.
-    let p = c.plsql.as_ref().unwrap();
-    assert!(
-        p.procedure.contains("p__log OUT LONGTEXT"),
-        "{}",
-        p.procedure
-    );
-    let body = p.package_body.as_deref().unwrap_or_default();
-    for f in ["j_parse", "j_get", "j_at", "j_truthy", "j_text"] {
-        assert!(body.contains(&format!("FUNCTION {f}(")), "{f}");
-    }
 }
 
 #[test]

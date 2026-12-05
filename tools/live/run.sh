@@ -22,6 +22,15 @@
 #                 SERIALIZABLE and REPEATABLE READ (snapshot isolation), then its MySQL
 #                 port at SERIALIZABLE. Needs Docker (builds sprigdb-elle:dev if missing)
 #                 and the stack's binaries (a release build in SPRIG_LIVE_BIN is faster).
+#   elle-sharded  the same Elle runs over a table split four ways (elle_engine's
+#                 elle_list_append_over_spread_shards, N2 M12's gate, SE1614): three
+#                 gateways with placement on, shard leaders spread, replication.global_snapshot
+#                 on, clocks at -ELLE_SKEW_MS, 0 and +ELLE_SKEW_MS (default 200; the test clock
+#                 offset, a test cluster only) and replication.max_offset_ms ELLE_MAX_OFFSET_MS
+#                 (default 600, so the widest pair stays under 80%). Clients enter through a
+#                 gateway that doesn't lead the tenant. ELLE_PAUSES=1 also pauses (SIGSTOP)
+#                 a gateway that leads a unit, never the entry one, for 3-8 s every few seconds.
+#                 Needs Docker, curl, jq and the stack's binaries.
 #   isolation     tenant isolation through the gateways (sprig-testkit: m03_leaks,
 #                 m03_settings, m05_isolation) on a three-gateway stack: no physical
 #                 name in any byte a tenant receives, an object-scope setting read on
@@ -54,6 +63,13 @@
 #   soak          soak_live: listeners rebind under load while certificates rotate (copies
 #                 of the dev certificate and a second one from the dev CA), TLS modes and
 #                 live settings flip; SPRIG_SOAK_SECONDS long (default 600). Needs openssl.
+#   logins-notls  MySQL and MariaDB logins without TLS (logins_notls.sh) with MySQL 8.4's
+#                 and 8.0's mysql, MariaDB 11.8's mariadb, sysbench, MySQL Connector/J and
+#                 MariaDB Connector/J: caching_sha2_password's RSA exchange and fast cache,
+#                 FLUSH PRIVILEGES, the published and kept RSA key, mysql_native_password,
+#                 sha256_password, 1524 for other plugins; on SPRIG_LIVE_GATEWAYS gateways
+#                 (default 1). Needs Docker, sysbench, curl and openssl; fetches the two
+#                 driver jars from Maven Central once (NOTLS_JARS).
 #
 # Variables: SPRIG_LIVE_REF_PORT (reference servers' host port base, default
 # 45500), CARGO_TEST_ARGS (extra cargo test arguments, e.g. --release),
@@ -389,8 +405,87 @@ suite() {
             # MySQL's REPEATABLE READ is not snapshot isolation: checked on MariaDB's port only.
             SPRIG_TEST_ELLE_RR_SI=$([[ $port == mariadb ]] && echo 1 || echo 0) \
                 SPRIG_TEST_ELLE_URL="mysql://elle.app:elle-pw-1@127.0.0.1:$("$STACK" port 1 "$port")" \
-                tests sprig-testkit elle_engine -- --nocapture
+                tests sprig-testkit elle_engine -- --nocapture --exact elle_list_append_on_a_sprigdb_stack
         done
+        ;;
+    elle-sharded)
+        need_cmd curl
+        need_cmd jq
+        elle_image
+        STACK_STARTED=1
+        # Three nodes replicate over plain TCP and take the test clock offset: a test stack only.
+        export SPRIGDB_ENGINE_INSECURE_CLUSTER=true SPRIG_LIVE_PLACEMENT=on
+        export SPRIGDB_ENGINE_SHARD_LEADERS=spread SPRIGDB_ENGINE_GLOBAL_SNAPSHOT=on
+        # A fresh state: shard ids of tables dropped by an earlier run come back after a restart, and a
+        # Raft group created again over a removed one's tombstone never elects (SE1827).
+        "$STACK" purge >/dev/null 2>&1 || true
+        "$STACK" up 3
+        "$STACK" setdc replication.max_offset_ms "${ELLE_MAX_OFFSET_MS:-600}"
+        local skew=${ELLE_SKEW_MS:-200} n st http="" metrics="" tid lead entry port nem=""
+        st=${SPRIG_LIVE_STATE:-$ROOT/target/live-stack}
+        # Gateways 1 and 3 again, their clocks moved (gateway 2 keeps the machine's).
+        for n in 1 3; do
+            "$STACK" stop "gw$n"
+            SPRIGDB_TEST_CLOCK_OFFSET_MS=$([[ $n == 1 ]] && echo "-$skew" || echo "$skew") "$STACK" start "gw$n"
+        done
+        "$STACK" tenant elle elle-pw-1
+        tid=$(awk '$1 == "elle" {print $2}' "$st/tenants" | tail -1)
+        for n in 1 2 3; do
+            http="$http,127.0.0.1:$("$STACK" port $n http)"
+            metrics="$metrics,127.0.0.1:$("$STACK" port $n readyz)"
+        done
+        export SPRIG_TEST_ELLE=1 SPRIG_TEST_ELLE_HTTP=${http#,} SPRIG_TEST_ELLE_METRICS=${metrics#,}
+        export SPRIG_TEST_ELLE_TENANT_ID=$tid SPRIG_TEST_ELLE_EXPECT_REMOTE=${SPRIG_TEST_ELLE_EXPECT_REMOTE:-1}
+        # The gateway leading the tenant's unit; clients enter through another one.
+        lead=""
+        for _ in $(seq 1 60); do
+            for n in 1 2 3; do
+                curl -fsS --max-time 2 "http://127.0.0.1:$("$STACK" port $n http)/admin/v1/engine/units" 2>/dev/null |
+                    jq -e --argjson u "$tid" '[.units[]? | select(.unit == $u and .leading)] | length > 0' \
+                        >/dev/null 2>&1 && lead=$n
+            done
+            [[ -n $lead ]] && break
+            sleep 1
+        done
+        entry=3
+        [[ $lead == 3 ]] && entry=2
+        say "tenant elle ($tid) led by gateway ${lead:-?}; clients enter through gateway $entry; clocks -$skew/0/+$skew ms"
+        if [[ ${ELLE_PAUSES:-0} == 1 ]]; then
+            (
+                trap 'for n in 1 2 3; do "$STACK" cont "gw$n" >/dev/null 2>&1; done' EXIT
+                k=0
+                while sleep 3; do
+                    # A gateway leading any unit, never the entry one.
+                    v=""
+                    for n in $(shuf -e 1 2 3); do
+                        [[ $n == "$entry" ]] && continue
+                        curl -fsS --max-time 2 "http://127.0.0.1:$("$STACK" port $n http)/admin/v1/engine/units" 2>/dev/null |
+                            grep -q '"leading":true' && { v=$n; break; }
+                    done
+                    [[ -z $v ]] && continue
+                    k=$((k + 1)) s=$((3 + RANDOM % 6))
+                    say "pause $k: gateway $v for $s s"
+                    "$STACK" pause "gw$v"
+                    sleep "$s"
+                    "$STACK" cont "gw$v"
+                    sleep $((RANDOM % 4))
+                done
+            ) &
+            nem=$!
+        fi
+        local rc=0
+        for port in mariadb mysql; do
+            say "elle over spread shards on gateway $entry's $port port"
+            SPRIG_TEST_ELLE_RR_SI=$([[ $port == mariadb ]] && echo 1 || echo 0) \
+                SPRIG_TEST_ELLE_URL="mysql://elle.app:elle-pw-1@127.0.0.1:$("$STACK" port $entry "$port")" \
+                tests sprig-testkit elle_engine -- --nocapture --exact elle_list_append_over_spread_shards || rc=1
+        done
+        if [[ -n $nem ]]; then
+            kill "$nem" 2>/dev/null
+            wait "$nem" 2>/dev/null
+            for n in 1 2 3; do "$STACK" cont "gw$n" >/dev/null 2>&1; done
+        fi
+        ((rc == 0)) || die "elle-sharded failed"
         ;;
     isolation)
         STACK_STARTED=1
@@ -482,6 +577,16 @@ suite() {
         export SPRIG_TEST_M7_SOAK=$h:$("$STACK" port 1 mysql),$h:$("$STACK" port 1 http),$h:$((B_PORT + 108))
         export SPRIG_SOAK_CERTS=$c SPRIG_SOAK_PID=$(cat "$st/gw1.pid") SPRIG_SOAK_SECONDS=${SPRIG_SOAK_SECONDS:-600}
         tests sprig-gateway soak_live -- --nocapture
+        ;;
+    logins-notls)
+        local c n=${SPRIG_LIVE_GATEWAYS:-1}
+        for c in docker sysbench curl openssl mysql; do need_cmd "$c"; done
+        STACK_STARTED=1
+        # Three nodes replicate over plain TCP: a test stack only.
+        [[ $n == 1 ]] || export SPRIGDB_ENGINE_INSECURE_CLUSTER=true
+        "$STACK" up "$n"
+        "$STACK" tenant notls sprig-notls-app
+        NOTLS_GATEWAYS=$n "$HERE/logins_notls.sh" notls sprig-notls-app
         ;;
     *) die "unknown suite $1 (run.sh list)" ;;
     esac

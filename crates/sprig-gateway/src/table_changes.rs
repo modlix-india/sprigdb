@@ -44,7 +44,9 @@ use bytes::Bytes;
 use serde_json::{Map, Value as J, json};
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_engine::keys::kind;
-use sprig_streams::changes::{Change, ChangeLog, Page, Pos, Reader, Token};
+use sprig_streams::changes::feed::{self as feed, FeedPage, FeedPos, FeedStart, TenantFeed};
+use sprig_streams::changes::merge::MergeConfig;
+use sprig_streams::changes::{Change, ChangeLog, Token};
 
 use crate::engine::row::Datum;
 use crate::engine::table::{Column, TableDef};
@@ -86,8 +88,10 @@ pub(crate) struct Event {
     pub ts_ms: i64,
     /// The whole envelope.
     pub envelope: J,
-    /// Its place in the change log.
-    pub pos: Pos,
+    /// Its place in the tenant's feed (SE1686).
+    pub place: FeedPos,
+    /// Its offset, for a read at an offset ([`read_at_offset`]).
+    pub offset: Option<i64>,
 }
 
 /// What one read gives.
@@ -99,14 +103,28 @@ pub(crate) struct Batch {
     /// too).
     pub next: String,
     /// The place after everything read.
-    pub pos: Pos,
+    pub place: FeedPos,
+    /// The offset after everything read, for a read at an offset.
+    pub next_offset: Option<i64>,
     /// It read to the end of what the log holds.
     pub at_end: bool,
 }
 
-/// An open reader of one consumer.
+/// Where a read starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadFrom {
+    /// A place (or time) in the feed, holding versions from a timestamp.
+    Feed(FeedStart, u64),
+    /// An offset (Kafka change topics, triggers; SE1688).
+    Offset(i64),
+    /// The first change committed in this millisecond or later, numbered
+    /// (`ListOffsets` by time).
+    Ms(u64),
+}
+
+/// An open feed of one consumer.
 struct Open {
-    reader: Reader,
+    feed: TenantFeed,
     tenant: u64,
     used: Instant,
 }
@@ -126,14 +144,14 @@ fn cts_of_ms(ms: i64) -> u64 {
     u64::try_from(ms.max(0)).unwrap_or(0) << 16
 }
 
-/// Where a read starts: after `token` (a resume token v2 of `tenant`),
-/// or, without one, at the first change at or after `from_ms` (0: the
-/// oldest change the log holds).
+/// Where a read starts: after `token` (a resume token v2 of `tenant`,
+/// one-unit or merged), or, without one, at the first change at or after
+/// `from_ms` (0: the oldest change the log holds); and the commit
+/// timestamp versions are held from.
 ///
 /// # Errors
 /// A token that isn't one of `tenant`'s (39223).
-fn start(log: &ChangeLog, tenant: u64, token: Option<&str>, from_ms: i64) -> Result<(Pos, u64)> {
-    let unit = sprig_engine::Engine::unit_of_tenant(tenant).0;
+fn start(tenant: u64, token: Option<&str>, from_ms: i64) -> Result<(FeedStart, u64)> {
     match token.filter(|t| !t.is_empty()) {
         Some(t) => {
             let tk = Token::from_hex(t).ok_or_else(|| {
@@ -148,47 +166,51 @@ fn start(log: &ChangeLog, tenant: u64, token: Option<&str>, from_ms: i64) -> Res
                     "the sink's change position is another tenant's",
                 ));
             }
-            Ok((tk.pos(), tk.cts.max(1)))
+            Ok((FeedStart::After(FeedPos::of_token(&tk)), tk.cts.max(1)))
         }
         None if from_ms > 0 => {
             let cts = cts_of_ms(from_ms);
-            Ok((log.place_at(unit, cts), cts))
+            Ok((FeedStart::At(cts), cts))
         }
-        None => Ok((log.oldest(unit), 1)),
+        None => Ok((FeedStart::Oldest, 1)),
     }
 }
 
-/// Takes `consumer`'s open reader when it is at `pos`, else opens one.
-fn take_reader(
-    log: &ChangeLog,
-    tenant: u64,
-    consumer: &str,
-    pos: Pos,
-    hold: u64,
-) -> Result<(Reader, bool)> {
+/// Takes `consumer`'s open feed when it is at `start`, else opens one.
+fn take_feed(log: &ChangeLog, tenant: u64, consumer: &str, from: ReadFrom) -> Result<TenantFeed> {
     let mut m = readers().lock().unwrap_or_else(PoisonError::into_inner);
     let now = Instant::now();
     m.retain(|_, o| now.duration_since(o.used) < IDLE);
     if let Some(o) = m.remove(consumer)
         && o.tenant == tenant
-        && o.reader.pos() == pos
+        && match from {
+            ReadFrom::Feed(start, _) => {
+                o.feed.next_offset().is_none() && FeedStart::After(o.feed.pos()) == start
+            }
+            ReadFrom::Offset(off) => o.feed.next_offset() == Some(off),
+            ReadFrom::Ms(_) => false,
+        }
     {
-        return Ok((o.reader, false));
+        return Ok(o.feed);
     }
     drop(m);
-    let unit = sprig_engine::Engine::unit_of_tenant(tenant).0;
-    let r = log.reader(unit, pos, Some(hold)).map_err(|e| {
+    let cfg = MergeConfig::default();
+    match from {
+        ReadFrom::Feed(start, hold) => TenantFeed::open(log, tenant, start, Some(hold), cfg),
+        ReadFrom::Offset(off) => TenantFeed::open_at_offset(log, tenant, off, Some(1), cfg),
+        ReadFrom::Ms(ms) => TenantFeed::open_at_ms(log, tenant, ms, cfg),
+    }
+    .map_err(|e| {
         if sprig_streams::changes::is_history_lost(&e) {
             SprigError::new(SprigCode::SinkSourceLost, e.message)
         } else {
             e
         }
-    })?;
-    Ok((r, true))
+    })
 }
 
-/// Puts `consumer`'s reader back for its next request.
-fn put_reader(tenant: u64, consumer: &str, reader: Reader) {
+/// Puts `consumer`'s feed back for its next request.
+fn put_feed(tenant: u64, consumer: &str, feed: TenantFeed) {
     if consumer.is_empty() {
         return;
     }
@@ -201,7 +223,7 @@ fn put_reader(tenant: u64, consumer: &str, reader: Reader) {
     m.insert(
         consumer.to_owned(),
         Open {
-            reader,
+            feed,
             tenant,
             used: Instant::now(),
         },
@@ -220,20 +242,41 @@ pub(crate) fn rekey(from: &str, to: &str) {
 /// Whether `consumer` has an open reader at `token` (its privileges were
 /// checked when it opened).
 pub(crate) fn is_open(consumer: &str, tenant: u64, token: Option<&str>) -> bool {
-    let Some(pos) = token.and_then(Token::from_hex).map(|t| t.pos()) else {
+    let Some(pos) = token
+        .and_then(Token::from_hex)
+        .map(|t| FeedPos::of_token(&t))
+    else {
         return false;
     };
     readers()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(consumer)
-        .is_some_and(|o| o.tenant == tenant && o.reader.pos() == pos)
+        .is_some_and(|o| o.tenant == tenant && o.feed.pos() == pos)
+}
+
+/// The own unit's log place of `p` (or a merged place's entry and seq),
+/// for reports that show one.
+pub(crate) fn unit_pos(p: &FeedPos) -> sprig_streams::changes::Pos {
+    match *p {
+        FeedPos::Unit { pos, .. } => pos,
+        FeedPos::Merged(k) => sprig_streams::changes::Pos {
+            index: k.txn,
+            seq: k.seq,
+        },
+    }
 }
 
 /// A change of one of the watched tables, with its before-image.
 pub(crate) struct Raw {
-    /// The change.
+    /// The change (its key under shard 0 when a shard unit holds it).
     pub change: Change,
+    /// The unit whose log holds it.
+    pub unit: u64,
+    /// Its place in the tenant's feed.
+    pub place: FeedPos,
+    /// Its offset, for a read at an offset.
+    pub offset: Option<i64>,
     /// Its table.
     pub object: u32,
     /// The row just before it.
@@ -264,16 +307,25 @@ pub(crate) async fn read(
     wait: Duration,
     consumer: &str,
 ) -> Result<Batch> {
-    let (pos, hold) = start(log, tenant, token, from_ms)?;
+    let (at, hold) = start(tenant, token, from_ms)?;
     let from_cts = cts_of_ms(from_ms);
     read_from(
-        eng, log, tenant, tables, pos, hold, from_cts, max_bytes, wait, consumer,
+        eng,
+        log,
+        tenant,
+        tables,
+        ReadFrom::Feed(at, hold),
+        from_cts,
+        max_bytes,
+        wait,
+        consumer,
     )
     .await
 }
 
-/// [`read`] after place `pos`, holding versions from `hold`, leaving out
-/// changes committed before `from_cts`.
+/// [`read`] from `from`, leaving out changes committed before `from_cts`.
+/// A read at an offset gives each event's offset and the offset after the
+/// batch.
 ///
 /// # Errors
 /// As [`read`].
@@ -283,20 +335,18 @@ pub(crate) async fn read_from(
     log: &ChangeLog,
     tenant: u64,
     tables: &HashMap<u32, Watched>,
-    pos: Pos,
-    hold: u64,
+    from: ReadFrom,
     from_cts: u64,
     max_bytes: usize,
     wait: Duration,
     consumer: &str,
 ) -> Result<Batch> {
-    let (mut reader, _) = take_reader(log, tenant, consumer, pos, hold)?;
+    let mut reader = take_feed(log, tenant, consumer, from)?;
     let until = tokio::time::Instant::now() + wait;
-    let mut watch = log.watch(reader.unit());
     let objects: HashSet<u32> = tables.keys().copied().collect();
     let max_bytes = max_bytes.clamp(1024, PAGE_BYTES);
     loop {
-        watch.borrow_and_update();
+        let mut watches = reader.watches();
         let lg = log.clone();
         let objs = objects.clone();
         let res = tokio::task::spawn_blocking(move || {
@@ -328,7 +378,7 @@ pub(crate) async fn read_from(
                 events.push(ev);
             }
         }
-        let next = Token::at(tenant, page.cts, page.pos, true).to_hex();
+        let next = page.pos.token(tenant, true).to_hex();
         // A start time places the read a segment or two before it
         // ([`ChangeLog::place_at`]); the token handed back carries no start
         // time, so a read resumed from it would give the rest of that
@@ -339,11 +389,12 @@ pub(crate) async fn read_from(
             || (!page.at_end && !before_start)
             || (page.at_end && tokio::time::Instant::now() >= until);
         if done {
-            put_reader(tenant, consumer, reader);
+            put_feed(tenant, consumer, reader);
             return Ok(Batch {
                 events,
                 next,
-                pos: page.pos,
+                place: page.pos,
+                next_offset: page.next_offset,
                 at_end: page.at_end,
             });
         }
@@ -351,15 +402,15 @@ pub(crate) async fn read_from(
             continue;
         }
         // Nothing new: wait for the next apply, or the deadline.
-        if tokio::time::timeout_at(until, watch.changed())
-            .await
-            .is_err()
-        {
-            put_reader(tenant, consumer, reader);
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        feed::wait_any(&mut watches, left).await;
+        if tokio::time::Instant::now() >= until {
+            put_feed(tenant, consumer, reader);
             return Ok(Batch {
                 events,
                 next,
-                pos: page.pos,
+                place: page.pos,
+                next_offset: page.next_offset,
                 at_end: true,
             });
         }
@@ -370,11 +421,11 @@ pub(crate) async fn read_from(
 /// their before-images (read while the reader holds their versions).
 fn page(
     log: &ChangeLog,
-    reader: &mut Reader,
+    reader: &mut TenantFeed,
     tenant: u64,
     objects: &HashSet<u32>,
     max_bytes: usize,
-) -> Result<(Page, Vec<Raw>)> {
+) -> Result<(FeedPage, Vec<Raw>)> {
     let mut p = reader.read(max_bytes)?;
     let mut out = Vec::new();
     // Each table's row generation as of the change being looked at: read
@@ -383,7 +434,8 @@ fn page(
     // row written under another generation is a table rewrite's copy (or
     // its cleanup), not a change.
     let mut gens: HashMap<u32, u16> = HashMap::new();
-    for c in std::mem::take(&mut p.changes) {
+    for fc in std::mem::take(&mut p.changes) {
+        let c = &fc.change;
         let Some((pre, user)) = c.prefix() else {
             continue;
         };
@@ -414,10 +466,13 @@ fn page(
         if pre.index != g {
             continue;
         }
-        let before = log.before_image(&c)?;
+        let before = feed::before_image(log, &fc)?;
         out.push(Raw {
             object: pre.object,
-            change: c,
+            unit: fc.key.unit,
+            place: fc.place,
+            offset: fc.offset,
+            change: fc.change,
             before,
         });
     }
@@ -513,7 +568,7 @@ async fn event_in(
     let before = before.map(|v| row_json(def, &v));
     let after = after.map(|v| row_json(def, &v));
     let ts_ms = ms_of(r.change.cts);
-    let token = Token::at(tenant, r.change.cts, r.change.pos(), false).to_hex();
+    let token = r.place.token(tenant, false).to_hex();
     let envelope = json!({
         "op": op,
         "before": before.clone().unwrap_or(J::Null),
@@ -523,7 +578,7 @@ async fn event_in(
             "db": w.db,
             "object": def.name,
             "model": "table",
-            "unit": sprig_engine::Engine::unit_of_tenant(tenant).0,
+            "unit": r.unit,
             "index": r.change.index,
             "seq": r.change.seq,
             "cts": r.change.cts,
@@ -539,7 +594,8 @@ async fn event_in(
         after,
         ts_ms,
         envelope,
-        pos: r.change.pos(),
+        place: r.place,
+        offset: r.offset,
     }))
 }
 

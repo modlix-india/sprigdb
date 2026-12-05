@@ -3,7 +3,15 @@
 //! In gateway memory only: an account's `SHA256(SHA256(password))`, filled
 //! after a full authentication succeeded, so later logins take the plugin's
 //! fast path (one scramble check, no SHA-256 crypt). Entries expire after
-//! `auth.fast_cache_ttl_hours` (24 by default).
+//! [`DEFAULT_TTL`] (24 hours), and a cache holds at most
+//! [`DEFAULT_MAX_ENTRIES`]: a fill into a full cache drops the oldest entry.
+//! Only an accepted login fills it (`crate::MysqlLogin` fills after the
+//! verdict), so a failed attempt never does.
+//!
+//! As in MySQL, the cache empties when the process restarts, and
+//! `FLUSH PRIVILEGES` empties the tenant's entries ([`flush_tenant`]: every
+//! cache of the process; on a cluster that is the gateway running the
+//! session, which is the node that checks the tenant's logins).
 //!
 //! Two kinds of entries:
 //! - **Catalog accounts** ([`FastKey`]): `(tenant, user_id, verifier_id)`,
@@ -15,7 +23,7 @@
 //!   verifier misses.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use sprig_common::ids::{TenantId, UserId};
@@ -24,8 +32,32 @@ use sprig_common::time::Clock;
 use crate::accounts::Account;
 use crate::verifier::{FastCacheValue, verify_scramble};
 
-/// `auth.fast_cache_ttl_hours`' default, 24 hours.
+/// How long an entry lives, 24 hours.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// The most entries a cache holds (about 100 bytes each).
+pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
+
+type Entries = Mutex<HashMap<Key, Entry>>;
+
+/// Every cache of the process, so [`flush_tenant`] reaches them from a
+/// session that holds none.
+static CACHES: Mutex<Vec<Weak<Entries>>> = Mutex::new(Vec::new());
+
+/// `FLUSH PRIVILEGES` in `tenant`: drops the tenant's entries from every
+/// cache of this process; its next logins without TLS take the full path.
+pub fn flush_tenant(tenant: TenantId) {
+    let caches: Vec<Arc<Entries>> = {
+        let mut all = CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|w| w.strong_count() > 0);
+        all.iter().filter_map(Weak::upgrade).collect()
+    };
+    for c in caches {
+        c.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| !matches!(k, Key::Catalog(f) if f.tenant == tenant));
+    }
+}
 
 /// A catalog account's fast-cache key: one verifier of one user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,7 +87,8 @@ struct Entry {
 pub struct FastCache {
     clock: Arc<dyn Clock>,
     ttl: Duration,
-    entries: Mutex<HashMap<Key, Entry>>,
+    max_entries: usize,
+    entries: Arc<Entries>,
 }
 
 impl std::fmt::Debug for FastCache {
@@ -71,11 +104,25 @@ impl FastCache {
     /// An empty cache whose entries live `ttl`.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>, ttl: Duration) -> Self {
+        let entries = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut all = CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|w| w.strong_count() > 0);
+            all.push(Arc::downgrade(&entries));
+        }
         Self {
             clock,
             ttl,
-            entries: Mutex::new(HashMap::new()),
+            max_entries: DEFAULT_MAX_ENTRIES,
+            entries,
         }
+    }
+
+    /// The same cache holding at most `max` entries (at least one).
+    #[must_use]
+    pub fn with_max_entries(mut self, max: usize) -> Self {
+        self.max_entries = max.max(1);
+        self
     }
 
     fn lookup(&self, key: &Key, verifier_key: &str) -> Option<FastCacheValue> {
@@ -104,6 +151,17 @@ impl FastCache {
         let now = entry.filled_at;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, e| now.saturating_duration_since(e.filled_at) < self.ttl);
+        if !entries.contains_key(&key) && entries.len() >= self.max_entries {
+            // Full: the oldest fill goes.
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, e)| e.filled_at)
+                .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest);
+                count("evicted");
+            }
+        }
         entries.insert(key, entry);
     }
 
@@ -259,6 +317,54 @@ mod tests {
         cache.fill(&new, b"new");
         cache.forget("app");
         assert!(cache.get(&new).is_none());
+    }
+
+    #[test]
+    fn a_full_cache_drops_its_oldest_entry() {
+        let clock = Arc::new(ManualClock::new());
+        let cache = FastCache::new(clock.clone(), DEFAULT_TTL).with_max_entries(2);
+        let key = |u: u32| FastKey {
+            tenant: TenantId(7),
+            user: UserId(u),
+            verifier: u64::from(u),
+        };
+        cache.fill_key(&key(1), b"a");
+        clock.advance(Duration::from_secs(1));
+        cache.fill_key(&key(2), b"b");
+        clock.advance(Duration::from_secs(1));
+        // Refilling a present key doesn't evict.
+        cache.fill_key(&key(2), b"b");
+        assert_eq!(cache.len(), 2);
+        cache.fill_key(&key(3), b"c");
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_key(&key(1)).is_none(), "the oldest went");
+        assert!(cache.get_key(&key(2)).is_some());
+        assert!(cache.get_key(&key(3)).is_some());
+    }
+
+    #[test]
+    fn flush_privileges_empties_one_tenant_in_every_cache() {
+        let a = FastCache::new(Arc::new(ManualClock::new()), DEFAULT_TTL);
+        let b = FastCache::new(Arc::new(ManualClock::new()), DEFAULT_TTL);
+        // Tenant ids of their own: other tests' caches live in the same
+        // process.
+        let k = |t: u64, u: u32| FastKey {
+            tenant: TenantId(t),
+            user: UserId(u),
+            verifier: u64::from(u),
+        };
+        a.fill_key(&k(9_000_001, 1), b"x");
+        b.fill_key(&k(9_000_001, 2), b"y");
+        b.fill_key(&k(9_000_002, 3), b"z");
+        b.fill(&account(b"pw"), b"pw");
+        flush_tenant(TenantId(9_000_001));
+        assert!(a.is_empty());
+        assert_eq!(b.len(), 2, "the other tenant and the file account stay");
+        assert!(b.get_key(&k(9_000_002, 3)).is_some());
+        drop(a);
+        // A dropped cache is skipped (and pruned).
+        flush_tenant(TenantId(9_000_002));
+        assert_eq!(b.len(), 1);
     }
 
     #[test]

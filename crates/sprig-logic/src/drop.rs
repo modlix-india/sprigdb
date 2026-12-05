@@ -18,13 +18,11 @@
 //! other modules for a call naming the function, so it can list code that
 //! only mentions the name in a call it never makes.
 //!
-//! Dropping removes, on every shard: the wrapper procedure, the `SELECT`
-//! function, and every version's entry procedure and helper package; then
-//! the module is `dropped` (its name gets `#<id>`), its versions retired,
-//! and its rollout ended. Triggers and schedules also leave their index
-//! entry or feed subscription, as `DROP DATABASE` does
-//! ([`crate::dropdb`]); a validation's `CHECK` constraint or `BEFORE`
-//! triggers go with it.
+//! Dropping is catalog records: the module is `dropped` (its name gets
+//! `#<id>`), its versions retired, and its rollout ended. Triggers and
+//! schedules also leave their index entry or feed subscription, as `DROP
+//! DATABASE` does ([`crate::dropdb`]); a validation's `CHECK` constraint
+//! goes with it.
 //!
 //! A plain SQL routine of the same name (no logic module) is ordinary
 //! DDL, not handled here.
@@ -436,30 +434,6 @@ pub async fn computed_columns(
     Ok(out)
 }
 
-/// The objects a function's or procedure's versions left in a shard
-/// schema: `(kind, name)` for [`crate::deploy::drop_objects`], packages
-/// before their procedures, the wrapper and `SELECT` function last.
-#[must_use]
-pub fn routine_objects(m: &ModuleRow, versions: &[u64]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for v in versions {
-        let (package, entry) = sprig_logic_compile::plsql::names(m.module_id, *v);
-        out.push(("PACKAGE".to_owned(), package));
-        out.push(("PROCEDURE".to_owned(), entry));
-    }
-    if m.kind == "function" || m.kind == "procedure" {
-        out.push((
-            "PROCEDURE".to_owned(),
-            sprig_logic_compile::link::call_entry(m.module_id),
-        ));
-        out.push(("PROCEDURE".to_owned(), m.name.clone()));
-    }
-    if m.kind == "function" {
-        out.push(("FUNCTION".to_owned(), m.name.clone()));
-    }
-    out
-}
-
 /// The catalog and DC-tier side of dropping one module: its rollout ends,
 /// the module is `dropped`, its versions retired, its computed-column
 /// links removed, and its trigger's index entry or feed subscription, or
@@ -673,23 +647,5 @@ mod tests {
         ));
         assert!(!calls("return 'quote';", "shop", "quote"));
         assert!(!calls("db.call('quotes')", "shop", "quote"));
-        let m = ModuleRow {
-            module_id: 44,
-            db_id: 1,
-            name: "quote".into(),
-            kind: "function".into(),
-            runtime: "javascript".into(),
-            security: "invoker".into(),
-            tier_pref: "auto".into(),
-            active_version: Some(2),
-            state: "active".into(),
-            created_by: 1,
-        };
-        let o = routine_objects(&m, &[1, 2]);
-        assert_eq!(o[0], ("PACKAGE".into(), "__sprig_l44_v1_lib".into()));
-        assert_eq!(o[3], ("PROCEDURE".into(), "__sprig_l44_v2".into()));
-        assert_eq!(o[4], ("PROCEDURE".into(), "__sprig_l44_call".into()));
-        assert_eq!(o[5], ("PROCEDURE".into(), "quote".into()));
-        assert_eq!(o[6], ("FUNCTION".into(), "quote".into()));
     }
 }

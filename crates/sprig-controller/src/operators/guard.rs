@@ -25,9 +25,12 @@
 //! (or create the first operator locally and log in).
 //!
 //! A DC operator reaches only its DCs' controllers; there it reads
-//! everything and changes clusters, mover and other jobs, in-doubt
-//! transactions, recommendations (the approvals check the level), its DCs'
-//! drains, and settings at `dc` and `cluster` scope. A token's scopes
+//! everything and changes that DC's engine nodes (`nodes`: drain, undrain,
+//! remove, restore), its units (`units`: move, home) and the balancer
+//! (`balancer`), jobs, recommendations (the approvals check the level),
+//! its DCs' drains, and settings at `dc` and `cluster` scope (SE1885). A
+//! controller's nodes, units and balancer are its own DC's (its DC store),
+//! so the DC check above them keeps a DC operator off another DC's. A token's scopes
 //! (`<area>:read|write`) narrow its owner's rights. Gateways' service
 //! identities pass to the routes, which accept them only where Studio's
 //! views call ([`crate::admin::http`]'s `authorize_gateway`).
@@ -350,7 +353,10 @@ impl Guard {
             return Ok(());
         }
         let ok = match area {
-            "clusters" | "mover" | "jobs" | "txns" | "recommendations" => true,
+            // This controller's DC's engine nodes, units and balancer
+            // (SE1885; the MariaDB-era `clusters`, `mover` and `txns` areas
+            // have no routes left).
+            "nodes" | "units" | "balancer" | "jobs" | "recommendations" => true,
             "dcs" => path
                 .strip_prefix("/admin/v1/dcs/")
                 .and_then(|r| r.rsplit_once(':'))
@@ -377,7 +383,7 @@ impl Guard {
         } else {
             Err(forbidden(format!(
                 "a DC operator can't {method} {path}: platform operators only \
-                 (DC operators change clusters, jobs, moves, in-doubt transactions, \
+                 (DC operators change their DC's nodes, units and balancer, jobs, \
                  recommendations, their DCs' drains and dc or cluster settings)"
             )))
         }

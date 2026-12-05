@@ -1,7 +1,7 @@
 //! `sprigctl shard split|merge|list`: the storage engine's shard units,
 //! over a gateway's `/admin/v1/engine/shards:{split,merge,list}`.
 //! (`sprigctl shard move` and the mover's `sprigctl job` commands went
-//! with sprig-mover in P3 slice 13.)
+//! with the MariaDB mover in P3 slice 13.)
 
 use clap::{Arg, ArgMatches, Command};
 

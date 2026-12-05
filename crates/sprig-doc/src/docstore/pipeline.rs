@@ -138,7 +138,24 @@ impl DocStore {
                     "$out and $merge cannot be used in a transaction",
                 ));
             }
-            Box::pin(self.write_out(tenant, db, &docs, &w)).await?;
+            let merge = w.contains_key("$merge");
+            Box::pin(self.write_out(tenant, db, &docs, &w))
+                .await
+                .map_err(|e| {
+                    // MongoDB's wording of a refused or duplicate document.
+                    let e = if merge && e.code == code::DUPLICATE_KEY {
+                        super::cmd::plan_error(
+                            e,
+                            "$merge failed due to a DuplicateKey error :: caused by :: ",
+                        )
+                    } else {
+                        e
+                    };
+                    super::cmd::plan_error(
+                        e,
+                        "PlanExecutor error during aggregation :: caused by :: ",
+                    )
+                })?;
             return Ok(Vec::new());
         }
         Ok(docs)

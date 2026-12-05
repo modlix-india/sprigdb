@@ -200,7 +200,6 @@ impl DbDrop {
         let mut c = svc.writers.begin(self.tenant).await?;
         sprig_logic::dropdb::database_dropped(
             &mut *c,
-            "",
             &svc.locator.dc_store(),
             self.tenant,
             self.db.0,

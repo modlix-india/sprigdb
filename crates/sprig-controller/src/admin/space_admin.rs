@@ -1,10 +1,11 @@
 //! The Admin API's views of a tenant's spaces and of its sinks' dead
 //! letters (`sprigctl space list|show`, `sprigctl sink dead-letters`), over
 //! the tenant's catalog records (P3 slice 22; they read the MariaDB catalog
-//! `t<tenant>_sprig` before).
+//! schema before).
 //!
 //! ```text
-//! GET  /admin/v1/tenants/{name}/spaces                                  spaces, shares, inheritable objects
+//! GET  /admin/v1/tenants/{name}/spaces                                  spaces, shares (and dropped ones not
+//!                                                                       yet cleaned up), inheritable objects
 //! GET  /admin/v1/tenants/{name}/sinks/{sink}/dead-letters?limit=        oldest first
 //! POST /admin/v1/tenants/{name}/sinks/{sink}/dead-letters:replay   {"ids": [..], "all": bool}
 //! POST /admin/v1/tenants/{name}/sinks/{sink}/dead-letters:discard  {"ids": [..], "all": bool}
@@ -125,6 +126,12 @@ impl AdminService {
                 })
             })
             .collect();
+        // Dropped shares whose cleanup in the children isn't recorded done
+        // yet (`dropping` rows; a gateway sweeps them, SE1883).
+        let dropping: Vec<Value> = st
+            .dropping()
+            .map(|s| json!({"share": s.name, "share_id": s.id, "object": object_name(s.object_id)}))
+            .collect();
         let objects: Vec<Value> = st
             .objects()
             .map(|o| {
@@ -136,6 +143,7 @@ impl AdminService {
             "tenant": tenant,
             "spaces": spaces.into_values().collect::<Vec<_>>(),
             "shares": shares,
+            "dropping": dropping,
             "objects": objects,
         }))
     }

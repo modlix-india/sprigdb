@@ -14,6 +14,12 @@
 //! `bypassDocumentValidation: true` on a command runs its writes inside
 //! [`bypass`]; the engine then skips the rules, except on a collection at
 //! level `constraint`.
+//!
+//! The options of versions newer than the one the front end reports
+//! (`mongo.server_version`, set around each command with [`versioned`])
+//! are refused as that version refuses them: `constraint` and
+//! `prepareConstraintValidationLevel` before 9.0, `errorAndLog` before
+//! 8.1. Without a version (the store's own tests) every option is taken.
 
 pub mod bits;
 pub mod schema;
@@ -28,11 +34,39 @@ use crate::filter::{self, Pred, values_at};
 
 /// 121 `DocumentValidationFailure`.
 pub const DOCUMENT_VALIDATION_FAILURE: i32 = 121;
+/// MongoDB's code for a sorting geospatial operator in a validator.
+pub const NEAR_NOT_ALLOWED: i32 = 5_626_500;
+/// Its message, as MongoDB 7.0 prints it.
+const NEAR_MESSAGE: &str = "$geoNear, $near, and $nearSphere are not allowed in this context, as \
+     these operators require sorting geospatial data. If you do not need sort, consider using \
+     $geoWithin instead. Check out https://dochub.mongodb.org/core/near-sort-operation and \
+     https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.";
 /// 72 `InvalidOptions`.
 pub const INVALID_OPTIONS: i32 = 72;
 
 tokio::task_local! {
     static BYPASS: bool;
+    static VERSION: (u32, u32);
+}
+
+/// Runs `f` as MongoDB `major.minor` answers (see the module docs).
+pub async fn versioned<F: Future>(v: (u32, u32), f: F) -> F::Output {
+    VERSION.scope(v, f).await
+}
+
+/// `major.minor` of a version text (`"8.0.0"` → `(8, 0)`); `None` when it
+/// doesn't start so.
+#[must_use]
+pub fn version_of(text: &str) -> Option<(u32, u32)> {
+    let mut p = text.split('.');
+    let major = p.next()?.trim().parse().ok()?;
+    let minor = p.next().map_or(Some(0), |m| m.trim().parse().ok())?;
+    Some((major, minor))
+}
+
+/// Whether the version answering has `since`'s options.
+fn has(since: (u32, u32)) -> bool {
+    VERSION.try_with(|v| *v >= since).unwrap_or(true)
 }
 
 /// Runs `f` with document validation bypassed when `on`
@@ -45,7 +79,7 @@ pub async fn bypass<F: Future>(on: bool, f: F) -> F::Output {
     }
 }
 
-fn bypassed() -> bool {
+pub(crate) fn bypassed() -> bool {
     BYPASS.try_with(|b| *b).unwrap_or(false)
 }
 
@@ -82,7 +116,10 @@ impl Level {
             )),
             None => Err(MongoError::new(
                 code::TYPE_MISMATCH,
-                "BSON field 'validationLevel' is the wrong type, expected type 'string'",
+                format!(
+                    "BSON field 'validationLevel' is the wrong type '{}', expected type 'string'",
+                    schema::type_alias(v)
+                ),
             )),
         }
     }
@@ -128,7 +165,10 @@ impl Action {
             )),
             None => Err(MongoError::new(
                 code::TYPE_MISMATCH,
-                "BSON field 'validationAction' is the wrong type, expected type 'string'",
+                format!(
+                    "BSON field 'validationAction' is the wrong type '{}', expected type 'string'",
+                    schema::type_alias(v)
+                ),
             )),
         }
     }
@@ -159,14 +199,14 @@ pub fn parse_validator(v: &Document) -> Result<Pred, MongoError> {
         match v {
             Bson::Document(d) => {
                 for (k, x) in d {
-                    if matches!(
-                        k.as_str(),
-                        "$text" | "$where" | "$near" | "$nearSphere" | "$geoNear"
-                    ) {
+                    if matches!(k.as_str(), "$text" | "$where") {
                         return Err(MongoError::new(
                             code::BAD_VALUE,
                             format!("{k} is not allowed in this context"),
                         ));
+                    }
+                    if matches!(k.as_str(), "$near" | "$nearSphere" | "$geoNear") {
+                        return Err(MongoError::new(NEAR_NOT_ALLOWED, NEAR_MESSAGE));
                     }
                     if k == "$jsonSchema" || k == "$expr" {
                         continue;
@@ -322,6 +362,19 @@ pub fn check_options(options: &Document) -> Result<(), MongoError> {
         .get("validationAction")
         .map(Action::parse)
         .transpose()?;
+    // Options of versions newer than the one answering.
+    if level == Some(Level::Constraint) && !has((9, 0)) {
+        return Err(MongoError::new(
+            code::BAD_VALUE,
+            "Enumeration value 'constraint' for field 'validationLevel' is not a valid value.",
+        ));
+    }
+    if action == Some(Action::ErrorAndLog) && !has((8, 1)) {
+        return Err(MongoError::new(
+            code::BAD_VALUE,
+            "Enumeration value 'errorAndLog' for field 'validationAction' is not a valid value.",
+        ));
+    }
     if level == Some(Level::Constraint) && action == Some(Action::Warn) {
         return Err(MongoError::new(
             INVALID_OPTIONS,
@@ -369,15 +422,136 @@ pub fn check_create(options: &Document) -> Result<(), MongoError> {
             ),
         ));
     }
-    check_options(options).map_err(|e| {
-        if e.code == code::BAD_VALUE && e.message.starts_with("Enumeration") {
-            MongoError::new(e.code, e.message.replacen("field '", "field 'create.", 1))
-        } else if e.code == INVALID_OPTIONS || e.message.starts_with("BSON field") {
-            e
+    // `create` prints the validator's parse errors as they are (`collMod`
+    // prefixes them).
+    check_options(options).map_err(|e| named("create", e))
+}
+
+/// `e` with the command's name before the field it names: `'create.
+/// validationLevel'`.
+#[allow(clippy::needless_pass_by_value)]
+fn named(cmd: &str, e: MongoError) -> MongoError {
+    if e.code == code::BAD_VALUE && e.message.starts_with("Enumeration") {
+        MongoError::new(
+            e.code,
+            e.message.replacen("field '", &format!("field '{cmd}."), 1),
+        )
+    } else if e.code == code::TYPE_MISMATCH && e.message.starts_with("BSON field '") {
+        MongoError::new(
+            e.code,
+            e.message
+                .replacen("BSON field '", &format!("BSON field '{cmd}."), 1),
+        )
+    } else {
+        e
+    }
+}
+
+/// Checks `collMod`'s validation options (on collections stored on the
+/// engine): as [`check_create`], with the validator's parse errors after
+/// MongoDB's `Parsing of collection validator failed :: caused by ::`.
+///
+/// # Errors
+/// As [`check_options`]; 40415 for `prepareConstraintValidationLevel`
+/// before 9.0.
+pub fn check_coll_mod(body: &Document) -> Result<(), MongoError> {
+    if body.contains_key(PREPARED) && !has((9, 0)) {
+        return Err(MongoError::new(
+            40415,
+            format!("BSON field 'collMod.{PREPARED}' is an unknown field."),
+        ));
+    }
+    if let Some(v) = body.get("validator")
+        && !matches!(v, Bson::Document(_))
+    {
+        return Err(MongoError::new(
+            code::TYPE_MISMATCH,
+            format!(
+                "BSON field 'collMod.validator' is the wrong type '{}', expected type 'object'",
+                schema::type_alias(v)
+            ),
+        ));
+    }
+    let mut opts = Document::new();
+    for k in ["validator", "validationLevel", "validationAction"] {
+        if let Some(v) = body.get(k) {
+            opts.insert(k, v.clone());
+        }
+    }
+    check_options(&opts).map_err(|e| {
+        if e.code == INVALID_OPTIONS
+            || e.message.starts_with("Enumeration")
+            || e.message.starts_with("BSON field")
+        {
+            named("collMod", e)
         } else {
-            prefixed("create", e)
+            prefixed("collMod", e)
         }
     })
+}
+
+/// A collection's options after `collMod` set `body`'s validation options
+/// on `current`: MongoDB keeps both `validationLevel` and
+/// `validationAction` once `collMod` sets any of the three (`strict` and
+/// `error` unless given), and an empty `validator` is none.
+#[must_use]
+pub fn coll_mod_options(current: &Document, body: &Document) -> Document {
+    let keys = ["validator", "validationLevel", "validationAction"];
+    let mut opts = current.clone();
+    if !keys.iter().any(|k| body.contains_key(*k)) {
+        return opts;
+    }
+    // In MongoDB's order: validator, level, action, then the rest.
+    let mut taken: Vec<(&str, Bson)> = Vec::new();
+    for k in keys {
+        let v = body.get(k).cloned().or_else(|| opts.remove(k));
+        let v = v.or_else(|| match k {
+            "validationLevel" => Some(Bson::from("strict")),
+            "validationAction" => Some(Bson::from("error")),
+            _ => None,
+        });
+        opts.remove(k);
+        if let Some(v) = v {
+            taken.push((k, v));
+        }
+    }
+    let mut out = Document::new();
+    for (k, v) in taken {
+        out.insert(k, v);
+    }
+    out.extend(opts);
+    without_empty_validator(out)
+}
+
+/// `options` as MongoDB keeps them: the validator, the level and the
+/// action first, in that order, then the rest as given; an empty
+/// `validator` is none.
+#[must_use]
+pub fn ordered(options: Document) -> Document {
+    let mut out = Document::new();
+    for k in ["validator", "validationLevel", "validationAction"] {
+        if let Some(v) = options.get(k) {
+            out.insert(k, v.clone());
+        }
+    }
+    for (k, v) in options {
+        if !out.contains_key(&k) {
+            out.insert(k, v);
+        }
+    }
+    without_empty_validator(out)
+}
+
+/// `options` without an empty `validator` (MongoDB keeps none).
+#[must_use]
+pub fn without_empty_validator(mut options: Document) -> Document {
+    if options
+        .get_document("validator")
+        .is_ok_and(Document::is_empty)
+    {
+        options.remove("validator");
+    }
+    options
 }
 
 /// `collMod`'s validation options (`validator`, `validationLevel`,
@@ -947,6 +1121,118 @@ mod tests {
             Rules::of(&doc! {"validator": {"a": 1}, "validationLevel": "off"})
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn options_as_the_reported_version_answers() {
+        let c = doc! {"validator": {"a": 1}, "validationLevel": "constraint"};
+        let a = doc! {"validator": {"a": 1}, "validationAction": "errorAndLog"};
+        // No version: every option.
+        assert!(check_create(&c).is_ok() && check_create(&a).is_ok());
+        let e = versioned((7, 0), async { check_create(&c) })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::BAD_VALUE);
+        assert_eq!(
+            e.message,
+            "Enumeration value 'constraint' for field 'create.validationLevel' is not a valid value."
+        );
+        let e = versioned((8, 0), async { check_coll_mod(&a) })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "Enumeration value 'errorAndLog' for field 'collMod.validationAction' is not a valid value."
+        );
+        assert!(
+            versioned((8, 1), async { check_coll_mod(&a) })
+                .await
+                .is_ok()
+        );
+        let e = versioned((8, 0), async { check_coll_mod(&doc! {PREPARED: true}) })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, 40415);
+        assert_eq!(version_of("7.0.48"), Some((7, 0)));
+        assert_eq!(version_of("8"), Some((8, 0)));
+        assert_eq!(version_of("x"), None);
+    }
+
+    #[test]
+    fn create_and_coll_mod_word_their_errors_as_7_0() {
+        let e = check_create(&doc! {"validationLevel": 1}).unwrap_err();
+        assert_eq!(
+            e.message,
+            "BSON field 'create.validationLevel' is the wrong type 'int', expected type 'string'"
+        );
+        let e = check_coll_mod(&doc! {"validationAction": true}).unwrap_err();
+        assert_eq!(
+            e.message,
+            "BSON field 'collMod.validationAction' is the wrong type 'bool', expected type 'string'"
+        );
+        // `create` prints a validator's parse error as it is, `collMod`
+        // after its prefix.
+        let w = doc! {"validator": {"$where": "1"}};
+        assert_eq!(
+            check_create(&w).unwrap_err().message,
+            "$where is not allowed in this context"
+        );
+        assert_eq!(
+            check_coll_mod(&w).unwrap_err().message,
+            "Parsing of collection validator failed :: caused by :: $where is not allowed in this context"
+        );
+        let n = check_create(&doc! {"validator": {"l": {"$near": [0, 0]}}}).unwrap_err();
+        assert_eq!(n.code, NEAR_NOT_ALLOWED);
+        let x = check_create(&doc! {"validator": {"$expr": {"$foo": 1}}}).unwrap_err();
+        assert_eq!(
+            (x.code, x.message.as_str()),
+            (168, "Unrecognized expression '$foo'")
+        );
+        assert!(
+            check_create(&doc! {"validator": {"$expr": {"$gt": ["$a", {"$add": [1, 2]}]}}}).is_ok()
+        );
+        assert!(
+            check_create(
+                &doc! {"validator": {"a": {"$elemMatch": {"$jsonSchema": {"required": ["x"]}}}}}
+            )
+            .is_ok()
+        );
+        let e = check_coll_mod(&doc! {"validator": []}).unwrap_err();
+        assert_eq!(
+            e.message,
+            "BSON field 'collMod.validator' is the wrong type 'array', expected type 'object'"
+        );
+    }
+
+    #[test]
+    fn coll_mod_keeps_level_and_action() {
+        let o = coll_mod_options(&doc! {}, &doc! {"validator": {"a": 1}});
+        assert_eq!(
+            o,
+            doc! {"validator": {"a": 1}, "validationLevel": "strict", "validationAction": "error"}
+        );
+        let o = coll_mod_options(&o, &doc! {"validator": {}});
+        assert_eq!(
+            o,
+            doc! {"validationLevel": "strict", "validationAction": "error"}
+        );
+        let o = coll_mod_options(&doc! {"x": 1}, &doc! {"validationAction": "warn"});
+        assert_eq!(
+            o,
+            doc! {"validationLevel": "strict", "validationAction": "warn", "x": 1}
+        );
+        assert_eq!(
+            ordered(doc! {"validationAction": "warn", "c": 1, "validator": {"a": 1}}),
+            doc! {"validator": {"a": 1}, "validationAction": "warn", "c": 1}
+        );
+        assert_eq!(
+            coll_mod_options(&doc! {"x": 1}, &doc! {"index": {}}),
+            doc! {"x": 1}
+        );
+        assert_eq!(
+            without_empty_validator(doc! {"validator": {}, "y": 1}),
+            doc! {"y": 1}
         );
     }
 }

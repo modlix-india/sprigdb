@@ -222,6 +222,60 @@ impl sprig_streams::seg::sql::SqlHost for EngineStreamHost<'_> {
     }
 }
 
+impl PassSession {
+    /// Up to `per` of the newest records of each of the `partitions`
+    /// partitions of engine stream `db`.`stream`, read as this session
+    /// (1142 without `SELECT` on it), as rows `(partition_no, offset_no,
+    /// ts, key, value, headers)`: `TEST SINK`'s sample of a stream sink
+    /// (SE1882). Nothing is consumed and no position moves.
+    ///
+    /// # Errors
+    /// 39940 when there is no such stream; the stream log's (not open on
+    /// this node) or the read's.
+    pub(crate) fn sample_engine_stream(
+        &self,
+        cat: &TenantCatalog,
+        db: &str,
+        stream: &str,
+        partitions: u32,
+        per: usize,
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        let eng = crate::kafka::engine::streams().ok_or_else(|| {
+            SprigError::internal(
+                "streams of engine databases are stored on the SprigDB engine, which failed to \
+                 start on this node; see the node's log",
+            )
+        })?;
+        let host = EngineStreamHost {
+            sess: self,
+            cat,
+            tenant: cat.tenant.0,
+        };
+        let (lex, _) = self.lex_opts();
+        let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+        let mut rows = Vec::new();
+        for p in 0..partitions.max(1) {
+            let sql = format!(
+                "SELECT partition_no, offset_no, ts, `key`, `value`, headers FROM {}.{} \
+                 WHERE partition_no = {p} ORDER BY offset_no DESC LIMIT {}",
+                q(db),
+                q(stream),
+                per.max(1)
+            );
+            let Some((_, r)) =
+                select::run(&eng, &host, &sql, lex, sprig_exec::Persona::MariaDb, 45)?
+            else {
+                return Err(SprigError::new(
+                    sprig_common::SprigCode::StreamNotFound,
+                    format!("no stream {stream} in database {db}"),
+                ));
+            };
+            rows.extend(r);
+        }
+        Ok(rows)
+    }
+}
+
 /// Whether `text` can only be a stream statement (`CREATE | ALTER | DROP
 /// STREAM`, `SHOW STREAMS`); an `INSERT`, `DROP DATABASE` or a read may as
 /// well be about tables.

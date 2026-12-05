@@ -433,7 +433,7 @@ what_to_do = "Nothing is needed. Remove the privilege from the statement to stop
 
 [ER_SPRIG_AUTH_PROPAGATION_PENDING]
 meaning = "A warning after an account or grant change (`CREATE USER`, `GRANT`, `REVOKE` and so on): the gateway already enforces the change, but it couldn't yet apply it to MariaDB's own grants on the tenant's cluster."
-what_to_do = "Nothing is needed: access through SprigDB already follows the change. The gateway applies MariaDB's grants again on the tenant's next statement and every `auth.reconcile_interval_seconds`. If the warning keeps coming back, check the cluster with `sprigctl cluster show <id>`."
+what_to_do = "Not raised any more: the gateway enforces account and grant changes itself, and the reconciler that copied them into MariaDB's own grants was removed with the MariaDB backend. Nothing is needed."
 
 [ER_SPRIG_ACCOUNT_AS_ROLE]
 meaning = "`GRANT <role> TO ...` named a user account where only a role is allowed. Only roles can be granted to accounts."
@@ -1055,6 +1055,14 @@ what_to_do = "Use a token your own stream returned, unchanged; start without a t
 meaning = "The change stream can't run as asked: the caller isn't a tenant user, the cluster's binlog settings don't meet the feed's requirements, or a stream asked to start at a time (`start_at_hlc`, MongoDB's `startAtOperationTime`) on a cluster that has no time index yet (just added or upgraded, or a Galera cluster without `wsrep_gtid_mode`)."
 what_to_do = "Call as a tenant user, and on the cluster use `binlog_format = ROW` with full row images. For a start time on a new cluster, wait until its time index has caught up, or start with a resume token (`start_after`) instead."
 
+[ER_SPRIG_FEED_STALLED]
+meaning = "A tenant whose tables are split into shards reads one change feed merged from every shard. One shard's log didn't move past a commit timestamp for longer than `feed.stall_seconds` (30 s by default) while other changes waited, so the merged feed couldn't go on in order. Its leader may be unreachable, or a commit across shards is unresolved."
+what_to_do = "Resume from the stream's last token: nothing was lost. If it repeats, check the shard's leader (`sprigctl` unit status) and the node's logs."
+
+[ER_SPRIG_FEED_OFFSETS_EXHAUSTED]
+meaning = "A Kafka change topic or trigger of a tenant with split tables numbers its offsets by commit millisecond, with room for 4,194,304 changes per millisecond. More changes than that were committed in one millisecond, so they can't be numbered. `sprig_feed_offsets_exhausted_total` counts these."
+what_to_do = "Commit very large transactions in smaller ones (the limit counts changes per millisecond of commit time across the tenant). Report it if it happens with ordinary transactions."
+
 [ER_SPRIG_FEED_SUBSCRIPTION_EXISTS]
 meaning = "A change-feed subscription with that name already exists."
 what_to_do = "Use the existing subscription or choose another name."
@@ -1224,8 +1232,8 @@ meaning = "Logic code failed to parse or type-check at deploy; the message gives
 what_to_do = "Fix the code at the line and column named, and deploy again; `sprigctl logic compile` checks it without deploying."
 
 [ER_SPRIG_LOGIC_UNSUPPORTED]
-meaning = "The code can't run in any tier: a validation, after-commit trigger or computed column whose code doesn't compile into MariaDB (these kinds have no engine tier; the message lists the reasons), procedural SQL that would span shards, a dry run of a stream or queue trigger or a schedule, which only a deploy places, or a statement refused inside a test run."
-what_to_do = "Remove the reasons the message lists, so the code compiles (for Lua, test a column or argument for `sprig.null` before comparing it or doing arithmetic on it), or rewrite procedural SQL so it touches one shard per call."
+meaning = "The engine tier can't run the code: a computed column whose function has no expression form (the message lists the reasons), a `SQL SECURITY DEFINER` function or procedure, a KIRun function no runtime has, procedural SQL that would span shards, a dry run of a stream or queue trigger or a schedule, which only a deploy places, or a statement refused inside a test run."
+what_to_do = "Remove the reasons the message lists (for a computed column in Lua, test a column or argument for `sprig.null` before comparing it or doing arithmetic on it), deploy the function `SQL SECURITY INVOKER`, or rewrite procedural SQL so it touches one shard per call."
 
 [ER_SPRIG_LOGIC_VALIDATION_FAILED]
 meaning = "A validation rejected the write; MongoDB clients see 121, `DocumentValidationFailure`."
@@ -1248,8 +1256,8 @@ meaning = "Logic code called a host that isn't on `logic.outbound_allowlist`, an
 what_to_do = "Add the host to `logic.outbound_allowlist` for the database, or call an allowed host."
 
 [ER_SPRIG_LOGIC_TIER_UNAVAILABLE]
-meaning = "The code asks for `SPRIG_TIER = 'mariadb'`, but it can't be compiled to run inside MariaDB; the message gives the reasons."
-what_to_do = "Remove the reasons the message lists, or let SprigDB choose the tier by dropping `SPRIG_TIER`."
+meaning = "The code asks for `SPRIG_TIER = 'mariadb'`. That tier, which compiled code into MariaDB routines, was removed: all code runs on the engine tier."
+what_to_do = "Drop `SPRIG_TIER`, or write `SPRIG_TIER = 'engine'` (or `'auto'`); the code then runs on the engine tier."
 
 [ER_SPRIG_LOGIC_VERSION_CONFLICT]
 meaning = "Another session is deploying the same module at the same time and took the same version."
@@ -1281,7 +1289,7 @@ what_to_do = "Drop or change the users the message lists first, or use `DROP ...
 
 [ER_SPRIG_LOGIC_ENGINE_UNAVAILABLE]
 meaning = "The code was placed in the engine tier, and this caller can't reach that tier: a gateway without the engine runtime or tenant catalogs, `SQL SECURITY DEFINER` code, or a `SELECT f(...)` with arguments that aren't constants."
-what_to_do = "Call the function from a gateway that runs the engine, pass constant arguments, or redeploy it so it runs inside MariaDB."
+what_to_do = "Call the function from a gateway that runs the engine, pass constant arguments, use `CALL` instead of `SELECT f(...)`, or deploy it `SQL SECURITY INVOKER`."
 
 [ER_SPRIG_LOGIC_TRIGGER_POSITION_MOVED]
 meaning = "A trigger on a stream found its consumer group already past the record, because another run of the trigger committed it; this run is rolled back and skipped."

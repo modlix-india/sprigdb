@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Ids are written in their canonical decimal form, so parsing rejects
-//! leading zeros (`t042_sprig`) and anything else that would make two
+//! leading zeros (`t042_d1_ref`) and anything else that would make two
 //! spellings name one object.
 
 use std::fmt;
@@ -47,21 +47,6 @@ pub const SYSTEM_SCHEMAS: [&str; 4] = ["information_schema", "performance_schema
 /// The read-only database every session sees the product documentation
 /// in; no tenant database can take the name.
 pub const DOCS_DATABASE: &str = "sprig_docs";
-
-/// The system schema the docs pack is loaded into on every cluster
-/// (`sprig_ctl` owns it; tenants read it as [`DOCS_DATABASE`]).
-pub const DOCS_SCHEMA: &str = "__sprig_docs";
-
-/// The system schema that keeps the administration assistant's
-/// conversations, on one cluster of each DC (`sprig_ctl` owns it; no
-/// tenant account has any grant there).
-pub const AI_SCHEMA: &str = "__sprig_ai";
-
-/// Grant pattern covering every tenant schema, for `sprig_ctl`.
-pub const TENANT_SCHEMAS_GRANT_PATTERN: &str = "t%";
-
-/// Grant pattern covering every tenant catalog schema, for `sprig_gw`.
-pub const CATALOG_SCHEMAS_GRANT_PATTERN: &str = "t%\\_sprig";
 
 /// Error returned when a name doesn't parse as a SprigDB pattern.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -285,49 +270,6 @@ pub const SHARE_DEFINER_SUFFIX: &str = "sprig_share";
 #[must_use]
 pub fn share_definer_account(tenant: TenantId) -> String {
     format!("t{tenant}_{SHARE_DEFINER_SUFFIX}")
-}
-
-/// SprigDB's system accounts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SystemAccount {
-    /// `sprig_ctl`: controllers and workers.
-    Ctl,
-    /// `sprig_repl`: binlog reading.
-    Repl,
-    /// `sprig_gw`: the gateway's catalogs, health and positions.
-    Gw,
-}
-
-impl SystemAccount {
-    /// Every system account.
-    pub const ALL: [SystemAccount; 3] = [Self::Ctl, Self::Repl, Self::Gw];
-
-    /// The account's user name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ctl => "sprig_ctl",
-            Self::Repl => "sprig_repl",
-            Self::Gw => "sprig_gw",
-        }
-    }
-}
-
-impl fmt::Display for SystemAccount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for SystemAccount {
-    type Err = NameParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|a| a.as_str() == s)
-            .ok_or_else(|| NameParseError::new("system account", s))
-    }
 }
 
 /// An internal table or other object: `__sprig_<name>`.
@@ -611,20 +553,11 @@ mod tests {
             "t42_rc3fa91c0e0",
             "t42_x7",
             "t42_d1_g1_s1",
-            "sprig_ctl",
+            "sprig_admin",
         ] {
             assert!(bad.parse::<AccountName>().is_err(), "{bad:?}");
         }
         assert_eq!(tenant_account_like(TenantId(42)), "t42\\_%");
-    }
-
-    #[test]
-    fn system_accounts() {
-        for a in SystemAccount::ALL {
-            assert_eq!(a.to_string().parse::<SystemAccount>().unwrap(), a);
-        }
-        assert_eq!(SystemAccount::Ctl.as_str(), "sprig_ctl");
-        assert!("sprig_admin".parse::<SystemAccount>().is_err());
     }
 
     #[test]

@@ -32,7 +32,10 @@
 //! lead it reads the head first and continues after it: no gap, and no
 //! range archived twice. A new leader whose log starts after the head (it
 //! was given a snapshot) logs the gap, and the service takes a new backup
-//! at once so later moments can be restored again.
+//! at once so later moments can be restored again. A replica that can't
+//! read the head (the tenant archives to the leader's own directory,
+//! SE1536) holds no floor: its log isn't kept for an archive it could
+//! never continue.
 //!
 //! **Bounds.** A follower's floor holds at most `follower_hold_bytes` of
 //! its log or `follower_hold_age` without moving (SE1150); the leader's
@@ -288,6 +291,9 @@ pub struct Archiver {
     /// Units followed here: when their head was last read, and the applied
     /// index then.
     checked: Mutex<HashMap<UnitId, (Instant, u64)>>,
+    /// Followed units whose archive head this node can't read (SE1536):
+    /// they hold no floor, as a tenant with backups off.
+    no_head: Mutex<std::collections::HashSet<UnitId>>,
     /// Units followed here: when this node's floor on each last moved (or
     /// was first seen), for `follower_hold_age` (SE1150).
     floor_moved: Mutex<HashMap<UnitId, (Instant, u64)>>,
@@ -334,6 +340,7 @@ impl Archiver {
             running: Mutex::new(()),
             led: Mutex::new(std::collections::HashSet::new()),
             checked: Mutex::new(HashMap::new()),
+            no_head: Mutex::new(std::collections::HashSet::new()),
             floor_moved: Mutex::new(HashMap::new()),
             rebase: Mutex::new(std::collections::HashSet::new()),
             stalled: Mutex::new(HashMap::new()),
@@ -476,7 +483,9 @@ impl Archiver {
     /// tenant's storage, or `None` when its backups are off. `leads` says
     /// whether this node archives a unit: it leads it (a one-node engine
     /// leads every unit). A unit this node only follows has its floor kept
-    /// at the archive's head (SE762).
+    /// at the archive's head (SE762), unless `heads_here` says a follower
+    /// here can't read the tenant's head (its location is the leader's own
+    /// directory): then it holds no floor (SE1536).
     ///
     /// # Errors
     /// Holding the log failed. A unit's upload failure is reported, not
@@ -488,6 +497,7 @@ impl Archiver {
         target_for: &dyn Fn(u64) -> Result<Option<Arc<dyn BackupTarget>>>,
         keys: &dyn KeyProvider,
         leads: &dyn Fn(UnitId) -> bool,
+        heads_here: &dyn Fn(u64) -> bool,
         force: bool,
     ) -> Result<PassReport> {
         // One pass at a time: two could move a floor back.
@@ -501,20 +511,35 @@ impl Archiver {
             if !is_tenant_unit(u) {
                 continue;
             }
-            if !leads(u) {
+            let led = leads(u);
+            if led {
+                lock(&self.no_head).remove(&u);
+            } else {
                 // A follower reads the tenant's settings only when its
                 // head check is due: most of what a node holds it doesn't
                 // lead, and its catalog may not be cached here.
                 follow.insert(u);
                 if !self.follow_due(u, applied) {
+                    if lock(&self.no_head).contains(&u) {
+                        off.insert(u);
+                    }
                     continue;
                 }
             }
             match target_for(tenant_of(u)) {
+                Ok(Some(_)) if !led && !heads_here(tenant_of(u)) => {
+                    // Its head is where only the leader reads it: no
+                    // floor, checked again as a head read would be.
+                    lock(&self.checked).insert(u, (Instant::now(), applied));
+                    lock(&self.no_head).insert(u);
+                    off.insert(u);
+                }
                 Ok(Some(t)) => {
+                    lock(&self.no_head).remove(&u);
                     targets.insert(u, t);
                 }
                 Ok(None) => {
+                    lock(&self.no_head).remove(&u);
                     off.insert(u);
                 }
                 Err(e) => report.failed.push((u.0, e.to_string())),

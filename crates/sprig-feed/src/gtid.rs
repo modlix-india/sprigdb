@@ -1,5 +1,5 @@
 //! GTIDs and positions, as change events and resume tokens carry them
-//! (moved from the MariaDB binlog reader, `sprig-binlog`, removed in P3).
+//! (moved from the MariaDB binlog reader, removed in P3).
 //!
 //! A GTID is `domain-server-seq`. A position ([`GtidPos`]) holds one GTID
 //! per domain: the last transaction applied in that domain.

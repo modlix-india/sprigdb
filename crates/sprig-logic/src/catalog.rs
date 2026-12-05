@@ -54,7 +54,8 @@ pub struct ModuleRow {
     pub runtime: String,
     /// `invoker` or `definer`.
     pub security: String,
-    /// `auto`, `mariadb` or `engine`.
+    /// `auto` or `engine` (`mariadb`, the removed tier, on modules
+    /// deployed before it was removed).
     pub tier_pref: String,
     /// The live version.
     pub active_version: Option<u64>,
@@ -73,7 +74,8 @@ pub struct VersionRow {
     pub version: u64,
     /// The signature: params and events.
     pub signature: serde_json::Value,
-    /// `mariadb`, `engine` or `refused`.
+    /// `engine` or `refused` (`mariadb` on versions deployed before that
+    /// tier was removed).
     pub tier: String,
     /// Reasons, route, objects, cost.
     pub placement: serde_json::Value,
@@ -92,11 +94,12 @@ pub struct NewVersion<'a> {
     pub signature: serde_json::Value,
     /// The catalog version compiled against.
     pub catalog_version: u64,
-    /// `mariadb`, `engine` or `refused`.
+    /// `engine` or `refused`.
     pub tier: &'a str,
     /// Placement as JSON.
     pub placement: serde_json::Value,
-    /// The generated text.
+    /// The PL/SQL text: `None` since the MariaDB tier was removed (the
+    /// column keeps older versions' text).
     pub plsql: Option<String>,
     /// The deploying user.
     pub created_by: u32,
@@ -106,7 +109,7 @@ pub struct NewVersion<'a> {
 /// `m/logic/`).
 #[derive(Debug, Clone, Default)]
 pub struct LogicStore {
-    schema: String,
+    _records: (),
 }
 
 /// A binding.
@@ -126,11 +129,16 @@ pub struct BindingRow {
     pub events: String,
     /// `FOR UPDATE OF (...)`.
     pub when_fields: Vec<String>,
-    /// `trigger`, `check`, `generated`, `gateway`.
+    /// `trigger`, `check`, `generated`, `gateway`, `step` (an engine
+    /// table's write path), `document` (a collection's: [`DOCUMENT`]).
     pub enforcement: Option<String>,
     /// `active`, `paused`, `dropping`.
     pub state: String,
 }
+
+/// The enforcement of a validation of a MongoDB collection: the document
+/// store's write hook runs it ([`LogicStore::doc_validations`]).
+pub const DOCUMENT: &str = "document";
 
 /// A schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,7 +248,8 @@ pub struct Callable {
     pub exposure: Vec<String>,
     /// The active version.
     pub version: Option<u64>,
-    /// The active version's tier (`mariadb`, `engine`).
+    /// The active version's tier (`engine`; `mariadb` on versions deployed
+    /// before that tier was removed).
     pub tier: Option<String>,
     /// The active version's signature (params, events), if any.
     pub signature: Option<serde_json::Value>,
@@ -549,19 +558,11 @@ impl LogicStore {
         Ok(None)
     }
 
-    /// The logic catalog of one tenant (its records); `schema` names the
-    /// tenant's catalog for messages.
+    /// The logic catalog of one tenant (its records, through the
+    /// transaction each call takes).
     #[must_use]
-    pub fn new(schema: &str) -> Self {
-        Self {
-            schema: schema.to_owned(),
-        }
-    }
-
-    /// The catalog name given to [`Self::new`].
-    #[must_use]
-    pub fn schema(&self) -> &str {
-        &self.schema
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// The live module of `kind` called `name` in `db_id`.
@@ -1134,6 +1135,27 @@ impl LogicStore {
                 b.timing == "before_write"
                     && b.state == "active"
                     && b.enforcement.as_deref() == Some("step")
+            })
+            .map(BindRec::row)
+            .collect();
+        v.sort_by_key(|b| b.binding_id);
+        Ok(v)
+    }
+
+    /// Every active validation of a MongoDB collection (a `before_write`
+    /// binding enforced as `document`: the document store's write hook;
+    /// its object is the collection's engine object), by binding id.
+    ///
+    /// # Errors
+    /// The record store's.
+    pub async fn doc_validations(&self, c: &mut dyn RecordTx) -> Result<Vec<BindingRow>> {
+        let mut v: Vec<BindingRow> = Self::all_bindings(c)
+            .await?
+            .iter()
+            .filter(|b| {
+                b.timing == "before_write"
+                    && b.state == "active"
+                    && b.enforcement.as_deref() == Some(DOCUMENT)
             })
             .map(BindRec::row)
             .collect();

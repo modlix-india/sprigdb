@@ -2218,7 +2218,7 @@ Logic functions
 Usage: sprigctl logic [OPTIONS] <COMMAND>
 
 Commands:
-  compile       Compile a KIRun definition and print its IR, placement and PL/SQL
+  compile       Compile a KIRun definition and print its IR and placement
   deploy        Deploy a KIRun definition through a gateway (CREATE OR REPLACE PROCEDURE ... LANGUAGE kirun)
   list          List logic modules
   show          Show a module's versions and placement
@@ -2243,7 +2243,7 @@ Options:
 #### `sprigctl logic compile`
 
 ```text
-Compile a KIRun definition and print its IR, placement and PL/SQL
+Compile a KIRun definition and print its IR and placement
 
 Usage: sprigctl logic compile [OPTIONS] <file>
 
@@ -2282,7 +2282,7 @@ Options:
       --ca-file <ca-file>          For an https:// endpoint: the CA (PEM) its certificate is checked against [env: SPRIGCTL_CA_FILE=]
       --gateway <gateway>          mysql://tenant.user:password@host:port
       --client-cert <client-cert>  For an https:// endpoint that requires one: a client certificate (PEM) [env: SPRIGCTL_CLIENT_CERT=]
-      --tier <tier>                [default: auto] [possible values: auto, mariadb, engine]
+      --tier <tier>                auto or engine (code runs on the engine tier) [default: auto]
       --client-key <client-key>    The private key (PEM) of --client-cert [env: SPRIGCTL_CLIENT_KEY=]
       --definer                    SQL SECURITY DEFINER
       --dc <dc>                    Data center to act in

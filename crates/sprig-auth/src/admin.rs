@@ -79,6 +79,9 @@ pub struct NewUser {
     pub created_by_tenant: u64,
     /// Hashing and stored mechanisms.
     pub hashing: Hashing,
+    /// `IDENTIFIED WITH plugin`: the account's MySQL plugin; `None` for the
+    /// default, `caching_sha2_password`.
+    pub plugin: Option<&'static str>,
 }
 
 impl std::fmt::Debug for NewUser {
@@ -108,6 +111,7 @@ impl NewUser {
             password_expired: false,
             created_by_tenant: 0,
             hashing: Hashing::default(),
+            plugin: None,
         }
     }
 }
@@ -164,6 +168,9 @@ pub struct SetPassword {
     pub keep_history: u64,
     /// Hashing.
     pub hashing: Hashing,
+    /// `IDENTIFIED WITH plugin`: the account's new MySQL plugin, set in the
+    /// same change; `None` keeps the current one (MySQL keeps it too).
+    pub plugin: Option<&'static str>,
 }
 
 /// What a change did.
@@ -342,6 +349,9 @@ pub async fn create_user(
         row.password_expired = new.password_expired;
         row.created_by_tenant = new.created_by_tenant;
         row.password_changed_at = Some(now);
+        if let Some(p) = new.plugin {
+            p.clone_into(&mut row.plugin);
+        }
         store.insert_user(q, &row).await.map_err(|e| {
             if is_duplicate(&e) {
                 cannot_user("CREATE USER", &new.name, &new.host)
@@ -469,6 +479,9 @@ pub async fn set_password(
             insert_verifiers(store, q, id, &hashed, generation, now).await?;
             row.password_changed_at = Some(now);
             row.password_expired = false;
+            if let Some(p) = opts.plugin {
+                p.clone_into(&mut row.plugin);
+            }
             Ok(())
         })
     })

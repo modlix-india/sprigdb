@@ -98,6 +98,25 @@ fn scripts_table(database: &str) -> String {
     format!("{}.{}", ident(database), ident("__sprig_redis_scripts"))
 }
 
+/// What a logged-in session the client set up, for moving it to another
+/// node between commands (SE1537): its login moves as an identity the
+/// gateway carries, never as a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Moving {
+    /// RESP3 (`HELLO 3`).
+    pub resp3: bool,
+    /// The selected database.
+    pub db: u32,
+    /// `CLIENT SETNAME`.
+    pub name: Option<Vec<u8>>,
+    /// `CLIENT SETINFO lib-name`.
+    pub lib_name: Option<Vec<u8>>,
+    /// `CLIENT SETINFO lib-ver`.
+    pub lib_ver: Option<Vec<u8>>,
+    /// The data center a name hinted (`app~fra1`).
+    pub dc_hint: Option<String>,
+}
+
 /// One connection's state.
 pub struct Session {
     env: Arc<Env>,
@@ -1324,6 +1343,47 @@ impl Session {
         l.sql.client_dc(self.dc_hint.as_deref());
         self.login = Some(l);
         self.refresh_engine();
+    }
+
+    /// What the client set up, when the session can move to another node
+    /// now (SE1537): logged in, between commands, and holding nothing that
+    /// lives only here (no `MULTI` or `WATCH`, no subscription, not a reader
+    /// or an API session). `None`: it closes instead, as before.
+    #[must_use]
+    pub fn moving(&self) -> Option<Moving> {
+        if self.login.is_none()
+            || self.closing
+            || self.reader
+            || self.multi.is_some()
+            || !self.watched.is_empty()
+            || self.subscribed()
+            || self.ns_override.is_some()
+            || self.engine_fixed.is_some()
+        {
+            return None;
+        }
+        Some(Moving {
+            resp3: self.resp3(),
+            db: self.db,
+            name: self.name.as_ref().map(|b| b.to_vec()),
+            lib_name: self.lib.0.as_ref().map(|b| b.to_vec()),
+            lib_ver: self.lib.1.as_ref().map(|b| b.to_vec()),
+            dc_hint: self.dc_hint.clone(),
+        })
+    }
+
+    /// Starts this (new) session as a moved one: logged in with `login` (the
+    /// gateway rebuilt it from the moved identity) and set up as `m` says.
+    pub async fn resume_moved(&mut self, login: Login, m: &Moving) {
+        self.proto = if m.resp3 { Proto::Resp3 } else { Proto::Resp2 };
+        self.db = m.db;
+        self.name = m.name.clone().map(Bytes::from);
+        self.lib = (
+            m.lib_name.clone().map(Bytes::from),
+            m.lib_ver.clone().map(Bytes::from),
+        );
+        self.dc_hint = m.dc_hint.clone();
+        self.set_login(login).await;
     }
 
     /// Makes this a reader connection (one handed here by a node that saw

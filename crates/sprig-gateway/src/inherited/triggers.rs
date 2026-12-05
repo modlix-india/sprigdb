@@ -495,7 +495,6 @@ async fn deploy(
         .get(sprig_common::ids::DbId(src.db_id))
         .cloned()
         .ok_or_else(|| SprigError::internal("an instance without its database"))?;
-    let catalog_schema = sprig_common::names::SchemaName::catalog(t).to_string();
     let mut conn = svc.writers.begin(t).await?;
     // A member's own trigger of the name shadows the inherited one.
     let store = sprig_logic::LogicStore::default();
@@ -514,7 +513,6 @@ async fn deploy(
         &decl,
         messages::MsgTarget {
             catalog: &mut *conn,
-            catalog_schema: &catalog_schema,
             catalog_version: cat.version,
             db_id: db_row.db_id.0,
             user_id: run_as.0,
@@ -522,7 +520,6 @@ async fn deploy(
             source_db: (db_row.db_id.0, &db_row.name),
             object_id: src.object_id,
             fanin_declarer: 0,
-            compile: None,
         },
     )
     .await?;

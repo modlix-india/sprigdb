@@ -274,15 +274,7 @@ impl PassSession {
             .clone()
             .or(current)
             .ok_or_else(|| SprigError::standard(1046, *b"3D000", "No database selected"))?;
-        if decl.tier == TierPref::Mariadb {
-            return Err(SprigError::new(
-                SprigCode::LogicTierUnavailable,
-                format!(
-                    "SPRIG_TIER = 'mariadb': a trigger on a stream runs on the engine tier \
-                     (database {db})"
-                ),
-            ));
-        }
+        decl.tier.refuse_mariadb()?;
         let cat = match ts.catalog() {
             Some(c) => Arc::clone(c),
             None => ts.refresh().await?,
@@ -364,13 +356,11 @@ impl PassSession {
             ..src
         });
         let svc = Arc::clone(ts.services());
-        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let mut conn = svc.records.begin(tenant).await?;
         let deployed = messages::deploy(
             &d,
             messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: &catalog_schema,
                 catalog_version: cat.version,
                 db_id: row.db_id.0,
                 user_id: user.0,
@@ -378,7 +368,6 @@ impl PassSession {
                 source_db: (srow.db_id.0, &srow.name),
                 object_id: topic.stream_id,
                 fanin_declarer: 0,
-                compile: None,
             },
         )
         .await?;
@@ -460,15 +449,7 @@ impl PassSession {
             .clone()
             .or(current)
             .ok_or_else(|| SprigError::standard(1046, *b"3D000", "No database selected"))?;
-        if decl.tier == TierPref::Mariadb {
-            return Err(SprigError::new(
-                SprigCode::LogicTierUnavailable,
-                format!(
-                    "SPRIG_TIER = 'mariadb': a trigger on a stream runs on the engine tier \
-                     (database {db})"
-                ),
-            ));
-        }
+        decl.tier.refuse_mariadb()?;
         let cat = match ts.catalog() {
             Some(c) => Arc::clone(c),
             None => ts.refresh().await?,
@@ -561,13 +542,11 @@ impl PassSession {
             ..src
         });
         let svc = Arc::clone(ts.services());
-        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
         let mut conn = svc.records.begin(tenant).await?;
         let deployed = messages::deploy(
             &d,
             messages::MsgTarget {
                 catalog: &mut *conn,
-                catalog_schema: &catalog_schema,
                 catalog_version: cat.version,
                 db_id: row.db_id.0,
                 user_id: user.0,
@@ -575,7 +554,6 @@ impl PassSession {
                 source_db: (srow.db_id.0, &srow.name),
                 object_id,
                 fanin_declarer: tenant.0,
-                compile: None,
             },
         )
         .await?;

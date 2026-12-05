@@ -85,6 +85,7 @@ pub fn backup_cfg_at(dir: &Path) -> ServiceConfig {
         daily_hour: Arc::new(|| 0),
         rate_mb_per_sec: Arc::new(|| 0),
         leads: None,
+        default_is_local: false,
     }
 }
 

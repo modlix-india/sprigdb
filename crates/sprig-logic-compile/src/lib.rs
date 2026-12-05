@@ -1,27 +1,29 @@
-//! `sprig-logic-compile`: the JavaScript and KIRun to MariaDB PL/SQL
-//! compiler: parser front ends, shared IR, checks and code generation.
+//! `sprig-logic-compile`: the JavaScript, KIRun and Lua front ends, the
+//! shared IR and its checks.
 //!
 //! Layer: 2 logic.
 //!
 //! ```text
-//!  source ─► front end ─► IR ─► checks ─► PL/SQL text
-//!   KIRun: JSON + expressions (kirun)    language, bounds, cost (check)
-//!   JavaScript: oxc (js)                 generator (plsql)
+//!  source ─► front end ─► IR ─► checks ─► placement notes, the signature,
+//!   KIRun: JSON + expressions (kirun)    computed columns and CHECK forms
+//!   JavaScript: oxc (js)                 as plain SQL (pure)
 //!   Lua: own Lua 5.1 parser (lua)
 //!                        └─► reference interpreter (interp), for tests
-//!                            and the differential suite
 //! ```
+//!
+//! Code always runs on the engine tier. The compiled form serves what can
+//! be read from code ahead of a run: a version's signature, the reasons
+//! and lints its placement notes show, and bodies written as one SQL
+//! expression for computed columns and validation `CHECK` constraints.
 //!
 //! What exists:
 //!
 //! - [`ir`]: the typed IR;
 //! - [`kirun`]: the KIRun front end (model, expressions, step graph);
-//! - [`sql`]: embedded `Sprig.Db.*` statements bound against the shard
-//!   schema's columns and re-rendered;
-//! - [`check`]: the placement checks the compiler can answer (language,
-//!   bounds, cost) and their reasons;
-//! - [`plsql`]: PL/SQL generation (package spec and body, entry
-//!   procedure) under `sql_mode = ORACLE`;
+//! - [`sql`]: embedded `Sprig.Db.*` statements bound against the
+//!   database's columns and re-rendered;
+//! - [`check`]: the checks the compiler can answer (language, bounds,
+//!   cost) and their reasons;
 //! - [`interp`]: a reference interpreter of the IR;
 //! - [`pure`]: bodies as plain SQL expressions, for `CHECK` constraints
 //!   and generated columns;
@@ -31,9 +33,6 @@
 //!   (`db.call`) and streams' outboxes (`db.publish`);
 //! - [`lua`]: the Lua front end (our own Lua 5.1 parser and the
 //!   compilable subset, keeping Lua's meaning of `nil` and `sprig.null`).
-//!
-//! Not yet: collections and key-value access, locality over sharded
-//! groups.
 
 // A compiler's code reads best with short names for AST and IR nodes, and
 // the interpreter mirrors SQL's numeric casts and exact double compares on
@@ -58,7 +57,6 @@ pub mod js;
 pub mod kirun;
 pub mod link;
 pub mod lua;
-pub mod plsql;
 pub mod pure;
 pub mod sql;
 
@@ -69,15 +67,14 @@ use sprig_common::{Result, SprigCode, SprigError};
 
 pub use check::Analysis;
 pub use ir::Function;
-pub use plsql::Plsql;
 pub use sql::{Columns, StaticColumns};
 
 /// The compiler's version, recorded with every compiled version
 /// (`logic_versions.compiler_version`).
 pub const COMPILER_VERSION: &str = "sprig-logic-compile/0.1";
 
-/// Why code can't run in MariaDB (a placement reason): a code such
-/// as `kirun.function`, where in the source, and what.
+/// Why code has no compiled form (a placement reason): a code such as
+/// `kirun.function`, where in the source, and what.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reason {
     /// `<area>.<what>`: `kirun.*`, `js.*`, `db.*`, `types.*`, `bounds.*`.
@@ -148,9 +145,9 @@ impl Runtime {
 /// Compile-time limits and names (the logic settings).
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The module's id, for routine names.
+    /// The module's id.
     pub module_id: u64,
-    /// The version, for routine names.
+    /// The version.
     pub version: u64,
     /// `logic.max_loop_iterations`: the guard on loops without a static
     /// bound.
@@ -180,15 +177,13 @@ pub struct Compiled {
     pub ir: Option<Function>,
     /// Checks, reasons, cost and effects.
     pub analysis: Analysis,
-    /// The generated text, when the function compiles.
-    pub plsql: Option<Plsql>,
 }
 
 impl Compiled {
-    /// Whether the function can run in MariaDB.
+    /// Whether the whole function has a compiled form (no reasons).
     #[must_use]
     pub fn compilable(&self) -> bool {
-        self.analysis.reasons.is_empty() && self.plsql.is_some()
+        self.analysis.reasons.is_empty() && self.ir.is_some()
     }
 }
 
@@ -226,7 +221,6 @@ pub fn compile(
                 "source",
                 "sql bodies have no compiler yet",
             )),
-            plsql: None,
         }),
     }
 }
@@ -241,14 +235,9 @@ pub(crate) fn finish(
     reasons.append(&mut analysis.reasons);
     analysis.reasons = reasons;
     analysis.lints.extend(lints);
-    let plsql = analysis
-        .reasons
-        .is_empty()
-        .then(|| plsql::generate(&f, opts));
     Compiled {
         ir: Some(f),
         analysis,
-        plsql,
     }
 }
 

@@ -97,38 +97,42 @@ Every protocol checks the requirement: MySQL and MariaDB answer 1045, MongoDB 18
 
 **Fix.** Compare the account's requirement with `openssl x509 -in client.pem -noout -subject -issuer -nameopt compat`, set the listener's `client_cert` to `optional`, and send the certificate with the login. See [Client certificates](../security/tls.md#client-certificates).
 
-## caching_sha2_password fails on the first login
+## caching_sha2_password fails on the first login without TLS
 
-**Symptom.** A client that doesn't use TLS gets "Access denied", although the password is right:
+**Symptom.** A client that doesn't use TLS fails although the password is right, with one of:
 
 ```text
-ERROR 1045 (28000): Access denied for user 'app'@'10.0.4.17' (using password: YES);
-caching_sha2_password needs TLS for a full authentication (RSA key exchange is not supported): connect with TLS
+ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.
+```
+
+```text
+Public Key Retrieval is not allowed
 ```
 
 The same client may log in fine at other times, or through another gateway.
 
 **Cause.** `caching_sha2_password`, the default plugin on both personas, has two paths:
 
-- The **fast path** checks a scramble against a cache in the gateway. It works without TLS, but only for an account that has logged in through that gateway before.
-- The **full path** sends the password itself. Without TLS, MySQL would protect it with the server's RSA key; SprigDB doesn't support the RSA exchange, so it refuses the full path without TLS.
+- The **fast path** checks a scramble against a cache in the gateway. It works without TLS, but only for an account that has logged in on that gateway before (on a cluster, the gateway that leads the tenant).
+- The **full path** needs the password. Without TLS the client encrypts it with the gateway's RSA public key, but MySQL's clients fetch that key only when told to; otherwise the client stops by itself with the errors above. MySQL 8.4 answers the same way.
 
-The first login of an account on each gateway, and the first after the gateway restarts or the password changes, takes the full path.
+The first login of an account on each gateway, and the first after the gateway restarts, the password changes, `FLUSH PRIVILEGES` or a move of the tenant's leadership, takes the full path.
 
-**Confirm.** The error carries the hint above. `sprig_auth_fast_cache_total` by `result` shows misses on that gateway.
+**Confirm.** `sprig_auth_fast_cache_total` by `result` shows misses on that gateway; the same login with `--get-server-public-key` works.
 
 **Fix.** Use one of these, in order of preference:
 
 1. Connect with TLS. This also protects every later statement.
-2. If a client can't use TLS and runs only on a trusted network, let the tenant use `mysql_native_password`, which needs no full path:
+2. Let the client fetch the key: `--get-server-public-key` for `mysql` and libmysqlclient, `allowPublicKeyRetrieval=true` for Connector/J. MariaDB's clients fetch it by themselves. Or pin it with `--server-public-key-path`, from `SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'` (give every gateway the same `tls.caching_sha2_rsa_key` file then).
+3. If a client can do neither and runs only on a trusted network, let the tenant use `mysql_native_password`, which needs no full path:
 
    ```sql
    ALTER TENANT SPRIG SET (auth.mysql_native_password = ON);
    ```
 
-   Then create or reset the user's password so a native verifier is stored, and configure the client to use `mysql_native_password`. With `sprigctl`, `sprigctl tenant user add acme app --password '<password>' --native` stores both verifiers.
+   Then create the user with that plugin (`CREATE USER ... IDENTIFIED WITH mysql_native_password BY '...'`).
 
-Don't configure the client with `get-server-public-key` or an RSA key file; SprigDB refuses that exchange too.
+If the error is instead 1045 with the hint "a full authentication without TLS needs the server's RSA public key", the gateway has no RSA key: `tls.caching_sha2_rsa_key` names a file it can't read (its log says why), or `tls.caching_sha2_auto_generate_rsa_keys` is off.
 
 ## Wrong login name format
 

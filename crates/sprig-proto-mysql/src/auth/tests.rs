@@ -628,9 +628,207 @@ async fn clear_password_needs_tls() {
 
 #[test]
 fn plugin_names() {
-    for m in [Method::CachingSha2, Method::Native, Method::ClearText] {
+    for m in [
+        Method::CachingSha2,
+        Method::Native,
+        Method::ClearText,
+        Method::Sha256,
+    ] {
         assert_eq!(Method::from_plugin(m.plugin_name()), Some(m));
         assert_eq!(m.plugin().name(), m.plugin_name());
     }
     assert_eq!(Method::from_plugin("client_ed25519"), None);
+}
+
+/// `password || 0x00` combined by XOR with `nonce`.
+fn scrambled_with(password: &[u8], nonce: &[u8]) -> Bytes {
+    let mut p = password.to_vec();
+    p.push(0);
+    p.iter()
+        .zip(nonce.iter().cycle())
+        .map(|(b, n)| b ^ n)
+        .collect::<Vec<u8>>()
+        .into()
+}
+
+/// Reads the switch to `sha256_password` and returns its fresh nonce.
+async fn read_sha256_switch(c: &mut RawIo<'_, DuplexStream>) -> Vec<u8> {
+    let p = c.read_packet().await.expect("switch");
+    let sw = AuthSwitchRequest::decode(&p).expect("decode");
+    assert_eq!(sw.plugin, SHA256_PASSWORD);
+    assert_eq!(sw.data.len(), NONCE_LEN + 1);
+    assert_ne!(&sw.data[..NONCE_LEN], &NONCE);
+    sw.data[..NONCE_LEN].to_vec()
+}
+
+fn sha256_flow() -> Mock {
+    Mock {
+        method: Some(Method::Sha256),
+        password: b"pw-123".to_vec(),
+        // "pw-123" and its NUL: the fake key's ciphertext size.
+        ..Mock::default()
+    }
+}
+
+#[tokio::test]
+async fn sha256_without_tls_serves_the_key_on_0x01_then_reads_the_ciphertext() {
+    // The client named caching_sha2_password (the greeting's): MySQL 8.4
+    // switches it to sha256_password with a fresh nonce; the client asks
+    // for the key with 0x01, then sends the ciphertext.
+    let mut flow = sha256_flow();
+    let (v, _) = exchange_rsa(
+        &mut flow,
+        false,
+        Some(fake_key()),
+        Some(CACHING_SHA2_PASSWORD),
+        &[1; 32],
+        false,
+        |mut d| async move {
+            let mut c = RawIo::new(&mut d, 2);
+            let nonce = read_sha256_switch(&mut c).await;
+            c.write_packet(Bytes::from_static(&[SHA256_REQUEST_PUBLIC_KEY]))
+                .await
+                .expect("write");
+            let key = c.read_packet().await.expect("read key");
+            assert_eq!(key[0], 0x01);
+            assert_eq!(&key[1..], &FakeKey.public_pem()[..]);
+            c.write_packet(scrambled_with(b"pw-123", &nonce))
+                .await
+                .expect("write");
+        },
+    )
+    .await;
+    assert_eq!(v, AuthVerdict::Accept);
+    assert_eq!(flow.passwords, [b"pw-123".to_vec()]);
+    assert!(
+        flow.fast_nonces.is_empty(),
+        "sha256_password has no fast path"
+    );
+    assert_eq!(flow.decided, [(Outcome::Verified, AuthPath::Sha256)]);
+}
+
+#[tokio::test]
+async fn sha256_takes_a_ciphertext_at_once_and_refuses_a_wrong_one() {
+    for (pw, ok) in [(&b"pw-123"[..], true), (&b"pw-999"[..], false)] {
+        let mut flow = sha256_flow();
+        let (v, _) = exchange_rsa(
+            &mut flow,
+            false,
+            Some(fake_key()),
+            Some(CACHING_SHA2_PASSWORD),
+            &[1; 32],
+            false,
+            |mut d| async move {
+                let mut c = RawIo::new(&mut d, 2);
+                let nonce = read_sha256_switch(&mut c).await;
+                c.write_packet(scrambled_with(pw, &nonce))
+                    .await
+                    .expect("write");
+            },
+        )
+        .await;
+        assert_eq!(v == AuthVerdict::Accept, ok);
+        assert_eq!(flow.passwords, [pw.to_vec()]);
+        let outcome = if ok {
+            Outcome::Verified
+        } else {
+            Outcome::WrongCredentials
+        };
+        assert_eq!(flow.decided, [(outcome, AuthPath::Sha256)]);
+    }
+}
+
+#[tokio::test]
+async fn sha256_over_tls_reads_the_clear_password() {
+    let mut flow = sha256_flow();
+    let (v, _) = exchange(
+        &mut flow,
+        true,
+        Some(CACHING_SHA2_PASSWORD),
+        &[1; 32],
+        false,
+        |mut d| async move {
+            let mut c = RawIo::new(&mut d, 2);
+            let _ = read_sha256_switch(&mut c).await;
+            c.write_packet(Bytes::from_static(b"pw-123\0"))
+                .await
+                .expect("write");
+        },
+    )
+    .await;
+    assert_eq!(v, AuthVerdict::Accept);
+    assert_eq!(flow.passwords, [b"pw-123".to_vec()]);
+    assert_eq!(flow.decided, [(Outcome::Verified, AuthPath::Sha256)]);
+}
+
+#[tokio::test]
+async fn sha256_without_tls_never_reads_a_clear_password_or_runs_without_a_key() {
+    // A clear-text password without TLS: refused unchecked (the TLS hint).
+    let mut flow = sha256_flow();
+    let (v, _) = exchange_rsa(
+        &mut flow,
+        false,
+        Some(fake_key()),
+        Some(CACHING_SHA2_PASSWORD),
+        &[1; 32],
+        false,
+        |mut d| async move {
+            let mut c = RawIo::new(&mut d, 2);
+            let _ = read_sha256_switch(&mut c).await;
+            c.write_packet(Bytes::from_static(b"a-longer-password\0"))
+                .await
+                .expect("write");
+        },
+    )
+    .await;
+    assert!(matches!(v, AuthVerdict::Refuse(_)));
+    assert!(flow.passwords.is_empty());
+    assert_eq!(flow.decided, [(Outcome::NeedsTls, AuthPath::Sha256)]);
+    // No key on the listener: the key request is refused the same way.
+    let mut flow = sha256_flow();
+    let (v, _) = exchange(
+        &mut flow,
+        false,
+        Some(CACHING_SHA2_PASSWORD),
+        &[1; 32],
+        false,
+        |mut d| async move {
+            let mut c = RawIo::new(&mut d, 2);
+            let _ = read_sha256_switch(&mut c).await;
+            c.write_packet(Bytes::from_static(&[SHA256_REQUEST_PUBLIC_KEY]))
+                .await
+                .expect("write");
+        },
+    )
+    .await;
+    assert!(matches!(v, AuthVerdict::Refuse(_)));
+    assert!(flow.passwords.is_empty());
+    assert_eq!(flow.decided, [(Outcome::NeedsTls, AuthPath::Sha256)]);
+}
+
+#[tokio::test]
+async fn sha256_empty_password_is_one_nul() {
+    let mut flow = Mock {
+        method: Some(Method::Sha256),
+        ..Mock::default()
+    };
+    let (v, _) = exchange_rsa(
+        &mut flow,
+        false,
+        Some(fake_key()),
+        Some(CACHING_SHA2_PASSWORD),
+        &[0],
+        false,
+        |mut d| async move {
+            let mut c = RawIo::new(&mut d, 2);
+            let _ = read_sha256_switch(&mut c).await;
+            c.write_packet(Bytes::from_static(&[0]))
+                .await
+                .expect("write");
+        },
+    )
+    .await;
+    assert_eq!(v, AuthVerdict::Accept);
+    assert_eq!(flow.passwords, [Vec::<u8>::new()]);
+    assert_eq!(flow.decided, [(Outcome::Verified, AuthPath::Empty)]);
 }

@@ -14,7 +14,7 @@ use crate::{Options, Reason};
 /// What the checks found.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Analysis {
-    /// Why the function can't run in MariaDB; empty when it can.
+    /// Why the function has no compiled form; empty when it has one.
     pub reasons: Vec<Reason>,
     /// Warnings.
     pub lints: Vec<Reason>,

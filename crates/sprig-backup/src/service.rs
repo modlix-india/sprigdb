@@ -86,6 +86,11 @@ pub struct ServiceConfig {
     /// Whether this node leads a unit; `None`: the engine's own view (a
     /// unit it doesn't replicate, or one it leads).
     pub leads: Option<LeadsFn>,
+    /// Whether `default_location` is this node's own directory (no shared
+    /// location configured): a replica here that doesn't lead a tenant's
+    /// unit then keeps no archive floor for a tenant archiving there, as
+    /// it can never read that archive's head (SE1536).
+    pub default_is_local: bool,
 }
 
 impl std::fmt::Debug for ServiceConfig {
@@ -95,6 +100,7 @@ impl std::fmt::Debug for ServiceConfig {
             .field("default_location", &self.default_location)
             .field("tick", &self.tick)
             .field("archive", &self.archive)
+            .field("default_is_local", &self.default_is_local)
             .finish_non_exhaustive()
     }
 }
@@ -233,6 +239,16 @@ impl BackupService {
         Ok(x)
     }
 
+    /// Whether a replica here that doesn't lead `tenant`'s units can read
+    /// its archive's head: not when the tenant archives to the default
+    /// location and that is this node's own directory (SE1536).
+    fn heads_here(&self, tenant: u64) -> bool {
+        !self.inner.cfg.default_is_local
+            || self
+                .policy(tenant)
+                .is_ok_and(|p| !p.location.trim().is_empty())
+    }
+
     fn enabled_target(&self, tenant: u64) -> Result<Option<Arc<dyn BackupTarget>>> {
         if self.policy(tenant)?.enabled {
             self.target(tenant).map(Some)
@@ -252,6 +268,7 @@ impl BackupService {
             &|t| self.enabled_target(t),
             i.keys.as_ref(),
             &|u| self.leads(u),
+            &|t| self.heads_here(t),
             force,
         );
         self.mark_groups();

@@ -87,7 +87,8 @@
                     "bolt": {"$ref": "#/$defs/clientCertMode"},
                     "kafka": {"$ref": "#/$defs/clientCertMode"},
                     "amqp": {"$ref": "#/$defs/clientCertMode"},
-                    "amqps": {"$ref": "#/$defs/clientCertMode"}
+                    "amqps": {"$ref": "#/$defs/clientCertMode"},
+                    "native": {"$ref": "#/$defs/clientCertMode"}
                   }
                 }
               }
@@ -113,7 +114,8 @@
             "bolt": {"$ref": "#/$defs/listener"},
             "kafka": {"$ref": "#/$defs/listener"},
             "amqp": {"$ref": "#/$defs/listener"},
-            "amqps": {"$ref": "#/$defs/listener"}
+            "amqps": {"$ref": "#/$defs/listener"},
+            "native": {"$ref": "#/$defs/listener"}
           }
         }
       }

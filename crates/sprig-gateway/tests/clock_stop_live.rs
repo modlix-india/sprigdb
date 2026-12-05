@@ -362,8 +362,9 @@ fn set_skew(ms: i64) {
 #[ignore = "live: needs a 3-gateway engine stack (tools/live/stack.sh up 3)"]
 async fn a_node_beyond_the_clock_bound_stops_serving_and_comes_back() {
     // Setup through gateway 1 (handed to the tenant's leader at login).
-    // replication.max_offset_ms keeps its default, 250.
-    stack(&["setdc", "replication.global_snapshot", "-"], &[]);
+    // replication.max_offset_ms keeps its default, 250. The setting is on
+    // by default (SE1614): the first phase turns it off.
+    stack(&["setdc", "replication.global_snapshot", "false"], &[]);
     let mut c1 = Conn::new(opts(1, DB).db_name(None::<String>))
         .await
         .unwrap();

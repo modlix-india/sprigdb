@@ -1661,7 +1661,7 @@ async fn read_inherited(e: &Env, db: &str) -> Result<(), Vec<String>> {
 /// another definer (the share's dropped creator: every read failing with
 /// 1449; the child's account: 1356) is re-pointed at the gateway's start,
 /// and by the drift sweep while it runs (`SPRIG_TEST_RLSI_SWEEP_SECS`:
-/// the deployment's `auth.reconcile_interval_seconds`).
+/// the sweep's period on a MariaDB-backed deployment, seconds).
 #[ignore = "live: needs SPRIG_TEST_RLSI_MYSQL, SPRIG_TEST_RLSI_MARIADB, SPRIG_TEST_RLSI_HTTP, ...; tools/live/README.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn share_views_survive_restarts() {

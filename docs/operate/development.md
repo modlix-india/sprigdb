@@ -82,21 +82,56 @@ sprigctl tenant settings acme [--all]                # the tenant's own rows; --
 
 ## Local environment
 
-For an engine-only stack (etcd, a controller and one to five gateways, no MariaDB), use `tools/live/stack.sh`; see the [Quick start](../get-started/quick-start.md) and [Deploy with Docker Compose](deploy-compose.md#engine-only-stack). `tools/live/stack.sh tenant acme sprig-dev-app` makes tenant `acme` with the login `acme.app`; `tools/live/stack.sh env acme sprig-dev-app` prints every address.
-
-The listeners take TLS `optional` with the development certificate in `deploy/compose/gateway-certs/` (made once with `openssl`, git-ignored; see the Quick start). A first `caching_sha2_password` login over plaintext needs TLS once (no RSA key exchange); after a TLS login the account's fast-auth entry lets plaintext logins through.
+`tools/live/stack.sh` runs a local stack: etcd in a container, and a controller and one to five gateways on the host, each gateway with its own engine directory. With three or more gateways, every tenant's data is copied between them over Raft. See also the [Quick start](../get-started/quick-start.md).
 
 ```sh
-mysql -h 127.0.0.1 -P 45106 -u acme.app -psprig-dev-app --ssl-mode=VERIFY_IDENTITY --ssl-ca=deploy/compose/gateway-certs/ca.pem
-mysql -h 127.0.0.1 -P 45106 -u acme.app -psprig-dev-app --ssl-mode=DISABLED
+cargo build -p sprigdb -p sprigctl          # target/debug/sprigdb, sprigctl
+tools/live/stack.sh up 3                    # etcd, the controller, gateways 1 to 3
+tools/live/stack.sh tenant acme             # tenant acme, login acme.app / sprig-live-app
+tools/live/stack.sh tenant shop pw-1 acme   # tenant shop, a child of acme, login shop.app / pw-1
+tools/live/stack.sh env acme                # every address, as VAR=value lines
+tools/live/stack.sh stop gw2                # stop one gateway (start, kill for kill -9)
+tools/live/stack.sh ctl node list           # sprigctl against this stack's controller
+tools/live/stack.sh setdc api.stream.heartbeat_seconds 1   # a dc-scope setting (JSON value; - deletes it)
+tools/live/stack.sh down                    # stop; purge also deletes target/live-stack
+```
+
+Ports are on 127.0.0.1 from a base `B` of 45000 (`SPRIG_LIVE_PORT`):
+
+| Process | Ports |
+|---|---|
+| etcd | `B`+79 |
+| Controller | Admin API `B`+80, telemetry `B`+81 |
+| Gateway `n` (1 to 5) | Bolt `B`+100n, HTTP +1, Kafka +2, peer +3, MongoDB +4, AMQP +5, MySQL +6, MariaDB +7, Redis +9; Raft `B`+70+n; telemetry `B`+90+n |
+
+So gateway 1's MySQL port is 45106. Tenant ids start at `B` × 1,000,000.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SPRIG_LIVE_BIN` | `target/debug` | Where `sprigdb` and `sprigctl` are |
+| `SPRIG_LIVE_STATE` | `target/live-stack` | Logs, engine directories and configs |
+| `SPRIG_LIVE_PORT` | `45000` | The port base |
+| `LIVE_PREFIX` | `sprig-live-$USER` | Prefix of the etcd container's name |
+| `SPRIG_LIVE_PLACEMENT` | unset | `on`: each tenant's unit only on the three nodes its descriptor names (`SPRIGDB_ENGINE_PLACEMENT`); unset, every node holds every unit |
+| `SPRIG_LIVE_WORKER` | unset | `1`: `up` also starts a worker, for sinks and scheduled jobs |
+
+The stack turns on the Redis, HTTP, MongoDB, Kafka, AMQP and Bolt listeners (HTTPS and AMQPS stay off), and turns self-fencing off. Use it only for development and tests: its passwords are fixed and public, etcd is one plaintext member, and the processes run from your build directory with no supervisor.
+
+Studio's end-to-end tests run on this stack: `tools/live/studio-e2e.sh up` starts it with the HTTP listener at 127.0.0.1:18080 (TLS off; browsers treat loopback as a secure context) and AMQP at 127.0.0.1:18682, and `tools/live/studio-e2e.sh setup` adds the sample data and named operators. Then open <http://127.0.0.1:18080/studio> and sign in as `acme.app`. See [Studio](../tools/studio.md).
+
+The MySQL, MariaDB, Redis, MongoDB and Bolt listeners take TLS `optional` with the development certificate in `deploy/compose/gateway-certs/` (made once with `openssl`, git-ignored; see the Quick start); HTTP, Kafka and AMQP run without TLS. A first `caching_sha2_password` login over plaintext needs TLS or the gateway's RSA key (`mysql --get-server-public-key`; MariaDB's clients fetch it by themselves); after that the account's fast-auth entry lets plaintext logins through.
+
+```sh
+mysql -h 127.0.0.1 -P 45106 -u acme.app -psprig-live-app --ssl-mode=VERIFY_IDENTITY --ssl-ca=deploy/compose/gateway-certs/ca.pem
+mysql -h 127.0.0.1 -P 45106 -u acme.app -psprig-live-app --ssl-mode=DISABLED
 docker run --rm -v "$PWD/deploy/compose/gateway-certs/ca.pem:/ca.pem:ro" mariadb:11.8 \
-    mariadb -h host.docker.internal -P 45107 -u acme.app -psprig-dev-app --ssl-ca=/ca.pem -e 'SELECT @@version_comment'
+    mariadb -h host.docker.internal -P 45107 -u acme.app -psprig-live-app --ssl-ca=/ca.pem -e 'SELECT @@version_comment'
 ```
 
 On Docker Desktop a container reaches the host as `host.docker.internal` (the certificate names it); `--network host` with 127.0.0.1 works only where host networking is enabled. The MariaDB 11.8 client verifies the server certificate by default, so give it `--ssl-ca`, or `--disable-ssl-verify-server-cert`, or `--skip-ssl`.
 
 ## Integration tests
 
-Integration tests use `sprig-testkit`. They are ignored by default (`#[ignore = "live: needs …"]`, naming the variables they read), and fail rather than skip when run with `--ignored` without those variables. `tools/live/run.sh` starts what each suite needs (the engine-only stack, reference servers in containers), sets its variables and runs it; [tools/live/README.md](../../tools/live/README.md) lists the suites and the variables of the tests that run on their own.
+Integration tests use `sprig-testkit`. They are ignored by default (`#[ignore = "live: needs …"]`, naming the variables they read), and fail rather than skip when run with `--ignored` without those variables. `tools/live/run.sh` starts what each suite needs (the local stack, reference servers in containers), sets its variables and runs it; [tools/live/README.md](../../tools/live/README.md) lists the suites and the variables of the tests that run on their own.
 
-With `SPRIG_TEST_DOCKER=1`, tests may start their own containers: clock-skew tests start throwaway MariaDB containers with `libfaketime` preloaded, from an image (`sprigdb-mariadb-faketime:<tag>`) they build once, which needs the network (faultd can't move one container's wall clock, see `sprig_testkit::faults::faketime`). `deploy/compose/compose.yaml` keeps the test kit's fault-injection (`faults`: toxiproxy, faultd) and Elle (`elle`) containers. `SPRIG_TEST_STRICT=1` turns a skip into a failure, as in CI; `SPRIG_TEST_KEEP=1` leaves Compose projects that tests start running after the test. CI runs in stages (`.github/workflows/ci.yml`): S0 (format, no design-book references, clippy, the workspace tests, the generated reference pages, `cargo deny`, Compose files, alert rules, dashboards and Studio's checks) on every push and pull request; S1's simulations and fuzz smoke on pull requests, `main`, weekly and on demand; and S1's live suites on the engine-only stack (`tools/live`), on demand and weekly.
+With `SPRIG_TEST_DOCKER=1`, tests may start their own containers: the test kit's clock-skew tests start throwaway MariaDB reference-server containers with `libfaketime` preloaded, from an image (`sprigdb-mariadb-faketime:<tag>`) they build once, which needs the network (faultd can't move one container's wall clock, see `sprig_testkit::faults::faketime`). `deploy/compose/compose.yaml` keeps the test kit's fault-injection (`faults`: toxiproxy, faultd) and Elle (`elle`) containers. `SPRIG_TEST_STRICT=1` turns a skip into a failure, as in CI; `SPRIG_TEST_KEEP=1` leaves Compose projects that tests start running after the test. CI runs in stages (`.github/workflows/ci.yml`): S0 (format, no design-book references, clippy, the workspace tests, the generated reference pages, `cargo deny`, Compose files, alert rules, dashboards and Studio's checks) on every push and pull request; S1's simulations and fuzz smoke on pull requests, `main`, weekly and on demand; and S1's live suites on the local stack (`tools/live`), on demand and weekly.

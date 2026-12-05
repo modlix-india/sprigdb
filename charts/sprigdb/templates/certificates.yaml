@@ -1,6 +1,11 @@
 {{- /* cert-manager Certificates from the DC's intermediate CA. */}}
 {{- if .Values.tls.enabled }}
 {{- $roles := dict "controller" "720h" "worker" "720h" "etcd-dc" "2160h" "etcd-global" "2160h" "gateway" "24h" }}
+{{- /* The storage engine nodes (node.yaml) serve clients and the peer
+     service as the gateways do. */}}
+{{- if .Values.node.enabled }}
+{{- $_ := set $roles "node" "24h" }}
+{{- end }}
 {{- range $role, $life := $roles }}
 ---
 apiVersion: cert-manager.io/v1
@@ -11,7 +16,7 @@ metadata:
 spec:
   secretName: sprigdb-{{ $role }}-tls
   duration: {{ $life }}
-  {{- if eq $role "gateway" }}
+  {{- if or (eq $role "gateway") (eq $role "node") }}
   renewBefore: 8h
   subject: {organizations: [sprigdb], organizationalUnits: [gateway]}
   commonName: sprig-gateway
@@ -31,6 +36,10 @@ spec:
     # Each gateway's registered address, where the peer service is
     # reached (gateway.yaml).
     - "*.sprigdb-gateway-pods.{{ $.Release.Namespace }}.svc"
+    {{- end }}
+    {{- if eq $role "node" }}
+    # Each node's registered address, <pod>.sprigdb-node-pods (node.yaml).
+    - "*.sprigdb-node-pods.{{ $.Release.Namespace }}.svc"
     {{- end }}
   issuerRef: {{- toYaml $.Values.tls.issuerRef | nindent 4 }}
 {{- end }}

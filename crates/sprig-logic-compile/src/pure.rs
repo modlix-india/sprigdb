@@ -124,6 +124,24 @@ pub fn str_lit(s: &str) -> String {
     format!("_utf8mb4'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// ASCII-only case mapping (Lua 5.1's `string.upper` and `lower` in the C
+/// locale): one case-sensitive `REPLACE` per letter, so other letters keep
+/// their case and the expression stays pure.
+#[must_use]
+pub fn ascii_case(x: &str, upper: bool) -> String {
+    // The empty text stays empty (`REPLACE` of `''` may be `NULL`).
+    let mut s = x.to_owned();
+    for c in b'a'..=b'z' {
+        let (from, to) = if upper {
+            (c, c.to_ascii_uppercase())
+        } else {
+            (c.to_ascii_uppercase(), c)
+        };
+        s = format!("REPLACE({s}, '{}', '{}')", char::from(from), char::from(to));
+    }
+    format!("(CASE WHEN {x} = '' THEN '' ELSE {s} END)")
+}
+
 fn bin_str(x: &str) -> String {
     format!("CONVERT({x} USING utf8mb4) COLLATE utf8mb4_bin")
 }
@@ -373,7 +391,7 @@ impl Cx<'_> {
                 Ty::Int,
             ),
             Builtin::AsciiUpper | Builtin::AsciiLower => Sql::new(
-                crate::plsql::ascii_case(&one(&v)?.text, b == Builtin::AsciiUpper),
+                ascii_case(&one(&v)?.text, b == Builtin::AsciiUpper),
                 Ty::Str,
             ),
             Builtin::Upper => Sql::new(format!("UPPER({})", one(&v)?.text), Ty::Str),

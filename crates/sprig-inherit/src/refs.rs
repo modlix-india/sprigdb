@@ -1,7 +1,7 @@
 //! The reference index's operations ([`crate::links`]), and the index as
 //! records of the tree root's catalog.
 //!
-//! A tenant whose catalog is records only (no `t<id>_sprig` schema) keeps
+//! A tenant's catalog is records only, and it keeps
 //! the index as unversioned rows of its catalog records, each operation in
 //! a short engine transaction of its own, outside catalog versions (as the
 //! `inherit_refs` table's statements were autocommitted):

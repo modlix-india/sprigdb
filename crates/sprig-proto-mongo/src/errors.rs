@@ -53,13 +53,19 @@ impl MongoError {
     }
 
     /// The reply document: `{ok: 0, errmsg, code, codeName[, errorLabels]}`.
+    /// A code with no name of its own is `Location<code>`, as MongoDB
+    /// names its assertion codes (`Location51091`).
     #[must_use]
     pub fn to_doc(&self) -> Document {
+        let name = match self.code_name() {
+            "Location" => format!("Location{}", self.code),
+            n => n.to_owned(),
+        };
         let mut d = doc! {
             "ok": 0.0,
             "errmsg": self.message.clone(),
             "code": self.code,
-            "codeName": self.code_name(),
+            "codeName": name,
         };
         if let Some(x) = &self.extra {
             for (k, v) in x.iter() {
@@ -72,13 +78,14 @@ impl MongoError {
         d
     }
 
-    /// A write error entry for `writeErrors` at `index`.
+    /// A write error entry for `writeErrors` at `index`: `{index, code,
+    /// errmsg}` and the extra fields (`errInfo`, `keyPattern`, ...), with
+    /// no `codeName`, as MongoDB's write commands answer.
     #[must_use]
     pub fn write_error(&self, index: usize) -> Document {
         let mut d = doc! {
             "index": i32::try_from(index).unwrap_or(i32::MAX),
             "code": self.code,
-            "codeName": self.code_name(),
             "errmsg": self.message.clone(),
         };
         if let Some(x) = &self.extra {
@@ -209,6 +216,8 @@ pub fn code_name(code: i32) -> &'static str {
         136 => "CappedPositionLost",
         139 => "JSInterpreterFailure",
         146 => "ExceededMemoryLimit",
+        166 => "CommandNotSupportedOnView",
+        168 => "InvalidPipelineOperator",
         186 => "ClientMetadataCannotBeMutated",
         189 => "PrimarySteppedDown",
         225 => "TransactionTooOld",
@@ -220,6 +229,7 @@ pub fn code_name(code: i32) -> &'static str {
         263 => "OperationNotSupportedInTransaction",
         280 => "ChangeStreamFatalError",
         286 => "ChangeStreamHistoryLost",
+        291 => "NoQueryExecutionPlans",
         292 => "QueryExceededMemoryLimitNoDiskUseAllowed",
         323 => "APIStrictError",
         411 => "QueryRejectedBySettings",
@@ -233,6 +243,7 @@ pub fn code_name(code: i32) -> &'static str {
         11602 => "InterruptedDueToReplStateChange",
         13435 => "NotPrimaryNoSecondaryOk",
         13436 => "NotPrimaryOrSecondary",
+        40415 => "IDLUnknownField",
         // SprigDB's own codes: their codeName from the registry.
         39000..=39999 => u16::try_from(code)
             .ok()
@@ -265,5 +276,18 @@ mod tests {
             .to_doc();
         assert_eq!(d.get_array("errorLabels").unwrap().len(), 1);
         assert_eq!(code_name(39630), "SprigCursorLimit");
+    }
+
+    #[test]
+    fn location_codes_and_write_errors() {
+        let d = MongoError::new(51091, "Regular expression is invalid").to_doc();
+        assert_eq!(d.get_str("codeName").unwrap(), "Location51091");
+        let w = MongoError::new(code::DUPLICATE_KEY, "E11000")
+            .with_extra(doc! {"keyValue": {"_id": 1}})
+            .write_error(3);
+        assert_eq!(
+            w.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["index", "code", "errmsg", "keyValue"]
+        );
     }
 }

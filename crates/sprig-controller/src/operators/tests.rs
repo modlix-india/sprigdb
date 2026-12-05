@@ -529,13 +529,44 @@ async fn dc_operators_stay_in_their_dcs() {
         ga.authorize(&pa, &Method::GET, "/admin/v1/operators:whoami", None, None)
             .is_ok()
     );
-    // On dc-b: reads, cluster work, its own drain, dc and cluster settings.
+    // Nor another DC's nodes and units (SE1885): dc-a's controller holds
+    // dc-a's.
+    for path in [
+        "/admin/v1/nodes/1:drain",
+        "/admin/v1/units/acme:move",
+        "/admin/v1/units/acme:home",
+    ] {
+        let err = ga
+            .authorize(&pa, &Method::POST, path, None, None)
+            .unwrap_err();
+        assert_eq!(code_of(&err), SprigCode::OperatorForbidden, "{path}");
+    }
+    // On dc-b: reads, its nodes, units and balancer, its own drain, dc and
+    // cluster settings.
     let pb = gb.authenticate(&headers(&session)).await.unwrap();
     let ok = |m: Method, path: &str, body: Option<Value>| {
         gb.authorize(&pb, &m, path, None, body.as_ref())
     };
     assert!(ok(Method::GET, "/admin/v1/tenants", None).is_ok());
-    assert!(ok(Method::POST, "/admin/v1/clusters/dc-b-c1:drain", None).is_ok());
+    assert!(ok(Method::GET, "/admin/v1/nodes", None).is_ok());
+    assert!(ok(Method::GET, "/admin/v1/balancer/units", None).is_ok());
+    for m in ["drain", "undrain", "remove", "restore"] {
+        let path = format!("/admin/v1/nodes/7:{m}");
+        assert!(ok(Method::POST, &path, None).is_ok(), "{path}");
+    }
+    assert!(ok(Method::POST, "/admin/v1/units/acme:move", None).is_ok());
+    assert!(ok(Method::POST, "/admin/v1/units/acme:home", None).is_ok());
+    assert!(ok(Method::POST, "/admin/v1/balancer/units", None).is_ok());
+    // The MariaDB-era areas are no longer a DC operator's.
+    for path in [
+        "/admin/v1/clusters/dc-b-c1:drain",
+        "/admin/v1/mover/jobs",
+        "/admin/v1/txns/x:commit",
+    ] {
+        let err = ok(Method::POST, path, None).unwrap_err();
+        assert_eq!(code_of(&err), SprigCode::OperatorForbidden, "{path}");
+        assert!(err.message.contains("nodes, units and balancer"), "{err}");
+    }
     assert!(ok(Method::POST, "/admin/v1/dcs/dc-b:drain", None).is_ok());
     assert!(ok(Method::POST, "/admin/v1/dcs/dc-a:drain", None).is_err());
     assert!(ok(Method::POST, "/admin/v1/tenants", None).is_err());
@@ -637,19 +668,26 @@ async fn dc_operators_stay_in_their_dcs() {
     );
     let pt = gb.authenticate(&headers(&t.token)).await.unwrap();
     assert!(
-        gb.authorize(
-            &pt,
-            &Method::POST,
-            "/admin/v1/clusters/dc-b-c1:drain",
-            None,
-            None
-        )
-        .is_ok()
+        gb.authorize(&pt, &Method::POST, "/admin/v1/nodes/7:drain", None, None)
+            .is_ok()
     );
     assert!(
         gb.authorize(&pt, &Method::POST, "/admin/v1/tenants", None, None)
             .is_err()
     );
+    // A platform operator is unchanged: every area, on every DC's controller.
+    for g in [&ga, &gb] {
+        for (m, path) in [
+            (Method::POST, "/admin/v1/nodes/7:drain"),
+            (Method::POST, "/admin/v1/units/acme:move"),
+            (Method::POST, "/admin/v1/balancer/units"),
+            (Method::POST, "/admin/v1/tenants"),
+            (Method::POST, "/admin/v1/dcs/dc-a:drain"),
+            (Method::PUT, "/admin/v1/settings/k"),
+        ] {
+            assert!(g.authorize(&root, &m, path, None, None).is_ok(), "{path}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -476,6 +476,9 @@ pub async fn run(ctx: RoleContext) -> Result<()> {
             Arc::clone(&engine),
             stop.clone(),
         );
+        // Validations of collections: the document store's write hook runs
+        // them, their reads in sessions as their definers (ER-906).
+        exec::engine_seam::doc_init(Arc::clone(t), Arc::clone(&login), Arc::clone(&engine));
         // Logic schedules of engine databases, run on the tenant's leader.
         let _schedules = engine_schedules::spawn(
             Arc::clone(t),

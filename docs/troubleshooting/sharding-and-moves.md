@@ -7,9 +7,9 @@ sidebar:
 
 # Shard split and merge problems
 
-This page covers table splits and merges on SprigDB's storage engine. (The mover of the earlier MariaDB-based layout, which moved tenants and shards between MariaDB clusters, was removed.)
+This page covers table splits and merges. For units that move between nodes, see [Clusters](../operate/clusters.md#units).
 
-## Splits and merges on the storage engine
+## Splits and merges
 
 An operator starts a split or merge with `sprigctl shard split` or `shard merge`, against the gateway that leads the tenant's unit; see [Shards and table groups](../concepts/shards-and-table-groups.md#splitting-a-table).
 
@@ -31,6 +31,5 @@ sprigctl --endpoint https://node1.example.com:8443 shard list 42   # jobs and ea
 
 - [Shards and table groups](../concepts/shards-and-table-groups.md)
 - [Sharding in SQL](../sql/sharding.md)
-- [Backups](../operate/backups-and-moves.md)
-- [Sharding advisor](../performance/sharding-advisor.md)
+- [Clusters](../operate/clusters.md)
 - [Reading SprigDB errors](reading-errors.md)

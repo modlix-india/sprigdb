@@ -17,7 +17,8 @@
 //! - [`pipeline`]: aggregation over the store;
 //! - [`cmd`]: the MongoDB commands, answered as reply documents;
 //! - [`ttl`]: the TTL sweeper;
-//! - [`guard`]: row-level security, applied by the store.
+//! - [`guard`]: row-level security, applied by the store;
+//! - [`hook`]: code bound to a collection's writes (`CREATE VALIDATION`).
 
 // One shape per match arm reads better here than `if let ... else`.
 #![allow(clippy::single_match_else)]
@@ -27,6 +28,7 @@ pub mod bulk;
 pub mod catalog;
 pub mod cmd;
 pub mod guard;
+pub mod hook;
 pub mod keys;
 pub mod layout;
 pub mod pipeline;
@@ -511,6 +513,8 @@ pub struct DocStore {
     vectors: std::sync::OnceLock<Arc<dyn vector::VectorHost>>,
     /// The node's full-text indexes of collections (`$text`).
     texts: std::sync::OnceLock<Arc<dyn text::TextHost>>,
+    /// The node's write hook ([`hook::WriteHook`]).
+    hook: std::sync::OnceLock<Arc<dyn hook::WriteHook>>,
 }
 
 impl std::fmt::Debug for DocStore {
@@ -542,6 +546,7 @@ impl DocStore {
             generations: Mutex::new(HashMap::new()),
             vectors: std::sync::OnceLock::new(),
             texts: std::sync::OnceLock::new(),
+            hook: std::sync::OnceLock::new(),
         }
     }
 
@@ -1273,10 +1278,19 @@ impl DocStore {
         let Some(c) = self.coll(tenant, name)? else {
             return Err(MongoError::new(
                 code::NAMESPACE_NOT_FOUND,
-                format!("ns does not exist: {name}"),
+                "ns does not exist",
             ));
         };
         let mut meta = c.meta.clone();
+        // Validation options (checked by the caller): MongoDB keeps the
+        // level and the action once any of the three is set.
+        meta.options = crate::validate::coll_mod_options(&meta.options, body);
+        meta.validator = meta
+            .options
+            .get_document("validator")
+            .ok()
+            .map(crate::filter::parse)
+            .transpose()?;
         let mut out = Document::new();
         for (k, v) in body {
             match k.as_str() {
@@ -1290,16 +1304,14 @@ impl DocStore {
                 | "$readPreference"
                 | "apiVersion"
                 | "apiStrict"
-                | "apiDeprecationErrors" => {}
+                | "apiDeprecationErrors"
+                // Validation options: set above.
+                | "validator"
+                | "validationLevel"
+                | "validationAction" => {}
                 "changeStreamPreAndPostImages" => {
                     check_pre_post(v)?;
                     meta.options.insert(k.clone(), v.clone());
-                }
-                "validator" | "validationLevel" | "validationAction" => {
-                    meta.options.insert(k.clone(), v.clone());
-                    if k == "validator" {
-                        meta.validator = v.as_document().map(crate::filter::parse).transpose()?;
-                    }
                 }
                 "index" => {
                     let d = v.as_document().ok_or_else(|| {

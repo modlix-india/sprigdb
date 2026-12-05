@@ -25,6 +25,26 @@ pub struct Re {
     pub re: regex::Regex,
 }
 
+/// PCRE's text for the commonest pattern errors (MongoDB's regexes are
+/// PCRE's), from the `regex` crate's.
+fn pcre_message(e: &str) -> Option<&'static str> {
+    [
+        ("unclosed group", "missing closing parenthesis"),
+        ("unopened group", "unmatched closing parenthesis"),
+        (
+            "unclosed character class",
+            "missing terminating ] for character class",
+        ),
+        (
+            "repetition operator missing expression",
+            "quantifier does not follow a repeatable item",
+        ),
+    ]
+    .iter()
+    .find(|(k, _)| e.contains(k))
+    .map(|(_, m)| *m)
+}
+
 impl Re {
     /// Compiles a MongoDB regex.
     ///
@@ -37,9 +57,10 @@ impl Re {
                 'i' | 'm' | 's' | 'x' => flags.push(o),
                 'u' => {}
                 _ => {
+                    // MongoDB's text starts with a blank.
                     return Err(MongoError::new(
                         51108,
-                        format!("invalid flag in regex options: {o}"),
+                        format!(" invalid flag in regex options: {o}"),
                     ));
                 }
             }
@@ -49,8 +70,16 @@ impl Re {
         } else {
             format!("(?{flags}){pattern}")
         };
-        let re = regex::Regex::new(&src)
-            .map_err(|e| MongoError::new(51091, format!("Regular expression is invalid: {e}")))?;
+        let re = regex::Regex::new(&src).map_err(|e| {
+            let e = e.to_string();
+            MongoError::new(
+                51091,
+                format!(
+                    "Regular expression is invalid: {}",
+                    pcre_message(&e).unwrap_or(&e)
+                ),
+            )
+        })?;
         Ok(Self {
             pattern: pattern.to_owned(),
             options: options.to_owned(),
@@ -296,6 +325,13 @@ pub fn parse(filter: &Document) -> Result<Pred, MongoError> {
                 }
                 "expr" => {
                     check_vars(v, &mut Vec::new())?;
+                    // An operator MongoDB doesn't know fails the parse.
+                    if let Some(op) = crate::agg::unknown_operator(v) {
+                        return Err(MongoError::new(
+                            168,
+                            format!("Unrecognized expression '{op}'"),
+                        ));
+                    }
                     all.push(Pred::Expr(v.clone()));
                 }
                 "jsonSchema" => {
@@ -435,7 +471,10 @@ fn parse_ops(d: &Document) -> Result<Vec<FieldOp>, MongoError> {
                     && e.keys().all(|k| {
                         k.starts_with('$')
                             && !is_dbref_field(k)
-                            && !matches!(k.as_str(), "$and" | "$or" | "$nor" | "$expr")
+                            && !matches!(
+                                k.as_str(),
+                                "$and" | "$or" | "$nor" | "$expr" | "$jsonSchema"
+                            )
                     });
                 if e.contains_key("$where") {
                     return Err(bad("$where can only be applied to the top-level document"));

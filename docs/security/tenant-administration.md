@@ -172,7 +172,7 @@ sprigctl logout
 The roles:
 
 - `platform_operator` may do everything.
-- `dc_operator` acts only on its data centres' controllers, and its writes are limited to clusters, jobs, moves, in-doubt transactions, recommendations, drains of its data centres, and data-centre and cluster settings.
+- `dc_operator` acts only on its data centres' controllers, and its writes are limited to those data centres' engine nodes (drain, undrain, remove, restore), units (move, home) and balancer, jobs, recommendations, drains of its data centres, and data-centre and cluster settings.
 
 A login session lasts `operators.session_hours` (12). After `operators.lockout_failures` (5) failed logins in a row, an operator is locked for `operators.lockout_minutes` (15). Operators issue scoped tokens for automation with `sprigctl token create`; see [API keys and tokens](api-keys-and-tokens.md).
 

@@ -39,7 +39,7 @@
 //!
 //! ```sh
 //! tools/live/stack.sh up && tools/live/stack.sh tenant acme sprig-dev-app
-//! export SPRIG_TEST_NATIVE_PARITY=127.0.0.1:45106,127.0.0.1:45108   # 3306 persona, native
+//! export SPRIG_TEST_NATIVE_PARITY=127.0.0.1:45106,127.0.0.1:45110   # 3306 persona, native
 //! cargo test -p sprig-gateway --test native_parity_live -- --ignored --nocapture
 //! ```
 //!

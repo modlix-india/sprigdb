@@ -43,6 +43,8 @@ mod schedule;
 mod trigger;
 mod validation;
 
+pub(crate) use validation::{DocHook, doc_init, doc_sql_error};
+
 tokio::task_local! {
     /// The routines running on this task, outermost first (recursion).
     static STACK: RefCell<Vec<String>>;

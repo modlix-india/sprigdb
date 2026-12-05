@@ -189,7 +189,6 @@ async fn abort_trigger_rollout(
     let mut conn = records.begin(tenant).await?;
     let n = sprig_logic::messages::rollout_change(
         &mut *conn,
-        "",
         module,
         name,
         rollout::RolloutOp::Abort,

@@ -395,7 +395,7 @@ impl HealthEnv for ControllerHealth {
 
     async fn events(&self, _since_ms: u64) -> Result<Vec<Event>> {
         // The controller has no events of its own: DC failover records and
-        // mover jobs went with the tenant DC failover and sprig-mover in P3
+        // mover jobs went with the tenant DC failover and the MariaDB mover in P3
         // slice 13.
         Ok(Vec::new())
     }

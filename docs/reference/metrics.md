@@ -9,7 +9,7 @@ source: the metric macros in the source tree, and docs/metrics-help.toml
 
 Every metric SprigDB records, as exported on each process's telemetry port (`/metrics`, Prometheus text) and through OTLP. Counters end in `_total`; durations are histograms in seconds.
 
-440 metrics in 54 groups.
+442 metrics in 55 groups.
 
 ## `sprig_advisor_*`
 
@@ -238,6 +238,12 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_docs_search_seconds` | histogram | `mode` | sprig-gateway | Duration of docs searches on this gateway; `mode` is `hybrid` (full-text and embedding), `keyword` (full-text only) or `sql` (a statement on the `sprig_docs` database). Unit: seconds. |
 | `sprig_docs_search_total` | counter | `result` | sprig-gateway | Docs searches and `sprig_docs` statements; `result` is `ok`, `empty`, `invalid`, `refused` (a write), `unavailable` (no docs pack, or SQL over `sprig_docs` on an engine node) or `error`. Unit: count. |
 
+## `sprig_feed_*`
+
+| Metric | Type | Labels | Recorded by | Description |
+|---|---|---|---|---|
+| `sprig_feed_offsets_exhausted_total` | counter | - | sprig-streams | Changes of a tenant with split tables that its Kafka change topics or triggers couldn't number: more than 4,194,304 committed in one millisecond (`ER_SPRIG_FEED_OFFSETS_EXHAUSTED`, SE1688). Should stay at 0. Unit: count. |
+
 ## `sprig_gateway_*`
 
 | Metric | Type | Labels | Recorded by | Description |
@@ -358,6 +364,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 
 | Metric | Type | Labels | Recorded by | Description |
 |---|---|---|---|---|
+| `sprig_kafka_change_lag_records` | gauge | `group`, `object`, `tenant` | sprig-gateway | Changes of a table that a Kafka consumer group hasn't read yet from its change topic: the table's changes after the group's committed offset, counted every 30 s by the node leading the tenant, up to 1,000,000. Kafka's own record lag means nothing on a change topic after its tenant's first split (SE1688); this one does. `tenant`, `group`, `object` (the table's object number). Unit: changes. |
 | `sprig_kafka_fetch_bytes_total` | counter | - | sprig-proto-kafka | Record bytes returned to Kafka consumers by fetch requests. Unit: bytes. |
 | `sprig_kafka_group_rebalances_total` | counter | - | sprig-proto-kafka | Kafka consumer-group rebalances (generation changes). Unit: count. |
 | `sprig_kafka_produce_wait_seconds` | histogram | - | sprig-proto-kafka | Time Kafka produce requests waited for their records' offsets. Unit: seconds. |
@@ -460,7 +467,7 @@ Every metric SprigDB records, as exported on each process's telemetry port (`/me
 | `sprig_node_clock_offset_seconds` | gauge | - | sprig-gateway | How far this node's clock is from the other nodes' (the median of what each other node measures, absolute). Above half of replication.max_offset_ms it warns; above 80% it leads no units (and, with replication.global_snapshot on, serves nothing: `sprig_node_clock_not_serving`). Unit: seconds. |
 | `sprig_node_clock_refused_total` | counter | `what` | sprig-gateway | Requests this node refused with 38702 (ER_SPRIG_CLOCK_OFFSET) while it served nothing because of its clock; `what` is `statement` (refused at admission), `unit_peer` (a read for another node's transaction) or `kafka` (a Kafka request naming an engine topic, answered NOT_LEADER_OR_FOLLOWER). Sessions closed at their safe point instead are counted in `sprig_node_sessions_closed_clock_total`. Unit: count. |
 | `sprig_node_direct_connections_total` | counter | `protocol` | sprig-gateway | Client connections whose tenant this node served itself after their login named it (no hand-off); `protocol` is the listener's protocol. With `sprig_node_forwarded_connections_total` it gives the forwarded ratio. Unit: count. |
-| `sprig_node_forwarded_connections_total` | counter | `protocol`, `result` | sprig-gateway | Client connections this node handed to the node leading their tenant's unit at the login message (`NodeForward.Splice` on the peer listener); `protocol` is the listener's protocol, `result` is `ok`, `unreachable`, `refused` or `redirect_loop`. Unit: count. |
+| `sprig_node_forwarded_connections_total` | counter | `protocol`, `result` | sprig-gateway | Client connections this node handed to the node leading their tenant's unit at the login message (`NodeForward.Splice` on the peer listener); `protocol` is the listener's protocol, `result` is `ok`, `unreachable`, `refused` or `redirect_loop`, or `moved` for a session the serving node moved to the tenant's new leader and this node followed there (SE1537). Unit: count. |
 | `sprig_node_leader_transfers_total` | counter | `reason` | sprig-gateway | Unit leaderships this node handed to another voter because it is draining, stopping, its clock is out of bounds or a planned replica move takes the unit off it; `reason` is `drain`, `clock` or `move`. Unit: count. |
 | `sprig_node_leaders` | gauge | - | sprig-gateway | Engine units this node leads. Unit: units. |
 | `sprig_node_leadership_requests_declined_total` | counter | - | sprig-gateway | Requests for a unit's leadership this node, leading the unit, declined because the asking replica (its preferred leader, a home after `unit home`) lagged by more than 1024 entries or needed a snapshot: a transfer then could not finish within an election timeout and would refuse every write meanwhile. The replica asks again, at most every 8 s, once caught up (SE826). Rising while a unit stays away from its home: that copy is not catching up. Unit: count. |

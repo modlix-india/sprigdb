@@ -124,7 +124,7 @@ impl fmt::Display for JobState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobClass {
-    /// The mover's copies. No job has this class since sprig-mover went
+    /// The mover's copies. No job has this class since the MariaDB mover went
     /// (P3 slice 13); kept so stored jobs and workers' slot reports still
     /// decode. No per-cluster limit.
     Copy,

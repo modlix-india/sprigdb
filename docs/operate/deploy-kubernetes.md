@@ -9,7 +9,7 @@ sidebar:
 
 The Helm chart in `charts/sprigdb/` installs one SprigDB data centre into one Kubernetes cluster. Install it once per data centre, each in its own Kubernetes cluster.
 
-Every install has etcd, the controllers, a gateway Deployment and workers. Tenants' data lives on the storage-engine nodes, a part of the chart that is off by default: turn it on with `node.enabled: true` (see [Storage-engine nodes](#storage-engine-nodes)). The chart no longer has a Kubernetes operator or MariaDB cluster pools. The rest of this page, from [Before you install](#before-you-install) on, describes the parts every install has.
+Every install has etcd, the controllers, a gateway Deployment and workers. Tenants' data lives on the storage-engine nodes, a part of the chart that is off by default: turn it on with `node.enabled: true` (see [Storage-engine nodes](#storage-engine-nodes)). The rest of this page, from [Before you install](#before-you-install) on, describes the parts every install has.
 
 ## Storage-engine nodes
 
@@ -30,7 +30,7 @@ With `node.enabled: true` the chart adds a StatefulSet, `sprigdb-node`, of stora
 
 Pods are spread over hosts (required) and zones (preferred). The StatefulSet's update strategy is `OnDelete`, so whoever drives an upgrade replaces pods one at a time, for example with `sprigctl node rollout`. A stopping pod hands the units it leads to other voters on `SIGTERM`. A pod gone longer than `replication.dead_node_minutes` has its units copied to the other nodes.
 
-The engine nodes aren't covered by the chart's smoke test yet (see [What has been tested on a cluster](#what-has-been-tested-on-a-cluster)).
+The chart's smoke test covers one engine node; more than one replica with TLS on isn't proven yet (see [What has been tested on a cluster](#what-has-been-tested-on-a-cluster)).
 
 ## Before you install
 
@@ -46,7 +46,7 @@ You need:
 | A `sprigdb` image in a registry the cluster can pull from | named in `image.repository` and `image.tag` |
 | A storage class for etcd's and the engine nodes' volumes | |
 
-The chart installs neither cert-manager nor trust-manager. Build the image with `deploy/compose-vm/build-image.sh <tag>` or `docker build -f deploy/compose-vm/Dockerfile`, push it, and set `image.repository` and `image.tag` to it.
+The chart installs neither cert-manager nor trust-manager. The image needs `sprigdb` and `sprigctl` in `/usr/bin/` and a `/bin/sh`, which the pods start the binary through: build both binaries for Linux (`cargo build --release -p sprigdb -p sprigctl`), copy them into a small Debian-based image with CA certificates, push it, and set `image.repository` and `image.tag` to it.
 
 ## What the chart installs
 
@@ -64,7 +64,6 @@ The chart installs neither cert-manager nor trust-manager. Build the image with 
 | Headless Service | `sprigdb-worker-telemetry` | The workers' telemetry port, 9180 |
 | ConfigMaps | `sprigdb-controller`, `-gateway`, `-worker` | Each role's `sprigdb.toml` |
 | Secret | `sprigdb-admin-token` | The Admin API's bearer token, generated once and kept across upgrades and uninstalls |
-| Secret | `sprigdb-gateway-backends` | The secret every gateway derives tenant users' MariaDB passwords from; generated once and kept |
 | cert-manager Certificates | `sprigdb-<role>-tls` | One per role (below) |
 | Job | `sprigdb-settings-<revision>` | After every install and upgrade: registers the DC with its tags and applies `settings` |
 | PodDisruptionBudgets | etcd, controller, gateway | `maxUnavailable: 1` each |
@@ -99,11 +98,11 @@ Every SprigDB pod runs as a non-root user (65532) with a read-only root file sys
 | `gateway.autoscaling.maxReplicas` | int | `30` | |
 | `gateway.autoscaling.targetCPUUtilizationPercentage` | int | `60` | The autoscaler's CPU target |
 | `gateway.service.type` | string | `LoadBalancer` | `LoadBalancer`, `NodePort` or `ClusterIP` |
-| `gateway.listeners.<name>.enabled` | bool | `false` | Turns on an optional client listener: `mongo`, `redis`, `bolt`, `kafka`, `amqp` (without TLS) or `amqps` (over TLS). See [Client listeners and TLS](#client-listeners-and-tls) |
-| `gateway.listeners.<name>.port` | int | 27017, 6379, 7687, 9092, 5672, 5671 | The listener's port, in the same order |
+| `gateway.listeners.<name>.enabled` | bool | `false` | Turns on an optional client listener: `mongo`, `redis`, `bolt`, `kafka`, `amqp` (without TLS), `amqps` (over TLS) or `native` (the [SprigDB native protocol](../connect/native.md), TLS required). See [Client listeners and TLS](#client-listeners-and-tls) |
+| `gateway.listeners.<name>.port` | int | 27017, 6379, 7687, 9092, 5672, 5671, 54726 | The listener's port, in the same order |
 | `gateway.clientTls.secretName` | string | `""` | A `kubernetes.io/tls` Secret with the certificate clients see. Empty: nothing is mounted |
 | `gateway.clientTls.mountPath` | string | `/etc/sprigdb/client-tls` | Where that Secret is mounted in the gateways |
-| `gateway.clientTls.clientCert.default` | string | `"off"` | Client certificates on every TLS listener (`mysql`, `mariadb`, `https`, `mongo`, `redis`, `bolt`, `kafka`, `amqps`): `"off"`, `optional` or `required`. Quote `"off"`; a bare `off` is read as false, which the chart also treats as off. See [Client certificates](#client-certificates) |
+| `gateway.clientTls.clientCert.default` | string | `"off"` | Client certificates on every TLS listener (`mysql`, `mariadb`, `https`, `mongo`, `redis`, `bolt`, `kafka`, `amqps`, `native`): `"off"`, `optional` or `required`. Quote `"off"`; a bare `off` is read as false, which the chart also treats as off. See [Client certificates](#client-certificates) |
 | `gateway.clientTls.clientCert.listeners.<name>` | string | none | One listener's mode, overriding `default`. The only way to set `http` and `amqp`, whose TLS is off by default |
 | `gateway.clientTls.clientCa.secretName`, `.configMap` | string | `""` | A Secret, or a ConfigMap (such as a trust-manager bundle), holding the PEM CAs that sign client certificates. Required when any listener isn't off. Without it, the chart leaves the client-certificate settings alone |
 | `gateway.clientTls.clientCa.key` | string | `ca.crt` | The file in that Secret or ConfigMap |
@@ -122,20 +121,20 @@ Every SprigDB pod runs as a non-root user (65532) with a read-only root file sys
 
 ## What has been tested on a cluster
 
-The chart's smoke test, `deploy/kind/smoke.sh`, installs it on a local kind cluster with TLS on and checks, from pods inside the cluster:
+The chart's smoke test, `deploy/kind/smoke.sh`, installs it on a local kind cluster with TLS on (one engine node, two controllers, one worker; no gateway Deployment) and checks, from pods inside the cluster:
 
 - `helm lint` and `helm template`;
 - the controller StatefulSet, each controller's per-pod Admin address, and the Admin API over HTTPS with `--ca-file`;
-- logins on the MySQL and MariaDB ports;
-- the gateway Service publishing all ten listener ports, with Bolt, Kafka and AMQP clients connecting;
+- the engine node StatefulSet and the node in the registry;
+- a tenant and a login made with `sprigctl`, then logins on the MySQL and MariaDB ports;
+- the node Service publishing all its listener ports, with REST, gRPC, Redis, Bolt, Kafka and AMQP clients connecting, and a `KILL` from another session;
 - required client certificates: a valid certificate is accepted, a missing or foreign one refused;
-- a hand-set `listener.<name>.client_cert` value surviving `helm upgrade`;
-- `/metrics` on the controllers', gateways' and workers' telemetry Services;
-- an upgrade from the earlier chart, whose controllers were a Deployment, with the data kept.
+- a hand-set `listener.<name>.client_cert` value surviving `helm upgrade`, and the node's data kept when its pod is replaced;
+- `/metrics` on the controllers', the node's and the worker's telemetry Services.
 
-Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `mtls`, `metrics`, `upgrade`), and `SMOKE_KEEP=1` keeps the cluster afterwards.
+Run it with `deploy/kind/smoke.sh`; `SMOKE_PHASES` picks a subset of its phases (`lint`, `install`, `admin`, `clients`, `mtls`, `metrics`), and `SMOKE_KEEP=1` keeps the cluster afterwards. `deploy/kind/image/build.sh` packs Linux `sprigdb` and `sprigctl` binaries into the image it uses.
 
-Not covered by that test: cert-manager itself (the test uses stand-ins), the storage-engine nodes, and MongoDB clients.
+Not covered by that test: cert-manager itself (the test uses stand-ins), more than one engine node, and MongoDB clients.
 
 ## Install
 
@@ -185,7 +184,7 @@ kubectl -n sprigdb get configmap sprigdb-ca-bundle -o jsonpath='{.data.ca\.crt}'
 sprigctl --endpoint https://sprigdb-controller.sprigdb.svc:7480 --ca-file ca.crt --token-file admin.token node list
 ```
 
-With `tls.enabled` (the default), the Admin API is HTTPS, and every client in the chart checks it against the CA bundle. Its certificate names the in-cluster Service, so map `sprigdb-controller.sprigdb.svc` to `127.0.0.1` in `/etc/hosts` while you use the port forward, or set `controller.adminApi.tlsSecret` to a certificate that also names `localhost`. The API is protected by the bearer token and the network policy; reach it only through a port forward. Create named operators next, as in [Deploy with Docker Compose](deploy-compose.md#first-operator-and-tenants): the bootstrap token stops working once the first operator logs in.
+With `tls.enabled` (the default), the Admin API is HTTPS, and every client in the chart checks it against the CA bundle. Its certificate names the in-cluster Service, so map `sprigdb-controller.sprigdb.svc` to `127.0.0.1` in `/etc/hosts` while you use the port forward, or set `controller.adminApi.tlsSecret` to a certificate that also names `localhost`. The API is protected by the bearer token and the network policy; reach it only through a port forward. Create named operators next, as in [sprigctl](../tools/sprigctl.md#the-first-operator): the bootstrap token stops working once the first operator logs in.
 
 ### Further data centres
 
@@ -263,7 +262,7 @@ helm upgrade sprigdb charts/sprigdb -n sprigdb -f values-fra1.yaml --set image.t
 
 - Deployments and StatefulSets roll one pod at a time within the PodDisruptionBudgets. A gateway being replaced turns `/readyz` off, keeps serving for `gateway.drain_lb_delay_seconds` (10 seconds) so the Service stops sending it connections, closes its listeners, and gives open sessions up to `gateway.drain_timeout_seconds` (30 seconds); its pod's grace period is 90 seconds.
 - The settings Job runs again after each upgrade and re-applies `settings`.
-- The admin token and the gateways' backend secret are kept (`helm.sh/resource-policy: keep`), so upgrades and reinstalls don't change them.
+- The admin token is kept (`helm.sh/resource-policy: keep`), so upgrades and reinstalls don't change it.
 - From a chart version whose controllers were a Deployment, `helm upgrade` replaces the `sprigdb-controller` Deployment with a StatefulSet of the same name; see [Upgrades](upgrades.md#kubernetes).
 
 See [Upgrades](upgrades.md) for the order of roles and catalog migrations.
@@ -274,6 +273,7 @@ Every pod serves `/metrics` on 9180. With `monitoring.serviceMonitor: true` the 
 
 | Role | Service |
 |---|---|
+| Engine nodes | `sprigdb-node-pods` (with `node.enabled`) |
 | Gateways | `sprigdb-gateway-health` |
 | Controllers | `sprigdb-controller-pods` |
 | Workers | `sprigdb-worker-telemetry` |
@@ -284,7 +284,7 @@ Load the alert rules in `deploy/alerts/` and the dashboards in `deploy/dashboard
 
 ## Related
 
-- [Deploy with Docker Compose](deploy-compose.md)
+- [Deploy on VMs](deploy-vms.md)
 - [Clusters](clusters.md)
 - [Data centres](data-centres.md)
 - [Failover](failover.md)

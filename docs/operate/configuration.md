@@ -69,7 +69,7 @@ Rules:
 - The value is read as a TOML value when it parses as one (`0`, `true`, `["a", "b"]`, `{ k = "v" }`), and as a string otherwise. So a list or a table must be written in TOML syntax.
 - The section is everything up to the first underscore after `SPRIGDB_`; the rest is the field. `SPRIGDB_CONTROLLER_ADMIN_TOKEN_FILE` sets `[controller] admin_token_file`.
 - A field whose value is a table, such as `[gateway] listen_override`, is replaced whole by its variable: entries the variable leaves out are not kept from the file.
-- `[recovery]` has no environment override. Set it in the file.
+- `[recovery]` has no environment override (and nothing reads it; see below).
 - Variables for any other section are ignored.
 
 The storage engine's settings aren't fields of `sprigdb.toml`: a gateway reads its `SPRIGDB_ENGINE_*` variables (and `SPRIGDB_BACKUP_*`) from the environment directly. See [Deploy on VMs](deploy-vms.md#storage-engine-nodes).
@@ -118,9 +118,9 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 | Field | Type | Default | Environment | Meaning |
 |---|---|---|---|---|
 | `worker_threads` | integer | `0` | `SPRIGDB_GATEWAY_WORKER_THREADS` | Runtime threads; `0` means one per CPU. |
-| `login_mode` | `catalog` | `catalog` | `SPRIGDB_GATEWAY_LOGIN_MODE` | Where logins come from: tenants and their users, with logical database names. `accounts_file` (a fixed list of logins on MariaDB clusters) is no longer supported: a gateway set to it, or with `accounts_file` set and no `login_mode`, stops at start with 39998. |
-| `accounts_file` | path | none | `SPRIGDB_GATEWAY_ACCOUNTS_FILE` | No longer supported (see `login_mode`); leave unset. |
-| `backends_file` | path | none | `SPRIGDB_GATEWAY_BACKENDS_FILE` | Earlier MariaDB layout only. In `catalog` mode, the TOML file naming the MariaDB account tenant sessions run as: a `[per_user]` secret from which each user's own backend account password is derived, or a `[default]` account, or `[tenants.<name>]` entries. Read at start. A verified login with no matching entry fails with 39998. |
+| `login_mode` | `catalog` | `catalog` | `SPRIGDB_GATEWAY_LOGIN_MODE` | Where logins come from: tenants and their users, with logical database names. `catalog` is the only mode: a gateway set to `accounts_file`, or with `accounts_file` set and no `login_mode`, stops at start with 39998. |
+| `accounts_file` | path | none | `SPRIGDB_GATEWAY_ACCOUNTS_FILE` | Not supported (see `login_mode`); leave unset. |
+| `backends_file` | path | none | `SPRIGDB_GATEWAY_BACKENDS_FILE` | Not read. The field is still accepted, so an old file doesn't stop the gateway, but the gateway logs a warning at start (`[gateway] backends_file is no longer read`) and ignores it. Remove it. |
 | `listen_override` | table | `{}` | `SPRIGDB_GATEWAY_LISTEN_OVERRIDE` | Per listener name, an address that replaces the data centre's `listener.<name>.bind` for this process only, such as `{ mysql = "127.0.0.1:23306" }`. For a second gateway on one host. |
 | `workload_key_file` | path | none | `SPRIGDB_GATEWAY_WORKLOAD_KEY_FILE` | The file of versioned master secrets (`<version> <64 hex digits>` per line) that sealed query-parameter samples are encrypted under. Unset: no parameter samples are captured; statistics continue. Use the same file as the controllers. |
 | `workload_capture_off` | bool | `false` | `SPRIGDB_GATEWAY_WORKLOAD_CAPTURE_OFF` | Turns workload capture off on this gateway. A kill switch; automatic indexing then sees nothing from it. |
@@ -136,7 +136,7 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 |---|---|---|---|---|
 | `worker_threads` | integer | `0` | `SPRIGDB_CONTROLLER_WORKER_THREADS` | Runtime threads; `0` means one per CPU. |
 | `bootstrap` | bool | `false` | `SPRIGDB_CONTROLLER_BOOTSTRAP` | When the global tier has no deployment yet, write the first data centre's records (`system.deployment_id`, the DC record as `active`, the tenant id counter). Later starts only verify the id. Set it on the first data centre's controllers. |
-| `global_candidate` | bool | `false` | `SPRIGDB_CONTROLLER_GLOBAL_CANDIDATE` | Also campaign for global leader, which runs the DC failover decision and the DC lifecycle. Set it on controllers in data centres that hold global etcd voters. |
+| `global_candidate` | bool | `false` | `SPRIGDB_CONTROLLER_GLOBAL_CANDIDATE` | Also campaign for global leader, which runs the DC lifecycle (activating joining DCs, retiring drained ones). Set it on controllers in data centres that hold global etcd voters. |
 | `admin_addr` | socket address | `127.0.0.1:7480` | `SPRIGDB_CONTROLLER_ADMIN_ADDR` | Where the Admin API (REST under `/admin/v1/`) is served. Port `0` picks a free port. |
 | `admin_advertise` | text | the bound address | `SPRIGDB_CONTROLLER_ADMIN_ADVERTISE` | The address gateways and `sprigctl` reach the Admin API at, when it differs from the bound one. |
 | `admin_token_file` | path | none | `SPRIGDB_CONTROLLER_ADMIN_TOKEN_FILE` | The bearer token Admin API calls must present. Required when `admin_addr` isn't a loopback address. Once named operators exist, this token is refused with 39310 unless `admin_token_break_glass` is on. |
@@ -147,11 +147,11 @@ This process's identity for mutual TLS between SprigDB processes. Optional; when
 | `gateway_token_file` | path | none | `SPRIGDB_CONTROLLER_GATEWAY_TOKEN_FILE` | The credential gateways present for their own calls. Accepted only on the tenant routes Studio reads and acts through (indexes, recommendations, explanations, decisions, workload). It is the service identity named `gateway`. |
 | `service_token_files` | table | `{}` | `SPRIGDB_CONTROLLER_SERVICE_TOKEN_FILES` | Named service identities, each a file holding the secret one gateway presents: `{ gw-fra1 = "/etc/sprigdb/gw-fra1.token" }`. The name is recorded in the audit. |
 | `dc_operator_token_file` | path | none | `SPRIGDB_CONTROLLER_DC_OPERATOR_TOKEN_FILE` | The token of this data centre's operators, for approvals at the `dc` level. |
-| `internal_addr` | socket address | `127.0.0.1:0` | `SPRIGDB_CONTROLLER_INTERNAL_ADDR` | Where the controller serves its internal services to gateways, workers and other data centres' controllers: permits, peer pings, failover observations and promotion calls. Port `0` picks a free port. In a real deployment, bind a reachable address. |
+| `internal_addr` | socket address | `127.0.0.1:0` | `SPRIGDB_CONTROLLER_INTERNAL_ADDR` | Where the controller serves its internal services to gateways, workers and other data centres' controllers: write permits and peer pings. Port `0` picks a free port. In a real deployment, bind a reachable address. |
 | `internal_advertise` | text | the bound address | `SPRIGDB_CONTROLLER_INTERNAL_ADVERTISE` | The address others reach `internal_addr` at, when it differs (a published port, a proxy). |
 | `internal_tls` | bool | `false` | `SPRIGDB_CONTROLLER_INTERNAL_TLS` | Serve the internal services over mutual TLS with `[tls]`; every client must present a certificate `[tls] ca` signed. Needs `[tls]`. |
 | `workload_key_file` | path | none | `SPRIGDB_CONTROLLER_WORKLOAD_KEY_FILE` | The same master-secret file as the gateways'. Automatic-index validation opens the parameter samples it replays with it; without it validation falls back to estimates and a canary. |
-| `autoindex_test_clock_file` | path | none | `SPRIGDB_CONTROLLER_AUTOINDEX_TEST_CLOCK_FILE` | Testing only: a file of whole seconds by which the automatic-indexing clock runs ahead. Leave unset in production. |
+| `autoindex_test_clock_file` | path | none | `SPRIGDB_CONTROLLER_AUTOINDEX_TEST_CLOCK_FILE` | Accepted but not read: nothing uses it now. Leave unset. |
 | `smtp_password_file` | path | none | `SPRIGDB_CONTROLLER_SMTP_PASSWORD_FILE` | Password for `approvals.smtp_username`, for approval e-mails. |
 | `smtp_ca_file` | path | none | `SPRIGDB_CONTROLLER_SMTP_CA_FILE` | CA (PEM) for the SMTP server's certificate instead of the built-in roots. |
 | `smtp_client_cert_file` | path | none | `SPRIGDB_CONTROLLER_SMTP_CLIENT_CERT_FILE` | Client certificate chain (PEM) offered to the SMTP server. |
@@ -187,18 +187,11 @@ See [Audit](../security/audit.md).
 
 ### `[recovery]`
 
-Used by workers that extract a diverged former writer's transactions (`sprigctl cluster extract`). No environment override.
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `extract_dir` | path | none | The local directory sealed extracts are written under. |
-| `extract_key_file` | path | none | The master keyring file (`<version> <64 hex digits>` per line). Each tenant's extract key is derived from it, so one tenant's extract opens with nothing else. |
-
-Without both, extract jobs fail with the reason, and rebuilding a diverged node waits for an operator (or `--no-extract`). See [Failover](failover.md).
+Accepted but not read: no process uses `extract_dir` or `extract_key_file` now. The section is still parsed, so an old file doesn't stop the process. Remove it. No environment override.
 
 ## Secret files
 
-Every secret in `sprigdb.toml` is a path to a file, never the secret itself: tokens, passwords, keys and keyrings. Keep these files readable only by the user SprigDB runs as. Credentials for MariaDB's system accounts are not in `sprigdb.toml` at all: cluster records name them by reference (`file:<path>` or `env:<name>`), and only controllers and workers resolve them. See [Clusters](clusters.md).
+Every secret in `sprigdb.toml` is a path to a file, never the secret itself: tokens, passwords, keys and keyrings. Keep these files readable only by the user SprigDB runs as.
 
 ## Process settings and live settings
 

@@ -253,8 +253,7 @@ impl PassSession {
                 || on_db(Action::AlterRoutine);
             (admin, admin || on_db(Action::Execute))
         };
-        let catalog_schema = sprig_common::names::SchemaName::catalog(tenant).to_string();
-        let store = sprig_logic::LogicStore::new(&catalog_schema);
+        let store = sprig_logic::LogicStore::new();
         let subject = if let Some((d, program)) = draft {
             if !may_create {
                 return Err(denied(&user, &row.name));
@@ -346,13 +345,6 @@ impl PassSession {
             deployed_tier: subject.deployed_tier.clone(),
             ..Report::default()
         };
-        if subject.deployed_tier.as_deref() == Some("mariadb") {
-            report.notes.push(
-                "the version is compiled into MariaDB; the test ran its source on the engine tier, \
-                 which the differential suite holds to the same answers"
-                    .to_owned(),
-            );
-        }
         if matches!(subject.kind.as_str(), "trigger" | "validation") {
             report
                 .notes

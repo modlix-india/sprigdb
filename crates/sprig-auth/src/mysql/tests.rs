@@ -149,6 +149,7 @@ pub(crate) struct World {
 /// 10 svc@% "pw", `api_key` only
 /// 11 dual@% "pw", `caching_sha2_password` and native verifiers
 /// 12 subj@% "pw", REQUIRE SUBJECT '/CN=alice' AND ISSUER '/CN=ca'
+/// 13 s256@% "pw", `IDENTIFIED WITH sha256_password`
 /// and tenant `susp` (43, suspended) with 1 carol@% "pw".
 pub(crate) fn world(policy: FixedPolicy) -> World {
     world_at(policy, None)
@@ -201,6 +202,9 @@ pub(crate) fn world_at(
         r.require_tls = RequireTls::X509;
         r.require_subject = Some("/CN=alice".into());
         r.require_issuer = Some("/CN=ca".into());
+    });
+    add(13, "s256", "%", b"pw", &|r| {
+        r.plugin = "sha256_password".into();
     });
     vs.push(sha2(11, 1, Slot::Secondary, b"old-pw"));
     vs.push(sha2(12, 1, Slot::History, b"ancient"));
@@ -393,6 +397,14 @@ pub(crate) async fn run_first(
                             m.push(0);
                             m
                         }
+                        // Over TLS, the password itself.
+                        "sha256_password" if tls => {
+                            let mut m = pw.clone();
+                            m.push(0);
+                            m
+                        }
+                        // Without TLS, ask for the key (0x01).
+                        "sha256_password" => vec![0x01],
                         _ => caching_sha2_scramble(&pw, nonce).to_vec(),
                     };
                     io.write_packet(Bytes::from(reply)).await.unwrap();
@@ -1167,4 +1179,59 @@ fn certificate_clauses_are_checked_alike() {
     assert!(!certificate_ok(&r, true, Some(&dn)), "ISSUER differs");
     r.require_issuer = Some("/CN=Acme CA".into());
     assert!(certificate_ok(&r, true, Some(&dn)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_login_never_fills_the_fast_cache() {
+    let w = world(FixedPolicy::default());
+    let cache = w.svc.fast_cache();
+    // The right password, refused after the check: a locked account, an
+    // expired password; and a wrong password.
+    for (login, pw, code) in [
+        ("acme.locked", &b"pw"[..], 3118),
+        ("acme.expired", b"pw", 1862),
+        ("acme.alice", b"wrong", 1045),
+    ] {
+        let r = run(&w.svc, req(login), pw).await;
+        assert_eq!(r.seen, [FULL], "{login}");
+        assert_eq!(err(&r.verdict).code, code, "{login}");
+        assert!(cache.is_empty(), "{login} filled the fast cache");
+    }
+    // An accepted full login fills it.
+    let r = run(&w.svc, req("acme.alice"), b"pw").await;
+    assert_eq!(r.verdict, AuthVerdict::Accept);
+    assert_eq!(cache.len(), 1);
+    // FLUSH PRIVILEGES empties the tenant's entries: the full path again.
+    crate::fast_cache::flush_tenant(ACME);
+    assert!(cache.is_empty());
+    let plain = LoginRequest {
+        tls: false,
+        ..req("acme.alice")
+    };
+    let r = run(&w.svc, plain, b"pw").await;
+    assert_eq!(r.seen, [FULL]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sha256_password_account_sends_its_password_every_time() {
+    let w = world(FixedPolicy::default());
+    for _ in 0..2 {
+        let r = run(&w.svc, req("acme.s256"), b"pw").await;
+        assert_eq!(r.verdict, AuthVerdict::Accept);
+        // Switched to sha256_password with a fresh nonce; no fast path,
+        // even after an accepted login.
+        assert_eq!(r.seen.len(), 1);
+        assert!(r.seen[0].starts_with(b"\xfesha256_password\0"));
+    }
+    let r = run(&w.svc, req("acme.s256"), b"wrong").await;
+    assert_eq!(err(&r.verdict).code, 1045);
+    // Without TLS and without a key on the listener: the key request is
+    // refused with the TLS hint, the password never sent.
+    let plain = LoginRequest {
+        tls: false,
+        ..req("acme.s256")
+    };
+    let r = run(&w.svc, plain, b"pw").await;
+    assert_eq!(err(&r.verdict).code, 1045);
+    assert!(err(&r.verdict).message.contains("TLS"));
 }

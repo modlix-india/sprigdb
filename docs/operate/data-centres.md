@@ -9,7 +9,7 @@ sidebar:
 
 A data centre (DC) is a site with its own storage-engine nodes (gateways), controllers, workers and etcd. Every tenant has one **home DC**, where its data is written. SprigDB measures the latency between DCs and places new tenants in a DC their residency allows.
 
-A tenant's data stays in its home DC. Moving a tenant's home to another DC, standby copies in other DCs and failing a tenant over to another DC are **planned for N3**, the engine's cross-DC release; the earlier MariaDB-based versions of them were removed.
+A tenant's data stays in its home DC. Moving a tenant's home to another DC, standby copies in other DCs and failing a tenant over to another DC are **planned for N3**, the cross-DC release.
 
 This page covers the two etcd tiers, registering and draining DCs, tenant homes and latency.
 
@@ -106,7 +106,7 @@ leader:        ctl-a (token 12, build 0.0.1)
 | `draining` | Takes no new tenants; still serves the ones homed there |
 | `retired` | Empty and out of service |
 
-The states `suspect`, `failed` and `returning` belonged to DC failover, which is planned for N3; no DC enters them now. Only `active`, `joining` and `draining` DCs grant write permits to their gateways and workers. See [Failover](failover.md).
+The states `suspect`, `failed` and `returning` are for DC failover, which is planned for N3; no DC enters them now. Only `active`, `joining` and `draining` DCs grant write permits to their gateways and workers. See [Failover](failover.md).
 
 ## Drain a DC
 
@@ -126,7 +126,7 @@ When you create a tenant, SprigDB homes it in the **least busy DC** its residenc
 score(dc) = 0.4 × storage_spare + 0.4 × cpu_spare + 0.2 × connections_spare
 ```
 
-with the weights from `placement.least_busy_weights`; ties go to the lower DC id. A DC with an active storage-engine node can take tenants. Only DCs that have been `active` for `recovery.stability_minutes` (60) count, unless none has, as in a new deployment. When no DC has published its load yet, the tenant is homed in the DC of the controller you called if its residency allows that DC, and creation fails with 39525 `ER_SPRIG_NO_DC_CAPACITY` if not. Spare capacity from the engine nodes' own load isn't measured yet, so every engine DC scores the same today.
+with the weights from `placement.least_busy_weights`; ties go to the lower DC id. A DC with an active storage-engine node can take tenants. Only DCs that have been `active` for `recovery.stability_minutes` (60) count, unless none has, as in a new deployment. When no DC has published its load yet, the tenant is homed in the DC of the controller you called if its residency allows that DC, and creation fails with 39525 `ER_SPRIG_NO_DC_CAPACITY` if not. Spare capacity from the engine nodes' own load isn't measured yet, so every DC scores the same today.
 
 A child tenant's residency lies within its parent's, so its home must be one of the parent's allowed DCs. See [Residency](../security/residency.md).
 

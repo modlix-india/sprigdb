@@ -195,6 +195,26 @@ pub trait Host: Send {
         ))
     }
 
+    /// Up to `per` of the newest records of each of the `partitions`
+    /// partitions of engine stream `db`.`stream` (id `stream_id`), read
+    /// with the session's rights, positions untouched (`TEST SINK`).
+    ///
+    /// # Errors
+    /// The stream log's or the read's; by default, that this host has none.
+    async fn sample_stream(
+        &mut self,
+        _db: &str,
+        _stream: &str,
+        _stream_id: u64,
+        _partitions: u32,
+        _per: usize,
+    ) -> Result<Vec<crate::model::SinkRecord>> {
+        Err(err(
+            SprigCode::SinkOptionInvalid,
+            "this gateway can't read streams for TEST SINK",
+        ))
+    }
+
     /// Whether the user may `DELETE` (consume) `db.name` (a queue).
     fn can_delete(&self, db: &str, name: &str) -> bool {
         self.can_select(db, name)
@@ -1045,12 +1065,27 @@ async fn dry_run_rows(
     let env = h.sink_env().ok_or_else(no_env)?;
     let n = sample as usize;
     let records = match &def.source {
+        SourceSpec::Stream {
+            id,
+            name: s,
+            partitions,
+        } => {
+            if !h.can_select(db_name, s) {
+                return Err(err(
+                    SprigCode::SinkPrivilege,
+                    format!("TEST SINK reads stream {s} for you: you need SELECT on it"),
+                ));
+            }
+            let per = crate::probe::per_partition(n, *partitions);
+            let tail = h.sample_stream(db_name, s, *id, *partitions, per).await?;
+            crate::probe::newest(tail, n)
+        }
         SourceSpec::Queue { name: q, .. } => h.sample_queue(db_name, q, n).await?,
         other => {
             return Err(err(
                 SprigCode::SinkOptionInvalid,
                 format!(
-                    "TEST SINK samples queue sources; this sink reads {}",
+                    "TEST SINK samples stream and queue sources; this sink reads {}",
                     other.kind()
                 ),
             ));

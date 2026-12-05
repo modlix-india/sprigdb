@@ -178,7 +178,8 @@ impl NodeForward for ForwardService {
             open.tls.as_ref().map(tls_info),
             open.resume_json,
             open.from_node,
-        );
+        )
+        .with_can_move(open.can_move);
         if let Err(e) = host
             .listeners
             .serve_forwarded(&open.listener, stream, peer)

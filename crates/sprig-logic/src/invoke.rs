@@ -1,25 +1,17 @@
-//! Calling an engine-tier version: the same `CALL db.name(…)` a compiled version answers.
+//! Calling an engine-tier version: `CALL db.name(…)`, `SELECT db.f(…)`
+//! and the other protocols' calls.
 //!
-//! An engine-tier version's wrapper ([`crate::deploy::engine_wrapper`])
-//! lets MariaDB do what it does for any `CALL`: resolve the name in the
-//! session's schema, check `EXECUTE`, and convert the
-//! arguments to the declared parameter types. It then returns one
-//! **marker** row, `__sprig_engine, module, version, args`, and fails with
-//! 39876. The gateway sees the marker, drops it and the error, runs the
-//! version on the fallback runtime with the caller's session as its `db`,
-//! and answers with the row a compiled wrapper returns: `event`, then
-//! every event's fields, typed as the wrapper types them.
+//! The gateway finds the module the call names in the logic records,
+//! takes its active version (or the one a staged rollout picks), runs it
+//! on the runtime with the caller's session as its `db`, and answers with
+//! one row: `event`, then every event's fields, typed as [`OutTy`] says.
 //!
 //! ```text
-//! client ─ CALL shop.quote(7, 3) ─► gateway ─► MariaDB: wrapper `quote`
-//!   ◄── marker (module 44, version 2, [7, 3]); ERR 39876 ──┘
+//! client ─ CALL shop.quote(7, 3) ─► gateway: module 44 of shop, version 2
 //! gateway: version 44/2 from the cache (else the catalog), KIRun run,
 //!   each Sprig.Db.* statement through the caller's own tenant session
 //! client ◄── event | total ; OK
 //! ```
-//!
-//! A gateway without the runtime passes the marker and 39876 to the
-//! client, which then sees a clear error.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -28,42 +20,18 @@ use serde_json::Value;
 use sprig_common::{Result, SprigCode, SprigError};
 use sprig_logic_js::{ParamTy, Program, ScriptSig};
 
-/// The marker column's name.
-pub const MARKER: &str = "__sprig_engine";
-
-/// What a marker row says.
+/// A call of an engine-tier version: which one, and its arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Marker {
     /// The module.
     pub module_id: u64,
     /// The version.
     pub version: u64,
-    /// The arguments, as MariaDB converted them.
+    /// The arguments.
     pub args: Vec<Value>,
 }
 
-impl Marker {
-    /// Reads a marker row: `__sprig_engine`, `module`, `version`, `args`.
-    #[must_use]
-    pub fn parse(columns: &[String], row: &[Option<String>]) -> Option<Self> {
-        if columns.first().map(String::as_str) != Some(MARKER) || row.len() < 4 {
-            return None;
-        }
-        let module_id = row[1].as_deref()?.parse().ok()?;
-        let version = row[2].as_deref()?.parse().ok()?;
-        let args = match row[3].as_deref() {
-            Some(t) => serde_json::from_str::<Vec<Value>>(t).ok()?,
-            None => Vec::new(),
-        };
-        Some(Self {
-            module_id,
-            version,
-            args,
-        })
-    }
-}
-
-/// An output column's type, as the compiled wrapper types it.
+/// An output column's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutTy {
     /// `event`: `VARCHAR(64)`.
@@ -108,8 +76,7 @@ pub struct EngineVersion {
     pub program: Option<Program>,
     /// The result row's declared columns (see [`EngineVersion::columns_for`]).
     pub columns: Vec<OutCol>,
-    /// `logic_versions.signature` (a compiled trigger's entry is in it,
-    /// [`crate::messages::CompiledEntry`]).
+    /// `logic_versions.signature`.
     pub signature: Value,
 }
 
@@ -177,7 +144,7 @@ impl EngineVersion {
     }
 
     /// The result row for an event and its fields, as text (`None` is
-    /// `NULL`), formatted as MariaDB formats the compiled wrapper's row.
+    /// `NULL`), formatted as MariaDB's text protocol prints them.
     #[must_use]
     pub fn row(&self, event: &str, result: &Value) -> Vec<Option<String>> {
         self.columns
@@ -267,7 +234,7 @@ pub fn mariadb_json(v: &Value) -> String {
     }
 }
 
-/// The wrapper's columns from a version's stored signature: `event`, then
+/// The output columns from a version's stored signature: `event`, then
 /// every event's fields once each, in event order.
 #[must_use]
 pub fn columns(signature: &Value) -> Vec<OutCol> {
@@ -870,25 +837,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn markers_and_rows() {
-        let cols: Vec<String> = ["__sprig_engine", "module", "version", "args"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        let m = Marker::parse(
-            &cols,
-            &[
-                Some("sprig".into()),
-                Some("44".into()),
-                Some("2".into()),
-                Some("[7, \"x\", null]".into()),
-            ],
-        )
-        .unwrap();
-        assert_eq!(m.module_id, 44);
-        assert_eq!(m.args, vec![json!(7), json!("x"), Value::Null]);
-        assert!(Marker::parse(&cols[1..], &[]).is_none());
-
+    fn rows() {
         let sig = json!({"events": [
             {"name": "output", "fields": [{"name": "total", "type": "f64"}, {"name": "n", "type": "i64"}, {"name": "rows", "type": "json"}]},
             {"name": "error", "fields": [{"name": "message", "type": "str"}, {"name": "n", "type": "i64"}]}]});

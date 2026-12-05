@@ -808,10 +808,16 @@ sprig_codes! {
     FeedBadResumeToken = 39801, "ER_SPRIG_FEED_BAD_RESUME_TOKEN", "SprigFeedBadResumeToken", SQLSTATE_GENERAL, false;
     /// A cluster's binlog settings fail the change feed's requirements.
     FeedSourceUnsupported = 39802, "ER_SPRIG_FEED_SOURCE_UNSUPPORTED", "SprigFeedSourceUnsupported", SQLSTATE_GENERAL, false;
+    /// A unit of a split tenant held its merged change feed back past
+    /// `feed.stall_seconds`: the stream ends; resume from its token.
+    FeedStalled = 39803, "ER_SPRIG_FEED_STALLED", "SprigFeedStalled", SQLSTATE_GENERAL, true;
     /// A feed subscription by that name already exists.
     FeedSubscriptionExists = 39804, "ER_SPRIG_FEED_SUBSCRIPTION_EXISTS", "SprigFeedSubscriptionExists", SQLSTATE_GENERAL, false;
     /// No feed subscription by that name.
     FeedSubscriptionNotFound = 39805, "ER_SPRIG_FEED_SUBSCRIPTION_NOT_FOUND", "SprigFeedSubscriptionNotFound", SQLSTATE_GENERAL, false;
+    /// More changes of a split tenant committed in one millisecond than its
+    /// change topic offsets can number (4,194,304).
+    FeedOffsetsExhausted = 39806, "ER_SPRIG_FEED_OFFSETS_EXHAUSTED", "SprigFeedOffsetsExhausted", SQLSTATE_GENERAL, false;
     /// An internal feed consumer is behind all history and must start from
     /// a snapshot.
     FeedSnapshotRequired = 39808, "ER_SPRIG_FEED_SNAPSHOT_REQUIRED", "SprigFeedSnapshotRequired", SQLSTATE_GENERAL, false;
@@ -1453,6 +1459,7 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
         | SprigCode::SearchWaitTimeout
         | SprigCode::SearchIndexNotReady
         | SprigCode::ShardMapUnavailable
+        | SprigCode::FeedStalled
         | SprigCode::IdBlockUnavailable
         | SprigCode::LookupUnavailable
         | SprigCode::MoveSourceDiverged
@@ -1653,6 +1660,7 @@ fn sprig_protocol(code: SprigCode) -> ProtocolError {
         | SprigCode::BoltResultBufferLimit
         | SprigCode::RouterMemoryLimit
         | SprigCode::PlanLimitExceeded
+        | SprigCode::FeedOffsetsExhausted
         | SprigCode::SinkQuota
         | SprigCode::InheritInstanceQuota
         | SprigCode::InheritBroadcastLimit

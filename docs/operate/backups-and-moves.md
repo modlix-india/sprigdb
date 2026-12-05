@@ -7,18 +7,18 @@ sidebar:
 
 # Backups and moves
 
-This page covers backing up a tenant on SprigDB's storage engine and restoring it to a moment, copying a tenant out and back in with `sprigctl tenant export` and `import`, and backing up etcd and the secrets.
+This page covers backing up a tenant and restoring it to a moment, copying a tenant out and back in with `sprigctl tenant export` and `import`, and backing up etcd and the secrets.
 
 | You want to | Use |
 |---|---|
-| A backup of a tenant, and restore to any moment of the last `backup.pitr_days` (restore to a moment not built yet on replicated nodes) | `sprigctl tenant backup`, `backups` and `restore` |
+| A backup of a tenant, and restore to any moment of the last `backup.pitr_days` | `sprigctl tenant backup`, `backups` and `restore` |
 | A portable copy of one tenant, or to clone it into another | `sprigctl tenant export` and `import` |
 | Move one copy of a tenant's data to another node | `sprigctl unit move` ([Clusters](clusters.md#units)) |
 | Recover the control plane | An etcd snapshot |
 
 ## Back up a tenant
 
-Every node backs up the tenants whose data its engine holds:
+Each node backs up the tenants whose units it leads:
 
 - a **daily backup** of each tenant, after `backup.daily_hour` (02:00 UTC), at one point of the tenant's commit log, cut into content-named chunks: chunks that didn't change since the last backup are referenced, not copied;
 - a **continuous archive** of every tenant's commit log, in closed segments.
@@ -32,7 +32,7 @@ sprigctl --endpoint https://node1.example.com:8443 tenant restore acme --to 2026
 sprigctl --endpoint https://node1.example.com:8443 tenant backup-check acme --to -2h
 ```
 
-These commands go to the gateway whose engine holds the tenant (`--endpoint`), which passes tenant lookups and creation on to the controller.
+These commands go to a gateway whose engine holds the tenant (`--endpoint`), which passes tenant lookups and creation on to the controller. A restore runs on the node that leads the target tenant; the gateway forwards it there.
 
 - `restore` creates a new tenant (`--as`, default `<tenant>-restored`) and restores into it the tenant as it stood at `--to`: the newest backup at or before that moment, plus the archived changes up to it. The original tenant isn't touched.
 - `backup-check` rebuilds the tenant as of a moment in a scratch engine on the gateway and prints its checksum, without creating anything.
@@ -51,7 +51,7 @@ All are operator-only. On the node, `SPRIGDB_BACKUP_KEY_FILE` names the installa
 
 **Keep a copy of the backup key off the node.** Backups can't be read without it.
 
-**Not yet on replicated nodes:** the continuous archive, and so restore to a moment, runs only on a node that isn't one of several Raft replicas. On replicated nodes, `sprigctl tenant backup` still takes a backup on demand. The daily backup isn't coordinated between replicas yet: every node that holds a copy of the tenant takes its own, so with the default location (`<engine dir>/backups` on each node) a three-node cluster keeps three daily backups of each tenant.
+**On replicated nodes**, only the node that leads a tenant's unit archives it and takes its daily backup, and a change of leader hands that to the new leader. Give every node the same `SPRIGDB_BACKUP_LOCATION` (or `backup.location`), on object storage or a directory every node mounts, and a copy of the same key file. With the default location, each node's backups stay on its own disk.
 
 ## Export a tenant
 
@@ -70,7 +70,7 @@ sprigctl tenant export acme --to /backups/acme-2026-11-13 \
 | `--tls-ca <file>` | | Verify the gateway's certificate against this CA |
 | `--tls-insecure` | | Accept any certificate (development only) |
 
-Schemas, rows and grants travel through the gateway's normal SQL path, under logical names, so an export loads into any tenant on any cluster, whatever its topology. The Admin API carries what SQL can't: password verifiers and setting rows with their bounds. `sprigctl` also needs to reach the Admin API (`--endpoint`).
+Schemas, rows and grants travel through the gateway's normal SQL path, under logical names, so an export loads into any tenant. The Admin API carries what SQL can't: password verifiers and setting rows with their bounds. `sprigctl` also needs to reach the Admin API (`--endpoint`).
 
 All rows are read in one `START TRANSACTION WITH CONSISTENT SNAPSHOT`, so the export is consistent as of one moment.
 
@@ -105,7 +105,6 @@ sprigctl tenant import /backups/acme-2026-11-13 --into acme-restore --create \
 | `<from>` | The export directory |
 | `--into <tenant>` | The target tenant |
 | `--create` | Create the target tenant first |
-| `--cluster <id>` | With `--create`: the target's cluster |
 | `--verify-only` | Only compare the target with the export; change nothing |
 | `--gateway`, `--user`, `--password`, `--tls-ca`, `--tls-insecure` | As for export; `--user` is a login of the **target** tenant |
 
@@ -132,7 +131,7 @@ sprigctl tenant import /backups/acme-2026-11-13 --into acme --verify-only \
 
 ## Back up etcd
 
-etcd holds the control plane: tenants and their homes, the units' descriptors and the node records, settings at global, dc and cluster scope, operators, and jobs. Tenants' data isn't in etcd. It holds no secrets: credentials are referenced, never stored.
+etcd holds the control plane: tenants and their homes, the units' descriptors and the node records, settings at global, dc and cluster scope, operators, and jobs. Tenants' data isn't in etcd.
 
 ```sh
 etcdctl --endpoints https://etcd-fra1-0:2379 \
@@ -149,7 +148,6 @@ Keep etcd small: the Ansible role and the Helm chart set up periodic auto-compac
 Restored data is useless without the files that open it. Keep a copy of these, separately from the data backups and off the hosts:
 
 - each node's backup key (`SPRIGDB_BACKUP_KEY_FILE`);
-- the gateways' `backends_file` and its secret;
 - `workload_key_file`, which sealed query samples are encrypted under;
 - Admin API and service tokens, and the TLS CA and keys.
 

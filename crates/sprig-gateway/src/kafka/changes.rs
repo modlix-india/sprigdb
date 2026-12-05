@@ -48,9 +48,7 @@ use crate::table_changes::Watched;
 pub const STREAM_FLAG: u64 = 1 << 61;
 
 /// Bits of an offset for the record number in its entry.
-pub const SEQ_BITS: u32 = 21;
-
-const SEQ_MASK: u64 = (1 << SEQ_BITS) - 1;
+pub const SEQ_BITS: u32 = sprig_streams::changes::feed::SEQ_BITS;
 
 /// Whether `stream` is a change topic's.
 #[must_use]
@@ -58,36 +56,117 @@ pub const fn is_change_topic(stream: u64) -> bool {
     stream & STREAM_FLAG != 0
 }
 
-/// The offset of the change at `p`.
+/// The offset of the change at `p` in the tenant's own unit's log (its
+/// offset before the tenant's first split; SE1688).
 #[must_use]
 pub fn offset_of(p: Pos) -> i64 {
-    let seq = u64::from(p.seq).min(SEQ_MASK);
-    i64::try_from((p.index << SEQ_BITS) | seq).unwrap_or(i64::MAX)
+    sprig_streams::changes::feed::index_offset(p)
 }
 
-/// The first offset after place `after`.
+/// The first offset after own-unit place `after`.
 #[must_use]
 pub fn next_offset(after: Pos) -> i64 {
-    if after.seq == u32::MAX || u64::from(after.seq) >= SEQ_MASK {
-        i64::try_from((after.index + 1) << SEQ_BITS).unwrap_or(i64::MAX)
-    } else {
-        offset_of(after) + 1
+    sprig_streams::changes::feed::next_index_offset(after)
+}
+
+/// The own-unit place a reader of index offset `offset` starts after.
+#[must_use]
+pub fn pos_before(offset: i64) -> Pos {
+    sprig_streams::changes::feed::pos_before(offset)
+}
+
+/// Change-topic record lag per consumer group (SE1688): Kafka's own lag
+/// (log-end offset minus committed offset) means nothing once a split
+/// tenant's offsets count milliseconds, so this counts the table's changes
+/// after each group's committed offset, every [`LAG_EVERY`], up to
+/// [`LAG_CAP`], for the tenants this node leads.
+pub const LAG_METRIC: &str = "sprig_kafka_change_lag_records";
+const LAG_EVERY: Duration = Duration::from_secs(30);
+const LAG_CAP: u64 = 1_000_000;
+
+/// Starts the lag count's thread over `log` (once per node).
+pub fn spawn_lag_metric(log: ChangeLog) {
+    let r = std::thread::Builder::new()
+        .name("change-lag".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(LAG_EVERY);
+                if let Err(e) = lag_pass(&log) {
+                    tracing::debug!(error = %e, "change-topic lag not counted");
+                }
+            }
+        });
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "change-topic lag thread not started");
     }
 }
 
-/// The place a reader of offset `offset` starts after.
-#[must_use]
-pub fn pos_before(offset: i64) -> Pos {
-    let o = u64::try_from(offset.max(0)).unwrap_or(0);
-    let (index, seq) = (o >> SEQ_BITS, o & SEQ_MASK);
-    match (index, seq) {
-        (0, 0) => Pos::default(),
-        (i, 0) => Pos::after_entry(i - 1),
-        (i, s) => Pos {
-            index: i,
-            seq: u32::try_from(s - 1).unwrap_or(u32::MAX),
-        },
+/// One pass of the lag count.
+fn lag_pass(log: &ChangeLog) -> sprig_common::Result<()> {
+    let Some(streams) = super::engine::streams() else {
+        return Ok(());
+    };
+    let e = log.engine().clone();
+    for (u, _) in e.units() {
+        // Tenants' own units this node leads (not shards, groups, the node's
+        // or the catalog's).
+        let t = u.0;
+        if t == 0
+            || t >= 1 << 61
+            || sprig_engine::shards::shard_of_unit(u).is_some()
+            || sprig_engine::Engine::unit_of_tenant(t) != u
+            || (e.is_replicated_unit(u) && e.leader_epoch(u) == 0)
+        {
+            continue;
+        }
+        for g in streams.records().groups(t)? {
+            for (_, o) in streams.records().offsets_on(t, &g.group)? {
+                if !is_change_topic(o.stream_id) || o.partition != 0 {
+                    continue;
+                }
+                let object = u32::try_from(o.stream_id & !STREAM_FLAG).unwrap_or(u32::MAX);
+                let n = lag_records(log, t, object, o.offset)?;
+                #[allow(clippy::cast_precision_loss)] // a count up to LAG_CAP
+                metrics::gauge!(LAG_METRIC, "tenant" => t.to_string(), "group" => g.group.clone(), "object" => object.to_string())
+                    .set(n as f64);
+            }
+        }
     }
+    Ok(())
+}
+
+/// Changes of table `object` of `tenant` at or after `offset`, up to
+/// [`LAG_CAP`].
+fn lag_records(
+    log: &ChangeLog,
+    tenant: u64,
+    object: u32,
+    offset: i64,
+) -> sprig_common::Result<u64> {
+    let mut f = sprig_streams::changes::feed::TenantFeed::open_at_offset(
+        log,
+        tenant,
+        offset,
+        None,
+        sprig_streams::changes::merge::MergeConfig::default(),
+    )?;
+    let mut n = 0u64;
+    for _ in 0..1000 {
+        let p = f.read(1 << 20)?;
+        n += p
+            .changes
+            .iter()
+            .filter(|c| {
+                c.change.prefix().is_some_and(|(pre, _)| {
+                    pre.object == object && pre.kind == sprig_engine::keys::kind::PRIMARY
+                })
+            })
+            .count() as u64;
+        if p.at_end || n >= LAG_CAP {
+            break;
+        }
+    }
+    Ok(n.min(LAG_CAP))
 }
 
 fn terr(code: i16, m: impl Into<String>) -> TopicError {
@@ -334,12 +413,24 @@ fn unit_of(tenant: u64) -> u64 {
 
 /// A change topic's bounds.
 fn bounds_of(log: &ChangeLog, tenant: u64) -> Bounds {
-    let unit = unit_of(tenant);
+    let (log_start, high_watermark) = offset_bounds(log, tenant);
     Bounds {
-        log_start: next_offset(log.oldest(unit)),
-        high_watermark: next_offset(log.head(unit).0),
+        log_start,
+        high_watermark,
         leader_epoch: 0,
     }
+}
+
+/// `tenant`'s first offset and the offset of its next change: the own
+/// unit's log places before its first split, merged time offsets after
+/// (SE1688). A failure reads as the own unit's (logged).
+#[must_use]
+pub fn offset_bounds(log: &ChangeLog, tenant: u64) -> (i64, i64) {
+    sprig_streams::changes::feed::offset_bounds(log, tenant).unwrap_or_else(|e| {
+        tracing::warn!(tenant, error = %e, "change offsets' bounds: the tenant's own unit's instead");
+        let unit = unit_of(tenant);
+        (next_offset(log.oldest(unit)), next_offset(log.head(unit).0))
+    })
 }
 
 impl ChangeData {
@@ -444,8 +535,7 @@ impl ChangeData {
             &log,
             p.tenant_id,
             &tables,
-            pos_before(offset),
-            1,
+            crate::table_changes::ReadFrom::Offset(offset),
             0,
             max_bytes,
             Duration::ZERO,
@@ -456,7 +546,7 @@ impl ChangeData {
         let mut out: Vec<StoredRecord> = Vec::with_capacity(batch.events.len() + 1);
         let mut truncated = false;
         for e in batch.events {
-            let o = offset_of(e.pos);
+            let o = e.offset.unwrap_or(offset);
             if out
                 .first()
                 .is_some_and(|f| o - f.offset >= i64::from(i32::MAX))
@@ -477,7 +567,7 @@ impl ChangeData {
         if !truncated {
             // Past the last change read (other tables' too): an empty
             // filtered record there moves the consumer on.
-            let next = next_offset(batch.pos);
+            let next = batch.next_offset.unwrap_or(offset);
             let last = next - 1;
             if last >= offset
                 && out.last().is_none_or(|r| r.offset < last)
@@ -618,7 +708,8 @@ impl StreamData for ChangeData {
             let mut w = log.watch(unit);
             loop {
                 w.borrow_and_update();
-                let hw = next_offset(log.head(unit).0);
+                // A split tenant's other units wake it at the next poll.
+                let hw = bounds_of(&log, p.tenant_id).high_watermark;
                 if mine.iter().any(|(_, _, o)| hw > *o) {
                     return;
                 }
@@ -654,7 +745,6 @@ impl StreamData for ChangeData {
             return self.inner()?.offset_for_time(p, t, partition, ts).await;
         }
         let log = log()?;
-        let unit = unit_of(p.tenant_id);
         let b = bounds_of(&log, p.tenant_id);
         if ts < 0 {
             // The largest timestamp: the last change's place, roughly.
@@ -663,30 +753,32 @@ impl StreamData for ChangeData {
         let r = self.by_stream(p, t.stream_id).await?;
         let eng = crate::engine::engine().map_err(|e| storage(&e))?;
         let tables = HashMap::from([(r.object, r.watched)]);
-        let cts = u64::try_from(ts).unwrap_or(0) << 16;
-        let mut at = log.place_at(unit, cts);
+        let ms = u64::try_from(ts).unwrap_or(0);
+        let cts = ms << 16;
+        let key = format!("kafka-time/{}/{ts}/{}", r.object, Uuid::new_v4());
+        let mut from = crate::table_changes::ReadFrom::Ms(ms);
         loop {
             let batch = crate::table_changes::read_from(
                 eng,
                 &log,
                 p.tenant_id,
                 &tables,
-                at,
-                cts.max(1),
+                from,
                 cts,
                 crate::table_changes::PAGE_BYTES,
                 Duration::ZERO,
-                "",
+                &key,
             )
             .await
             .map_err(|e| storage(&e))?;
             if let Some(e) = batch.events.first() {
-                return Ok(Some((offset_of(e.pos), e.ts_ms)));
+                return Ok(Some((e.offset.unwrap_or(0), e.ts_ms)));
             }
-            if batch.at_end || batch.pos == at {
+            let next = crate::table_changes::ReadFrom::Offset(batch.next_offset.unwrap_or(0));
+            if batch.at_end || next == from {
                 return Ok(None);
             }
-            at = batch.pos;
+            from = next;
         }
     }
 
