@@ -35,7 +35,7 @@ pub(super) fn strings(args: Vec<Node>, env: Env<'_>) -> Vec<Node> {
 
 pub(super) fn dtc_of(nodes: &[&Node], op: &str, for_compare: bool, env: Env<'_>) -> Result<Dtc> {
     let tys: Vec<&ExprType> = nodes.iter().map(|n| &n.ty).collect();
-    aggregate_types(&tys, env.conn(), op, for_compare)
+    aggregate_types(&tys, env.conn(), op, for_compare, !env.maria())
 }
 
 /// A string function's result never holds its collation as loosely as a
@@ -187,14 +187,17 @@ fn measure(
 /// `LENGTH`, `OCTET_LENGTH`, `CHAR_LENGTH`, `BIT_LENGTH`, `ASCII`, `ORD`.
 pub(crate) fn measure_fn(name: &str, a: Node, env: Env<'_>) -> Node {
     match name {
-        "LENGTH" | "OCTET_LENGTH" => measure(a, "length", 10, env, |_, b| b.len() as i64),
-        "BIT_LENGTH" => measure(a, "bit_length", 11, env, |_, b| b.len() as i64 * 8),
-        "ASCII" => measure(a, "ascii", 3, env, |_, b| {
-            i64::from(b.first().copied().unwrap_or(0))
+        // (SE1858) The set's own bytes: a multi-byte set is held as UTF-8.
+        "LENGTH" | "OCTET_LENGTH" => measure(a, "length", 10, env, |cs, b| cs.octet_len(b) as i64),
+        "BIT_LENGTH" => measure(a, "bit_length", 11, env, |cs, b| cs.octet_len(b) as i64 * 8),
+        "ASCII" => measure(a, "ascii", 3, env, |cs, b| {
+            i64::from(cs.octets(b).first().copied().unwrap_or(0))
         }),
         "ORD" => measure(a, "ord", 7, env, |cs, b| {
             let first = chars_of(cs, b).first().copied().unwrap_or(&[]);
-            first.iter().fold(0i64, |acc, &x| (acc << 8) | i64::from(x))
+            cs.octets(first)
+                .iter()
+                .fold(0i64, |acc, &x| (acc << 8) | i64::from(x))
         }),
         _ => measure(a, "char_length", 10, env, |cs, b| cs.char_count(b) as i64),
     }
@@ -235,7 +238,26 @@ fn map_string(
 fn map_case(cs: Charset, b: &[u8], upper: bool) -> Vec<u8> {
     match cs {
         Charset::Binary => b.to_vec(),
-        Charset::Utf8mb4 => {
+        // The table-driven sets (SE1858): each character's case as both
+        // servers give it.
+        Charset::Sjis | Charset::Cp932 | Charset::Eucjpms => {
+            let s = String::from_utf8_lossy(b);
+            let mut out = String::with_capacity(s.len());
+            for c in s.chars() {
+                out.push(if upper { cs.upper(c) } else { cs.lower(c) }.unwrap_or(c));
+            }
+            out.into_bytes()
+        }
+        Charset::Koi8r | Charset::Latin7 => b
+            .iter()
+            .map(|&x| {
+                cs.byte_char(x)
+                    .and_then(|c| if upper { cs.upper(c) } else { cs.lower(c) })
+                    .and_then(|c| cs.char_byte(c))
+                    .unwrap_or(x)
+            })
+            .collect(),
+        _ if cs.holds_utf8() => {
             let Ok(s) = std::str::from_utf8(b) else {
                 return b.to_vec();
             };
@@ -361,7 +383,7 @@ pub(crate) fn trim_remove(
 
 /// The byte range of characters `[from, from + count)` of a string.
 pub(super) fn char_slice(cs: Charset, b: &[u8], from: usize, count: usize) -> &[u8] {
-    if cs != Charset::Utf8mb4 {
+    if !cs.holds_utf8() {
         let start = from.min(b.len());
         let end = start.saturating_add(count).min(b.len());
         return &b[start..end];
@@ -407,8 +429,8 @@ pub(crate) fn substring(name: &str, args: Vec<Node>, env: Env<'_>) -> Result<Nod
         let maria = env.maria();
         let base = if maria {
             u64::from(s.ty.len)
-                * if was_string && s.ty.coll.charset() == Charset::Utf8mb4 {
-                    4
+                * if was_string {
+                    u64::from(s.ty.coll.charset().mbmaxlen())
                 } else {
                     1
                 }
@@ -712,7 +734,7 @@ fn find(coll: Collation, s: &[u8], sub: &[u8], from: usize, strict_start: bool) 
             break;
         }
         let window = &s[offset..end];
-        let whole_chars = end == s.len() || s[end] & 0xC0 != 0x80 || cs != Charset::Utf8mb4;
+        let whole_chars = end == s.len() || s[end] & 0xC0 != 0x80 || !cs.holds_utf8();
         if window == sub || (whole_chars && coll.compare(window, sub) == Ordering::Equal) {
             return i as i64 + 1;
         }

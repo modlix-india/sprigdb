@@ -140,15 +140,27 @@ pub(crate) fn coerce_fn(from: &ExprType, to: &ExprType, env: Env<'_>) -> CoerceF
             let binary = to.coll == Collation::Binary;
             // A string of another (non-binary) character set is converted.
             let (fc, tc) = (from.coll.charset(), to.coll.charset());
+            use sprig_engine::keys::collation::Charset;
             let recode = from.kind == Kind::Str
                 && fc != tc
-                && fc != sprig_engine::keys::collation::Charset::Binary
-                && tc != sprig_engine::keys::collation::Charset::Binary;
+                && fc != Charset::Binary
+                && tc != Charset::Binary;
+            // A multi-byte set held as UTF-8 (SE1858) gives its own bytes to
+            // a binary cast; bytes cast to such a set are read as its own.
+            let own = |c: Charset| c.holds_utf8() && c != Charset::Utf8mb4;
+            let to_octets = from.kind == Kind::Str && binary && own(fc);
+            let from_octets = !binary && own(tc);
+            let bytes_in = from.kind == Kind::Str && fc == Charset::Binary;
             Arc::new(move |_, v| {
                 Ok(match v {
                     Value::Null => Value::Null,
                     Value::Str(b) if recode => {
                         Value::Str(crate::charset::convert(&b, fc, tc).0.into())
+                    }
+                    Value::Str(b) if to_octets => Value::Bytes(fc.octets(&b).into_owned().into()),
+                    Value::Bytes(b) if from_octets => Value::Str(tc.from_octets(&b).0.into()),
+                    Value::Str(b) if from_octets && bytes_in => {
+                        Value::Str(tc.from_octets(&b).0.into())
                     }
                     // A JSON value made text on MySQL: its MySQL form.
                     Value::Json(b) if !maria && !to.json => {
@@ -300,7 +312,7 @@ pub(crate) fn agg_result_type(types: &[ExprType], op: &str, env: Env<'_>) -> Res
     } else {
         let _ = any;
         let tys: Vec<&ExprType> = live.clone();
-        let dtc = crate::types::aggregate_types(&tys, env.conn(), op, false)?;
+        let dtc = crate::types::aggregate_types(&tys, env.conn(), op, false, !env.maria())?;
         let chars = live
             .iter()
             .map(|t| match t.kind {
@@ -569,10 +581,19 @@ pub(crate) fn cast(a: Node, target: CastTarget, env: Env<'_>) -> Result<Node> {
             .nullable();
             let text = format!("cast({} as binary)", a.text);
             let from_charset = a.ty.coll.charset();
+            // (SE1858) A multi-byte set held as UTF-8 gives its own bytes.
+            let own = was_string
+                && from_charset.holds_utf8()
+                && from_charset != sprig_engine::keys::collation::Charset::Utf8mb4;
             Node::new(ty, text, move |ctx, row| {
                 let v = a.eval(ctx, row)?;
-                let (Value::Str(b) | Value::Bytes(b)) = v else {
+                let (Value::Str(held) | Value::Bytes(held)) = v else {
                     return Ok(Value::Null);
+                };
+                let b = if own {
+                    Bytes::from(from_charset.octets(&held).into_owned())
+                } else {
+                    held.clone()
                 };
                 let Some(n) = n.map(|n| n as usize) else {
                     return Ok(Value::Bytes(b));
@@ -580,7 +601,13 @@ pub(crate) fn cast(a: Node, target: CastTarget, env: Env<'_>) -> Result<Node> {
                 if maria {
                     // MariaDB keeps `n` characters of the source string,
                     // then pads to `n` bytes.
-                    let cut = from_charset.char_prefix(&b, n);
+                    let kept = from_charset.char_prefix(&held, n);
+                    let cut = if own {
+                        from_charset.octet_len(kept)
+                    } else {
+                        kept.len()
+                    };
+                    let cut = &b[..cut.min(b.len())];
                     if cut.len() < b.len() {
                         ctx.warn(
                             1292,

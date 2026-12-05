@@ -1090,17 +1090,20 @@ impl GraphTxn {
     }
 }
 
-/// The transaction a store runs in: the caller's, or its own (tests).
+/// The transaction a store runs in: the caller's, or its own (tests), or
+/// another front end's engine transaction with the statement's graph
+/// book-keeping beside it ([`EngineGraph::store_lent`], SE1933).
 enum TxSlot<'t> {
     Borrowed(&'t mut GraphTxn),
     Owned(Box<GraphTxn>),
+    Lent(&'t mut Txn, &'t mut GraphTxn),
 }
 
 impl std::ops::Deref for TxSlot<'_> {
     type Target = GraphTxn;
     fn deref(&self) -> &GraphTxn {
         match self {
-            TxSlot::Borrowed(t) => t,
+            TxSlot::Borrowed(t) | TxSlot::Lent(_, t) => t,
             TxSlot::Owned(t) => t,
         }
     }
@@ -1109,7 +1112,7 @@ impl std::ops::Deref for TxSlot<'_> {
 impl std::ops::DerefMut for TxSlot<'_> {
     fn deref_mut(&mut self) -> &mut GraphTxn {
         match self {
-            TxSlot::Borrowed(t) => t,
+            TxSlot::Borrowed(t) | TxSlot::Lent(_, t) => t,
             TxSlot::Owned(t) => t,
         }
     }
@@ -1210,7 +1213,10 @@ impl EngineStore<'_> {
     }
 
     fn t(&mut self) -> Result<&mut Txn> {
-        self.tx.t()
+        match &mut self.tx {
+            TxSlot::Lent(t, _) => Ok(t),
+            other => other.t(),
+        }
     }
 
     fn get(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
@@ -3475,6 +3481,9 @@ pub mod stats;
 
 #[path = "engine_upgrade.rs"]
 pub mod upgrade;
+
+#[path = "engine_lent.rs"]
+pub mod lent;
 
 #[cfg(test)]
 #[path = "engine_tests.rs"]

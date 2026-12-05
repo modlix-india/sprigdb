@@ -118,6 +118,8 @@ mod collwrite;
 mod kv_call;
 // `INSERT ... VALUES` whose values are scalar subqueries (SE1472).
 mod valuesubq;
+// `INSERT INTO GRAPH` and the other graph writes in SQL (SE1930).
+mod graph_dml;
 
 /// What the session's variables say, as the engine path needs it. Worked
 /// out once and kept while only prepared engine statements run (they
@@ -720,8 +722,9 @@ fn charset_rows(
 ) -> Option<Vec<Vec<Datum>>> {
     use crate::engine::table::ColType;
     use sprig_engine::keys::collation::Charset;
-    // Per position: `true` to hand over bytes, `false` to read latin1.
-    let mut turn: Vec<(usize, bool)> = Vec::new();
+    // Per position: `true` to hand over bytes, `false` to read the
+    // single-byte set's characters; with the source's set.
+    let mut turn: Vec<(usize, bool, Charset)> = Vec::new();
     for (pos, c) in columns.iter().enumerate() {
         if c.ty.kind != sprig_exec::Kind::Str {
             continue;
@@ -733,34 +736,45 @@ fn charset_rows(
             dst.ty,
             ColType::Binary { .. } | ColType::VarBinary { .. } | ColType::Blob { .. }
         );
+        let cs = c.ty.coll.charset();
         if binary {
-            turn.push((pos, true));
-        } else if matches!(c.ty.coll.charset(), Charset::Latin1 | Charset::Ascii) {
-            turn.push((pos, false));
+            turn.push((pos, true, cs));
+        } else if !cs.holds_utf8() && cs != Charset::Binary {
+            turn.push((pos, false, cs));
         }
     }
+    // (SE1858) A multi-byte set held as UTF-8 hands over its own bytes;
+    // utf16's differ from ASCII even for ASCII text.
+    let wide = |cs: Charset| matches!(cs, Charset::Utf16 | Charset::Utf16le);
     let needed = rows.iter().any(|r| {
-        turn.iter()
-            .any(|(pos, _)| matches!(r.get(*pos), Some(Datum::Str(s)) if !s.is_ascii()))
+        turn.iter().any(|(pos, b, cs)| {
+            matches!(r.get(*pos), Some(Datum::Str(s)) if !s.is_ascii() || (*b && wide(*cs)))
+        })
     });
     if !needed {
         return None;
     }
     let mut out = rows.to_vec();
     for row in &mut out {
-        for (pos, bytes) in &turn {
+        for (pos, bytes, cs) in &turn {
             let Some(d) = row.get_mut(*pos) else { continue };
             let Datum::Str(s) = &*d else { continue };
-            if s.is_ascii() {
+            if s.is_ascii() && !(*bytes && wide(*cs)) {
                 continue;
             }
             *d = if *bytes {
-                Datum::Bytes(s.clone())
+                Datum::Bytes(match cs.octets(s) {
+                    std::borrow::Cow::Borrowed(_) => s.clone(),
+                    std::borrow::Cow::Owned(v) => bytes::Bytes::from(v),
+                })
             } else {
-                let t: String = s
-                    .iter()
-                    .map(|x| crate::engine::assign::latin1_char(*x))
-                    .collect();
+                let t: String = if *cs == Charset::Latin1 {
+                    s.iter()
+                        .map(|x| crate::engine::assign::latin1_char(*x))
+                        .collect()
+                } else {
+                    s.iter().map(|&x| cs.byte_char(x).unwrap_or('?')).collect()
+                };
                 Datum::Str(bytes::Bytes::from(t))
             };
         }

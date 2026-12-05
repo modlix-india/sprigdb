@@ -468,7 +468,11 @@ impl PassSession {
                     .collect::<Result<Vec<String>>>()?;
                 std::str::from_utf8(&text)
                     .ok()
-                    .and_then(|t| sprig_graph::graph_table::bind_params(t, &sql_l, &cy_l))
+                    .and_then(|t| {
+                        // A graph write (SE1930), else `GRAPH_TABLE`.
+                        sprig_graph::sqldml::bind_params(t, &sql_l, &cy_l)
+                            .or_else(|| sprig_graph::graph_table::bind_params(t, &sql_l, &cy_l))
+                    })
                     .map(Bytes::from)
                     .ok_or_else(|| {
                         SprigError::standard(
@@ -1150,7 +1154,11 @@ impl PassSession {
     /// tenant without MariaDB, whose engine reads UTF-8. (MariaDB converts
     /// for itself what is relayed to it.)
     fn converts_client_text(&self) -> bool {
-        self.engine_only() && self.client_charset() == literal::Client::Latin1
+        self.engine_only()
+            && matches!(
+                self.client_charset(),
+                literal::Client::Latin1 | literal::Client::Table(_)
+            )
     }
 
     /// Whether the client's statement text is read as the engine needs it
@@ -1160,7 +1168,7 @@ impl PassSession {
     fn rewrites_client_text(&self) -> bool {
         self.engine_only()
             && match self.client_charset() {
-                literal::Client::Latin1 | literal::Client::Utf8 => true,
+                literal::Client::Latin1 | literal::Client::Utf8 | literal::Client::Table(_) => true,
                 literal::Client::Binary => self
                     .sv()
                     .and_then(|b| b.vars.get("character_set_connection"))

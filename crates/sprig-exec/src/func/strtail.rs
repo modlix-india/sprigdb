@@ -129,7 +129,8 @@ pub(crate) fn insert(s: Node, pos: Node, len: Node, new: Node, env: Env<'_>) -> 
         let outside = if ctx.maria() {
             p > total
         } else {
-            p > b.len() as i128 || p - 1 > total
+            // (The set's own bytes, SE1858.)
+            p > charset.octet_len(&b) as i128 || p - 1 > total
         };
         if p < 1 || outside {
             return Ok(wrap(b, binary));
@@ -989,7 +990,7 @@ pub(crate) fn char_fn(args: Vec<Node>, using: Option<Collation>, env: Env<'_>) -
     // (MariaDB counts a UTF-8 result's four bytes per number as one
     // character.)
     let chars = match using {
-        Some(c) if c.charset() == Charset::Utf8mb4 && env.maria() => n,
+        Some(c) if c.charset().holds_utf8() && env.maria() => n,
         _ => n * 4,
     };
     let ty = match using {
@@ -1017,7 +1018,7 @@ pub(crate) fn char_fn(args: Vec<Node>, using: Option<Collation>, env: Env<'_>) -
         };
         match coll.charset() {
             Charset::Binary => Ok(Value::bytes(&out)),
-            Charset::Latin1 => Ok(Value::Str(out.into())),
+            Charset::Latin1 | Charset::Koi8r | Charset::Latin7 => Ok(Value::Str(out.into())),
             Charset::Ascii => {
                 if let Some(bad) = out.iter().position(|b| *b > 0x7f) {
                     if !ctx.maria() {
@@ -1037,6 +1038,26 @@ pub(crate) fn char_fn(args: Vec<Node>, using: Option<Collation>, env: Env<'_>) -
                 }
                 Ok(Value::Str(out.into()))
             }
+            // (SE1858) Bytes of a multi-byte set read into its UTF-8.
+            cs @ (Charset::Utf16
+            | Charset::Utf16le
+            | Charset::Sjis
+            | Charset::Cp932
+            | Charset::Eucjpms) => match cs.from_octets(&out) {
+                (held, None) => Ok(Value::Str(held.into())),
+                (_, Some(at)) => {
+                    let bad = &out[at..];
+                    ctx.warn(
+                        1300,
+                        format!(
+                            "Invalid {} character string: '{}'",
+                            cs.name(),
+                            hex_upper(&bad[..bad.len().min(3)])
+                        ),
+                    );
+                    Ok(Value::Null)
+                }
+            },
             Charset::Utf8mb4 => match std::str::from_utf8(&out) {
                 Ok(_) => Ok(Value::Str(out.into())),
                 Err(e) => {
@@ -1214,18 +1235,63 @@ pub(crate) fn convert_using(a: Node, coll: Collation, env: Env<'_>) -> Node {
     })
 }
 
+/// `WEIGHT_STRING(s)` (SE1859): the weights of `s` under its collation as
+/// the persona's server gives them, a binary string. A binary string
+/// weighs its bytes; MySQL gives an integer its 8-byte sign-flipped
+/// big-endian weight, MariaDB `NULL`; other numbers and temporal values
+/// are `NULL` on both.
+pub(crate) fn weight_string(a: Node, env: Env<'_>) -> Node {
+    use sprig_engine::keys::collation::Flavor;
+    let flavor = if env.maria() {
+        Flavor::MariaDb
+    } else {
+        Flavor::MySql
+    };
+    let coll = a.ty.coll;
+    let kind = a.ty.kind;
+    let len = a.ty.len.saturating_mul(coll.levels() as u32 * 2 + 2);
+    let ty = ExprType::string(len, Collation::Binary, Derivation::Coercible).nullable();
+    Node::new(ty, "weight_string", move |ctx, row| {
+        Ok(match a.eval(ctx, row)? {
+            Value::Null => Value::Null,
+            Value::Str(b) if kind == Kind::Str => Value::bytes(&coll.weight_string(&b, flavor)),
+            Value::Bytes(b) if kind == Kind::Str => Value::bytes(&b),
+            Value::Int(i) if flavor == Flavor::MySql && kind == Kind::Int => {
+                Value::bytes(&((i as u64) ^ (1 << 63)).to_be_bytes())
+            }
+            _ => Value::Null,
+        })
+    })
+}
+
 /// A string literal with a character-set introducer (`_latin1'...'`,
 /// `_binary 0x...`): its bytes, as written, are text of that set.
 pub(crate) fn introducer(bytes: &[u8], text: String, coll: Collation) -> Node {
     let cs = coll.charset();
+    // (SE1858) A multi-byte set other than utf8mb4 is held as UTF-8: its
+    // bytes are read as its own encoding.
+    let held: std::borrow::Cow<'_, [u8]> = if cs.holds_utf8() && cs != Charset::Utf8mb4 {
+        // An odd number of bytes for utf16 has a zero byte in front, as
+        // both servers read it.
+        if matches!(cs, Charset::Utf16 | Charset::Utf16le) && bytes.len() % 2 == 1 {
+            let mut padded = Vec::with_capacity(bytes.len() + 1);
+            padded.push(0);
+            padded.extend_from_slice(bytes);
+            std::borrow::Cow::Owned(cs.from_octets(&padded).0)
+        } else {
+            std::borrow::Cow::Owned(cs.from_octets(bytes).0)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
     let ty = ExprType {
-        ascii: bytes.is_ascii(),
-        ..ExprType::string(cs.char_count(bytes) as u32, coll, Derivation::Coercible)
+        ascii: held.is_ascii(),
+        ..ExprType::string(cs.char_count(&held) as u32, coll, Derivation::Coercible)
     };
     let v = if cs == Charset::Binary {
-        Value::bytes(bytes)
+        Value::bytes(&held)
     } else {
-        Value::Str(bytes.to_vec().into())
+        Value::Str(held.to_vec().into())
     };
     Node::literal(ty, text, v)
 }

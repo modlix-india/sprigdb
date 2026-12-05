@@ -19,9 +19,13 @@
 //! | `sprig_node_log_held_bytes` | of those, the bytes above an observer's floor and below the applied index, by the floor's family (`holder`: `backup`, `changes`, `streams`, `ai/ft`, `ai/vec`, ...): what that observer keeps that a checkpoint could otherwise trim (SE1151) |
 //! | `sprig_backup_archive_stalled_units` | units this node leads whose archive failed its last pass (the backup location unreachable or failing): their log is held until it uploads, up to a bound (SE1161) |
 //! | `sprig_backup_archive_floors_let_go_total` | archive floors moved to the applied index past their bound, leaving a gap in the archive until a new backup (`role`: `leader`, its archive stalled, SE1161; `follower`, no archive head read, SE1150) |
+//! | `sprig_node_lease_drops_total` | leader leases dropped before their end, by `cause`: `peer_offset`, `tsc`, `boottime`, `realtime` (this node's clock was found to have stood still, a VM stopped and resumed: every lease of the node at once, counted once per stop; SE1821, SE1822) or `higher_term` (a message of a newer term arrived for a unit it led, per unit; SE1823). A healthy cluster shows none |
+//! | `sprig_node_reads_total` | reads this node answered as a unit's leader, by `path`: `lease` (under its lease) or `read_index` (after confirming its leadership with a quorum) |
+//! | `sprig_node_lease_renewals_total` | times a unit leader here found its lease holding again and published it for the lock-free read check |
+//! | `sprig_node_counting_clock` | 1 when a steady cycle counter that keeps counting while the VM is stopped watches this node's clock (x86 TSC), else 0: then `replication.lease_ms_uncounted` applies (SE1821) |
 //!
-//! The same loop applies `replication.snapshot_mb_per_second` to the node's
-//! Raft driver.
+//! The same loop applies `replication.snapshot_mb_per_second` and
+//! `replication.lease_reads` to the node's Raft driver.
 //!
 //! Per-unit series are not exported (tens of thousands of units per node);
 //! `sprigctl unit list` shows any one unit.
@@ -46,6 +50,67 @@ pub static SNAPSHOT_MB_PER_SECOND: Setting<u64> = Setting {
     doc: "MB per second a node sends unit snapshots at, over all its transfers (0: no limit)",
 };
 sprig_settings::register!(SNAPSHOT_MB_PER_SECOND);
+
+/// `replication.lease_reads`: leaders answer reads under their lease (SE1821).
+pub static LEASE_READS: Setting<bool> = Setting {
+    key: "replication.lease_reads",
+    default: true,
+    scopes: Scopes::PROCESS,
+    hard: HardBounds::NONE,
+    apply: Apply::Live,
+    operator_only: true,
+    owner: 61,
+    doc: "Unit leaders answer reads under their lease, without asking the other replicas; off: every read confirms leadership with a quorum first (ReadIndex, about one network round trip). Turn off on hosts that stop or live-migrate VMs: a resumed guest's clock doesn't count the stop, and until a peer's message reaches it a resumed leader may answer from a lease that ran out",
+};
+sprig_settings::register!(LEASE_READS);
+
+/// Overrides [`LEASE_READS`] when set to `on` or `off`.
+pub const LEASE_READS_VAR: &str = "SPRIGDB_ENGINE_RAFT_LEASE_READS";
+
+/// Whether leaders here answer reads under their lease: [`LEASE_READS_VAR`]
+/// when set, else the setting.
+pub(crate) fn lease_reads() -> bool {
+    match std::env::var(LEASE_READS_VAR)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(v) if v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true") => {
+            true
+        }
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") => {
+            false
+        }
+        _ => super::setting(&LEASE_READS),
+    }
+}
+
+/// `replication.lease_ms_uncounted`: the longest a unit leader uses its
+/// lease while no counting second clock watches its clock (SE1821).
+pub static LEASE_MS_UNCOUNTED: Setting<u64> = Setting {
+    key: "replication.lease_ms_uncounted",
+    default: 0,
+    scopes: Scopes::PROCESS,
+    hard: HardBounds::range(0, 800),
+    apply: Apply::Live,
+    operator_only: true,
+    owner: 61,
+    doc: "Milliseconds a unit leader answers reads under its lease after a majority last accepted its message, on a node whose clock no counting second clock watches (no steady x86 cycle counter: arm64 hosts, for one); 0: the whole usable lease (800 ms). A VM its host stops and resumes, that no other node's message reaches, may answer from a lapsed lease for this long at most; reads past it confirm leadership with a quorum (ReadIndex)",
+};
+sprig_settings::register!(LEASE_MS_UNCOUNTED);
+
+/// Overrides [`LEASE_MS_UNCOUNTED`] when set to a number of milliseconds.
+pub const LEASE_MS_UNCOUNTED_VAR: &str = "SPRIGDB_ENGINE_RAFT_LEASE_MS_UNCOUNTED";
+
+/// [`LEASE_MS_UNCOUNTED`] (or its variable) as the Raft node takes it.
+pub(crate) fn lease_uncounted() -> Option<Duration> {
+    let ms = std::env::var(LEASE_MS_UNCOUNTED_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| super::setting(&LEASE_MS_UNCOUNTED))
+        .min(800);
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
 
 /// `engine.commit_batching`: single-unit commits batch at their unit's
 /// commit latch (SE980). `SPRIG_COMMIT_BATCHING=on|off` overrides it.
@@ -83,6 +148,12 @@ fn snapshots() {
     let node = raft.node();
     let mb = super::setting(&SNAPSHOT_MB_PER_SECOND);
     node.set_snapshot_rate(mb.saturating_mul(1 << 20));
+    let leases = lease_reads();
+    if node.lease_reads() != leases {
+        tracing::info!(on = leases, "replication.lease_reads");
+        node.set_lease_reads(leases);
+    }
+    node.set_lease_uncounted(lease_uncounted());
     if let Some(dir) = nodes::directory() {
         node.set_whole_snapshot_peers(whole_snapshot_peers(&dir.all()));
     }
@@ -100,6 +171,17 @@ fn snapshots() {
     metrics::counter!("sprig_node_snapshot_transfers_resumed_total")
         .absolute(s.snapshot_transfers_resumed);
     metrics::counter!("sprig_node_snapshot_bytes_resumed_total").absolute(s.snapshot_bytes_resumed);
+    for (i, cause) in ["peer_offset", "higher_term", "tsc", "boottime", "realtime"]
+        .into_iter()
+        .enumerate()
+    {
+        metrics::counter!("sprig_node_lease_drops_total", "cause" => cause)
+            .absolute(s.lease_drops[i]);
+    }
+    metrics::counter!("sprig_node_reads_total", "path" => "lease").absolute(s.lease_reads);
+    metrics::counter!("sprig_node_reads_total", "path" => "read_index").absolute(s.index_reads);
+    metrics::counter!("sprig_node_lease_renewals_total").absolute(s.lease_publishes);
+    metrics::gauge!("sprig_node_counting_clock").set(if node.counting_clock() { 1.0 } else { 0.0 });
 }
 
 /// The nodes a leader here sends snapshots whole, inside their message:

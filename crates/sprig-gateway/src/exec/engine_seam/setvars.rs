@@ -1067,8 +1067,7 @@ fn character_set(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
     if text.eq_ignore_ascii_case("default") {
         return None;
     }
-    let charset = crate::engine::define::charset_name(&text)
-        .filter(|c| matches!(*c, "utf8mb4" | "utf8mb3" | "latin1" | "ascii" | "binary"))?;
+    let charset = crate::engine::define::charset_name(&text).filter(|c| client_set(c))?;
     Some(Assign::CharacterSet(charset))
 }
 
@@ -1093,6 +1092,14 @@ fn names(t: &[Token], sql: &[u8], opts: LexOptions) -> Option<Assign> {
         return None;
     }
     let charset = crate::engine::define::charset_name(&cs)?;
+    // The servers refuse a set of two or more bytes a character for a
+    // client (SE1860).
+    if matches!(charset, "ucs2" | "utf16" | "utf16le" | "utf32") {
+        return Some(Assign::Bad {
+            var: "character_set_client",
+            value: cs,
+        });
+    }
     let collation = match t.get(1..) {
         Some([]) | None => None,
         Some([k, c]) if word(k, sql).as_deref() == Some("collate") => {
@@ -1137,7 +1144,7 @@ fn charset_var(var: &'static str, value: &Token, sql: &[u8], opts: LexOptions) -
     };
     if var == "collation_connection" {
         let (name, of) = crate::engine::define::collation(&text)?;
-        if !matches!(of, "utf8mb4" | "utf8mb3" | "latin1" | "ascii" | "binary") {
+        if !client_set(of) {
             return None;
         }
         return Some(Assign::Charset {
@@ -1158,13 +1165,30 @@ fn charset_var(var: &'static str, value: &Token, sql: &[u8], opts: LexOptions) -
     }
     // Only the sets the gateway reads and converts text of (SE1012,
     // SE1013); the servers refuse `ucs2`, `utf16` and `utf32` for a client.
-    let charset = crate::engine::define::charset_name(&text)
-        .filter(|c| matches!(*c, "utf8mb4" | "utf8mb3" | "latin1" | "ascii" | "binary"))?;
+    let charset = crate::engine::define::charset_name(&text).filter(|c| client_set(c))?;
     Some(Assign::Charset {
         var,
         charset,
         collation: None,
     })
+}
+
+/// The character sets a client may use that the gateway reads and converts
+/// text of (SE1012, SE1013, SE1860).
+fn client_set(c: &str) -> bool {
+    matches!(
+        c,
+        "utf8mb4"
+            | "utf8mb3"
+            | "latin1"
+            | "ascii"
+            | "binary"
+            | "koi8r"
+            | "latin7"
+            | "sjis"
+            | "cp932"
+            | "eucjpms"
+    )
 }
 
 /// The collation `SET NAMES cs` gives without `COLLATE`: the session's

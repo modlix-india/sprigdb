@@ -3,10 +3,12 @@
 //! - **mysql**: `mysql_async`, text protocol, multi-statements; cancel by
 //!   `KILL QUERY` on a second connection.
 //! - **redis**, **mongo**, **bolt**: see [`redis`], [`mongo`] and [`bolt`].
+//! - **native**: SprigDB's own protocol on 54726, SDSQL only; see [`sprig`].
 
 pub mod bolt;
 pub mod mongo;
 pub mod redis;
+pub mod sprig;
 
 use base64::Engine as _;
 use mysql_async::prelude::Queryable;
@@ -28,6 +30,8 @@ pub enum Protocol {
     Redis,
     /// Bolt.
     Bolt,
+    /// SprigDB's native protocol (port 54726).
+    Native,
 }
 
 impl Protocol {
@@ -42,9 +46,10 @@ impl Protocol {
             "mongo" | "mongodb" => Ok(Protocol::Mongo),
             "redis" => Ok(Protocol::Redis),
             "bolt" | "neo4j" => Ok(Protocol::Bolt),
+            "native" | "sprig" => Ok(Protocol::Native),
             _ => Err(ShellError::shell(
                 ShellCode::LanguageUnsupported,
-                format!("protocol {s:?}: use http, mysql, mongo, redis or bolt"),
+                format!("protocol {s:?}: use http, mysql, mongo, redis, bolt or native"),
             )),
         }
     }
@@ -54,7 +59,7 @@ impl Protocol {
     pub fn lang(self) -> Option<Lang> {
         match self {
             Protocol::Http => None,
-            Protocol::Mysql => Some(Lang::Sql),
+            Protocol::Mysql | Protocol::Native => Some(Lang::Sql),
             Protocol::Mongo => Some(Lang::Mongo),
             Protocol::Redis => Some(Lang::Redis),
             Protocol::Bolt => Some(Lang::Cypher),
@@ -70,6 +75,7 @@ impl Protocol {
             Protocol::Mongo => 27017,
             Protocol::Redis => 6379,
             Protocol::Bolt => 7687,
+            Protocol::Native => 54726,
         }
     }
 }
@@ -85,6 +91,10 @@ pub struct NativeTarget {
     pub password: String,
     /// The database.
     pub database: Option<String>,
+    /// TLS (`--protocol native`; the other protocols ignore it).
+    pub tls: bool,
+    /// Extra trust roots (PEM) for TLS.
+    pub ca_file: Option<String>,
 }
 
 impl std::fmt::Debug for NativeTarget {
@@ -111,6 +121,8 @@ pub enum Native {
     Mongo(mongo::MongoBackend),
     /// Bolt.
     Bolt(bolt::BoltBackend),
+    /// SprigDB's native protocol.
+    Sprig(sprig::SprigBackend),
 }
 
 impl Native {
@@ -124,6 +136,7 @@ impl Native {
             Protocol::Redis => Ok(Native::Redis(redis::RedisBackend::connect(t).await?)),
             Protocol::Mongo => Ok(Native::Mongo(mongo::MongoBackend::connect(t).await?)),
             Protocol::Bolt => Ok(Native::Bolt(bolt::BoltBackend::connect(t).await?)),
+            Protocol::Native => Ok(Native::Sprig(sprig::SprigBackend::connect(t).await?)),
             Protocol::Http => Err(ShellError::shell(
                 ShellCode::LanguageUnsupported,
                 "http is not a native protocol",
@@ -139,6 +152,7 @@ impl Native {
             Native::Redis(r) => format!("redis://{}", r.addr()),
             Native::Mongo(m) => format!("mongodb://{}", m.addr()),
             Native::Bolt(b) => format!("bolt://{}", b.addr()),
+            Native::Sprig(s) => format!("sprig://{}", s.addr()),
         }
     }
 
@@ -148,6 +162,7 @@ impl Native {
         match self {
             Native::Mysql(m) => m.in_txn,
             Native::Bolt(b) => b.in_transaction(),
+            Native::Sprig(s) => s.in_transaction(),
             _ => false,
         }
     }
@@ -158,7 +173,7 @@ impl Native {
     /// 39983 for a language this protocol doesn't speak; the server's error.
     pub async fn run(&mut self, stmt: &str, lang: Lang, sink: &mut dyn Sink) -> Result<()> {
         let want = match self {
-            Native::Mysql(_) => Lang::Sql,
+            Native::Mysql(_) | Native::Sprig(_) => Lang::Sql,
             Native::Redis(_) => Lang::Redis,
             Native::Mongo(_) => Lang::Mongo,
             Native::Bolt(_) => Lang::Cypher,
@@ -178,6 +193,7 @@ impl Native {
             Native::Redis(r) => r.run(stmt, sink).await,
             Native::Mongo(m) => m.run(stmt, sink).await,
             Native::Bolt(b) => b.run(stmt, sink).await,
+            Native::Sprig(s) => s.run(stmt, sink).await,
         }
     }
 
@@ -189,6 +205,7 @@ impl Native {
                 target: m.target.clone(),
                 id,
             }),
+            Native::Sprig(s) => s.session().map(Canceller::Native),
             _ => None,
         }
     }
@@ -204,6 +221,7 @@ impl Native {
             Native::Redis(r) => r.reconnect().await,
             Native::Mongo(m) => m.reconnect().await,
             Native::Bolt(b) => b.reconnect().await,
+            Native::Sprig(s) => s.reset().await,
         }
     }
 }
@@ -230,6 +248,9 @@ pub enum Canceller {
         /// The statement's text as sent.
         sql: String,
     },
+    /// The native protocol's `Cancel` for the session's running statement,
+    /// on the same connection.
+    Native(std::sync::Arc<sprig_driver::Session>),
 }
 
 /// The session ids in `SHOW FULL PROCESSLIST` events running `sql`.
@@ -286,6 +307,9 @@ impl Canceller {
                 }
                 Ok(())
             }
+            Canceller::Native(session) => session
+                .cancel()
+                .map_err(|e| ShellError::shell(ShellCode::Unreachable, e.to_string())),
         }
     }
 }

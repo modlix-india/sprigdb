@@ -253,7 +253,7 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         }
         "HEX" => {
             let [a] = take(name, nodes)?;
-            Ok(string::hex(a, env))
+            Ok(string::hex(crate::expr::octets_node(a), env))
         }
         "ABS" => {
             let [a] = take(name, nodes)?;
@@ -385,7 +385,7 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         }
         "TO_BASE64" => {
             let [a] = take(name, nodes)?;
-            Ok(misc::to_base64(a, env))
+            Ok(misc::to_base64(crate::expr::octets_node(a), env))
         }
         "FROM_BASE64" => {
             let [a] = take(name, nodes)?;
@@ -632,19 +632,23 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         }
         "MD5" => {
             let [a] = take(name, nodes)?;
-            Ok(strtail::digest("md5", a, env))
+            Ok(strtail::digest("md5", crate::expr::octets_node(a), env))
         }
         "SHA1" | "SHA" => {
             let [a] = take(name, nodes)?;
-            Ok(strtail::digest("sha1", a, env))
+            Ok(strtail::digest("sha1", crate::expr::octets_node(a), env))
         }
         "SHA2" => {
             let [a, b] = take(name, nodes)?;
-            strtail::sha2(a, b, env)
+            strtail::sha2(crate::expr::octets_node(a), b, env)
+        }
+        "WEIGHT_STRING" => {
+            let [a] = take(name, nodes)?;
+            Ok(strtail::weight_string(a, env))
         }
         "CRC32" => {
             let [a] = take(name, nodes)?;
-            Ok(strtail::crc32(a, env))
+            Ok(strtail::crc32(crate::expr::octets_node(a), env))
         }
         "INTERVAL" => {
             arity(name, &nodes, 2, usize::MAX)?;
@@ -740,6 +744,12 @@ pub(crate) fn charset_collation(name: &str, env: Env<'_>) -> Result<(Collation, 
             "latin1" => C::Latin1SwedishCi,
             "ascii" => C::AsciiGeneralCi,
             "binary" => C::Binary,
+            // (SE1859) MariaDB maps utf16 through `character_set_collations`.
+            "utf16" if env.maria() => resolved("utf16_uca1400_ai_ci", env),
+            "utf16" => resolved("utf16_general_ci", env),
+            "utf16le" => resolved("utf16le_general_ci", env),
+            "sjis" | "cp932" | "eucjpms" => resolved(&format!("{l}_japanese_ci"), env),
+            "koi8r" | "latin7" => resolved(&format!("{l}_general_ci"), env),
             other => {
                 return Err(SqlError::new(
                     1115,
@@ -750,6 +760,16 @@ pub(crate) fn charset_collation(name: &str, env: Env<'_>) -> Result<(Collation, 
         },
         mb3,
     ))
+}
+
+/// A collation the engine has, by the persona's meaning of its name.
+fn resolved(name: &str, env: Env<'_>) -> Collation {
+    let flavor = if env.maria() {
+        sprig_engine::keys::collation::Flavor::MariaDb
+    } else {
+        sprig_engine::keys::collation::Flavor::MySql
+    };
+    Collation::resolve(name, flavor).unwrap_or(Collation::Binary)
 }
 
 /// The interval unit among a call's arguments.

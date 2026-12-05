@@ -67,6 +67,7 @@
 //! key does (and what MariaDB's NO PAD collations do there too). MySQL's
 //! `0900` collations compare whole weight strings, nothing dropped.
 
+mod sets;
 mod tables;
 mod tailored;
 
@@ -172,6 +173,108 @@ pub enum Collation {
     AsciiNopadBin,
     /// A UCA 4.0.0 language collation, `utf8mb4_<language>_ci` (SE1364).
     Utf8mb4Tailored(Tailor),
+    /// `koi8r_general_ci`, the default of `koi8r` (SE1859).
+    Koi8rGeneralCi,
+    /// `koi8r_general_nopad_ci` (MariaDB only).
+    Koi8rGeneralNopadCi,
+    /// `koi8r_bin`: bytes, PAD SPACE.
+    Koi8rBin,
+    /// `koi8r_nopad_bin` (MariaDB only).
+    Koi8rNopadBin,
+    /// `latin7_general_ci`, the default of `latin7`.
+    Latin7GeneralCi,
+    /// `latin7_general_nopad_ci` (MariaDB only).
+    Latin7GeneralNopadCi,
+    /// `latin7_general_cs`.
+    Latin7GeneralCs,
+    /// `latin7_estonian_cs`.
+    Latin7EstonianCs,
+    /// `latin7_bin`: bytes, PAD SPACE.
+    Latin7Bin,
+    /// `latin7_nopad_bin` (MariaDB only).
+    Latin7NopadBin,
+    /// A collation of `sjis`, `cp932` or `eucjpms` (SE1859).
+    Japanese(Japanese),
+    /// A collation of `utf16` or `utf16le`: a `utf8mb4` collation's weights
+    /// on the same characters (SE1859).
+    Utf16(Utf16),
+}
+
+/// A collation of a Japanese set: each character weighs its code's bytes,
+/// `_japanese_ci` with ASCII `a` to `z` as `A` to `Z` (both servers'
+/// answers for every character).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Japanese {
+    /// `sjis`, `cp932` or `eucjpms`.
+    pub set: Charset,
+    /// `_japanese_ci` rather than `_bin`.
+    pub ci: bool,
+    /// The NO PAD twin (MariaDB only).
+    pub nopad: bool,
+}
+
+/// A collation of `utf16` or `utf16le`: the `utf8mb4` collation `twin`
+/// weighs the same characters the same way, `WEIGHT_STRING` included (both
+/// servers, every code point checked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Utf16 {
+    /// `utf16le` rather than `utf16`.
+    pub le: bool,
+    /// The place of the `utf8mb4` twin in [`UTF16_TWINS`].
+    twin: u8,
+}
+
+/// The `utf8mb4` collations whose `utf16` twins the servers have (the
+/// first four are `utf16le`'s too). A table's layout records a collation
+/// by its `Debug` form, which holds the place here: add at the end only.
+const UTF16_TWINS: [Collation; 36] = [
+    Collation::Utf8mb4GeneralCi,
+    Collation::Utf8mb4Bin,
+    Collation::Utf8mb4GeneralNopadCi,
+    Collation::Utf8mb4NopadBin,
+    Collation::Utf8mb4UnicodeCi,
+    Collation::Utf8mb4UnicodeNopadCi,
+    Collation::Utf8mb4Unicode520Ci,
+    Collation::Utf8mb4Unicode520NopadCi,
+    Collation::Utf8mb4Uca1400AiCi,
+    Collation::Utf8mb4Uca1400AiCs,
+    Collation::Utf8mb4Uca1400AsCi,
+    Collation::Utf8mb4Uca1400AsCs,
+    Collation::Utf8mb4Uca1400NopadAiCi,
+    Collation::Utf8mb4Uca1400NopadAiCs,
+    Collation::Utf8mb4Uca1400NopadAsCi,
+    Collation::Utf8mb4Uca1400NopadAsCs,
+    Collation::Utf8mb4Tailored(Tailor::Icelandic),
+    Collation::Utf8mb4Tailored(Tailor::Latvian),
+    Collation::Utf8mb4Tailored(Tailor::Romanian),
+    Collation::Utf8mb4Tailored(Tailor::Slovenian),
+    Collation::Utf8mb4Tailored(Tailor::Polish),
+    Collation::Utf8mb4Tailored(Tailor::Estonian),
+    Collation::Utf8mb4Tailored(Tailor::Spanish),
+    Collation::Utf8mb4Tailored(Tailor::Swedish),
+    Collation::Utf8mb4Tailored(Tailor::Turkish),
+    Collation::Utf8mb4Tailored(Tailor::Czech),
+    Collation::Utf8mb4Tailored(Tailor::Danish),
+    Collation::Utf8mb4Tailored(Tailor::Lithuanian),
+    Collation::Utf8mb4Tailored(Tailor::Slovak),
+    Collation::Utf8mb4Tailored(Tailor::Spanish2),
+    Collation::Utf8mb4Tailored(Tailor::Roman),
+    Collation::Utf8mb4Tailored(Tailor::Persian),
+    Collation::Utf8mb4Tailored(Tailor::Esperanto),
+    Collation::Utf8mb4Tailored(Tailor::Hungarian),
+    Collation::Utf8mb4Tailored(Tailor::Sinhala),
+    Collation::Utf8mb4Tailored(Tailor::German2),
+];
+
+/// `utf16le` has the first four twins only.
+const UTF16LE_TWINS: usize = 4;
+
+impl Utf16 {
+    /// The `utf8mb4` collation this one weighs as.
+    #[must_use]
+    pub fn twin(self) -> Collation {
+        UTF16_TWINS[usize::from(self.twin)]
+    }
 }
 
 /// The languages of the UCA 4.0.0 language collations (SE1364), in the
@@ -287,6 +390,16 @@ fn tailor_map(t: Tailor) -> &'static TailorMap {
 
 /// How a column's bytes split into characters: what length checks and
 /// index prefixes count.
+///
+/// **How a string of each set is held** (SE1858): a single-byte set's
+/// string (`binary`, `ascii`, `latin1`, `koi8r`, `latin7`) is held as its
+/// own bytes; a multi-byte set's (`utf8mb4`, `utf16`, `utf16le`, `sjis`,
+/// `cp932`, `eucjpms`) as UTF-8, limited to the characters the set has
+/// (conversion into the set makes every other character `?`). The set's
+/// own bytes are made where they show: [`Charset::octets`] (`LENGTH`,
+/// `HEX`, binary casts, a client reading that set) and read back with
+/// [`Charset::from_octets`] (introducers, `CONVERT` of a binary string,
+/// binary values written to a column).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Charset {
     /// Bytes without a character set: one byte is one unit.
@@ -298,32 +411,46 @@ pub enum Charset {
     /// UTF-8. `utf8mb3` columns are this too: their strings are UTF-8
     /// limited to the BMP, a rule the SQL layer keeps.
     Utf8mb4,
+    /// `utf16`: UTF-16 big-endian (held as UTF-8).
+    Utf16,
+    /// `utf16le`: UTF-16 little-endian (held as UTF-8).
+    Utf16le,
+    /// `sjis`: Shift JIS, one or two bytes (held as UTF-8).
+    Sjis,
+    /// `cp932`: Windows Shift JIS (held as UTF-8).
+    Cp932,
+    /// `eucjpms`: EUC-JP for Windows, one to three bytes (held as UTF-8).
+    Eucjpms,
+    /// `koi8r`: KOI8-R Cyrillic, one byte per character.
+    Koi8r,
+    /// `latin7`: ISO 8859-13 Baltic, one byte per character.
+    Latin7,
 }
 
 impl Charset {
     /// The number of characters in `s`.
     #[must_use]
     pub fn char_count(self, s: &[u8]) -> usize {
-        match self {
-            Charset::Utf8mb4 => s.iter().filter(|&&b| b & 0xC0 != 0x80).count(),
-            _ => s.len(),
+        if self.holds_utf8() {
+            s.iter().filter(|&&b| b & 0xC0 != 0x80).count()
+        } else {
+            s.len()
         }
     }
 
     /// The first `chars` characters of `s` (all of it if it has fewer).
     #[must_use]
     pub fn char_prefix(self, s: &[u8], chars: usize) -> &[u8] {
-        match self {
-            Charset::Utf8mb4 => {
-                let end = s
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &b)| b & 0xC0 != 0x80)
-                    .nth(chars)
-                    .map_or(s.len(), |(i, _)| i);
-                &s[..end]
-            }
-            _ => &s[..chars.min(s.len())],
+        if self.holds_utf8() {
+            let end = s
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b & 0xC0 != 0x80)
+                .nth(chars)
+                .map_or(s.len(), |(i, _)| i);
+            &s[..end]
+        } else {
+            &s[..chars.min(s.len())]
         }
     }
 }
@@ -344,6 +471,9 @@ enum Source {
     Table(TableId, &'static [u8]),
     /// `utf8mb4_unicode_ci` with a language's own weights (SE1364).
     Tailored(Tailor),
+    /// A Japanese set: each character weighs its code's bytes, one weight
+    /// per byte; `true`: ASCII letters fold to upper case.
+    Japanese(Charset, bool),
 }
 
 const L1: &[u8] = &[1];
@@ -355,58 +485,88 @@ impl Collation {
     /// Every collation the engine has.
     #[must_use]
     pub fn all() -> &'static [Collation] {
-        &[
-            Self::Binary,
-            Self::Utf8mb4Bin,
-            Self::Utf8mb4NopadBin,
-            Self::Utf8mb4GeneralCi,
-            Self::Utf8mb4GeneralNopadCi,
-            Self::Utf8mb4Uca1400AiCi,
-            Self::Utf8mb4Uca1400NopadAiCi,
-            Self::Utf8mb4Uca1400AiCs,
-            Self::Utf8mb4Uca1400AsCi,
-            Self::Utf8mb4Uca1400AsCs,
-            Self::Utf8mb4Uca1400NopadAiCs,
-            Self::Utf8mb4Uca1400NopadAsCi,
-            Self::Utf8mb4Uca1400NopadAsCs,
-            Self::Utf8mb4UnicodeCi,
-            Self::Utf8mb4UnicodeNopadCi,
-            Self::Utf8mb4Unicode520Ci,
-            Self::Utf8mb4Unicode520NopadCi,
-            Self::Utf8mb4Mysql0900AiCi,
-            Self::Utf8mb4Mysql0900AsCi,
-            Self::Utf8mb4Mysql0900AsCs,
-            Self::Latin1SwedishCi,
-            Self::Latin1SwedishNopadCi,
-            Self::Latin1GeneralCi,
-            Self::Latin1GeneralCs,
-            Self::Latin1Bin,
-            Self::Latin1NopadBin,
-            Self::AsciiGeneralCi,
-            Self::AsciiGeneralNopadCi,
-            Self::AsciiBin,
-            Self::AsciiNopadBin,
-            Self::Utf8mb4Tailored(Tailor::Icelandic),
-            Self::Utf8mb4Tailored(Tailor::Latvian),
-            Self::Utf8mb4Tailored(Tailor::Romanian),
-            Self::Utf8mb4Tailored(Tailor::Slovenian),
-            Self::Utf8mb4Tailored(Tailor::Polish),
-            Self::Utf8mb4Tailored(Tailor::Estonian),
-            Self::Utf8mb4Tailored(Tailor::Spanish),
-            Self::Utf8mb4Tailored(Tailor::Swedish),
-            Self::Utf8mb4Tailored(Tailor::Turkish),
-            Self::Utf8mb4Tailored(Tailor::Czech),
-            Self::Utf8mb4Tailored(Tailor::Danish),
-            Self::Utf8mb4Tailored(Tailor::Lithuanian),
-            Self::Utf8mb4Tailored(Tailor::Slovak),
-            Self::Utf8mb4Tailored(Tailor::Spanish2),
-            Self::Utf8mb4Tailored(Tailor::Roman),
-            Self::Utf8mb4Tailored(Tailor::Persian),
-            Self::Utf8mb4Tailored(Tailor::Esperanto),
-            Self::Utf8mb4Tailored(Tailor::Hungarian),
-            Self::Utf8mb4Tailored(Tailor::Sinhala),
-            Self::Utf8mb4Tailored(Tailor::German2),
-        ]
+        static ALL: OnceLock<Vec<Collation>> = OnceLock::new();
+        ALL.get_or_init(|| {
+            let mut all = vec![
+                Self::Binary,
+                Self::Utf8mb4Bin,
+                Self::Utf8mb4NopadBin,
+                Self::Utf8mb4GeneralCi,
+                Self::Utf8mb4GeneralNopadCi,
+                Self::Utf8mb4Uca1400AiCi,
+                Self::Utf8mb4Uca1400NopadAiCi,
+                Self::Utf8mb4Uca1400AiCs,
+                Self::Utf8mb4Uca1400AsCi,
+                Self::Utf8mb4Uca1400AsCs,
+                Self::Utf8mb4Uca1400NopadAiCs,
+                Self::Utf8mb4Uca1400NopadAsCi,
+                Self::Utf8mb4Uca1400NopadAsCs,
+                Self::Utf8mb4UnicodeCi,
+                Self::Utf8mb4UnicodeNopadCi,
+                Self::Utf8mb4Unicode520Ci,
+                Self::Utf8mb4Unicode520NopadCi,
+                Self::Utf8mb4Mysql0900AiCi,
+                Self::Utf8mb4Mysql0900AsCi,
+                Self::Utf8mb4Mysql0900AsCs,
+                Self::Latin1SwedishCi,
+                Self::Latin1SwedishNopadCi,
+                Self::Latin1GeneralCi,
+                Self::Latin1GeneralCs,
+                Self::Latin1Bin,
+                Self::Latin1NopadBin,
+                Self::AsciiGeneralCi,
+                Self::AsciiGeneralNopadCi,
+                Self::AsciiBin,
+                Self::AsciiNopadBin,
+                Self::Utf8mb4Tailored(Tailor::Icelandic),
+                Self::Utf8mb4Tailored(Tailor::Latvian),
+                Self::Utf8mb4Tailored(Tailor::Romanian),
+                Self::Utf8mb4Tailored(Tailor::Slovenian),
+                Self::Utf8mb4Tailored(Tailor::Polish),
+                Self::Utf8mb4Tailored(Tailor::Estonian),
+                Self::Utf8mb4Tailored(Tailor::Spanish),
+                Self::Utf8mb4Tailored(Tailor::Swedish),
+                Self::Utf8mb4Tailored(Tailor::Turkish),
+                Self::Utf8mb4Tailored(Tailor::Czech),
+                Self::Utf8mb4Tailored(Tailor::Danish),
+                Self::Utf8mb4Tailored(Tailor::Lithuanian),
+                Self::Utf8mb4Tailored(Tailor::Slovak),
+                Self::Utf8mb4Tailored(Tailor::Spanish2),
+                Self::Utf8mb4Tailored(Tailor::Roman),
+                Self::Utf8mb4Tailored(Tailor::Persian),
+                Self::Utf8mb4Tailored(Tailor::Esperanto),
+                Self::Utf8mb4Tailored(Tailor::Hungarian),
+                Self::Utf8mb4Tailored(Tailor::Sinhala),
+                Self::Utf8mb4Tailored(Tailor::German2),
+                Self::Koi8rGeneralCi,
+                Self::Koi8rGeneralNopadCi,
+                Self::Koi8rBin,
+                Self::Koi8rNopadBin,
+                Self::Latin7GeneralCi,
+                Self::Latin7GeneralNopadCi,
+                Self::Latin7GeneralCs,
+                Self::Latin7EstonianCs,
+                Self::Latin7Bin,
+                Self::Latin7NopadBin,
+            ];
+            for set in [Charset::Sjis, Charset::Cp932, Charset::Eucjpms] {
+                for (ci, nopad) in [(true, false), (false, false), (true, true), (false, true)] {
+                    all.push(Self::Japanese(Japanese { set, ci, nopad }));
+                }
+            }
+            for le in [false, true] {
+                let n = if le { UTF16LE_TWINS } else { UTF16_TWINS.len() };
+                for twin in 0..n {
+                    // Fewer than 256 twins.
+                    #[allow(clippy::cast_possible_truncation)]
+                    all.push(Self::Utf16(Utf16 {
+                        le,
+                        twin: twin as u8,
+                    }));
+                }
+            }
+            all
+        })
     }
 
     /// The collation of a name among the first seven the engine had
@@ -501,6 +661,31 @@ impl Collation {
             Self::AsciiGeneralNopadCi => "ascii_general_nopad_ci",
             Self::AsciiBin => "ascii_bin",
             Self::AsciiNopadBin => "ascii_nopad_bin",
+            Self::Koi8rGeneralCi => "koi8r_general_ci",
+            Self::Koi8rGeneralNopadCi => "koi8r_general_nopad_ci",
+            Self::Koi8rBin => "koi8r_bin",
+            Self::Koi8rNopadBin => "koi8r_nopad_bin",
+            Self::Latin7GeneralCi => "latin7_general_ci",
+            Self::Latin7GeneralNopadCi => "latin7_general_nopad_ci",
+            Self::Latin7GeneralCs => "latin7_general_cs",
+            Self::Latin7EstonianCs => "latin7_estonian_cs",
+            Self::Latin7Bin => "latin7_bin",
+            Self::Latin7NopadBin => "latin7_nopad_bin",
+            Self::Japanese(j) => match (j.set, j.ci, j.nopad) {
+                (Charset::Sjis, true, false) => "sjis_japanese_ci",
+                (Charset::Sjis, false, false) => "sjis_bin",
+                (Charset::Sjis, true, true) => "sjis_japanese_nopad_ci",
+                (Charset::Sjis, false, true) => "sjis_nopad_bin",
+                (Charset::Cp932, true, false) => "cp932_japanese_ci",
+                (Charset::Cp932, false, false) => "cp932_bin",
+                (Charset::Cp932, true, true) => "cp932_japanese_nopad_ci",
+                (Charset::Cp932, false, true) => "cp932_nopad_bin",
+                (_, true, false) => "eucjpms_japanese_ci",
+                (_, false, false) => "eucjpms_bin",
+                (_, true, true) => "eucjpms_japanese_nopad_ci",
+                (_, false, true) => "eucjpms_nopad_bin",
+            },
+            Self::Utf16(u) => utf16_name(u),
             Self::Utf8mb4Tailored(t) => match t {
                 Tailor::Icelandic => "utf8mb4_icelandic_ci",
                 Tailor::Latvian => "utf8mb4_latvian_ci",
@@ -558,7 +743,15 @@ impl Collation {
             | Self::Latin1Bin
             | Self::AsciiGeneralCi
             | Self::AsciiBin
-            | Self::Utf8mb4Tailored(_) => Pad::Space,
+            | Self::Utf8mb4Tailored(_)
+            | Self::Koi8rGeneralCi
+            | Self::Koi8rBin
+            | Self::Latin7GeneralCi
+            | Self::Latin7GeneralCs
+            | Self::Latin7EstonianCs
+            | Self::Latin7Bin => Pad::Space,
+            Self::Japanese(j) if !j.nopad => Pad::Space,
+            Self::Utf16(u) => u.twin().pad(),
             _ => Pad::NoPad,
         }
     }
@@ -578,6 +771,19 @@ impl Collation {
             | Self::AsciiGeneralNopadCi
             | Self::AsciiBin
             | Self::AsciiNopadBin => Charset::Ascii,
+            Self::Koi8rGeneralCi
+            | Self::Koi8rGeneralNopadCi
+            | Self::Koi8rBin
+            | Self::Koi8rNopadBin => Charset::Koi8r,
+            Self::Latin7GeneralCi
+            | Self::Latin7GeneralNopadCi
+            | Self::Latin7GeneralCs
+            | Self::Latin7EstonianCs
+            | Self::Latin7Bin
+            | Self::Latin7NopadBin => Charset::Latin7,
+            Self::Japanese(j) => j.set,
+            Self::Utf16(u) if u.le => Charset::Utf16le,
+            Self::Utf16(_) => Charset::Utf16,
             _ => Charset::Utf8mb4,
         }
     }
@@ -611,10 +817,25 @@ impl Collation {
             Self::Latin1GeneralCi => Source::ByteTable(T::Latin1GeneralCi),
             Self::Latin1GeneralCs => Source::ByteTable(T::Latin1GeneralCs),
             Self::AsciiGeneralCi | Self::AsciiGeneralNopadCi => Source::ByteTable(T::AsciiGeneral),
-            Self::Latin1Bin | Self::Latin1NopadBin | Self::AsciiBin | Self::AsciiNopadBin => {
-                Source::ByteIdentity
-            }
+            Self::Latin1Bin
+            | Self::Latin1NopadBin
+            | Self::AsciiBin
+            | Self::AsciiNopadBin
+            | Self::Koi8rBin
+            | Self::Koi8rNopadBin
+            | Self::Latin7Bin
+            | Self::Latin7NopadBin => Source::ByteIdentity,
             Self::Utf8mb4Tailored(t) => Source::Tailored(t),
+            Self::Koi8rGeneralCi | Self::Koi8rGeneralNopadCi => {
+                Source::ByteTable(T::Koi8rGeneralCi)
+            }
+            Self::Latin7GeneralCi | Self::Latin7GeneralNopadCi => {
+                Source::ByteTable(T::Latin7GeneralCi)
+            }
+            Self::Latin7GeneralCs => Source::ByteTable(T::Latin7GeneralCs),
+            Self::Latin7EstonianCs => Source::ByteTable(T::Latin7EstonianCs),
+            Self::Japanese(j) => Source::Japanese(j.set, j.ci),
+            Self::Utf16(u) => u.twin().source(),
         }
     }
 
@@ -630,7 +851,9 @@ impl Collation {
     /// The space's weight at level index `level` (from 0).
     fn space(self, level: usize) -> u32 {
         match self.source() {
-            Source::Bytes | Source::ByteIdentity | Source::CodePoint => BIN_SPACE,
+            Source::Bytes | Source::ByteIdentity | Source::CodePoint | Source::Japanese(..) => {
+                BIN_SPACE
+            }
             Source::ByteTable(t) => u32::from(tables::byte_table(t)[0x20]),
             Source::General => GENERAL_SPACE,
             Source::Uca => UCA_SPACE,
@@ -703,6 +926,19 @@ impl Collation {
                 for_each_char(s, |c| cps.push(c));
                 tailored_weights(tailor_map(t), &cps, out);
             }
+            Source::Japanese(set, ci) => for_each_char(s, |c| {
+                let code = char::from_u32(c)
+                    .and_then(|c| set.code(c))
+                    .unwrap_or(u32::from(b'?'));
+                let code = if ci && (0x61..=0x7A).contains(&code) {
+                    code - 0x20
+                } else {
+                    code
+                };
+                let b = code.to_be_bytes();
+                let skip = b.iter().take(3).take_while(|&&x| x == 0).count();
+                out.extend(b[skip..].iter().map(|&x| u32::from(x)));
+            }),
         }
     }
 
@@ -736,7 +972,9 @@ impl Collation {
     fn put_weight(self) -> fn(&mut Vec<u8>, u32) {
         match self.source() {
             Source::CodePoint => put_utf8,
-            Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => put_u8,
+            Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) | Source::Japanese(..) => {
+                put_u8
+            }
             Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => put_u16,
         }
     }
@@ -747,7 +985,7 @@ impl Collation {
     fn put_weights(self, w: &[u32], out: &mut Vec<u8>) {
         match self.source() {
             Source::CodePoint => w.iter().for_each(|&x| put_utf8(out, x)),
-            Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => {
+            Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) | Source::Japanese(..) => {
                 // Byte weights.
                 #[allow(clippy::cast_possible_truncation)]
                 out.extend(w.iter().map(|&x| x as u8));
@@ -857,7 +1095,10 @@ impl Collation {
                     0xF0..=0xF7 => 4,
                     _ => return Err(malformed()),
                 },
-                Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => 1,
+                Source::Bytes
+                | Source::ByteIdentity
+                | Source::ByteTable(_)
+                | Source::Japanese(..) => 1,
                 Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => 2,
             };
         }
@@ -918,7 +1159,10 @@ impl Collation {
                         put_utf8(&mut out, x);
                     }
                     Source::CodePoint => out.extend_from_slice(&x.to_be_bytes()[1..]),
-                    Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => {
+                    Source::Bytes
+                    | Source::ByteIdentity
+                    | Source::ByteTable(_)
+                    | Source::Japanese(..) => {
                         put_u8(&mut out, x);
                     }
                     Source::General | Source::Uca | Source::Table(..) | Source::Tailored(_) => {
@@ -929,6 +1173,25 @@ impl Collation {
         }
         out
     }
+}
+
+/// The name of a `utf16` or `utf16le` collation: its twin's with the set's
+/// name in front.
+fn utf16_name(u: Utf16) -> &'static str {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        [false, true]
+            .into_iter()
+            .flat_map(|le| {
+                UTF16_TWINS.iter().map(move |t| {
+                    let rest = t.name().strip_prefix("utf8mb4").unwrap_or(t.name());
+                    format!("{}{rest}", if le { "utf16le" } else { "utf16" })
+                })
+            })
+            .collect()
+    });
+    let at = usize::from(u.le) * UTF16_TWINS.len() + usize::from(u.twin);
+    names.get(at).map_or("utf16_general_ci", String::as_str)
 }
 
 /// A thread's buffers for [`Collation::encode_key`]: weights and the bytes
@@ -960,7 +1223,7 @@ impl AsciiWeights {
         }
         match c.source() {
             Source::Bytes | Source::ByteIdentity | Source::ByteTable(_) => return None,
-            Source::CodePoint | Source::General => {}
+            Source::CodePoint | Source::General | Source::Japanese(..) => {}
             Source::Uca => {
                 let ascii_only = uca_table()
                     .contractions
@@ -1692,7 +1955,7 @@ mod tests {
             None
         );
         assert_eq!(Collation::resolve("utf8mb4_croatian_ci", MySql), None);
-        assert_eq!(Collation::all().len(), 50);
+        assert_eq!(Collation::all().len(), 112);
         let mut none = Vec::new();
         Collation::Utf8mb4Uca1400AsCi.level_weights(b"a", 2, &mut none);
         Collation::Utf8mb4Bin.level_weights(b"a", 1, &mut none);
@@ -1793,6 +2056,63 @@ mod tests {
             [0xFF, 0x41, 0x01, 0x09, 0x40]
         );
         assert_eq!(key(Collation::AsciiNopadBin, "a "), [0x61, 0x20, 0, 0]);
+    }
+
+    #[test]
+    fn other_sets_weigh_as_the_servers() {
+        // Both servers' WEIGHT_STRING answers.
+        let utf8 = |c: Collation, s: &str| ws(c, s.as_bytes(), Flavor::MariaDb);
+        let koi = Collation::resolve("koi8r_general_ci", Flavor::MySql).unwrap();
+        assert_eq!(koi.charset(), Charset::Koi8r);
+        assert_eq!(ws(koi, b"aA ", Flavor::MySql), "414120");
+        let cs = Collation::resolve("latin7_general_cs", Flavor::MySql).unwrap();
+        assert_eq!(ws(cs, b"aA ", Flavor::MySql), "878630");
+        assert_eq!(ws(Collation::Latin7Bin, b"aA ", Flavor::MySql), "614120");
+        let sj = Collation::resolve("sjis_japanese_ci", Flavor::MySql).unwrap();
+        assert_eq!(utf8(sj, "aAzZ09 "), "41415A5A303920");
+        assert_eq!(utf8(sj, "aあｱ"), "4182A0B1");
+        let sb = Collation::resolve("sjis_bin", Flavor::MariaDb).unwrap();
+        assert_eq!(utf8(sb, "aAzZ09 "), "61417A5A303920");
+        let eu = Collation::resolve("eucjpms_bin", Flavor::MariaDb).unwrap();
+        assert_eq!(utf8(eu, "ｱあ"), "8EB1A4A2");
+        assert_eq!(sj.compare("a ".as_bytes(), "A".as_bytes()), Ordering::Equal);
+        assert_eq!(
+            Collation::resolve("sjis_japanese_nopad_ci", Flavor::MariaDb)
+                .unwrap()
+                .compare("a ".as_bytes(), "A".as_bytes()),
+            Ordering::Greater
+        );
+        assert_eq!(Collation::resolve("sjis_nopad_bin", Flavor::MySql), None);
+        // utf16 and utf16le weigh as their utf8mb4 twins.
+        for (name, twin) in [
+            ("utf16_general_ci", Collation::Utf8mb4GeneralCi),
+            ("utf16_bin", Collation::Utf8mb4Bin),
+            ("utf16le_general_ci", Collation::Utf8mb4GeneralCi),
+            ("utf16le_bin", Collation::Utf8mb4Bin),
+            ("utf16_unicode_520_ci", Collation::Utf8mb4Unicode520Ci),
+            (
+                "utf16_german2_ci",
+                Collation::Utf8mb4Tailored(Tailor::German2),
+            ),
+        ] {
+            let c = Collation::resolve(name, Flavor::MySql).unwrap();
+            assert_eq!(c.name(), name);
+            assert_eq!(utf8(c, "aÄ😀 "), utf8(twin, "aÄ😀 "), "{name}");
+        }
+        let u = Collation::resolve("utf16_uca1400_ai_ci", Flavor::MariaDb).unwrap();
+        assert_eq!(u.charset(), Charset::Utf16);
+        assert_eq!(
+            Collation::resolve("utf16_uca1400_ai_ci", Flavor::MySql),
+            None
+        );
+        assert_eq!(
+            Collation::resolve("utf16le_unicode_ci", Flavor::MariaDb),
+            None
+        );
+        assert_eq!(utf8(u, "ab"), utf8(Collation::Utf8mb4Uca1400AiCi, "ab"));
+        let mut key = Vec::new();
+        sj.encode_key("aあ".as_bytes(), &mut key);
+        assert_eq!(sj.skip_key(&key).unwrap(), b"");
     }
 
     #[test]

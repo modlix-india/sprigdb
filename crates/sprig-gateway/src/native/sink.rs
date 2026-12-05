@@ -37,6 +37,9 @@ pub(super) enum Outbound {
     Frame(Frame),
     /// Body compression for the frames after this one.
     Compression(sprig_proto_native::frame::Compression),
+    /// Stop: the writer sends what it holds and hands its half of the
+    /// stream back, for the connection's hand-off to another node.
+    Release,
 }
 
 /// The sending half of the connection's writer.

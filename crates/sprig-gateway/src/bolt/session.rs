@@ -22,8 +22,8 @@ use sprig_auth::mysql::Principal;
 use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::{DcId, TenantId};
 use sprig_common::{Result, SprigCode, SprigError};
-use sprig_graph::access::{FilteredStore, Visible, Writable};
-use sprig_graph::ast::{Clause, Query};
+use sprig_graph::access::FilteredStore;
+use sprig_graph::ast::Query;
 use sprig_graph::bookmark::{self, Bookmark};
 use sprig_graph::eval::Params;
 use sprig_graph::store::GraphStore;
@@ -35,7 +35,7 @@ use super::stream::{CHANNEL_ROWS, ChanSink, Msg, Start, summary};
 use super::{
     DEFAULT_GRAPH, LOGICAL_DATABASE, MAX_BUFFERED_RESULT_MB, failure, from_pack, refuse, to_pack,
 };
-use crate::graphs::{GatewayGraphs, GraphRef};
+use crate::graphs::{Access, GatewayGraphs, GraphRef, has_writes};
 
 mod engine;
 use engine::{EngineRun, EngineTx};
@@ -85,15 +85,6 @@ struct Prepared {
     visible: Option<Access>,
 }
 
-/// What per-label and per-type grants allow a statement: reads filtered
-/// by `vis` (all when `None`), writes checked against `writes` (all when
-/// `None`).
-#[derive(Debug, Clone, Default)]
-struct Access {
-    vis: Option<Visible>,
-    writes: Option<Writable>,
-}
-
 /// Runs `q` on `store`, filtered by `vis` when given.
 #[allow(clippy::many_single_char_names)] // the executor's names
 async fn run_on(
@@ -139,58 +130,8 @@ enum Prep {
     Run(Box<Prepared>),
 }
 
-/// The privileges a statement needs.
-fn actions(q: &Query) -> Vec<Action> {
-    let mut a = vec![];
-    let mut add = |x: Action| {
-        if !a.contains(&x) {
-            a.push(x);
-        }
-    };
-    for part in &q.parts {
-        for c in &part.clauses {
-            match c {
-                Clause::Match { .. }
-                | Clause::Return(_)
-                | Clause::With(_)
-                | Clause::Unwind { .. }
-                | Clause::Call { .. } => add(Action::Select),
-                Clause::Create(_) | Clause::Merge { .. } => {
-                    add(Action::Insert);
-                    add(Action::Select);
-                }
-                Clause::Set(_) | Clause::Remove(_) => add(Action::Update),
-                Clause::Delete { .. } => add(Action::Delete),
-                Clause::Schema(_) => add(Action::Index),
-                Clause::Subquery { query, .. } => {
-                    for x in actions(query) {
-                        add(x);
-                    }
-                }
-                Clause::Foreach { body, .. } => {
-                    let inner = Query {
-                        explain: sprig_graph::ast::Explain::None,
-                        parts: vec![sprig_graph::ast::SingleQuery {
-                            clauses: body.clone(),
-                        }],
-                        union_all: vec![],
-                    };
-                    for x in actions(&inner) {
-                        add(x);
-                    }
-                }
-            }
-        }
-    }
-    a
-}
-
 fn is_default(db: Option<&str>) -> bool {
     db.is_none_or(str::is_empty)
-}
-
-fn has_writes(q: &Query) -> bool {
-    actions(q).iter().any(|a| *a != Action::Select)
 }
 
 fn now_us() -> u64 {
@@ -537,107 +478,11 @@ impl GwSession {
         let Some(g) = graph else {
             return Err(SprigError::internal("graph missing"));
         };
-        let mut visible: Option<Access> = None;
-        for a in actions(&q) {
-            if !self
-                .graphs
-                .allows(grants.as_deref(), &cat, &g.db, g.db_id, Some(g.graph_id), a)
-            {
-                // Reads may rest on grants of single labels and types.
-                if a == Action::Select
-                    && g.def.kind != "mapped"
-                    && let Some(v) = grants
-                        .as_deref()
-                        .and_then(|gr| GatewayGraphs::visible(gr, g.graph_id))
-                {
-                    visible.get_or_insert_with(Access::default).vis = Some(v);
-                    continue;
-                }
-                // Writes may rest on them too: each write is
-                // then checked against the labels and types it touches.
-                if matches!(a, Action::Insert | Action::Update | Action::Delete)
-                    && g.def.kind != "mapped"
-                    && let Some(gr) = grants.as_deref()
-                    && let Some(w) = GatewayGraphs::writable(gr, g.graph_id, a)
-                {
-                    // The other write actions as held graph-wide (a label
-                    // change is a CREATE or DELETE on that label, whatever
-                    // clause makes it).
-                    let wide = |x: Action| {
-                        self.graphs.allows(
-                            grants.as_deref(),
-                            &cat,
-                            &g.db,
-                            g.db_id,
-                            Some(g.graph_id),
-                            x,
-                        )
-                    };
-                    let (ci, cd, cu) = (
-                        wide(Action::Insert),
-                        wide(Action::Delete),
-                        wide(Action::Update),
-                    );
-                    let acc = visible.get_or_insert_with(Access::default);
-                    let have = acc.writes.get_or_insert_with(|| {
-                        let mut wr = Writable {
-                            create_all: ci,
-                            delete_all: cd,
-                            set_all: cu,
-                            ..Writable::default()
-                        };
-                        for x in [Action::Insert, Action::Delete, Action::Update] {
-                            if let Some((l, t)) = GatewayGraphs::writable(gr, g.graph_id, x) {
-                                match x {
-                                    Action::Insert => {
-                                        wr.create_labels = l;
-                                        wr.create_types = t;
-                                    }
-                                    Action::Delete => {
-                                        wr.delete_labels = l;
-                                        wr.delete_types = t;
-                                    }
-                                    _ => {
-                                        wr.set_labels = l;
-                                        wr.set_types = t;
-                                    }
-                                }
-                            }
-                        }
-                        wr
-                    });
-                    match a {
-                        Action::Insert => {
-                            have.create_all = false;
-                            have.create_labels = w.0;
-                            have.create_types = w.1;
-                        }
-                        Action::Delete => {
-                            have.delete_all = false;
-                            have.delete_labels = w.0;
-                            have.delete_types = w.1;
-                        }
-                        _ => {
-                            have.set_all = false;
-                            have.set_labels = w.0;
-                            have.set_types = w.1;
-                        }
-                    }
-                    continue;
-                }
-                return Err(SprigError::standard(
-                    1142,
-                    *b"42000",
-                    format!(
-                        "{} command denied to user '{}' for graph '{}.{}'",
-                        format!("{a:?}").to_uppercase(),
-                        self.principal.user,
-                        g.db,
-                        g.name
-                    ),
-                ));
-            }
-        }
+        // Privileges, and per-label and per-type grants (as SQL's graph
+        // writes check them, SE1934).
+        let visible = self
+            .graphs
+            .access(grants.as_deref(), &cat, &g, &q, &self.principal.user)?;
         if g.def.kind == "mapped" {
             if has_writes(&q) {
                 return Err(SprigError::new(

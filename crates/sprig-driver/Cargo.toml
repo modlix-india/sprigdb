@@ -1,0 +1,33 @@
+[package]
+name = "sprig-driver"
+description = "SprigDB: the Rust driver for the SprigDB native protocol (port 54726)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+# Client nonces for SCRAM.
+getrandom.workspace = true
+base64.workspace = true
+prost.workspace = true
+rustls.workspace = true
+# The platform's root certificates, as sprig-shell trusts them.
+rustls-native-certs = "=0.8.3"
+# SCRAM-SHA-256's client side.
+sprig-proto-mongo = { path = "../sprig-proto-mongo" }
+sprig-proto-native = { path = "../sprig-proto-native" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt-multi-thread", "macros"] }
+# examples/native_bench.rs: the MySQL wire side of the comparison.
+mysql_async.workspace = true
+
+[lints]
+workspace = true

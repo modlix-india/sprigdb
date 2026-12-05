@@ -335,6 +335,30 @@ const [rows] = await conn.execute('SELECT * FROM orders WHERE id = ?', [1]);
 - **`YEAR(2)` on 3307** keeps the full year and shows its last two digits, as MariaDB does; arithmetic reads the two digits and `ORDER BY` the full year. 3306 refuses it with 1818, as MySQL does.
 - **`ENUM` and `SET` columns** group and sort by the member's number (a `SET` by its bits), as both servers do. In number contexts (`e + 0`, `CAST(e AS SIGNED)`, `AS UNSIGNED`, `AS DECIMAL`, `AS DOUBLE`, `SUM`, `ABS`, ...) they give that number; `CAST(e AS CHAR)`, `AS BINARY`, string functions, `MIN` and `MAX` use the member text.
 
+### Character sets and collations
+
+The storage engine holds these character sets, in columns, literals, `CONVERT(... USING ...)`, `CAST(... AS CHAR CHARACTER SET ...)`, keys and every string function:
+
+| Character set | Collations | Default on 3306 | Default on 3307 |
+|---|---|---|---|
+| `utf8mb4`, `utf8mb3` | `_bin`, `_general_ci`, `_unicode_ci`, `_unicode_520_ci`, the UCA 4.0.0 language collations (`_swedish_ci`, `_german2_ci`, ...), MySQL's `_0900_ai_ci`, `_0900_as_ci`, `_0900_as_cs`, `_0900_bin`, MariaDB's `_uca1400_*` | `utf8mb4_0900_ai_ci` | `utf8mb4_uca1400_ai_ci` |
+| `utf16` | the same as `utf8mb4` but MySQL's `_0900` ones | `utf16_general_ci` | `utf16_uca1400_ai_ci` |
+| `utf16le` | `utf16le_general_ci`, `utf16le_bin` | `utf16le_general_ci` | `utf16le_general_ci` |
+| `latin1` | `latin1_swedish_ci`, `latin1_general_ci`, `latin1_general_cs`, `latin1_bin` | `latin1_swedish_ci` | `latin1_swedish_ci` |
+| `latin7` | `latin7_general_ci`, `latin7_general_cs`, `latin7_estonian_cs`, `latin7_bin` | `latin7_general_ci` | `latin7_general_ci` |
+| `koi8r` | `koi8r_general_ci`, `koi8r_bin` | `koi8r_general_ci` | `koi8r_general_ci` |
+| `sjis`, `cp932`, `eucjpms` | `<set>_japanese_ci`, `<set>_bin` | `<set>_japanese_ci` | `<set>_japanese_ci` |
+| `ascii` | `ascii_general_ci`, `ascii_bin` | `ascii_general_ci` | `ascii_general_ci` |
+| `binary` | `binary` | | |
+
+On 3307 each collation but `binary` and MySQL's `_0900` ones also has its `NO PAD` twin (`latin7_nopad_bin`, `sjis_japanese_nopad_ci`, ...). Sorting, comparison, `LIKE`, `WEIGHT_STRING`, upper and lower case and the conversion tables follow both servers' answers, character by character. A character a column's set lacks becomes `?` with warning 1366 (an error in strict mode). Mixing two sets that neither takes in fails with 1267 (1270 for three operands), as on the servers; on 3306 `utf8mb4` takes in `utf16`, on 3307 the mix fails.
+
+A client may use `koi8r`, `latin7`, `sjis`, `cp932` or `eucjpms` as well as `utf8mb4`, `utf8mb3`, `latin1`, `ascii` and `binary` (`SET NAMES`, `SET character_set_results`). `utf16` can't be a client's set, as on the servers.
+
+Other character sets (`big5`, `gbk`, `ujis`, `utf32`, ...) and the collations not listed here fail with 39960 `ER_SPRIG_NOT_ON_ENGINE` (1273 for a collation the servers don't have either).
+
+Bytes that are no character of their set, written with an introducer (`_sjis X'8240'`) or converted (`CONVERT(X'82' USING sjis)`), become `?`: the servers keep such bytes in a query. Both refuse them in a column.
+
 ### Functional indexes and column dependencies on 3306
 
 On 3306, an unnamed functional index is named as MySQL names it: `functional_index`, then `functional_index_2` and so on. The name shows in `SHOW INDEX`, `SHOW CREATE TABLE` and `information_schema.STATISTICS`, and `DROP INDEX` takes it:

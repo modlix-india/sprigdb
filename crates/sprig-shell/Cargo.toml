@@ -33,6 +33,8 @@ sprig-proto-mongo = { path = "../sprig-proto-mongo" }
 sprig-common.workspace = true
 sprig-proto-bolt = { path = "../sprig-proto-bolt" }
 bytes.workspace = true
+# --protocol native: SprigDB's own protocol on port 54726.
+sprig-driver = { path = "../sprig-driver" }
 bson = "=2.15.0"
 getrandom.workspace = true
 # The TUI's crates, pinned to exact versions: ratatui (MIT) and

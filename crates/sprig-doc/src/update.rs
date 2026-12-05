@@ -50,8 +50,10 @@ pub struct ApplyCx<'a> {
 }
 
 /// MongoDB's order of update paths: component by component, numeric
-/// names numerically, others by their bytes; a prefix first.
-fn field_order(a: &str, b: &str) -> std::cmp::Ordering {
+/// names numerically, others by their bytes; a prefix first. SQL updates
+/// of a collection append new fields in this order too (SE1911).
+#[must_use]
+pub fn field_order(a: &str, b: &str) -> std::cmp::Ordering {
     let mut x = a.split('.');
     let mut y = b.split('.');
     loop {

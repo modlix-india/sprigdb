@@ -482,7 +482,39 @@ WHERE JSON_VALUE(doc, '$.customer_id') = 42;
 
 SQL reads run with SQL's semantics, not MongoDB's: `JSON_VALUE` on an array returns `NULL`, and types come from JSON, so read `_types` when the BSON type matters. An equality on `_id` reads only the matching documents; other conditions read the collection. A collection has no SQL grants of its own: the session needs `SELECT` on the database. Row-level security policies on a collection apply to SQL reads as well. A MongoDB database is visible from SQL once the tenant has an SQL database of that name.
 
-SQL `INSERT`, `INSERT ... SELECT`, `REPLACE`, `UPDATE` and `DELETE` on a collection run through the document store's own write path, inside the SQL transaction: the `_id` key, index entries, unique checks and the validator are kept, a field an `UPDATE` leaves alone keeps its BSON type, and a table and a collection written in one transaction commit together.
+### Write documents from SQL
+
+SQL `INSERT`, `INSERT ... SELECT`, `REPLACE`, `UPDATE`, `DELETE` and `INSERT ... ON DUPLICATE KEY UPDATE` on a collection run through the document store's own write path, the one MongoDB's `insert`, `update` and `delete` use. This works on every SQL port and on the native port (54726), where SQL is the only language. A document written from SQL is the same BSON a MongoDB client would have written, with the same index entries, validation and change events:
+
+```sql
+USE shop;
+
+INSERT INTO events (doc, _types) VALUES (
+  '{"_id": "6730b2f0c1a4e5d6f7a8b9c0", "customer_id": 42, "type": "checkout",
+    "at": "2026-11-07T10:15:00.000Z", "total": 59.90}',
+  '{"_id": "objectId", "at": "date", "total": "decimal"}');
+
+UPDATE events SET doc = JSON_SET(doc, '$.status', 'paid', '$.items', 3)
+WHERE _id = '6730b2f0c1a4e5d6f7a8b9c0';                        -- like $set
+
+UPDATE events SET doc = JSON_REMOVE(doc, '$.status') WHERE _id = '6730b2f0c1a4e5d6f7a8b9c0';  -- like $unset
+
+REPLACE INTO events (doc) VALUES ('{"_id": 7, "type": "refund"}');      -- like replaceOne with upsert
+
+DELETE FROM events WHERE JSON_VALUE(doc, '$.type') = 'refund';
+```
+
+- **`_id`.** It comes from `doc`, or from the `_id` column as a string, or else a new ObjectId is made, as a driver would. `_id` and `doc._id` must agree, and an `UPDATE` can't change `_id`: both fail with 39667 and 39668. Give an ObjectId `_id` its `_types` entry (`{"_id": "objectId"}`), or it is stored as a string.
+- **Types.** An `INSERT` reads `doc` with the `_types` you give, by the [type map](#types-and-the-type-map): `{"qty": "long", "at": "date", "price": "decimal"}` stores an int64, a date and a Decimal128. Without an entry, an integer that fits in 32 bits is an int32, a larger one an int64, and a number with a fraction a double. An `UPDATE` keeps each field's BSON type while its new text still fits that type, so `JSON_SET(doc, '$.qty', 8)` keeps an int64 an int64.
+- **An `UPDATE` changes fields, as `$set` does.** The fields the new `doc` still has keep their places, `_id` first, and new fields are added at the end in the order MongoDB's `$set` adds them (by field name, numeric names numerically), at every level. A field the new `doc` leaves out is removed. On the MySQL and native ports, SQL's JSON functions print an object's keys sorted and decimals as doubles; the write undoes that, so a Decimal128 keeps its digits unless its value changed. To write a document exactly as given, field order included, use `REPLACE`.
+- **Field order on insert** is the order in the JSON text. On the MySQL and native ports, `JSON_OBJECT` and other JSON functions sort an object's keys (shorter first); write the JSON as a string to keep your order.
+- **Validation.** The collection's [validator](#validation) and its validations (`CREATE VALIDATION ... ON` the collection) check each new document, as they do for MongoDB writers. A document the validator refuses fails with 39667 and the text `Document failed validation: ` followed by MongoDB's `errInfo` as relaxed Extended JSON, the same details a MongoDB client gets with error 121. A validation's refusal fails with 39863 and its message.
+- **Indexes and unique keys.** Every index entry is written with the document. A duplicate `_id` or unique key fails with 1062 (`Duplicate entry '<value>' for key '<index>'`); `INSERT IGNORE` skips the row with a warning instead.
+- **Change events.** Change streams see an `insert` for an `INSERT`, an `update` with its `updateDescription` for an `UPDATE` or `ON DUPLICATE KEY UPDATE`, a `replace` for a `REPLACE` of an existing document and a `delete` for a `DELETE`, the same events as for the MongoDB writes they stand for. A rolled-back transaction sends none.
+- **Answers.** Affected rows count the documents changed, as for tables: an `UPDATE` that leaves a document as it was doesn't count it, and `REPLACE` and an `ON DUPLICATE KEY UPDATE` that changes a document count 2. The native port counts the documents an `UPDATE` found, changed or not, as it does for table rows.
+- **Transactions.** The writes join the SQL transaction, so a table and a collection written in one transaction commit or roll back together, and a failed statement undoes only its own writes. Documents an open transaction wrote are locked: a MongoDB write of one waits for the `COMMIT`. One `UPDATE` or `DELETE` may write a table and one collection; two collections in one statement fail with 39960.
+- **Privileges and row-level security.** A write needs `INSERT`, `UPDATE` or `DELETE` on the collection's database (`REPLACE` needs `INSERT` and `DELETE`), else 1142. [Row policies](../security/row-level-security.md) on the collection bind SQL writes as they bind MongoDB's, whether they were made with `sprigCreatePolicy` or written in SQL: an `UPDATE` or `DELETE` skips documents outside the `USING` condition, and a new document outside `WITH CHECK` fails with 39363.
+- **Read-only.** `doc.sql_writes = 'off'` (on the collection, its database or the tenant) makes a collection read-only to SQL: writes fail with 39661.
 
 ## Use documents over REST
 

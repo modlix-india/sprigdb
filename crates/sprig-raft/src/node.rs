@@ -59,6 +59,13 @@ pub trait Observer: Send + Sync {
     fn on_lease_end(&self, group: GroupId, term: u64, at: Instant) {
         let _ = (group, term, at);
     }
+    /// Leases were dropped before their end for `cause` (a
+    /// `sprig_node_lease_drops_total` label): `group`'s, or every one of
+    /// the node's (`group` 0) when its clock was found to have stood still
+    /// (SE1821–SE1823).
+    fn on_lease_drop(&self, group: GroupId, cause: &'static str) {
+        let _ = (group, cause);
+    }
     /// An entry was applied.
     fn on_apply(&self, group: GroupId, index: u64, term: u64) {
         let _ = (group, index, term);
@@ -257,6 +264,17 @@ pub struct NodeStats {
     /// The most received snapshot chunk bytes that waited at once for this
     /// node's receive thread to write them.
     pub snapshot_chunks_queued_peak: u64,
+    /// Leases dropped before their end, by cause: `[peer_offset,
+    /// higher_term, tsc, boottime, realtime]`. All but `higher_term` count
+    /// times this node found its monotonic clock had stood still (a VM its
+    /// host stopped and resumed) and dropped every lease at once, once per
+    /// lease and cause (SE1821, SE1822); `higher_term` counts group leases
+    /// dropped because a message of a newer term arrived for a group this
+    /// node led (SE1823). A healthy cluster shows none.
+    pub lease_drops: [u64; 5],
+    /// Leases published for the lock-free check ([`Node::leader_barrier`]):
+    /// how often a leader found its lease holding again (renewals).
+    pub lease_publishes: u64,
 }
 
 #[derive(Default)]
@@ -293,6 +311,8 @@ struct Counters {
     snapshot_offers_unanswered: AtomicU64,
     snapshot_window_waits: AtomicU64,
     snapshot_on_the_way_peak: AtomicU64,
+    lease_drops: [AtomicU64; 5],
+    lease_publishes: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: u64) {
@@ -578,6 +598,13 @@ struct Cell {
     /// leader's own term applied, cleared when the lease is given up.
     /// Readers check it without taking `g`.
     lease_until: Arc<AtomicU64>,
+    /// The term this replica leads the group in; 0: it doesn't lead.
+    /// Written by the driver as the role changes; read on delivery.
+    lead_term: AtomicU64,
+    /// The newest term of a message delivered for the group that the
+    /// driver hasn't stepped yet, when above `lead_term` (0: none): the
+    /// lease isn't used meanwhile (SE1823).
+    inbound_term: AtomicU64,
     /// Held by a restore thread for its whole import
     /// ([`Node::start_restore`]): a departed replica's state is dropped
     /// only after it ([`Node::drop_state_when_durable`]), so a restore that
@@ -606,7 +633,10 @@ struct Peer {
 
 #[derive(Default)]
 struct Inbox {
-    frames: Vec<Vec<u8>>,
+    /// Frames delivered, decoded on delivery ([`Node::deliver`]).
+    frames: Vec<Frame>,
+    /// Their encoded bytes.
+    frame_bytes: u64,
     dirty: BTreeSet<GroupId>,
     writes: Vec<GroupWrite>,
     created: Vec<Slot<Result<(), RaftError>>>,
@@ -771,6 +801,25 @@ struct Inner {
     /// Groups holding back their persisted mark until `queued` is back
     /// under the bound (SE1092).
     held: Mutex<BTreeSet<GroupId>>,
+    /// [`RaftConfig::lease_reads`], as changed since.
+    lease_reads: AtomicBool,
+    /// Bumped whenever published leases must go (a stopped clock found,
+    /// lease reads turned off): a lease published while it changed is
+    /// taken back ([`Node::publish_lease`]).
+    lease_epoch: AtomicU64,
+    /// When this node last found its clock had stood still, on the scale
+    /// of [`Cell::lease_until`] (0: never): a lease must start after it
+    /// (its followers accepted frames sent after it).
+    lease_fence: AtomicU64,
+    /// Peers' frame stamps, for a stopped clock ([`crate::clockwatch`]).
+    peer_clocks: crate::clockwatch::PeerClocks,
+    /// Second clocks, for a stopped clock ([`crate::clockwatch`]).
+    stop_watch: crate::clockwatch::StopWatch,
+    /// When each kind of evidence last counted a stop ([`Node::fence`]).
+    stops_counted: [AtomicU64; 5],
+    /// `replication.lease_ms_uncounted` (ns; 0: off): the longest a leader
+    /// with no counting second clock uses its lease ([`Node::usable_lease`]).
+    uncounted_lease_ns: AtomicU64,
 }
 
 /// A node hosting Raft groups. Clones share the node.
@@ -929,6 +978,11 @@ impl Node {
             crate::snapfile::Snaps::default()
         };
         let whole: BTreeSet<NodeId> = opts.config.whole_snapshot_peers.iter().copied().collect();
+        let lease_reads = opts.config.lease_reads;
+        let uncounted = opts
+            .config
+            .lease_uncounted
+            .map_or(0, crate::clockwatch::nanos);
         let inner = Arc::new(Inner {
             id: opts.id,
             logger: crate::logger::logger(opts.id),
@@ -975,6 +1029,13 @@ impl Node {
             apply_failed: Mutex::new(None),
             queued: AtomicU64::new(0),
             held: Mutex::new(BTreeSet::new()),
+            lease_reads: AtomicBool::new(lease_reads),
+            lease_epoch: AtomicU64::new(0),
+            lease_fence: AtomicU64::new(0),
+            peer_clocks: crate::clockwatch::PeerClocks::default(),
+            stop_watch: crate::clockwatch::StopWatch::default(),
+            stops_counted: Default::default(),
+            uncounted_lease_ns: AtomicU64::new(uncounted),
         });
         let node = Node { inner };
         node.join_governor();
@@ -1291,6 +1352,8 @@ impl Node {
         let cell = Arc::new(Cell {
             id,
             lease_until: Arc::clone(&lease_until),
+            lead_term: AtomicU64::new(0),
+            inbound_term: AtomicU64::new(0),
             m: Mutex::new(Machine {
                 sm,
                 applied,
@@ -1405,12 +1468,237 @@ impl Node {
     }
 
     /// Hands the node a frame another node sent (transports call this).
+    ///
+    /// The frame is decoded here, on the transport's thread, before the
+    /// driver steps it, so what it shows reaches the lock-free lease check
+    /// at once (SE1822, SE1823): a stamp showing this node's clock stood
+    /// still drops every lease; a message of a newer term than a group's
+    /// leader here drops that group's lease until the driver steps it.
     pub fn deliver(&self, frame: Vec<u8>) {
         if self.inner.closed.load(Ordering::Acquire) {
             return;
         }
-        lock(&self.inner.inbox).frames.push(frame);
+        let len = frame.len() as u64;
+        // A large entry's data stays in the frame's buffer (SE1750).
+        let f = match Frame::decode_shared(&bytes::Bytes::from(frame)) {
+            Some(f) if f.to == self.inner.id => f,
+            Some(_) => return,
+            None => {
+                tracing::debug!(node = self.inner.id, "raft: malformed frame dropped");
+                return;
+            }
+        };
+        if let Some(stamp) = f.stamp {
+            let now = self.inner.clock.now();
+            let local = self.lease_stamp(now) / 1_000;
+            let bound = crate::clockwatch::nanos(self.stop_bound()) / 1_000;
+            if let Some(lost) = self.inner.peer_clocks.observe(
+                f.from,
+                f.epoch,
+                stamp,
+                local,
+                bound,
+                self.drift_ppm(),
+            ) {
+                self.fence(
+                    now,
+                    crate::clockwatch::Cause::PeerOffset,
+                    Duration::from_micros(lost),
+                    Some(f.from),
+                );
+            }
+        }
+        self.note_newer_terms(&f);
+        {
+            let mut ib = lock(&self.inner.inbox);
+            ib.frames.push(f);
+            ib.frame_bytes += len;
+        }
         self.inner.wake.notify_one();
+    }
+
+    /// For each group of `f` this node leads: a message of a newer term
+    /// (an election, a vote request, a newer leader's append) drops the
+    /// group's published lease now and keeps it from being used until the
+    /// driver steps the message (SE1823). Under a working lease no newer
+    /// term exists yet: one that does means this leader's clock or its
+    /// followers' ran wrong, and the newer term may already have written.
+    fn note_newer_terms(&self, f: &Frame) {
+        let mut groups: Option<std::sync::RwLockReadGuard<'_, BTreeMap<GroupId, Arc<Cell>>>> = None;
+        for it in &f.items {
+            let Item::Raft(gid, _, m) = it else { continue };
+            // A frame speaks for its sender only (as `on_frame` steps it).
+            if m.from != f.from {
+                continue;
+            }
+            let groups = groups.get_or_insert_with(|| self.read_groups());
+            let Some(cell) = groups.get(gid) else {
+                continue;
+            };
+            let led = cell.lead_term.load(Ordering::Acquire);
+            if led == 0 || m.term <= led {
+                continue;
+            }
+            cell.inbound_term.fetch_max(m.term, Ordering::SeqCst);
+            // Counted when the lease it drops still held.
+            let until = cell.lease_until.swap(0, Ordering::SeqCst);
+            if until != 0 && self.lease_stamp(self.inner.clock.now()) < until {
+                let cause = crate::clockwatch::Cause::HigherTerm;
+                bump(&self.inner.counters.lease_drops[cause.index()], 1);
+                self.inner.observer.on_lease_drop(cell.id, cause.label());
+            }
+        }
+    }
+
+    /// How much lost time the clock checks ignore (SE1821): a quarter of
+    /// the lease margin, between 5 and 50 ms. A lease holds within its
+    /// margin and the gap to the followers' election timeout, so a smaller
+    /// stop does no harm; larger ones are what the checks are for.
+    fn drift_ppm(&self) -> u64 {
+        u64::from(self.inner.cfg.max_clock_drift_ppm)
+    }
+
+    fn stop_bound(&self) -> Duration {
+        (self.inner.cfg.lease_margin / 4).clamp(Duration::from_millis(5), Duration::from_millis(50))
+    }
+
+    /// The clock stood still (a VM stopped and resumed, `lost` of true time
+    /// not counted), as `evidence` shows: every lease of this node goes at
+    /// once, and a lease must start after `now` (its quorum accepted frames
+    /// sent after it). Reads go through `ReadIndex` until then (SE1821).
+    fn fence(
+        &self,
+        now: Instant,
+        evidence: crate::clockwatch::Cause,
+        lost: Duration,
+        from: Option<NodeId>,
+    ) {
+        let at = self.lease_stamp(now);
+        // A wall clock step says nothing of how much the monotonic clock
+        // lost; the other kinds measure it.
+        if evidence != crate::clockwatch::Cause::Realtime {
+            self.inner
+                .peer_clocks
+                .shift(u64::try_from(lost.as_micros()).unwrap_or(u64::MAX), from);
+        }
+        self.inner.lease_fence.fetch_max(at, Ordering::SeqCst);
+        self.inner.lease_epoch.fetch_add(1, Ordering::SeqCst);
+        for c in self.read_groups().values() {
+            c.lease_until.store(0, Ordering::SeqCst);
+        }
+        // One stop may show several times (a reader and the driver, many
+        // peers' frames): counted once per lease and kind of evidence.
+        let lease = crate::clockwatch::nanos(self.inner.cfg.lease);
+        let counted = &self.inner.stops_counted[evidence.index()];
+        let before = counted.load(Ordering::Relaxed);
+        if before == 0 || at.saturating_sub(before) > lease {
+            counted.store(at, Ordering::Relaxed);
+            bump(&self.inner.counters.lease_drops[evidence.index()], 1);
+            self.inner.observer.on_lease_drop(0, evidence.label());
+            tracing::warn!(
+                node = self.inner.id,
+                evidence = evidence.label(),
+                lost_ms = u64::try_from(lost.as_millis()).unwrap_or(u64::MAX),
+                "raft: this node's clock stood still (a VM stopped and resumed?): every lease dropped; reads confirm leadership with a quorum until new leases start"
+            );
+        }
+    }
+
+    /// Whether this node's monotonic clock is found to have stood still,
+    /// by its second clocks against the driver's last turn (cheap: the
+    /// cycle counter and `CLOCK_BOOTTIME`, no lock); fences if so. `src`
+    /// was read before `now`: a thread held up between the two readings
+    /// (a CPU quota, a preemption) only makes the monotonic clock look
+    /// further ahead, never the second clocks.
+    fn clock_stopped(&self, src: &sprig_common::time::StopSources, now: Instant) -> bool {
+        let bound = crate::clockwatch::nanos(self.stop_bound());
+        match self
+            .inner
+            .stop_watch
+            .check(self.lease_stamp(now), src, bound, self.drift_ppm())
+        {
+            Some((evidence, lost)) => {
+                self.fence(now, evidence, Duration::from_nanos(lost), None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The driver's clock check at each turn: the second clocks and the
+    /// wall clock against the last turn.
+    fn watch_clock(&self) {
+        // The second clocks around the monotonic reading (SE1821): the
+        // reading before for this turn's comparison, the one after for the
+        // anchor readers compare with, both for calibration.
+        let before = self.inner.clock.stop_sources();
+        let now = self.inner.clock.now();
+        let after = self.inner.clock.stop_sources();
+        let wall = self
+            .inner
+            .clock
+            .wall()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(0));
+        let bound = crate::clockwatch::nanos(self.stop_bound());
+        if let Some((evidence, lost)) = self.inner.stop_watch.turn(
+            self.lease_stamp(now),
+            &before,
+            &after,
+            wall,
+            bound,
+            self.drift_ppm(),
+        ) {
+            self.fence(now, evidence, Duration::from_nanos(lost), None);
+        }
+    }
+
+    /// Turns lease reads on or off ([`RaftConfig::lease_reads`]). Off: every
+    /// lease published so far goes, and every read confirms leadership
+    /// with a quorum (`ReadIndex`).
+    pub fn set_lease_reads(&self, on: bool) {
+        if self.inner.lease_reads.swap(on, Ordering::SeqCst) == on || on {
+            return;
+        }
+        self.inner.lease_epoch.fetch_add(1, Ordering::SeqCst);
+        for c in self.read_groups().values() {
+            c.lease_until.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether leaders here answer reads under their lease.
+    #[must_use]
+    pub fn lease_reads(&self) -> bool {
+        self.inner.lease_reads.load(Ordering::Relaxed)
+    }
+
+    /// Sets [`RaftConfig::lease_uncounted`] (`replication.lease_ms_uncounted`;
+    /// `None`: off) while the node runs.
+    pub fn set_lease_uncounted(&self, cap: Option<Duration>) {
+        self.inner
+            .uncounted_lease_ns
+            .store(cap.map_or(0, crate::clockwatch::nanos), Ordering::SeqCst);
+    }
+
+    /// Whether a calibrated, steady second clock that keeps counting while
+    /// a VM is stopped watches this node's clock (an x86 TSC; SE1821).
+    #[must_use]
+    pub fn counting_clock(&self) -> bool {
+        self.inner.stop_watch.counting()
+    }
+
+    /// The part of a lease this node's leaders use: [`RaftConfig::usable_lease`],
+    /// at most [`RaftConfig::lease_uncounted`] while no counting second
+    /// clock watches this node's clock (SE1821): a frozen VM that no peer's
+    /// frame reaches then answers from a lapsed lease for that long at most.
+    fn usable_lease(&self) -> Duration {
+        let usable = self.inner.cfg.usable_lease();
+        let cap = self.inner.uncounted_lease_ns.load(Ordering::Relaxed);
+        if cap == 0 || self.counting_clock() {
+            usable
+        } else {
+            usable.min(Duration::from_nanos(cap))
+        }
     }
 
     /// Creates `group` here with `voters` as its first members. Every
@@ -1590,10 +1878,15 @@ impl Node {
         query: Vec<u8>,
     ) -> Result<Slot<Result<Vec<u8>, RaftError>>, RaftError> {
         let cell = self.cell(group).ok_or(RaftError::NoGroup(group))?;
+        // A clock found to have stood still drops the leases first.
+        let stopped = self.lease_reads() && {
+            let src = self.inner.clock.stop_sources();
+            self.clock_stopped(&src, self.inner.clock.now())
+        };
         let mut g = self.leading(&cell)?;
         let slot = Slot::new();
         let now = self.inner.clock.now();
-        if let Some((start, _)) = self.lease_at(&g, now) {
+        if let Some((start, _)) = self.lease_at(&cell, &g, now).filter(|_| !stopped) {
             let index = g.raw.raft.raft_log.committed;
             self.inner
                 .observer
@@ -1654,21 +1947,62 @@ impl Node {
     /// The leader's lease at `now`, if it holds: when it started and when
     /// it ends. It holds on a leader that isn't quiesced, has committed an
     /// entry of its own term, and whose frames a quorum accepted recently
-    /// enough ([`Lease::valid_until`]).
-    fn lease_at(&self, g: &Group, now: Instant) -> Option<(Instant, Instant)> {
-        if g.quiesced
+    /// enough ([`Lease::valid_until`]); with lease reads on, no message of
+    /// a newer term waiting to be stepped (SE1823), and started after the
+    /// clock was last found to have stood still (SE1821).
+    fn lease_at(&self, cell: &Cell, g: &Group, now: Instant) -> Option<(Instant, Instant)> {
+        if !self.lease_reads()
+            || g.quiesced
             || g.raw.raft.state != StateRole::Leader
             || !g.raw.raft.commit_to_current_term()
             || g.lease.term() != g.raw.raft.term
+            || cell.inbound_term.load(Ordering::SeqCst) > g.raw.raft.term
         {
             return None;
         }
-        g.lease.valid_until(
-            &g.applied_conf,
-            self.inner.id,
-            now,
-            self.inner.cfg.usable_lease(),
-        )
+        let (start, end) =
+            g.lease
+                .valid_until(&g.applied_conf, self.inner.id, now, self.usable_lease())?;
+        (self.lease_stamp(start) > self.inner.lease_fence.load(Ordering::SeqCst))
+            .then_some((start, end))
+    }
+
+    /// Publishes the lease until `end` for the lock-free check
+    /// ([`Cell::lease_until`]), unless what could take it back changed
+    /// since `epoch` was read before the lease was judged: a stopped
+    /// clock found, lease reads turned off, a newer term delivered. Those
+    /// set their marks first and clear published leases after, so either
+    /// they see this one or this sees them. Whether it stays published.
+    fn publish_lease(&self, cell: &Cell, g: &Group, end: Instant, epoch: u64) -> bool {
+        cell.lease_until
+            .store(self.lease_stamp(end), Ordering::SeqCst);
+        if self.inner.lease_epoch.load(Ordering::SeqCst) != epoch
+            || cell.inbound_term.load(Ordering::SeqCst) > g.raw.raft.term
+        {
+            cell.lease_until.store(0, Ordering::SeqCst);
+            return false;
+        }
+        bump(&self.inner.counters.lease_publishes, 1);
+        true
+    }
+
+    /// Whether a lease published as lasting `until` (0: none) may answer a
+    /// read now, without the group's lock: lease reads on, not run out on
+    /// this clock, and this clock not found to have stood still since the
+    /// driver's last turn.
+    fn published_lease_holds(&self, until: u64) -> bool {
+        if until == 0 || !self.lease_reads() {
+            return false;
+        }
+        let src = self.inner.clock.stop_sources();
+        let now = self.inner.clock.now();
+        self.lease_stamp(now) < until && !self.clock_stopped(&src, now)
+    }
+
+    /// A frame's stamp: this node's monotonic time now, in microseconds
+    /// since it started (SE1822).
+    fn frame_stamp(&self) -> u64 {
+        self.lease_stamp(self.inner.clock.now()) / 1_000
     }
 
     /// `t` on the scale of [`Cell::lease_until`] (never 0).
@@ -1687,8 +2021,7 @@ impl Node {
         let Some(cell) = self.cell(group) else {
             return false;
         };
-        let until = cell.lease_until.load(Ordering::Acquire);
-        until != 0 && self.lease_stamp(self.inner.clock.now()) < until
+        self.published_lease_holds(cell.lease_until.load(Ordering::SeqCst))
     }
 
     /// Before this replica answers a read from its own state as `group`'s
@@ -1708,19 +2041,23 @@ impl Node {
     /// [`RaftError::NotLeader`], [`RaftError::NoGroup`], [`RaftError::Closed`].
     pub fn leader_barrier(&self, group: GroupId) -> Result<Option<ReadSlot>, RaftError> {
         let cell = self.cell(group).ok_or(RaftError::NoGroup(group))?;
-        let now = self.inner.clock.now();
-        let until = cell.lease_until.load(Ordering::Acquire);
-        if until != 0 && self.lease_stamp(now) < until {
+        if self.published_lease_holds(cell.lease_until.load(Ordering::SeqCst)) {
             bump(&self.inner.counters.lease_reads, 1);
             return Ok(None);
         }
+        let epoch = self.inner.lease_epoch.load(Ordering::SeqCst);
+        let stopped = self.lease_reads() && {
+            let src = self.inner.clock.stop_sources();
+            self.clock_stopped(&src, self.inner.clock.now())
+        };
         {
             let mut g = self.leading(&cell)?;
-            if let Some((start, end)) = self.lease_at(&g, now)
+            let now = self.inner.clock.now();
+            if !stopped
+                && let Some((start, end)) = self.lease_at(&cell, &g, now)
                 && g.applied >= g.raw.raft.raft_log.committed
+                && self.publish_lease(&cell, &g, end, epoch)
             {
-                g.lease_until
-                    .store(self.lease_stamp(end), Ordering::Release);
                 g.idle = 0;
                 self.inner
                     .observer
@@ -2340,6 +2677,8 @@ impl Node {
             snapshot_window_waits: ld(&c.snapshot_window_waits),
             snapshot_on_the_way_peak: ld(&c.snapshot_on_the_way_peak),
             snapshot_chunks_queued_peak: self.inner.snaps.queued_peak.load(Ordering::Relaxed),
+            lease_drops: std::array::from_fn(|i| ld(&c.lease_drops[i])),
+            lease_publishes: ld(&c.lease_publishes),
         }
     }
 
@@ -2406,10 +2745,7 @@ impl Node {
     #[must_use]
     pub fn inbox_backlog(&self) -> (usize, u64) {
         let ib = lock(&self.inner.inbox);
-        (
-            ib.frames.len(),
-            ib.frames.iter().map(|f| f.len() as u64).sum(),
-        )
+        (ib.frames.len(), ib.frame_bytes)
     }
 
     /// Whether the node was closed.
@@ -3255,6 +3591,9 @@ impl Node {
             if live {
                 next_live = now + cfg.liveness_interval;
             }
+            // A clock that stood still since the last turn drops every
+            // lease before this turn uses one (SE1821).
+            self.watch_clock();
             let began = Instant::now();
             let turned = self.turn(now, ticks, live).await;
             self.inner.watch.end(self.inner.id);
@@ -3300,14 +3639,15 @@ impl Node {
         let host = lock(&self.inner.host).clone();
         let entered_pre = host.as_ref().map(tokio::runtime::Handle::enter);
         let Inbox {
-            frames,
+            frames: mut decoded,
+            frame_bytes: _,
             mut dirty,
             mut writes,
             mut created,
             restored,
         } = std::mem::take(&mut *lock(&self.inner.inbox));
         let w = &self.inner.watch;
-        w.begin(frames.len());
+        w.begin(decoded.len());
         *lock(&self.inner.apply_deadline) = self.inner.clock.now() + APPLY_BUDGET;
         let mut out: BTreeMap<NodeId, Vec<Item>> = BTreeMap::new();
         let mut early: BTreeMap<NodeId, Vec<Item>> = BTreeMap::new();
@@ -3317,7 +3657,7 @@ impl Node {
             w.mark(Step::Persisted, 0);
             self.take_persisted(now, &mut writes, &mut dirty)?;
         }
-        bump(&self.inner.counters.frames_received, frames.len() as u64);
+        bump(&self.inner.counters.frames_received, decoded.len() as u64);
         w.mark(Step::Restored, 0);
         for r in restored {
             self.on_restored(r, &mut dirty);
@@ -3334,15 +3674,6 @@ impl Node {
             }
         }
         w.mark(Step::Frames, 0);
-        let mut decoded: Vec<Frame> = Vec::with_capacity(frames.len());
-        for bytes in frames {
-            // A large entry's data stays in the frame's buffer (SE1750).
-            match Frame::decode_shared(&bytes::Bytes::from(bytes)) {
-                Some(f) if f.to == self.inner.id => decoded.push(f),
-                Some(_) => {}
-                None => tracing::debug!(node = self.inner.id, "raft: malformed frame dropped"),
-            }
-        }
         let superseded = coalesce_heartbeats(&mut decoded);
         if superseded > 0 {
             bump(&self.inner.counters.heartbeats_coalesced, superseded as u64);
@@ -3572,6 +3903,10 @@ impl Node {
         // or held for a restore off the driver) restarted no election
         // timer here: the frame is then not acknowledged (SE1581).
         let mut unstepped = false;
+        // The groups and terms of the frame's Raft messages: once they are
+        // stepped (or dropped), a newer term they brought no longer holds
+        // the group's lease back (`note_newer_terms`, SE1823).
+        let mut terms_seen: Vec<(GroupId, u64)> = Vec::new();
         for it in frame.items {
             match it {
                 Item::SnapChunk {
@@ -3648,6 +3983,9 @@ impl Node {
                     // A frame speaks for its sender only.
                     if m.from != frame.from {
                         continue;
+                    }
+                    if m.term > 0 {
+                        terms_seen.push((gid, m.term));
                     }
                     let t = m.get_msg_type();
                     // A snapshot whose file didn't arrive whole is dropped:
@@ -3784,6 +4122,16 @@ impl Node {
                         }
                     }
                 }
+            }
+        }
+        for (gid, term) in terms_seen {
+            if let Some(cell) = self.cell(gid) {
+                let _ = cell.inbound_term.compare_exchange(
+                    term,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                );
             }
         }
         if unstepped
@@ -3993,6 +4341,10 @@ impl Node {
         g.unpublish_lease();
         self.reseed_timeout(&mut g.raw);
         let leader = role.1 == StateRole::Leader;
+        if let Some(cell) = self.cell(g.id) {
+            cell.lead_term
+                .store(if leader { role.0 } else { 0 }, Ordering::SeqCst);
+        }
         if leader {
             g.lease.reset(role.0);
         } else {
@@ -5788,6 +6140,7 @@ impl Node {
             seq: 0,
             ack_epoch,
             acks: Vec::new(),
+            stamp: Some(self.frame_stamp()),
             items,
         };
         bump(&self.inner.counters.frames_sent, 1);
@@ -5806,6 +6159,7 @@ impl Node {
             seq: 0,
             ack_epoch,
             acks: Vec::new(),
+            stamp: Some(self.frame_stamp()),
             items,
         };
         bump(&self.inner.counters.frames_sent, 1);
@@ -6156,6 +6510,7 @@ impl Node {
                 seq,
                 ack_epoch,
                 acks,
+                stamp: Some(self.frame_stamp()),
                 items,
             };
             bump(&self.inner.counters.frames_sent, 1);

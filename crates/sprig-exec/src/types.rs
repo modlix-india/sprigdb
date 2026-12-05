@@ -622,10 +622,7 @@ fn lob_bytes(size: LobSize) -> u32 {
 /// The most bytes one character takes in a collation's character set.
 #[must_use]
 pub fn mb_max_len(coll: Collation) -> u32 {
-    match coll.charset() {
-        Charset::Utf8mb4 => 4,
-        _ => 1,
-    }
+    coll.charset().mbmaxlen()
 }
 
 /// The wire type of a result column.
@@ -732,20 +729,25 @@ pub fn bin_collation(coll: Collation) -> Collation {
         Charset::Ascii => Collation::AsciiBin,
         Charset::Latin1 => Collation::Latin1Bin,
         Charset::Utf8mb4 => Collation::Utf8mb4Bin,
+        Charset::Koi8r => Collation::Koi8rBin,
+        Charset::Latin7 => Collation::Latin7Bin,
+        Charset::Sjis | Charset::Cp932 | Charset::Eucjpms => {
+            Collation::Japanese(sprig_engine::keys::collation::Japanese {
+                set: coll.charset(),
+                ci: false,
+                nopad: false,
+            })
+        }
+        Charset::Utf16 | Charset::Utf16le => Collation::all()
+            .iter()
+            .copied()
+            .find(|c| c.charset() == coll.charset() && c.name().ends_with("_bin"))
+            .unwrap_or(Collation::Utf8mb4Bin),
     }
 }
 
 fn is_bin(coll: Collation) -> bool {
-    matches!(
-        coll,
-        Collation::Binary
-            | Collation::Utf8mb4Bin
-            | Collation::Utf8mb4NopadBin
-            | Collation::Latin1Bin
-            | Collation::Latin1NopadBin
-            | Collation::AsciiBin
-            | Collation::AsciiNopadBin
-    )
+    coll == Collation::Binary || coll.name().ends_with("_bin")
 }
 
 /// A collation with its derivation: what two string operands are merged
@@ -794,7 +796,7 @@ impl Dtc {
         if self.mb3 && self.coll.charset() == Charset::Utf8mb4 {
             "utf8mb3"
         } else {
-            crate::expr::charset_name(self.coll.charset())
+            self.coll.charset().name()
         }
     }
 
@@ -839,7 +841,7 @@ pub fn aggregate2(a: Dtc, b: Dtc) -> Option<Dtc> {
             return Some(if a.deriv < b.deriv { a } else { b });
         }
         // A Unicode side takes in the narrower character set.
-        let wide = |c: Charset| c == Charset::Utf8mb4;
+        let wide = |c: Charset| c.unicode();
         if wide(ca) && !wide(cb) {
             return Some(if b.deriv < a.deriv && a.deriv >= Derivation::Coercible {
                 b
@@ -854,8 +856,8 @@ pub fn aggregate2(a: Dtc, b: Dtc) -> Option<Dtc> {
                 b
             });
         }
-        // Two narrow sets: the weaker side converts if it is a literal or
-        // weaker.
+        // Two narrow sets, or two Unicode ones (MariaDB: `utf8mb4` against
+        // `utf16`): the weaker side converts if it is a literal or weaker.
         if a.deriv < b.deriv && b.deriv >= Derivation::SysConst {
             return Some(a);
         }
@@ -919,7 +921,7 @@ pub fn ascii_repertoire(ty: &ExprType) -> bool {
 /// otherwise the weaker side converts if it is a literal or weaker. The
 /// result is ASCII when both sides are.
 #[must_use]
-pub fn aggregate2_rep(a: (Dtc, bool), b: (Dtc, bool)) -> Option<(Dtc, bool)> {
+pub fn aggregate2_rep(a: (Dtc, bool), b: (Dtc, bool), mysql: bool) -> Option<(Dtc, bool)> {
     let ((da, ra), (db, rb)) = (a, b);
     let (ca, cb) = (da.coll.charset(), db.coll.charset());
     if da.deriv == Derivation::Ignorable {
@@ -938,10 +940,19 @@ pub fn aggregate2_rep(a: (Dtc, bool), b: (Dtc, bool)) -> Option<(Dtc, bool)> {
     // narrower set held no more strongly, or as any set taking in an
     // ASCII side held no more strongly (the left one first: the order of
     // the operands counts).
+    // MySQL's `utf8mb4` takes in `utf16` and `utf16le` (SE1859); MariaDB
+    // mixes no two Unicode sets held alike.
+    let superset = |l: Dtc, r: Dtc| {
+        let rc = r.coll.charset();
+        !rc.unicode()
+            || (mysql
+                && l.coll.charset() == Charset::Utf8mb4
+                && !l.mb3
+                && matches!(rc, Charset::Utf16 | Charset::Utf16le))
+    };
     let takes_in = |l: (Dtc, bool), r: (Dtc, bool)| {
-        let unicode = l.0.coll.charset() == Charset::Utf8mb4
-            && (l.0.deriv < r.0.deriv
-                || (l.0.deriv == r.0.deriv && r.0.coll.charset() != Charset::Utf8mb4));
+        let unicode = l.0.coll.charset().unicode()
+            && (l.0.deriv < r.0.deriv || (l.0.deriv == r.0.deriv && superset(l.0, r.0)));
         let from_ascii = r.1 && (l.0.deriv < r.0.deriv || (l.0.deriv == r.0.deriv && !l.1));
         unicode || from_ascii
     };
@@ -967,6 +978,7 @@ pub fn aggregate_types(
     connection: Collation,
     op: &str,
     for_compare: bool,
+    mysql: bool,
 ) -> Result<Dtc> {
     let items: Vec<(Dtc, bool)> = tys
         .iter()
@@ -978,7 +990,7 @@ pub fn aggregate_types(
         .unwrap_or((Dtc::new(Collation::Binary, Derivation::Ignorable), true));
     let mut failed = false;
     for it in items.iter().skip(1) {
-        match aggregate2_rep(acc, *it) {
+        match aggregate2_rep(acc, *it, mysql) {
             Some(m) => acc = m,
             None => {
                 failed = true;

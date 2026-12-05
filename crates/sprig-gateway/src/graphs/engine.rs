@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use sprig_common::Result;
+use sprig_graph::engine::lent::LentWrites;
 use sprig_graph::engine::{EngineGraph, drop_graph};
 
 use super::GraphRef;
@@ -81,4 +82,44 @@ pub(crate) async fn drop_storage(g: &GraphRef) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&key);
+}
+
+/// Graph statements run inside an SQL session's engine transaction
+/// (SE1933): per graph, what the transaction's commit must check and count
+/// ([`sprig_graph::engine::lent`]). Kept by the transaction until it ends;
+/// a rollback drops it.
+#[derive(Default)]
+pub(crate) struct GraphEnds {
+    graphs: Vec<(Arc<EngineGraph>, LentWrites)>,
+}
+
+impl GraphEnds {
+    /// Adds a statement's `w` on graph `g`.
+    pub(crate) fn add(&mut self, g: &Arc<EngineGraph>, w: LentWrites) {
+        if w.is_empty() {
+            return;
+        }
+        match self.graphs.iter_mut().find(|(x, _)| Arc::ptr_eq(x, g)) {
+            Some((_, have)) => have.merge(w),
+            None => self.graphs.push((Arc::clone(g), w)),
+        }
+    }
+
+    /// Before the commit of `t`: each graph's check (39906).
+    ///
+    /// # Errors
+    /// 39906; the engine's.
+    pub(crate) fn before_commit(&mut self, t: &mut sprig_engine::txn::Txn) -> Result<()> {
+        for (g, w) in &mut self.graphs {
+            w.before_commit(g, t)?;
+        }
+        Ok(())
+    }
+
+    /// Once the commit is durable: each graph's counters.
+    pub(crate) fn after_commit(self) {
+        for (g, w) in self.graphs {
+            w.after_commit(&g);
+        }
+    }
 }

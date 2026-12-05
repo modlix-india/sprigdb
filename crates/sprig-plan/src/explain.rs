@@ -107,10 +107,7 @@ impl ExplainRow {
 }
 
 fn mb_max(charset: Charset) -> u32 {
-    match charset {
-        Charset::Utf8mb4 => 4,
-        _ => 1,
-    }
+    charset.mbmaxlen()
 }
 
 /// The bytes the servers count for these key parts: each column's storage

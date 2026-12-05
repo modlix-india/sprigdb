@@ -74,6 +74,11 @@ static PROMOTED: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
 static WARMED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 /// How long the target gets to warm up before the leadership comes.
 const WARM_FOR: Duration = Duration::from_secs(2);
+/// How often the target tries its catalog load again while it fails (its
+/// first read barriers after the catch-up may, and a failed one backs off
+/// for a second), and for how long at most (SE1876).
+const WARM_RETRY: Duration = Duration::from_millis(200);
+const WARM_TRIES_FOR: Duration = Duration::from_secs(30);
 /// How long a hand-off waits at most for the writes in flight to be applied
 /// before the leadership moves.
 const HAND_OFF_DRAIN: Duration = Duration::from_millis(200);
@@ -626,12 +631,37 @@ fn warm(tenant: u64, since_ms: u64) {
     };
     rt.spawn(async move {
         let started = Instant::now();
-        let _ = crate::reader::tenant_value_latest(&crate::read_copies::READ_COPIES, tenant).await;
-        tracing::info!(
-            tenant,
-            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "move: the target loaded the tenant's catalog ahead of its leadership"
-        );
+        let mut tries = 0u32;
+        // Until it loads: one failed try (a read barrier the leader didn't
+        // answer in time, or one backing off) would leave the new leader's
+        // first sessions waiting for the load (SE1876).
+        let r = loop {
+            tries += 1;
+            match crate::reader::tenant_value_latest(&crate::read_copies::READ_COPIES, tenant).await
+            {
+                Ok(_) => break Ok(()),
+                Err(_) if started.elapsed() < WARM_TRIES_FOR => {
+                    tokio::time::sleep(WARM_RETRY).await;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match r {
+            Ok(()) => tracing::info!(
+                tenant,
+                ms,
+                tries,
+                "move: the target loaded the tenant's catalog ahead of its leadership"
+            ),
+            Err(e) => tracing::info!(
+                tenant,
+                ms,
+                tries,
+                error = %e,
+                "move: the target couldn't load the tenant's catalog ahead of its leadership"
+            ),
+        }
     });
 }
 

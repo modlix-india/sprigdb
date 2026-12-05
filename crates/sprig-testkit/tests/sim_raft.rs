@@ -27,6 +27,21 @@ fn add(t: &mut RunStats, s: &RunStats) {
     t.snapshots_resumed += s.snapshots_resumed;
     t.snapshot_bytes_resumed += s.snapshot_bytes_resumed;
     t.snapshot_bytes_sent += s.snapshot_bytes_sent;
+    t.open_window_lease_reads += s.open_window_lease_reads;
+    t.open_window_reads_skipped += s.open_window_reads_skipped;
+    t.thaws += s.thaws;
+    for i in 0..5 {
+        t.lease_drops[i] += s.lease_drops[i];
+    }
+    t.false_clock_drops += s.false_clock_drops;
+    t.thaw_fence_ms_max = t.thaw_fence_ms_max.max(s.thaw_fence_ms_max);
+    t.thaws_unfenced += s.thaws_unfenced;
+}
+
+/// Whether one seed was asked for (`SPRIG_SIM_SEED`): a suite's totals
+/// then needn't show every fault kind.
+fn one_seed() -> bool {
+    std::env::var_os("SPRIG_SIM_SEED").is_some()
 }
 
 fn suite(name: &str, cfg: RaftSimConfig) -> RunStats {
@@ -86,19 +101,22 @@ fn raft_gates_with_chunked_snapshots() {
     assert!(t.snapshots_resumed > 0, "no transfer resumed: {t:?}");
 }
 
-/// Many groups, mostly idle: quiescence and store liveness under faults.
 /// A frozen VM: a node held with its monotonic clock stopped, thawing
 /// behind true time (pausefailover, SE1843). No two leases of different
 /// terms may overlap in true time and no read may be stale after a thaw.
 ///
-/// Fails today (SE1843): a leader thawing with its clock behind serves a
-/// read under its old lease before it steps the new term's messages (seed
-/// 561890326: n2 frozen 12.48–15.11 s, n5 led from 13.51 s). Runs again
-/// once the lease handles a stopped clock.
+/// Failed before SE1821–SE1823 (seed 561890326: n2 frozen 12.48–15.11 s, n5
+/// led from 13.51 s, n2 served a read under its term-8 lease at the thaw).
+/// Now the first frame a thawed node gets drops its leases (its sender's
+/// stamp shows the stop), as does a message of a newer term. What stays
+/// open, and only that, is counted (`open_window_lease_reads`): a lease
+/// read of a lease started before the freeze, by the thawed node, after
+/// the thaw and before it found the stop (its first stopped-clock lease
+/// drop), within a lease. How long that took is reported
+/// (`thaw_fence_ms_max`, `thaws_unfenced`).
 #[test]
-#[ignore = "SE1843: a frozen leader's stopped clock outlives its lease; open with the lease code"]
 fn raft_gates_with_frozen_clocks() {
-    suite(
+    let t = suite(
         "raft_frozen",
         RaftSimConfig {
             freezes: true,
@@ -106,8 +124,96 @@ fn raft_gates_with_frozen_clocks() {
             ..RaftSimConfig::default()
         },
     );
+    assert!(t.thaws > 0 || one_seed(), "no node froze: {t:?}");
 }
 
+/// Frozen nodes cut off from every other node until 0.8 to 2 s after the
+/// thaw (SE1821): nothing reaches them to show the stop, so a thawed
+/// leader may answer from its old lease until it runs out on its clock.
+/// Those reads, and only those, are counted; anything else fails.
+#[test]
+fn raft_gates_with_frozen_clocks_cut_off() {
+    let t = suite(
+        "raft_frozen_cut",
+        RaftSimConfig {
+            freezes: true,
+            freeze_cuts: true,
+            faults: 14,
+            ..RaftSimConfig::default()
+        },
+    );
+    assert!(t.thaws > 0 || one_seed(), "no node froze: {t:?}");
+    eprintln!(
+        "open window (SE1821): {} lease reads past their end, {} client reads skipped",
+        t.open_window_lease_reads, t.open_window_reads_skipped
+    );
+}
+
+/// Frozen and cut off, with no counting clock (arm64, a live migration)
+/// and `replication.lease_ms_uncounted` at 300 ms, then 200 ms (SE1821's
+/// middle option): the open window is that long at most.
+#[test]
+fn raft_gates_with_frozen_clocks_cut_off_and_a_short_lease() {
+    for ms in [300u64, 200] {
+        let mut cfg = RaftSimConfig {
+            freezes: true,
+            freeze_cuts: true,
+            faults: 14,
+            ..RaftSimConfig::default()
+        };
+        cfg.raft.lease_uncounted = Some(Duration::from_millis(ms));
+        let t = suite(&format!("raft_frozen_cut_{ms}ms"), cfg);
+        assert!(t.thaws > 0 || one_seed(), "no node froze: {t:?}");
+        eprintln!(
+            "open window with a {ms} ms lease (SE1821): {} lease reads past their end, {} client reads skipped",
+            t.open_window_lease_reads, t.open_window_reads_skipped
+        );
+    }
+}
+
+/// The same with a cycle counter that keeps counting while frozen (an x86
+/// TSC on a plain KVM stop and resume): the thawed node sees the stop on
+/// its own, so no window is open and every check is strict (SE1821),
+/// except for a freeze within 300 ms of the node's start, before the
+/// counter is calibrated.
+#[test]
+fn raft_gates_with_frozen_clocks_and_a_counting_clock() {
+    let t = suite(
+        "raft_frozen_counter",
+        RaftSimConfig {
+            freezes: true,
+            freeze_cuts: true,
+            counting_clock: true,
+            faults: 14,
+            ..RaftSimConfig::default()
+        },
+    );
+    assert!(t.thaws > 0 || one_seed(), "no node froze: {t:?}");
+    eprintln!(
+        "counting clock: {} lease reads past their end, all within 300 ms of a node's start",
+        t.open_window_lease_reads
+    );
+}
+
+/// `replication.lease_reads` off: no read uses a lease, every check is
+/// strict, freezes and cuts included (SE1821).
+#[test]
+fn raft_gates_with_frozen_clocks_and_no_lease_reads() {
+    let mut cfg = RaftSimConfig {
+        freezes: true,
+        freeze_cuts: true,
+        faults: 14,
+        ..RaftSimConfig::default()
+    };
+    cfg.raft.lease_reads = false;
+    let t = suite("raft_frozen_no_lease", cfg);
+    assert!(t.thaws > 0 || one_seed(), "no node froze: {t:?}");
+    assert_eq!(t.lease_reads, 0, "{t:?}");
+    assert_eq!(t.open_window_lease_reads, 0, "{t:?}");
+    assert!(t.reads > 0, "{t:?}");
+}
+
+/// Many groups, mostly idle: quiescence and store liveness under faults.
 #[test]
 fn raft_many_idle_groups() {
     suite(

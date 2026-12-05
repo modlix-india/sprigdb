@@ -7,7 +7,7 @@ sidebar:
 
 # Graphs
 
-SprigDB stores property graphs in Neo4j's model and answers Cypher over the Bolt protocol, so Neo4j drivers and tools work unchanged. You can also query a graph from SQL with `GRAPH_TABLE`, and declare a read-only graph over tables you already have. Use a graph when your questions follow relationships: friends of friends, shortest routes, recommendations, dependency chains.
+SprigDB stores property graphs in Neo4j's model and answers Cypher over the Bolt protocol, so Neo4j drivers and tools work unchanged. You can also query a graph from SQL with `GRAPH_TABLE`, write one with `INSERT INTO GRAPH` and the other [SQL graph writes](#write-a-graph-from-sql), and declare a read-only graph over tables you already have. Use a graph when your questions follow relationships: friends of friends, shortest routes, recommendations, dependency chains.
 
 ## The model
 
@@ -264,6 +264,100 @@ customers
 ```
 
 Over MongoDB, `$graphLookup` does recursive lookups within collections; it doesn't read graphs. See [Documents](documents.md).
+
+## Write a graph from SQL
+
+A native graph can be written with SQL statements as well as with Cypher, on any SQL port and on the native port (54726), where SQL is the only language. The statements name the graph and use `GRAPH_TABLE`'s own `MATCH ... WHERE` for the nodes they work on:
+
+```sql
+-- Nodes and relationships.
+INSERT INTO GRAPH social
+  (:Person {name: 'Ann', age: 31, born: date('1994-05-01')}),
+  (:Person {name: 'Bob', age: 40});
+
+-- A relationship between nodes that exist.
+INSERT INTO GRAPH social (a)-[:KNOWS {since: 2020}]->(b)
+  FROM MATCH (a IS Person), (b IS Person)
+  WHERE a.name = 'Ann' AND b.name = 'Bob';
+
+-- Create, or change, a node.
+MERGE INTO GRAPH social (p:Person {name: 'Cat'})
+  ON CREATE SET p.age = 20
+  ON MATCH SET p.age = p.age + 1;
+
+-- Properties and labels.
+UPDATE GRAPH social SET p.age = p.age + 1, p:Senior REMOVE p.nickname
+  FROM MATCH (p IS Person) WHERE p.age >= 40;
+
+-- Relationships, then nodes.
+DELETE r FROM GRAPH social MATCH (:Person)-[r:KNOWS]->(:Person) WHERE r.since < 2015;
+DETACH DELETE p FROM GRAPH social MATCH (p:Person {name: 'Cat'});
+```
+
+The forms:
+
+```text
+INSERT INTO GRAPH [db.]g <pattern> [, ...]                         [FROM <sources> [WHERE <cond>]] [RETURNING <items>]
+MERGE INTO GRAPH [db.]g <pattern> [ON CREATE SET <items>] [ON MATCH SET <items>]
+                                                                   [FROM <sources> [WHERE <cond>]] [RETURNING <items>]
+UPDATE GRAPH [db.]g SET <items> [REMOVE <items>] | REMOVE <items>   FROM <sources> [WHERE <cond>]  [RETURNING <items>]
+[DETACH] DELETE <variables> FROM GRAPH [db.]g                            <sources> [WHERE <cond>]  [RETURNING <items>]
+
+<source> := [OPTIONAL] MATCH <pattern> [, ...]   |   ( <SQL query> ) [AS] <name>
+```
+
+Patterns, items, conditions and expressions are written as in `GRAPH_TABLE`: Cypher's, with GQL's `IS` labels. SQL strings may double their quotes (`'it''s'`). A statement takes nothing else: a Cypher clause written into a pattern or a condition, a procedure call, a subquery clause or an index command fails with `ER_SPRIG_GRAPH_SYNTAX` (39900). Create and drop indexes and constraints over Bolt.
+
+### Rows from SQL
+
+A source can be an SQL query in parentheses. Each of its rows is bound to the name you give it, as a map of its columns, so a statement can load a graph from tables:
+
+```sql
+-- A node per customer.
+INSERT INTO GRAPH shop (:Customer {cid: c.id, name: c.name, since: c.created})
+  FROM (SELECT id, name, created FROM customers WHERE active) AS c;
+
+-- A relationship per order, between nodes that exist.
+INSERT INTO GRAPH shop (c)-[:BOUGHT {qty: o.qty}]->(p)
+  FROM (SELECT customer_id, sku, qty FROM orders) AS o,
+       MATCH (c:Customer), (p:Product)
+  WHERE c.cid = o.customer_id AND p.sku = o.sku;
+```
+
+The query runs as one of your own statements, with your privileges and its tables' row-level security, inside the same transaction. Column values become graph values:
+
+| SQL | Graph |
+|---|---|
+| Integers, `YEAR`, `BIT` | Integer |
+| `DECIMAL` without a fraction | Integer |
+| `DECIMAL` with a fraction, `FLOAT`, `DOUBLE` | Float |
+| `DATE` | `Date` |
+| `DATETIME`, `TIMESTAMP` | `LocalDateTime` |
+| `TIME` within a day | `LocalTime` (otherwise its text) |
+| `JSON` | Its value: arrays as lists, objects as maps |
+| Binary strings | Byte array |
+| Other strings | String |
+| `NULL` | `null` (a property set to `null` is not stored) |
+
+### What a write does
+
+A statement runs on the same engine, through the same code, as the Cypher a Bolt client would send, so the result is the same: the same nodes, relationships, labels, properties and ids, the same index entries, uniqueness constraints (MySQL error 1062 on a clash), change records and limits. Privileges are the graph's (see [Privileges](#privileges)): `INSERT` for `INSERT INTO` and `MERGE INTO` (and `SELECT` to match), `UPDATE` for `UPDATE`, `DELETE` for `DELETE`. Grants on single labels and relationship types apply to each node and relationship written, as over Bolt; a refused write fails with MySQL error 1142. A mapped graph can't be written (39904).
+
+The answer is an OK packet whose affected-rows count is the sum of the update counters, which its info text lists: `Nodes created: 2, Properties set: 5, Labels added: 2`. With `RETURNING`, the statement returns rows instead, typed as `GRAPH_TABLE`'s columns are:
+
+```sql
+INSERT INTO GRAPH social (t:Tag {name: 'db'}) RETURNING elementId(t) AS id, t.name AS name;
+```
+
+Prepared statements may use `?` anywhere a value goes, inside an SQL source as well.
+
+### Transactions
+
+- Outside a transaction, each statement commits at once, durably, as a Bolt auto-commit statement does.
+- Inside one (`BEGIN`, `START TRANSACTION`, or `autocommit = 0`), graph writes join the session's transaction with its table writes. Later statements in the transaction, `GRAPH_TABLE` reads included, see them; other sessions see them after `COMMIT`; `ROLLBACK` and `ROLLBACK TO SAVEPOINT` undo them. Unlike a Bolt transaction, one SQL transaction can write several graphs.
+- A plain `DELETE` of a node that still has relationships is allowed until the end of the transaction, as in Cypher: `COMMIT` then fails with `ER_SPRIG_GRAPH_NODE_HAS_RELATIONSHIPS` (39906) if any remain, and nothing is committed.
+- Graph writes are refused inside an XA transaction (39901).
+- Outside a transaction, an SQL source's rows are read just before the write, at their own snapshot.
 
 ## Cypher support
 

@@ -1708,9 +1708,31 @@ fn put(db: &mut MemDb, table: &str, t: &HashMap<&str, V>) {
 /// functions, and its spatial reference systems. `PLUGINS`, `ALL_PLUGINS`,
 /// `FILES` and `PROFILING` stay empty: the engine loads no plugins, keeps
 /// no tablespace files and profiles no statements.
-fn add_static(db: &mut MemDb) {
+fn add_static(db: &mut MemDb, mysql: bool) {
     use super::infoschema_static as st;
-    let usable = |full: &str| full == "binary" || collation_named(full).is_some();
+    // On 3306: MySQL 8.4's collation names only, and its defaults of
+    // `utf8mb4` and `utf16` (SE1859).
+    let usable = |full: &str| {
+        (full == "binary" || collation_named(full).is_some())
+            && (!mysql || sprig_sql::compat::collation::MYSQL84_NAMES.contains(&full))
+    };
+    let mysql_default = |cs: &str| match cs {
+        "utf8mb4" => Some(sprig_sql::compat::collation::MYSQL_DEFAULT),
+        "utf16" => Some("utf16_general_ci"),
+        _ => None,
+    };
+    let default_of = |cs: &str, name: &str, def: &'static str| -> &'static str {
+        match mysql_default(cs) {
+            Some(d) if mysql => {
+                if d == name {
+                    "Yes"
+                } else {
+                    ""
+                }
+            }
+            _ => def,
+        }
+    };
     let mut charsets = HashSet::new();
     let mut collations = HashSet::new();
     for &(coll, cs, full, id, def) in st::CCSA {
@@ -1724,7 +1746,7 @@ fn add_static(db: &mut MemDb) {
         t.insert("CHARACTER_SET_NAME", s(cs));
         t.insert("FULL_COLLATION_NAME", s(full));
         t.insert("ID", V::U(id));
-        t.insert("IS_DEFAULT", s(def));
+        t.insert("IS_DEFAULT", s(default_of(cs, full, def)));
         put(db, "COLLATION_CHARACTER_SET_APPLICABILITY", &t);
     }
     for &(name, cs, id, def, compiled, sortlen, comment) in st::COLLATIONS {
@@ -1735,7 +1757,10 @@ fn add_static(db: &mut MemDb) {
         t.insert("COLLATION_NAME", s(name));
         t.insert("CHARACTER_SET_NAME", cs.map_or(V::N, s));
         t.insert("ID", id.map_or(V::N, V::U));
-        t.insert("IS_DEFAULT", def.map_or(V::N, s));
+        t.insert(
+            "IS_DEFAULT",
+            def.map_or(V::N, |d| s(cs.map_or(d, |c| default_of(c, name, d)))),
+        );
         t.insert("IS_COMPILED", s(compiled));
         t.insert("SORTLEN", V::U(sortlen));
         t.insert("COMMENT", s(comment));
@@ -1747,7 +1772,10 @@ fn add_static(db: &mut MemDb) {
         }
         let mut t = HashMap::new();
         t.insert("CHARACTER_SET_NAME", s(name));
-        t.insert("DEFAULT_COLLATE_NAME", s(def));
+        t.insert(
+            "DEFAULT_COLLATE_NAME",
+            s(mysql_default(name).filter(|_| mysql).unwrap_or(def)),
+        );
         t.insert("DESCRIPTION", s(desc));
         t.insert("MAXLEN", V::U(maxlen));
         put(db, "CHARACTER_SETS", &t);
@@ -1803,13 +1831,22 @@ pub(crate) fn charset_rows(mysql: bool) -> Vec<(&'static str, String, &'static s
         .map(|&(name, def, desc, max)| {
             let def = if mysql && name == "utf8mb4" {
                 sprig_sql::compat::collation::MYSQL_DEFAULT
+            } else if mysql && name == "utf16" {
+                // (SE1859) MySQL's own default.
+                "utf16_general_ci"
             } else {
                 def
             };
             (name, def.to_owned(), desc, max)
         })
         .collect();
-    rows.sort_by_key(|r| r.0);
+    // MySQL lists them by name; MariaDB in the order of their default
+    // collations' ids (SE1859, both observed).
+    if mysql {
+        rows.sort_by_key(|r| r.0);
+    } else {
+        rows.sort_by_key(|r| (maria_rank(r.0), r.0));
+    }
     rows
 }
 
@@ -1843,6 +1880,12 @@ pub(crate) fn collation_rows(mysql: bool) -> Vec<CollationRow> {
                 } else {
                     String::new()
                 })
+            } else if mysql && cs == Some("utf16") {
+                Some(if name == "utf16_general_ci" {
+                    "Yes".to_owned()
+                } else {
+                    String::new()
+                })
             } else {
                 def.map(str::to_owned)
             };
@@ -1861,8 +1904,40 @@ pub(crate) fn collation_rows(mysql: bool) -> Vec<CollationRow> {
             }
         })
         .collect();
-    rows.sort_by_key(|r| r.name);
+    // MySQL lists them by name; MariaDB by character set (as `SHOW
+    // CHARACTER SET` orders them), then by id (SE1859).
+    if mysql {
+        rows.sort_by_key(|r| r.name);
+    } else {
+        rows.sort_by_key(|r| {
+            (
+                r.charset.map_or(u64::MAX, maria_rank),
+                r.id.unwrap_or(u64::MAX),
+                r.name,
+            )
+        });
+    }
     rows
+}
+
+/// Where MariaDB lists a character set in `SHOW CHARACTER SET` and `SHOW
+/// COLLATION`: by the id of its compiled default collation (observed).
+fn maria_rank(cs: &str) -> u64 {
+    match cs {
+        "koi8r" => 7,
+        "latin1" => 8,
+        "ascii" => 11,
+        "sjis" => 13,
+        "utf8mb3" => 33,
+        "latin7" => 41,
+        "utf8mb4" => 45,
+        "utf16" => 54,
+        "utf16le" => 56,
+        "binary" => 63,
+        "cp932" => 95,
+        "eucjpms" => 97,
+        _ => u64::MAX,
+    }
 }
 
 /// `SHOW ENGINES`'s one row (SE641): the engine as `InnoDB DEFAULT`, with
@@ -3328,7 +3403,7 @@ fn try_answer(sql: &str, src: &Source<'_>, mysql: bool) -> Result<Answer, Unansw
         for t in EXTRA_TABLES {
             db.create_table(plan_def(t));
         }
-        add_static(&mut db);
+        add_static(&mut db, mysql);
         if let Some(f) = src.session {
             add_session(&mut db, f, mysql);
         }

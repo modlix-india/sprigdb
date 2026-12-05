@@ -23,13 +23,21 @@
 //! - **Types are kept.** The new `doc` is read back with its `_types` map,
 //!   the row's own unless the statement sets `_types`: a field whose text
 //!   an `UPDATE` leaves alone keeps its BSON type.
+//! - **An `UPDATE` changes fields, as `$set` does** (SE1911): the fields
+//!   the new `doc` keeps stay where they were, new ones are appended in
+//!   MongoDB's update order, and a Decimal128 a JSON function printed as a
+//!   double keeps its digits, so a `JSON_SET` of one field leaves the
+//!   document's BSON as `$set` of that field would on every port. Its
+//!   change event is an `update` (with `updateDescription`); `REPLACE` is a
+//!   `replace` (SE1912).
 //! - **`_id`.** Taken from `doc`, else from the `_id` column (as a string),
 //!   else a new `ObjectId`. `_id` and `doc._id` must agree (39667); an
 //!   `UPDATE` can't change it (39668); a new `doc` without `_id` keeps the
 //!   old one, as a MongoDB replacement does.
 //! - **Errors.** A duplicate `_id` or unique key is 1062 (`INSERT IGNORE`:
 //!   a warning, the row skipped); a document the validator or the store
-//!   refuses is 39667; `ON DUPLICATE KEY UPDATE`, a write of a table and a
+//!   refuses is 39667 (the validator's: `Document failed validation: `
+//!   and MongoDB's `errInfo` as relaxed Extended JSON, SE1913); `ON DUPLICATE KEY UPDATE`, a write of a table and a
 //!   collection in one statement, and the other forms not built answer
 //!   39960. `REPLACE` replaces the document with the same `_id`. A
 //!   validation of the collection (`CREATE VALIDATION ... ON` it) that
@@ -1069,9 +1077,21 @@ fn store_error(e: &MongoError, dt: &mut DocTxn) -> SprigError {
     }
     match e.code {
         code::DUPLICATE_KEY => duplicate(e),
+        // The validator's refusal: MongoDB's `errInfo` (the failing
+        // `_id` and which rules failed) as relaxed Extended JSON (SE1913).
         code::DOCUMENT_VALIDATION_FAILURE => SprigError::new(
             SprigCode::DocInvalid,
-            format!("Document failed validation: {}", e.message),
+            match e
+                .extra
+                .as_ref()
+                .and_then(|x| x.get_document("errInfo").ok())
+            {
+                Some(info) => format!(
+                    "Document failed validation: {}",
+                    Bson::Document(info.clone()).into_relaxed_extjson()
+                ),
+                None => e.message.clone(),
+            },
         ),
         // Row-level security's WITH CHECK, as on tables.
         sprig_doc::docstore::guard::RLS_CHECK_FAILED => {
@@ -1477,7 +1497,7 @@ impl Engine {
             };
             let dt = lent.doc()?;
             if let Err(e) = store
-                .replace_doc(dt, coll, &idk, &cur, &new, HintOp::Replace)
+                .replace_doc(dt, coll, &idk, &cur, &new, HintOp::Update)
                 .await
             {
                 return Err(store_error(&e, dt));
@@ -1541,7 +1561,7 @@ async fn write_rows(
                     continue;
                 }
                 if let Err(e) = store
-                    .replace_doc(dt, coll, &idk, &cur, &new, HintOp::Replace)
+                    .replace_doc(dt, coll, &idk, &cur, &new, HintOp::Update)
                     .await
                 {
                     return Err(store_error(&e, dt));
@@ -1593,12 +1613,61 @@ fn new_version_at(
     };
     let new = document(Some(&doc), types.as_deref())?;
     if new.get("_id").is_none() {
-        return Ok(with_first_id(new, old_id));
+        return Ok(with_first_id(kept_shape(cur, new), old_id));
     }
     if id_key_of(&new)? != idk {
         return Err(id_changed());
     }
-    Ok(new)
+    Ok(kept_shape(cur, new))
+}
+
+/// An `UPDATE`'s new document `new` laid out as MongoDB's `$set` leaves
+/// one (SE1911): a field of `cur` the new text still has keeps its place
+/// (`_id` first), new fields follow in the order `$set` appends them
+/// (field names in MongoDB's update order), at every level of nesting and
+/// for documents at the same position of an array. A Decimal128 whose
+/// value is the same as a double keeps its digits. On the MySQL port (and
+/// the native port, a MySQL persona) the JSON functions print an object's
+/// keys sorted and decimals as doubles, so without this a `JSON_SET` of
+/// one field would reorder the document and rewrite every decimal.
+fn kept_shape(cur: &Document, mut new: Document) -> Document {
+    let mut out = Document::new();
+    for (k, old) in cur {
+        if let Some(v) = new.remove(k) {
+            out.insert(k.clone(), kept_value(old, v));
+        }
+    }
+    let mut added: Vec<(String, Bson)> = new.into_iter().collect();
+    added.sort_by(|a, b| sprig_doc::update::field_order(&a.0, &b.0));
+    for (k, v) in added {
+        out.insert(k, v);
+    }
+    out
+}
+
+/// [`kept_shape`] for one value.
+fn kept_value(old: &Bson, new: Bson) -> Bson {
+    match (old, new) {
+        (Bson::Document(o), Bson::Document(n)) => Bson::Document(kept_shape(o, n)),
+        (Bson::Array(o), Bson::Array(n)) => Bson::Array(
+            n.into_iter()
+                .enumerate()
+                .map(|(i, v)| match o.get(i) {
+                    Some(ov) => kept_value(ov, v),
+                    None => v,
+                })
+                .collect(),
+        ),
+        (Bson::Decimal128(o), Bson::Decimal128(n)) if same_double(o, &n) => Bson::Decimal128(*o),
+        (_, n) => n,
+    }
+}
+
+/// Whether two Decimal128s are the same number as doubles (`59.90` and
+/// `59.9`), as MySQL's JSON functions print them.
+fn same_double(a: &bson::Decimal128, b: &bson::Decimal128) -> bool {
+    let f = |d: &bson::Decimal128| d.to_string().parse::<f64>().ok();
+    matches!((f(a), f(b)), (Some(x), Some(y)) if x.to_bits() == y.to_bits())
 }
 
 /// Where an `UPDATE`'s (or an `ON DUPLICATE KEY UPDATE`'s) new values are.
@@ -1845,5 +1914,42 @@ mod tests {
         assert_eq!(back.get("n"), Some(&Bson::Int64(6)));
         assert_eq!(back.get("when"), d.get("when"));
         assert_eq!(id_key_of(&back).unwrap(), id_key_of(&d).unwrap());
+    }
+
+    /// An `UPDATE` whose new text came back from the MySQL port's JSON
+    /// functions (keys sorted shorter first, decimals as doubles) leaves
+    /// the document as `$set` would (SE1911).
+    #[test]
+    fn update_keeps_the_document_shape() {
+        let dec = |s: &str| Bson::Decimal128(s.parse().unwrap());
+        let cur = bson::doc! {
+            "_id": 1, "zeta": 1, "alpha": dec("59.90"),
+            "mid": {"bb": 1, "a": {"yy": 2, "b": 3}},
+            "items": [{"pp": dec("1.50"), "n": 2}, 5], "gone": true,
+        };
+        // JSON_SET(doc, '$.mid.a.c', 4, '$.zeta2', 'z', '$.alpha2', 1) and
+        // JSON_REMOVE(doc, '$.gone') as MySQL prints the result.
+        let j = r#"{"_id": 1, "mid": {"a": {"b": 3, "c": 4, "yy": 2}, "bb": 1}, "zeta": 1, "alpha": 59.9, "items": [{"n": 2, "pp": 1.5}, 5], "zeta2": "z", "alpha2": 1}"#;
+        let types = r#"{"alpha": "decimal", "items.0.pp": "decimal"}"#;
+        let new = document(Some(j), Some(types)).unwrap();
+        let want = bson::doc! {
+            "_id": 1, "zeta": 1, "alpha": dec("59.90"),
+            "mid": {"bb": 1, "a": {"yy": 2, "b": 3, "c": 4}},
+            "items": [{"pp": dec("1.50"), "n": 2}, 5], "alpha2": 1, "zeta2": "z",
+        };
+        assert_eq!(
+            bson::to_vec(&kept_shape(&cur, new)).unwrap(),
+            bson::to_vec(&want).unwrap()
+        );
+        // A decimal that really changed takes its new value.
+        let new = document(Some(r#"{"_id": 1, "alpha": 59.91}"#), Some(types)).unwrap();
+        assert_eq!(kept_shape(&cur, new).get("alpha"), Some(&dec("59.91")));
+        // Numeric field names are appended numerically, as $set does.
+        let new = document(Some(r#"{"_id": 1, "10": 1, "9": 1, "b": 1}"#), None).unwrap();
+        let keys: Vec<String> = kept_shape(&bson::doc! {"_id": 1}, new)
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, ["_id", "9", "10", "b"]);
     }
 }

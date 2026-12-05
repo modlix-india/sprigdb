@@ -73,7 +73,7 @@ pub fn command() -> Command {
         .arg(
             Arg::new("protocol")
                 .long("protocol")
-                .value_parser(["http", "mysql", "mongo", "redis", "bolt"])
+                .value_parser(["http", "mysql", "mongo", "redis", "bolt", "native"])
                 .default_value("http")
                 .help("Transport: the gateway's REST API, or a native protocol"),
         )
@@ -398,6 +398,7 @@ impl Ctx {
             Protocol::Mongo => p.mongo.clone(),
             Protocol::Redis => p.redis.clone(),
             Protocol::Bolt => p.bolt.clone(),
+            Protocol::Native => p.native.clone(),
             Protocol::Http => None,
         }
         .unwrap_or_else(|| {
@@ -434,6 +435,8 @@ impl Ctx {
             user,
             password,
             database: p.database.clone(),
+            tls: p.native_tls.unwrap_or(true),
+            ca_file: p.ca_file.clone(),
         })
     }
 }
@@ -445,6 +448,7 @@ fn protocol_name(p: Protocol) -> &'static str {
         Protocol::Mongo => "mongo",
         Protocol::Redis => "redis",
         Protocol::Bolt => "bolt",
+        Protocol::Native => "native",
     }
 }
 

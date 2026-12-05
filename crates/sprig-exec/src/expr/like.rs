@@ -14,7 +14,7 @@ use crate::types::{Dtc, ExprType};
 /// Splits a string into its characters.
 pub(crate) fn chars_of(charset: Charset, s: &[u8]) -> Vec<&[u8]> {
     match charset {
-        Charset::Utf8mb4 => {
+        _ if charset.holds_utf8() => {
             let mut out = Vec::with_capacity(s.len());
             let mut i = 0;
             while i < s.len() {
@@ -149,7 +149,13 @@ pub(crate) fn like(a: Node, p: Node, esc: Option<Node>, not: bool, env: Env<'_>)
     };
     let (a, p) = (string_node(a, env), string_node(p, env));
     let pair = [Dtc::of(&a.ty, env.conn()), Dtc::of(&p.ty, env.conn())];
-    let coll = match crate::types::aggregate_types(&[&a.ty, &p.ty], env.conn(), "like", true) {
+    let coll = match crate::types::aggregate_types(
+        &[&a.ty, &p.ty],
+        env.conn(),
+        "like",
+        true,
+        !env.maria(),
+    ) {
         Ok(d) => d.coll,
         // MySQL counts an ESCAPE clause among the operands it reports.
         Err(_) if explicit_escape && !env.maria() => {

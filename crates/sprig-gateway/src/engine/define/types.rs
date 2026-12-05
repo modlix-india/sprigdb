@@ -120,7 +120,7 @@ pub(crate) fn mbmax(cs: &str) -> u32 {
 
 /// Character sets the engine knows names of, with MariaDB 11.8's default
 /// collation of each.
-const CHARSETS: [(&str, &str); 12] = [
+const CHARSETS: [(&str, &str); 17] = [
     ("utf8mb4", "utf8mb4_uca1400_ai_ci"),
     ("utf8mb3", "utf8mb3_uca1400_ai_ci"),
     ("latin1", "latin1_swedish_ci"),
@@ -133,6 +133,12 @@ const CHARSETS: [(&str, &str); 12] = [
     ("latin2", "latin2_general_ci"),
     ("cp1251", "cp1251_general_ci"),
     ("greek", "greek_general_ci"),
+    // (SE1859) The sets the engine holds since compat round 8.
+    ("sjis", "sjis_japanese_ci"),
+    ("cp932", "cp932_japanese_ci"),
+    ("eucjpms", "eucjpms_japanese_ci"),
+    ("koi8r", "koi8r_general_ci"),
+    ("latin7", "latin7_general_ci"),
 ];
 
 /// A character set's name as the server prints it (`utf8` is `utf8mb3`).
@@ -157,6 +163,7 @@ pub(crate) fn port_collation(cs: &str, mysql: bool) -> &'static str {
     match (mysql, cs) {
         (true, "utf8mb4") => "utf8mb4_0900_ai_ci",
         (true, "utf8mb3") => "utf8mb3_general_ci",
+        (true, "utf16") => "utf16_general_ci",
         _ => default_collation(cs),
     }
 }

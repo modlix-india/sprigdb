@@ -28,6 +28,8 @@ use sprig_catalog::version::VersionKind;
 use sprig_catalog::{Freshness, TenantCatalog};
 use sprig_common::ids::{DbId, ObjectId, TenantId, UserId};
 use sprig_common::{Result, SprigCode, SprigError};
+use sprig_graph::access::Writable;
+use sprig_graph::ast::{Clause, Query};
 use sprig_graph::catalog::{GraphCatalog, GraphDef, GraphState, MODULE};
 
 use crate::tenant::TenantServices;
@@ -79,6 +81,66 @@ fn state_of(cat: &TenantCatalog) -> GraphState {
         .get::<GraphState>(MODULE)
         .cloned()
         .unwrap_or_default()
+}
+
+/// What per-label and per-type grants allow a statement: reads filtered
+/// by `vis` (all when `None`), writes checked against `writes` (all when
+/// `None`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Access {
+    pub(crate) vis: Option<sprig_graph::access::Visible>,
+    pub(crate) writes: Option<sprig_graph::access::Writable>,
+}
+
+/// The privileges a statement needs.
+pub(crate) fn actions(q: &Query) -> Vec<Action> {
+    let mut a = vec![];
+    let mut add = |x: Action| {
+        if !a.contains(&x) {
+            a.push(x);
+        }
+    };
+    for part in &q.parts {
+        for c in &part.clauses {
+            match c {
+                Clause::Match { .. }
+                | Clause::Return(_)
+                | Clause::With(_)
+                | Clause::Unwind { .. }
+                | Clause::Call { .. } => add(Action::Select),
+                Clause::Create(_) | Clause::Merge { .. } => {
+                    add(Action::Insert);
+                    add(Action::Select);
+                }
+                Clause::Set(_) | Clause::Remove(_) => add(Action::Update),
+                Clause::Delete { .. } => add(Action::Delete),
+                Clause::Schema(_) => add(Action::Index),
+                Clause::Subquery { query, .. } => {
+                    for x in actions(query) {
+                        add(x);
+                    }
+                }
+                Clause::Foreach { body, .. } => {
+                    let inner = Query {
+                        explain: sprig_graph::ast::Explain::None,
+                        parts: vec![sprig_graph::ast::SingleQuery {
+                            clauses: body.clone(),
+                        }],
+                        union_all: vec![],
+                    };
+                    for x in actions(&inner) {
+                        add(x);
+                    }
+                }
+            }
+        }
+    }
+    a
+}
+
+/// Whether `q` writes.
+pub(crate) fn has_writes(q: &Query) -> bool {
+    actions(q).iter().any(|a| *a != Action::Select)
 }
 
 impl GatewayGraphs {
@@ -246,6 +308,113 @@ impl GatewayGraphs {
             }
         }
         (!v.labels.is_empty() || !v.types.is_empty()).then_some(v)
+    }
+
+    /// The checks a statement on graph `g` makes before it runs, over Bolt
+    /// and in SQL alike (SE1934): each privilege it needs ([`actions`]) on
+    /// the graph or its database, else grants on single labels and types
+    /// (reads filtered, writes checked per element: the [`Access`] to run
+    /// it with, `None` when the graph-wide privileges cover it), else 1142.
+    ///
+    /// # Errors
+    /// 1142.
+    pub(crate) fn access(
+        &self,
+        grants: Option<&dyn SessionGrants>,
+        cat: &TenantCatalog,
+        g: &GraphRef,
+        q: &Query,
+        user: &str,
+    ) -> Result<Option<Access>> {
+        let mut visible: Option<Access> = None;
+        for a in actions(q) {
+            if !self.allows(grants, cat, &g.db, g.db_id, Some(g.graph_id), a) {
+                // Reads may rest on grants of single labels and types.
+                if a == Action::Select
+                    && g.def.kind != "mapped"
+                    && let Some(v) = grants.and_then(|gr| GatewayGraphs::visible(gr, g.graph_id))
+                {
+                    visible.get_or_insert_with(Access::default).vis = Some(v);
+                    continue;
+                }
+                // Writes may rest on them too: each write is
+                // then checked against the labels and types it touches.
+                if matches!(a, Action::Insert | Action::Update | Action::Delete)
+                    && g.def.kind != "mapped"
+                    && let Some(gr) = grants
+                    && let Some(w) = GatewayGraphs::writable(gr, g.graph_id, a)
+                {
+                    // The other write actions as held graph-wide (a label
+                    // change is a CREATE or DELETE on that label, whatever
+                    // clause makes it).
+                    let wide =
+                        |x: Action| self.allows(grants, cat, &g.db, g.db_id, Some(g.graph_id), x);
+                    let (ci, cd, cu) = (
+                        wide(Action::Insert),
+                        wide(Action::Delete),
+                        wide(Action::Update),
+                    );
+                    let acc = visible.get_or_insert_with(Access::default);
+                    let have = acc.writes.get_or_insert_with(|| {
+                        let mut wr = Writable {
+                            create_all: ci,
+                            delete_all: cd,
+                            set_all: cu,
+                            ..Writable::default()
+                        };
+                        for x in [Action::Insert, Action::Delete, Action::Update] {
+                            if let Some((l, t)) = GatewayGraphs::writable(gr, g.graph_id, x) {
+                                match x {
+                                    Action::Insert => {
+                                        wr.create_labels = l;
+                                        wr.create_types = t;
+                                    }
+                                    Action::Delete => {
+                                        wr.delete_labels = l;
+                                        wr.delete_types = t;
+                                    }
+                                    _ => {
+                                        wr.set_labels = l;
+                                        wr.set_types = t;
+                                    }
+                                }
+                            }
+                        }
+                        wr
+                    });
+                    match a {
+                        Action::Insert => {
+                            have.create_all = false;
+                            have.create_labels = w.0;
+                            have.create_types = w.1;
+                        }
+                        Action::Delete => {
+                            have.delete_all = false;
+                            have.delete_labels = w.0;
+                            have.delete_types = w.1;
+                        }
+                        _ => {
+                            have.set_all = false;
+                            have.set_labels = w.0;
+                            have.set_types = w.1;
+                        }
+                    }
+                    continue;
+                }
+                return Err(SprigError::standard(
+                    1142,
+                    *b"42000",
+                    format!(
+                        "{} command denied to user '{}' for graph '{}.{}'",
+                        format!("{a:?}").to_uppercase(),
+                        user,
+                        g.db,
+                        g.name
+                    ),
+                ));
+            }
+        }
+        Ok(visible)
     }
 
     /// Resolves `db.name` in `cat`: `None` if there is no such graph.
@@ -634,14 +803,31 @@ impl GatewayGraphs {
         Ok(v)
     }
 
+    /// The budgets of a statement on graph `g`: the `graph.*` settings at
+    /// its database, with the traversal tier, and the process's offload
+    /// limits refreshed from them (as a Bolt statement's).
+    pub(crate) fn budgets(&self, cat: &TenantCatalog, g: &GraphRef) -> sprig_graph::Budgets {
+        let ctx = cat.setting_ctx(&self.svc.dc).with_db(g.db_id);
+        let settings = &self.svc.settings;
+        let mut budgets =
+            sprig_graph::settings::budgets(&|s| settings.get(s, &ctx, Some(&cat.settings)));
+        crate::offload::GraphLimits::read(&|s| settings.get(s, &ctx, Some(&cat.settings))).apply();
+        budgets.tier = sprig_graph::exec::TraversalTier::parse(&settings.get(
+            &sprig_graph::settings::TRAVERSAL_TIER,
+            &ctx,
+            Some(&cat.settings),
+        ));
+        budgets
+    }
+
     /// Runs a read-only Cypher statement on graph `db.name` for a SQL
     /// session (`GRAPH_TABLE`): `SELECT` on the graph (and, for a mapped
     /// graph, on each source table), the graph budgets, a read-only engine
-    /// transaction.
+    /// transaction, or the SQL session's (`lent`) when one is open.
     ///
     /// # Errors
     /// 39902 for an unknown graph; 1142; the executor's errors.
-    #[allow(clippy::too_many_lines)] // resolve, check, open, run, end
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // resolve, check, open, run, end
     pub async fn query_read(
         self: &Arc<Self>,
         cat: &TenantCatalog,
@@ -650,6 +836,7 @@ impl GatewayGraphs {
         db: &str,
         name: &str,
         cypher: &str,
+        lent: Option<&mut sprig_engine::txn::Txn>,
     ) -> Result<sprig_graph::Output> {
         let q = sprig_graph::parser::parse(cypher)?;
         let g = self
@@ -696,13 +883,28 @@ impl GatewayGraphs {
                 ));
             }
             let eg = engine::graph(&g)?;
-            let mut tx = eg.begin(false);
-            let r = {
-                let mut store = eg.store(&mut tx);
+            let r = if let Some(t) = lent {
+                // Inside the SQL session's transaction: it sees the graph
+                // writes the transaction made (SE1933).
+                let mut side = eg.side();
+                let mut store = eg.store_lent(t, &mut side);
                 sprig_graph::exec::run(&mut store, &q, &sprig_graph::eval::Params::new(), &budgets)
                     .await
+            } else {
+                let mut tx = eg.begin(false);
+                let r = {
+                    let mut store = eg.store(&mut tx);
+                    sprig_graph::exec::run(
+                        &mut store,
+                        &q,
+                        &sprig_graph::eval::Params::new(),
+                        &budgets,
+                    )
+                    .await
+                };
+                tx.rollback();
+                r
             };
-            tx.rollback();
             let out = r?;
             if out.qtype != "r" {
                 return Err(SprigError::new(

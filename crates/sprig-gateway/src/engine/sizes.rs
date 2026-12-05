@@ -332,6 +332,14 @@ mod tests {
             .unwrap();
         }
         tx.commit().unwrap().wait().unwrap();
+        // Durable isn't applied: sizes read the store, which the apply
+        // fills a moment later (under a loaded test run, after the read).
+        let u = sprig_engine::UnitId(tenant);
+        let c = eng.consensus();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while c.applied_index(u) < c.durable_index(u) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

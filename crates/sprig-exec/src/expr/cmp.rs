@@ -160,7 +160,12 @@ pub(crate) fn recode_for(
 )> {
     use sprig_engine::keys::collation::Charset;
     let (from, to) = (ty.coll.charset(), coll.charset());
-    (ty.kind == Kind::Str && from != to && from != Charset::Binary && to != Charset::Binary)
+    // A multi-byte set held as UTF-8 (SE1858) compares as its own bytes
+    // under `binary`.
+    let own = from.holds_utf8() && from != Charset::Utf8mb4 && to == Charset::Binary;
+    (ty.kind == Kind::Str
+        && from != to
+        && ((from != Charset::Binary && to != Charset::Binary) || own))
         .then_some((from, to))
 }
 
@@ -341,7 +346,7 @@ fn merged_collation(all: &[&ExprType], op: &str, extra: usize, env: Env<'_>) -> 
         .copied()
         .collect();
     let strings: Vec<Dtc> = string_tys.iter().map(|t| Dtc::of(t, env.conn())).collect();
-    match crate::types::aggregate_types(&string_tys, env.conn(), op, true) {
+    match crate::types::aggregate_types(&string_tys, env.conn(), op, true, !env.maria()) {
         Ok(d) => Ok(d.coll),
         Err(e) => {
             let mut every: Vec<Dtc> = all.iter().map(|t| Dtc::of(t, env.conn())).collect();
@@ -1022,12 +1027,23 @@ pub(crate) fn in_list(a: Node, mut items: Vec<Node>, not: bool, env: Env<'_>) ->
             .collect();
         let tys: Vec<&ExprType> = strs.iter().map(|n| &n.ty).collect();
         if strs.len() > 1 {
-            if let Ok(d) = crate::types::aggregate_types(&tys, env.conn(), "in", true) {
-                if strs.iter().any(|n| !super::convertible(n, d.coll, env)) {
-                    let mut all: Vec<crate::types::Dtc> = vec![Dtc::of(&a.ty, env.conn())];
-                    all.extend(items.iter().map(|n| Dtc::of(&n.ty, env.conn())));
-                    return Err(crate::types::illegal_mix(&all, "in"));
+            let all = || {
+                let mut all: Vec<crate::types::Dtc> = vec![Dtc::of(&a.ty, env.conn())];
+                all.extend(items.iter().map(|n| Dtc::of(&n.ty, env.conn())));
+                all
+            };
+            match crate::types::aggregate_types(&tys, env.conn(), "in", true, !env.maria()) {
+                Ok(d) => {
+                    if strs.iter().any(|n| !super::convertible(n, d.coll, env)) {
+                        return Err(crate::types::illegal_mix(&all(), "in"));
+                    }
                 }
+                // Every operand a string: MariaDB names the operation `in`;
+                // MySQL's ` IN ` comes from the comparisons below (SE1861).
+                Err(_) if env.maria() && strs.len() == items.len() + 1 => {
+                    return Err(crate::types::illegal_mix(&all(), "in"));
+                }
+                Err(_) => {}
             }
         }
     }

@@ -309,7 +309,7 @@ fn create_table_in_mysqls_spelling() {
   `d2` datetime(3) DEFAULT CURRENT_TIMESTAMP(3),
   `y` year DEFAULT NULL,
   `c` varchar(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL,
-  `l` longtext DEFAULT NULL,
+  `l` longtext,
   `h` int DEFAULT NULL /*!80023 INVISIBLE */,
   PRIMARY KEY (`id`),
   KEY `ix` (`s`) /*!80000 INVISIBLE */,
@@ -453,12 +453,37 @@ fn create_database_in_mysqls_spelling() {
         ),
         "CREATE DATABASE `r4six_x` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */"
     );
+    // A character set's default collation is left out (SE1859).
+    assert_eq!(
+        mysql_create_database(
+            "CREATE DATABASE `d` /*!40100 DEFAULT CHARACTER SET sjis COLLATE sjis_japanese_ci */"
+        ),
+        "CREATE DATABASE `d` /*!40100 DEFAULT CHARACTER SET sjis */ /*!80016 DEFAULT ENCRYPTION='N' */"
+    );
+    assert_eq!(
+        mysql_create_database(
+            "CREATE DATABASE `d` /*!40100 DEFAULT CHARACTER SET latin7 COLLATE latin7_bin */"
+        ),
+        "CREATE DATABASE `d` /*!40100 DEFAULT CHARACTER SET latin7 COLLATE latin7_bin */ /*!80016 DEFAULT ENCRYPTION='N' */"
+    );
     assert_eq!(
         mysql_collation_value("utf8mb4_uca1400_ai_ci"),
         "utf8mb4_0900_ai_ci"
     );
     assert_eq!(mysql_collation_value("utf8mb4_bin"), "utf8mb4_bin");
     assert_eq!(mysql_collation_value("A"), "A");
+}
+
+/// MySQL prints no `DEFAULT NULL` for a `TEXT` or `BLOB` column (SE1862).
+#[test]
+fn mysql_text_columns_have_no_default_null() {
+    let t = mysql_create_table(
+        "CREATE TABLE `t` (\n  `a` text DEFAULT NULL,\n  `b` text CHARACTER SET sjis COLLATE sjis_japanese_ci DEFAULT NULL,\n  `c` longblob DEFAULT NULL,\n  `d` varchar(3) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1",
+    );
+    assert_eq!(
+        t,
+        "CREATE TABLE `t` (\n  `a` text,\n  `b` text CHARACTER SET sjis COLLATE sjis_japanese_ci,\n  `c` longblob,\n  `d` varchar(3) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1"
+    );
 }
 
 /// MySQL leaves out a table's default collation, except for `utf8mb4`.

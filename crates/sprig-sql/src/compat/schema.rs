@@ -1192,6 +1192,25 @@ fn mysql_collations(s: &str) -> String {
 #[must_use]
 pub fn mysql_create_database(text: &str) -> String {
     let mut out = mysql_collations(text);
+    // MySQL leaves out the collation when it is its character set's
+    // default, except for `utf8mb4` (as in `SHOW CREATE TABLE`).
+    if let Some(at) = out.find("DEFAULT CHARACTER SET ") {
+        let rest = &out[at + "DEFAULT CHARACTER SET ".len()..];
+        let word = |s: &str| {
+            s.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count()
+        };
+        let cs = &rest[..word(rest)];
+        if let Some(after) = rest[cs.len()..].strip_prefix(" COLLATE ") {
+            let coll = &after[..word(after)];
+            if mysql_default_collation(cs).is_some_and(|d| d.eq_ignore_ascii_case(coll)) {
+                let start = at + "DEFAULT CHARACTER SET ".len() + cs.len();
+                let end = start + " COLLATE ".len() + coll.len();
+                out.replace_range(start..end, "");
+            }
+        }
+    }
     if out.starts_with("CREATE DATABASE") && !out.contains("ENCRYPTION") {
         out.push_str(" /*!80016 DEFAULT ENCRYPTION='N' */");
     }
@@ -1238,6 +1257,22 @@ fn mysql_column_line(line: &str) -> String {
     };
     if let Some(b) = body.strip_suffix(" INVISIBLE") {
         rest = format!("{b} /*!80023 INVISIBLE */{comma}");
+    }
+    // MySQL prints no `DEFAULT NULL` for a `TEXT` or `BLOB` column.
+    let ty = rest.trim_start().split([' ', ',']).next().unwrap_or("");
+    if matches!(
+        ty,
+        "tinytext"
+            | "text"
+            | "mediumtext"
+            | "longtext"
+            | "tinyblob"
+            | "blob"
+            | "mediumblob"
+            | "longblob"
+    ) && let Some(at) = rest.find(" DEFAULT NULL")
+    {
+        rest.replace_range(at..at + " DEFAULT NULL".len(), "");
     }
     format!(
         "{head}{}",
@@ -1514,6 +1549,11 @@ fn mysql_default_collation(cs: &str) -> Option<&'static str> {
         "utf16le" => "utf16le_general_ci",
         "utf32" => "utf32_general_ci",
         "binary" => "binary",
+        "sjis" => "sjis_japanese_ci",
+        "cp932" => "cp932_japanese_ci",
+        "eucjpms" => "eucjpms_japanese_ci",
+        "koi8r" => "koi8r_general_ci",
+        "latin7" => "latin7_general_ci",
         _ => return None,
     })
 }

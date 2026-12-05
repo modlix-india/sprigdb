@@ -24,6 +24,26 @@ pub struct RaftConfig {
     pub lease: Duration,
     /// Taken off the lease for clock rate error.
     pub lease_margin: Duration,
+    /// Leaders answer reads under their lease (on by default). Off: every
+    /// read confirms leadership with a quorum first (`ReadIndex`), the
+    /// lock-free check included: no read then depends on this node's
+    /// clock, for hosts that stop or live-migrate their VMs, whose guests'
+    /// monotonic clocks don't count the stop (SE1821).
+    /// [`crate::Node::set_lease_reads`] changes it while the node runs.
+    pub lease_reads: bool,
+    /// The longest a leader uses its lease while no counting second clock
+    /// watches this node's clock (no steady x86 TSC: arm64 hosts, for one),
+    /// below [`RaftConfig::usable_lease`]: a VM stopped and resumed that no
+    /// peer's frame reaches then answers from a lapsed lease for this long
+    /// at most (`replication.lease_ms_uncounted`, SE1821). `None`: the
+    /// usable lease. [`crate::Node::set_lease_uncounted`] changes it while
+    /// the node runs.
+    pub lease_uncounted: Option<Duration>,
+    /// The largest rate difference between two nodes' monotonic clocks
+    /// allowed for when a peer's frame stamps are compared with this
+    /// node's clock, in parts per million (SE1822). Clocks under NTP slew
+    /// by at most 500; the default allows for two at once.
+    pub max_clock_drift_ppm: u32,
     /// Ticks a leader's group must be idle and fully replicated before it
     /// quiesces.
     pub quiesce_ticks: u32,
@@ -228,6 +248,9 @@ impl Default for RaftConfig {
             heartbeat_ticks: 2,
             lease: Duration::from_millis(900),
             lease_margin: Duration::from_millis(100),
+            lease_reads: true,
+            lease_uncounted: None,
+            max_clock_drift_ppm: 1_000,
             quiesce_ticks: 20,
             liveness_interval: Duration::from_millis(300),
             liveness_timeout: Duration::from_millis(1500),

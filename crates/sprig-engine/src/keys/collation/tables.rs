@@ -31,6 +31,14 @@ pub(super) enum TableId {
     Latin1GeneralCs = 6,
     /// `ascii_general_ci`, per byte.
     AsciiGeneral = 7,
+    /// `koi8r_general_ci`, per byte (`data/charsets.bin.z`, SE1859).
+    Koi8rGeneralCi = 8,
+    /// `latin7_general_ci`, per byte.
+    Latin7GeneralCi = 9,
+    /// `latin7_general_cs`, per byte.
+    Latin7GeneralCs = 10,
+    /// `latin7_estonian_cs`, per byte.
+    Latin7EstonianCs = 11,
 }
 
 const NAMES: [&str; 8] = [
@@ -204,12 +212,16 @@ fn tables() -> &'static Tables {
         // by the unit tests.
         #[allow(clippy::expect_used)]
         let tables = parse(DATA).expect("sprig-engine's collation tables are corrupt");
-        let bytes = tables.iter().map(WeightTable::byte_weights).collect();
+        let mut bytes: Vec<[u8; 256]> = tables.iter().map(WeightTable::byte_weights).collect();
+        // The single-byte tables of `charsets.bin.z`, after the eight of
+        // this file, in `TableId` order.
+        bytes.extend(super::sets::sets().weights.iter().copied());
         Tables { tables, bytes }
     })
 }
 
-/// The table `id`.
+/// The table `id` (one of the eight multi-level or single-byte tables of
+/// `collations.bin.z`).
 pub(super) fn table(id: TableId) -> &'static WeightTable {
     &tables().tables[id as usize]
 }

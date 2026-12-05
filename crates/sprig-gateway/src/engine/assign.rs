@@ -231,9 +231,18 @@ impl Store<'_> {
         } else {
             String::from_utf8_lossy(text).into_owned()
         };
-        // MySQL names the column alone (`'v'`), MariaDB with its database
-        // and table.
-        let column = if self.env.mysql {
+        let column = self.column_words(c);
+        let m = format!(
+            "Incorrect {what} value: '{quoted}' for column {column} at row {}",
+            self.row
+        );
+        self.warn(1366, *b"22007", m)
+    }
+
+    /// A column as a 1366 message names it: MySQL the column alone
+    /// (`'v'`), MariaDB with its database and table.
+    fn column_words(&self, c: &Column) -> String {
+        if self.env.mysql {
             format!("'{}'", c.name)
         } else {
             format!(
@@ -242,12 +251,7 @@ impl Store<'_> {
                 self.table,
                 c.name
             )
-        };
-        let m = format!(
-            "Incorrect {what} value: '{quoted}' for column {column} at row {}",
-            self.row
-        );
-        self.warn(1366, *b"22007", m)
+        }
     }
 }
 
@@ -1967,7 +1971,35 @@ fn to_charset(
                 Err((s.slice(..good), good))
             }
         },
-        Charset::Ascii | Charset::Latin1 => {
+        // (SE1858) A multi-byte set is held as UTF-8: the characters it
+        // lacks become `?`.
+        Charset::Utf16 | Charset::Utf16le | Charset::Sjis | Charset::Cp932 | Charset::Eucjpms => {
+            let t = match std::str::from_utf8(s) {
+                Ok(t) => t,
+                Err(e) => {
+                    let good = e.valid_up_to();
+                    return Err((s.slice(..good), good));
+                }
+            };
+            if t.is_ascii() || matches!(charset, Charset::Utf16 | Charset::Utf16le) {
+                return Ok(s.clone());
+            }
+            let mut out = String::with_capacity(s.len());
+            let mut first = None;
+            for (i, c) in t.char_indices() {
+                if charset.has_char(c) {
+                    out.push(c);
+                } else {
+                    first.get_or_insert(i);
+                    out.push('?');
+                }
+            }
+            match first {
+                None => Ok(Bytes::from(out)),
+                Some(i) => Err((Bytes::from(out), i)),
+            }
+        }
+        Charset::Ascii | Charset::Latin1 | Charset::Koi8r | Charset::Latin7 => {
             let t = match std::str::from_utf8(s) {
                 Ok(t) => t,
                 Err(e) => {
@@ -1981,10 +2013,10 @@ fn to_charset(
             let mut out = Vec::with_capacity(s.len());
             let mut first = None;
             for (i, c) in t.char_indices() {
-                let b = if charset == Charset::Ascii {
-                    u8::try_from(u32::from(c)).ok().filter(u8::is_ascii)
-                } else {
-                    latin1_byte(c)
+                let b = match charset {
+                    Charset::Ascii => u8::try_from(u32::from(c)).ok().filter(u8::is_ascii),
+                    Charset::Latin1 => latin1_byte(c),
+                    _ => charset.char_byte(c),
                 };
                 if let Some(b) = b {
                     out.push(b);
@@ -2027,8 +2059,24 @@ fn string(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         ));
     };
     let charset = coll.charset();
+    // (SE1858) A binary string written to a column of a multi-byte set
+    // held as UTF-8 is that set's own bytes.
+    let own = charset.holds_utf8() && charset != Charset::Utf8mb4;
     let s = match d {
         Datum::Str(s) => s,
+        Datum::Bytes(b) if own => {
+            let (held, bad) = charset.from_octets(&b);
+            if let Some(at) = bad {
+                let m = format!(
+                    "Incorrect string value: '{}' for column {} at row {}",
+                    hex_escapes(&b, at),
+                    cx.column_words(c),
+                    cx.row
+                );
+                cx.warn(1366, *b"22007", m)?;
+            }
+            Bytes::from(held)
+        }
         Datum::Timestamp(t) => {
             let x = temporal::from_timestamp(t, zone(cx.env)?);
             Bytes::from(x.to_string())
@@ -2039,11 +2087,9 @@ fn string(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         Ok(b) => b,
         Err((replaced, at)) => {
             let m = format!(
-                "Incorrect string value: '{}' for column `{}`.`{}`.`{}` at row {}",
+                "Incorrect string value: '{}' for column {} at row {}",
                 hex_escapes(&s, at),
-                String::from_utf8_lossy(cx.db),
-                cx.table,
-                c.name,
+                cx.column_words(c),
                 cx.row
             );
             cx.warn(1366, *b"22007", m)?;
@@ -2095,14 +2141,10 @@ fn string(cx: &mut Store<'_>, c: &Column, d: Datum) -> Result<Datum> {
         }
         ColType::Text { size, .. } => {
             let max = usize::try_from(size.max_bytes()).unwrap_or(usize::MAX);
-            if s.len() > max {
+            // (SE1858) The set's own bytes count.
+            if charset.octet_len(&s) > max {
                 // Cut at a character boundary.
-                let mut keep = max;
-                if charset == Charset::Utf8mb4 {
-                    while keep > 0 && s[keep] & 0xC0 == 0x80 {
-                        keep -= 1;
-                    }
-                }
+                let keep = charset.octet_prefix(&s, max);
                 if s[keep..].iter().all(|x| *x == b' ') {
                     let m = cx.truncated_text(c);
                     cx.note(1265, m);

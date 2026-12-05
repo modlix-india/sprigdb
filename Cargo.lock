@@ -5848,6 +5848,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sprig-driver"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "getrandom 0.3.4",
+ "mysql_async",
+ "prost",
+ "rustls",
+ "rustls-native-certs",
+ "sprig-proto-mongo",
+ "sprig-proto-native",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "sprig-embed"
 version = "0.0.1"
 dependencies = [
@@ -6446,6 +6464,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sprig-common",
+ "sprig-driver",
  "sprig-proto-bolt",
  "sprig-proto-mongo",
  "tokio",

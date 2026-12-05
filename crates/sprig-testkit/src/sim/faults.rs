@@ -41,7 +41,8 @@ impl Clocks {
 enum Held {
     Net,
     Pause(Node),
-    Skew(Node),
+    /// A clock skew; `true`: a Freeze's stopped clock.
+    Skew(Node, bool),
 }
 
 /// [`Faults`] in a simulation.
@@ -52,6 +53,9 @@ pub struct SimFaults {
     rng: SimRng,
     held: Arc<Mutex<BTreeMap<FaultId, Held>>>,
     restart_after: (Duration, Duration),
+    /// Nodes whose clock a Freeze stopped: one killed meanwhile restarts
+    /// with its clock going (a VM boots after its host let it go).
+    frozen: Arc<Mutex<std::collections::BTreeSet<Node>>>,
 }
 
 impl SimFaults {
@@ -65,6 +69,7 @@ impl SimFaults {
             rng,
             held: Arc::default(),
             restart_after: (Duration::from_millis(100), Duration::from_secs(2)),
+            frozen: Arc::default(),
         }
     }
 
@@ -131,8 +136,18 @@ impl Faults for SimFaults {
             .rng
             .duration(self.restart_after.0, self.restart_after.1);
         let (net, n) = (self.net.clone(), n.clone());
+        let (clocks, frozen) = (self.clocks.clone(), Arc::clone(&self.frozen));
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            if frozen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&n)
+            {
+                clocks.get(&n).reset_skew();
+                net.trace()
+                    .record(format!("clock {n} going again: restarted after a freeze"));
+            }
             net.restart(&n);
         });
         Ok(())
@@ -147,13 +162,41 @@ impl Faults for SimFaults {
 
     async fn skew_clock(&self, n: &Node, offset_ms: i64, rate_ppm: i64) -> Result<FaultId> {
         let id = self.net.allocate_fault_id();
+        // A frozen clock (a Freeze) only on a node that is held: a VM's
+        // clock stands still while nothing of it runs. A node that wasn't
+        // running (crashed) isn't frozen, and restarts with its clock going.
+        if rate_ppm <= -1_000_000 && self.net.state(n) != super::NodeState::Paused {
+            self.net
+                .trace()
+                .record(format!("clock {id} {n} not frozen: the node isn't running"));
+            return Ok(id);
+        }
+        if rate_ppm <= -1_000_000 {
+            self.frozen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(n.clone());
+        } else if self
+            .frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(n)
+        {
+            // A rate skew while a Freeze holds the clock: it stays stopped.
+            self.clocks.get(n).set_wall_offset_ms(offset_ms);
+            self.net.trace().record(format!(
+                "clock {id} {n} offset {offset_ms} ms (rate {rate_ppm} ppm not taken: frozen)"
+            ));
+            self.hold(id, Held::Skew(n.clone(), false));
+            return Ok(id);
+        }
         let c = self.clocks.get(n);
         c.set_wall_offset_ms(offset_ms);
         c.set_rate_ppm(rate_ppm);
         self.net.trace().record(format!(
             "clock {id} {n} offset {offset_ms} ms rate {rate_ppm} ppm"
         ));
-        self.hold(id, Held::Skew(n.clone()));
+        self.hold(id, Held::Skew(n.clone(), rate_ppm <= -1_000_000));
         Ok(id)
     }
 
@@ -168,7 +211,20 @@ impl Faults for SimFaults {
                 self.net.heal(id);
             }
             Some(Held::Pause(n)) => self.net.resume(&n),
-            Some(Held::Skew(n)) => {
+            Some(Held::Skew(n, freeze)) => {
+                let mut frozen = self.frozen.lock().unwrap_or_else(PoisonError::into_inner);
+                if !freeze && frozen.contains(&n) {
+                    // A rate skew that ends while a Freeze holds the clock:
+                    // the clock stays stopped until the Freeze ends.
+                    drop(frozen);
+                    self.clocks.get(&n).set_wall_offset_ms(0);
+                    self.net
+                        .trace()
+                        .record(format!("clock {id} {n} healed (still frozen)"));
+                    return Ok(());
+                }
+                frozen.remove(&n);
+                drop(frozen);
                 self.clocks.get(&n).reset_skew();
                 self.net.trace().record(format!("clock {id} {n} healed"));
             }
@@ -419,11 +475,12 @@ impl FaultPlan {
                     faults.pause(node).await.map(|id| Some((id, *for_ms)))
                 }
                 FaultKind::Freeze { node, for_ms } => {
-                    // The clock stops first and the node thaws first: no
+                    // Held, then its clock stopped, in the same instant;
+                    // thawed, then its clock going, in the same instant: no
                     // turn of it runs with a clock that moves while it's
-                    // held.
-                    let stopped = faults.skew_clock(node, 0, -1_000_000).await;
+                    // held. A node that wasn't running isn't frozen.
                     let held = faults.pause(node).await;
+                    let stopped = faults.skew_clock(node, 0, -1_000_000).await;
                     match (stopped, held) {
                         (Ok(c), Ok(p)) => {
                             let (f, ms) = (Arc::clone(&faults), *for_ms);

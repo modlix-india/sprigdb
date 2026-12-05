@@ -64,13 +64,15 @@ database = "shop"
 | `database` | text | none | The database to start in (`USE`) |
 | `tenant` | text | none | A tenant to act in (`USE TENANT`), for a tenant administrator working in a descendant tenant |
 | `allow_insecure_http` | bool | `false` | Allow a password login over plain HTTP to a host other than this machine |
-| `ca_file` | path | none | Extra trust roots (PEM) for `https` |
+| `ca_file` | path | none | Extra trust roots (PEM) for `https` and for `--protocol native` |
 | `admin_url` | URL | none | The Admin API for operator commands (`sprigctl --endpoint`) |
 | `admin_token_file` | path | none | The Admin API token file (`sprigctl --token-file`) |
 | `mysql` | `host:port` | the URL's host, port 3306 | The native MySQL endpoint for `--protocol mysql` |
 | `mongo` | `host:port` | the URL's host, port 27017 | The native MongoDB endpoint |
 | `redis` | `host:port` | the URL's host, port 6379 | The native Redis endpoint |
 | `bolt` | `host:port` | the URL's host, port 7687 | The native Bolt endpoint |
+| `native` | `host:port` | the URL's host, port 54726 | The [SprigDB native protocol](../connect/native.md) endpoint for `--protocol native` |
+| `native_tls` | bool | `true` | TLS to the native endpoint; `false` only for a listener with `listener.native.tls = off` |
 | `max_rows` | int | 10,000 | Row cap per statement in the TUI |
 | `timeout_ms` | int | none | Statement timeout sent with each statement |
 | `refresh_seconds` | int | 2 | Dashboard refresh, clamped to 1 to 5 seconds |
@@ -197,7 +199,7 @@ Over REST (the default transport):
 | `--fail-fast` | Stop at the first error. Without it, the script carries on and the exit code is the first error's |
 | `--max-rows <n>` | Row cap per result; `0` means none. The CLI default is no cap; the TUI's is 10,000 |
 | `--timeout <duration>` | Statement timeout: `30s`, `500ms`, `2m`, or a number of milliseconds |
-| `--protocol <http\|mysql\|mongo\|redis\|bolt>` | The transport (see [Native protocols](#native-protocols)) |
+| `--protocol <http\|mysql\|mongo\|redis\|bolt\|native>` | The transport (see [Native protocols](#native-protocols)) |
 | `--plain` | A line prompt instead of the TUI |
 | `--admin` | Open the TUI on the Admin tab |
 
@@ -287,14 +289,16 @@ sprig> SELECT order_id, status
 | `mongo` | MongoDB | `mongo`, 27017 | `OP_MSG` with SCRAM-SHA-256 |
 | `redis` | Redis | `redis`, 6379 | RESP3 after `HELLO 3 AUTH` (RESP2 replies are read too) |
 | `bolt` | Cypher | `bolt`, 7687 | Bolt; `:begin`, `:commit` and `:rollback` (or `BEGIN`, `COMMIT`, `ROLLBACK`) manage a transaction, as in `cypher-shell` |
+| `native` | SDSQL | `native`, 54726 | The [SprigDB native protocol](../connect/native.md): SCRAM-SHA-256, TLS verified with `ca_file` (or `native_tls = false`), cancel on the same connection |
 
 ```sh
 sprig --protocol mysql -d shop -e 'SELECT @@version_comment'
 sprig --protocol redis -e 'HGETALL session:42'
 sprig --protocol bolt -d shop -e 'MATCH (c:Customer)-[:PLACED]->(o) RETURN c, o LIMIT 5'
+sprig --protocol native -d shop -e 'SELECT COUNT(*) FROM orders'
 ```
 
-A native connection signs in with the user and password, not the REST session: the password comes from `SPRIG_PASSWORD`, else the password saved with `sprig login --save-password`, else a prompt on a terminal. Without any, it fails with 1045 and says so. The native clients connect without TLS, so the listener's TLS mode must be `optional` or `off` for them (see [TLS](../security/tls.md)). A statement in another language than the protocol's fails with 39983.
+A native connection signs in with the user and password, not the REST session: the password comes from `SPRIG_PASSWORD`, else the password saved with `sprig login --save-password`, else a prompt on a terminal. Without any, it fails with 1045 and says so. The MySQL, MongoDB, Redis and Bolt clients connect without TLS, so those listeners' TLS mode must be `optional` or `off` for them (see [TLS](../security/tls.md)). `--protocol native` uses TLS and checks the server's certificate against the platform's roots and `ca_file`. Its language is SDSQL, SprigDB's SQL, for every model. A statement in another language than the protocol's fails with 39983.
 
 Redis replies, MongoDB documents and Bolt nodes, relationships and paths come back as JSON; Bolt cells are text, or `{"$node"}`, `{"$rel"}` and `{"$path"}` objects that the TUI's graph view draws.
 

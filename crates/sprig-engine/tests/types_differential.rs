@@ -105,12 +105,7 @@ fn collation_name(c: Collation, flavor: Flavor) -> &'static str {
 }
 
 fn charset_name(c: Collation) -> &'static str {
-    match c.charset() {
-        Charset::Binary => "binary",
-        Charset::Ascii => "ascii",
-        Charset::Latin1 => "latin1",
-        Charset::Utf8mb4 => "utf8mb4",
-    }
+    c.charset().name()
 }
 
 fn members(n: u32) -> String {

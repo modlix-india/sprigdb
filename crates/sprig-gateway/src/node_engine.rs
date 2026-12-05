@@ -194,6 +194,126 @@ pub const RAFT_TRANSPORT_VAR: &str = "SPRIGDB_ENGINE_RAFT_TRANSPORT";
 /// traffic (development and test clusters).
 pub const INSECURE_CLUSTER_VAR: &str = "SPRIGDB_ENGINE_INSECURE_CLUSTER";
 
+/// Test clusters only (with [`INSECURE_CLUSTER_VAR`]` = true`): the Raft
+/// node's clock stands still while the process is stopped (SIGSTOP), as a
+/// VM guest's clocks do across its host's stop and resume, for live tests
+/// of leases on a frozen leader (SE1821). `counter`: its cycle counter keeps
+/// counting (an x86 TSC on a plain KVM stop); `nocounter`: no second clock.
+pub const TEST_RAFT_CLOCK_FREEZE_VAR: &str = "SPRIGDB_TEST_RAFT_CLOCK_FREEZE";
+
+/// The Raft node's clock: the system's, or a test cluster's freezing one
+/// ([`TEST_RAFT_CLOCK_FREEZE_VAR`]).
+fn raft_clock() -> Arc<dyn sprig_common::time::Clock> {
+    let counter = match std::env::var(TEST_RAFT_CLOCK_FREEZE_VAR)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("counter") => true,
+        Some("nocounter") => false,
+        _ => return Arc::new(SystemClock),
+    };
+    if !std::env::var(INSECURE_CLUSTER_VAR).is_ok_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+        tracing::warn!(
+            "{TEST_RAFT_CLOCK_FREEZE_VAR} ignored: test clusters only ({INSECURE_CLUSTER_VAR}=true)"
+        );
+        return Arc::new(SystemClock);
+    }
+    tracing::warn!(
+        counter,
+        "test cluster: the Raft clock stands still while this process is stopped"
+    );
+    FreezingClock::start(counter)
+}
+
+/// [`TEST_RAFT_CLOCK_FREEZE_VAR`]'s clock: the monotonic and wall clocks
+/// minus every stretch of more than [`FreezingClock::GAP`] in which nothing
+/// of the process ran (a ticker thread reads it every 2 ms). The first
+/// reading after a stop takes the stretch out before anyone sees it, so the
+/// clock never goes back.
+struct FreezingClock {
+    base: std::time::Instant,
+    /// Nanoseconds since `base` last seen, and not counted.
+    seen: std::sync::atomic::AtomicU64,
+    lost: std::sync::atomic::AtomicU64,
+    gap_lock: std::sync::Mutex<()>,
+    counter: bool,
+}
+
+impl FreezingClock {
+    const GAP: std::time::Duration = std::time::Duration::from_millis(300);
+
+    fn start(counter: bool) -> Arc<dyn sprig_common::time::Clock> {
+        let c = Arc::new(Self {
+            base: std::time::Instant::now(),
+            seen: std::sync::atomic::AtomicU64::new(0),
+            lost: std::sync::atomic::AtomicU64::new(0),
+            gap_lock: std::sync::Mutex::new(()),
+            counter,
+        });
+        let w = Arc::downgrade(&c);
+        let _ = std::thread::Builder::new()
+            .name("raft-test-clock".into())
+            .spawn(move || {
+                while let Some(c) = w.upgrade() {
+                    let _ = sprig_common::time::Clock::now(&*c);
+                    drop(c);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+        c
+    }
+
+    fn real_ns(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Nanoseconds not counted, after taking out a stop that ends now.
+    fn lost_ns(&self) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        let real = self.real_ns();
+        let gap = u64::try_from(Self::GAP.as_nanos()).unwrap_or(u64::MAX);
+        if real.saturating_sub(self.seen.load(SeqCst)) > gap {
+            let _g = self
+                .gap_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seen = self.seen.load(SeqCst);
+            if real.saturating_sub(seen) > gap {
+                self.lost.fetch_add(real - seen, SeqCst);
+                self.seen.store(real, SeqCst);
+            }
+        } else {
+            self.seen.fetch_max(real, SeqCst);
+        }
+        self.lost.load(SeqCst)
+    }
+}
+
+impl sprig_common::time::Clock for FreezingClock {
+    fn now(&self) -> std::time::Instant {
+        let lost = self.lost_ns();
+        let real = self.base + self.base.elapsed();
+        real.checked_sub(std::time::Duration::from_nanos(lost))
+            .unwrap_or(self.base)
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        let lost = std::time::Duration::from_nanos(self.lost_ns());
+        std::time::SystemTime::now() - lost
+    }
+    fn stop_sources(&self) -> sprig_common::time::StopSources {
+        sprig_common::time::StopSources {
+            // A frozen VM's boot time stands still too.
+            boot: None,
+            counter: if self.counter {
+                sprig_common::time::Clock::stop_sources(&SystemClock).counter
+            } else {
+                None
+            },
+        }
+    }
+}
+
 /// Why a node with replication settings `r` may not start: it would take
 /// Raft traffic over plain TCP from anyone who reaches its port (`tls`:
 /// [`RAFT_TLS_DIR_VAR`] is set), and nobody asked for that by name.
@@ -1456,11 +1576,15 @@ fn start_raft(engine: &Engine, r: &RaftSetup, dir: PathBuf) -> Result<()> {
                 // (its default until the ops loop reads the setting).
                 snapshot_dir: Some(snapshots_dir),
                 snapshot_bytes_per_second: crate::ops::report::SNAPSHOT_MB_PER_SECOND.default << 20,
+                // `replication.lease_reads` (SE1821); the ops loop follows
+                // the setting from here on.
+                lease_reads: crate::ops::report::lease_reads(),
+                lease_uncounted: crate::ops::report::lease_uncounted(),
                 ..sprig_raft::RaftConfig::default()
             },
             store,
             transport: Arc::clone(&transport) as Arc<dyn sprig_raft::Transport>,
-            clock: Arc::new(SystemClock),
+            clock: raft_clock(),
             seed: r.id ^ u64::from(std::process::id()),
             observer: None,
             inline_roles: false,

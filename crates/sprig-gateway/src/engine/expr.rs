@@ -602,7 +602,7 @@ impl Compiler<'_> {
             if let CExpr::Col(i) = e {
                 let c = &self.def.columns[*i];
                 if let Some(coll) = c.collation {
-                    let narrow = matches!(coll.charset(), Charset::Latin1 | Charset::Ascii);
+                    let narrow = !coll.charset().holds_utf8() && coll.charset() != Charset::Binary;
                     if list && narrow && right.iter().any(|x| is_col(x)) {
                         return Err(not_on_engine(
                             "a column in a list compared with a latin1 or ascii column",
@@ -1546,6 +1546,25 @@ fn statement_text<'s>(s: &'s [u8], cx: &CmpCx, env: &Env, op: &str) -> Result<Co
             })
             .map(Cow::Owned)
             .ok_or_else(|| illegal_mix(c, cx, env, op)),
+        Charset::Koi8r | Charset::Latin7 => std::str::from_utf8(s)
+            .ok()
+            .and_then(|t| {
+                t.chars()
+                    .map(|ch| c.charset().char_byte(ch))
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .map(Cow::Owned)
+            .ok_or_else(|| illegal_mix(c, cx, env, op)),
+        // (SE1858) Held as UTF-8: the text as it is, if the set has every
+        // character.
+        cs @ (Charset::Utf16
+        | Charset::Utf16le
+        | Charset::Sjis
+        | Charset::Cp932
+        | Charset::Eucjpms) => match std::str::from_utf8(s) {
+            Ok(t) if t.chars().all(|ch| cs.has_char(ch)) => Ok(Cow::Borrowed(s)),
+            _ => Err(illegal_mix(c, cx, env, op)),
+        },
         Charset::Utf8mb4 | Charset::Ascii => Err(illegal_mix(c, cx, env, op)),
     }
 }
@@ -2043,10 +2062,16 @@ pub(crate) fn eval(e: &CExpr, row: &[Datum], a: &Args<'_>) -> Result<Datum> {
             match v {
                 Datum::Str(b)
                     if !b.is_ascii()
-                        && matches!(c.ty().coll.charset(), Charset::Latin1 | Charset::Ascii) =>
+                        && matches!(
+                            c.ty().coll.charset(),
+                            Charset::Latin1 | Charset::Ascii | Charset::Koi8r | Charset::Latin7
+                        ) =>
                 {
-                    let t: String = if c.ty().coll.charset() == Charset::Latin1 {
+                    let cs = c.ty().coll.charset();
+                    let t: String = if cs == Charset::Latin1 {
                         b.iter().map(|x| assign::latin1_char(*x)).collect()
+                    } else if cs != Charset::Ascii {
+                        b.iter().map(|&x| cs.byte_char(x).unwrap_or('?')).collect()
                     } else {
                         b.iter()
                             .map(|x| if x.is_ascii() { char::from(*x) } else { '?' })

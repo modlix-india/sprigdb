@@ -198,6 +198,25 @@ pub(crate) fn key_const(d: &Datum, c: &Column, env: &Env) -> KeyConst {
                         Some(b) => KeyConst::Exact(Datum::Str(Bytes::from(b))),
                         None => KeyConst::Scan,
                     },
+                    // (SE1858) Held as UTF-8: the constant as it is, if the
+                    // set has every character.
+                    cs if cs.holds_utf8() && cs != Charset::Utf8mb4 => match std::str::from_utf8(s)
+                    {
+                        Ok(t) if t.chars().all(|ch| cs.has_char(ch)) => {
+                            KeyConst::Exact(Datum::Str(s.clone()))
+                        }
+                        _ => KeyConst::Scan,
+                    },
+                    Charset::Koi8r | Charset::Latin7 => {
+                        match std::str::from_utf8(s).ok().and_then(|t| {
+                            t.chars()
+                                .map(|ch| charset.char_byte(ch))
+                                .collect::<Option<Vec<u8>>>()
+                        }) {
+                            Some(b) => KeyConst::Exact(Datum::Str(Bytes::from(b))),
+                            None => KeyConst::Scan,
+                        }
+                    }
                     _ => KeyConst::Scan,
                 }
             }

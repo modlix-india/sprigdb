@@ -167,8 +167,20 @@ const UNICODE_ALPHABET: &[char] = &[
 /// A string of at most `max` characters in the collation's character set.
 pub fn string_for(collation: Collation, max: usize) -> BoxedStrategy<Vec<u8>> {
     match collation.charset() {
-        Charset::Utf8mb4 => {
+        Charset::Utf8mb4 | Charset::Utf16 | Charset::Utf16le => {
             proptest::collection::vec(proptest::sample::select(UNICODE_ALPHABET), 0..=max)
+                .prop_map(|v| v.into_iter().collect::<String>().into_bytes())
+                .boxed()
+        }
+        // Held as UTF-8, limited to the set's characters (SE1858).
+        cs @ (Charset::Sjis | Charset::Cp932 | Charset::Eucjpms) => {
+            let chars: Vec<char> = UNICODE_ALPHABET
+                .iter()
+                .copied()
+                .chain(['あ', 'ｱ', 'ア', 'Ａ', 'ａ', '①', '漢'])
+                .filter(|c| cs.has_char(*c))
+                .collect();
+            proptest::collection::vec(proptest::sample::select(chars), 0..=max)
                 .prop_map(|v| v.into_iter().collect::<String>().into_bytes())
                 .boxed()
         }
@@ -177,22 +189,24 @@ pub fn string_for(collation: Collation, max: usize) -> BoxedStrategy<Vec<u8>> {
             0..=max,
         )
         .boxed(),
-        Charset::Latin1 | Charset::Binary => proptest::collection::vec(
-            prop_oneof![
-                Just(b' '),
-                Just(b'\t'),
-                Just(b'a'),
-                Just(b'A'),
-                Just(0xE9u8),
-                Just(0xC9u8),
-                Just(0xDFu8),
-                Just(0u8),
-                Just(0xFFu8),
-                any::<u8>()
-            ],
-            0..=max,
-        )
-        .boxed(),
+        Charset::Latin1 | Charset::Binary | Charset::Koi8r | Charset::Latin7 => {
+            proptest::collection::vec(
+                prop_oneof![
+                    Just(b' '),
+                    Just(b'\t'),
+                    Just(b'a'),
+                    Just(b'A'),
+                    Just(0xE9u8),
+                    Just(0xC9u8),
+                    Just(0xDFu8),
+                    Just(0u8),
+                    Just(0xFFu8),
+                    any::<u8>()
+                ],
+                0..=max,
+            )
+            .boxed()
+        }
     }
 }
 

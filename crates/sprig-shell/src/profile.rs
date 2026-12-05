@@ -78,6 +78,14 @@ pub struct Profile {
     /// Native Bolt endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bolt: Option<String>,
+    /// SprigDB's native protocol endpoint (`--protocol native`), `host:port`
+    /// (port 54726 by default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
+    /// TLS to the native endpoint (default on; `false` for a listener with
+    /// `listener.native.tls = off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_tls: Option<bool>,
     /// Row cap per statement in the TUI (default 10,000).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rows: Option<u64>,
@@ -280,6 +288,35 @@ max_rows = 500
 url = "https://gw:8443"
 auth = "api_key"
 "#;
+
+    #[test]
+    fn a_profile_without_the_native_fields_still_loads() {
+        // A profiles.toml written before `native` and `native_tls` existed.
+        let old = r#"
+default = "dev"
+
+[profiles.dev]
+url = "http://127.0.0.1:8080"
+user = "acme.alice"
+auth = "password"
+mysql = "127.0.0.1:3306"
+"#;
+        let f = ProfileFile::parse(old).expect("an older file parses");
+        let (_, p) = f.resolve(None).expect("default");
+        assert_eq!((p.native.as_deref(), p.native_tls), (None, None));
+        assert_eq!(p.mysql.as_deref(), Some("127.0.0.1:3306"));
+        // Saving it back adds nothing.
+        assert!(!toml::to_string_pretty(&f).expect("ser").contains("native"));
+        let new = format!("{old}native = \"db:54726\"\nnative_tls = false\n");
+        let (_, p) = ProfileFile::parse(&new)
+            .expect("new")
+            .resolve(None)
+            .expect("dev");
+        assert_eq!(
+            (p.native.as_deref(), p.native_tls),
+            (Some("db:54726"), Some(false))
+        );
+    }
 
     #[test]
     fn parse_resolve_and_round_trip() {

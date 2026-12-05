@@ -351,8 +351,15 @@ pub(crate) fn key_value(column: &ColumnType, v: &Value, ty: &ExprType) -> KeyVal
         | ColumnType::VarChar { collation, .. }
         | ColumnType::Text { collation, .. } => match v {
             Value::Str(s) if collation_holds(collation, ty) => {
-                if collation.charset() != Charset::Utf8mb4 && !s.is_ascii() {
-                    return KeyVal::Unusable;
+                let cs = collation.charset();
+                if !s.is_ascii() && cs != Charset::Utf8mb4 {
+                    // (SE1858) A multi-byte set is held as UTF-8: the text
+                    // as it is when the set has every character.
+                    let held = cs.holds_utf8()
+                        && std::str::from_utf8(s).is_ok_and(|t| t.chars().all(|c| cs.has_char(c)));
+                    if !held {
+                        return KeyVal::Unusable;
+                    }
                 }
                 KeyVal::Exact(Value::Str(s.clone()))
             }

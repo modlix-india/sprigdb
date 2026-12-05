@@ -20,6 +20,15 @@
 //! (how much a lost node can lose at most, once backups leave it), or
 //! when it reaches `segment_bytes` or `segment_entries`.
 //!
+//! **Keeping up (SE1875).** A led unit's segment is also due once the log
+//! above its floor holds `due_bytes` (32 MiB), the pass after one that
+//! uploaded comes after `busy_tick` (1 s), and a unit whose floor holds
+//! `paced_under_bytes` (64 MiB, raft-engine's purge threshold) or more
+//! uploads unpaced: entries only the archive floor holds are rewritten by
+//! every raft-engine purge until the floor passes them, which costs more
+//! than the upload. Under that the upload stays paced on the log's sync
+//! delay (SE1530).
+//!
 //! **Replicated units (SE762).** Only the replica leading a unit archives
 //! it. A segment's name gives the log range it covers; on a replicated
 //! unit the entries inside may skip indexes (a new leader's empty entry,
@@ -108,6 +117,18 @@ pub struct ArchiveConfig {
     /// again (it doubles each time, up to ten times this): the location may
     /// still be unreachable (SE1161).
     pub rebase_retry: Duration,
+    /// A led unit's segment is due once the log above its floor holds this
+    /// many bytes (at most a quarter of `leader_hold_bytes`): under
+    /// raft-engine's purge threshold, so a purge rarely finds entries only
+    /// the archive holds (SE1875).
+    pub due_bytes: u64,
+    /// How soon the next pass comes after one that uploaded a segment (the
+    /// log grows); otherwise the service's tick (SE1875).
+    pub busy_tick: Duration,
+    /// A led unit's upload is paced on the log's sync delay (SE1530) only
+    /// while its floor holds less than this; from it on, the archive is
+    /// behind and uploads at full speed until it catches up (SE1875).
+    pub paced_under_bytes: u64,
 }
 
 impl Default for ArchiveConfig {
@@ -122,8 +143,26 @@ impl Default for ArchiveConfig {
             leader_hold_bytes: 1 << 30,
             leader_hold_age: Duration::from_secs(3600),
             rebase_retry: Duration::from_secs(30),
+            due_bytes: 32 << 20,
+            busy_tick: Duration::from_secs(1),
+            paced_under_bytes: 64 << 20,
         }
     }
+}
+
+/// Whether a led unit's segment is due by its size: the log above its
+/// floor holds `due_bytes` (`held`, when the log can tell), and never more
+/// than a quarter of `leader_hold_bytes` (SE1161, SE1875).
+#[must_use]
+pub fn due_by_bytes(cfg: &ArchiveConfig, held: Option<u64>) -> bool {
+    held.is_some_and(|b| b >= cfg.due_bytes.min(cfg.leader_hold_bytes / 4))
+}
+
+/// Whether a led unit's archive is behind: its floor holds
+/// `paced_under_bytes` or more, so it uploads unpaced (SE1875).
+#[must_use]
+pub fn archive_behind(cfg: &ArchiveConfig, held: Option<u64>) -> bool {
+    held.is_some_and(|b| b >= cfg.paced_under_bytes)
 }
 
 /// Whether a follower's archive floor has held its log long enough: more
@@ -632,15 +671,19 @@ impl Archiver {
                 since.elapsed() >= self.cfg.close_after
                     || applied - floor >= self.cfg.segment_entries as u64
                     // A bulk load's large entries: upload before the floor
-                    // holds a large part of the leader's bound (SE1161).
-                    || engine
-                        .log_bytes_above(u, floor)
-                        .is_some_and(|b| b >= self.cfg.leader_hold_bytes / 4)
+                    // holds what raft-engine would rewrite (SE1875), and
+                    // never more than a part of the leader's bound (SE1161).
+                    || due_by_bytes(&self.cfg, engine.log_bytes_above(u, floor))
             };
             if !due {
                 continue;
             }
-            match self.archive_unit(engine, target.as_ref(), keys, u, floor, applied) {
+            // Behind (a bulk load outran the paced upload): at full speed
+            // until the floor holds little again (SE1875).
+            let behind = archive_behind(&self.cfg, engine.log_bytes_above(u, floor));
+            match crate::target::unpaced_if(behind, || {
+                self.archive_unit(engine, target.as_ref(), keys, u, floor, applied)
+            }) {
                 Ok((segs, n, bytes, gap)) => {
                     report.segments += segs;
                     report.entries += n;

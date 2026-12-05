@@ -43,7 +43,7 @@ The `events` collection is created and written by a MongoDB client; SQL reads it
 
 - **SQL rules apply.** A SQL statement compares with SQL's semantics, not MongoDB's. `JSON_VALUE` returns text, and SQL converts it when you compare it with a number. `JSON_VALUE` on an array or an object returns `NULL`.
 - **Types come from JSON.** A date written by a MongoDB driver is an ISO 8601 string in `doc`, and a Decimal128 is a JSON number with its exact digits. When the BSON type matters, read it from `_types`: `JSON_VALUE(e._types, '$.at')` is `'date'`. See [Types and the type map](documents.md#types-and-the-type-map).
-- **Read, don't write.** Write documents through MongoDB or the REST API. SQL `INSERT`, `UPDATE` and `DELETE` on a collection's table skip `_id` encoding, the type map and validators.
+- **Writes keep MongoDB's rules.** SQL `INSERT`, `UPDATE`, `REPLACE` and `DELETE` on a collection run through the document store's write path: `_id`, the type map, validation, indexes, change events and row policies are the same as for a MongoDB write. See [Write documents from SQL](documents.md#write-documents-from-sql).
 - **Privileges and row-level security** are the table's: a [row policy](../security/row-level-security.md) on the collection filters SQL reads too.
 
 ### `$lookup` from MongoDB
@@ -203,6 +203,7 @@ Here the queue call reaches no queue (`routed` is 0), because no queue `billing`
 | Queues | Yes | `CALL sprig.mq_publish(...)` writes the virtual host's outbox; `CALL sprig.mq_ack(token)` deletes the message in your transaction |
 | Logic | Yes | A function or procedure called inside a transaction joins it; its `db` calls run in the same transaction |
 | Documents | Yes | `INSERT`, `UPDATE` and `DELETE` on a collection run through the document store in your transaction |
+| Graphs | Yes | `INSERT INTO GRAPH`, `MERGE INTO GRAPH`, `UPDATE GRAPH` and `DELETE ... FROM GRAPH` write a native graph in your transaction, and `GRAPH_TABLE` reads in it see them. See [Graphs](graphs.md#write-a-graph-from-sql) |
 | Key-value | No | The Redis databases' tables are read-only; write keys through Redis or the `KeyValue` API |
 
 The same applies to a REST transaction (`POST /v1/databases/{database}/transactions`, then each statement with its handle) and to [logic](logic.md) code, whose `db.exec`, `db.publish`, `db.commitOffset` and `db.mq.*` calls run in the caller's transaction.

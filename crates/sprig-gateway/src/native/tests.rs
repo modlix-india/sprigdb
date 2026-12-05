@@ -893,3 +893,34 @@ async fn credit_frames_and_a_drain_goaway() {
     served.task.await.unwrap().unwrap();
     assert!(served.sessions.list().is_empty());
 }
+
+#[tokio::test]
+async fn a_tenant_served_elsewhere_ends_the_connection_with_goaway() {
+    let served = serve(Limits::default()).await;
+    let mut c = Client::new(served.client);
+    assert_eq!(c.login("acme.ann", PASSWORD).await.1.kind, Kind::AuthOk);
+    assert_eq!(c.open(1, 1).await.kind, Kind::Done);
+    assert_eq!(c.open(2, 2).await.kind, Kind::Done);
+    let tenant = *served.sessions.tenants().iter().next().unwrap();
+    assert_eq!(served.sessions.close_moved(tenant), 2);
+    // Each channel ends with 39502; the connection says Goaway with it, so
+    // the client reconnects (through any node) rather than reopening here.
+    let mut ended = Vec::new();
+    let mut goaway = None;
+    while let Some(f) = c.next().await {
+        match f.kind {
+            Kind::Error => {
+                assert_eq!(f.request, 0);
+                assert_eq!(f.decode::<Error>().unwrap().code, 39_502);
+                ended.push(f.channel);
+            }
+            Kind::Goaway => goaway = Some(f.decode::<Goaway>().unwrap().reason.unwrap().code),
+            k => panic!("unexpected {}", k.name()),
+        }
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, vec![1, 2]);
+    assert_eq!(goaway, Some(39_502));
+    served.task.await.unwrap().unwrap();
+    assert!(served.sessions.list().is_empty());
+}

@@ -1464,6 +1464,14 @@ fn charset_default(cs: &str) -> Option<&'static str> {
         "latin1" => "latin1_swedish_ci",
         "ascii" => "ascii_general_ci",
         "binary" => "binary",
+        // (SE1859) Both servers' compiled defaults.
+        "utf16" => "utf16_general_ci",
+        "utf16le" => "utf16le_general_ci",
+        "sjis" => "sjis_japanese_ci",
+        "cp932" => "cp932_japanese_ci",
+        "eucjpms" => "eucjpms_japanese_ci",
+        "koi8r" => "koi8r_general_ci",
+        "latin7" => "latin7_general_ci",
         _ => return None,
     })
 }
@@ -1485,6 +1493,16 @@ pub(crate) fn text_in(charset: Charset, s: &str) -> Option<Bytes> {
             .map(super::assign::latin1_byte)
             .collect::<Option<Vec<u8>>>()
             .map(Bytes::from),
+        Charset::Koi8r | Charset::Latin7 => s
+            .chars()
+            .map(|c| charset.char_byte(c))
+            .collect::<Option<Vec<u8>>>()
+            .map(Bytes::from),
+        // (SE1858) Held as UTF-8.
+        _ => s
+            .chars()
+            .all(|c| charset.has_char(c))
+            .then(|| Bytes::copy_from_slice(s.as_bytes())),
     }
 }
 
@@ -2990,8 +3008,13 @@ mod tests {
             )
             .is_err()
         );
+        // (sjis is the engine's since SE1859; big5 isn't.)
         assert!(
             check_create("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9)) DEFAULT CHARSET=sjis")
+                .is_ok()
+        );
+        assert!(
+            check_create("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9)) DEFAULT CHARSET=big5")
                 .is_err()
         );
         assert!(

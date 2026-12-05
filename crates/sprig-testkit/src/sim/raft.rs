@@ -76,6 +76,14 @@ pub struct RaftSimConfig {
     /// The plan's pauses freeze the node's clock too, as a frozen VM's
     /// guest (SE1843): it thaws reading behind true time.
     pub freezes: bool,
+    /// With `freezes`: the frozen node is also cut off from every other
+    /// node from the freeze until 0.8 to 2 s after the thaw, so no peer's
+    /// message can show it the stop (SE1821's open window).
+    pub freeze_cuts: bool,
+    /// The nodes' clocks have a cycle counter that keeps counting while
+    /// the node is frozen (an x86 TSC on a plain KVM stop and resume;
+    /// SE1821).
+    pub counting_clock: bool,
     /// Driver settings.
     pub raft: RaftConfig,
 }
@@ -98,6 +106,8 @@ impl Default for RaftSimConfig {
             durability: Durability::Strict,
             file_snapshots: false,
             freezes: false,
+            freeze_cuts: false,
+            counting_clock: false,
             raft: RaftConfig {
                 // Small, so snapshots to lagging replicas happen often.
                 compact_after: 40,
@@ -113,6 +123,8 @@ pub struct TrueClock {
     clock: Arc<SimClock>,
     origin: tokio::time::Instant,
     readings: Mutex<Vec<(Instant, Duration)>>,
+    /// Its cycle counter counts true time (frozen or not).
+    counting: bool,
 }
 
 impl std::fmt::Debug for TrueClock {
@@ -127,7 +139,16 @@ impl TrueClock {
             clock,
             origin,
             readings: Mutex::new(Vec::new()),
+            counting: false,
         }
+    }
+
+    /// The clock with a cycle counter that keeps counting while its node is
+    /// frozen (SE1821).
+    #[must_use]
+    pub(crate) fn counting(mut self, on: bool) -> Self {
+        self.counting = on;
+        self
     }
 
     /// True time now, since the run's origin.
@@ -160,6 +181,15 @@ impl Clock for TrueClock {
     fn wall(&self) -> std::time::SystemTime {
         self.clock.wall()
     }
+
+    fn stop_sources(&self) -> sprig_common::time::StopSources {
+        sprig_common::time::StopSources {
+            boot: None,
+            counter: self
+                .counting
+                .then(|| u64::try_from(self.true_now().as_nanos()).unwrap_or(u64::MAX)),
+        }
+    }
 }
 
 /// A lease that answered a read.
@@ -179,6 +209,16 @@ struct Records {
     /// (group, term) -> when its leader stopped using the lease (true time).
     lease_ends: BTreeMap<(GroupId, u64), Duration>,
     unmapped_leases: u64,
+    /// With freezes: each node's (freeze, thaw) true times, and the true
+    /// times frames were delivered to it (SE1821's open window).
+    thaws: BTreeMap<NodeId, Vec<(Duration, Duration)>>,
+    /// Per receiver: each frame delivered (true time, sender).
+    deliveries: BTreeMap<NodeId, Vec<(Duration, NodeId)>>,
+    /// Leases dropped before their end: (node, cause, true time).
+    drops: Vec<(NodeId, &'static str, Duration)>,
+    /// When each node (re)started (true time): a counting clock calibrates
+    /// over its first 250 ms of driver turns.
+    starts: BTreeMap<NodeId, Vec<Duration>>,
     /// Snapshots refused by replicas created again after their removal
     /// (SE1104).
     stale_snapshots_refused: u64,
@@ -254,6 +294,19 @@ impl Observer for NodeObserver {
             .unwrap_or_else(PoisonError::into_inner);
         r.snapshots_resumed += 1;
         r.snapshot_bytes_resumed += offset;
+    }
+
+    fn on_lease_drop(&self, group: GroupId, cause: &'static str) {
+        self.checker
+            .world
+            .record(format!("raft g{group} n{} lease drop: {cause}", self.id));
+        let t = self.clock.true_now();
+        self.checker
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drops
+            .push((self.id, cause, t));
     }
 
     fn on_lease_end(&self, group: GroupId, term: u64, at: Instant) {
@@ -334,6 +387,8 @@ struct History {
     acked: Vec<(GroupId, u64, u64)>,
     unknown: u64,
     failed: u64,
+    /// With freezes: which node answered each read ((group, key), call).
+    read_nodes: Vec<((GroupId, u64), u64, NodeId)>,
 }
 
 /// What a run did, for reports.
@@ -363,6 +418,26 @@ pub struct RunStats {
     pub snapshot_bytes_resumed: u64,
     /// Snapshot bytes sent in chunks by the nodes running at the end.
     pub snapshot_bytes_sent: u64,
+    /// Lease reads past their lease's end that SE1821 leaves open: by a
+    /// node that thawed from a freeze within a lease, before it found the
+    /// stop (lease reads on, no counting clock). Any other is a failure.
+    pub open_window_lease_reads: u64,
+    /// Client reads left out of the linearizability check because they
+    /// were asked of a node inside such a window.
+    pub open_window_reads_skipped: u64,
+    /// Freezes (thaws) in the run.
+    pub thaws: u64,
+    /// Leases dropped before their end, by cause: `[peer_offset,
+    /// higher_term, tsc, boottime, realtime]` (SE1821–SE1823).
+    pub lease_drops: [u64; 5],
+    /// Of the stopped-clock drops (all but `higher_term`), those on a node
+    /// that hadn't thawed from a freeze in the 2 s before: false alarms.
+    pub false_clock_drops: u64,
+    /// The longest a thawed node took to find its stop (ms).
+    pub thaw_fence_ms_max: u64,
+    /// Thaws whose node found no stop within 5 s (no peer's frame could show
+    /// it: cut off, or every peer restarted or itself frozen meanwhile).
+    pub thaws_unfenced: u64,
 }
 
 /// A simulated cluster.
@@ -403,7 +478,9 @@ impl RaftCluster {
                 Arc::new(Member {
                     id,
                     disk: MemLogStore::new(),
-                    clock: Arc::new(TrueClock::new(world.clock(&name(id)), origin)),
+                    clock: Arc::new(
+                        TrueClock::new(world.clock(&name(id)), origin).counting(cfg.counting_clock),
+                    ),
                     current: Mutex::new(None),
                     slow_until: Mutex::new(Duration::ZERO),
                 })
@@ -421,9 +498,46 @@ impl RaftCluster {
         for m in &cluster.members {
             cluster.spawn_member(m);
         }
+        if cluster.cfg.freezes {
+            cluster.watch_freezes();
+        }
         cluster
     }
 
+    /// Records each node's freezes and thaws in true time (SE1821).
+    fn watch_freezes(&self) {
+        let net = self.world.net().clone();
+        let checker = Arc::clone(&self.checker);
+        let origin = self.origin;
+        let ids: Vec<NodeId> = (1..=self.cfg.nodes).collect();
+        tokio::spawn(async move {
+            let mut ch = net.changes();
+            let mut frozen: BTreeMap<NodeId, Duration> = BTreeMap::new();
+            loop {
+                let now = tokio::time::Instant::now() - origin;
+                for id in &ids {
+                    let paused = net.state(&name(*id)) == super::NodeState::Paused;
+                    match (paused, frozen.get(id).copied()) {
+                        (true, None) => {
+                            frozen.insert(*id, now);
+                        }
+                        (false, Some(at)) => {
+                            frozen.remove(id);
+                            lock(&checker.records)
+                                .thaws
+                                .entry(*id)
+                                .or_default()
+                                .push((at, now));
+                        }
+                        _ => {}
+                    }
+                }
+                ch.changed().await;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)] // the node's process, in order
     fn spawn_member(&self, m: &Arc<Member>) {
         let m = Arc::clone(m);
         let cfg = self.cfg.clone();
@@ -459,12 +573,18 @@ impl RaftCluster {
                         m.id, loss.unsynced, loss.kept
                     ));
                 }
+                let checker2 = Arc::clone(&checker);
                 let observer: Arc<dyn Observer> = Arc::new(NodeObserver {
                     id: m.id,
                     checker,
                     clock: Arc::clone(&m.clock),
                 });
                 let mut config = cfg.raft.clone();
+                // Peers' stamps are compared allowing for the skews the plan
+                // injects (two clocks at most `max_rate_ppm` off each).
+                config.max_clock_drift_ppm = config
+                    .max_clock_drift_ppm
+                    .max(u32::try_from(cfg.max_rate_ppm.saturating_mul(2)).unwrap_or(u32::MAX));
                 let machines: Arc<dyn sprig_raft::StateMachineFactory> = if cfg.file_snapshots {
                     config.snapshot_off_driver = true;
                     config.snapshot_files_on_driver = true;
@@ -500,12 +620,29 @@ impl RaftCluster {
                         }
                     }
                 }
+                lock(&checker2.records)
+                    .starts
+                    .entry(m.id)
+                    .or_default()
+                    .push(m.clock.true_now());
                 *lock(&m.current) = Some(node.clone());
                 let _close = CloseOnDrop(node.clone());
                 let mut ep = ctx.world.net().endpoint(&ctx.node);
                 let rx = node.clone();
+                let seen = cfg
+                    .freezes
+                    .then(|| (Arc::clone(&checker2), Arc::clone(&m.clock)));
+                let id = m.id;
                 let recv = async move {
                     while let Some(env) = ep.recv().await {
+                        if let Some((c, clock)) = &seen {
+                            let from = env.from.as_str()[1..].parse().unwrap_or(0);
+                            lock(&c.records)
+                                .deliveries
+                                .entry(id)
+                                .or_default()
+                                .push((clock.true_now(), from));
+                        }
                         rx.deliver(env.payload);
                     }
                 };
@@ -600,6 +737,19 @@ impl RaftCluster {
                 7 => {
                     let for_ms = rng.range(200..4000);
                     if cfg.freezes {
+                        if cfg.freeze_cuts {
+                            // Cut off from the freeze until well after the
+                            // thaw: no peer's frame can show it the stop.
+                            let cut = for_ms + rng.range(800..2000);
+                            faults.push(PlannedFault {
+                                at_ms,
+                                fault: FaultKind::Partition {
+                                    a: vec![node.clone()],
+                                    b: others,
+                                    for_ms: cut,
+                                },
+                            });
+                        }
                         FaultKind::Freeze { node, for_ms }
                     } else {
                         FaultKind::Pause { node, for_ms }
@@ -736,15 +886,15 @@ impl RaftCluster {
                             tokio::time::timeout(timeout, slot.wait_async()).await
                         {
                             let ret = self.now();
-                            lock(&self.history)
-                                .ops
-                                .entry((g, key))
-                                .or_default()
-                                .push(Op {
-                                    call,
-                                    ret: Some(ret),
-                                    op: RegOp::Read(toy::value(&answer)),
-                                });
+                            let mut h = lock(&self.history);
+                            h.ops.entry((g, key)).or_default().push(Op {
+                                call,
+                                ret: Some(ret),
+                                op: RegOp::Read(toy::value(&answer)),
+                            });
+                            if self.cfg.freezes {
+                                h.read_nodes.push(((g, key), call, target));
+                            }
                         } else {
                             guess.remove(&g);
                         }
@@ -891,8 +1041,9 @@ impl RaftCluster {
             self.converge(g).await?;
         }
         self.check_state()?;
-        self.check_linearizable()?;
-        self.check_leases()?;
+        let windows = self.open_windows();
+        let skipped = self.check_linearizable(&windows)?;
+        let excused = self.check_leases(&windows)?;
         // A snapshot file put together from several connections hashed to
         // what its sender offered (SE1308).
         let mut sent = 0;
@@ -928,7 +1079,63 @@ impl RaftCluster {
             snapshots_resumed: r.snapshots_resumed,
             snapshot_bytes_resumed: r.snapshot_bytes_resumed,
             snapshot_bytes_sent: sent,
+            open_window_lease_reads: excused,
+            open_window_reads_skipped: skipped,
+            thaws: r.thaws.values().map(|v| v.len() as u64).sum(),
+            lease_drops: drop_counts(&r.drops),
+            false_clock_drops: false_clock_drops(&r),
+            thaw_fence_ms_max: thaw_fences(&r).0,
+            thaws_unfenced: thaw_fences(&r).1,
         })
+    }
+
+    /// SE1821's open windows, per node: (freeze, thaw, end). After a thaw a
+    /// node with no counting clock may answer under a lease that ran out
+    /// while it was frozen until it finds the stop (its first stopped-clock
+    /// lease drop: a peer's frame that shows it, or a second clock), at most
+    /// a believed lease. How soon it finds it depends on its peers' traffic
+    /// (a peer it heard for a second, whose own clock didn't stop since);
+    /// [`RunStats::thaw_fence_ms_max`] reports it. With a counting clock only
+    /// a freeze in the node's first second (before the counter is
+    /// calibrated) is open; with lease reads off, none.
+    fn open_windows(&self) -> BTreeMap<NodeId, Vec<(Duration, Duration, Duration)>> {
+        let mut out = BTreeMap::new();
+        if !self.cfg.freezes || !self.cfg.raft.lease_reads {
+            return out;
+        }
+        let believed = self.believed_lease();
+        let r = lock(&self.checker.records);
+        for (id, thaws) in &r.thaws {
+            let starts = r.starts.get(id).map_or(&[][..], Vec::as_slice);
+            for (freeze, thaw) in thaws {
+                let started = starts.iter().rev().find(|s| *s <= freeze).copied();
+                let since_start = freeze.saturating_sub(started.unwrap_or(Duration::ZERO));
+                if self.cfg.counting_clock && since_start >= Duration::from_secs(1) {
+                    continue;
+                }
+                let fenced = first_clock_drop(&r, *id, *thaw).unwrap_or(Duration::MAX);
+                let end = fenced.min(*thaw + believed);
+                out.entry(*id)
+                    .or_insert_with(Vec::new)
+                    .push((*freeze, *thaw, end));
+            }
+        }
+        out
+    }
+
+    /// How long a lease is believed after its start, in true time: the
+    /// usable lease (capped by `lease_uncounted` with no counting clock) on
+    /// a clock running up to `max_rate_ppm` slow.
+    fn believed_lease(&self) -> Duration {
+        let mut usable = self.cfg.raft.usable_lease();
+        if let Some(cap) = self.cfg.raft.lease_uncounted
+            && !self.cfg.counting_clock
+        {
+            usable = usable.min(cap);
+        }
+        let ppm = u32::try_from(self.cfg.max_rate_ppm.clamp(0, 500_000)).unwrap_or(0);
+        let slow = 1.0 - f64::from(ppm) / 1e6;
+        Duration::from_secs_f64(usable.as_secs_f64() / slow)
     }
 
     async fn final_read(&self, g: GroupId, key: u64) -> SimResult {
@@ -1166,26 +1373,59 @@ impl RaftCluster {
         Ok(())
     }
 
-    fn check_linearizable(&self) -> SimResult {
+    /// Every register's history is linearizable, leaving out the reads
+    /// asked of a node inside one of SE1821's open windows (their lease
+    /// reads are checked by [`RaftCluster::check_leases`]). Returns how many
+    /// were left out.
+    fn check_linearizable(
+        &self,
+        windows: &BTreeMap<NodeId, Vec<(Duration, Duration, Duration)>>,
+    ) -> Result<u64, SimError> {
         let h = lock(&self.history);
+        let open: BTreeSet<((GroupId, u64), u64)> = h
+            .read_nodes
+            .iter()
+            .filter(|(_, call, n)| {
+                let at = Duration::from_nanos(*call);
+                windows
+                    .get(n)
+                    .is_some_and(|w| w.iter().any(|(_, thaw, end)| *thaw <= at && at <= *end))
+            })
+            .map(|(gk, call, _)| (*gk, *call))
+            .collect();
         for ((g, k), ops) in &h.ops {
-            linearize::check_register(ops, linearize::MAX_STEPS)
+            let kept: Vec<Op> = ops
+                .iter()
+                .filter(|o| !(matches!(o.op, RegOp::Read(_)) && open.contains(&((*g, *k), o.call))))
+                .copied()
+                .collect();
+            linearize::check_register(&kept, linearize::MAX_STEPS)
                 .map_err(|e| format!("group {g} key {k}: {e}"))?;
         }
-        Ok(())
+        Ok(open.len() as u64)
     }
 
-    fn check_leases(&self) -> SimResult {
+    /// No lease is used past its end or after it ended, and no two leases
+    /// of different terms overlap, in true time. A use past its end inside
+    /// one of SE1821's open windows on its node, of a lease started before
+    /// that node's freeze, is what SE1821 leaves open: counted, not failed.
+    /// Returns that count.
+    fn check_leases(
+        &self,
+        windows: &BTreeMap<NodeId, Vec<(Duration, Duration, Duration)>>,
+    ) -> Result<u64, SimError> {
         let r = lock(&self.checker.records);
         if r.unmapped_leases > 0 {
             return Err(format!("{} lease reads had no true time", r.unmapped_leases).into());
         }
-        // A lease is believed until its start plus the usable lease on a
-        // clock running up to `max_rate_ppm` slow.
-        let usable = self.cfg.raft.usable_lease();
-        let ppm = u32::try_from(self.cfg.max_rate_ppm.clamp(0, 500_000)).unwrap_or(0);
-        let slow = 1.0 - f64::from(ppm) / 1e6;
-        let believed = Duration::from_secs_f64(usable.as_secs_f64() / slow);
+        let believed = self.believed_lease();
+        let open = |u: &LeaseUse| {
+            windows.get(&u.node).is_some_and(|w| {
+                w.iter()
+                    .any(|(freeze, thaw, end)| u.start < *freeze && *thaw <= u.at && u.at <= *end)
+            })
+        };
+        let mut excused = 0u64;
         for (g, uses) in &r.leases {
             // Per term: the earliest start and the latest believed end.
             let mut terms: BTreeMap<u64, (Duration, Duration, NodeId)> = BTreeMap::new();
@@ -1195,7 +1435,17 @@ impl RaftCluster {
                     .or_insert((u.start, u.start + believed, u.node));
                 e.0 = e.0.min(u.start);
                 e.1 = e.1.max(u.start + believed);
-                if u.at > u.start + believed {
+                if u.at > u.start + believed && open(u) {
+                    excused += 1;
+                    self.world.record(format!(
+                        "raft g{g} n{} open-window lease read: term {} at {:?}, past its end {:?}",
+                        u.node,
+                        u.term,
+                        u.at,
+                        u.start + believed
+                    ));
+                } else if u.at > u.start + believed {
+                    self.world.record(explain_window(&r, u.node, u.at));
                     return Err(format!(
                         "group {g}: n{} used a lease of term {} at {:?}, past its end {:?}",
                         u.node,
@@ -1238,6 +1488,86 @@ impl RaftCluster {
                 }
             }
         }
-        Ok(())
+        Ok(excused)
     }
+}
+
+/// Lease drops by cause, in `RunStats::lease_drops` order.
+fn drop_counts(drops: &[(NodeId, &'static str, Duration)]) -> [u64; 5] {
+    let mut out = [0u64; 5];
+    for (_, cause, _) in drops {
+        let i = match *cause {
+            "peer_offset" => 0,
+            "higher_term" => 1,
+            "tsc" => 2,
+            "boottime" => 3,
+            _ => 4,
+        };
+        out[i] += 1;
+    }
+    out
+}
+
+/// Stopped-clock drops on a node that hadn't thawed in the 2 s before.
+fn false_clock_drops(r: &Records) -> u64 {
+    let recent = Duration::from_secs(2);
+    r.drops
+        .iter()
+        .filter(|(n, cause, t)| {
+            *cause != "higher_term"
+                && !r.thaws.get(n).is_some_and(|v| {
+                    v.iter()
+                        .any(|(freeze, thaw)| *freeze <= *t && *t <= *thaw + recent)
+                })
+        })
+        .count() as u64
+}
+
+/// For a failed lease check: `n`'s freezes, and the frames delivered to it
+/// in the second before `at` (true time, sender) (SE1821).
+fn explain_window(r: &Records, n: NodeId, at: Duration) -> String {
+    let thaws = r.thaws.get(&n).cloned().unwrap_or_default();
+    let starts = r.starts.get(&n).cloned().unwrap_or_default();
+    let recent: Vec<String> = r
+        .deliveries
+        .get(&n)
+        .map(|v| {
+            v.iter()
+                .filter(|(t, _)| *t <= at && at.saturating_sub(*t) <= Duration::from_secs(1))
+                .map(|(t, f)| format!("{t:?}<-n{f}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "lease window n{n}: freezes {thaws:?} starts {starts:?}; delivered before {at:?}: {recent:?}"
+    )
+}
+
+/// `n`'s first stopped-clock lease drop at or after `t` (true time).
+fn first_clock_drop(r: &Records, n: NodeId, t: Duration) -> Option<Duration> {
+    r.drops
+        .iter()
+        .filter(|(m, cause, at)| *m == n && *cause != "higher_term" && *at >= t)
+        .map(|(_, _, at)| *at)
+        .min()
+}
+
+/// Per thaw, how long the node took to find its stop (its first
+/// stopped-clock drop after the thaw, within 5 s): the largest, in ms, and
+/// how many thaws had none within 5 s.
+fn thaw_fences(r: &Records) -> (u64, u64) {
+    let (mut max, mut none) = (0u64, 0u64);
+    for (n, thaws) in &r.thaws {
+        for (_, thaw) in thaws {
+            match first_clock_drop(r, *n, *thaw)
+                .filter(|t| t.saturating_sub(*thaw) <= Duration::from_secs(5))
+            {
+                Some(t) => {
+                    max = max.max(u64::try_from(t.saturating_sub(*thaw).as_millis()).unwrap_or(0));
+                }
+                None => none += 1,
+            }
+        }
+    }
+    (max, none)
 }

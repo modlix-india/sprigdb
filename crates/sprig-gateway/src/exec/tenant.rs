@@ -684,6 +684,13 @@ impl PassSession {
         if let Some(ts) = self.tenant.as_deref_mut() {
             ts.rls.covered.clear();
         }
+        // `INSERT INTO GRAPH` and the other graph writes (SE1930), before
+        // any step reads them as a statement on a table named `graph`.
+        if let Some(step) =
+            Box::pin(self.tenant_graph_dml(cx, text, attrs, more, format, out)).await?
+        {
+            return Ok(step);
+        }
         // `PARTITION (p)` after an engine table's name: the statement
         // rewritten (exec/engine_seam/partition.rs).
         if text
@@ -2707,12 +2714,14 @@ impl PassSession {
             };
             keep = deferred(cols)?;
         } else if std::str::from_utf8(&sql).is_ok_and(|t| {
-            sprig_graph::graph_table::mentions(t)
-                && sprig_graph::graph_table::find(t).is_ok_and(|v| !v.is_empty())
+            (sprig_graph::graph_table::mentions(t)
+                && sprig_graph::graph_table::find(t).is_ok_and(|v| !v.is_empty()))
+                || sprig_graph::sqldml::parse(t).is_some_and(|d| d.is_ok())
         }) {
             // `GRAPH_TABLE` runs as text at execute time (its plan depends
             // on the graph's rows); its columns come with the result. With
-            // `?`, the bound values are written in at each execute.
+            // `?`, the bound values are written in at each execute. So does
+            // a graph write (SE1930).
             if params > 0 {
                 let n = u16::try_from(params).map_err(|_| {
                     SprigError::standard(

@@ -97,13 +97,32 @@ fn local_pacer() -> &'static std::sync::Mutex<sprig_common::diskpace::Pacer> {
     })
 }
 
+thread_local! {
+    /// Whether this thread's local puts skip the pacer ([`unpaced_if`]).
+    static UNPACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's local puts unpaced when `on`: an archive
+/// that fell behind uploads at full speed (SE1875). Other threads' puts
+/// (a daily backup's chunks) stay paced.
+pub(crate) fn unpaced_if<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNPACED.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(UNPACED.with(|u| u.replace(on)));
+    f()
+}
+
 /// Writes `bytes` to `f` in steps of [`sprig_common::diskpace::STEP`], each
-/// paced and synced (SE1530); a short object goes at once. The caller syncs
-/// the file at the end.
+/// paced and synced (SE1530); a short object, or any under
+/// [`unpaced_if`], goes at once. The caller syncs the file at the end.
 fn write_paced(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let step = usize::try_from(sprig_common::diskpace::STEP).unwrap_or(1 << 20);
-    if bytes.len() <= step {
+    if bytes.len() <= step || UNPACED.with(std::cell::Cell::get) {
         return f.write_all(bytes);
     }
     for piece in bytes.chunks(step) {
@@ -241,6 +260,22 @@ pub fn open_location(location: &str) -> Result<Arc<dyn BackupTarget>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SE1875: the switch holds for its closure only, nests, and comes back
+    /// after a panic.
+    #[test]
+    fn unpaced_puts_are_scoped_to_their_closure() {
+        let now = || UNPACED.with(std::cell::Cell::get);
+        assert!(!now());
+        unpaced_if(true, || {
+            assert!(now());
+            unpaced_if(false, || assert!(!now()));
+            assert!(now());
+        });
+        assert!(!now());
+        let _ = std::panic::catch_unwind(|| unpaced_if(true, || panic!("x")));
+        assert!(!now());
+    }
 
     #[test]
     fn local_dir_round_trip() {

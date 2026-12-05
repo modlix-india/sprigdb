@@ -9,7 +9,7 @@ sidebar:
 
 SprigDB has its own binary protocol on port 54726. One connection carries many sessions side by side, pipelined requests, row batches with flow control, and cancellation by request. It runs the same SQL, with the same accounts, privileges, row-level security and error numbers, as the MySQL protocol on 3306.
 
-The listener is off by default and no public driver ships yet. Use 3306 for applications today. This page is for operators who turn the listener on, and for driver authors and testers.
+Its language is SDSQL, SprigDB's SQL, for every data model: tables, collections, key-value data, graphs, streams and queues, in one session and one transaction (see [SDSQL for each model](#sdsql-for-each-model)). Connect with `sprig --protocol native`, or from code with a SprigDB driver. The Rust driver (`sprig-driver`) comes first; drivers for TypeScript, Python, Java and Go follow. The listener is off by default. Driver authors: see the [native protocol reference](native-protocol.md).
 
 ## Enable the listener
 
@@ -38,6 +38,82 @@ Native-protocol settings, at the `dc` and `global` scopes. A connection takes th
 | `native.batch_rows` | int | `500` | Rows per `RowBatch` frame; a batch also ends at 1 MiB |
 | `native.compression` | text | `lz4,zstd` | Frame compression accepted: `lz4,zstd`, `lz4`, `zstd` or `none`; the client picks |
 | `native.idle_timeout_seconds` | int | `28800` | A connection with nothing in flight closes after this long without a frame (4031) |
+
+## Connect with sprig
+
+Give the profile the native endpoint and the CA your gateway's certificate chains to, then use `--protocol native`:
+
+```toml
+[profiles.prod]
+url = "https://db.example.com:8443"
+user = "acme.app"
+native = "db.example.com:54726"
+ca_file = "/etc/sprig/ca.pem"
+```
+
+```sh
+sprig -p prod --protocol native -d shop
+sprig -p prod --protocol native -d shop -e 'SELECT COUNT(*) FROM orders'
+```
+
+`sprig` logs in with SCRAM-SHA-256, so the password never crosses the wire, and checks the server's certificate. `native_tls = false` turns TLS off, for a listener with `listener.native.tls = off`. Ctrl-C cancels the running statement on the same connection, and the session keeps its database, variables and transaction. See [sprig](../tools/sprig.md#native-protocols).
+
+## SDSQL for each model
+
+| Model | Read | Write |
+|---|---|---|
+| Tables | SQL | SQL |
+| [Collections](../data-models/documents.md) | A table with `_id` and `doc` (JSON): `SELECT JSON_VALUE(doc, '$.name') FROM shop.users` | `INSERT`, `REPLACE`, `UPDATE`, `DELETE` and `INSERT ... ON DUPLICATE KEY UPDATE` on the collection (below) |
+| [Key-value](../data-models/key-value.md) | Tables `redis.db<n>`, `redis.db<n>__hash`, `__list`, `__set`, `__zset` | The `CALL sprig.kv_*` procedures (below) |
+| [Graphs](../data-models/graphs.md) | `GRAPH_TABLE (graph MATCH ... COLUMNS (...))` | `INSERT INTO GRAPH`, `MERGE INTO GRAPH`, `UPDATE GRAPH ... FROM`, `[DETACH] DELETE ... FROM GRAPH`, each with `RETURNING` (below) |
+| [Streams](../data-models/streams.md) | A stream reads like a table: `SELECT ... FROM order_events` | `INSERT INTO order_events (key, value, headers) VALUES (...)` |
+| [Queues](../data-models/queues.md) | A queue reads like a table of its messages | `CALL sprig.mq_publish(exchange, routing_key, body, properties)`, `CALL sprig.mq_ack(token)` |
+| [Vectors](../data-models/vectors.md), [search](../data-models/search.md) | `VEC_DISTANCE_COSINE(...)`, `MATCH ... AGAINST` | SQL on the table's columns |
+
+A collection is written with plain SQL on its table. Each statement goes through the document store's own write path, so the document is the same BSON a MongoDB client would have written, with the same index entries, validation and change events:
+
+```sql
+INSERT INTO events (doc, _types) VALUES (
+  '{"_id": "6730b2f0c1a4e5d6f7a8b9c0", "customer_id": 42, "at": "2026-11-07T10:15:00.000Z", "total": 59.90}',
+  '{"_id": "objectId", "at": "date", "total": "decimal"}');
+UPDATE events SET doc = JSON_SET(doc, '$.status', 'paid') WHERE _id = '6730b2f0c1a4e5d6f7a8b9c0';   -- like $set
+REPLACE INTO events (doc) VALUES ('{"_id": 7, "type": "refund"}');                                  -- like replaceOne with upsert
+DELETE FROM events WHERE JSON_VALUE(doc, '$.type') = 'refund';
+```
+
+`_types` gives the BSON types JSON can't show (ObjectId, date, Decimal128, int64). An `UPDATE` keeps each field's type and position, as `$set` does. On this port, an `UPDATE`'s affected rows count the documents it matched, changed or not, as for table rows. See [Documents: write documents from SQL](../data-models/documents.md#write-documents-from-sql) for `_id`, validation (39667), unique keys (1062) and transactions.
+
+Key-value data is written with the `CALL sprig.kv_*` procedures. Each runs one Redis command through the same code as port 6379, so a key written this way reads back over Redis as if a Redis client had written it, with the same type, expiry and version. Prepared statements take `?` for any argument.
+
+```sql
+CALL sprig.kv_set('redis.db0', 'session:42', '{"user": 7}', 1800000);   -- SET ... PX 1800000
+CALL sprig.kv_hset('redis.db0', 'customer:7', 'name', 'Asha', 'city', 'Pune');
+CALL sprig.kv_zincr('redis.db0', 'leaderboard', 10, 'asha');
+CALL sprig.kv_lpush('shop.jobs', 'queue', CONCAT('order:', 991));         -- an API namespace
+```
+
+The procedures:
+- **Strings:** `kv_set`, `kv_incr`, `kv_incrbyfloat`, `kv_append`.
+- **Keys:** `kv_del`, `kv_expire`, `kv_expireat`, `kv_persist`.
+- **Hashes:** `kv_hset`, `kv_hdel`, `kv_hincr`.
+- **Lists:** `kv_lpush`, `kv_rpush`, `kv_lpop`, `kv_rpop`.
+- **Sets:** `kv_sadd`, `kv_srem`.
+- **Sorted sets:** `kv_zadd`, `kv_zrem`, `kv_zincr`.
+
+Each returns the Redis reply as a row. Their arguments are in [Key-value: write it from SQL](../data-models/key-value.md#write-it-from-sql).
+
+A native graph is written with graph statements that use `GRAPH_TABLE`'s `MATCH ... WHERE` for the nodes they work on:
+
+```sql
+INSERT INTO GRAPH social (:Person {name: 'Ann', age: 31}), (:Person {name: 'Bob', age: 40});
+INSERT INTO GRAPH social (a)-[:KNOWS {since: 2020}]->(b)
+  FROM MATCH (a IS Person), (b IS Person) WHERE a.name = 'Ann' AND b.name = 'Bob';
+MERGE INTO GRAPH social (p:Person {name: 'Cat'}) ON CREATE SET p.age = 20 ON MATCH SET p.age = p.age + 1;
+UPDATE GRAPH social SET p.age = p.age + 1 FROM MATCH (p IS Person) WHERE p.age >= 40 RETURNING p.name, p.age;
+DETACH DELETE p FROM GRAPH social MATCH (p:Person {name: 'Cat'});
+```
+
+A source can also be an SQL query, which loads a graph from your tables. See [Graphs: write a graph from SQL](../data-models/graphs.md#write-a-graph-from-sql) for the forms and what they refuse (39900). A statement can join any of these models, and one transaction can write several of them (see [Cross-model queries](../data-models/cross-model-queries.md)).
 
 ## How a connection runs
 
@@ -74,6 +150,16 @@ A channel is a gateway session, with its own current database, variables, transa
 - `SHOW PROCESSLIST` lists each channel as a session with protocol `native`.
 - `KILL QUERY id` stops a channel's running statement. `KILL id` ends the channel (1927), and the rest of the connection carries on.
 - A drain, or a listener made stricter, sends `Goaway` (39000). Running statements finish, and each channel closes at its next point outside a transaction.
+- A session closed for a reason that holds for the whole connection ends the connection with `Goaway` and that error, after each channel's own error. Such reasons are the tenant served by another node (39502), a drain, a revoked account and a retired listener. A transaction still open finishes first. A `COMMIT` of unknown outcome (39441) ends only its own channel.
+
+## On several nodes
+
+Connect to any node. When another node leads the login's tenant, the node you reached hands the connection to it at `AuthStart`, as on the other ports. The serving node goes on with the compression, connection id and limits that `Welcome` gave, so a client sees no difference.
+
+- If no node takes the connection, `AuthStart` gets 39788 instead of an answer. The error is retryable.
+- When the tenant moves to another node, the connection ends with `Goaway` 39502 once its channels are outside a transaction. Reconnect, through any node, and you reach the new leader. A statement running at the time ends as a lost connection.
+
+The login name is how the tenant is found. A `BEARER` login with no tenant in its name (and no tenant SNI) is served by the node it reached.
 
 ## Requests and results
 
@@ -105,6 +191,8 @@ Errors carry the same numbers and SQLSTATEs as on 3306, plus a name and whether 
 | 1043 | The login didn't finish within the listener's handshake timeout |
 | 4031 | The connection was idle past `native.idle_timeout_seconds` |
 | 39000 | The gateway is draining; reconnect |
+| 39502 | The tenant is served by another node now; reconnect |
+| 39788 | The connection couldn't be handed to the node serving the tenant; retry |
 | 1927 | The channel's session was killed |
 | 1317 | The statement was cancelled, killed, or stopped at a cap |
 | 3024 | The request's deadline passed |
@@ -117,6 +205,8 @@ The `sprig_native_*` metrics count connections, channels, logins (by mechanism a
 ## Related
 
 - [Connect to SprigDB](overview.md)
+- [Native protocol reference](native-protocol.md)
+- [sprig](../tools/sprig.md)
 - [MySQL and MariaDB](mysql-and-mariadb.md)
 - [Accounts and logins](../security/accounts-and-logins.md)
 - [Row-level security](../security/row-level-security.md)

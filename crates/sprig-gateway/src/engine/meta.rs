@@ -246,8 +246,7 @@ fn own_cs(c: &Column) -> ResultsCs {
     };
     let mbmax = match coll.charset() {
         Charset::Utf8mb4 if c.mb3 => 3,
-        Charset::Utf8mb4 => 4,
-        _ => 1,
+        cs => cs.mbmaxlen(),
     };
     let name = coll.name();
     let name = if c.mb3 {
@@ -255,8 +254,19 @@ fn own_cs(c: &Column) -> ResultsCs {
     } else {
         name.to_owned()
     };
-    let id = mariadb_reported(&name, id_of(&name)).unwrap_or(if mbmax == 1 { 8 } else { 224 });
+    // (SE1860) A collation no client can name (utf16's) by its own id.
+    let id = mariadb_reported(&name, id_of(&name).or_else(|| static_id(&name)))
+        .unwrap_or(if mbmax == 1 { 8 } else { 224 });
     ResultsCs { id, mbmax }
+}
+
+/// A collation's id from the servers' own list (`information_schema`),
+/// for those no handshake can name.
+pub(crate) fn static_id(name: &str) -> Option<u16> {
+    super::infoschema_static::CCSA
+        .iter()
+        .find(|(_, _, full, _, _)| full.eq_ignore_ascii_case(name))
+        .and_then(|(_, _, _, id, _)| u16::try_from(*id).ok())
 }
 
 /// The wire type code of an integer of `bytes` bytes.
@@ -492,8 +502,8 @@ pub(crate) fn param_def(persona: Persona, ty: Option<ColType>, results: Results)
             // sorts by code keeps the BINARY flag.
             let coll = ty.and_then(|t| t.collation());
             let chars = match coll.map(Collation::charset) {
-                Some(Charset::Latin1 | Charset::Ascii | Charset::Binary) => 65_535,
-                _ => 16_383,
+                Some(cs) => 65_535 / cs.mbmaxlen(),
+                None => 16_383,
             };
             let binary = coll.is_some_and(|c| c == Collation::Binary || c.name().ends_with("_bin"));
             ColumnDef {
@@ -529,6 +539,10 @@ fn results_charset(id: u16, mbmax: u32) -> Option<(Charset, bool)> {
         _ => match charset::by_id(id).map(|(n, _)| charset::charset_of(n)) {
             Some("utf8mb4") => Some((Charset::Utf8mb4, false)),
             Some("utf8mb3" | "utf8") => Some((Charset::Utf8mb4, true)),
+            // (SE1860) The other client sets the engine holds.
+            Some(n @ ("koi8r" | "latin7" | "sjis" | "cp932" | "eucjpms")) => {
+                Charset::by_name(n).map(|c| (c, false))
+            }
             // An id past the table's (the uca1400 collations): by width.
             None if mbmax == 4 => Some((Charset::Utf8mb4, false)),
             None if mbmax == 3 => Some((Charset::Utf8mb4, true)),
@@ -542,27 +556,40 @@ fn results_charset(id: u16, mbmax: u32) -> Option<(Charset, bool)> {
 /// string is binary or ASCII; otherwise converted, a character the
 /// results' set lacks sent as `?` (as both servers send it).
 pub(crate) fn to_results(s: &Bytes, from: Charset, results: Results) -> Bytes {
-    if from == Charset::Binary || s.is_ascii() {
+    if from == Charset::Binary {
         return s.clone();
     }
+    // As stored: a multi-byte set held as UTF-8 in its own bytes (SE1858).
+    let own = || match from.octets(s) {
+        std::borrow::Cow::Borrowed(_) => s.clone(),
+        std::borrow::Cow::Owned(v) => Bytes::from(v),
+    };
     let Some(r) = results.cs else {
-        return s.clone();
+        return own();
     };
     let Some((to, mb3)) = results_charset(r.id, r.mbmax) else {
-        return s.clone();
+        return own();
     };
-    if from == to && !(mb3 && from == Charset::Utf8mb4) {
+    if s.is_ascii() {
         return s.clone();
     }
+    if from == to && !(mb3 && from == Charset::Utf8mb4) {
+        return own();
+    }
     let text: std::borrow::Cow<'_, str> = match from {
-        Charset::Utf8mb4 => match std::str::from_utf8(s) {
+        _ if from.holds_utf8() => match std::str::from_utf8(s) {
             Ok(t) => t.into(),
             // Not UTF-8 (written before it was checked): as stored.
             Err(_) => return s.clone(),
         },
-        _ => s
+        Charset::Latin1 => s
             .iter()
             .map(|b| assign::latin1_char(*b))
+            .collect::<String>()
+            .into(),
+        _ => s
+            .iter()
+            .map(|&b| from.byte_char(b).unwrap_or('?'))
             .collect::<String>()
             .into(),
     };
@@ -575,6 +602,15 @@ pub(crate) fn to_results(s: &Bytes, from: Charset, results: Results) -> Bytes {
                 out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             }
             Charset::Latin1 => out.push(assign::latin1_byte(ch).unwrap_or(b'?')),
+            Charset::Koi8r
+            | Charset::Latin7
+            | Charset::Sjis
+            | Charset::Cp932
+            | Charset::Eucjpms => {
+                if !to.put_char(ch, &mut out) {
+                    out.push(b'?');
+                }
+            }
             _ => out.push(
                 u8::try_from(u32::from(ch))
                     .ok()
@@ -620,8 +656,10 @@ fn bit_bytes(v: u64, bits: u8) -> Bytes {
 
 /// The text of value `d` of column `c`, for messages (in UTC, as stored).
 pub(crate) fn text(c: &Column, d: &Datum) -> Option<Bytes> {
+    // As UTF-8 (`utf8mb4_general_ci`): what messages, the change feed and
+    // statement text read (a `latin1`, `koi8r` or `utf16` value too, SE1858).
     let r = Results {
-        cs: None,
+        cs: Some(ResultsCs { id: 45, mbmax: 4 }),
         mysql: false,
     };
     text_in(c, d, &Env::STRICT, r)

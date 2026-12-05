@@ -539,8 +539,7 @@ fn extends_in_place(from: &Column, to: &Column) -> bool {
         ) => {
             let mb = match ca.charset() {
                 Charset::Utf8mb4 if from.mb3 => 3,
-                Charset::Utf8mb4 => 4,
-                Charset::Latin1 | Charset::Ascii | Charset::Binary => 1,
+                cs => u64::from(cs.mbmaxlen()),
             };
             ca == cb
                 && from.mb3 == to.mb3

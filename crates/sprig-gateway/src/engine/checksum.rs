@@ -140,13 +140,14 @@ fn char_width(c: &super::table::Column) -> usize {
         .map(sprig_engine::keys::collation::Collation::charset)
     {
         Some(Charset::Utf8mb4) if c.mb3 => 3,
-        Some(Charset::Utf8mb4) => 4,
-        _ => 1,
+        Some(cs) => cs.mbmaxlen() as usize,
+        None => 1,
     }
 }
 
 /// One column's bytes; `None` for `NULL` (`mysql`: its zero value
 /// instead).
+#[allow(clippy::too_many_lines)] // one arm per column type
 fn column(out: &mut Vec<u8>, c: &super::table::Column, v: &V) {
     match (&c.ty, v) {
         (T::Int { bytes, .. }, V::Int(i)) => {
@@ -234,11 +235,32 @@ fn column(out: &mut Vec<u8>, c: &super::table::Column, v: &V) {
             out.extend_from_slice(&s.to_le_bytes()[..n]);
         }
         (T::Char { chars, .. }, V::Str(s)) => {
-            out.extend_from_slice(s);
+            // (SE1858) The set's own bytes, padded with its own space.
+            let cs = c
+                .collation
+                .map_or(sprig_engine::keys::collation::Charset::Binary, |x| {
+                    x.charset()
+                });
+            let own = cs.octets(s);
+            out.extend_from_slice(&own);
             let full = usize::from(*chars) * char_width(c);
-            out.extend(std::iter::repeat_n(b' ', full.saturating_sub(s.len())));
+            let mut space = Vec::with_capacity(2);
+            cs.put_char(' ', &mut space);
+            let mut have = own.len();
+            while have + space.len() <= full && !space.is_empty() {
+                out.extend_from_slice(&space);
+                have += space.len();
+            }
         }
-        (_, V::Str(b) | V::Bytes(b) | V::Json(b)) => out.extend_from_slice(b),
+        (_, V::Str(b)) => {
+            let cs = c
+                .collation
+                .map_or(sprig_engine::keys::collation::Charset::Binary, |x| {
+                    x.charset()
+                });
+            out.extend_from_slice(&cs.octets(b));
+        }
+        (_, V::Bytes(b) | V::Json(b)) => out.extend_from_slice(b),
         _ => {}
     }
 }

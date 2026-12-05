@@ -38,7 +38,12 @@ struct Flags {
 /// A string of the call's character set as text the engine matches.
 fn to_text(cs: Charset, b: &[u8]) -> String {
     match cs {
-        Charset::Utf8mb4 => String::from_utf8_lossy(b).into_owned(),
+        _ if cs.holds_utf8() => String::from_utf8_lossy(b).into_owned(),
+        // (SE1858) A single-byte set with its own letters.
+        Charset::Koi8r | Charset::Latin7 => b
+            .iter()
+            .map(|&c| cs.byte_char(c).unwrap_or(char::from(c)))
+            .collect(),
         _ => b.iter().map(|&c| char::from(c)).collect(),
     }
 }
@@ -46,7 +51,10 @@ fn to_text(cs: Charset, b: &[u8]) -> String {
 /// Text back as the character set's bytes.
 fn from_text(cs: Charset, s: &str) -> Vec<u8> {
     match cs {
-        Charset::Utf8mb4 => s.as_bytes().to_vec(),
+        _ if cs.holds_utf8() => s.as_bytes().to_vec(),
+        Charset::Koi8r | Charset::Latin7 => {
+            s.chars().map(|c| cs.char_byte(c).unwrap_or(b'?')).collect()
+        }
         _ => s
             .chars()
             .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))

@@ -32,6 +32,12 @@
 //! its frames to this receiver. `acks` are the seqs of the receiver's frames
 //! (of incarnation `ack_epoch`) the sender processed since its last frame to
 //! the receiver: what leader leases are built from.
+//!
+//! An ack with the top bit set is no seq but the sender's monotonic time
+//! when it sent the frame, in microseconds since it started (SE1822): the
+//! receiver notices from it that its own clock stood still (a VM its host
+//! stopped; [`crate::clockwatch`]). A build before it takes it for the seq
+//! of a frame it never sent, and ignores it.
 
 use bytes::Bytes;
 use protobuf::Message as _;
@@ -43,6 +49,8 @@ use crate::{GroupId, NodeId};
 const MAGIC: u8 = b'R';
 const VERSION: u8 = 1;
 const MAX_ACKS: usize = 64;
+/// Marks the ack that carries the sender's time.
+const STAMP_TAG: u64 = 1 << 63;
 
 /// One item of a frame.
 #[derive(Debug, Clone)]
@@ -166,6 +174,9 @@ pub(crate) struct Frame {
     pub(crate) seq: u64,
     pub(crate) ack_epoch: u64,
     pub(crate) acks: Vec<u64>,
+    /// The sender's monotonic time at sending, in microseconds since it
+    /// started (SE1822); `None` from a build before it.
+    pub(crate) stamp: Option<u64>,
     pub(crate) items: Vec<Item>,
 }
 
@@ -326,9 +337,13 @@ impl Frame {
             put_u64(b, v);
         }
         let acks = &self.acks[self.acks.len().saturating_sub(MAX_ACKS)..];
-        b.extend_from_slice(&u16::try_from(acks.len()).unwrap_or(0).to_le_bytes());
+        let n = acks.len() + usize::from(self.stamp.is_some());
+        b.extend_from_slice(&u16::try_from(n).unwrap_or(0).to_le_bytes());
         for a in acks {
             put_u64(b, *a);
+        }
+        if let Some(t) = self.stamp {
+            put_u64(b, STAMP_TAG | (t & !STAMP_TAG));
         }
         b.extend_from_slice(&u32::try_from(self.items.len()).unwrap_or(0).to_le_bytes());
         for it in &self.items {
@@ -424,7 +439,12 @@ impl Frame {
         };
         let n = usize::from(r.u16()?);
         for _ in 0..n {
-            f.acks.push(r.u64()?);
+            let a = r.u64()?;
+            if a & STAMP_TAG == 0 {
+                f.acks.push(a);
+            } else {
+                f.stamp = Some(a & !STAMP_TAG);
+            }
         }
         let n = r.u32()?;
         for _ in 0..n {
@@ -652,6 +672,7 @@ mod tests {
             seq: 4,
             ack_epoch: 5,
             acks: vec![10, 11],
+            stamp: Some(123_456),
             items: vec![
                 Item::Raft(42, 77, msg.clone()),
                 Item::Quiesce {
@@ -669,6 +690,24 @@ mod tests {
             (1, 2, 3, 4, 5)
         );
         assert_eq!(got.acks, vec![10, 11]);
+        assert_eq!(got.stamp, Some(123_456));
+        // A build before stamps reads the stamp as one more ack (a seq it
+        // never sent): the frame still decodes for it.
+        let mut r = Reader {
+            b: &b,
+            at: 2 + 5 * 8,
+        };
+        assert_eq!(r.u16(), Some(3));
+        let old: Vec<u64> = (0..3).filter_map(|_| r.u64()).collect();
+        assert_eq!(old[..2], [10, 11]);
+        assert_eq!(old[2], STAMP_TAG + 123_456);
+        // No stamp: none decoded.
+        let plain = Frame {
+            stamp: None,
+            ..frame.clone()
+        };
+        let got = Frame::decode(&plain.encode()).expect("decodes");
+        assert_eq!((got.acks, got.stamp), (vec![10, 11], None));
         match &got.items[0] {
             Item::Raft(g, applied, dm) => {
                 assert_eq!((*g, *applied), (42, 77));
@@ -910,6 +949,7 @@ mod tests {
             seq: 4,
             ack_epoch: 5,
             acks: vec![8],
+            stamp: None,
             items: vec![
                 Item::Raft(42, 77, msg.clone()),
                 Item::Raft(43, 78, beat.clone()),

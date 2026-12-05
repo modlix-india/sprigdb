@@ -335,6 +335,119 @@ fn char_using(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
     )
 }
 
+/// `CAST(x AS CHAR [(n)] {CHARACTER SET | CHARSET} cs)` and `CONVERT(x,
+/// CHAR [(n)] ... cs)` at the parser's place (the parser takes no
+/// character set in a cast): `CONVERT(x USING cs)`, `LEFT(CONVERT(x USING
+/// cs), n)` with a length (SE1861). `None` (nothing consumed) otherwise.
+fn cast_charset(parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let first = parser.peek_nth_token(0).token;
+    let convert = word(&first, "CONVERT");
+    if !(word(&first, "CAST") || convert) || parser.peek_nth_token(1).token != Token::LParen {
+        return None;
+    }
+    // At the call's depth: `AS` (`,` for CONVERT), a character type, maybe
+    // a length, then `CHARACTER SET` or `CHARSET` and a name, then `)`.
+    let mut depth = 0usize;
+    let mut k = 1;
+    let mut found = false;
+    loop {
+        let t = parser.peek_nth_token(k).token;
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Token::EOF => return None,
+            ref t
+                if depth == 1
+                    && (if convert {
+                        *t == Token::Comma
+                    } else {
+                        word(t, "AS")
+                    }) =>
+            {
+                let mut j = k + 1;
+                let ty = parser.peek_nth_token(j).token;
+                if !(word(&ty, "CHAR") || word(&ty, "CHARACTER") || word(&ty, "VARCHAR")) {
+                    return None;
+                }
+                j += 1;
+                if parser.peek_nth_token(j).token == Token::LParen {
+                    j += 3;
+                }
+                let a = parser.peek_nth_token(j).token;
+                found = word(&a, "CHARSET")
+                    || (word(&a, "CHARACTER") && word(&parser.peek_nth_token(j + 1).token, "SET"));
+                if !found {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    if !found {
+        return None;
+    }
+    parser.advance_token();
+    parser.advance_token();
+    let expr = match parser.parse_expr() {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e)),
+    };
+    if convert {
+        if let Err(e) = parser.expect_token(&Token::Comma) {
+            return Some(Err(e));
+        }
+    } else if !parser.parse_keyword(Keyword::AS) {
+        return Some(Err(ParserError::ParserError("expected AS".into())));
+    }
+    parser.advance_token();
+    let mut len = None;
+    if parser.consume_token(&Token::LParen) {
+        match parser.parse_literal_uint() {
+            Ok(n) => len = Some(n),
+            Err(e) => return Some(Err(e)),
+        }
+        if let Err(e) = parser.expect_token(&Token::RParen) {
+            return Some(Err(e));
+        }
+    }
+    if !parser.parse_keyword(Keyword::CHARSET)
+        && !parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET])
+    {
+        return Some(Err(ParserError::ParserError(
+            "expected CHARACTER SET".into(),
+        )));
+    }
+    let cs = match parser.parse_identifier() {
+        Ok(i) => i,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Err(e) = parser.expect_token(&Token::RParen) {
+        return Some(Err(e));
+    }
+    let conv = Expr::Convert {
+        is_try: false,
+        expr: Box::new(expr),
+        data_type: None,
+        charset: Some(ast::ObjectName::from(vec![cs])),
+        target_before_value: false,
+        styles: Vec::new(),
+    };
+    Some(Ok(match len {
+        None => conv,
+        Some(n) => call(
+            "LEFT",
+            vec![conv, Expr::value(ast::Value::Number(n.to_string(), false))],
+        ),
+    }))
+}
+
 impl Dialect for SprigMySql {
     fn dialect(&self) -> std::any::TypeId {
         std::any::TypeId::of::<MySqlDialect>()
@@ -378,6 +491,9 @@ impl Dialect for SprigMySql {
             return Some(f);
         }
         if let Some(f) = char_using(parser) {
+            return Some(f);
+        }
+        if let Some(f) = cast_charset(parser) {
             return Some(f);
         }
         None

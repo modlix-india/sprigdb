@@ -920,8 +920,13 @@ impl GatewayAuth {
         // The tenant's catalog first, as a login has it read: on a node the
         // tenant just came to, every privilege check answers "can't tell",
         // which is no (NOPERM), until it is.
+        // A catalog already cached here will do (the move's target loads it
+        // before the leadership comes, ops/moves.rs): statements read the
+        // newest one anyway; waiting for the latest held every moved
+        // session up to 2 s on a new leader (SE1876).
         if let (Ok(p), Some(svc)) = (m.moved.principal(), self.node.services())
             && let Some(t) = p.tenant
+            && svc.cache.cached(t).is_none()
         {
             let got = tokio::time::timeout(
                 MOVE_CATALOG_WAIT,

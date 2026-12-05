@@ -19,7 +19,13 @@
 //!   served for 800 ms after that send: a 100 ms margin for clock rate
 //!   error). A follower that accepted that frame refuses votes for an
 //!   election timeout (at least 1 s), so a new leader can't exist while the
-//!   lease is used. Without a valid lease, reads use `ReadIndex`.
+//!   lease is used. Without a valid lease, reads use `ReadIndex`. A clock
+//!   that stood still (a VM its host stopped and resumed: no guest clock
+//!   counts the stop) would outlive the lease, so every frame carries its
+//!   sender's time and the first one after a thaw drops every lease, as do
+//!   second clocks that kept counting and any message of a newer term
+//!   (SE1821–SE1823). `RaftConfig::lease_reads` off sends every read
+//!   through `ReadIndex`.
 //! - **Quiescence**: a leader whose group is idle and fully replicated tells
 //!   its followers to stop ticking; quiesced groups cost nothing per tick.
 //!   Store liveness, one heartbeat per node pair, wakes the groups of a
@@ -44,6 +50,7 @@
 // raft-rs messages are protobuf structs, built field by field.
 #![allow(clippy::field_reassign_with_default)]
 
+mod clockwatch;
 pub mod config;
 pub mod consensus;
 pub mod engine_node;

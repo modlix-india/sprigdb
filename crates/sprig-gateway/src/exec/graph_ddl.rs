@@ -37,7 +37,7 @@ fn mentions_graph_table(text: &[u8]) -> bool {
 }
 
 /// A graph value as the router takes it.
-fn lit(v: &sprig_graph::value::Value) -> sprig_graph::graph_table::GraphLit {
+pub(super) fn lit(v: &sprig_graph::value::Value) -> sprig_graph::graph_table::GraphLit {
     use sprig_graph::value::Value;
     match v {
         Value::Null => sprig_graph::graph_table::GraphLit::Null,
@@ -81,6 +81,13 @@ impl PassSession {
             let grants = graphs.grants(&cat, ts.principal.user_id);
             let user = ts.principal.user.clone();
             let current = self.current_logical();
+            // Inside the session's transaction the reads see its graph
+            // writes (SE1933).
+            let mut lent = self
+                .eng
+                .txn
+                .open_tx()
+                .map(crate::engine::store::Tx::engine_txn);
             let mut s = String::with_capacity(sql.len());
             let mut last = 0;
             for c in calls {
@@ -89,7 +96,15 @@ impl PassSession {
                         SprigError::standard(1046, *b"3D000", "No database selected")
                     })?;
                 let o = graphs
-                    .query_read(&cat, grants.as_deref(), &user, &db, &c.graph, &c.cypher)
+                    .query_read(
+                        &cat,
+                        grants.as_deref(),
+                        &user,
+                        &db,
+                        &c.graph,
+                        &c.cypher,
+                        lent.as_deref_mut(),
+                    )
                     .await?;
                 let rows: Vec<Vec<sprig_graph::graph_table::GraphLit>> =
                     o.rows.iter().map(|r| r.iter().map(lit).collect()).collect();

@@ -41,6 +41,8 @@ struct Cluster {
     members: BTreeMap<NodeId, Member>,
     /// Each group's state machine (the toy one unless a test sets it).
     machines: Arc<dyn StateMachineFactory>,
+    /// Members' clocks other than the system's.
+    clocks: BTreeMap<NodeId, Arc<dyn Clock>>,
 }
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -68,6 +70,7 @@ impl Cluster {
             cfg,
             members: BTreeMap::new(),
             machines: Arc::new(KvMachine::factory()),
+            clocks: BTreeMap::new(),
         };
         for id in ids {
             let store = MemLogStore::new();
@@ -90,7 +93,11 @@ impl Cluster {
             config: self.cfg.clone(),
             store: log,
             transport: self.net.transport(id),
-            clock: Arc::new(SystemClock),
+            clock: self
+                .clocks
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(SystemClock)),
             machines: Arc::clone(&self.machines),
             observer: None,
             seed: id * 7919,
@@ -742,6 +749,212 @@ fn a_leader_cut_off_from_its_followers_loses_its_lease() {
     assert!(!c.node(new).lease_holds(1));
 }
 
+/// A clock that can stand still, as a VM's guest clock does while its
+/// host has the VM stopped (QEMU puts kvmclock back at the resume): after
+/// [`StopClock::resume`] it reads behind true time by the stop. With
+/// `counter`, its cycle counter kept counting (an x86 TSC on a plain
+/// stop and resume).
+struct StopClock {
+    origin: Instant,
+    /// The time not counted so far, and when the clock stood still.
+    state: std::sync::Mutex<(Duration, Option<Instant>)>,
+    counter: bool,
+}
+
+impl StopClock {
+    fn new(counter: bool) -> Arc<Self> {
+        Arc::new(Self {
+            origin: Instant::now(),
+            state: std::sync::Mutex::new((Duration::ZERO, None)),
+            counter,
+        })
+    }
+
+    fn stop(&self) {
+        let mut s = lock(&self.state);
+        if s.1.is_none() {
+            s.1 = Some(Instant::now());
+        }
+    }
+
+    fn resume(&self) {
+        let mut s = lock(&self.state);
+        if let Some(at) = s.1.take() {
+            s.0 += at.elapsed();
+        }
+    }
+}
+
+impl Clock for StopClock {
+    fn now(&self) -> Instant {
+        let s = lock(&self.state);
+        let at = s.1.unwrap_or_else(Instant::now);
+        at.checked_sub(s.0).unwrap_or(at)
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        let s = lock(&self.state);
+        let behind = s.0 + s.1.map_or(Duration::ZERO, |at| at.elapsed());
+        std::time::SystemTime::now() - behind
+    }
+    fn stop_sources(&self) -> sprig_common::time::StopSources {
+        sprig_common::time::StopSources {
+            boot: None,
+            counter: self
+                .counter
+                .then(|| u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+/// Node 1 leads group 1 with its lease published, its clock a [`StopClock`]
+/// (`counter`: one that kept counting). Its peers are 2 and 3.
+fn leader_with_stop_clock(counter: bool) -> (Cluster, Arc<StopClock>) {
+    let clock = StopClock::new(counter);
+    let mut c = Cluster::new(&[2, 3], fast());
+    c.clocks.insert(1, Arc::clone(&clock) as Arc<dyn Clock>);
+    c.start(1, MemLogStore::new());
+    c.create(1, &[1, 2, 3]);
+    c.put(1, 1, 1);
+    until("node 1 to lead", || {
+        let l = c.leader(1);
+        if l != 1 {
+            let _ = c.node(l).transfer_leader(1, 1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        c.node(1).status(1).filter(|s| s.is_leader).map(|_| ())
+    });
+    c.put(1, 1, 1);
+    until("the lease", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+    assert!(c.node(1).lease_holds(1));
+    (c, clock)
+}
+
+/// Freezes node 1 as a stopped VM (its clock stands still, nobody reaches
+/// it), lets 2 and 3 elect a leader and commit, then resumes its clock with
+/// the network still cut. Returns the new leader.
+fn freeze_leader(c: &Cluster, clock: &StopClock) -> NodeId {
+    clock.stop();
+    c.net.isolate(1, true);
+    let new = until("a new leader", || {
+        [2, 3]
+            .into_iter()
+            .find(|id| c.node(*id).status(1).is_some_and(|s| s.is_leader))
+    });
+    let s = c
+        .node(new)
+        .propose(1, toy::put(1, 2), Durability::Strict)
+        .expect("propose");
+    assert!(matches!(s.wait_timeout(WAIT), Some(Ok(_))));
+    clock.resume();
+    new
+}
+
+/// A leader whose clock stood still (a frozen VM: SE1843) believes a lease
+/// that ran out in true time. With no second clock and nobody reaching it,
+/// nothing can tell it (the window SE1821 leaves open); the first frame
+/// that reaches it after the thaw drops every lease at once (SE1822), and
+/// the node counts the stop.
+#[test]
+fn a_thawed_leader_drops_its_lease_on_the_first_frame() {
+    let (c, clock) = leader_with_stop_clock(false);
+    // A peer's frames show a stop once it was heard for a second.
+    std::thread::sleep(Duration::from_millis(1200));
+    until("the lease again", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+    let _new = freeze_leader(&c, &clock);
+    // The open window: cut off, no counter, its clock behind.
+    assert!(c.node(1).lease_holds(1), "nothing can show the stop yet");
+    c.net.isolate(1, false);
+    until("the lease to go", || {
+        (!c.node(1).lease_holds(1)).then_some(())
+    });
+    let st = c.node(1).stats();
+    assert!(st.lease_drops[0] >= 1, "a peer's frame showed it: {st:?}");
+    assert!(!c.node(1).lease_holds(1));
+}
+
+/// With a cycle counter that kept counting (x86 TSC on a plain KVM stop
+/// and resume), the thawed leader drops its lease before any frame
+/// reaches it: the lock-free check compares the counter (SE1821).
+#[test]
+fn a_counter_that_kept_counting_drops_the_lease_while_cut_off() {
+    let (c, clock) = leader_with_stop_clock(true);
+    // The counter is calibrated over a quarter second of driver turns.
+    until("a calibrated counter", || {
+        c.node(1).counting_clock().then_some(())
+    });
+    until("the lease again", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+    let _new = freeze_leader(&c, &clock);
+    assert!(!c.node(1).lease_holds(1), "the counter shows the stop");
+    let st = c.node(1).stats();
+    assert!(st.lease_drops[2] >= 1, "{st:?}");
+    // Still cut off, no new lease: a read must ask a quorum.
+    assert!(matches!(c.node(1).leader_barrier(1), Ok(Some(_)) | Err(_)));
+    c.net.isolate(1, false);
+}
+
+/// A message of a newer term for a group this node leads drops the
+/// group's published lease on delivery, before the driver steps it
+/// (SE1823).
+#[test]
+fn a_newer_term_drops_the_published_lease_on_delivery() {
+    let (c, _clock) = leader_with_stop_clock(false);
+    let term = c.node(1).status(1).expect("status").term;
+    let mut m = Message::default();
+    m.set_msg_type(MessageType::MsgRequestPreVote);
+    m.from = 2;
+    m.to = 1;
+    m.term = term + 1;
+    let frame = Frame {
+        from: 2,
+        to: 1,
+        epoch: 77,
+        seq: 1,
+        items: vec![Item::Raft(1, 0, m)],
+        ..Frame::default()
+    };
+    c.node(1).deliver(frame.encode_parts().into_vec());
+    assert!(!c.node(1).lease_holds(1));
+    assert!(c.node(1).stats().lease_drops[1] >= 1);
+    // The leader, still in its followers' leases, ignores the pre-vote:
+    // the lease comes back once the driver stepped it.
+    until("the lease again", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+}
+
+/// `lease_reads` off: no lease answers a read, the lock-free check
+/// included; every read asks a quorum (SE1821).
+#[test]
+fn lease_reads_off_sends_every_read_through_a_quorum() {
+    let (c, _clock) = leader_with_stop_clock(false);
+    c.node(1).set_lease_reads(false);
+    assert!(!c.node(1).lease_reads());
+    assert!(!c.node(1).lease_holds(1));
+    let before = c.node(1).stats();
+    for _ in 0..5 {
+        let slot = c
+            .node(1)
+            .leader_barrier(1)
+            .expect("leads")
+            .expect("no lease: asks a quorum");
+        assert!(matches!(slot.wait_timeout(WAIT), Some(Ok(_))));
+        assert_eq!(c.get(1, 1), Some(1));
+    }
+    let after = c.node(1).stats();
+    assert_eq!(after.lease_reads, before.lease_reads);
+    assert!(after.index_reads >= before.index_reads + 5);
+    c.node(1).set_lease_reads(true);
+    until("the lease again", || {
+        matches!(c.node(1).leader_barrier(1), Ok(None)).then_some(())
+    });
+}
+
 #[test]
 fn leadership_moves_by_transfer() {
     let c = Cluster::new(&[1, 2, 3], fast());
@@ -965,6 +1178,7 @@ fn a_snapshot_that_fails_to_restore_is_refused_and_sent_again() {
                     fail: Arc::clone(&f),
                 }) as Box<dyn StateMachine>
             }),
+            clocks: BTreeMap::new(),
         };
         for id in [1, 2, 3] {
             c.start(id, MemLogStore::new());
@@ -1065,6 +1279,7 @@ fn dropping_a_replicas_state_holds_no_node_lock() {
                 done: lock(&tx2).clone(),
             }) as Box<dyn StateMachine>
         }),
+        clocks: BTreeMap::new(),
     };
     c.start(1, MemLogStore::new());
     let _ = node_cell.set(c.node(1).clone());
@@ -1284,6 +1499,7 @@ fn a_task_spawned_from_an_apply_does_not_hold_the_driver() {
                 inner: KvMachine::new(),
             }) as Box<dyn StateMachine>
         }),
+        clocks: BTreeMap::new(),
     };
     for id in [1, 2, 3] {
         c.start(id, MemLogStore::new());
@@ -1529,6 +1745,7 @@ fn a_slow_apply_is_spread_over_turns() {
                 inner: KvMachine::new(),
             }) as Box<dyn StateMachine>
         }),
+        clocks: BTreeMap::new(),
     };
     for id in [1, 2, 3] {
         c.start(id, MemLogStore::new());
@@ -1596,6 +1813,7 @@ fn stalling(cfg: RaftConfig, ids: &[NodeId], slow: Duration) -> Cluster {
                 slow,
             }) as Box<dyn StateMachine>
         }),
+        clocks: BTreeMap::new(),
     };
     for id in ids {
         c.start(*id, MemLogStore::new());
@@ -1952,6 +2170,7 @@ fn a_restarted_replica_hands_its_apply_threads_a_bounded_stretch() {
                 slow: Arc::clone(&machines),
             }) as Box<dyn StateMachine>
         }),
+        clocks: BTreeMap::new(),
     };
     for id in [1, 2, 3] {
         c.start(id, MemLogStore::new());

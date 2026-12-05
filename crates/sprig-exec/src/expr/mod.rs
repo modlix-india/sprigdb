@@ -848,7 +848,8 @@ pub fn value_text(v: &Value, ty: &ExprType, persona: Persona) -> Option<Bytes> {
     // A latin1 string goes to the client in its utf8mb4.
     if let Value::Str(b) = v {
         let cs = ty.coll.charset();
-        if ty.kind == crate::types::Kind::Str && matches!(cs, Charset::Latin1 | Charset::Ascii) {
+        // (A multi-byte set's string is held as UTF-8 already, SE1858.)
+        if ty.kind == crate::types::Kind::Str && cs != Charset::Binary && !cs.holds_utf8() {
             let (out, _) = crate::charset::convert(b, cs, Charset::Utf8mb4);
             return Some(Bytes::from(out));
         }
@@ -1010,6 +1011,31 @@ pub(crate) fn recode_node(n: Node, to: Collation) -> Node {
     out
 }
 
+/// `n`'s strings as their set's own bytes, where a multi-byte set other
+/// than utf8mb4 is held as UTF-8 (SE1858): what the functions of a
+/// string's bytes (`HEX`, `MD5`, `TO_BASE64`, ...) read. The type stays.
+pub(crate) fn octets_node(n: Node) -> Node {
+    let cs = n.ty.coll.charset();
+    if n.ty.kind != crate::types::Kind::Str || !cs.holds_utf8() || cs == Charset::Utf8mb4 {
+        return n;
+    }
+    let own = move |v: Value| match v {
+        Value::Str(b) => Value::Str(cs.octets(&b).into_owned().into()),
+        other => other,
+    };
+    let ty = n.ty;
+    if let Some(v) = n.lit.clone() {
+        let mut out = Node::literal(ty, n.text.clone(), own(v));
+        out.konst = n.konst;
+        return out;
+    }
+    let konst = n.konst;
+    let text = n.text.clone();
+    let mut out = Node::new(ty, text, move |ctx, row| Ok(own(n.eval(ctx, row)?)));
+    out.konst = konst;
+    out
+}
+
 /// Whether the strings of `n` may be converted to the character set of
 /// `to` where collations merge: always into utf8mb4 (except a literal
 /// whose bytes are no text of its own set), and otherwise when `n` holds
@@ -1036,7 +1062,7 @@ pub(crate) fn convertible(n: &Node, to: Collation, env: Env<'_>) -> bool {
             _ => true,
         };
     }
-    tc == Charset::Utf8mb4 || n.ty.ascii
+    tc.unicode() || n.ty.ascii
 }
 
 /// [`recode_node`] for the operands of `op` merged under `dtc`, refusing
@@ -1360,15 +1386,6 @@ fn build_inner(expr: &Expr, env: Env<'_>) -> Result<Node> {
             format!("You have an error in your SQL syntax near '{k}'"),
         )),
         Expr::Typed(b) => Ok(Node::literal(b.1, "?", b.0.clone())),
-    }
-}
-
-pub(crate) fn charset_name(c: Charset) -> &'static str {
-    match c {
-        Charset::Binary => "binary",
-        Charset::Ascii => "ascii",
-        Charset::Latin1 => "latin1",
-        Charset::Utf8mb4 => "utf8mb4",
     }
 }
 

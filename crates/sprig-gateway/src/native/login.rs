@@ -115,6 +115,12 @@ pub trait NativeAuth: Send + Sync + 'static {
     /// 1045 unless the account asks for a certificate that the connection's
     /// satisfies, and the policy's other errors.
     async fn external(&self, c: &ConnFacts, login: &str) -> Result<Principal>;
+
+    /// The tenant (its id) the login name `login` names, for the hand-off
+    /// to the node serving it; `None` when unknown (the login decides).
+    async fn tenant_of(&self, _c: &ConnFacts, _login: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// 1045, as a refused login answers on 3306.
@@ -295,5 +301,17 @@ impl NativeAuth for GatewayAuth {
             Outcome::WrongCredentials
         };
         decide(&mut started, outcome, login).await
+    }
+
+    async fn tenant_of(&self, c: &ConnFacts, login: &str) -> Option<u64> {
+        let sni = c.tls.as_ref().and_then(|t| t.sni.as_deref());
+        self.svc
+            .tenant_of(
+                login,
+                sni,
+                sprig_auth::mysql::max_user_len(Persona::MySql84),
+            )
+            .await
+            .map(|t| t.0)
     }
 }

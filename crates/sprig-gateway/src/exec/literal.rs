@@ -38,6 +38,9 @@ pub(crate) enum Client {
     Latin1,
     /// `binary`: bytes, never text.
     Binary,
+    /// `koi8r`, `latin7`, `sjis`, `cp932` or `eucjpms` (SE1860): the
+    /// engine's own tables read it.
+    Table(sprig_engine::keys::collation::Charset),
     /// Another character set (`gbk`, `sjis`, `big5`, ...): written with
     /// its own introducer. Only names of letters and digits.
     Other(String),
@@ -52,6 +55,12 @@ impl Client {
             "" | "utf8mb4" | "utf8mb3" | "utf8" | "ascii" => Self::Utf8,
             "latin1" => Self::Latin1,
             "binary" => Self::Binary,
+            "koi8r" | "latin7" | "sjis" | "cp932" | "eucjpms" => {
+                match sprig_engine::keys::collation::Charset::by_name(&c) {
+                    Some(cs) => Self::Table(cs),
+                    None => Self::Other(c.clone()),
+                }
+            }
             // A name that isn't a plain identifier is never written in.
             other if other.bytes().all(|b| b.is_ascii_alphanumeric()) => {
                 Self::Other(other.to_owned())
@@ -65,6 +74,11 @@ impl Client {
         match self {
             Self::Utf8 => std::str::from_utf8(b).ok().map(str::to_owned),
             Self::Latin1 => Some(b.iter().map(|x| cp1252(*x)).collect()),
+            Self::Table(cs) if cs.holds_utf8() => match cs.from_octets(b) {
+                (held, None) => String::from_utf8(held).ok(),
+                (_, Some(_)) => None,
+            },
+            Self::Table(cs) => Some(b.iter().map(|x| cs.byte_char(*x).unwrap_or('?')).collect()),
             Self::Binary | Self::Other(_) => None,
         }
     }
@@ -173,6 +187,7 @@ const INTRODUCERS: &[&str] = &[
 /// `None` when nothing changes: a UTF-8 or `ascii` client's UTF-8 text,
 /// or text that is all ASCII.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one pass over the tokens
 pub(crate) fn client_text(
     sql: &[u8],
     client: &Client,
@@ -182,7 +197,13 @@ pub(crate) fn client_text(
     // `utf8`: a UTF-8 client's text that isn't UTF-8 (introduced strings
     // only).
     let (binary, utf8) = match client {
-        Client::Latin1 => (false, false),
+        // (SE1860) A multi-byte client set's text read whole into UTF-8
+        // first: its second bytes may be `\` (a byte string introduced
+        // with `_binary` in raw bytes is read so too).
+        Client::Table(cs) if cs.holds_utf8() => {
+            return (!sql.is_ascii()).then(|| cs.from_octets(sql).0);
+        }
+        Client::Latin1 | Client::Table(_) => (false, false),
         Client::Binary => (true, false),
         Client::Utf8 if std::str::from_utf8(sql).is_err() => (false, true),
         _ => return None,
@@ -200,7 +221,11 @@ pub(crate) fn client_text(
                 out.push(x);
             } else {
                 let mut buf = [0u8; 4];
-                out.extend_from_slice(cp1252(x).encode_utf8(&mut buf).as_bytes());
+                let c = match client {
+                    Client::Table(cs) => cs.byte_char(x).unwrap_or('?'),
+                    _ => cp1252(x),
+                };
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             }
         }
     };
@@ -304,7 +329,7 @@ pub(crate) fn client_params(
 ) -> Option<sprig_proto_mysql::command::ExecuteParams> {
     // MYSQL_TYPE_VARCHAR, JSON, ENUM, SET, VAR_STRING, STRING.
     const TEXT_TYPES: [u8; 6] = [15, 245, 247, 248, 253, 254];
-    if *client != Client::Latin1 {
+    if !matches!(client, Client::Latin1 | Client::Table(_)) {
         return None;
     }
     let text = |p: &BoundParam| {

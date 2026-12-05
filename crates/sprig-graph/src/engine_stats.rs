@@ -561,12 +561,22 @@ impl EngineGraph {
     /// # Errors
     /// The engine's.
     pub(super) fn stage_delta(&self, t: &mut Txn, d: &Delta) -> Result<()> {
+        self.stage_delta_keyed(t, d).map(|_| ())
+    }
+
+    /// [`EngineGraph::stage_delta`], answering the stored delta's key
+    /// (`None`: nothing staged).
+    ///
+    /// # Errors
+    /// The engine's.
+    pub(super) fn stage_delta_keyed(&self, t: &mut Txn, d: &Delta) -> Result<Option<Vec<u8>>> {
         if !enabled() || d.is_empty() || self.dropped.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
         let mut key = self.delta_prefix();
         key.extend_from_slice(&self.delta_seq.fetch_add(1, Ordering::AcqRel).to_be_bytes());
-        t.put(key, d.encode())
+        t.put(key.clone(), d.encode())?;
+        Ok(Some(key))
     }
 
     /// Folds the stored deltas into the statistics record, a page per

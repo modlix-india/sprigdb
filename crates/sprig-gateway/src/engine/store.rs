@@ -80,6 +80,10 @@ pub(crate) struct Tx {
     /// (`CALL sprig.kv_*`, SE1922): dropped with it, after its commit
     /// returned or with its rollback.
     kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// Graph statements run in the transaction (`INSERT INTO GRAPH` and
+    /// the rest, SE1933): their commit check before the commit, their
+    /// statistics' counters after it.
+    graph: crate::graphs::engine::GraphEnds,
 }
 
 impl std::fmt::Debug for Tx {
@@ -111,6 +115,7 @@ impl Tx {
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
             kept: Vec::new(),
+            graph: crate::graphs::engine::GraphEnds::default(),
         })
     }
 
@@ -136,6 +141,7 @@ impl Tx {
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
             kept: Vec::new(),
+            graph: crate::graphs::engine::GraphEnds::default(),
         })
     }
 
@@ -156,6 +162,7 @@ impl Tx {
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
             kept: Vec::new(),
+            graph: crate::graphs::engine::GraphEnds::default(),
         })
     }
 
@@ -174,6 +181,7 @@ impl Tx {
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
             kept: Vec::new(),
+            graph: crate::graphs::engine::GraphEnds::default(),
         }
     }
 
@@ -277,6 +285,12 @@ impl Tx {
     /// join its commit.
     pub(crate) fn engine_txn(&mut self) -> &mut Txn {
         &mut self.t
+    }
+
+    /// The engine transaction and the graph statements' end-of-transaction
+    /// work, for a graph statement run inside the transaction (SE1933).
+    pub(crate) fn graph_parts(&mut self) -> (&mut Txn, &mut crate::graphs::engine::GraphEnds) {
+        (&mut self.t, &mut self.graph)
     }
 
     /// Whether the transaction is still open (a deadlock, a snapshot
@@ -691,8 +705,13 @@ impl Tx {
     pub(crate) async fn finish(mut self) -> Result<()> {
         let written = self.written();
         self.flush_counts();
+        // A graph statement's commit check (39906): refused, the
+        // transaction rolls back as it is dropped.
+        self.graph.before_commit(&mut self.t)?;
+        let graph = std::mem::take(&mut self.graph);
         let ticket = self.t.commit()?;
         ticket.wait_async().await?;
+        graph.after_commit();
         for (tenant, def) in &written {
             super::stats::wrote(*tenant, def);
         }
@@ -709,7 +728,11 @@ impl Tx {
     pub(crate) fn commit_queued(mut self) -> Result<sprig_engine::txn::CommitTicket> {
         let written = self.written();
         self.flush_counts();
+        self.graph.before_commit(&mut self.t)?;
+        let graph = std::mem::take(&mut self.graph);
         let ticket = self.t.commit()?;
+        // The counters are estimates: counted once the commit is queued.
+        graph.after_commit();
         for (tenant, def) in &written {
             super::stats::wrote(*tenant, def);
         }

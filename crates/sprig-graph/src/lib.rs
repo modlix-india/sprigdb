@@ -18,6 +18,8 @@
 //! - [`mapped`]: mapped graphs (`CREATE PROPERTY GRAPH`) over existing tables.
 //! - [`pgq`] and [`graph_table`]: SQL/PGQ `GRAPH_TABLE` in SQL statements.
 //! - [`gql`]: the GQL subset, rewritten into Cypher before parsing.
+//! - [`sqldml`]: writes to native graphs in SQL (`INSERT INTO GRAPH` and the
+//!   rest), as the Cypher they run.
 //! - [`temporal`]: temporal and spatial values.
 //! - [`access`]: per-label and per-type read grants.
 //! - [`semantic`]: compile-time semantic checks (the TCK's errors).
@@ -45,6 +47,7 @@ pub mod pgq;
 pub mod schema;
 pub mod semantic;
 pub mod settings;
+pub mod sqldml;
 pub mod store;
 pub mod temporal;
 pub mod value;

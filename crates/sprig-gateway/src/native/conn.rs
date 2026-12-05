@@ -23,12 +23,22 @@
 //! close soon (a drain, a stricter listener), it sends `Goaway` (39000 or
 //! 39004), takes no more requests, and closes once its channels have run
 //! what they hold.
+//!
+//! On a node that doesn't serve the login's tenant, the connection is
+//! handed at `AuthStart` to the node that does ([`crate::forward`]): that
+//! node goes on from `AuthStart` with the codec, connection id and limits
+//! `Welcome` gave, and this node relays the bytes. A session closed for a
+//! reason that holds for the whole connection (its tenant is served
+//! elsewhere now: 39502; a drain; a revoked account; a retired listener)
+//! ends the connection with `Goaway` and that error, so the client
+//! reconnects, through any node, to where its tenant is served.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use serde::{Deserialize, Serialize};
 use sprig_common::{CancellationToken, Result, SprigCode, SprigError};
 use sprig_proto_mongo::scram::ScramServer;
 use sprig_proto_native::ProtocolError;
@@ -38,6 +48,7 @@ use sprig_proto_native::messages::{
     request,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -46,7 +57,7 @@ use super::convert;
 use super::login::{self, BEARER, ConnFacts, EXTERNAL, SCRAM_SHA_256};
 use super::sink::{Out, Outbound};
 use super::{Limits, NativeFrontend, PROTOCOL_VERSION};
-use crate::frontend::{ClientConn, MaybeTls};
+use crate::frontend::{ClientConn, MaybeTls, Protocol};
 use crate::session::Principal;
 
 /// Frames queued for the writer at most.
@@ -127,12 +138,14 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 
 /// Writes queued frames until the queue's senders are gone or `stop` is
 /// cancelled (then what is queued still goes out), and closes the stream.
+/// At [`Outbound::Release`] it sends what it holds and returns the stream
+/// open instead.
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut wr: W,
     mut rx: mpsc::Receiver<Outbound>,
     mut codec: FrameCodec,
     stop: CancellationToken,
-) {
+) -> Option<W> {
     let mut buf = BytesMut::with_capacity(64 * 1024);
     let mut stopping = false;
     let bytes_out = metrics::counter!("sprig_native_bytes_total", "direction" => "out");
@@ -153,6 +166,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
         let Some(m) = first else {
             break;
         };
+        let mut release = false;
         let mut next = Some(m);
         while let Some(m) = next.take() {
             match m {
@@ -160,28 +174,41 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                     if let Err(e) = codec.encode(&f, &mut buf) {
                         tracing::debug!(error = %e, "a native frame didn't encode; closing");
                         let _ = wr.shutdown().await;
-                        return;
+                        return None;
                     }
                 }
                 Outbound::Compression(c) => codec.set_compression(c),
+                Outbound::Release => {
+                    release = true;
+                    break;
+                }
             }
             if buf.len() < WRITE_CHUNK {
                 next = rx.try_recv().ok();
             }
         }
         if wr.write_all(&buf).await.is_err() || wr.flush().await.is_err() {
-            return;
+            return None;
         }
         bytes_out.increment(buf.len() as u64);
         buf.clear();
+        if release {
+            return Some(wr);
+        }
     }
     let _ = wr.shutdown().await;
+    None
 }
+
+/// The connection's write half.
+type WriteHalf = tokio::io::WriteHalf<MaybeTls<TcpStream>>;
+/// The connection's read half.
+type ReadHalf = tokio::io::ReadHalf<MaybeTls<TcpStream>>;
 
 /// Ends the connection's tasks when the connection's future is dropped
 /// (a listener retiring it by force).
 struct Tasks {
-    writer: Option<tokio::task::JoinHandle<()>>,
+    writer: Option<tokio::task::JoinHandle<Option<WriteHalf>>>,
     channels: JoinSet<()>,
     stop: CancellationToken,
 }
@@ -203,6 +230,7 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         peer: conn.peer,
         tls: tls.clone(),
     };
+    let resume = resume_of(&conn.stream);
     let ClientConn {
         stream,
         peer,
@@ -212,8 +240,8 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         ..
     } = conn;
     let handshake_timeout = listener.handshake_timeout;
-    let (rd, wr) = tokio::io::split::<MaybeTls<tokio::net::TcpStream>>(stream);
-    let limits = fe.limits();
+    let (rd, wr) = tokio::io::split::<MaybeTls<TcpStream>>(stream);
+    let (limits, connection_id) = terms(fe, resume.as_ref());
     let codec = FrameCodec::new(limits.max_frame_bytes);
     let _open = Open::connection();
     let (tx, rx) = mpsc::channel(WRITE_QUEUE);
@@ -235,15 +263,26 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         codec,
         bytes_in: metrics::counter!("sprig_native_bytes_total", "direction" => "in"),
     };
-    let connection_id = fe.next_connection_id();
-    let logged_in = tokio::time::timeout(
+    let greeted = tokio::time::timeout(
         handshake_timeout,
-        handshake(fe, &limits, &mut reader, &out, &facts, connection_id),
+        handshake(
+            fe,
+            &limits,
+            &mut reader,
+            &out,
+            &facts,
+            connection_id,
+            resume.as_ref(),
+        ),
     )
     .await;
-    let principal = match logged_in {
-        Ok(Ok(Some(p))) => p,
-        Ok(Ok(None)) => return finish(tasks, out).await,
+    let principal = match greeted {
+        Ok(Ok(Greeted::In(p))) => p,
+        Ok(Ok(Greeted::Gone)) => return finish(tasks, out).await,
+        Ok(Ok(Greeted::Elsewhere(e))) => {
+            hand_over(tasks, out, reader, listener.name, facts, e).await;
+            return Ok(());
+        }
         Ok(Err(e)) => {
             goaway(&out, &e, 0).await;
             return finish(tasks, out).await;
@@ -254,9 +293,11 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
             return finish(tasks, out).await;
         }
     };
+    let (closing, closing_rx) = mpsc::unbounded_channel();
     let env = Arc::new(ChannelEnv {
         engine: Arc::clone(&fe.engine),
         out: out.clone(),
+        closing,
         limits,
         principal,
         listener: listener.name,
@@ -266,6 +307,7 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
     });
     let mut mux = Mux {
         env,
+        closing: closing_rx,
         channels: HashMap::new(),
         next_generation: 0,
         ended: mpsc::unbounded_channel(),
@@ -280,6 +322,172 @@ pub(super) async fn serve(fe: &NativeFrontend, conn: ClientConn) -> Result<()> {
         tasks.stop.cancel();
     }
     finish(tasks, out).await
+}
+
+/// What the accepting node established with the client, as JSON in the
+/// hand-off ([`crate::forward::Handoff::resume`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NativeResume {
+    /// The body codec `Welcome` chose (empty: none).
+    compression: String,
+    /// The connection id `Welcome` gave.
+    connection_id: u64,
+    /// The limits `Welcome` stated, which the serving node keeps.
+    max_frame_bytes: u32,
+    max_channels: u16,
+    max_pipelined: usize,
+    initial_window_bytes: u32,
+}
+
+impl NativeResume {
+    fn new(limits: &Limits, compression: Compression, connection_id: u64) -> Self {
+        Self {
+            compression: compression.name().to_owned(),
+            connection_id,
+            max_frame_bytes: limits.max_frame_bytes,
+            max_channels: limits.max_channels,
+            max_pipelined: limits.max_pipelined,
+            initial_window_bytes: limits.initial_window_bytes,
+        }
+    }
+
+    /// The limits the client was told, over this node's own.
+    fn apply(&self, limits: &mut Limits) {
+        limits.max_frame_bytes = self.max_frame_bytes;
+        limits.max_channels = self.max_channels;
+        limits.max_pipelined = self.max_pipelined;
+        limits.initial_window_bytes = self.initial_window_bytes;
+    }
+
+    fn compression(&self) -> Compression {
+        Compression::from_name(&self.compression).unwrap_or_default()
+    }
+}
+
+/// The connection's limits and id: on a connection handed here, those
+/// `Welcome` gave.
+fn terms(fe: &NativeFrontend, resume: Option<&NativeResume>) -> (Limits, u64) {
+    let mut limits = fe.limits();
+    match resume {
+        Some(r) => {
+            r.apply(&mut limits);
+            (limits, r.connection_id)
+        }
+        None => (limits, fe.next_connection_id()),
+    }
+}
+
+/// The resume of a connection handed here, if this is one.
+fn resume_of(stream: &MaybeTls<TcpStream>) -> Option<NativeResume> {
+    let MaybeTls::Forwarded(f) = stream else {
+        return None;
+    };
+    serde_json::from_str(&f.take_resume()?).ok()
+}
+
+/// How the handshake ended.
+enum Greeted {
+    /// Logged in.
+    In(Principal),
+    /// The client left or was refused (its error already sent).
+    Gone,
+    /// Another node serves the login's tenant.
+    Elsewhere(Elsewhere),
+}
+
+/// A login to hand to the node serving its tenant.
+struct Elsewhere {
+    /// The node, by Raft id.
+    to: u64,
+    tenant: u64,
+    /// The client's `AuthStart`, which the serving node reads first.
+    auth_start: Frame,
+    resume: NativeResume,
+}
+
+/// The node to hand this login to and its tenant, if not this one.
+async fn route(fe: &NativeFrontend, facts: &ConnFacts, start: &AuthStart) -> Option<(u64, u64)> {
+    if !crate::forward::enabled() {
+        return None;
+    }
+    let name = login_name(facts, start)?;
+    let tenant = fe.auth.tenant_of(facts, &name).await?;
+    match crate::forward::route(tenant, Protocol::Native).await {
+        crate::forward::Route::Node(n) => Some((n, tenant)),
+        crate::forward::Route::Here => {
+            crate::forward::count_direct(Protocol::Native);
+            None
+        }
+    }
+}
+
+/// The login name `start` names its tenant by, as the login will read it.
+fn login_name(facts: &ConnFacts, start: &AuthStart) -> Option<String> {
+    match start.mechanism.as_str() {
+        SCRAM_SHA_256 if start.login.is_empty() => {
+            ScramServer::new().client_first(&start.payload).ok()
+        }
+        // `tenant[.user]`; only the tenant matters here, so any user
+        // completes it (a tenant endpoint's SNI names the tenant instead).
+        BEARER if start.login.is_empty() => Some("token".to_owned()),
+        BEARER if !start.login.contains('.') => Some(format!("{}.token", start.login)),
+        EXTERNAL if start.login.is_empty() => facts
+            .tls
+            .as_ref()
+            .and_then(|t| t.client_dn.as_ref())
+            .and_then(|d| login::common_name(&d.subject)),
+        SCRAM_SHA_256 | BEARER | EXTERNAL => Some(start.login.clone()),
+        _ => None,
+    }
+}
+
+/// Hands the connection to the node `e` names and relays it until it ends.
+/// When no node takes it, the client gets the error (39788, retryable) as
+/// the answer to its `AuthStart`.
+async fn hand_over(
+    mut tasks: Tasks,
+    out: Out,
+    reader: Reader<ReadHalf>,
+    listener: &'static str,
+    facts: ConnFacts,
+    e: Elsewhere,
+) {
+    let _ = out.0.send(Outbound::Release).await;
+    drop(out);
+    let Some(writer) = tasks.writer.take() else {
+        return;
+    };
+    let Ok(Some(wr)) = writer.await else {
+        return;
+    };
+    let Reader { rd, buf, codec, .. } = reader;
+    let mut stream = rd.unsplit(wr);
+    let mut prelude = BytesMut::with_capacity(buf.len() + 256);
+    if codec.encode(&e.auth_start, &mut prelude).is_err() {
+        return;
+    }
+    prelude.extend_from_slice(&buf);
+    let h = crate::forward::Handoff {
+        listener,
+        protocol: Protocol::Native,
+        peer: facts.peer,
+        tls: facts.tls,
+        tenant: e.tenant,
+        resume: serde_json::to_string(&e.resume).unwrap_or_default(),
+        prelude: prelude.freeze(),
+        to: e.to,
+    };
+    if let Err(err) = crate::forward::splice(&mut stream, h).await {
+        tracing::debug!(error = %err, to = e.to, "native connection not handed over");
+        let msg = convert::error_message(&err);
+        let answer = Frame::message(Kind::Error, 0, e.auth_start.request, &msg).last();
+        let mut b = BytesMut::new();
+        if codec.encode(&answer, &mut b).is_ok() {
+            let _ = stream.write_all(&b).await;
+            let _ = stream.flush().await;
+        }
+        let _ = stream.shutdown().await;
+    }
 }
 
 /// Waits for the channels to end, then for the writer to send what they
@@ -351,8 +559,9 @@ async fn refuse(out: &Out, request: u32, e: &SprigError) {
         .await;
 }
 
-/// The preface, `Hello`/`Welcome` and the login. `Ok(None)`: the client
-/// left or was refused (its error already sent).
+/// The preface, `Hello`/`Welcome` and the login. On a connection handed
+/// here (`resume`), the accepting node did the first two: the client's
+/// `AuthStart` comes first.
 async fn handshake<R: AsyncRead + Unpin>(
     fe: &NativeFrontend,
     limits: &Limits,
@@ -360,47 +569,53 @@ async fn handshake<R: AsyncRead + Unpin>(
     out: &Out,
     facts: &ConnFacts,
     connection_id: u64,
-) -> Result<Option<Principal>> {
-    let Ok(Some(preface)) = reader.preface().await else {
-        return Ok(None);
+    resume: Option<&NativeResume>,
+) -> Result<Greeted> {
+    let compression = if let Some(r) = resume {
+        r.compression()
+    } else {
+        let Ok(Some(preface)) = reader.preface().await else {
+            return Ok(Greeted::Gone);
+        };
+        if let Err(e) = check_preface(&preface) {
+            refuse(out, 0, &SprigError::from(e)).await;
+            return Ok(Greeted::Gone);
+        }
+        let Some(f) = reader.expect(Kind::Hello).await? else {
+            return Ok(Greeted::Gone);
+        };
+        let hello: Hello = f.decode()?;
+        if hello.min_version > PROTOCOL_VERSION || hello.max_version < PROTOCOL_VERSION {
+            let e = protocol_error(format!(
+                "no common protocol version: the client speaks {}..={}, the server {PROTOCOL_VERSION}",
+                hello.min_version, hello.max_version
+            ));
+            refuse(out, f.request, &e).await;
+            return Ok(Greeted::Gone);
+        }
+        let compression = Compression::negotiate(&hello.compression, &limits.compression);
+        let welcome = Welcome {
+            version: PROTOCOL_VERSION,
+            compression: compression.name().to_owned(),
+            server_version: fe.server_version.clone(),
+            mechanisms: facts.mechanisms().into_iter().map(str::to_owned).collect(),
+            connection_id,
+            max_frame_bytes: limits.max_frame_bytes,
+            max_channels: u32::from(limits.max_channels),
+            max_pipelined: u32::try_from(limits.max_pipelined).unwrap_or(u32::MAX),
+            initial_window_bytes: limits.initial_window_bytes,
+        };
+        out.send(Frame::message(Kind::Welcome, 0, f.request, &welcome))
+            .await?;
+        compression
     };
-    if let Err(e) = check_preface(&preface) {
-        refuse(out, 0, &SprigError::from(e)).await;
-        return Ok(None);
-    }
-    let Some(f) = reader.expect(Kind::Hello).await? else {
-        return Ok(None);
-    };
-    let hello: Hello = f.decode()?;
-    if hello.min_version > PROTOCOL_VERSION || hello.max_version < PROTOCOL_VERSION {
-        let e = protocol_error(format!(
-            "no common protocol version: the client speaks {}..={}, the server {PROTOCOL_VERSION}",
-            hello.min_version, hello.max_version
-        ));
-        refuse(out, f.request, &e).await;
-        return Ok(None);
-    }
-    let compression = Compression::negotiate(&hello.compression, &limits.compression);
-    let welcome = Welcome {
-        version: PROTOCOL_VERSION,
-        compression: compression.name().to_owned(),
-        server_version: fe.server_version.clone(),
-        mechanisms: facts.mechanisms().into_iter().map(str::to_owned).collect(),
-        connection_id,
-        max_frame_bytes: limits.max_frame_bytes,
-        max_channels: u32::from(limits.max_channels),
-        max_pipelined: u32::try_from(limits.max_pipelined).unwrap_or(u32::MAX),
-        initial_window_bytes: limits.initial_window_bytes,
-    };
-    out.send(Frame::message(Kind::Welcome, 0, f.request, &welcome))
-        .await?;
     out.0
         .send(Outbound::Compression(compression))
         .await
         .map_err(|_| super::sink::gone())?;
     reader.codec.set_compression(compression);
     let Some(f) = reader.expect(Kind::AuthStart).await? else {
-        return Ok(None);
+        return Ok(Greeted::Gone);
     };
     let start: AuthStart = f.decode()?;
     let mechanism = match start.mechanism.as_str() {
@@ -409,6 +624,18 @@ async fn handshake<R: AsyncRead + Unpin>(
         EXTERNAL => EXTERNAL,
         _ => "other",
     };
+    if resume.is_none()
+        && let Some((to, tenant)) = route(fe, facts, &start).await
+    {
+        metrics::counter!("sprig_native_logins_total", "mechanism" => mechanism, "result" => "forwarded")
+            .increment(1);
+        return Ok(Greeted::Elsewhere(Elsewhere {
+            to,
+            tenant,
+            auth_start: f,
+            resume: NativeResume::new(limits, compression, connection_id),
+        }));
+    }
     let logged_in = login(fe, reader, out, facts, &start, f.request).await;
     let result = match &logged_in {
         Ok(Some(_)) => "ok",
@@ -418,12 +645,12 @@ async fn handshake<R: AsyncRead + Unpin>(
     metrics::counter!("sprig_native_logins_total", "mechanism" => mechanism, "result" => result)
         .increment(1);
     match logged_in {
-        Ok(Some(p)) => Ok(Some(p)),
-        Ok(None) => Ok(None),
+        Ok(Some(p)) => Ok(Greeted::In(p)),
+        Ok(None) => Ok(Greeted::Gone),
         Err(e) => {
             tracing::debug!(peer = %facts.peer, mechanism = %start.mechanism, error = %e, "native login refused");
             refuse(out, f.request, &e).await;
-            Ok(None)
+            Ok(Greeted::Gone)
         }
     }
 }
@@ -521,6 +748,9 @@ struct Entry {
 /// The logged-in connection's frame loop.
 struct Mux {
     env: Arc<ChannelEnv>,
+    /// A channel's session was closed for a reason that holds for the
+    /// whole connection.
+    closing: mpsc::UnboundedReceiver<SprigError>,
     channels: HashMap<u16, Entry>,
     next_generation: u64,
     ended: (mpsc::UnboundedSender<Ended>, mpsc::UnboundedReceiver<Ended>),
@@ -557,6 +787,10 @@ impl Mux {
                 biased;
                 () = close_soon.cancelled() => {
                     let e = SprigError::new(SprigCode::GatewayDraining, "the gateway is closing this connection; reconnect");
+                    goaway(self.out(), &e, self.last_request).await;
+                    return false;
+                }
+                Some(e) = self.closing.recv() => {
                     goaway(self.out(), &e, self.last_request).await;
                     return false;
                 }
@@ -742,5 +976,81 @@ impl Mux {
             return answer(protocol_error(format!("channel {ch} is closing"))).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn the_resume_keeps_what_welcome_promised() {
+        let promised = Limits {
+            max_frame_bytes: 1 << 20,
+            max_channels: 8,
+            max_pipelined: 4,
+            initial_window_bytes: 4096,
+            ..Limits::default()
+        };
+        let r = NativeResume::new(&promised, Compression::Zstd, 42);
+        let back: NativeResume = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.connection_id, 42);
+        assert_eq!(back.compression(), Compression::Zstd);
+        let mut here = Limits::default();
+        back.apply(&mut here);
+        assert_eq!(
+            (
+                here.max_frame_bytes,
+                here.max_channels,
+                here.max_pipelined,
+                here.initial_window_bytes
+            ),
+            (1 << 20, 8, 4, 4096)
+        );
+        assert_eq!(
+            here.batch_rows,
+            Limits::default().batch_rows,
+            "not promised: the serving node's own"
+        );
+        let plain = NativeResume::new(&promised, Compression::None, 1);
+        assert_eq!(plain.compression(), Compression::None);
+    }
+
+    #[test]
+    fn the_login_name_names_the_tenant() {
+        let facts = ConnFacts {
+            peer: "127.0.0.1:5000".parse().unwrap(),
+            tls: None,
+        };
+        let start = |mechanism: &str, login: &str, payload: &[u8]| AuthStart {
+            mechanism: mechanism.to_owned(),
+            login: login.to_owned(),
+            payload: payload.to_vec(),
+        };
+        let name = |s: AuthStart| login_name(&facts, &s);
+        assert_eq!(
+            name(start(SCRAM_SHA_256, "acme.ann", b"")).as_deref(),
+            Some("acme.ann")
+        );
+        assert_eq!(
+            name(start(SCRAM_SHA_256, "", b"n,,n=acme.ann,r=abcdef")).as_deref(),
+            Some("acme.ann")
+        );
+        assert_eq!(
+            name(start(BEARER, "acme", b"t")).as_deref(),
+            Some("acme.token")
+        );
+        assert_eq!(
+            name(start(BEARER, "acme.bob", b"t")).as_deref(),
+            Some("acme.bob")
+        );
+        assert_eq!(name(start(BEARER, "", b"t")).as_deref(), Some("token"));
+        assert_eq!(
+            name(start(EXTERNAL, "acme.cert", b"")).as_deref(),
+            Some("acme.cert")
+        );
+        assert_eq!(name(start(EXTERNAL, "", b"")), None, "no certificate");
+        assert_eq!(name(start("PLAIN", "acme.ann", b"")), None);
     }
 }

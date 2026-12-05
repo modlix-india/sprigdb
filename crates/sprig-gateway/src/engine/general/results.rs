@@ -91,7 +91,12 @@ pub(crate) fn value_def(name: &str, ty: &ExprType, results: Results) -> ColumnDe
         let own_mb = sprig_exec::types::mb_max_len(ty.coll);
         let (id, mb) = match results.cs {
             Some(r) => (r.id, r.mbmax),
-            None => (meta::id_of(ty.coll.name()).unwrap_or(224), own_mb),
+            None => (
+                meta::id_of(ty.coll.name())
+                    .or_else(|| meta::static_id(ty.coll.name()))
+                    .unwrap_or(224),
+                own_mb,
+            ),
         };
         let length = if m.field == FieldType::Json {
             // MySQL's JSON: one fixed length.
@@ -571,9 +576,11 @@ pub(crate) fn layout(g: &General, cols: &[sprig_plan::Column], results: Results)
 fn value_text(v: &Datum, ty: &ExprType, results: Results) -> Option<Bytes> {
     let t = sprig_exec::value_text(v, ty, exec_persona(results))?;
     Some(if ty.kind == Kind::Str {
-        // `value_text` gives latin1 and ascii text as UTF-8 already.
+        // `value_text` gives latin1 and ascii text as UTF-8 already; a
+        // multi-byte set is held as UTF-8 (SE1858).
         let from = match ty.coll.charset() {
             Charset::Binary => Charset::Binary,
+            c if c.holds_utf8() => c,
             _ => Charset::Utf8mb4,
         };
         meta::to_results(&t, from, results)

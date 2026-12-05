@@ -173,6 +173,9 @@ impl Ctl {
 pub(super) struct ChannelEnv {
     pub(super) engine: Arc<SqlEngine>,
     pub(super) out: Out,
+    /// Where a channel reports a session close that holds for the whole
+    /// connection: it ends with `Goaway`.
+    pub(super) closing: mpsc::UnboundedSender<SprigError>,
     pub(super) limits: Limits,
     pub(super) principal: Principal,
     pub(super) listener: &'static str,
@@ -277,11 +280,15 @@ pub(super) async fn run(
                 break;
             }
             () = handle.flags().close_wanted(), if !in_txn => {
-                let e = handle.flags().close_reason().map_or_else(
+                let reason = handle.flags().close_reason();
+                let e = reason.map_or_else(
                     || SprigError::standard(1927, *b"70100", "Connection was killed"),
                     crate::session::CloseReason::error,
                 );
                 end_with(&env, channel, &e).await;
+                if reason.is_some_and(connection_wide) {
+                    let _ = env.closing.send(e);
+                }
                 break;
             }
             j = jobs.recv() => j,
@@ -300,6 +307,13 @@ pub(super) async fn run(
             .await;
     }
     let _ = ended.send((channel, generation));
+}
+
+/// Whether a session close holds for the whole connection, whose channels
+/// share one login and tenant: all but a `COMMIT` of unknown outcome,
+/// which is the session's own.
+fn connection_wide(reason: crate::session::CloseReason) -> bool {
+    !matches!(reason, crate::session::CloseReason::OutcomeUnknown)
 }
 
 /// Ends a channel with `e` as its last frame (request 0).

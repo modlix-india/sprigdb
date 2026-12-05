@@ -678,10 +678,20 @@ impl BackupService {
             .name("sprig-backup-archive".into())
             .spawn(move || {
                 while !me.inner.stop.load(Ordering::Relaxed) {
-                    if let Err(e) = me.archive_pass(false) {
-                        tracing::debug!(error = %e, "archive pass skipped");
-                    }
-                    std::thread::park_timeout(me.inner.cfg.tick);
+                    // Sooner after a pass that uploaded: the log grows, and
+                    // an archive that waits lets the floor hold more than
+                    // raft-engine rewrites cheaply (SE1875).
+                    let next = match me.archive_pass(false) {
+                        Ok(r) if r.segments > 0 => {
+                            me.inner.cfg.archive.busy_tick.min(me.inner.cfg.tick)
+                        }
+                        Ok(_) => me.inner.cfg.tick,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "archive pass skipped");
+                            me.inner.cfg.tick
+                        }
+                    };
+                    std::thread::park_timeout(next);
                 }
             });
         if let Err(e) = archive {

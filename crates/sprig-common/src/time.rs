@@ -21,6 +21,26 @@ pub trait Clock: Send + Sync + 'static {
         let _ = at;
         self.wall()
     }
+    /// Time sources besides [`Clock::now`] that may keep counting while
+    /// the monotonic clock stands still: a VM the host stopped and resumed
+    /// (QEMU puts its guest's kvmclock back, so no POSIX clock of the guest
+    /// counts the stop) or a host that slept. Raft leases compare them with
+    /// the monotonic clock to notice a stop (SE1821). None by default.
+    fn stop_sources(&self) -> StopSources {
+        StopSources::default()
+    }
+}
+
+/// Readings of [`Clock::stop_sources`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StopSources {
+    /// Time since boot that counts suspended time (Linux `CLOCK_BOOTTIME`):
+    /// counts a host's own suspend, not a VM stopped by its host.
+    pub boot: Option<Duration>,
+    /// A raw cycle counter (the x86 TSC), in its own unit: on KVM it keeps
+    /// counting through a plain stop and resume of the VM, not through a
+    /// live migration (the counter is restored with the VM's state).
+    pub counter: Option<u64>,
 }
 
 /// The real clocks of the operating system.
@@ -36,6 +56,89 @@ impl Clock for SystemClock {
     }
     fn wall_at(&self, at: Instant) -> SystemTime {
         poll::wall_at(at)
+    }
+    fn stop_sources(&self) -> StopSources {
+        StopSources {
+            boot: stop::boot(),
+            counter: stop::counter(),
+        }
+    }
+}
+
+/// The real [`StopSources`].
+mod stop {
+    use std::time::Duration;
+
+    /// `CLOCK_BOOTTIME`.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(super) fn boot() -> Option<Duration> {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        // SAFETY: the C library's own clock_gettime with its exact C
+        // signature (time.h); on 64-bit Linux `struct timespec` is two
+        // 64-bit fields, `clockid_t` an int. The binary links the C library.
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+        }
+        const CLOCK_BOOTTIME: i32 = 7;
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the call.
+        #[allow(unsafe_code)]
+        let r = unsafe { clock_gettime(CLOCK_BOOTTIME, &raw mut ts) };
+        (r == 0).then(|| {
+            Duration::new(
+                u64::try_from(ts.tv_sec).unwrap_or(0),
+                u32::try_from(ts.tv_nsec).unwrap_or(0),
+            )
+        })
+    }
+
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    pub(super) fn boot() -> Option<Duration> {
+        None
+    }
+
+    /// The TSC, where it is invariant: the CPU says `constant_tsc` and
+    /// `nonstop_tsc`, or the kernel itself keeps time with it (its
+    /// clocksource is `tsc`). Elsewhere (an unstable host TSC, a VM that
+    /// hides those flags) none: a false stop on every lease read would be
+    /// worse than no counter (SE1821). Checked once.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(super) fn counter() -> Option<u64> {
+        static INVARIANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let invariant = *INVARIANT.get_or_init(|| {
+            let flags = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+            let flags = flags
+                .lines()
+                .find(|l| l.starts_with("flags"))
+                .unwrap_or_default();
+            let has = |f: &str| flags.split_whitespace().any(|w| w == f);
+            let clocksource = std::fs::read_to_string(
+                "/sys/devices/system/clocksource/clocksource0/current_clocksource",
+            )
+            .unwrap_or_default();
+            (has("constant_tsc") && has("nonstop_tsc")) || clocksource.trim() == "tsc"
+        });
+        if !invariant {
+            return None;
+        }
+        // SAFETY: RDTSC reads the time-stamp counter; every x86-64 CPU has
+        // it and it touches no memory.
+        #[allow(unsafe_code, unused_unsafe)]
+        let t = unsafe { std::arch::x86_64::_rdtsc() };
+        Some(t)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    pub(super) fn counter() -> Option<u64> {
+        None
     }
 }
 

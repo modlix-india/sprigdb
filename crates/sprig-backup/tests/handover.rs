@@ -244,6 +244,29 @@ fn a_followers_floor_is_let_go_past_its_bound_and_a_takeover_reports_the_gap() {
 
 /// SE1150's bound: bytes past `follower_hold_bytes`, or a floor that stayed
 /// put past `follower_hold_age`.
+/// SE1875: a led unit's segment is due at 32 MiB above its floor (never
+/// past a quarter of the leader's bound), and its upload goes unpaced from
+/// 64 MiB held (raft-engine's purge threshold); an unknown size is neither.
+#[test]
+fn a_leaders_archive_keeps_up_by_bytes() {
+    use sprig_backup::archive::{archive_behind, due_by_bytes};
+    let cfg = ArchiveConfig::default();
+    assert!(!due_by_bytes(&cfg, None));
+    assert!(!due_by_bytes(&cfg, Some((32 << 20) - 1)));
+    assert!(due_by_bytes(&cfg, Some(32 << 20)));
+    let small = ArchiveConfig {
+        leader_hold_bytes: 64 << 20,
+        ..ArchiveConfig::default()
+    };
+    assert!(
+        due_by_bytes(&small, Some(16 << 20)),
+        "a quarter of the bound"
+    );
+    assert!(!archive_behind(&cfg, None));
+    assert!(!archive_behind(&cfg, Some((64 << 20) - 1)));
+    assert!(archive_behind(&cfg, Some(64 << 20)));
+}
+
 #[test]
 fn the_follower_bound_is_bytes_or_age() {
     let cfg = ArchiveConfig::default();

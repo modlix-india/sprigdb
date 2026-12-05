@@ -1060,13 +1060,33 @@ impl Cx<'_> {
             ("utf8mb3" | "utf8", false) => C::Utf8mb4GeneralCi,
             ("latin1", _) => C::Latin1SwedishCi,
             ("ascii", _) => C::AsciiGeneralCi,
+            // (SE1859) MariaDB maps utf16 through `character_set_collations`.
+            ("utf16" | "utf16le" | "sjis" | "cp932" | "eucjpms" | "koi8r" | "latin7", maria) => {
+                let name = match l.as_str() {
+                    "utf16" if maria => "utf16_uca1400_ai_ci",
+                    "utf16" => "utf16_general_ci",
+                    "utf16le" => "utf16le_general_ci",
+                    "sjis" => "sjis_japanese_ci",
+                    "cp932" => "cp932_japanese_ci",
+                    "eucjpms" => "eucjpms_japanese_ci",
+                    "koi8r" => "koi8r_general_ci",
+                    _ => "latin7_general_ci",
+                };
+                let flavor = if maria {
+                    sprig_engine::keys::collation::Flavor::MariaDb
+                } else {
+                    sprig_engine::keys::collation::Flavor::MySql
+                };
+                C::resolve(name, flavor).unwrap_or(C::Binary)
+            }
             _ => {
                 return Err(SqlError::new(
                     1235,
                     "42000",
                     format!(
                         "The character set introducer '_{cs}' isn't supported on the SprigDB engine, \
-                         which stores utf8mb4, utf8mb3, latin1, ascii and binary strings"
+                         which stores utf8mb4, utf8mb3, utf16, utf16le, latin1, latin7, koi8r, ascii, \
+                         sjis, cp932, eucjpms and binary strings"
                     ),
                 ));
             }
@@ -1082,7 +1102,7 @@ impl Cx<'_> {
         }
         // A single-byte set: the bytes are its characters, kept as they
         // are (a value's bytes are its collation's character set's).
-        if matches!(coll.charset(), Charset::Latin1 | Charset::Ascii) {
+        if !coll.charset().holds_utf8() {
             let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             let ascii = bytes.is_ascii();
             let ty = ExprType {
@@ -1094,6 +1114,36 @@ impl Cx<'_> {
                 ty,
             ))));
         }
+        // (SE1858) A multi-byte set other than utf8mb4 is held as UTF-8:
+        // its own bytes read into it (an odd count of utf16 bytes has a
+        // zero byte in front, as both servers read it).
+        let cs = coll.charset();
+        let bytes = if cs == Charset::Utf8mb4 {
+            bytes
+        } else {
+            let mut own = bytes;
+            if matches!(cs, Charset::Utf16 | Charset::Utf16le) && own.len() % 2 == 1 {
+                own.insert(0, 0);
+            }
+            match cs.from_octets(&own) {
+                (held, None) => held,
+                (_, Some(at)) => {
+                    let hex =
+                        own[at..own.len().min(at + 3)]
+                            .iter()
+                            .fold(String::new(), |mut h, b| {
+                                use std::fmt::Write as _;
+                                let _ = write!(h, "{b:02X}");
+                                h
+                            });
+                    return Err(SqlError::new(
+                        1300,
+                        "HY000",
+                        format!("Invalid {} character string: '{hex}'", cs.name()),
+                    ));
+                }
+            }
+        };
         // Bytes that aren't text of the set: refused (both servers warn
         // 1300 and keep the bytes in a query, and refuse them in a write).
         let text = String::from_utf8(bytes).map_err(|e| {
@@ -1785,8 +1835,8 @@ impl Cx<'_> {
                 ..
             } => Expr::Cast(self.boxed(expr, x)?, cast_target(dt, self.maria())?),
             // `CONVERT(e USING cs)` to a UTF-8 character set (the
-            // expression engine's strings) or to `binary`; other character
-            // sets stay refused.
+            // expression engine's strings), to `binary`, or to one of the
+            // sets of SE1859; other character sets stay refused.
             A::Convert {
                 is_try: false,
                 expr,
@@ -1795,7 +1845,23 @@ impl Cx<'_> {
                 ..
             } if {
                 let n = object_name(cs)?.join(".").to_ascii_lowercase();
-                matches!(n.as_str(), "utf8mb4" | "utf8mb3" | "utf8" | "binary")
+                // (SE1859) and the sets the engine holds since compat round 8.
+                matches!(
+                    n.as_str(),
+                    "utf8mb4"
+                        | "utf8mb3"
+                        | "utf8"
+                        | "binary"
+                        | "latin1"
+                        | "ascii"
+                        | "utf16"
+                        | "utf16le"
+                        | "sjis"
+                        | "cp932"
+                        | "eucjpms"
+                        | "koi8r"
+                        | "latin7"
+                )
             } =>
             {
                 let cs = object_name(cs)?.join(".");
