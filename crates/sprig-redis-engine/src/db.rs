@@ -301,6 +301,63 @@ impl Versions {
     }
 }
 
+/// Writes in flight inside a caller's transaction (see
+/// [`EngineDb::run_in`]): as [`Writing`], held until that transaction ends.
+struct OwnedWriting {
+    v: Arc<Versions>,
+    slots: Vec<usize>,
+}
+
+impl Versions {
+    /// [`Versions::writing`] for a write inside a caller's transaction:
+    /// in flight until the guard drops, once that transaction ended.
+    fn writing_owned(self: &Arc<Self>, metas: &[Bytes]) -> OwnedWriting {
+        let slots: Vec<usize> = metas.iter().map(|m| self.slot_index(m)).collect();
+        for &i in &slots {
+            self.slots[i].fetch_add(ONE_WRITE, Ordering::AcqRel);
+        }
+        OwnedWriting {
+            v: Arc::clone(self),
+            slots,
+        }
+    }
+}
+
+impl Drop for OwnedWriting {
+    fn drop(&mut self) {
+        for &i in &self.slots {
+            self.v.slots[i].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// What a command run inside a caller's engine transaction
+/// ([`EngineDb::run_in`]) leaves until that transaction ends: its keys'
+/// writes count as in flight, so a `WATCH` meanwhile makes its `EXEC` fail
+/// (the write's value isn't readable yet, SE640). Drop it once the
+/// transaction's commit returned, or after its rollback: the writes stop
+/// being in flight and the clients blocked on the keys wake.
+pub struct InTxn {
+    writing: Option<OwnedWriting>,
+    touched: Vec<Bytes>,
+    waiters: Arc<Waiters>,
+}
+
+impl std::fmt::Debug for InTxn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InTxn")
+            .field("keys", &self.touched.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for InTxn {
+    fn drop(&mut self) {
+        drop(self.writing.take());
+        self.waiters.wake(&self.touched);
+    }
+}
+
 /// Writes in flight (see [`Versions::writing`]).
 struct Writing<'a> {
     v: &'a Versions,
@@ -714,6 +771,125 @@ impl<U: Unit> EngineDb<U> {
         self.waiters.wake(&touched);
         self.direct(misses);
         Ok(Some((replies, ticket)))
+    }
+
+    /// Runs command `c` inside a caller's engine transaction, through
+    /// batch `b` (a [`crate::engine_unit::SessionBatch`] over an SQL
+    /// session's transaction, for `CALL sprig.kv_*`): the same command code,
+    /// keyspace events (a note of that transaction's commit) and namespace
+    /// versions as [`EngineDb::run_batch`], but nothing commits here. The
+    /// command waits for its keys as `b` does and holds them until the
+    /// transaction ends. With the reply, what the transaction's end must
+    /// release ([`InTxn`]).
+    ///
+    /// A blocking command, a search, `SELECT`, `FLUSHDB`/`FLUSHALL`, `SWAPDB`
+    /// and scripts don't run this way: they answer an error and change
+    /// nothing.
+    ///
+    /// # Errors
+    /// The engine's, after which the caller undoes what the command wrote
+    /// (its statement's writes).
+    pub async fn run_in<B: Batch>(
+        &self,
+        b: &mut B,
+        c: &[Bytes],
+        resp3: bool,
+    ) -> Result<(Frame, InTxn), StoreError> {
+        let name = lower(c);
+        let none = || InTxn {
+            writing: None,
+            touched: Vec::new(),
+            waiters: Arc::clone(&self.waiters),
+        };
+        if !exec::runs(&name)
+            || exec::blocking::is_blocking(&name)
+            || search::handles(&name)
+            || matches!(name.as_str(), "select" | "swapdb" | "move")
+            || name.starts_with("flush")
+        {
+            return Ok((
+                Frame::err(&format!(
+                    "'{}' doesn't run inside an SQL transaction",
+                    name.to_ascii_uppercase()
+                )),
+                none(),
+            ));
+        }
+        let names = [name];
+        let keys = self.write_keys(&[c], &names);
+        b.hold(keys).await?;
+        let (mut uids, epoch) = self.uids.reserve(exec::uids_needed(&names[0])).await?;
+        let out = self.run_in_held(b, c, &names[0], resp3, &mut uids);
+        self.uids.give_back(uids, epoch);
+        let (reply, touched, events, misses) = out?;
+        // A namespace's keys carry the API's version (SE951).
+        if self.is_namespace() {
+            kv::stamp_touched(b, &touched)?;
+        }
+        crate::notify::add_note(b, self.space.tenant, &events)?;
+        // In flight until the transaction ends (SE640).
+        let writing = self.versions.writing_owned(&touched);
+        self.direct(misses);
+        Ok((
+            reply,
+            InTxn {
+                writing: Some(writing),
+                touched,
+                waiters: Arc::clone(&self.waiters),
+            },
+        ))
+    }
+
+    /// [`EngineDb::run_in`]'s command, its keys held: the reply, the keys
+    /// it changed (sorted), its events and its key misses.
+    #[allow(clippy::type_complexity)]
+    fn run_in_held<B: Batch>(
+        &self,
+        b: &mut B,
+        c: &[Bytes],
+        name: &str,
+        resp3: bool,
+        uids: &mut Vec<u64>,
+    ) -> Result<
+        (
+            Frame,
+            Vec<Bytes>,
+            Vec<crate::notify::Event>,
+            Vec<crate::notify::Event>,
+        ),
+        StoreError,
+    > {
+        let now = self.unit.now_ms();
+        let mut cx = Cx {
+            b,
+            space: self.space,
+            now,
+            all: &self.all,
+            uids,
+            resp3,
+            touched: Vec::new(),
+            events: Vec::new(),
+        };
+        let flags = self.recording();
+        let mut events = Vec::new();
+        let mut misses = Vec::new();
+        let r = if flags == 0 {
+            exec::run(&mut cx, name, c)?
+        } else {
+            let mut absent = Vec::new();
+            crate::notify::keymiss(&mut cx, name, c, flags, &mut absent)?;
+            let before = crate::notify::before(&mut cx, name, c)?;
+            let r = exec::run(&mut cx, name, c)?;
+            crate::notify::after(&mut cx, before, name, c, &r, flags, &mut events)?;
+            if !r.is_error() {
+                misses = absent;
+            }
+            r
+        };
+        let mut touched = std::mem::take(&mut cx.touched);
+        touched.sort_unstable();
+        touched.dedup();
+        Ok((r, touched, events, misses))
     }
 
     /// `EXEC` of `cmds` after checking `watched` (see

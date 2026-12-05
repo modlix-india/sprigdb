@@ -15,6 +15,7 @@ use sprig_engine::txn::{
 };
 
 use crate::store::{Batch, StoreError, StoreResult, Ticket, Unit};
+use crate::wall::TenantWall;
 
 /// A commit's durability ticket.
 #[derive(Debug, Clone)]
@@ -256,5 +257,183 @@ impl Batch for EngineBatch {
 
     fn commit(self) -> StoreResult<EngineTicket> {
         self.txn.commit().map(EngineTicket).map_err(|e| conv(&e))
+    }
+}
+
+/// A batch inside a caller's own engine transaction (an SQL session's, for
+/// `CALL sprig.kv_*`): it locks and writes in that transaction and never
+/// commits, so the commands' writes, keyspace events and versions commit
+/// or roll back with the caller's other writes. Keys outside the tenant's
+/// part of the keyspace are refused, as a [`crate::Walled`] batch refuses
+/// them.
+pub struct SessionBatch<'a> {
+    txn: &'a mut Txn,
+    wall: TenantWall,
+    /// How the batch waits for a key another transaction holds: as the
+    /// caller's statements wait.
+    lock: LockRequest,
+    /// The keys it holds, sorted.
+    held: Vec<Bytes>,
+    latest: bool,
+    /// The engine's error behind the last refusal, with its number (a lock
+    /// wait timeout, a deadlock that ended the transaction): the caller
+    /// answers that error rather than the batch's message.
+    pub failure: Option<SprigError>,
+}
+
+impl std::fmt::Debug for SessionBatch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBatch")
+            .field("tenant", &self.wall.tenant())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> SessionBatch<'a> {
+    /// A batch of `tenant`'s keys in `txn`, waiting for keys as `lock` says.
+    #[must_use]
+    pub fn new(txn: &'a mut Txn, tenant: u64, lock: LockRequest) -> Self {
+        Self {
+            txn,
+            wall: TenantWall::new(tenant),
+            lock,
+            held: Vec::new(),
+            latest: false,
+            failure: None,
+        }
+    }
+
+    fn fail(&mut self, e: SprigError) -> StoreError {
+        let s = conv(&e);
+        self.failure = Some(e);
+        s
+    }
+
+    fn holds(&self, key: &[u8]) -> bool {
+        self.held.binary_search_by(|k| k.as_ref().cmp(key)).is_ok()
+    }
+}
+
+/// [`SessionBatch`] never commits: its transaction's owner does.
+#[derive(Debug, Clone, Copy)]
+pub struct NoTicket;
+
+impl Ticket for NoTicket {
+    async fn durable(&self) -> StoreResult<()> {
+        Ok(())
+    }
+}
+
+impl Batch for SessionBatch<'_> {
+    type Ticket = NoTicket;
+
+    // As [`EngineBatch`]: a key the batch holds is read at its latest
+    // version (with the transaction's own writes); others at the
+    // transaction's read view.
+    fn get(&mut self, key: &[u8]) -> StoreResult<Option<Bytes>> {
+        self.wall.key(key)?;
+        let r = if self.latest || self.holds(key) {
+            self.txn.read_current(key)
+        } else {
+            self.txn.get_snapshot(key)
+        };
+        r.map_err(|e| self.fail(e))
+    }
+
+    fn scan(&mut self, start: &[u8], end: &[u8], limit: usize) -> StoreResult<Vec<(Bytes, Bytes)>> {
+        self.wall.range(start, end)?;
+        let r = KeyRange::new(start, end);
+        let out = if self.latest {
+            self.txn.scan_current(&r, Dir::Forward, limit)
+        } else {
+            self.txn
+                .scan(&r, Dir::Forward, limit, ReadMode::Snapshot)
+                .map(|rows| rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect())
+        };
+        out.map_err(|e| self.fail(e))
+    }
+
+    fn scan_rev(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> StoreResult<Vec<(Bytes, Bytes)>> {
+        self.wall.range(start, end)?;
+        let r = KeyRange::new(start, end);
+        let out = if self.latest {
+            self.txn.scan_current(&r, Dir::Reverse, limit)
+        } else {
+            self.txn
+                .scan(&r, Dir::Reverse, limit, ReadMode::Snapshot)
+                .map(|rows| rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect())
+        };
+        out.map_err(|e| self.fail(e))
+    }
+
+    fn scan_latest(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> StoreResult<Vec<(Bytes, Bytes)>> {
+        self.wall.range(start, end)?;
+        let r = KeyRange::new(start, end);
+        let out = self.txn.scan_current(&r, Dir::Forward, limit);
+        out.map_err(|e| self.fail(e))
+    }
+
+    async fn hold(&mut self, keys: Vec<Bytes>) -> StoreResult<()> {
+        self.wall.keys(&keys)?;
+        for k in &keys {
+            if let Err(e) = self.txn.lock(k, self.lock).await {
+                return Err(self.fail(e));
+            }
+        }
+        self.held.extend(keys);
+        self.held.sort_unstable();
+        self.held.dedup();
+        Ok(())
+    }
+
+    fn read_latest(&mut self) {
+        self.latest = true;
+    }
+
+    fn put(&mut self, key: Bytes, value: Bytes) -> StoreResult<()> {
+        self.wall.key(&key)?;
+        // An element, counter or expiry entry under a key the batch holds:
+        // nobody else can hold it, so this never waits.
+        let r = self
+            .txn
+            .lock_blocking(&key, LockRequest::write().with_wait(Wait::NoWait))
+            .and_then(|_| self.txn.put(key, value));
+        r.map_err(|e| self.fail(e))
+    }
+
+    fn delete(&mut self, key: Bytes) -> StoreResult<()> {
+        self.wall.key(&key)?;
+        let r = self
+            .txn
+            .lock_blocking(&key, LockRequest::write().with_wait(Wait::NoWait))
+            .and_then(|_| self.txn.delete(key));
+        r.map_err(|e| self.fail(e))
+    }
+
+    fn note(&mut self, tenant: u64, note: Vec<u8>) -> StoreResult<()> {
+        if tenant != self.wall.tenant() {
+            return Err(StoreError::fatal(format!(
+                "tenant wall: a batch of tenant {}'s Redis databases named a note outside the tenant's keys",
+                self.wall.tenant()
+            )));
+        }
+        let r = self.txn.add_note_for_tenant(tenant, note);
+        r.map_err(|e| self.fail(e))
+    }
+
+    fn commit(self) -> StoreResult<NoTicket> {
+        Err(StoreError::fatal(
+            "a batch inside a caller's transaction commits with that transaction",
+        ))
     }
 }

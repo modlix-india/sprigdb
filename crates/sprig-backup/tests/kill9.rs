@@ -23,6 +23,12 @@ use sprig_backup::service::BackupService;
 use sprig_engine::{StoreKind, UnitId};
 
 const CHILD: &str = "NBACKUP_KILL9_CHILD";
+/// The file a restoring child writes once its rebuild is done, just before
+/// the restore writes its target ([`sprig_backup::restore::set_before_write`]).
+const STARTED: &str = "restore-writing";
+/// Kills after the restore starts writing its target, the same on any
+/// machine: as it starts, inside the ingest or the replace, late (SE1941).
+const KILL_AFTER_START_MS: [u64; 5] = [0, 3, 10, 30, 90];
 const DIR: &str = "NBACKUP_KILL9_DIR";
 
 /// The child: `backup` takes backups forever; `restore:<into>:<replace>`
@@ -46,6 +52,10 @@ fn kill9_child() {
     let _ = parts.next();
     let into: u64 = parts.next().unwrap().parse().unwrap();
     let replace = parts.next() == Some("true");
+    let mark = dir.join(STARTED);
+    sprig_backup::restore::set_before_write(Box::new(move || {
+        let _ = std::fs::write(&mark, b"1");
+    }));
     svc.restore(7, None, into, replace).unwrap();
     println!("RESTORED");
     loop {
@@ -53,7 +63,10 @@ fn kill9_child() {
     }
 }
 
-fn run_child(dir: &Path, what: &str, kill_after: Duration) {
+/// Runs the child and kills it `kill_after` after it starts, or, with
+/// `from_restore`, that long after its restore starts.
+fn run_child(dir: &Path, what: &str, kill_after: Duration, from_restore: bool) {
+    let _ = std::fs::remove_file(dir.join(STARTED));
     let mut c = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -68,6 +81,12 @@ fn run_child(dir: &Path, what: &str, kill_after: Duration) {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    if from_restore {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while !dir.join(STARTED).exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     std::thread::sleep(kill_after);
     // SIGKILL.
     c.kill().unwrap();
@@ -113,7 +132,12 @@ fn kill9_during_backups_leaves_only_whole_backups() {
     let want = fill(&d.0);
     let mut rng = Rng(0xDEAD_BEEF_1234_5678);
     for _ in 0..15 {
-        run_child(&d.0, "backup", Duration::from_millis(150 + rng.below(900)));
+        run_child(
+            &d.0,
+            "backup",
+            Duration::from_millis(150 + rng.below(900)),
+            false,
+        );
     }
     let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
     let svc = BackupService::open(e.clone(), backup_cfg_at(&d.0), Arc::new(TestKeys)).unwrap();
@@ -145,8 +169,15 @@ fn kill9_during_restores_leaves_all_or_nothing() {
         let svc = BackupService::open(e.clone(), backup_cfg_at(&d.0), Arc::new(TestKeys)).unwrap();
         svc.backup_now(7).unwrap();
     }
-    let mut rng = Rng(0x0123_4567_89AB_CDEF);
-    let (mut whole, mut empty) = (0, 0);
+    // Each target's full contents before its next round (entries, bytes,
+    // CRC): a killed restore leaves its target exactly so, or complete
+    // (SE1941). A fresh target holds nothing; tenant 11 its own key.
+    let mut before: std::collections::HashMap<u64, (u64, u64, u32)> = {
+        let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
+        let s = e.unit_checksum(UnitId(11)).unwrap();
+        std::collections::HashMap::from([(11, (s.entries, s.bytes, s.crc))])
+    };
+    let (mut whole, mut empty, mut untouched) = (0, 0, 0);
     for round in 0..30u64 {
         // Even rounds: into a tenant that held nothing (one-step ingest);
         // odd rounds: replacing tenant 11 through its log.
@@ -158,7 +189,10 @@ fn kill9_during_restores_leaves_all_or_nothing() {
         run_child(
             &d.0,
             &format!("restore:{into}:{replace}"),
-            Duration::from_millis(40 + rng.below(500)),
+            Duration::from_millis(
+                KILL_AFTER_START_MS[((round / 2) as usize) % KILL_AFTER_START_MS.len()],
+            ),
+            true,
         );
         let e = open_engine(&d.0.join("engine"), StoreKind::Rocks);
         let svc = BackupService::open(e.clone(), backup_cfg_at(&d.0), Arc::new(TestKeys)).unwrap();
@@ -177,14 +211,22 @@ fn kill9_during_restores_leaves_all_or_nothing() {
                     .step_by(997)
                     .all(|i| get(&e, &key(into, i)) == get(&e, &key(7, i)))
         };
+        let prior = before.get(&into).copied().unwrap_or((0, 0, 0));
         if complete {
             whole += 1;
         } else {
-            assert_eq!(
-                s.entries, 0,
-                "round {round}: tenant {into} is half-restored ({} entries)",
+            // Not complete: exactly as before the round (killed before the
+            // restore touched it), or emptied by the recovery (a restore
+            // that had started: SE1684).
+            let now = (s.entries, s.bytes, s.crc);
+            assert!(
+                now == prior || s.entries == 0,
+                "round {round}: tenant {into} is half-restored ({} entries; before the round {prior:?})",
                 s.entries
             );
+            if now == prior {
+                untouched += 1;
+            }
             empty += 1;
             // The retry finishes.
             svc.restore(7, None, into, replace).unwrap();
@@ -198,8 +240,13 @@ fn kill9_during_restores_leaves_all_or_nothing() {
             }
             assert_eq!(get(&e, &key(into, 12_345)), get(&e, &key(7, 12_345)));
         }
+        let s = e.unit_checksum(UnitId(into)).unwrap();
+        before.insert(into, (s.entries, s.bytes, s.crc));
         svc.stop();
     }
-    println!("kill9 restores: {whole} finished before the kill, {empty} undone and retried");
+    println!(
+        "kill9 restores: {whole} finished before the kill, {empty} undone and retried \
+         ({untouched} killed before the restore touched its target)"
+    );
     assert!(empty > 0, "no kill landed inside a restore");
 }

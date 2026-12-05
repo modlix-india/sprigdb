@@ -18,8 +18,9 @@
 //!   (`general::storage::redis`), so a join with tables, collections or
 //!   another Redis table reads one snapshot.
 //! - **Hidden:** keys and hash fields whose expiry has passed.
-//! - **Read-only.** A write naming one answers 39729; a locking read is
-//!   refused as for a stream.
+//! - **Read-only to DML.** A write naming one answers 39729; a locking read
+//!   is refused as for a stream. SQL writes them with `CALL sprig.kv_*`
+//!   (`exec::engine_seam::kv_call`, SE1920).
 //! - **Which names.** `db0` up to `db<redis.databases - 1>`, with or without
 //!   a suffix, in the SQL database of `redis.logical_database`, when the
 //!   tenant has an SQL database of that name; a table, view, sequence,
@@ -200,7 +201,7 @@ pub(crate) fn home() -> (String, u32) {
 
 /// The database number and table of name `name` (`db3`, `db3__hash`);
 /// `None` when it names none.
-fn parse_name(name: &str, lower_case: bool, databases: u32) -> Option<(u32, Rel)> {
+pub(crate) fn parse_name(name: &str, lower_case: bool, databases: u32) -> Option<(u32, Rel)> {
     let lower = name.to_ascii_lowercase();
     let n = if lower_case { lower.as_str() } else { name };
     let rest = n.strip_prefix("db")?;
@@ -378,7 +379,7 @@ pub(crate) fn read_only(name: &str) -> sprig_common::SprigError {
     sprig_common::SprigError::new(
         sprig_common::SprigCode::KvSqlReadOnly,
         format!(
-            "'{name}' is a Redis database or key-value namespace read as a table: it is read-only from SQL (write it with Redis commands or the KeyValue API)"
+            "'{name}' is a Redis database or key-value namespace read as a table: SQL writes it with the CALL sprig.kv_* procedures (or Redis commands, or the KeyValue API), not INSERT, UPDATE or DELETE"
         ),
     )
 }

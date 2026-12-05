@@ -20,6 +20,7 @@ mod keyspace_engine;
 pub mod logic;
 mod rls;
 pub mod search;
+pub(crate) mod sqlcall;
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -348,11 +349,10 @@ impl RedisFrontend {
                 }
             });
         }
-        Self {
-            d: Arc::new(d),
-            env,
-            node,
-        }
+        let d = Arc::new(d);
+        // SQL's `CALL sprig.kv_*` opens its sessions with these (SE1920).
+        sqlcall::register(&d);
+        Self { d, env, node }
     }
 
     /// The gateway's shared Redis state (the hubs join it).

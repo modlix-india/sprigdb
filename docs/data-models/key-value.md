@@ -18,7 +18,7 @@ On SprigDB's storage engine, each Redis database (`SELECT n`) is stored by the e
 - **Linearizable per key.** Writes of a key run one after another; reads take no lock and see the latest version queued for commit.
 - **Expiry** is lazy, as in Redis: a key whose time has passed reads as absent at once, and the next write of it removes it. A sweeper deletes the keys nobody touches, to give their space back.
 - **Transactions and scripts.** `MULTI`/`EXEC` and Lua scripts commit once, whatever keys they touch: a tenant's Redis databases are all in its own unit.
-- **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. A write to one fails with 39729. They need `SELECT` on the table's name or on the database.
+- **From SQL**, Redis database `n` reads as read-only tables of the database named by `redis.logical_database` (`redis`): `db<n>` (`k`, `type`, `v`, `expires_at`) and `db<n>__hash`, `__list`, `__set` and `__zset` for the elements, at the statement's snapshot, with expired keys hidden. SQL writes them with the `CALL sprig.kv_*` procedures (see [Write it from SQL](#write-it-from-sql)); `INSERT`, `UPDATE` or `DELETE` on one fails with 39729. They need `SELECT` on the table's name or on the database.
 - **Search** (`FT.CREATE`, `FT.SEARCH` with full-text terms, `KNN`, tags and numbers) works on database 0; see [Search](search.md#query-from-redis). `FT.AGGREGATE` isn't on the storage engine yet.
 - **Row-level security per key.** Policies on `redis.db<n>` bind the Redis commands on database `n` as they bind SQL reads of it: for a user they bind, hidden keys read as absent, writes outside the policies answer 39363, and scripts, `SORT` with `BY` or `GET`, `RANDOMKEY`, `FLUSHDB`, `FT.*` and commands that reach another database with policies answer 39366. The first `GRANT` or policy statement naming `redis.db<n>` makes its catalog objects. A bound user's commands cost one to three SQL statements each; others run as before. See [Row-level security](../security/row-level-security.md#redis-databases).
 - **Not on the storage engine yet:** sharding.
@@ -32,7 +32,7 @@ On a database stored on the engine, each namespace you use through the REST and 
 - **Moving in.** A namespace made by the API before this change is copied in the first time a gateway uses it: every live key, element, expiry and version is kept, and then its old tables are dropped. While a large namespace is being copied, other calls get 39131, which is safe to retry.
 - **`Exec`** runs on database 0 of the namespace only (`SELECT` of another database is out of range) and `FT.*` commands are refused.
 - **Rights:** `Get` and `Scan` need `SELECT`, `Put` needs `INSERT` and `Delete` needs `DELETE`, on the namespace's name or its database (1142 otherwise); the first write, which makes the namespace, needs `CREATE`. `Exec` checks each command as port 6379 does. gRPC calls are sent to the node that leads the tenant's data, as REST calls are.
-- **From SQL**, a namespace reads as five read-only tables under its own name, in the namespace's database: `carts` (`k`, `type`, `v`, `expires_at`) and `carts__hash`, `carts__list`, `carts__set` and `carts__zset`, at the statement's snapshot. A write to one fails with 39729.
+- **From SQL**, a namespace reads as five read-only tables under its own name, in the namespace's database: `carts` (`k`, `type`, `v`, `expires_at`) and `carts__hash`, `carts__list`, `carts__set` and `carts__zset`, at the statement's snapshot. SQL writes a namespace with `CALL sprig.kv_*`; `INSERT`, `UPDATE` or `DELETE` on one of its tables fails with 39729.
 - **Its names are reserved.** The five names are catalog objects of the namespace. `CREATE TABLE`, `CREATE VIEW`, `CREATE SEQUENCE` or `RENAME TABLE ... TO` one of them answers 1050; `DROP TABLE`, `ALTER TABLE` or `TRUNCATE` of one answers 1347 ("it is a key-value namespace"). Making a namespace under a name that a table, view or other relation already holds answers 1050. A namespace made before this change gets its objects the next time it is used.
 - **Grants.** `GRANT SELECT ON shop.carts TO ...` (and the other privileges) attach to the namespace, and the API and SQL both honour them.
 - **`DROP DATABASE`** deletes the keys of the database's namespaces, after the drop. If that clean-up is cut short (a restart), the next `DROP DATABASE` in the tenant finishes it.
@@ -339,7 +339,7 @@ WHERE k = 'leaderboard' ORDER BY score_class, score;
 
 `score` is `NULL` for the scores `-inf` and `+inf`; `score_class` is `-1`, `0` or `1` for `-inf`, a finite score and `+inf`.
 
-Because values are rows, you can join them with your tables: for example, a customer's session with `customers` and `orders`, or a JSON value with `JSON_VALUE(v, '$.user')`. See [Cross-model queries](cross-model-queries.md). Write through Redis or the API rather than with SQL `UPDATE`s, so versions, element counts and expiry stay consistent.
+Because values are rows, you can join them with your tables: for example, a customer's session with `customers` and `orders`, or a JSON value with `JSON_VALUE(v, '$.user')`. See [Cross-model queries](cross-model-queries.md). To change keys from SQL, use the `CALL sprig.kv_*` procedures below rather than `UPDATE`: they keep versions, element counts and expiry as Redis and the API keep them.
 
 ### Indexes
 
@@ -358,6 +358,45 @@ CREATE SEARCH INDEX customer_hash ON redis.db0 (
   VALUE FIELD 'city' KEYWORD WITH (separator = ',', filter = true)
 ) WITH (prefixes = ('customer:'));
 ```
+
+## Write it from SQL
+
+The `CALL sprig.kv_*` procedures write Redis databases and API namespaces from SQL, on every SQL port and on the native port (54726), where SQL is the only language. Each procedure runs one Redis command through the same code as port 6379, so a key written from SQL reads back over Redis exactly as if a Redis client had written it: its type, encoding, element counts, expiry, version and keyspace notifications are the same.
+
+```sql
+CALL sprig.kv_set('redis.db0', 'session:42', '{"user": 7}', 1800000);  -- SET ... PX 1800000
+CALL sprig.kv_hset('redis.db0', 'customer:7', 'name', 'Asha', 'city', 'Pune');
+CALL sprig.kv_zincr('redis.db0', 'leaderboard', 10, 'asha');
+CALL sprig.kv_lpush('shop.jobs', 'queue', CONCAT('order:', 991));        -- an API namespace
+```
+
+| Procedure | Redis command | Reply |
+|---|---|---|
+| `kv_set(target, key, value [, ttl_ms [, 'nx' \| 'xx']])` | `SET key value [PX ttl_ms] [NX\|XX]` | `OK`, or `NULL` when the condition kept it from writing |
+| `kv_del(target, key [, key ...])` | `DEL` | keys deleted |
+| `kv_expire(target, key, ttl_ms [, 'nx' \| 'xx' \| 'gt' \| 'lt'])` | `PEXPIRE` | 1 or 0 |
+| `kv_expireat(target, key, unix_ms [, condition])` | `PEXPIREAT` | 1 or 0 |
+| `kv_persist(target, key)` | `PERSIST` | 1 or 0 |
+| `kv_incr(target, key [, by])` | `INCRBY` (by 1 by default) | the new value |
+| `kv_incrbyfloat(target, key, by)` | `INCRBYFLOAT` | the new value |
+| `kv_append(target, key, value)` | `APPEND` | the new length |
+| `kv_hset(target, key, field, value [, field, value ...])` | `HSET` | fields added |
+| `kv_hdel(target, key, field [, field ...])` | `HDEL` | fields removed |
+| `kv_hincr(target, key, field [, by])` | `HINCRBY` | the new value |
+| `kv_lpush`, `kv_rpush(target, key, item [, item ...])` | `LPUSH`, `RPUSH` | the list's length |
+| `kv_lpop`, `kv_rpop(target, key [, count])` | `LPOP`, `RPOP` | the items, one row each (`NULL` when empty) |
+| `kv_sadd`, `kv_srem(target, key, member [, member ...])` | `SADD`, `SREM` | members added or removed |
+| `kv_zadd(target, key, score, member [, score, member ...])` | `ZADD` | members added |
+| `kv_zrem(target, key, member [, member ...])` | `ZREM` | members removed |
+| `kv_zincr(target, key, by, member)` | `ZINCRBY` | the new score |
+
+- **The target** is the name SQL reads the data under, as a string: `'redis.db3'` for Redis database 3 (or `'db3'` while the current database is `redis`), `'shop.carts'` for a namespace (or `'carts'` in database `shop`). A namespace nobody has written yet is made, as the API's `Put` makes it; that needs `CREATE`.
+- **Arguments** are expressions: literals, `?` in a prepared statement, functions, columns of a subquery. Values are bytes. A key, value, field or member can't be `NULL` (1318); an optional argument that is `NULL` is left out.
+- **The answer** is a result set with one column, `reply`: the Redis reply as rows.
+- **Errors** are SQL errors: a key of the wrong type is 39730, a value that isn't a number (and Redis's other argument errors) 39724 with Redis's message, wrong arguments 1318.
+- **Rights:** what the command needs on port 6379 (a write needs `INSERT`, `UPDATE` and `DELETE`), on the target's table or its database; else 1142. Row-level security per key binds the procedures as it binds Redis commands: outside the policies a write fails with 39363, and a hidden key reads as absent (deleting it deletes nothing).
+- **Transactions.** Inside a transaction a call joins it: its keys stay locked until the transaction ends, the transaction's own `SELECT ... FROM redis.db<n>` sees the change, nobody else does until `COMMIT`, and `ROLLBACK` undoes it with the transaction's other writes. Keyspace notifications go out at the commit. Under `autocommit = 0` a call starts the transaction. Outside a transaction a call commits at once, as a Redis command does.
+- `INSERT`, `UPDATE` and `DELETE` on the tables stay refused (39729).
 
 ## Limits
 

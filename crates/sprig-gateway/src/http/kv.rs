@@ -14,7 +14,7 @@
 //! verbs run on it through `sprig-redis-engine`, and its SQL-era tables, if
 //! any, are copied into it once and dropped.
 
-mod engine;
+pub(crate) mod engine;
 pub(crate) mod guard;
 pub(crate) mod keyfilter;
 

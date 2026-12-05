@@ -700,6 +700,104 @@ impl EnumLits<'_> {
         self.column_of(e, |t| matches!(t, ColType::Enum { .. }))
     }
 
+    /// The members and collation of the `SET` column `e` names (SE1863).
+    fn set_column(&self, e: &Expr) -> Option<(Arc<[bytes::Bytes]>, crate::engine::table::Column)> {
+        self.column_of(e, |t| matches!(t, ColType::Set { .. }))
+    }
+
+    /// Whether `e` names an `ENUM` or a `SET` column: both are held as
+    /// numbers (the member's number, the bits), which grouping, ordering
+    /// and number contexts use as the servers do (SE1863).
+    fn members_column(&self, e: &Expr) -> bool {
+        self.column(e).is_some() || self.set_column(e).is_some()
+    }
+
+    /// The text of the `SET` column `e` names: `MAKE_SET(e, 'm1', ...)`,
+    /// with the column inside marked safe (SE1863).
+    fn set_text(&mut self, e: &Expr) -> Option<Expr> {
+        let (members, _) = self.set_column(e)?;
+        let mut lits = Vec::new();
+        for m in members.iter() {
+            let t = std::str::from_utf8(m).ok()?;
+            let t = t.replace('\\', "\\\\").replace('\'', "''");
+            lits.push(format!("'{t}'"));
+        }
+        let text = format!("MAKE_SET(0, {})", lits.join(", "));
+        let mut out = sqlparser::parser::Parser::new(&sprig_plan::dialect::SprigMySql)
+            .try_with_sql(&text)
+            .ok()?
+            .parse_expr()
+            .ok()?;
+        if let Expr::Function(f) = &mut out
+            && let FunctionArguments::List(l) = &mut f.args
+            && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) = l.args.first_mut()
+        {
+            *first = e.clone();
+            self.safe.insert(std::ptr::from_ref(&*first));
+            return Some(out);
+        }
+        None
+    }
+
+    /// [`Self::set_text`] in the column's collation (a comparison's or
+    /// `MIN`/`MAX`'s operand).
+    fn set_text_in(&mut self, e: &Expr) -> Option<Expr> {
+        let collation = self
+            .set_column(e)
+            .and_then(|(_, c)| c.collation.filter(|_| !c.mb3))
+            .filter(|c| c.charset() == sprig_engine::keys::collation::Charset::Utf8mb4);
+        let text = self.set_text(e)?;
+        Some(match collation {
+            Some(c) => Expr::Collate {
+                expr: Box::new(text),
+                collation: sqlparser::ast::ObjectName::from(vec![Ident::new(c.name())]),
+            },
+            None => text,
+        })
+    }
+
+    /// A number context's reading of an `ENUM` or `SET` column `x`:
+    /// `SPRIG_MEMBER_NUMBER(x)`, a double on MySQL and a signed integer on
+    /// MariaDB, as each server computes with it (`s - 1` is -1, MySQL's
+    /// `AVG(e)` 1.8, MariaDB's 1.8000) (SE1863).
+    fn number_of(&mut self, x: &mut Expr) {
+        if !self.members_column(x) {
+            return;
+        }
+        let mut call = Self::call("SPRIG_MEMBER_NUMBER", x.clone());
+        if let Expr::Function(f) = &mut call
+            && let FunctionArguments::List(l) = &f.args
+            && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) = l.args.first()
+        {
+            self.safe.insert(std::ptr::from_ref(first));
+        }
+        *x = call;
+    }
+
+    /// A call of `name` with the one argument `arg`.
+    fn call(name: &str, arg: Expr) -> Expr {
+        Expr::Function(sqlparser::ast::Function {
+            name: sqlparser::ast::ObjectName::from(vec![Ident::new(name)]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))],
+                clauses: Vec::new(),
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: Vec::new(),
+        })
+    }
+
+    /// [`Self::member_text`] for an `ENUM` column, [`Self::set_text`] for a
+    /// `SET` one.
+    fn any_text(&mut self, e: &Expr) -> Option<Expr> {
+        self.member_text(e, None).or_else(|| self.set_text(e))
+    }
+
     /// Whether `e` (inside any parentheses) names a `BIT` column: then the
     /// reference to mark safe.
     fn bit<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
@@ -1214,6 +1312,42 @@ impl EnumLits<'_> {
         r: &mut Box<Expr>,
     ) {
         use sqlparser::ast::BinaryOperator as B;
+        // A `SET` column against a string value: its text, as both
+        // servers compare it (`s = 'y,z'` misses the row of `'z,y'`); against
+        // a number: its bits (SE1863).
+        let numeric = |x: &Expr| {
+            let mut x = x;
+            while let Expr::Nested(y) = x {
+                x = y;
+            }
+            matches!(
+                x,
+                Expr::Value(ValueWithSpan {
+                    value: SqlValue::Number(..),
+                    ..
+                })
+            )
+        };
+        if self.set_column(l).is_some() && numeric(r) {
+            self.safe.insert(std::ptr::from_ref(&**l));
+            return;
+        }
+        if self.set_column(r).is_some() && numeric(l) {
+            self.safe.insert(std::ptr::from_ref(&**r));
+            return;
+        }
+        if self.set_column(l).is_some()
+            && (self.stringy(r) || self.set_column(r).is_some())
+            && let Some(t) = self.set_text_in(l)
+        {
+            **l = t;
+        }
+        if self.set_column(r).is_some()
+            && self.stringy(l)
+            && let Some(t) = self.set_text_in(r)
+        {
+            **r = t;
+        }
         let lc = self.column(l);
         let rc = self.column(r);
         match (lc, rc) {
@@ -1271,7 +1405,7 @@ impl VisitorMut for EnumLits<'_> {
         {
             let found: Vec<*const Expr> = list
                 .iter()
-                .filter(|o| self.column(&o.expr).is_some())
+                .filter(|o| self.members_column(&o.expr))
                 .map(|o| std::ptr::from_ref(&o.expr))
                 .collect();
             self.safe.extend(found);
@@ -1287,7 +1421,7 @@ impl VisitorMut for EnumLits<'_> {
         if let sqlparser::ast::GroupByExpr::Expressions(list, _) = &s.group_by {
             let found: Vec<*const Expr> = list
                 .iter()
-                .filter(|g| self.column(g).is_some())
+                .filter(|g| self.members_column(g))
                 .map(std::ptr::from_ref)
                 .collect();
             self.safe.extend(found);
@@ -1507,6 +1641,78 @@ impl VisitorMut for EnumLits<'_> {
                 let op = op.clone();
                 self.string_sides(left, &op, right);
             }
+            // Arithmetic: both servers read an `ENUM` as its member number
+            // and a `SET` as its bits (SE1863), which the engine holds.
+            Expr::BinaryOp {
+                left,
+                op: B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo | B::MyIntegerDivide,
+                right,
+            } => {
+                self.number_of(left);
+                self.number_of(right);
+            }
+            // (`FLOOR(s)` and `CEIL(e)` too, which the parser reads apart.)
+            Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus,
+                expr,
+            }
+            | Expr::Floor { expr, .. }
+            | Expr::Ceil { expr, .. } => self.number_of(expr),
+            // `CAST(e AS SIGNED)` and the other number types: the number;
+            // to a string, a date or JSON: the member text (SE1863).
+            Expr::Cast {
+                expr, data_type, ..
+            }
+            | Expr::Convert {
+                expr,
+                data_type: Some(data_type),
+                ..
+            } => {
+                use sqlparser::ast::DataType as D;
+                let number = matches!(
+                    data_type,
+                    D::Signed
+                        | D::SignedInteger
+                        | D::Unsigned
+                        | D::UnsignedInteger
+                        | D::Int(_)
+                        | D::Integer(_)
+                        | D::BigInt(_)
+                        | D::Int64
+                        | D::Decimal(_)
+                        | D::Numeric(_)
+                        | D::Dec(_)
+                        | D::Double(_)
+                        | D::DoublePrecision
+                        | D::Float(_)
+                        | D::Float64
+                        | D::Real
+                );
+                if number {
+                    if self.members_column(expr) {
+                        self.safe.insert(std::ptr::from_ref(&**expr));
+                    }
+                } else if let Some(t) = self.any_text(expr) {
+                    // To JSON: the text as a JSON string, as MySQL gives it.
+                    **expr = if matches!(data_type, D::JSON) {
+                        Self::call("JSON_QUOTE", t)
+                    } else {
+                        t
+                    };
+                }
+            }
+            // `CONVERT(e USING cs)` and `LIKE` read the text.
+            Expr::Convert {
+                expr,
+                data_type: None,
+                ..
+            }
+            | Expr::Like { expr, .. }
+            | Expr::ILike { expr, .. } => {
+                if let Some(t) = self.any_text(expr) {
+                    **expr = t;
+                }
+            }
             // `(a, e) IN (SELECT x, f ...)`: an `ENUM` column against the
             // subquery's column at its place: one with the same members
             // compares by number alike; a string value compares the text
@@ -1543,6 +1749,25 @@ impl VisitorMut for EnumLits<'_> {
                         }
                         _ => {}
                     }
+                }
+            }
+            // `s IN ('x', 'z')`: a `SET` column's text against strings,
+            // its bits against numbers (SE1863).
+            Expr::InList { expr, list, .. } if self.set_column(expr).is_some() => {
+                let strings = list.iter().all(|v| self.stringy(v));
+                let numbers = list.iter().all(|v| {
+                    matches!(
+                        v,
+                        Expr::Value(ValueWithSpan {
+                            value: SqlValue::Number(..),
+                            ..
+                        })
+                    )
+                });
+                if numbers {
+                    self.safe.insert(std::ptr::from_ref(&**expr));
+                } else if strings && let Some(t) = self.set_text_in(expr) {
+                    **expr = t;
                 }
             }
             Expr::InList { expr, list, .. } => {
@@ -1591,10 +1816,11 @@ impl VisitorMut for EnumLits<'_> {
                 }
             }
             Expr::IsNull(x) | Expr::IsNotNull(x) => {
-                if self.column(x).is_some() {
+                if self.members_column(x) {
                     self.safe.insert(std::ptr::from_ref(&**x));
                 }
             }
+
             // The servers give an `ENUM` column's member text where a
             // string value is wanted: the value arguments of these
             // functions, a `CASE`'s operand and results.
@@ -1607,25 +1833,26 @@ impl VisitorMut for EnumLits<'_> {
                     // servers give it; `MIN` / `MAX` compare the text, as
                     // MySQL and MariaDB document.
                     n if Self::text_function(n) => 0,
-                    "SUM" => usize::MAX,
+                    // Functions of a number: the member's number, a `SET`'s
+                    // bits (SE1863).
+                    "SUM" | "AVG" | "ABS" | "FLOOR" | "CEIL" | "CEILING" | "ROUND" | "TRUNCATE"
+                    | "SIGN" | "SQRT" | "MOD" | "POW" | "POWER" | "EXP" | "LN" | "LOG" | "LOG2"
+                    | "LOG10" | "BIT_COUNT" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
+                    | "VARIANCE" | "VAR_POP" | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+                        usize::MAX
+                    }
                     _ => return ControlFlow::Continue(()),
                 };
                 // `SUM` of an `ENUM`: of its member numbers, as the
                 // servers read it in a number context.
                 if skip == usize::MAX
-                    && let FunctionArguments::List(l) = &f.args
+                    && let FunctionArguments::List(l) = &mut f.args
                 {
-                    let found: Vec<*const Expr> = l
-                        .args
-                        .iter()
-                        .filter_map(|a| match a {
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
-                            _ => None,
-                        })
-                        .filter(|x| self.column(x).is_some())
-                        .map(std::ptr::from_ref)
-                        .collect();
-                    self.safe.extend(found);
+                    for a in &mut l.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {
+                            self.number_of(x);
+                        }
+                    }
                 }
                 if skip == usize::MAX {
                     return ControlFlow::Continue(());
@@ -1641,7 +1868,7 @@ impl VisitorMut for EnumLits<'_> {
                             _ => None,
                         })
                         .flatten()
-                        .filter(|o| self.column(&o.expr).is_some())
+                        .filter(|o| self.members_column(&o.expr))
                         .map(|o| std::ptr::from_ref(&o.expr))
                         .collect();
                     self.safe.extend(found);
@@ -1652,9 +1879,9 @@ impl VisitorMut for EnumLits<'_> {
                     for a in l.args.iter_mut().skip(skip) {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {
                             let t = if ordered {
-                                self.member_text_in(x)
+                                self.member_text_in(x).or_else(|| self.set_text(x))
                             } else {
-                                self.member_text(x, None)
+                                self.any_text(x)
                             };
                             if let Some(t) = t {
                                 *x = t;
@@ -1756,10 +1983,12 @@ fn enum_literals(
                             .and_then(|p| p.as_ref().as_ref().ok().cloned())
                     });
                     if let Some(def) = &def
-                        && def
-                            .columns
-                            .iter()
-                            .any(|c| matches!(c.ty, ColType::Enum { .. } | ColType::Bit { .. }))
+                        && def.columns.iter().any(|c| {
+                            matches!(
+                                c.ty,
+                                ColType::Enum { .. } | ColType::Bit { .. } | ColType::Set { .. }
+                            )
+                        })
                     {
                         let a = alias.as_ref().map_or_else(
                             || t.value.to_lowercase(),
@@ -3130,23 +3359,40 @@ fn written_name(cx: &BindCtx<'_>, e: &Expr, text: &str) -> Option<String> {
     };
     // A row value's place starts after its opening parenthesis: the cut
     // then also grows back to the previous one, a few times at most.
+    // A `CAST` or `CONVERT`'s place starts at its operand: the cut also
+    // takes the word before that parenthesis (SE1863).
     let mut cut = None;
-    let mut start = from;
+    let mut starts = vec![from];
     'grow: for _ in 0..4 {
-        let mut end = to;
-        for _ in 0..8 {
-            let t = text.get(start..end)?.trim();
-            if same(t) {
-                cut = Some(t);
-                break 'grow;
-            }
-            match text.get(end..).and_then(|r| r.find(')')) {
-                Some(i) => end += i + 1,
-                None => break,
+        for &start in &starts {
+            let mut end = to;
+            for _ in 0..8 {
+                let t = text.get(start..end)?.trim();
+                if same(t) {
+                    cut = Some(t);
+                    break 'grow;
+                }
+                match text.get(end..).and_then(|r| r.find(')')) {
+                    Some(i) => end += i + 1,
+                    None => break,
+                }
             }
         }
+        let start = starts[0];
+        // A unary sign's place starts at its operand: the cut also takes
+        // the sign before it (`-e`).
+        let before = text.get(..start).unwrap_or("").trim_end();
+        if before.ends_with(['-', '+', '~', '!']) && !starts.contains(&(before.len() - 1)) {
+            starts = vec![before.len() - 1];
+            continue;
+        }
         match text.get(..start).and_then(|l| l.rfind('(')) {
-            Some(i) => start = i,
+            Some(i) => {
+                let word = text[..i]
+                    .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    .len();
+                starts = if word < i { vec![i, word] } else { vec![i] };
+            }
             None => break,
         }
     }

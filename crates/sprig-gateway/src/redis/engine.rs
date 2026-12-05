@@ -42,6 +42,25 @@ pub(crate) fn node_backend() -> Option<Arc<Backend<EngineUnit>>> {
     n.backend().cloned()
 }
 
+/// Redis database `db` of `tenant` for SQL's `CALL sprig.kv_*` (SE1920):
+/// the database the Redis listener's commands reach (with the tenant's
+/// keyspace notification flags, as a login's `SELECT` gets it), and that
+/// database's engine object, for a command run inside an SQL transaction.
+/// `None` when the node's engine didn't open.
+pub(crate) fn sql_database(
+    tenant: u64,
+    db: u32,
+    placed: bool,
+) -> Option<(Arc<dyn EngineDatabase>, crate::http::kv::guard::NsDb)> {
+    let n = node()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()?;
+    let listener = n.database(&tenant.to_string(), db, placed)?;
+    let object = n.backend()?.placed_db(tenant, db, true)?;
+    Some((listener, object))
+}
+
 /// The node's Redis databases on the engine, started on first use.
 #[derive(Debug)]
 pub struct NodeEngine {

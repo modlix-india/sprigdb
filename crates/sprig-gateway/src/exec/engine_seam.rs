@@ -114,6 +114,8 @@ mod explain_dml;
 mod display_modes;
 
 mod collwrite;
+// `CALL sprig.kv_*`: key-value writes in SQL (SE1920).
+mod kv_call;
 // `INSERT ... VALUES` whose values are scalar subqueries (SE1472).
 mod valuesubq;
 

@@ -18,7 +18,9 @@
 //! - [`backend`]: which tenants are on the engine;
 //! - [`wall`]: the tenant wall: a tenant's databases are on a unit that
 //!   refuses every other tenant's keys;
-//! - [`engine_unit`]: the engine's transactions as a unit;
+//! - [`engine_unit`]: the engine's transactions as a unit, and a batch
+//!   inside a caller's own transaction ([`SessionBatch`], SQL's
+//!   `CALL sprig.kv_*`);
 //! - [`mem`]: an in-memory unit for tests.
 //!
 //! Commands on one key are linearizable: a batch holds every key it may
@@ -56,7 +58,7 @@ pub mod sweep;
 pub mod wall;
 
 pub use backend::{Backend, Tenants};
-pub use db::{EngineDb, KeyRow, KvEntry, KvPre, ScriptTxn, Uids, Versions, Waiters};
-pub use engine_unit::{EngineUnit, LeaderProbe};
+pub use db::{EngineDb, InTxn, KeyRow, KvEntry, KvPre, ScriptTxn, Uids, Versions, Waiters};
+pub use engine_unit::{EngineUnit, LeaderProbe, NoTicket, SessionBatch};
 pub use store::{Batch, StoreError, StoreResult, Unit};
 pub use wall::{TenantWall, Walled};

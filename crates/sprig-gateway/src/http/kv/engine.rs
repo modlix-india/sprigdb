@@ -146,6 +146,27 @@ fn empty(rpc: &str) -> Value {
     }
 }
 
+/// What the namespace path needs of the gateway it runs in: the API's
+/// [`SqlEngine`], or an SQL session's `CALL sprig.kv_*` (SE1920).
+pub(crate) struct KvHost {
+    /// The gateway's sessions.
+    pub(crate) sessions: Arc<crate::session::SessionTable>,
+    /// The shared executor.
+    pub(crate) executor: crate::pipeline::SharedExecutor,
+    /// The tenant catalogs.
+    pub(crate) tenants: Option<Arc<crate::tenant::TenantServices>>,
+}
+
+impl KvHost {
+    fn of(engine: &SqlEngine) -> Self {
+        Self {
+            sessions: Arc::clone(&engine.sessions),
+            executor: Arc::clone(&engine.executor),
+            tenants: engine.tenants.clone(),
+        }
+    }
+}
+
 /// Runs `KeyValue.<rpc>` on namespace `ns` of a database stored on the
 /// engine, for `caller` (whose SQL session is `sql`).
 ///
@@ -161,13 +182,12 @@ pub(super) async fn call(
     ns: &Namespace,
     mut sql: SqlSession,
 ) -> Result<Value> {
-    let tenant = caller.principal.tenant.ok_or_else(|| {
-        SprigError::new(
+    if caller.principal.tenant.is_none() {
+        return Err(SprigError::new(
             SprigCode::KvNamespaceNotFound,
             "key-value namespaces belong to a tenant",
-        )
-    })?;
-    let t = tenant.0;
+        ));
+    }
     let (right, verb) = match rpc {
         "KeyValue.Get" | "KeyValue.Scan" => (Some(Action::Select), "SELECT"),
         "KeyValue.Put" => (Some(Action::Insert), "INSERT"),
@@ -190,69 +210,12 @@ pub(super) async fn call(
     {
         return Err(no_geo());
     }
-    let svc = engine
-        .tenants
-        .clone()
-        .ok_or_else(|| SprigError::internal("this gateway has no tenant catalog"))?;
-    let backend = crate::redis::engine::node_backend().ok_or_else(|| {
-        SprigError::new(
-            SprigCode::BackendUnavailable,
-            "the storage engine isn't running on this node; see the node's log",
-        )
-    })?;
+    let host = KvHost::of(engine);
     let writes = matches!(rpc, "KeyValue.Put" | "KeyValue.Exec");
-    let mut cat = svc.cache.get(tenant, Freshness::Latest).await?;
-    let lctn = crate::mongo::collcat::lctn(&svc, &cat);
-    let name_key = if lctn {
-        ns.table.to_ascii_lowercase()
-    } else {
-        ns.table.clone()
-    };
-    let db_id = match active_db(&cat, &ns.database, lctn) {
-        Some(id) => id,
-        None if writes => {
-            // As the tables' first use did.
-            sql.exec(&format!(
-                "CREATE DATABASE IF NOT EXISTS {}",
-                ident(&ns.database)
-            ))
-            .await
-            .map_err(|e| sql_err(&e))?;
-            cat = svc.cache.get(tenant, Freshness::Latest).await?;
-            active_db(&cat, &ns.database, lctn)
-                .ok_or_else(|| SprigError::internal("the namespace's database wasn't created"))?
-        }
-        None => return Ok(empty(rpc)),
-    };
-    let found = Found {
-        tenant: t,
-        db: db_id,
-        name: name_key,
-    };
-    let Some(object) = resolve(
-        engine, &mut sql, caller, &backend, &cat, lctn, &found, ns, writes,
-    )
-    .await?
-    else {
+    let Some((db, mut guard)) = open_target(&host, caller, ns, &mut sql, writes).await? else {
         return Ok(empty(rpc));
     };
-    // Its catalog objects (P8 slice 2b): made with it, or added now for
-    // one made before them; a failure leaves the namespace usable.
-    let catalog_db = sprig_common::ids::DbId(u32::try_from(db_id).unwrap_or(u32::MAX));
-    if !crate::engine::kvcat::has_objects(&cat, object)
-        && !crate::engine::kvcat::plan(&cat, catalog_db, &ns.table, object, lctn).is_empty()
-        && let Err(e) =
-            crate::engine::kvcat::ensure(&svc, tenant, catalog_db, &ns.table, object).await
-    {
-        tracing::warn!(tenant = t, database = %ns.database, namespace = %ns.table, error = %e,
-            "a key-value namespace's catalog objects not added; the next call tries again");
-    }
-    let db = backend
-        .namespace_db(t, object)
-        .ok_or_else(|| SprigError::internal("a key-value namespace's object is out of range"))?;
-    // Row-level security per key (P8 slice 3), when policies bind the
-    // caller.
-    let mut guard = super::guard::Guard::of(engine, caller, &cat, ns, object).await?;
+    let t = caller.principal.tenant.map_or(0, |t| t.0);
     let key = super::s(body, "key").into_bytes();
     match rpc {
         "KeyValue.Get" => {
@@ -367,6 +330,93 @@ pub(super) async fn call(
     }
 }
 
+/// Namespace `ns`'s engine database for `caller` (whose SQL session is
+/// `sql`): found, moved from its SQL-era tables, or (when the call
+/// `writes`) made, as `Put` makes it, its database too; its catalog
+/// objects added when missing; with its row-level security guard when
+/// policies bind the caller. `None`: it doesn't exist and the call only
+/// reads. The API's verbs and SQL's `CALL sprig.kv_*` (SE1920) open their
+/// namespace here.
+///
+/// # Errors
+/// 1142 without `CREATE` for a new namespace, 1050 for a name another
+/// relation has, 39131 while it moves, the policy's (39364), the engine's.
+pub(crate) async fn open_target(
+    host: &KvHost,
+    caller: &Caller,
+    ns: &Namespace,
+    sql: &mut SqlSession,
+    writes: bool,
+) -> Result<Option<(NsDb, Option<super::guard::Guard>)>> {
+    let tenant = caller.principal.tenant.ok_or_else(|| {
+        SprigError::new(
+            SprigCode::KvNamespaceNotFound,
+            "key-value namespaces belong to a tenant",
+        )
+    })?;
+    let t = tenant.0;
+    let svc = host
+        .tenants
+        .clone()
+        .ok_or_else(|| SprigError::internal("this gateway has no tenant catalog"))?;
+    let backend = crate::redis::engine::node_backend().ok_or_else(|| {
+        SprigError::new(
+            SprigCode::BackendUnavailable,
+            "the storage engine isn't running on this node; see the node's log",
+        )
+    })?;
+    let mut cat = svc.cache.get(tenant, Freshness::Latest).await?;
+    let lctn = crate::mongo::collcat::lctn(&svc, &cat);
+    let name_key = if lctn {
+        ns.table.to_ascii_lowercase()
+    } else {
+        ns.table.clone()
+    };
+    let db_id = match active_db(&cat, &ns.database, lctn) {
+        Some(id) => id,
+        None if writes => {
+            // As the tables' first use did.
+            sql.exec(&format!(
+                "CREATE DATABASE IF NOT EXISTS {}",
+                ident(&ns.database)
+            ))
+            .await
+            .map_err(|e| sql_err(&e))?;
+            cat = svc.cache.get(tenant, Freshness::Latest).await?;
+            active_db(&cat, &ns.database, lctn)
+                .ok_or_else(|| SprigError::internal("the namespace's database wasn't created"))?
+        }
+        None => return Ok(None),
+    };
+    let found = Found {
+        tenant: t,
+        db: db_id,
+        name: name_key,
+    };
+    let Some(object) = resolve(host, sql, caller, &backend, &cat, lctn, &found, ns, writes).await?
+    else {
+        return Ok(None);
+    };
+    // Its catalog objects (P8 slice 2b): made with it, or added now for
+    // one made before them; a failure leaves the namespace usable.
+    let catalog_db = sprig_common::ids::DbId(u32::try_from(db_id).unwrap_or(u32::MAX));
+    if !crate::engine::kvcat::has_objects(&cat, object)
+        && !crate::engine::kvcat::plan(&cat, catalog_db, &ns.table, object, lctn).is_empty()
+        && let Err(e) =
+            crate::engine::kvcat::ensure(&svc, tenant, catalog_db, &ns.table, object).await
+    {
+        tracing::warn!(tenant = t, database = %ns.database, namespace = %ns.table, error = %e,
+            "a key-value namespace's catalog objects not added; the next call tries again");
+    }
+    let db = backend
+        .namespace_db(t, object)
+        .ok_or_else(|| SprigError::internal("a key-value namespace's object is out of range"))?;
+    // Row-level security per key (P8 slice 3), when policies bind the
+    // caller.
+    let guard = super::guard::Guard::of(host, caller, &cat, ns, object).await?;
+    Ok(Some((db, guard)))
+}
+
 /// A namespace as the directory keys it.
 #[derive(Clone)]
 struct Found {
@@ -398,7 +448,7 @@ impl Found {
 /// a write) made. `None`: it doesn't exist and the call only reads.
 #[allow(clippy::too_many_arguments)]
 async fn resolve(
-    engine: &Arc<SqlEngine>,
+    host: &KvHost,
     sql: &mut SqlSession,
     caller: &Caller,
     backend: &Arc<sprig_redis_engine::Backend<EngineUnit>>,
@@ -424,8 +474,8 @@ async fn resolve(
             }
             r.object
         }
-        Some(_) => migrate(engine, sql, caller, backend, &unit, f, ns).await?,
-        None if old => migrate(engine, sql, caller, backend, &unit, f, ns).await?,
+        Some(_) => migrate(host, sql, caller, backend, &unit, f, ns).await?,
+        None if old => migrate(host, sql, caller, backend, &unit, f, ns).await?,
         None if writes => {
             if !sql.may(Action::Create, &ns.database, &ns.table) {
                 return Err(denied("CREATE", caller, ns));
@@ -446,7 +496,7 @@ async fn resolve(
             if r.phase == Phase::Active {
                 r.object
             } else {
-                migrate(engine, sql, caller, backend, &unit, f, ns).await?
+                migrate(host, sql, caller, backend, &unit, f, ns).await?
             }
         }
         None => return Ok(None),
@@ -463,7 +513,7 @@ async fn resolve(
 /// the copy goes on (a client that gives up doesn't cut it short).
 #[allow(clippy::too_many_arguments)]
 async fn migrate(
-    engine: &Arc<SqlEngine>,
+    host: &KvHost,
     sql: &mut SqlSession,
     caller: &Caller,
     backend: &Arc<sprig_redis_engine::Backend<EngineUnit>>,
@@ -484,8 +534,8 @@ async fn migrate(
         }
         Claimed::Mine { object, token } => {
             let mut own = SqlSession::open(
-                &engine.sessions,
-                &engine.executor,
+                &host.sessions,
+                &host.executor,
                 &caller.principal,
                 caller.listener,
                 caller.generation,

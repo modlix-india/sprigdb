@@ -185,6 +185,33 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
             a.ty.deriv = crate::types::Derivation::Implicit;
             Ok(a)
         }
+        // An `ENUM` or `SET` column's number as the gateway writes it in
+        // a number context (SE1863): a double on MySQL, a signed integer on
+        // MariaDB, as each server computes with it.
+        "SPRIG_MEMBER_NUMBER" => {
+            let [a] = take(name, nodes)?;
+            let maria = env.maria();
+            let ty = if maria {
+                crate::types::ExprType::bigint(false)
+            } else {
+                crate::types::ExprType::double()
+            }
+            .with_null(a.ty.nullable);
+            Ok(Node::new(ty, "sprig_member_number", move |ctx, row| {
+                use sprig_engine::row::Value;
+                let n: Option<u64> = match a.eval(ctx, row)? {
+                    Value::Enum(e) => Some(u64::from(e)),
+                    Value::Set(s) | Value::UInt(s) => Some(s),
+                    Value::Int(i) => Some(i as u64),
+                    _ => None,
+                };
+                Ok(match n {
+                    None => Value::Null,
+                    Some(n) if maria => Value::Int(n as i64),
+                    Some(n) => Value::Double(n as f64),
+                })
+            }))
+        }
         // A system variable's text, as the gateway writes it in: both
         // servers hold it in `utf8mb3_general_ci` with the weight of a
         // system constant, and report it as nullable (MySQL as text of up
@@ -560,6 +587,10 @@ pub(crate) fn build(name: &str, args: &[Expr], env: Env<'_>) -> Result<Node> {
         "ELT" => {
             arity(name, &nodes, 2, usize::MAX)?;
             strtail::elt(nodes, env)
+        }
+        "MAKE_SET" => {
+            arity(name, &nodes, 2, usize::MAX)?;
+            strtail::make_set(nodes, env)
         }
         "FIND_IN_SET" => {
             let [s, l] = take(name, nodes)?;

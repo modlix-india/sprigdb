@@ -1413,6 +1413,10 @@ impl PassSession {
         if let Some(step) = Box::pin(self.tenant_queues(cx, text, more, format, out)).await? {
             return Ok(step);
         }
+        // `CALL sprig.kv_*`: key-value writes (SE1920).
+        if let Some(step) = Box::pin(self.tenant_kv(cx, text, more, format, out)).await? {
+            return Ok(step);
+        }
         // CREATE GRAPH and DROP GRAPH.
         if let Some(step) = Box::pin(self.tenant_graph_ddl(text, more, out)).await? {
             return Ok(step);
@@ -2605,6 +2609,10 @@ impl PassSession {
         // A publish into a stream: run as text at each execute, its
         // values written in, so every record is measured.
         if let Some(summary) = self.streams_prepare(&sql, charset) {
+            return Ok(summary);
+        }
+        // So is a key-value call (SE1920).
+        if let Some(summary) = self.kv_prepare(&sql, charset) {
             return Ok(summary);
         }
         let Some(ts) = self.tenant.as_deref_mut() else {

@@ -311,6 +311,15 @@ pub fn set_scratch_setup(f: ScratchSetup) {
     let _ = SCRATCH_SETUP.set(f);
 }
 
+static BEFORE_WRITE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// A test hook (the kill -9 tests, SE1941): called once a restore's rebuild
+/// is done, just before it marks and writes its target, so a test can stop
+/// the process inside the write on any machine. Set once per process.
+pub fn set_before_write(f: Box<dyn Fn() + Send + Sync>) {
+    let _ = BEFORE_WRITE.set(f);
+}
+
 /// The scratch engine's settings.
 fn scratch_cfg(dir: &Path, store: StoreKind) -> EngineConfig {
     let mut c = EngineConfig::new(dir);
@@ -670,8 +679,20 @@ fn marker(work: &Path, into: u64) -> PathBuf {
 
 /// Whether `unit` holds nothing on `engine`: no keys, no log, no applied
 /// index.
+/// Whether `unit` holds keys here (its log aside: a one-step ingest a
+/// kill stopped leaves a log over no keys once recovered, SE1941).
+fn unit_holds_keys(engine: &Engine, unit: UnitId) -> Result<bool> {
+    Ok(engine.unit_checksum(unit)?.entries > 0)
+}
+
 fn unit_is_empty(engine: &Engine, unit: UnitId) -> Result<bool> {
-    if engine.log_first_index_of(unit).is_some() || engine.last_applied_of(unit) > 0 {
+    // The engine's own test for an ingest (snapshot.rs `check_empty`): a
+    // log the ingest started counts even before its applied index reached
+    // the store (SE1941).
+    if engine.log_first_index_of(unit).is_some()
+        || engine.last_applied_of(unit) > 0
+        || engine.consensus().applied_index(unit) > 0
+    {
         return Ok(false);
     }
     Ok(engine.unit_checksum(unit)?.entries == 0)
@@ -707,7 +728,7 @@ pub fn restore_into(
         ));
     }
     let into_unit = Engine::unit_of_tenant(into);
-    if !unit_is_empty(engine, into_unit)? && !replace {
+    if unit_holds_keys(engine, into_unit)? && !replace {
         return Err(invalid(format!(
             "tenant {into} already holds data on this engine (replace it explicitly)"
         )));
@@ -758,6 +779,9 @@ pub fn restore_into(
         }
     };
     let mode = if empty { "ingest" } else { "log" };
+    if let Some(f) = BEFORE_WRITE.get() {
+        f();
+    }
     write_synced(
         &mark,
         &serde_json::json!({"tenant": tenant, "into": into, "to_ms": to_ms, "started_ms": stamp,
@@ -877,16 +901,20 @@ fn check_target(
         let units: Vec<UnitId> = built.units.iter().map(|(u, _)| *u).collect();
         lead_here(engine, &units)?;
     }
-    let mut has_data = false;
+    // Keys need `replace`; a log over no keys (a one-step ingest a kill
+    // stopped, emptied by the recovery) is written through, as a replace
+    // would be, losing nothing (SE1941).
+    let (mut has_keys, mut has_log) = (false, false);
     for (u, _) in &built.units {
-        has_data |= !unit_is_empty(engine, *u)?;
+        has_keys |= unit_holds_keys(engine, *u)?;
+        has_log |= !unit_is_empty(engine, *u)?;
     }
-    if has_data && !replace {
+    if has_keys && !replace {
         return Err(invalid(format!(
             "tenant {into} already holds data on this engine (replace it explicitly)"
         )));
     }
-    let empty = !has_data && !replicated;
+    let empty = !has_log && !replicated;
     prepare_parts(engine, built, tenant, into, empty)?;
     Ok(empty)
 }

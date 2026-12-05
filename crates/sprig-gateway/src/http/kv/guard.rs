@@ -60,7 +60,7 @@ use sprig_kv::sql::{cell_i64, ident, lit};
 use sprig_proto_redis::Frame;
 use sprig_sql::rls::Cmd;
 
-use super::super::sql::{Caller, SqlEngine};
+use super::super::sql::Caller;
 use super::keyfilter::{self, KeyFilter};
 use crate::engine::kvcat;
 use crate::redis::SqlSession;
@@ -274,7 +274,7 @@ impl Guard {
     /// # Errors
     /// The policy's (39364); 39366 when the executor can't tell.
     pub(super) async fn of(
-        engine: &Arc<SqlEngine>,
+        host: &super::engine::KvHost,
         caller: &Caller,
         cat: &TenantCatalog,
         ns: &Namespace,
@@ -295,8 +295,8 @@ impl Guard {
             return Ok(None);
         }
         let sql = SqlSession::open(
-            &engine.sessions,
-            &engine.executor,
+            &host.sessions,
+            &host.executor,
             &caller.principal,
             caller.listener,
             caller.generation,
@@ -304,7 +304,7 @@ impl Guard {
             caller.tls.clone(),
         )?;
         let mut g = Self::new(sql, ns);
-        if engine
+        if host
             .tenants
             .as_deref()
             .is_some_and(|svc| keyfilter::enabled(svc, cat))
@@ -608,7 +608,7 @@ impl Guard {
     ///
     /// # Errors
     /// 39363, 39366; the statements'.
-    pub(super) async fn exec(
+    pub(crate) async fn exec(
         &mut self,
         db: &NsDb,
         args: Vec<Bytes>,

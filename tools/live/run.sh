@@ -236,7 +236,8 @@ GATEWAY_TESTS=(wireup_live mongo_point_live feed_cancel_live set_password_live s
     logic_lua_live logic_js_features_live logic_trigger_rollback_live trigger_toggle_live
     rls_change_streams_live triggers_live inherit_live processlist_secrets_live language_live
     logic_validation_engine_live sql_prepare_scope_live logic_column_change_live
-    logic_call_budget_live logic_js_bound_live logic_rollout_key_live logic_protocols_live rls_mongo_live)
+    logic_call_budget_live logic_js_bound_live logic_rollout_key_live logic_protocols_live rls_mongo_live
+    sink_test_live)
 # Also ported, out of the list while they are timing-sensitive on a loaded build VM: authjwt_live
 # (a just-in-time account's first HTTP login can meet 1044 before its role reaches the gateway) and
 # logic_db_call_live (a 1.1 MB JavaScript string can pass logic.function_budget_ms: 1317). Run them
@@ -268,9 +269,13 @@ gw_fixtures() { # gw_fixtures <gateways>: tenants, settings and objects the port
     printf '#!/usr/bin/env bash\nexec %q setdc "$@"\n' "$STACK" >"$GW_DIR/setdc.sh"
     printf '#!/usr/bin/env bash\nexec %q ctl "$@"\n' "$STACK" >"$GW_DIR/ctl.sh"
     printf '#!/usr/bin/env bash\nexec %q tenant "$1" %q r9fetsys\n' "$STACK" "$GW_PW" >"$GW_DIR/child.sh"
+    # inherit_newshare_live's crash tests: gateway 1 killed (-9) and started again.
+    printf '#!/usr/bin/env bash\n%q kill gw1 && exec %q start gw1\n' "$STACK" "$STACK" >"$GW_DIR/restart.sh"
     chmod +x "$GW_DIR"/*.sh
     "$STACK" setdc api.stream.heartbeat_seconds 1
-    "$STACK" setdc sink.internal_destinations '["127.0.0.0/8"]'
+    # A text setting: its record holds a JSON string (a bare JSON array
+    # isn't a setting value, and the gateways skipped the record: 39213).
+    "$STACK" setdc sink.internal_destinations '"[\"127.0.0.0/8\"]"'
     # sink_test_live's webhook receiver and its closed port, and the
     # connection processlist_secrets_live creates, on acme's allowlist.
     "$STACK" ctl settings set sink.destination_allowlist \
@@ -323,6 +328,7 @@ gw_env() { # the variables of the ported tests, on gateway 1 (gateway 2 where tw
     export SPRIG_TEST_ICS_SQL=$sql SPRIG_TEST_ICS_HTTP=$http SPRIG_TEST_ICS_TENANTS=icsa,icsb
     export SPRIG_TEST_INHDROP_GATEWAY=$sql SPRIG_TEST_INHDROP_SYSTEM=bf10sys SPRIG_TEST_INHDROP_MEMBERS=bf10ca,bf10cb
     export SPRIG_TEST_NEWSHARE_GATEWAY=$sql SPRIG_TEST_NEWSHARE_PARENT=acme SPRIG_TEST_NEWSHARE_CHILD=bf11kid
+    export SPRIG_TEST_NEWSHARE_RESTART=$GW_DIR/restart.sh SPRIG_TEST_NEWSHARE_CTL=$GW_DIR/ctl.sh
     export SPRIG_TEST_M03_GATEWAY=$sql,$mdb
     export SPRIG_TEST_M7_GATEWAY=$sql,$http,$h:$((B_PORT + 108)) SPRIG_TEST_M7_USER=acme.app SPRIG_TEST_M7_PASSWORD=$GW_PW
     export SPRIG_TEST_SINKTEST_GATEWAY=$sql SPRIG_TEST_SINKTEST_TENANT=acme SPRIG_TEST_SINKTEST_AMQP=$amqp SPRIG_TEST_SINKTEST_HTTP=$http

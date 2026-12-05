@@ -76,6 +76,10 @@ pub(crate) struct Tx {
     stmt_counts: super::stats::Counts,
     /// `counts` at each savepoint taken.
     marks: std::sync::Mutex<Vec<(Savepoint, super::stats::Counts)>>,
+    /// What key-value calls inside the transaction release when it ends
+    /// (`CALL sprig.kv_*`, SE1922): dropped with it, after its commit
+    /// returned or with its rollback.
+    kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Tx {
@@ -106,6 +110,7 @@ impl Tx {
             counts: super::stats::Counts::default(),
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
+            kept: Vec::new(),
         })
     }
 
@@ -130,6 +135,7 @@ impl Tx {
             counts: super::stats::Counts::default(),
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
+            kept: Vec::new(),
         })
     }
 
@@ -149,6 +155,7 @@ impl Tx {
             counts: super::stats::Counts::default(),
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
+            kept: Vec::new(),
         })
     }
 
@@ -166,6 +173,7 @@ impl Tx {
             counts: super::stats::Counts::default(),
             stmt_counts: super::stats::Counts::default(),
             marks: std::sync::Mutex::default(),
+            kept: Vec::new(),
         }
     }
 
@@ -222,6 +230,13 @@ impl Tx {
     /// The transaction uses `def` through `sp` from now on.
     pub(crate) fn hold(&mut self, def: &Arc<TableDef>, sp: &Space) {
         self.held.push((Arc::clone(def), sp.clone()));
+    }
+
+    /// Keeps `held` until the transaction ends: what a key-value call in
+    /// it must release once its commit returned or it rolled back (its
+    /// keys' writes in flight, the clients blocked on them; SE1922).
+    pub(crate) fn keep_until_end(&mut self, held: Box<dyn std::any::Any + Send + Sync>) {
+        self.kept.push(held);
     }
 
     /// Whether the transaction holds the document store's DDL lock.

@@ -333,6 +333,7 @@ const [rows] = await conn.execute('SELECT * FROM orders WHERE id = ?', [1]);
 - **A gateway that drains** (for an upgrade or a shutdown) answers the next command with 39000 and closes the connection. Reconnect; another gateway takes the session.
 - **`ZEROFILL` columns** pad their value with zeros to the column's display width, as both servers do: in results, `CONCAT`, `CAST(... AS CHAR)` and `GROUP_CONCAT`, but not through `MAX`, `IFNULL` or a `UNION`. The column is `UNSIGNED`. MySQL's deprecation warning 1681 isn't sent.
 - **`YEAR(2)` on 3307** keeps the full year and shows its last two digits, as MariaDB does; arithmetic reads the two digits and `ORDER BY` the full year. 3306 refuses it with 1818, as MySQL does.
+- **`ENUM` and `SET` columns** group and sort by the member's number (a `SET` by its bits), as both servers do. In number contexts (`e + 0`, `CAST(e AS SIGNED)`, `AS UNSIGNED`, `AS DECIMAL`, `AS DOUBLE`, `SUM`, `ABS`, ...) they give that number; `CAST(e AS CHAR)`, `AS BINARY`, string functions, `MIN` and `MAX` use the member text.
 
 ### Functional indexes and column dependencies on 3306
 

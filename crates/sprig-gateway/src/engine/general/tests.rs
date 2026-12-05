@@ -723,14 +723,13 @@ async fn what_the_planner_does_not_run_is_refused() {
             .is_some()
     );
     // (Grouping, ordering, comparisons with strings and string functions
-    // run, SE1342; arithmetic and `AVG` don't.)
+    // run, SE1342; so do arithmetic, `AVG` and `CAST`, SE1863.)
     for sql in [
         "SELECT tier + 1 FROM customers",
         "SELECT AVG(tier) FROM customers",
+        "SELECT CAST(tier AS SIGNED), CAST(tier AS CHAR) FROM customers",
     ] {
-        let (code, msg) = refused(&f, sql);
-        assert_eq!(code, NOT_ON_ENGINE, "{sql}: {msg}");
-        assert!(msg.contains("ENUM"), "{msg}");
+        assert!(general(&f, sql).unwrap().is_some(), "{sql}");
     }
     // Read through a derived table, it is the member text.
     assert!(
@@ -991,12 +990,16 @@ async fn enum_columns_compare_with_their_members_on_the_engine() {
     .await
     .unwrap();
     assert_eq!(ids(got), "3,4");
-    // Arithmetic on the member number stays refused.
-    let (code, msg) = refused(
+    // Arithmetic reads the member number (SE1863): gold is member 1.
+    let got = select(
+        &e,
         &f,
-        "SELECT c.tier + 1 FROM customers c JOIN customers d ON d.id = c.id",
-    );
-    assert_eq!(code, NOT_ON_ENGINE, "{msg}");
+        "SELECT c.tier + 1 FROM customers c JOIN customers d ON d.id = c.id WHERE c.id = 3",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(got), "2");
 }
 
 #[tokio::test]

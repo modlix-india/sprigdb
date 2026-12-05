@@ -736,7 +736,30 @@ fn global_setting(ctl: &str, key: &str, value: Option<&str>) {
 /// A GET of `/v1/databases/rlsl_suite/changes<query>` as the tenant's
 /// administrator, NDJSON.
 async fn open_limits(addr: &str, query: &str) -> tokio::net::TcpStream {
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    open_limits_with(
+        tokio::net::TcpStream::connect(addr).await.unwrap(),
+        addr,
+        query,
+    )
+    .await
+}
+
+/// [`open_limits`] over a socket whose receive buffer is 16 KiB: the
+/// kernel can't absorb what a client that doesn't read falls behind by,
+/// on any machine, so the gateway's own buffer fills (the slow-consumer
+/// check).
+async fn open_limits_small(addr: &str, query: &str) -> tokio::net::TcpStream {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(16 * 1024).unwrap();
+    let s = sock.connect(addr.parse().unwrap()).await.unwrap();
+    open_limits_with(s, addr, query).await
+}
+
+async fn open_limits_with(
+    mut s: tokio::net::TcpStream,
+    addr: &str,
+    query: &str,
+) -> tokio::net::TcpStream {
     let req = format!(
         "GET /v1/databases/rlsl_suite/changes{query} HTTP/1.1\r\nhost: {addr}\r\nauthorization: {}\r\n\r\n",
         basic("app", "sprig-dev-app")
@@ -777,6 +800,11 @@ async fn change_stream_limits() {
     // Cleared at the end; a run that panicked can leave them set.
     global_setting(&ctl, "api.stream.max_per_tenant", Some("2"));
     global_setting(&ctl, "api.stream.max_buffered_events", Some("16"));
+    // A stream whose buffer stays full for four heartbeat periods ends
+    // with 39790: 4 s here, inside the slow client's 8 s pause (the
+    // default 15 s made it 60 s, so the check passed only where the
+    // kernel's buffers happened to stall the stream long enough).
+    global_setting(&ctl, "api.stream.heartbeat_seconds", Some("1"));
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     // 1. Two streams open; the third is refused (39780); closing one frees
@@ -802,7 +830,7 @@ async fn change_stream_limits() {
     drop(b);
     drop(c);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut d = open_limits(&http_addr, "?objects=big").await;
+    let mut d = open_limits_small(&http_addr, "?objects=big").await;
     let mut db = Vec::new();
     read_for(&mut d, &mut db, 1).await;
     ck.ok(
@@ -848,6 +876,7 @@ async fn change_stream_limits() {
     // earlier MariaDB layout answered 39800 for a time older than its feed's
     // time index.)
     global_setting(&ctl, "api.stream.max_buffered_events", None);
+    global_setting(&ctl, "api.stream.heartbeat_seconds", None);
     let mut h = open_limits(
         &http_addr,
         &format!("?objects=big&start_at_hlc={}", 1u64 << 32),

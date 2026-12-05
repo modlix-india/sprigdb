@@ -345,6 +345,45 @@ pub(crate) fn elt(args: Vec<Node>, env: Env<'_>) -> Result<Node> {
     }))
 }
 
+/// `MAKE_SET(bits, s1, s2, ...)` (SE1863): the strings whose bit is set
+/// in `bits` (`s1` for bit 0), joined by commas; a `NULL` string is left
+/// out; `NULL` bits give `NULL`. The text of a `SET` column is this of its
+/// members.
+pub(crate) fn make_set(args: Vec<Node>, env: Env<'_>) -> Result<Node> {
+    let mut it = args.into_iter();
+    let bits = it
+        .next()
+        .ok_or_else(|| crate::error::SqlError::param_count("make_set"))?;
+    let list: Vec<Node> = it.map(|a| string_node(a, env)).collect();
+    let refs: Vec<&Node> = list.iter().collect();
+    let dtc = dtc_of(&refs, "make_set", false, env)?;
+    let list = recode_checked(list, dtc.coll, "make_set", env)?;
+    let binary = dtc.coll == Collation::Binary;
+    let chars = list.iter().map(|a| u64::from(a.ty.len) + 1).sum::<u64>();
+    let ty = str_type(chars.saturating_sub(1), dtc, true);
+    Ok(Node::new(ty, "make_set", move |ctx, row| {
+        let Some(b) = bits.int_typed(ctx, row)? else {
+            return Ok(Value::Null);
+        };
+        let b = b.v as u64;
+        let mut out: Vec<u8> = Vec::new();
+        let mut first = true;
+        for (i, a) in list.iter().enumerate().take(64) {
+            if b & (1u64 << i) == 0 {
+                continue;
+            }
+            if let Some(t) = text(a.eval(ctx, row)?) {
+                if !first {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&t);
+                first = false;
+            }
+        }
+        Ok(wrap(out, binary))
+    }))
+}
+
 /// `FIND_IN_SET(s, list)`: the position of `s` among the comma-separated
 /// items of `list`, compared under the collation; 0 when `s` holds a
 /// comma or isn't there.

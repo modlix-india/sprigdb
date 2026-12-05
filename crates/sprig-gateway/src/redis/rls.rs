@@ -517,6 +517,82 @@ impl Core {
     }
 }
 
+impl RedisRls {
+    /// The row-level security per key of an SQL session's principal on
+    /// its tenant's Redis databases, for `CALL sprig.kv_*` (SE1923): the
+    /// same checks as a Redis login's, its guard statements in a session
+    /// of that principal opened on first use.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_sql(
+        svc: Arc<crate::tenant::TenantServices>,
+        tenant: TenantId,
+        sessions: Arc<SessionTable>,
+        executor: SharedExecutor,
+        principal: Principal,
+        listener: &'static str,
+        generation: u64,
+        peer: SocketAddr,
+        tls: Option<TlsInfo>,
+        claims: Option<Arc<serde_json::Value>>,
+    ) -> Self {
+        Self::new(
+            svc,
+            tenant,
+            Opener {
+                sessions,
+                executor,
+                principal,
+                listener,
+                generation,
+                peer,
+                tls,
+                claims,
+            },
+        )
+    }
+
+    /// Command `cmd` of Redis database `n` under the login's row-level
+    /// security, as the Redis listener runs one command of a selected
+    /// database (`GuardedDb::run` of one command): straight to `run` when
+    /// no policy can apply; else checked first, `run` given the command as
+    /// the guard leaves it, and its reply handled after. `run` may run it
+    /// inside the caller's own transaction (`CALL sprig.kv_*` in an SQL
+    /// transaction, SE1922).
+    pub(crate) async fn guarded<F, Fut>(&self, n: u32, cmd: &[Bytes], run: F) -> Vec<Frame>
+    where
+        F: FnOnce(Vec<Bytes>) -> Fut,
+        Fut: std::future::Future<Output = Vec<Frame>>,
+    {
+        let core = &self.0;
+        let on = match core.on().await {
+            Ok(on) => on,
+            Err(e) => return vec![frame_of(&e)],
+        };
+        let straight = match &on {
+            On::None => true,
+            On::Some(_) if on.has(n) => false,
+            On::Some(_) => !cross_db(cmd),
+        };
+        if straight {
+            return run(cmd.to_vec()).await;
+        }
+        let mut written = HashSet::new();
+        match core.check(&on, n, cmd, &mut written).await.0 {
+            Err(e) => vec![frame_of(&e)],
+            Ok(None) => run(cmd.to_vec()).await,
+            Ok(Some((_, After::Answer(f)))) => vec![f],
+            // No search goes through here (SQL's calls are writes).
+            Ok(Some((_, After::Search(_)))) => {
+                vec![frame_of(&unsupported("FT.* through CALL sprig.kv_*"))]
+            }
+            Ok(Some((args, after))) => {
+                let frames = run(args).await;
+                core.after(n, after, frames, &written).await
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl EngineGuard for RedisRls {
     fn database(&self, db: u32, inner: Arc<dyn EngineDatabase>) -> Arc<dyn EngineDatabase> {
